@@ -37,6 +37,9 @@ preflight (both gated on `cargo audit` / `npm audit`) are green again.
   target/rel set, raw HTML escaped. `@types/node` is now an explicit dev dep.
 - **MSRV-aware dependency resolution** (`src-tauri/.cargo/config.toml`):
   `cargo update` only picks crates our pinned Rust 1.96 can build.
+- Tauri JS packages aligned with the Rust crates (`@tauri-apps/api` 2.13,
+  plugin-dialog 2.9, plugin-process 2.4, plugin-updater 2.14, CLI 2.13.1) —
+  the build refuses mismatched major.minor pairs.
 - `toktrie_hf_tokenizers` pinned to `=1.7.6` (native build): newer 1.x pulls
   tokenizers 0.23 without a regex backend and no longer compiles under
   mistralrs-core 0.8.1.
