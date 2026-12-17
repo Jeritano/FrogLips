@@ -17,7 +17,16 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0367", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0368", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0369", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0429", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0545", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0546", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0547", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0548", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+]
 
 [licenses]
 version = 2

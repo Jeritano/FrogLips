@@ -4,6 +4,43 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 ## [Unreleased]
 
+## [0.14.36] — 2026-12-16
+
+Dependency security refresh. No feature changes. Six months of upstream
+advisories had built up since v0.14.35; this clears them so CI and the release
+preflight (both gated on `cargo audit` / `npm audit`) are green again.
+
+### Security
+- **Rust: 58 RustSEC advisories → 0.** `cargo update` across the lockfile
+  (lettre 0.11.2x: SMTP command/header injection, STARTTLS reply injection on
+  the Email channel's reply path; rustls / rustls-webpki / webpki-roots:
+  distrusted intermediates, ServerHello downgrade; serde_json: stack overflow on
+  untrusted JSON; quinn, h2, url, cookie, crossbeam-epoch, quick-xml).
+- **rusqlite 0.32 → 0.44** (bundled SQLite via libsqlite3-sys 0.41, fixes the
+  C SQLite CVE in RUSTSEC-2026-0459). No code changes needed.
+- **zip 8 → 9** for the diagnostics bundle writer.
+- **zip 7.4 via candle-core is documented-ignored** in `src-tauri/.cargo/audit.toml`
+  + `deny.toml`: candle 0.10 is pinned by mistralrs-core 0.8.1 (latest), builds
+  zip with no features, and only reads archives by name — none of the
+  extraction/AES/legacy-decoder advisories are reachable. Remove when mistralrs
+  moves to candle ≥ 0.11.
+- **npm: DOMPurify 3.4.5 → 3.5.1** (16 advisories), **KaTeX 0.17 → 0.19.1**,
+  vite 7.3.8, vitest 4.1.12, plus `npm audit fix` (fast-uri, js-yaml, ws,
+  postcss, esbuild, …). `npm audit`: 0.
+
+### Changed
+- **Unit tests run on jsdom instead of happy-dom.** DOMPurify ≥ 3.4.11 does
+  realm checks that happy-dom fails, which made the sanitizer *look* broken in
+  tests (javascript: links kept) while real browsers and jsdom were correct —
+  that is why DOMPurify had been pinned since v0.14.17. Verified the shipped
+  `renderMarkdown` in real Chromium: javascript: links stripped, link
+  target/rel set, raw HTML escaped. `@types/node` is now an explicit dev dep.
+- **MSRV-aware dependency resolution** (`src-tauri/.cargo/config.toml`):
+  `cargo update` only picks crates our pinned Rust 1.96 can build.
+- Email channel TLS config uses an explicit aws-lc-rs provider (rustls
+  deprecated the process-default builder); MCP stdio transport boxed
+  (clippy `large_enum_variant`).
+
 ## [0.14.35] — 2026-06-26
 
 ### Fixed

@@ -1,0 +1,24 @@
+# cargo-audit config (read from src-tauri/, where CI + scripts/release.sh run it).
+#
+# Ignored: zip 7.4.0 advisories. NOT our direct zip (that is zip 9.x, clean).
+# zip 7.4.0 reaches us only through candle-core 0.10.2, which mistralrs-core
+# 0.8.1 (latest release) pins to ^0.10.2; candle 0.11 (zip 9) cannot be
+# adopted until mistralrs moves. Not reachable in Froglips:
+#   - candle builds zip with default-features = false and NO features, so
+#     the AES (0545) and legacy Shrink/Reduce/Implode (0547) code isn't compiled.
+#   - candle only READS archives via ZipArchive::by_name (npy.rs / pickle.rs);
+#     it never extracts or uses ZipStreamReader, so the extraction / path /
+#     symlink / permission advisories (0367 0368 0369 0429 0546 0548) don't apply.
+# REMOVE these ignores when mistralrs-core ships on candle >= 0.11.
+# Mirrored in deny.toml [advisories].ignore.
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0546",
+  "RUSTSEC-2026-0547",
+  "RUSTSEC-2026-0548",
+]

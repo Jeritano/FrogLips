@@ -1,7 +1,7 @@
 {
   "name": "froglips",
   "private": true,
-  "version": "0.14.35",
+  "version": "0.14.36",
   "type": "module",
   "sideEffects": [
     "**/*.css"
@@ -27,9 +27,9 @@
     "@tauri-apps/plugin-updater": "^2.10.1",
     "@xyflow/react": "^12.11.0",
     "clsx": "^2.1.1",
-    "dompurify": "3.4.5",
+    "dompurify": "3.5.1",
     "highlight.js": "^11.11.1",
-    "katex": "^0.17.0",
+    "katex": "^0.19.1",
     "lucide-react": "^1.17.0",
     "marked": "^18.0.4",
     "marked-highlight": "^2.2.4",
@@ -40,16 +40,17 @@
     "@axe-core/playwright": "^4.11.3",
     "@playwright/test": "^1.60.0",
     "@tauri-apps/cli": "^2",
+    "@types/node": "^25.9.13",
     "@types/react": "^19.2.16",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",
-    "@vitest/ui": "^4.1.7",
-    "happy-dom": "^20.9.0",
+    "@vitest/ui": "^4.1.12",
+    "jsdom": "^31.3.0",
     "stylelint": "^17.13.0",
     "stylelint-config-standard": "^40.0.0",
     "typescript": "~5.8.3",
     "vite": "^7.0.4",
-    "vitest": "^4.1.7"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=20.19.0"

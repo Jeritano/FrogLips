@@ -8,7 +8,13 @@ import { defineConfig } from "vitest/config";
 // the next (some agent-loop tests stash global registries).
 export default defineConfig({
   test: {
-    environment: "happy-dom",
+    // jsdom, not happy-dom (2026-12, v0.14.36): DOMPurify >= 3.4.11 does
+    // realm/instanceof checks that happy-dom fails, so the sanitizer looked
+    // broken under test (javascript: hrefs kept, <p> stripped) while real
+    // browsers + jsdom were correct. That blocked every DOMPurify security
+    // update since v0.14.17. jsdom matches the browser here.
+    environment: "jsdom",
+    setupFiles: ["./vitest.setup.ts"],
     globals: true,
     include: [
       "src/**/__tests__/**/*.test.ts",

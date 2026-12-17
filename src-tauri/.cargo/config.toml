@@ -1,0 +1,7 @@
+# MSRV-aware dependency resolution: `cargo update` only picks crate versions
+# whose rust-version is supported by our pinned toolchain (Cargo.toml
+# rust-version / rust-toolchain.toml). Without this, an update can pull a
+# crate needing a newer rustc (2026-12: smallvec 2.0.0-rc.2 needs 1.100 via
+# serde-saphyr under native-mistralrs) and break the release build.
+[resolver]
+incompatible-rust-versions = "fallback"

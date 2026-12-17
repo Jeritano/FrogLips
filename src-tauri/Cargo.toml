@@ -1,6 +1,6 @@
 [package]
 name = "local-llm-app"
-version = "0.14.35"
+version = "0.14.36"
 description = "Froglips — local LLM chat, MLX backend"
 authors = ["Joseph D Eritano"]
 edition = "2021"
@@ -71,7 +71,7 @@ tokio = { version = "1", features = ["process", "io-util", "sync", "rt-multi-thr
 tokio-util = { version = "0.7", features = ["rt"] }
 anyhow = "1"
 dirs = "5"
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 # sqlite-vec: vec0 virtual-table ANN index for RAG + memory vector search.
 # Registered as an auto-extension via `rusqlite::ffi::sqlite3_auto_extension`
 # (available with rusqlite's `bundled` feature — no `loadable_extension`
@@ -98,7 +98,7 @@ sha2 = "0.10"
 # concatenated text file mislabeled `.zip`). default-features off + `deflate`
 # only pulls the pure-Rust flate2/zlib-rs backend — no C dependency, so
 # notarization is unaffected and no extra dylib ships.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 notify = "8"
 globset = "0.4"
 scraper = "0.20"

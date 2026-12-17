@@ -156,7 +156,9 @@ type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 /// a single JSON object or an SSE stream, with the session carried in the
 /// `Mcp-Session-Id` header.
 enum Transport {
-    Stdio(StdioTransport),
+    // Boxed: StdioTransport (~312 B, tokio Child + pipes) dwarfs RemoteTransport;
+    // keeps the enum small (clippy::large_enum_variant).
+    Stdio(Box<StdioTransport>),
     Remote(RemoteTransport),
 }
 
@@ -804,11 +806,11 @@ pub async fn start_server(
         command: command.clone(),
         args: args.clone(),
         next_id: Mutex::new(1),
-        transport: Transport::Stdio(StdioTransport {
+        transport: Transport::Stdio(Box::new(StdioTransport {
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
             waiters: waiters.clone(),
-        }),
+        })),
         tools: RwLock::new(Vec::new()),
         stderr_buf: stderr_buf.clone(),
         status: RwLock::new("starting".into()),
