@@ -72,7 +72,9 @@ jobs:
   # only protects the dev-iteration build. This job is what guards the
   # release path.
   rust-native:
-    runs-on: macos-14
+    # macos-14 image retired by GitHub (2026-12: "configuration
+    # 'macos-14-arm64-us-default' is not supported" → job cancelled).
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -128,7 +130,9 @@ jobs:
   # Promote any of these to required by removing from this job and putting
   # back under `rust-native` / `frontend` without `continue-on-error`.
   supply-chain-advisory:
-    runs-on: macos-14
+    # macos-14 image retired by GitHub (2026-12: "configuration
+    # 'macos-14-arm64-us-default' is not supported" → job cancelled).
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -190,7 +194,9 @@ jobs:
         run: npm audit --audit-level=high
 
   frontend:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.60 can't install
+    # browsers on ("does not support chromium on ubuntu26.04-x64").
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
