@@ -125,6 +125,11 @@ mistralrs-core = { version = "=0.8.1", default-features = false, features = ["me
 # Candle-core provides the tensor / device types used by the native backend
 # (mistralrs_backend::candle_device). The full mistralrs feature re-uses the
 # same crate (matched version, no duplicate compile).
+# Pin (not used directly): mistralrs-core 0.8.1 accepts toktrie_hf_tokenizers
+# ^1.x, but >= 1.8 pulls tokenizers 0.23 with default-features off, which no
+# longer compiles ("One of the `onig`, or `fancy-regex` features must be
+# enabled"). Exact pin keeps `cargo update` from breaking the shipped build.
+toktrie_hf_tokenizers = { version = "=1.7.6", optional = true }
 candle-core = { version = "0.10", default-features = false, features = ["metal", "accelerate"] }
 indexmap = { version = "2", optional = true }
 either = { version = "1", optional = true }
@@ -145,7 +150,7 @@ futures-util = { version = "0.3", optional = true }
 default = []
 # Umbrella flag — no-op base. Real backends opt in below.
 native-inference = []
-native-mistralrs = ["native-inference", "dep:mistralrs-core", "dep:indexmap", "dep:either"]
+native-mistralrs = ["native-inference", "dep:mistralrs-core", "dep:indexmap", "dep:either", "dep:toktrie_hf_tokenizers"]
 browser-automation = ["dep:chromiumoxide", "dep:futures-util"]
 
 # Optimized release profile for the shipped desktop bundle. opt-level=3 (not

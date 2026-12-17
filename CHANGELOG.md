@@ -37,6 +37,9 @@ preflight (both gated on `cargo audit` / `npm audit`) are green again.
   target/rel set, raw HTML escaped. `@types/node` is now an explicit dev dep.
 - **MSRV-aware dependency resolution** (`src-tauri/.cargo/config.toml`):
   `cargo update` only picks crates our pinned Rust 1.96 can build.
+- `toktrie_hf_tokenizers` pinned to `=1.7.6` (native build): newer 1.x pulls
+  tokenizers 0.23 without a regex backend and no longer compiles under
+  mistralrs-core 0.8.1.
 - Email channel TLS config uses an explicit aws-lc-rs provider (rustls
   deprecated the process-default builder); MCP stdio transport boxed
   (clippy `large_enum_variant`).
