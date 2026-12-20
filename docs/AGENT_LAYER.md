@@ -413,9 +413,9 @@ Folders above a protected entry (for example `~/.config`, `~/Library/Application
 
 ### Workspace root (opt-in sandbox)
 
-`agent_set_workspace(path)` canonicalizes the path and stores it in a `RwLock`. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed). The tools then open, write, move and delete that canonical path with `O_NOFOLLOW_ANY` and directory-relative calls (`agent/safe_io.rs`), so a symlink swapped into the path after the check is refused instead of followed.
+`agent_set_workspace(path)` canonicalizes the path and stores it in `agent/workspace.rs`, behind the same lock as the runs that hold it. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed). The tools then open, write, move and delete that canonical path with `O_NOFOLLOW_ANY` and directory-relative calls (`agent/safe_io.rs`), so a symlink swapped into the path after the check is refused instead of followed.
 
-When unset, the workspace is the home folder (still subject to the protected list and OS permissions). While the workspace is the whole home folder (unset, home, or a folder above it), the file tools, search, folder watches and folder ingest also leave out the home settings area: every hidden entry directly in home (`~/.something`) and `~/Library` (except iCloud Drive and `~/Library/CloudStorage`). Choosing a folder there as the workspace makes it usable.
+When unset, file access is limited to your home folder (still subject to the protected list and OS permissions). While the workspace is the whole home folder (unset, home, or a folder above it), the file tools, search, folder watches and folder ingest also leave out the home settings area: every hidden entry directly in home (`~/.something`) and `~/Library` (except iCloud Drive and `~/Library/CloudStorage`). Choosing a folder there as the workspace makes it usable. If the chosen folder is unavailable, for example an unplugged drive, file and shell tools are refused until it returns or another folder is chosen; the app does not fall back to your home folder.
 
 ### OS sandbox on shell/code (Seatbelt, default-on)
 
@@ -507,13 +507,53 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Workflow approval — per-card `unattended` flag** is the only knob. The
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
-  to: if `card.unattended === true` the card blanket-approves its own tool
-  calls (relying on the Rust write-layer + shell-risk classifier as the
-  authoritative gates), otherwise dangerous calls follow the same agent-loop
-  confirm path as chat. Scheduled (unattended-trigger) runs additionally
-  apply the curated never-auto deny list — `run_shell`, `applescript_run`,
-  `delete_path`, `kill_process`, `agent_undo`, `http_request`,
-  `spawn_subagent`, MCP-routed tools — refused with no UI prompt at all.
+  to: if `card.unattended === true` the card approves its own tool calls,
+  except `IRREVERSIBLE_TOOLS` (relying on the Rust write-layer + shell-risk
+  classifier as the authoritative gates); otherwise every call that needs
+  approval is denied, because a Flow has no one to ask. Scheduled runs use the
+  same rule. A card's `verifyCmd` must be one line of visible text (no line
+  breaks, control, format, private-use, unassigned, default-ignorable or
+  blank-looking characters, and no accent marks without a letter under them);
+  `create_flow`, the editor (a single-line field) and the runner refuse other
+  text, and an imported card with such a command cannot be armed until it is
+  edited. It then goes through the same disabled-tool check, risk class,
+  project policy, approval and audit row as `run_shell`, and runs exactly as
+  the Arm banner shows it. A command that is refused or cannot start fails the
+  card (a dry run excepted), so no score is reported without it.
+- **One start check for every Flow entry point** (`workflow/review.ts`): Run,
+  run one card, run from here, Test, the scheduler and `runWorkflow` itself
+  refuse a card with `needsReview`, and no model is preloaded before that check
+  passes. `runWorkflow` holds a run lease (`agent_run_begin`) for the whole
+  chain, uses the folder the lease names, loads the project policy and the
+  user's disabled tools and MCP servers once, and refuses a card whose
+  `armedWorkspace` names another folder (scheduled runs also refuse one with
+  none). Every card is pinned to that folder (`workspacePinned`) and stops
+  instead of following a change. Leases are per window, page load and run: a
+  reload drops only the earlier page's runs, a remount drops none, and the run
+  provider stops its flow when it unmounts. A router route only narrows its
+  card's tools.
+- **Flow egress**: every card runs with `egressPolicy` `{mode: "deny",
+  allowedHosts: <hosts named in its prompt>}` unless the user ticked **Let it
+  send requests to any site** for it (`egressAck`, then `"allow"`). The agent
+  loop applies the rule once the run holds local, private or untrusted content.
+  Shell commands (`run_shell`, `verifyCmd`) and MCP servers reach the network
+  on their own and the site limit does not cover them, so an auto-approved
+  card that has them runs only with `egressAck` set: the banner and card
+  editor ask for it, a manual run asks before it starts, and `assertMayStart`
+  and `runWorkflow` refuse a run (scheduled runs with a notification) without
+  it.
+- **Text between cards is data**: the handoff, sub-run hand-offs, the values
+  `workflow_get`, `workflow_keys` and `workflow_get_prior_run` return, and the
+  skill descriptions and steps from `workflow_list_skills` and
+  `workflow_get_skill` are wrapped in `<untrusted-data>`; numbers and booleans
+  pass as they are. Fence tags inside the text are removed until none is left,
+  so nested or split tags cannot close the fence.
+- **Workspace states**: no folder chosen = home folder; chosen and reachable =
+  that folder; chosen but unavailable at startup = file and shell tools are
+  refused (no fallback to home) until the folder returns or another is chosen.
+  When it returns on its own, `workspace-changed` is broadcast like any other
+  change. The Flows view shows the unavailable folder by name, records no
+  approval for it, and starts no run until it is back.
 - **Replayed workflow skills obey the card's limits.** A saved workflow
   *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
   with the run's permissions, so a step the card could not call directly

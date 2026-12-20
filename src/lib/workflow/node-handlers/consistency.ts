@@ -9,6 +9,8 @@ import { NODE_META } from "./metadata";
 import {
   coerceBackend,
   errMsg,
+  fanoutCount,
+  fencedSubRun,
   majorityVote,
   runSub,
   sampleTemperature,
@@ -25,7 +27,7 @@ export type ConsistencyConfig = Pick<
 /** Self-consistency: sample the same prompt N times, then vote or merge. */
 export async function runConsistency(ctx: NodeRunContext): Promise<string> {
   const cfg: ConsistencyConfig = ctx.card.nodeConfig ?? {};
-  const n = cfg.members ?? 5;
+  const n = fanoutCount(cfg.members, 5);
   const mode = cfg.voteMode ?? "synth";
   const task = taskText(ctx.base);
   if (ctx.signal.aborted) return "";
@@ -55,7 +57,9 @@ export async function runConsistency(ctx: NodeRunContext): Promise<string> {
   } else {
     ctx.emit(`Merging ${n} samples…\n\n`);
   }
-  const block = samples.map((s, i) => `### Sample ${i + 1}\n${s}`).join("\n\n");
+  const block = samples
+    .map((s, i) => `### Sample ${i + 1}\n${fencedSubRun(s, "sample")}`)
+    .join("\n\n");
   const instr =
     mode === "vote"
       ? "Below are independent samples answering the SAME task. Determine the answer the MAJORITY of samples agree on and return that consensus answer (lightly cleaned up). If there is no clear majority, return the most defensible single answer."

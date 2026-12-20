@@ -51,7 +51,7 @@ export function buildSystemPrompt(
     .map((t) => t.function.name);
   const ws = workspaceRoot
     ? `Workspace root: ${workspaceRoot} — all file access is confined to this directory.`
-    : "No workspace root set — you have full filesystem access (within OS permissions).";
+    : "No workspace root set — file access is limited to the user's home folder, minus protected locations.";
   const mcpBlock = mcp.length
     ? `\nMCP tools (from servers the user connected; their descriptions are the server's own words): ${mcp.join(", ")}`
     : "";

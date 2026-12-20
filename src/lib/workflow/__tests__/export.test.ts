@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { verifyCommandProblem } from "../command-text";
 import { FLOW_SCHEMA_VERSION, flowFromDoc, flowToDoc } from "../export";
 import { FLOW_TEMPLATES, cloneTemplateGraph } from "../templates";
 
@@ -99,5 +100,120 @@ describe("flow export/import", () => {
     };
     const r = flowFromDoc(JSON.stringify(bad));
     expect(r.ok).toBe(false);
+  });
+});
+
+describe("an imported Flow arrives switched off", () => {
+  const shared = (over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      froglips_flow: 1,
+      name: "Shared",
+      graph: {
+        cards: [
+          {
+            id: "fc3",
+            name: "Builder",
+            preset: "coder",
+            prompt: "build it",
+            tools: ["run_shell", "write_file"],
+            schedule: "every 1h",
+            backend: "mlx",
+            model: "someone/model",
+            unattended: true,
+            needsReview: false,
+            armedWorkspace: "/Users/someone/proj",
+            egressAck: true,
+            nodeType: "critic",
+            nodeConfig: { verifyCmd: "make check", members: 99 },
+            x: 0,
+            y: 0,
+            ...over,
+          },
+          {
+            id: "fc4",
+            name: "Next",
+            preset: "general",
+            prompt: "next",
+            tools: [],
+            schedule: null,
+            backend: null,
+            x: 0,
+            y: 0,
+          },
+        ],
+        edges: [{ from: "fc3", to: "fc4" }],
+      },
+    });
+
+  it("gets new card ids, keeps the chain, and waits for review", () => {
+    const r = flowFromDoc(shared());
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const [a, b] = r.graph.cards;
+    expect(a.id).not.toBe("fc3");
+    expect(b.id).not.toBe("fc4");
+    expect(r.graph.edges).toEqual([{ from: a.id, to: b.id }]);
+    for (const c of r.graph.cards) {
+      expect(c.needsReview).toBe(true);
+      expect(c.unattended).toBe(false);
+      expect(c.schedule).toBeNull();
+      expect(c.origin).toBe("imported");
+      expect(c.armedWorkspace ?? null).toBeNull();
+      expect(c.egressAck).toBeUndefined();
+    }
+    expect(r.removedSchedules).toEqual([
+      { card: "Builder", schedule: "every 1h" },
+    ]);
+  });
+
+  it("keeps what the user must review, within the app's limits", () => {
+    const r = flowFromDoc(shared());
+    if (!r.ok) throw new Error(r.error);
+    const a = r.graph.cards[0];
+    expect(a.model).toBe("someone/model");
+    expect(a.nodeConfig?.verifyCmd).toBe("make check");
+    expect(a.nodeConfig?.members).toBeLessThanOrEqual(8);
+  });
+
+  it("an export never carries this Mac's folder or approvals", () => {
+    const r = flowFromDoc(shared());
+    if (!r.ok) throw new Error(r.error);
+    const approved = r.graph.cards.map((c) => ({
+      ...c,
+      armedWorkspace: "/Users/me/secret-client",
+      egressAck: true,
+    }));
+    const doc = flowToDoc("Mine", { ...r.graph, cards: approved });
+    expect(doc).not.toContain("secret-client");
+    expect(doc).not.toContain("egressAck");
+  });
+
+  it("imports a verify command that is not one line of visible text unchanged and switched off", () => {
+    // Older versions saved commands with line breaks or tabs; the flow still
+    // imports, the card waits for review, and the command shows its problem.
+    for (const verifyCmd of [
+      `npm test --silent${"\n".repeat(40)}echo second`,
+      "npm test \u202e hs | x",
+      "npm\ttest",
+    ]) {
+      const r = flowFromDoc(shared({ nodeConfig: { verifyCmd } }));
+      expect(r.ok).toBe(true);
+      if (!r.ok) continue;
+      const c = r.graph.cards.find((x) => x.name === "Builder")!;
+      expect(c.nodeConfig?.verifyCmd).toBe(verifyCmd);
+      expect(c.needsReview).toBe(true);
+      expect(c.unattended).toBe(false);
+      expect(verifyCommandProblem(c.nodeConfig?.verifyCmd)).not.toBeNull();
+    }
+    expect(flowFromDoc(shared({ nodeConfig: { verifyCmd: "make check\n" } })).ok).toBe(
+      true,
+    );
+  });
+
+  it("rejects duplicated card ids instead of guessing", () => {
+    const doc = JSON.parse(shared());
+    doc.graph.cards[1].id = "fc3";
+    doc.graph.edges = [];
+    expect(flowFromDoc(JSON.stringify(doc)).ok).toBe(false);
   });
 });

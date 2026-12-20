@@ -6,10 +6,17 @@
  */
 
 import type { WorkflowNodeConfig } from "../../../types";
-import { api } from "../../tauri-api";
+import { cardVerifyCommand } from "../capabilities";
 import { NODE_META } from "./metadata";
-import { coerceBackend, errMsg, parseScore, runSub, taskText } from "./shared";
+import {
+  coerceBackend,
+  fencedSubRun,
+  parseScore,
+  runSub,
+  taskText,
+} from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
+import { runVerifyCommand, type VerifyOutcome } from "./verify";
 
 /** Compile-time structural view of the config fields this handler reads. */
 export type CriticConfig = Pick<
@@ -22,75 +29,6 @@ export type CriticConfig = Pick<
   | "criticSystemPrompt"
   | "verifyCmd"
 >;
-
-/** Tail of the verify command's combined stdout+stderr fed to the critic. */
-const VERIFY_OUTPUT_TAIL = 2000;
-/** Wall-clock budget (seconds) for a verify command — builds/test suites
- *  routinely outlive the 30s shell default. Rust clamps to [1, 600]. */
-const VERIFY_TIMEOUT_SECS = 300;
-
-interface VerifyOutcome {
-  /** Process exit code; null when the command could not be executed at all. */
-  exitCode: number | null;
-  /** Last ~{@link VERIFY_OUTPUT_TAIL} chars of combined stdout+stderr. */
-  tail: string;
-}
-
-/**
- * Execution-grounded verification for the critic node: run `verifyCmd`
- * through the SAME confined shell path the agent `run_shell` tool uses
- * (`agent_run_shell` — Rust-side cwd confinement, risk classification and
- * audit all apply). The command is USER-authored card config typed into the
- * CardForm — not model output — so it carries the same trust as the user
- * running it in a terminal and does not pass the per-card confirmation gate.
- * Execution failures (IPC error, daemon gone) fold into the outcome instead
- * of failing the card: the critic still gets a signal to score against.
- */
-async function runVerifyCmd(
-  ctx: NodeRunContext,
-  cmd: string,
-): Promise<VerifyOutcome> {
-  ctx.emit(`Running verification: ${cmd}\n`);
-  // Audit A14: wire the run's abort signal to shell cancellation. The verify
-  // command runs up to VERIFY_TIMEOUT_SECS (300s); without this a user Stop or
-  // the budget node's maxMs timer leaves it running and the critic/cascade loop
-  // blocked on it. Cancel the exact op id on abort.
-  const opId = `wf-verify-${crypto.randomUUID()}`;
-  const onAbort = () => {
-    void api.agentCancelShell(opId).catch(() => undefined);
-  };
-  ctx.signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    const r = await api.agentRunShell(
-      cmd,
-      {
-        cwd: ctx.base.workspaceRoot ?? undefined,
-        timeout_secs: VERIFY_TIMEOUT_SECS,
-      },
-      opId,
-    );
-    const combined = [r.stdout, r.stderr].filter(Boolean).join("\n");
-    const tail =
-      combined.length > VERIFY_OUTPUT_TAIL
-        ? `…${combined.slice(-VERIFY_OUTPUT_TAIL)}`
-        : combined;
-    ctx.emit(
-      `Verification exit code: ${r.exit_code}${r.timed_out ? " (timed out)" : ""}\n`,
-    );
-    return {
-      exitCode: r.exit_code,
-      tail: r.timed_out ? `${tail}\n[verification timed out]` : tail,
-    };
-  } catch (e) {
-    ctx.emit(`Verification failed to run: ${errMsg(e)}\n`);
-    return {
-      exitCode: null,
-      tail: `[verification command failed to execute: ${errMsg(e)}]`,
-    };
-  } finally {
-    ctx.signal.removeEventListener("abort", onAbort);
-  }
-}
 
 /** Render a verify outcome as the fenced VERIFICATION RESULT block the
  *  critique prompt embeds. Raw command output is DATA — the preamble pins
@@ -128,17 +66,17 @@ export async function runCritic(ctx: NodeRunContext): Promise<string> {
     // EXCEPT the terminal iteration: the loop exits straight after scoring it,
     // so a verify (a real build/test run) on the last pass only feeds a score
     // that's immediately discarded. Skip it — the draft is already final.
+    // The command as the Arm banner showed it.
+    const verifyCmd = cardVerifyCommand(ctx.card);
     const verify =
-      cfg.verifyCmd && !isLastIter
-        ? await runVerifyCmd(ctx, cfg.verifyCmd)
-        : null;
+      verifyCmd && !isLastIter ? await runVerifyCommand(ctx, verifyCmd) : null;
     if (ctx.signal.aborted) break;
     const criticInstr =
       (cfg.criticPrompt ??
         "You are a rigorous critic. Score how well the candidate answer solves the task (0-100), then list specific, actionable flaws to fix. Begin your reply with exactly 'SCORE: <number>'.") +
       (verify ? VERIFY_SCORING_RULES : "");
     const critique = await runSub(ctx, {
-      userContent: `${criticInstr}\n\n## Task\n${task}\n\n## Candidate answer\n${draft}${verify ? verificationBlock(verify) : ""}`,
+      userContent: `${criticInstr}\n\n## Task\n${task}\n\n## Candidate answer\n${fencedSubRun(draft, "draft")}${verify ? verificationBlock(verify) : ""}`,
       model: cfg.criticModel,
       backend: coerceBackend(cfg.criticBackend),
       // The CRITIQUE pass may judge from its own stance: `criticSystemPrompt`
@@ -155,7 +93,7 @@ export async function runCritic(ctx: NodeRunContext): Promise<string> {
     if (isLastIter) break; // out of iterations — keep the best draft
     ctx.emit(`Revising…\n`);
     draft = await runSub(ctx, {
-      userContent: `Revise your answer to fix the critique below. Output ONLY the improved answer.\n\n## Task\n${task}\n\n## Previous answer\n${draft}\n\n## Critique\n${critique}`,
+      userContent: `Revise your answer to fix the critique below. Output ONLY the improved answer.\n\n## Task\n${task}\n\n## Previous answer\n${fencedSubRun(draft, "draft")}\n\n## Critique\n${fencedSubRun(critique, "critique")}`,
       stream: true,
     });
   }

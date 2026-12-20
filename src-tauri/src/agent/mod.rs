@@ -26,16 +26,22 @@ pub mod shell;
 pub mod snapshot;
 pub mod system;
 pub mod web;
+pub mod workspace;
 
 // Re-export the public API surface so existing `agent::foo` call-sites in
 // lib.rs keep working without churn.
 
 pub use fs::{
-    active_run_count, apply_patch, check_workspace_change_allowed, confine_ingest_root, edit_file,
-    file_exists, get_workspace_root, is_protected_read_path, list_dir, multi_edit, read_file,
-    read_files, run_begin, run_end, search_files, set_workspace_root, write_file, write_files,
-    ApplyPatchFileResult, DirEntry, DirListing, EditOp, EditResult, ExistsResult, MultiEditResult,
-    MultiReadEntry, ReadResult, SearchHit, SearchResult, WriteFileSpec,
+    apply_patch, confine_ingest_root, edit_file, file_exists, is_protected_read_path, list_dir,
+    multi_edit, read_file, read_files, search_files, write_file, write_files, ApplyPatchFileResult,
+    DirEntry, DirListing, EditOp, EditResult, ExistsResult, MultiEditResult, MultiReadEntry,
+    ReadResult, SearchHit, SearchResult, WriteFileSpec,
+};
+
+pub use workspace::{
+    change_workspace_root, get_workspace_root, on_restore as on_workspace_restore,
+    release_earlier_page_runs, release_window_runs, restore_workspace_root, run_begin, run_end,
+    workspace_status, RunLease, WorkspaceStatus,
 };
 
 pub use shell::{cancel_shell, classify_shell_risk, run_code, run_shell, ShellOpts, ShellResult};

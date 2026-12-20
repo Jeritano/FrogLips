@@ -44,6 +44,7 @@ import {
 } from "./components/CommandPalette";
 import { FirstRunTour, startFirstRunTour } from "./components/FirstRunTour";
 import { api } from "./lib/tauri-api";
+import { releaseEarlierPageRuns } from "./lib/run-lease";
 import { applyAllAppearance } from "./lib/appearance";
 import { applyBubbleColor } from "./lib/bubble-color";
 import { configureMemory } from "./lib/memory-client";
@@ -67,6 +68,7 @@ import { EmptyState } from "./components/EmptyState";
 import { Toast } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorBar } from "./components/ErrorBar";
+import { useWorkspaceRoot } from "./hooks/useWorkspaceRoot";
 import { LiveRegion } from "./components/LiveRegion";
 import {
   WorkflowRunProvider,
@@ -316,7 +318,8 @@ function App() {
   // injected into `useConversations` rather than living inside it.
   const [current, setCurrent] = useState<Conversation | null>(null);
   const [memoryTick, setMemoryTick] = useState(0);
-  const [panelWorkspace, setPanelWorkspace] = useState<string | null>(null);
+  // Lets MemoryPanel bind new project-scoped memories to the open folder.
+  const panelWorkspace = useWorkspaceRoot() ?? null;
   const [err, setErr] = useState<string | null>(null);
   // Conversation-list subsystem: list load/search/filter/forest, inline
   // rename + tag editing, pin toggle, and the soft-delete-with-undo machinery.
@@ -693,41 +696,10 @@ function App() {
     };
   }, []);
 
-  // Recovery hook (review 2026-06): drain a leaked active-run counter from a
-  // previous page lifetime (a renderer reload / crash that skipped agent_run_end
-  // would otherwise pin ACTIVE_RUN_ROOT and reject every divergent
-  // agent_set_workspace until restart). Main window only — calling it from the
-  // quick/detached windows could drain a run still in flight here.
-  useEffect(() => {
-    void api.agentRunReset().catch(() => {
-      /* best-effort; the guard degrades gracefully if absent */
-    });
-  }, []);
-
-  // Track the agent workspace root so MemoryPanel can bind newly-created
-  // project-scoped memories without re-asking the user. Refetched on every
-  // memoryTick (covers workspace changes from inside ChatWindow) and on
-  // conversation switch (cheap; just reads in-memory state on the Rust side).
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .agentGetWorkspace()
-      .then((p) => {
-        if (!cancelled) setPanelWorkspace(p ?? null);
-      })
-      .catch((err) =>
-        logDiag({
-          level: "warn",
-          source: "app",
-          message:
-            "agentGetWorkspace failed — MemoryPanel will fall back to global scope",
-          detail: err,
-        }),
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, [memoryTick, current?.id]);
+  // A reload or crash of this page leaves its runs registered, which would keep
+  // the workspace locked until restart. Only earlier loads of this window lose
+  // theirs; runs this page started survive a remount.
+  useEffect(releaseEarlierPageRuns, []);
 
   // Global keyboard shortcuts: Cmd+N new chat, Cmd+L library, Cmd+K model picker focus
   useEffect(() => {

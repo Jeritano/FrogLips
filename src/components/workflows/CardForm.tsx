@@ -11,7 +11,14 @@ import { WORKFLOW_CARD_COLORS, WORKFLOW_NODE_TYPES } from "../../types";
 import { loadAllPresets } from "../../lib/agent-presets";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { generateAgentName } from "../../lib/agent-name";
-import { api } from "../../lib/tauri-api";
+import { api, type WorkspaceStatus } from "../../lib/tauri-api";
+import {
+  hasLineBreak,
+  oneLineVerifyCommand,
+  verifyCommandProblem,
+  visibleCommandText,
+} from "../../lib/workflow/command-text";
+import { approvedHere, CardApprovals, ReviewBanner } from "./CardSafety";
 import {
   applyMasterToggle,
   defaultCollapsed,
@@ -30,8 +37,14 @@ export interface FormOrigin {
   h: number;
 }
 
+const NO_CARDS: readonly WorkflowCard[] = [];
+
 interface Props {
   card: WorkflowCard;
+  /** Cards that run before this one. Their output can carry local data here. */
+  upstream?: readonly WorkflowCard[];
+  /** The live agent workspace; undefined = not known yet. */
+  workspace?: WorkspaceStatus;
   origin: FormOrigin | null;
   /**
    * True when the form is creating a brand-new card. On save the card
@@ -468,6 +481,8 @@ function decodeSchedule(schedule: string | null): {
  */
 export function CardForm({
   card,
+  upstream = NO_CARDS,
+  workspace,
   origin,
   isNew,
   onSave,
@@ -550,6 +565,12 @@ export function CardForm({
   }, []);
 
   const schedErr = scheduleError(draft.schedule ?? "");
+  // Only a critic runs its verify command; it must be one line of visible text.
+  const cmdErr =
+    draft.nodeType === "critic"
+      ? verifyCommandProblem(draft.nodeConfig?.verifyCmd?.trim())
+      : null;
+  const saveErr = schedErr ?? cmdErr;
   // Soft, non-blocking notice for a past one-shot `at` datetime — surfaced as a
   // hint, not the `wf-field-error` (which gates Save). A past one-shot just
   // fires once on the next scheduler tick.
@@ -587,10 +608,24 @@ export function CardForm({
   // identities lets their `memo` wrappers skip re-render on unrelated keystrokes
   // (typing in another field no longer repaints either block).
   const setTools = useCallback((next: string[]) => set("tools", next), [set]);
+  // Setting a schedule, like turning on auto-approve, approves the card for the
+  // folder that is open now.
   const setSchedule = useCallback(
-    (s: string | null) => set("schedule", s),
-    [set],
+    (s: string | null) =>
+      setDraft((d) => {
+        if ((d.schedule ?? null) === s) return d;
+        const next = { ...d, schedule: s };
+        return s ? approvedHere(next, workspace) : next;
+      }),
+    [workspace],
   );
+  const setUnattended = (on: boolean) =>
+    setDraft((d) => {
+      const next = { ...d, unattended: on };
+      return on ? approvedHere(next, workspace) : next;
+    });
+  const patchDraft = (patch: Partial<WorkflowCard>) =>
+    setDraft((d) => ({ ...d, ...patch }));
 
   // Animate the card out, then run the callback once the transition ends.
   // `mode` "fly" returns it to the origin rect; "fade" dissolves it in place.
@@ -618,7 +653,7 @@ export function CardForm({
   }
 
   function handleSave() {
-    if (schedErr != null) return;
+    if (saveErr != null) return;
     // New card materializes on the canvas: fade out in place so the motion
     // never implies the card went back into the deck.
     exit(() => onSave(draft), isNew ? "fade" : "fly");
@@ -678,9 +713,11 @@ export function CardForm({
           <div className="wf-form-body">
             {draft.needsReview === true && (
               <ReviewBanner
-                tools={draft.tools}
-                nodeType={draft.nodeType}
-                onArm={() => set("needsReview", false)}
+                card={draft}
+                presets={presets}
+                upstream={upstream}
+                workspace={workspace}
+                onChange={patchDraft}
               />
             )}
             <label className="wf-field">
@@ -903,19 +940,36 @@ export function CardForm({
               warning={schedWarn}
               onChange={setSchedule}
             />
+            {draft.schedule && draft.unattended === true && (
+              <p className="wf-field-hint wf-sched-warn">
+                Scheduled with auto-approve: when it fires, this card runs its
+                tools without you, shell commands and MCP tools included.
+              </p>
+            )}
             <label className="wf-field wf-field-check">
               <input
                 type="checkbox"
                 checked={draft.unattended === true}
-                onChange={(e) => set("unattended", e.target.checked)}
+                onChange={(e) => setUnattended(e.target.checked)}
               />
               <span>Auto-approve this agent's tool calls.</span>
             </label>
             <p className="wf-field-hint" style={{ marginTop: "-4px" }}>
-              When checked, this agent runs every tool call it issues without
-              prompting. Applies to manual and scheduled runs. Leave unchecked
-              if you want to review each tool call before it executes.
+              When checked, this agent runs its tool calls without asking, in
+              manual and scheduled runs, inside the folder you approve it for.
+              Irreversible actions such as deleting files stay blocked.
+              Unchecked: tools that need approval are refused, because a Flow
+              never stops to ask.
             </p>
+            {draft.needsReview !== true && (
+              <CardApprovals
+                card={draft}
+                presets={presets}
+                upstream={upstream}
+                workspace={workspace}
+                onChange={patchDraft}
+              />
+            )}
             {/* Phase 1.3 — per-card model params. Three optional inputs;
                 blank = backend default. Kept in a single row so the form
                 doesn't sprawl. */}
@@ -1073,6 +1127,7 @@ export function CardForm({
               <summary className="wf-collapse-summary">
                 <span>Advanced (halt gate · budget)</span>
                 {(draft.nodeConfig?.haltWhen != null ||
+                  draft.nodeConfig?.confirmBeforeNext != null ||
                   draft.nodeConfig?.maxTokens != null ||
                   draft.nodeConfig?.maxMs != null) && (
                   <span
@@ -1134,6 +1189,23 @@ export function CardForm({
                   shared scratchpad entry at the key equals the value (cards
                   write entries via the workflow_set tool). Blank key = never
                   halt.
+                </small>
+                <label>
+                  <span>Ask me before the next card</span>
+                  <input
+                    placeholder="a yes/no question, e.g. Do you own this system?"
+                    maxLength={500}
+                    data-testid="wf-confirm-question"
+                    value={draft.nodeConfig?.confirmBeforeNext ?? ""}
+                    onChange={(e) =>
+                      patchCfg({ confirmBeforeNext: e.target.value || null })
+                    }
+                  />
+                </label>
+                <small className="wf-field-hint">
+                  Froglips asks you this itself after the card finishes. Only Yes
+                  continues; No, closing the question, or 10 minutes without an
+                  answer stops the flow. Blank = do not ask.
                 </small>
                 {draft.nodeType !== "budget" && (
                   <>
@@ -1231,8 +1303,8 @@ export function CardForm({
               type="button"
               className="wf-btn wf-btn-primary"
               onClick={handleSave}
-              disabled={schedErr != null}
-              title={schedErr ?? "Save card"}
+              disabled={saveErr != null}
+              title={saveErr ?? "Save card"}
             >
               Save
             </button>
@@ -1644,58 +1716,141 @@ const SchedulePicker = memo(function SchedulePicker({
   );
 });
 
-/* ── needsReview "Arm" banner ─────────────────────────────────────────────
- * A prominent warning shown ONLY while `draft.needsReview === true` — i.e. a
- * card the chat model authored with elevated capabilities. It lists the tools
- * the card was granted (and its nodeType when non-agent) so the human can see
- * what they're approving, and an "Arm this card" button that flips
- * `needsReview` to false. The runner + scheduler REFUSE to run the card until
- * this clears; saving alone never clears it (only the explicit button does),
- * so the gate can't be bypassed by hitting Save.
- */
-function ReviewBanner({
-  tools,
-  nodeType,
-  onArm,
+/** A one-line replacement for `command`, shown in full before it is used. */
+function OneLineOffer({
+  command,
+  onUse,
+  onDismiss,
 }: {
-  tools: string[];
-  nodeType?: WorkflowNodeType;
-  onArm: () => void;
+  command: string | null;
+  onUse: (cmd: string) => void;
+  onDismiss?: () => void;
 }) {
-  const nonAgent = nodeType && nodeType !== "agent" ? nodeType : null;
-  const nodeLabel = nonAgent
-    ? (WORKFLOW_NODE_TYPES.find((nt) => nt.value === nonAgent)?.label ??
-      nonAgent)
-    : null;
   return (
-    <div className="wf-review-banner" role="alert">
-      <p className="wf-review-banner-title">
-        ⚠ This card was authored by the assistant with elevated tools and needs
-        review.
-      </p>
-      {nodeLabel && (
-        <p className="wf-review-banner-line">
-          Node type: <strong>{nodeLabel}</strong>
-        </p>
+    <p className="wf-field-hint" data-testid="wf-verify-cmd-offer">
+      {command ? (
+        <>
+          As one line: <code>{command}</code>{" "}
+          <button
+            type="button"
+            className="wf-btn"
+            data-testid="wf-verify-cmd-use"
+            onClick={() => onUse(command)}
+          >
+            Use this
+          </button>
+        </>
+      ) : (
+        "These lines cannot be joined safely. Enter one command, or put the steps in a script and run that."
       )}
-      <p className="wf-review-banner-line">
-        Tools granted:
-        {tools.length === 0 ? (
-          <span className="wf-review-banner-none"> role default (none)</span>
-        ) : (
-          <span className="wf-review-banner-tools">
-            {tools.map((t) => (
-              <code key={t} className="wf-review-banner-tool">
-                {t}
-              </code>
-            ))}
-          </span>
-        )}
+      {onDismiss && (
+        <>
+          {" "}
+          <button type="button" className="wf-btn" onClick={onDismiss}>
+            Cancel
+          </button>
+        </>
+      )}
+    </p>
+  );
+}
+
+/** Why the verify command cannot be saved, with every hidden character shown. */
+function VerifyCommandError({
+  command,
+  onFix,
+}: {
+  command?: string | null;
+  onFix: (cmd: string) => void;
+}) {
+  const trimmed = command?.trim();
+  const problem = verifyCommandProblem(trimmed);
+  if (!trimmed || !problem) return null;
+  return (
+    <>
+      <p className="wf-field-error" data-testid="wf-verify-cmd-error">
+        {problem} As written: <code>{visibleCommandText(trimmed)}</code>
       </p>
-      <button type="button" className="wf-btn wf-review-arm" onClick={onArm}>
-        Arm this card
-      </button>
-    </div>
+      <OneLineOffer command={oneLineVerifyCommand(trimmed)} onUse={onFix} />
+    </>
+  );
+}
+
+/**
+ * A single-line verify command field: pasted lines are joined only once the
+ * user accepts the result, and a saved multi-line command stays read-only.
+ */
+function VerifyCommandField({
+  value,
+  onChange,
+}: {
+  value: string | null | undefined;
+  onChange: (cmd: string | null) => void;
+}) {
+  const current = value ?? "";
+  const [pasted, setPasted] = useState<{ result: string | null } | null>(null);
+  const locked = hasLineBreak(current.trim());
+  return (
+    <>
+      <label>
+        <span>Verify command (optional)</span>
+        <input
+          type="text"
+          data-testid="wf-verify-cmd"
+          placeholder="e.g. npm test --silent"
+          value={current}
+          readOnly={locked}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.preventDefault();
+          }}
+          onPaste={(e) => {
+            const text = e.clipboardData.getData("text");
+            if (!hasLineBreak(text.trim())) return;
+            e.preventDefault();
+            const el = e.currentTarget;
+            const start = el.selectionStart ?? current.length;
+            const end = el.selectionEnd ?? start;
+            const line = oneLineVerifyCommand(text);
+            setPasted({
+              result:
+                line == null
+                  ? null
+                  : `${current.slice(0, start)}${line}${current.slice(end)}`,
+            });
+          }}
+          onChange={(e) => {
+            setPasted(null);
+            onChange(e.target.value || null);
+          }}
+        />
+      </label>
+      {pasted && (
+        <>
+          <p className="wf-field-hint">
+            The pasted text has more than one line. A verify command is one line.
+          </p>
+          <OneLineOffer
+            command={pasted.result}
+            onUse={(cmd) => {
+              setPasted(null);
+              onChange(cmd);
+            }}
+            onDismiss={() => setPasted(null)}
+          />
+        </>
+      )}
+      <VerifyCommandError command={value} onFix={(cmd) => onChange(cmd)} />
+      {locked && (
+        <button
+          type="button"
+          className="wf-btn"
+          data-testid="wf-verify-cmd-clear"
+          onClick={() => onChange(null)}
+        >
+          Clear the command
+        </button>
+      )}
+    </>
   );
 }
 
@@ -1853,21 +2008,19 @@ function NodeConfigEditor({
               }
             />
           </label>
-          <label>
-            <span>Verify command (optional)</span>
-            <input
-              placeholder="e.g. npm test --silent"
-              value={config.verifyCmd ?? ""}
-              onChange={(e) => patch({ verifyCmd: e.target.value || null })}
-            />
-          </label>
+          <VerifyCommandField
+            value={config.verifyCmd}
+            onChange={(verifyCmd) => patch({ verifyCmd })}
+          />
           <small
             className="wf-field-hint"
             style={{ color: "var(--danger, #d33)" }}
           >
             Runs as a REAL shell command on your machine before every critique
-            pass — exit code + output ground the critic's score. Only set
-            commands you would run yourself in a terminal.
+            pass — exit code + output ground the critic's score. Needs
+            auto-approve, like the run_shell tool; if the command cannot run,
+            the card fails. Only set commands you would run yourself in a
+            terminal.
           </small>
         </>
       )}
@@ -2331,8 +2484,10 @@ const ToolPicker = memo(function ToolPicker({
         })}
       </div>
       <p className="wf-field-hint">
-        No tools selected = role default tools. Click a category checkbox to
-        toggle every tool in that group at once.
+        No tools selected = the role&apos;s own tools. A role without a tool
+        list, such as General, gets every tool, including shell, the web and
+        connected MCP servers. Click a category checkbox to toggle every tool in
+        that group at once.
       </p>
     </div>
   );

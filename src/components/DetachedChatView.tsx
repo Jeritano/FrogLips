@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/tauri-api";
+import { releaseEarlierPageRuns } from "../lib/run-lease";
 import { configureMemory } from "../lib/memory-client";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
 import { ChatWindow } from "./ChatWindow";
-import { ErrorBar } from "./ErrorBar";
 import { AskUserHost } from "./AskUserHost";
+import { ErrorBar } from "./ErrorBar";
 
 /**
  * Single-conversation view for detached windows.
@@ -27,6 +28,10 @@ export function DetachedChatView({ conversationId }: Props) {
   const [loadError, setLoadError] = useState<string | null>(null);
   // Bumped to re-run the initial fetch (e.g. after a transient load failure).
   const [retryTick, setRetryTick] = useState(0);
+
+  // A reload or crash of this window leaves its runs registered, which would
+  // keep the workspace locked. Drop only those of earlier loads of this window.
+  useEffect(releaseEarlierPageRuns, []);
 
   // Initial fetch: pull the conversation row + memory client config + status.
   // Failure here is fatal for this window (we can't show a chat we can't load).

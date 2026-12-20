@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import {
   loadAllPresets,
   getActivePresetId,
@@ -6,6 +6,8 @@ import {
 } from "../lib/agent-presets";
 import type { AgentPreset } from "../lib/agent-presets";
 import { logDiag } from "../lib/diagnostics";
+import { WORKSPACE_CHANGED_EVENT } from "../lib/run-lease";
+import { useTauriEvent } from "./useTauriEvent";
 
 function loadAllowlist(): string[] {
   try {
@@ -71,6 +73,15 @@ export function useAgentSettings(): AgentSettings {
   const [dryRunState, setDryRunState] = useState<boolean>(() => loadDryRun());
   const [approvedShellPrefixes, setApprovedShellPrefixes] = useState<string[]>(
     [],
+  );
+  // Session approvals were given for one project; they end with it.
+  useTauriEvent(
+    WORKSPACE_CHANGED_EVENT,
+    useCallback(() => {
+      setApproveAllShell(false);
+      setApproveAllWrite(false);
+      setApprovedShellPrefixes([]);
+    }, []),
   );
   const [presets, setPresets] = useState<AgentPreset[]>(() => loadAllPresets());
   const [activePresetId, setActivePresetIdState] = useState<string>(() =>

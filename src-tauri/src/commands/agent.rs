@@ -1389,8 +1389,8 @@ pub fn policy_evaluate_write(cwd: String, path: String) -> policy::Decision {
 // the workspace command so it can't drift from the enforcement:
 //
 //   * `path = None` (no workspace set) does NOT mean "full filesystem". The
-//     authoritative gate `agent::fs::within_workspace` falls back to
-//     `default_workspace_root()` = the user's $HOME and confines every read /
+//     authoritative gate `agent::workspace::within_workspace` falls back to
+//     the user's $HOME and confines every read /
 //     write / shell cwd to it (Sec review H2). The protected credential/system
 //     denylist (~/.ssh, ~/.aws, /etc, …) is ALSO enforced inside $HOME. So the
 //     agent's DEFAULT reach is already confined to the home folder; there is no
@@ -1404,37 +1404,39 @@ pub fn policy_evaluate_write(cwd: String, path: String) -> policy::Decision {
 //     default) was corrected to "home folder" in the agent toolbar / settings
 //     panel so the surfaced scope matches what this gate actually enforces.
 
+/// Event broadcast to every window when the workspace root changes. The payload
+/// is the new [`agent::WorkspaceStatus`].
+pub const WORKSPACE_CHANGED_EVENT: &str = "workspace-changed";
+
 #[tauri::command]
-pub fn agent_set_workspace(path: Option<String>) -> Result<Option<String>, String> {
-    // Item 3 (interim): reject a divergent workspace change while an agent run is
-    // in flight. WORKSPACE_ROOT is process-global, so retargeting it mid-run
-    // would silently move a sibling run's sandbox to a different directory.
-    // Route the rejection through the health registry so the item-6 "Degraded"
-    // pill surfaces it, then return the error (the caller's UI shows it too).
-    if let Err(e) = agent::check_workspace_change_allowed(path.as_deref()) {
-        crate::health::set("workspace", crate::health::HealthState::Degraded, &e);
-        return Err(e);
-    }
-    let previous = agent::get_workspace_root();
-    let result = agent::set_workspace_root(path)?;
-    // A successful, allowed change clears any prior workspace degradation.
+pub fn agent_set_workspace(
+    path: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    use tauri::Emitter;
+    // The root is shared by every run in the process, so a change is refused
+    // while a run is using another one. Surface the refusal in the health pill
+    // too, then return it (the caller's UI shows it).
+    let change = match agent::change_workspace_root(path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::health::set("workspace", crate::health::HealthState::Degraded, &e);
+            return Err(e);
+        }
+    };
     crate::health::clear("workspace");
+    if change.changed {
+        // Undo entries belong to the project they were captured in.
+        agent::snapshot::clear();
+        let _ = app.emit(WORKSPACE_CHANGED_EVENT, agent::workspace_status());
+    }
+    // Propagate the save error like every other settings writer: otherwise the
+    // live agent is on the new root while disk still holds the old one.
     let _guard = crate::settings::lock_for_update();
     let mut s = crate::settings::load();
-    s.workspace_root = result.clone();
-    // Code re-review (low/bug): propagate the save error like every other
-    // settings writer (settings_set / setup_complete_set). Discarding it left
-    // the live agent on the new root while disk still held the old one, so the
-    // user's workspace selection silently "forgot itself" on next launch.
+    s.workspace_root = change.root.clone();
     crate::settings::save(&s).map_err(|e| e.to_string())?;
-    drop(_guard);
-    // Code re-review M-1: snapshot stack was documented as workspace-
-    // scoped but `clear()` was never called from here. Switching projects
-    // could otherwise let `agent_undo` later write into the old project.
-    if previous != result {
-        agent::snapshot::clear();
-    }
-    Ok(result)
+    Ok(change.root)
 }
 
 #[tauri::command]
@@ -1442,50 +1444,34 @@ pub fn agent_get_workspace() -> Option<String> {
     agent::get_workspace_root()
 }
 
-/// Item 3: mark an agent run as started. Pins the current workspace root as the
-/// shared root for all concurrent runs so `agent_set_workspace` can reject a
-/// divergent mid-run change. Returns the number of runs now in flight. The
-/// frontend runner brackets each run with begin/end.
+/// Like `agent_get_workspace`, but tells "no folder chosen" apart from "the
+/// chosen folder is unavailable".
 #[tauri::command]
-pub fn agent_run_begin() -> usize {
-    agent::run_begin()
+pub fn agent_workspace_status() -> agent::WorkspaceStatus {
+    agent::workspace_status()
 }
 
-/// Item 3: mark an agent run as finished. When the last run ends the pinned root
-/// is released. Returns the number of runs still in flight.
+/// Mark an agent run as started by page load `page` of the calling window.
+/// Until `agent_run_end` gets the returned token, the workspace root cannot
+/// change. The lease carries the root the run must use.
 #[tauri::command]
-pub fn agent_run_end() -> usize {
-    agent::run_end()
+pub fn agent_run_begin(window: tauri::WebviewWindow, page: String) -> agent::RunLease {
+    agent::run_begin(window.label(), &page)
 }
 
-/// Item 3 (robustness): force the in-flight run count back to zero, releasing the
-/// pinned workspace root.
-///
-/// The begin/end bracket is driven from the renderer (`agentRunBegin` /
-/// `agentRunEnd`). Those counters are process-global and survive a renderer
-/// reload or WKWebView crash, so any path where `run_begin` succeeded but the
-/// matching `run_end` never fired (hard reload, window crash, an exception that
-/// escaped the JS `finally`, an aborted send before the end call) leaks the
-/// count: `ACTIVE_RUNS` stays > 0 and `ACTIVE_RUN_ROOT` stays pinned for the rest
-/// of the process lifetime, making `agent_set_workspace` reject EVERY divergent
-/// root change (and pin the health pill to Degraded) until the app is restarted.
-///
-/// This command gives the renderer a recovery hook: it is safe to call on
-/// renderer startup (no genuine in-flight run can predate the page that is
-/// booting, since runs are bracketed from that same page) to reconcile a leaked
-/// count from the previous page lifetime. It drains the counter via the existing
-/// `run_end` transition so the 1 → 0 step still clears the pinned root, and
-/// returns the number of leaked runs it cleared (0 in the common, balanced case).
+/// End one run. `false` means the token was not (or no longer) active.
 #[tauri::command]
-pub fn agent_run_reset() -> usize {
-    let mut cleared = 0usize;
-    // Drain via run_end so the 1 → 0 transition releases ACTIVE_RUN_ROOT.
-    // Bounded by the live count; saturates at 0 so a concurrent end can't loop us.
-    while agent::active_run_count() > 0 {
-        agent::run_end();
-        cleared += 1;
-    }
-    cleared
+pub fn agent_run_end(token: String) -> bool {
+    agent::run_end(&token)
+}
+
+/// Drop the runs that earlier page loads of the calling window left behind
+/// (reload or webview crash). Runs of `page`, the caller's own page load, and
+/// runs in other windows keep their hold on the workspace. Returns how many
+/// were cleared.
+#[tauri::command]
+pub fn agent_run_reset(window: tauri::WebviewWindow, page: String) -> usize {
+    agent::release_earlier_page_runs(window.label(), &page)
 }
 
 /* ── RAG (project knowledge) ────────────────────────────────────────── */

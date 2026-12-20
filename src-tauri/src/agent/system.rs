@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn is_open_target_allowed_home_and_tmp() {
-        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
         let home = dirs::home_dir().unwrap();
         let in_home = home.join("Documents");
         if in_home.exists() {

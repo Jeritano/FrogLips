@@ -96,6 +96,7 @@ interface Props {
   onDismissWorkspaceErr?: () => void;
   updateMsg: string | null;
   onChooseWorkspace: () => void;
+  onClearWorkspace: () => void;
   onCheckUpdates: () => void;
 }
 
@@ -111,6 +112,7 @@ export function AgentSettingsPanel({
   onDismissWorkspaceErr,
   updateMsg,
   onChooseWorkspace,
+  onClearWorkspace,
   onCheckUpdates,
 }: Props) {
   const [syntaxTheme, setSyntaxThemeState] = useState<SyntaxThemeId>(() =>
@@ -196,7 +198,7 @@ export function AgentSettingsPanel({
       <div className="agent-settings-row">
         <span
           className="agent-settings-label"
-          title="The folder the agent reads and writes in (its file-access root) — not the app or project identity. Set… to change it; clear it to use your home folder."
+          title="The folder the agent reads and writes in (its file-access root) — not the app or project identity. Set… changes it; Use home folder clears it. Changing it also ends the session approvals below."
         >
           Agent workspace:
         </span>
@@ -206,6 +208,11 @@ export function AgentSettingsPanel({
         <button className="agent-settings-btn" onClick={onChooseWorkspace}>
           Set…
         </button>
+        {workspaceRoot && (
+          <button className="agent-settings-btn" onClick={onClearWorkspace}>
+            Use home folder
+          </button>
+        )}
       </div>
       {!workspaceRoot && (
         <div className="agent-settings-row">

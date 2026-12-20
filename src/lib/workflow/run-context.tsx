@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -14,15 +15,21 @@ import {
 // one-time dynamic-import cost (~ms, cached after) is invisible.
 const loadRunner = () => import("./runner");
 import type {
+  ContinueQuestion,
   RunWorkflowOptions,
   WorkflowHooks,
   WorkflowRunResult,
 } from "./runner";
 import type { WorkflowGraph } from "../../types";
 import type { CardRunState } from "../../components/workflows/AgentCardNode";
+import { ContinueDialog } from "../../components/workflows/ContinueDialog";
 import { logDiag } from "../diagnostics";
 import { announce } from "../announce";
-import { api } from "../tauri-api";
+import { assertMayStart, cardsForRun } from "./review";
+import { notifyFlow, reportScheduledRefusal } from "./schedule-notify";
+
+/** An unanswered question counts as No after this long. */
+const QUESTION_TIMEOUT_MS = 600_000;
 
 /**
  * Per-card live state surface for the run panel.
@@ -62,7 +69,9 @@ interface WorkflowRunControlCtx {
   start(args: {
     workflowId: number;
     graph: WorkflowGraph;
-    opts: Omit<RunWorkflowOptions, "signal" | "workflowId">;
+    opts: Omit<RunWorkflowOptions, "signal" | "workflowId" | "askToContinue">;
+    /** Work to do before the first card, such as loading models. Runs only
+     *  after the flow has passed review and the workspace check. */
     preflight?: (signal: AbortSignal) => Promise<void>;
     /**
      * Human-readable workflow name, used only for the scheduled-run
@@ -96,6 +105,8 @@ interface WorkflowRunControlCtx {
    */
   stopCard(cardId: string): void;
   clearSummary(): void;
+  /** Show a card's yes/no question over whatever view is open. */
+  askToContinue(ask: ContinueQuestion): Promise<boolean>;
 }
 
 /**
@@ -162,6 +173,10 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
 
   const clearSummary = useCallback(() => setLastSummary(null), []);
 
+  // Unmounting (Retry after a crash remounts the app without a reload) stops
+  // the run, so no flow keeps going where no Stop button reaches it.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const stop = useCallback(() => {
     abortRef.current?.abort();
     // Don't null abortRef.current synchronously — a second Stop click
@@ -177,6 +192,32 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       abortRef.current?.abort();
     }
   }, []);
+
+  const [question, setQuestion] = useState<
+    (ContinueQuestion & { answer: (yes: boolean) => void }) | null
+  >(null);
+
+  const askToContinue = useCallback(
+    (ask: ContinueQuestion) =>
+      new Promise<boolean>((resolve) => {
+        const answer = (yes: boolean) => {
+          clearTimeout(timer);
+          ask.signal.removeEventListener("abort", onAbort);
+          setQuestion((q) => (q?.answer === answer ? null : q));
+          resolve(yes);
+        };
+        const onAbort = () => answer(false);
+        const timer = setTimeout(() => answer(false), QUESTION_TIMEOUT_MS);
+        ask.signal.addEventListener("abort", onAbort, { once: true });
+        setQuestion({ ...ask, answer });
+        if (ask.signal.aborted) return answer(false);
+        const prov = runProvenanceRef.current;
+        if (prov?.scheduled) {
+          notifyFlow("A scheduled flow needs your answer", prov.name);
+        }
+      }),
+    [],
+  );
 
   const start = useCallback<WorkflowRunCtx["start"]>(
     ({ workflowId, graph, opts, preflight, workflowName }) => {
@@ -215,7 +256,10 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
 
       void (async () => {
         try {
-          if (preflight) await preflight(ac.signal);
+          await assertMayStart(cardsForRun(graph, opts), {
+            scheduled: opts.scheduled === true,
+          });
+          if (!ac.signal.aborted) await preflight?.(ac.signal);
           if (ac.signal.aborted) return;
 
           // Audit M-A2 (2026-05-27): per-card delta coalescing mirrors the
@@ -333,19 +377,17 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
               const prov = runProvenanceRef.current;
               if (prov?.scheduled) {
                 const ok = results.status === "ok";
-                api
-                  .agentShowNotification(
+                if (results.halted) {
+                  notifyFlow(
+                    "Scheduled flow stopped",
+                    `${prov.name} stopped at ${results.halted.cardName}: ${results.halted.key} — ${results.halted.value}`,
+                  );
+                } else {
+                  notifyFlow(
                     ok ? "Scheduled flow finished" : "Scheduled flow failed",
                     `${prov.name} ${ok ? "completed successfully." : "failed — open Flows for details."}`,
-                  )
-                  .catch((e) =>
-                    logDiag({
-                      level: "warn",
-                      source: "workflow-run",
-                      message: "scheduled-run completion notification failed",
-                      detail: e,
-                    }),
                   );
+                }
               }
               runProvenanceRef.current = null;
               runningCardIdRef.current = null;
@@ -365,8 +407,12 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
             ...opts,
             workflowId,
             signal: ac.signal,
+            askToContinue,
           });
         } catch (e) {
+          // Stopped while it was being prepared; nothing ran.
+          if (ac.signal.aborted) return;
+          const why = e instanceof Error ? e.message : String(e);
           logDiag({
             level: "error",
             source: "workflow-run",
@@ -395,29 +441,34 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
             workflowId,
             status: "failed",
             finishedAt: Date.now(),
-            errorBanner: `Workflow run failed: ${e}`,
+            errorBanner: `Workflow run failed: ${why}`,
           });
-          runningIdRef.current = null;
-          abortRef.current = null;
-          setRunningWorkflowId(null);
+          const prov = runProvenanceRef.current;
+          if (prov?.scheduled) {
+            reportScheduledRefusal(workflowId, prov.name, why);
+          }
         } finally {
           // Always release a pending coalesce flush — on the success path the
           // onCardDone handler already cleared it, but a throw before/without
           // that handler (e.g. the needsReview gate, or a preflight reject)
           // would otherwise leak the timer + retain the delta buffer.
           clearCoalesce();
-          // Release run-scoped refs on every exit path (the onWorkflowDone /
-          // catch branches above also clear these; this is the belt-and-
-          // suspenders for any path that reaches neither). A thrown run does
-          // NOT notify — provenance is dropped here without firing.
-          runProvenanceRef.current = null;
-          runningCardIdRef.current = null;
+          // Release the run on every exit path onWorkflowDone did not reach: a
+          // refused or thrown run, or a Stop before the first card. Another run
+          // may have started since, so only clear what is still ours.
+          if (abortRef.current === ac) {
+            runProvenanceRef.current = null;
+            runningCardIdRef.current = null;
+            runningIdRef.current = null;
+            abortRef.current = null;
+            setRunningWorkflowId(null);
+          }
         }
       })();
 
       return true;
     },
-    [updateCard],
+    [updateCard, askToContinue],
   );
 
   // Stable controls — memoized on transitions only, not on cardStates.
@@ -432,8 +483,17 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       stop,
       stopCard,
       clearSummary,
+      askToContinue,
     }),
-    [runningWorkflowId, lastSummary, start, stop, stopCard, clearSummary],
+    [
+      runningWorkflowId,
+      lastSummary,
+      start,
+      stop,
+      stopCard,
+      clearSummary,
+      askToContinue,
+    ],
   );
   // Hot per-card state — updates on every delta. Subscribers should be
   // scoped to the panel that actually renders the per-card chrome.
@@ -444,7 +504,17 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
 
   return (
     <ControlCtx.Provider value={controlValue}>
-      <CardCtx.Provider value={cardValue}>{children}</CardCtx.Provider>
+      <CardCtx.Provider value={cardValue}>
+        {children}
+        {question && (
+          <ContinueDialog
+            cardName={question.cardName}
+            question={question.question}
+            report={question.report}
+            onAnswer={question.answer}
+          />
+        )}
+      </CardCtx.Provider>
     </ControlCtx.Provider>
   );
 }

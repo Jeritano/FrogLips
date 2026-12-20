@@ -215,6 +215,25 @@ describe("buildAdvancedFlow — elevated authoring", () => {
     }
   });
 
+  it("rejects a verify command with hidden lines or characters", () => {
+    for (const verifyCmd of [
+      `npm test${"\n".repeat(30)}echo second`,
+      "npm test\u200b; echo x",
+    ]) {
+      const r = buildAdvancedFlow("F", [
+        {
+          title: "T",
+          role: "general",
+          instructions: "x",
+          nodeType: "critic",
+          verifyCmd,
+        },
+      ]);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.kind).toBe("bad_verify_cmd");
+    }
+  });
+
   it("rejects a forbidden / non-advanced nodeType (router/blackboard/budget)", () => {
     for (const nodeType of ["router", "blackboard", "budget", "bogus"]) {
       const r = buildAdvancedFlow("F", [

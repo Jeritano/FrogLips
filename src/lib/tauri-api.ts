@@ -262,6 +262,19 @@ export interface ModelMetadata {
   source: string;
 }
 
+/** The agent workspace as the native side sees it right now. */
+export interface WorkspaceStatus {
+  /** Canonical root, or null when none was chosen (home folder). */
+  workspace_root: string | null;
+  /** The chosen folder, when it cannot be reached. File access is off then. */
+  unavailable: string | null;
+}
+
+/** One registered agent run and the workspace it must use. */
+export interface RunLease extends WorkspaceStatus {
+  token: string;
+}
+
 export const api = {
   listAllModels: () => invoke<AllModels>("list_all_models"),
   /**
@@ -1121,15 +1134,19 @@ export const api = {
   agentSetWorkspace: (path: string | null) =>
     invoke<string | null>("agent_set_workspace", { path }),
   agentGetWorkspace: () => invoke<string | null>("agent_get_workspace"),
-  /** Item 3: bracket an interactive agent run so a divergent workspace change
-   *  mid-run is rejected. Returns the active-run count. Best-effort — callers
-   *  should `.catch()` and proceed (the guard degrades gracefully if absent). */
-  agentRunBegin: () => invoke<number>("agent_run_begin"),
-  agentRunEnd: () => invoke<number>("agent_run_end"),
-  /** Recovery hook: drain a leaked active-run counter from a previous page
-   *  lifetime (renderer reload / crash). Safe to call once on startup; returns
-   *  the number of leaked runs cleared (0 in the balanced case). */
-  agentRunReset: () => invoke<number>("agent_run_reset"),
+  /** Like `agentGetWorkspace`, but tells "no folder chosen" apart from "the
+   *  chosen folder is unavailable". */
+  agentWorkspaceStatus: () =>
+    invoke<WorkspaceStatus>("agent_workspace_status"),
+  /** Register an agent run for page load `page`. The workspace cannot change
+   *  until the returned token is passed to `agentRunEnd`. Use `withRunLease`
+   *  (run-lease.ts). */
+  agentRunBegin: (page: string) =>
+    invoke<RunLease>("agent_run_begin", { page }),
+  agentRunEnd: (token: string) => invoke<boolean>("agent_run_end", { token }),
+  /** Drop runs that earlier page loads of THIS window left behind (reload /
+   *  crash); runs of `page` are kept. Returns the number cleared. */
+  agentRunReset: (page: string) => invoke<number>("agent_run_reset", { page }),
 
   // Multi-window: detached per-conversation windows
   openConversationWindow: (conversationId: number, title?: string | null) =>

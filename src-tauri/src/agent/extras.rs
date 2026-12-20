@@ -547,12 +547,12 @@ mod tests {
 
     /// A symlink-free workspace for one test; the tools use the global root.
     fn workspace(f: impl FnOnce(&Path)) {
-        let _g = crate::agent::fs::WS_TEST_LOCK.lock();
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
-        crate::agent::fs::set_workspace_root(Some(root.to_string_lossy().into())).unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
         f(&root);
-        crate::agent::fs::set_workspace_root(None).unwrap();
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
     }
 
     fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -636,8 +636,8 @@ mod tests {
 
     #[test]
     fn a_folder_holding_a_protected_location_is_not_removed() {
-        let _g = crate::agent::fs::WS_TEST_LOCK.lock();
-        crate::agent::fs::set_workspace_root(None).unwrap();
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
         let Some(home) = dirs::home_dir() else { return };
         // Only validated: the gate must refuse before anything is touched.
         let err = crate::agent::fs::validate_for_removal(&s(&home)).unwrap_err();

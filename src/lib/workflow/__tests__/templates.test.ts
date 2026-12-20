@@ -216,3 +216,26 @@ describe("gate-works invariant: unattended ⇔ has an action tool", () => {
     expect(cards.some((c) => !hasActionTool(c.tools))).toBe(true);
   });
 });
+
+describe("templates that touch personal data", () => {
+  const all = FLOW_TEMPLATES.flatMap((t) => t.graph.cards);
+
+  it("no card asks for a password", () => {
+    for (const c of all) {
+      expect(c.prompt, c.id).not.toMatch(/provides a password/i);
+    }
+    const checkup = all.find((c) => c.id === "exp3")!;
+    expect(checkup.tools).not.toContain("ask_user");
+    expect(checkup.tools).not.toContain("run_shell");
+    expect(checkup.unattended === true).toBe(false);
+  });
+
+  it("every authorization card asks its own question and fails closed", () => {
+    const gates = all.filter((c) => c.nodeConfig?.haltWhen?.key === "authorized");
+    expect(gates.length).toBeGreaterThan(0);
+    for (const c of gates) {
+      expect(c.nodeConfig?.confirmBeforeNext, c.id).toBeTruthy();
+      expect(c.nodeConfig?.onExceed, c.id).toBe("stop");
+    }
+  });
+});

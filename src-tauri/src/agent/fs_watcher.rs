@@ -515,15 +515,16 @@ mod tests {
         sleep(Duration::from_millis(400)).await;
     }
 
-    #[tokio::test]
-    // The lock only keeps other tests from changing the workspace meanwhile.
+    // Single-threaded test runtime; the lock only keeps other tests from
+    // changing the workspace meanwhile.
     #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn watcher_detects_file_create() {
         // watch_path confines to the process-global workspace: hold the shared
         // lock and make the temp folder the workspace for the run.
-        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
         let tmp = tempdir_in_target("fs_watcher_create");
-        crate::agent::fs::set_workspace_root(Some(tmp.to_string_lossy().into_owned()))
+        crate::agent::workspace::set_root_for_tests(Some(tmp.to_string_lossy().into_owned()))
             .expect("workspace");
         let handle = watch_path(tmp.to_string_lossy().into_owned(), None, None)
             .await
@@ -551,14 +552,14 @@ mod tests {
         );
 
         let _ = stop_watch(handle.watch_id);
-        let _ = crate::agent::fs::set_workspace_root(None);
+        let _ = crate::agent::workspace::set_root_for_tests(None);
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn a_home_wide_watch_reports_nothing_from_settings_folders() {
-        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
-        let _ = crate::agent::fs::set_workspace_root(None);
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let _ = crate::agent::workspace::set_root_for_tests(None);
         let Some(home) = dirs::home_dir() else { return };
         // Path checks only; nothing in the real home is opened.
         assert!(event_visible(&home.join("Documents/a.md"), &home));

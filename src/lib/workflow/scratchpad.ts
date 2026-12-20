@@ -20,6 +20,7 @@
  */
 
 import { logDiag } from "../diagnostics";
+import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 
 export const SCRATCHPAD_MAX_BYTES = 64 * 1024;
 /** Hard cap on key count — prevents a runaway card from filling the pad
@@ -231,6 +232,45 @@ export function getEntry(key: string): {
 export function listKeys(): { ok: boolean; keys?: string[]; kind?: string } {
   if (!active) return { ok: false, kind: "not_in_workflow" };
   return { ok: true, keys: Object.keys(active.data) };
+}
+
+/**
+ * A model wrote what the scratchpad holds, so a card reads it as fenced data,
+ * never as instructions. Numbers, booleans and null carry no text and pass as
+ * they are.
+ */
+export function fenceStoredText(value: unknown, source: string): unknown {
+  if (value == null || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return fenceUntrustedData(text, source);
+}
+
+/** `workflow_get` as a model sees it: the stored value fenced. */
+export function readEntryForModel(key: string): ReturnType<typeof getEntry> {
+  const r = getEntry(key);
+  return r.ok
+    ? { ...r, value: fenceStoredText(r.value, "workflow-scratchpad") as ScratchValue }
+    : r;
+}
+
+/** `workflow_keys` as a model sees it: the key names fenced, one per line. */
+export function listKeysForModel(): {
+  ok: boolean;
+  keys?: string;
+  kind?: string;
+} {
+  const r = listKeys();
+  return r.ok
+    ? {
+        ok: true,
+        keys: fenceUntrustedData(
+          (r.keys ?? []).join("\n"),
+          "workflow-scratchpad-keys",
+        ),
+      }
+    : { ok: false, kind: r.kind };
 }
 
 /** Test-only escape hatch. The endRun path is the supported way to

@@ -2,6 +2,7 @@ import { parseWorkflow } from "../../types";
 import { logDiag } from "../diagnostics";
 import { api } from "../tauri-api";
 import { resolveLinearOrder } from "./graph";
+import { assertCardsReviewed, cardsForRun, FlowBlockedError } from "./review";
 import { runWorkflow } from "./runner";
 import type {
   RunWorkflowOptions,
@@ -63,30 +64,21 @@ export async function handleWorkflowTrigger(
   }
   const workflow = parseWorkflow(raw);
 
-  // needsReview gate (2026-06-12): refuse to auto-run an unreviewed flow. A
-  // scheduled trigger must NEVER execute a card the chat model authored with
-  // elevated capabilities until the user arms it in the editor — the runner
-  // would throw, but a thrown scheduler trigger surfaces as a noisy error.
-  // Instead, silently no-op with a diagnostic: compute the cards this trigger
-  // would execute (the linear order from the triggered card forward) and, if
-  // any still carries `needsReview === true`, emit a warn and return a clean
-  // `ok`/empty result without ever entering the runner. Mirrors the runner's
-  // own gate so the refusal reason matches what the user sees in the editor.
+  // Refuse quietly: a scheduled trigger for a flow that still needs review is a
+  // clean no-op with a diagnostic, not a failed run. The runner applies the same
+  // check again.
   const order = resolveLinearOrder(workflow.graph);
-  const startIdx = order.findIndex((c) => c.id === trigger.card_id);
-  const reachable = startIdx >= 0 ? order.slice(startIdx) : order;
-  const unreviewed = reachable.filter((c) => c.needsReview === true);
-  if (unreviewed.length > 0) {
-    const names = unreviewed.map((c) => `"${c.name}"`).join(", ");
+  try {
+    assertCardsReviewed(
+      cardsForRun(workflow.graph, { startCardId: trigger.card_id }, order),
+    );
+  } catch (e) {
+    if (!(e instanceof FlowBlockedError)) throw e;
     logDiag({
       level: "warn",
       source: "workflow-schedule",
-      message:
-        `Scheduled trigger for workflow ${workflow.id} refused: card ${names} ` +
-        `needs review — open it in the editor and Arm it before it can run.`,
+      message: `Scheduled trigger for workflow ${workflow.id} refused: ${e.message}`,
     });
-    // Clean no-op result: nothing ran, nothing failed. The diagnostic is the
-    // only surfaced signal — the scheduler did not auto-run an unsafe card.
     return { status: "ok", cards: [] };
   }
 
@@ -94,6 +86,7 @@ export async function handleWorkflowTrigger(
     ...runOpts,
     workflowId: workflow.id,
     startCardId: trigger.card_id,
+    scheduled: true,
     // Hand the runner the order we just resolved for the needsReview pre-gate
     // so it doesn't re-resolve the same graph (perf). The runner re-applies
     // the startCardId slice itself — we pass the FULL order, not `reachable`.

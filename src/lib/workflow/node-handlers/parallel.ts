@@ -26,10 +26,13 @@
  * budget wrapper in `nodes.ts` still arms the ceiling around this handler.
  */
 
-import type { WorkflowNodeConfig } from "../../../types";
+import {
+  WORKFLOW_MAX_FANOUT,
+  type WorkflowNodeConfig,
+} from "../../../types";
 import { runWithConcurrency } from "../../agent-loop/runner-helpers";
 import { NODE_META } from "./metadata";
-import { errMsg, runSub, sampleTemperature } from "./shared";
+import { errMsg, fanoutCount, runSub, sampleTemperature } from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
 
 /** Compile-time structural view of the config fields this handler reads. No
@@ -40,9 +43,8 @@ export type ParallelConfig = Pick<
   "members" | "branchPrompts"
 >;
 
-/** Cap on concurrently in-flight branches. The branch COUNT is already clamped
- *  (members 2..8 in normalizeNodeConfig; branchPrompts sliced to 8 there), so
- *  this is a soft ceiling on RAM/KV-cache pressure rather than a correctness
+/** Cap on concurrently in-flight branches. The branch COUNT is clamped to
+ *  WORKFLOW_MAX_FANOUT, so this is a soft ceiling on RAM/KV-cache pressure rather than a correctness
  *  bound — same-model fan-out shares one loaded model, only the KV cache grows
  *  per concurrent request. */
 const MAX_IN_FLIGHT = 4;
@@ -57,11 +59,12 @@ function resolveBranches(cfg: ParallelConfig): {
 }[] {
   const explicit = (cfg.branchPrompts ?? [])
     .map((p) => (typeof p === "string" ? p.trim() : ""))
-    .filter((p) => p.length > 0);
+    .filter((p) => p.length > 0)
+    .slice(0, WORKFLOW_MAX_FANOUT);
   if (explicit.length > 0) {
     return explicit.map((prompt) => ({ prompt }));
   }
-  const n = cfg.members ?? 3;
+  const n = fanoutCount(cfg.members, 3);
   return Array.from({ length: n }, () => ({ prompt: null }));
 }
 

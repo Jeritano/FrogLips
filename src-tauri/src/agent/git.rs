@@ -17,8 +17,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::fs::{
-    err_string, validate_for_read, validate_for_write, workspace_root_clone, ToolError,
-    MAX_SHELL_OUTPUT,
+    chosen_root, err_string, validate_for_read, validate_for_write, ToolError, MAX_SHELL_OUTPUT,
 };
 use super::shell::{capped_output, confined_command, find_program, harden_env, sbpl_quote};
 
@@ -509,11 +508,13 @@ fn resolve_git_cwd(path: Option<String>, for_write: bool) -> Result<PathBuf, Str
                 validate_for_read(&p).map_err(err_string)
             }
         }
-        None => workspace_root_clone().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no path given and no workspace root set",
-            ))
-        }),
+        None => chosen_root()
+            .map_err(|e| err_string(ToolError::invalid(e)))?
+            .ok_or_else(|| {
+                err_string(ToolError::invalid(
+                    "no path given and no workspace root set",
+                ))
+            }),
     }
 }
 
@@ -973,14 +974,14 @@ mod tests {
 
         /// Run async code with this folder as the workspace.
         fn with_tools<T>(&self, f: impl std::future::Future<Output = T>) -> T {
-            let _guard = super::super::fs::WS_TEST_LOCK.lock();
-            super::super::fs::set_workspace_root(Some(self.root.to_string_lossy().into())).unwrap();
+            let _guard = super::super::workspace::WS_TEST_LOCK.lock();
+            super::super::workspace::set_root_for_tests(Some(self.root.to_string_lossy().into())).unwrap();
             let out = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(f);
-            super::super::fs::set_workspace_root(None).unwrap();
+            super::super::workspace::set_root_for_tests(None).unwrap();
             out
         }
 

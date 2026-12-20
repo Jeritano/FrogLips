@@ -37,6 +37,7 @@ import type {
   WorkflowNodeConfig,
   WorkflowNodeType,
 } from "../../types";
+import { verifyCommandProblem } from "./command-text";
 import { NODE_META } from "./node-handlers/metadata";
 
 export const MAX_FLOW_STEPS = 12;
@@ -44,7 +45,7 @@ export const MAX_INSTRUCTIONS = 4000;
 export const MAX_FLOW_NAME = 80;
 export const MAX_STEP_TITLE = 60;
 /** verifyCmd is a shell command line — clamp it so a corrupt/adversarial blob
- *  can't push a runaway string into every critic/cascade pass. */
+ *  can't push a runaway string into every critic pass. */
 export const MAX_VERIFY_CMD = 2000;
 
 const READ_ONLY_LOCAL = [
@@ -342,8 +343,8 @@ export function buildLinearFlow(
  * runtime default (and re-clamped by `normalizeNodeConfig` on every load). The
  * agent node type carries no config (returns null).
  *
- * `verifyCmd` is only meaningful for critic/cascade (the loop runs it before
- * each critique pass); it's ignored for moa/consistency/agent.
+ * `verifyCmd` is only meaningful for critic (the loop runs it before each
+ * critique pass); it's ignored for every other type.
  */
 function buildAdvancedNodeConfig(
   nodeType: WorkflowNodeType,
@@ -352,7 +353,7 @@ function buildAdvancedNodeConfig(
   // Delegate to the node's `buildDefaultConfig` (cycle-free `NODE_META`, the
   // single source of truth) so the built config tracks each handler's intent
   // rather than a duplicated literal here. `verifyCmd` is only honored by
-  // critic/cascade.
+  // critic.
   return NODE_META[nodeType].buildDefaultConfig(verifyCmd);
 }
 
@@ -394,12 +395,20 @@ export function buildAdvancedFlow(
         };
       }
 
-      // verifyCmd: clamp + only meaningful for critic/cascade (a shell command
+      // verifyCmd: clamp + only meaningful for critic (a shell command
       // run before each critique pass). For other node types it's dropped.
       const verifyCmd =
         typeof step.verifyCmd === "string" && step.verifyCmd.trim()
           ? clamp(step.verifyCmd.trim(), MAX_VERIFY_CMD)
           : null;
+      const hidden = verifyCommandProblem(verifyCmd);
+      if (hidden) {
+        return {
+          ok: false,
+          kind: "bad_verify_cmd",
+          message: `step ${index}: ${hidden}`,
+        };
+      }
 
       // tools: an explicit list INTERSECTED with the advanced allowlist.
       // Anything outside (incl. every forbidden tool) is silently dropped. When
@@ -445,6 +454,7 @@ export function buildAdvancedFlow(
         // The gate: every advanced card is saved DISABLED. Only the editor's
         // "Arm" action clears this; the model can never set it false.
         needsReview: true,
+        origin: "assistant",
         placed: true,
         nodeType,
         nodeConfig: buildAdvancedNodeConfig(nodeType, verifyCmd),

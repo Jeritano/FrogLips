@@ -7,9 +7,16 @@
  * both moa and consistency — can't drift.
  */
 
-import type { Message } from "../../../types";
+import { WORKFLOW_MAX_FANOUT, type Message } from "../../../types";
 import type { AgentBackend, AgentRunOptions } from "../../agent-loop/types";
 import { runAgentLoop } from "../../agent-loop";
+import { fenceUntrustedData } from "../../agent-loop/untrusted-fence";
+import {
+  fromRunAllowlist,
+  intersectAllowlists,
+  toRunAllowlist,
+  type Allowlist,
+} from "../capabilities";
 import type { NodeRunContext } from "./types";
 
 export function errMsg(e: unknown): string {
@@ -20,6 +27,20 @@ export function errMsg(e: unknown): string {
 export function taskText(base: AgentRunOptions): string {
   const u = [...base.messages].reverse().find((m) => m.role === "user");
   return u?.content ?? "";
+}
+
+/** Text another sub-run wrote, fenced as data before it enters a new prompt. */
+export function fencedSubRun(text: string, source: string): string {
+  return fenceUntrustedData(text, source);
+}
+
+/** A configured sub-run count, held to what the app supports. */
+export function fanoutCount(
+  configured: number | undefined,
+  fallback: number,
+): number {
+  if (configured == null || !Number.isFinite(configured)) return fallback;
+  return Math.max(1, Math.min(WORKFLOW_MAX_FANOUT, Math.floor(configured)));
 }
 
 /** The leading system messages (handoff envelope etc.) preserved across sub-runs. */
@@ -139,7 +160,9 @@ export interface SubOpts {
   model?: string | null;
   backend?: AgentBackend;
   systemPromptOverride?: string;
-  toolAllowlist?: string[];
+  /** Further limit the card's tools. A sub-run can only ever have fewer tools
+   *  than its card; null/absent = the card's own list. */
+  narrowTo?: Allowlist;
   /** Cap generated tokens for this sub-run (budget node). */
   maxTokens?: number | null;
   /** Override sampling temperature for this sub-run (self-consistency varies it per member). */
@@ -202,7 +225,12 @@ export async function runSub(ctx: NodeRunContext, o: SubOpts): Promise<string> {
     params,
     systemPromptOverride:
       o.systemPromptOverride ?? ctx.base.systemPromptOverride,
-    toolAllowlist: o.toolAllowlist ?? ctx.base.toolAllowlist,
+    toolAllowlist: toRunAllowlist(
+      intersectAllowlists(
+        fromRunAllowlist(ctx.base.toolAllowlist),
+        o.narrowTo ?? null,
+      ),
+    ),
     signal: o.signal ?? ctx.signal,
     onAssistantDelta: o.stream ? (o.onDelta ?? ctx.emit) : () => {},
     onUpdate: () => {},

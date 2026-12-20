@@ -118,19 +118,16 @@ pub fn run() {
 
     ensure_path_for_gui();
 
-    // Restore persisted workspace root, if any. A failure here used to be
-    // swallowed (`let _ = ...`): the app would then silently fall back to the
-    // home-dir default, so file-writing agent/flow cards scattered files under
-    // `~` with no hint that the configured project folder was never applied
-    // (e.g. the directory was deleted/renamed/moved while the app was closed).
-    // Surface it loudly instead — name the path AND the error so the user can
-    // see why their workspace didn't take.
+    // Restore persisted workspace root, if any. When the folder cannot be opened
+    // (deleted, renamed, disk not mounted) it is kept as "unavailable": the agent
+    // gets no filesystem reach until it returns or the user picks another one.
+    // Name the path AND the error so the user can see why.
     let persisted = settings::load();
     // Apply the anonymizing egress proxy (if configured) BEFORE any HTTP client
     // is built, so every outbound request from this launch routes through it.
     net::set_proxy(persisted.web_proxy.clone());
     if let Some(ws) = persisted.workspace_root.clone() {
-        match agent::set_workspace_root(Some(ws.clone())) {
+        match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
                 tracing::info!(
                     target: "diagnostics",
@@ -143,15 +140,15 @@ pub fn run() {
             Err(e) => {
                 tracing::warn!(
                     target: "diagnostics",
-                    "Failed to restore persisted workspace root {ws:?}: {e} — \
-                     falling back to home-dir default; file-writing cards may \
-                     scatter under ~ until a valid project folder is set"
+                    "Persisted workspace root {ws:?} is unavailable: {e} — \
+                     agent file access is off until it returns or another \
+                     folder is chosen"
                 );
                 health::set(
                     "workspace",
                     health::HealthState::Degraded,
                     &format!(
-                        "failed to restore workspace root {ws:?}: {e} — falling back to home-dir default"
+                        "workspace folder {ws:?} is unavailable: {e} — agent file access is off until it returns or another folder is chosen"
                     ),
                 );
             }
@@ -283,6 +280,12 @@ pub fn run() {
         .manage(server_state.clone())
         .manage(native_state.clone())
         .manage(commands::llmpm::LlmpmState::default())
+        .on_window_event(|window, event| {
+            // A closed window can't end its own runs; release them here.
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                agent::release_window_runs(window.label());
+            }
+        })
         .setup({
             let state = server_state.clone();
             let win_geom = persisted.window.clone();
@@ -318,6 +321,15 @@ pub fn run() {
                 // `app-diagnostics` events without threading a handle
                 // through every call site.
                 diagnostics::set_app_handle(app.handle().clone());
+                // A workspace folder that comes back on its own is announced
+                // like any other change, so no window keeps showing it as gone.
+                {
+                    use tauri::Emitter;
+                    let handle = app.handle().clone();
+                    agent::on_workspace_restore(move |status| {
+                        let _ = handle.emit(commands::agent::WORKSPACE_CHANGED_EVENT, status);
+                    });
+                }
 
                 // App-lifetime workflow scheduler: scans workflows every ~30s
                 // and emits `workflow-trigger` for due agent cards. Subscribes
@@ -697,6 +709,7 @@ pub fn run() {
             commands::agent::agent_classify_http,
             commands::agent::agent_set_workspace,
             commands::agent::agent_get_workspace,
+            commands::agent::agent_workspace_status,
             commands::agent::agent_run_begin,
             commands::agent::agent_run_end,
             commands::agent::agent_run_reset,

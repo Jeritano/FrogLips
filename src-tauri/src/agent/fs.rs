@@ -1,12 +1,9 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-// Maturity dim 4 (security defense-in-depth): parking_lot::RwLock has
-// no poisoning. The previous std::sync::RwLock would, on a panic while
-// the write lock was held, leave WORKSPACE_ROOT permanently in an
-// Err-returning state — every future workspace set/get would fail.
-// parking_lot recovers cleanly.
-use parking_lot::RwLock;
+
+use super::workspace::boundary_root;
+pub(super) use super::workspace::{chosen_root, within_workspace};
 
 pub(super) const MAX_READ_BYTES: usize = 65_536;
 pub(super) const MAX_SHELL_OUTPUT: usize = 32_768;
@@ -16,154 +13,6 @@ pub(super) const MAX_LIST_ENTRIES: usize = 500;
 pub(super) const MAX_SEARCH_HITS: usize = 200;
 pub(super) const MAX_SEARCH_FILES_SCANNED: usize = 2000;
 pub(super) const MAX_GREP_LINE_BYTES: usize = 1024;
-
-/* ── Workspace root (optional sandbox) ────────────────────────────────────── */
-
-// CONCURRENCY CONTRACT (item 3): `WORKSPACE_ROOT` is PROCESS-GLOBAL. Every
-// agent filesystem command (read_file/write_file/run_shell/… ~40 commands)
-// resolves user paths against this single shared root. Per-run threading of the
-// root through each command is DEFERRED; until then, all concurrent agent runs
-// (interactive chat + flows + subagents) MUST share ONE workspace root. Changing
-// the root while a run is in flight would silently retarget that run's sandbox
-// to a DIFFERENT directory mid-execution — a sibling run could then read/write
-// the wrong project tree. The active-run guard below rejects such a divergent
-// mid-run change instead of corrupting a sibling sandbox; callers that want a
-// different root must finish (or never start) conflicting runs first.
-//
-// `AgentRunOptions.workspaceRoot` (frontend) carries the SAME global root for
-// observability; it is NOT a per-run override today (see the deferred note).
-static WORKSPACE_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
-
-/// Number of agent runs currently in flight (item 3). Bracketed by
-/// [`run_begin`] / [`run_end`] from the frontend runner. Used only by the
-/// divergent-root guard; never gates execution otherwise.
-static ACTIVE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The workspace root the FIRST in-flight run pinned (item 3). Set when the
-/// active-run count goes 0 → 1, cleared when it returns to 0. A `set_workspace`
-/// to a DIFFERENT root while runs are active is rejected against this.
-static ACTIVE_RUN_ROOT: RwLock<Option<Option<PathBuf>>> = RwLock::new(None);
-
-/// Mark an agent run as started, pinning the current workspace root as the
-/// shared root for the duration of any concurrent runs. The first run (0 → 1)
-/// records the root; later concurrent runs just bump the count. Returns the
-/// number of runs now active.
-pub fn run_begin() -> usize {
-    use std::sync::atomic::Ordering;
-    let prev = ACTIVE_RUNS.fetch_add(1, Ordering::AcqRel);
-    if prev == 0 {
-        *ACTIVE_RUN_ROOT.write() = Some(WORKSPACE_ROOT.read().clone());
-    }
-    prev + 1
-}
-
-/// Mark an agent run as finished. When the last run ends (1 → 0) the pinned root
-/// is cleared so a subsequent `set_workspace` is unrestricted again. Floored at
-/// 0 so an unbalanced `run_end` can't underflow.
-pub fn run_end() -> usize {
-    use std::sync::atomic::Ordering;
-    let prev = ACTIVE_RUNS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            Some(n.saturating_sub(1))
-        })
-        .unwrap_or(0);
-    let now = prev.saturating_sub(1);
-    if now == 0 {
-        *ACTIVE_RUN_ROOT.write() = None;
-    }
-    now
-}
-
-/// Number of agent runs currently in flight.
-pub fn active_run_count() -> usize {
-    ACTIVE_RUNS.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Guard for a workspace-root change (item 3). Returns `Err` with an actionable
-/// message when a run is in flight AND the requested root differs from the root
-/// that in-flight runs pinned — changing it would retarget a sibling run's
-/// sandbox. Returns `Ok(())` when there is no active run, or when the requested
-/// root matches the pinned one (idempotent re-set is always allowed). The
-/// `requested` path is normalized the same way `set_workspace_root` normalizes
-/// so the comparison is apples-to-apples.
-pub fn check_workspace_change_allowed(requested: Option<&str>) -> Result<(), String> {
-    if active_run_count() == 0 {
-        return Ok(());
-    }
-    let pinned = ACTIVE_RUN_ROOT.read().clone();
-    let Some(pinned_root) = pinned else {
-        // No pinned root recorded (race: count > 0 but root not yet set) — be
-        // permissive; the begin path sets it before any tool runs.
-        return Ok(());
-    };
-    let requested_norm = normalize_workspace_arg(requested)?;
-    if requested_norm == pinned_root {
-        return Ok(()); // same root — idempotent, always fine
-    }
-    Err(format!(
-        "cannot change the workspace root while {} agent run(s) are in flight — \
-         the requested root ({}) differs from the root those runs are using ({}). \
-         Concurrent runs share one process-global workspace; finish the in-flight \
-         run(s) first.",
-        active_run_count(),
-        requested_norm
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "(home default)".into()),
-        pinned_root
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "(home default)".into()),
-    ))
-}
-
-/// Normalize a workspace-root argument to the canonical `Option<PathBuf>` the
-/// store keeps — shared by `set_workspace_root` and the guard so both compare
-/// the same canonical form. `None`/empty → `None` (home default).
-fn normalize_workspace_arg(path: Option<&str>) -> Result<Option<PathBuf>, String> {
-    match path {
-        None => Ok(None),
-        Some(p) if p.trim().is_empty() => Ok(None),
-        Some(p) => {
-            let expanded = expand_home(p).map_err(|e| e.to_string())?;
-            let canon = std::fs::canonicalize(&expanded)
-                .map_err(|e| format!("workspace root invalid: {e}"))?;
-            if !canon.is_dir() {
-                return Err("workspace root must be a directory".into());
-            }
-            // The data volume as a whole holds everything under `/`.
-            let data = Path::new("/System/Volumes/Data");
-            if crate::security_manifest::path_under(&canon, data)
-                && crate::security_manifest::path_under(data, &canon)
-            {
-                return Ok(Some(PathBuf::from("/")));
-            }
-            Ok(Some(crate::security_manifest::without_data_volume_prefix(
-                &canon,
-            )))
-        }
-    }
-}
-
-pub fn set_workspace_root(path: Option<String>) -> Result<Option<String>, String> {
-    let normalized = normalize_workspace_arg(path.as_deref())?;
-    let display = normalized
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    *WORKSPACE_ROOT.write() = normalized;
-    Ok(display)
-}
-
-pub fn get_workspace_root() -> Option<String> {
-    WORKSPACE_ROOT
-        .read()
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-pub(super) fn workspace_root_clone() -> Option<PathBuf> {
-    WORKSPACE_ROOT.read().clone()
-}
 
 /* ── Path validation w/ canonicalization + sandbox ─────────────────────────── */
 
@@ -268,12 +117,6 @@ fn is_protected_for_write(p: &Path) -> bool {
     crate::security_manifest::protected_rows().blocks_write(p)
 }
 
-/// Default workspace root used when no project has been explicitly set: the
-/// home folder, minus its settings area (see [`in_home_settings_area`]).
-fn default_workspace_root() -> Option<PathBuf> {
-    dirs::home_dir()
-}
-
 fn home_dirs() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -326,30 +169,26 @@ fn is_home_wide(root: &Path) -> bool {
         .any(|h| crate::security_manifest::path_under(h, root))
 }
 
-/// Inside the workspace. When the workspace is the whole home folder (none
-/// chosen, or home or a folder above it chosen), the settings area of home is
-/// left out; choosing a folder there as the workspace makes it usable.
-pub(super) fn within_workspace(p: &Path) -> bool {
-    let p = &crate::security_manifest::without_data_volume_prefix(p);
-    let root = workspace_root_clone().or_else(default_workspace_root);
-    match root {
-        None => false, // no home dir and no explicit root → refuse everything
-        // Case-insensitive component match, consistent with the protected-path
-        // gates (`is_protected_for_*`). On case-insensitive APFS, canonicalize
-        // preserves the caller's case in non-symlink components, so a plain
-        // `starts_with` could disagree with the denylist about path identity —
-        // the kind of drift that has produced bypasses before (sec review 2026-06).
-        Some(root) => {
-            path_starts_with_ci(p, &root) && !(is_home_wide(&root) && in_home_settings_area(p))
-        }
-    }
+/// Inside the workspace (see [`super::workspace::within_workspace`]). When the
+/// workspace is the whole home folder (none chosen, or home or a folder above
+/// it chosen), the settings area of home is left out; choosing a folder there
+/// as the workspace makes it usable.
+pub(super) fn excluded_from_home_wide_root(root: &Path, p: &Path) -> bool {
+    is_home_wide(root) && in_home_settings_area(p)
 }
 
-/// The error for a path [`within_workspace`] refuses.
+/// The error for a path [`within_workspace`] refuses. Says so plainly when the
+/// real cause is a configured folder that is currently unavailable, or the
+/// settings area of a home-wide workspace.
 fn outside_workspace(p: &Path) -> ToolError {
-    let home_wide = workspace_root_clone()
-        .or_else(default_workspace_root)
-        .is_some_and(|root| is_home_wide(&root));
+    let root = match chosen_root() {
+        Ok(root) => root,
+        Err(unavailable) => return ToolError::OutsideWorkspace { message: unavailable },
+    };
+    let home_wide = root
+        .clone()
+        .or_else(dirs::home_dir)
+        .is_some_and(|r| is_home_wide(&r));
     if home_wide && in_home_settings_area(p) {
         return ToolError::OutsideWorkspace {
             message: "hidden folders in the home folder and ~/Library hold settings, sign-ins \
@@ -362,9 +201,8 @@ fn outside_workspace(p: &Path) -> ToolError {
     ToolError::OutsideWorkspace {
         message: format!(
             "path is outside workspace root ({})",
-            workspace_root_clone()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            root.map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "home folder".into())
         ),
     }
 }
@@ -1789,7 +1627,7 @@ fn resolve_patch_path(raw: &str) -> String {
     if raw.starts_with('/') || raw.starts_with('~') {
         return raw.to_string();
     }
-    match workspace_root_clone().or_else(default_workspace_root) {
+    match boundary_root() {
         Some(root) => root.join(raw).to_string_lossy().into_owned(),
         None => raw.to_string(),
     }
@@ -1930,81 +1768,10 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
 
 /* ── Tests ───────────────────────────────────────────────────────────────── */
 
-// WORKSPACE_ROOT + the active-run registry are process-global; serialize the
-// tests that mutate them so a parallel runner can't interleave their state.
-// Module-level + `pub(crate)` so sibling test modules (e.g. `fs_watcher`, whose
-// `watch_path` reads `within_workspace`) can take the SAME lock and not race
-// this file's workspace-mutating tests across module boundaries.
-#[cfg(test)]
-pub(crate) static WS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
+    use super::super::workspace::{get_workspace_root, set_root_for_tests, WS_TEST_LOCK};
     use super::*;
-
-    #[test]
-    fn workspace_change_rejected_when_run_in_flight_with_divergent_root() {
-        let _g = WS_TEST_LOCK.lock();
-        // Two real, canonicalizable directories.
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let a = dir_a.path().to_string_lossy().into_owned();
-        let b = dir_b.path().to_string_lossy().into_owned();
-
-        // Clean slate: no runs, root = A.
-        while active_run_count() > 0 {
-            run_end();
-        }
-        set_workspace_root(Some(a.clone())).unwrap();
-
-        // A run begins — pins root A.
-        assert_eq!(run_begin(), 1);
-
-        // Same-root re-set is allowed (idempotent).
-        assert!(check_workspace_change_allowed(Some(&a)).is_ok());
-        // Divergent root B is REJECTED while the run is in flight.
-        let err = check_workspace_change_allowed(Some(&b))
-            .expect_err("divergent mid-run change must be rejected");
-        assert!(
-            err.contains("agent run") && err.contains("in flight"),
-            "actionable message: {err}"
-        );
-
-        // After the run ends, the change is allowed again.
-        assert_eq!(run_end(), 0);
-        assert!(check_workspace_change_allowed(Some(&b)).is_ok());
-
-        // Restore default for other tests.
-        let _ = set_workspace_root(None);
-    }
-
-    #[test]
-    fn workspace_change_unrestricted_when_no_run_active() {
-        let _g = WS_TEST_LOCK.lock();
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().to_string_lossy().into_owned();
-        while active_run_count() > 0 {
-            run_end();
-        }
-        // No active run → any change is fine.
-        assert!(check_workspace_change_allowed(Some(&p)).is_ok());
-        assert!(check_workspace_change_allowed(None).is_ok());
-    }
-
-    #[test]
-    fn run_begin_end_count_is_balanced_and_floored() {
-        let _g = WS_TEST_LOCK.lock();
-        while active_run_count() > 0 {
-            run_end();
-        }
-        assert_eq!(run_begin(), 1);
-        assert_eq!(run_begin(), 2);
-        assert_eq!(run_end(), 1);
-        assert_eq!(run_end(), 0);
-        // Over-end can't underflow.
-        assert_eq!(run_end(), 0);
-        assert_eq!(active_run_count(), 0);
-    }
 
     #[test]
     fn apply_patch_modifies_middle_line() {
@@ -2275,7 +2042,7 @@ mod tests {
     fn with_a_home_wide_workspace_the_settings_area_is_left_out() {
         let _g = WS_TEST_LOCK.lock();
         let Some(home) = dirs::home_dir() else { return };
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
         // Path checks only; nothing in the real home is opened.
         assert!(!within_workspace(&home.join(".config/sometool/token")));
         assert!(!within_workspace(&home.join("Library/Preferences/x.plist")));
@@ -2291,10 +2058,10 @@ mod tests {
         // A project workspace is unaffected, hidden folders inside it included.
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
-        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into_owned())).unwrap();
         assert!(within_workspace(&root.join(".github/workflows/ci.yml")));
         assert!(!within_workspace(&home.join("Documents/notes.md")));
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -2307,7 +2074,7 @@ mod tests {
             return;
         }
         // The data volume as the workspace reads as `/`, which is home-wide.
-        set_workspace_root(Some(data.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(data.to_string_lossy().into_owned())).unwrap();
         assert_eq!(get_workspace_root().as_deref(), Some("/"));
         // Path checks only; nothing in the real home is opened.
         assert!(!within_workspace(&long_home.join(".config/sometool/token")));
@@ -2325,14 +2092,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let long_root = data.join(root.strip_prefix("/").unwrap());
-        set_workspace_root(Some(long_root.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(long_root.to_string_lossy().into_owned())).unwrap();
         assert_eq!(
             get_workspace_root(),
             Some(root.to_string_lossy().into_owned())
         );
         let w = validate_for_write(&long_root.join("a.txt").to_string_lossy());
         assert_eq!(w.ok(), Some(root.join("a.txt")));
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -2344,11 +2111,11 @@ mod tests {
             return;
         }
         // Path checks only; nothing is created or moved.
-        set_workspace_root(Some(site.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(site.to_string_lossy().into_owned())).unwrap();
         let p = |sub: &str| site.join(sub).to_string_lossy().into_owned();
         let err = validate_for_placement(&p("3.77")).unwrap_err().to_string();
         assert!(err.contains("run as code"), "{err}");
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -2361,7 +2128,7 @@ mod tests {
         }
         // An explicit workspace there, so only the placement rule decides.
         // Path checks only; nothing is created or moved.
-        set_workspace_root(Some(support.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(support.to_string_lossy().into_owned())).unwrap();
         let p = |sub: &str| support.join(sub).to_string_lossy().into_owned();
         let err = validate_for_placement(&p("Google"))
             .unwrap_err()
@@ -2369,7 +2136,7 @@ mod tests {
         assert!(err.contains("protected location"), "{err}");
         assert!(validate_for_placement(&p("iTerm2")).is_err());
         assert!(validate_for_placement(&p("froglips-test-new-folder")).is_ok());
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -2377,7 +2144,7 @@ mod tests {
         let _g = WS_TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into_owned())).unwrap();
         let path = |n: &str| root.join(n).to_string_lossy().into_owned();
         let err = validate_for_write(&path(".zl\u{17F}gin")).unwrap_err();
         assert!(err.to_string().contains("plain"), "{err}");
@@ -2385,7 +2152,7 @@ mod tests {
         assert!(validate_for_write(&path(".prettierrc")).is_ok());
         assert!(validate_for_write(&path("Stra\u{DF}e.md")).is_ok());
         assert!(validate_for_write(&path(".caf\u{E9}")).is_ok());
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -2849,7 +2616,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         std::fs::create_dir_all(root.join("r/.git/info")).unwrap();
-        set_workspace_root(Some(root.to_string_lossy().into())).unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
         for p in ["r/.git/config", "r/.git/info/attributes", "r/.GIT/hooks"] {
             let err = validate_for_write(&root.join(p).to_string_lossy()).unwrap_err();
             assert!(err.to_string().contains(".git"), "{p}: {err}");
@@ -2861,7 +2628,7 @@ mod tests {
                 "{p}"
             );
         }
-        set_workspace_root(None).unwrap();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]

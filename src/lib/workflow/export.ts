@@ -1,13 +1,18 @@
 /* ── Shareable Flows ─────────────────────────────────────────────────────────
  *
  * A portable, versioned document for exporting/importing a Flow as text (copy
- * to clipboard → paste anywhere → import on another machine). Import is
- * validated twice: structurally here (schema version + linear-graph check), and
- * again on save by the Rust `validate_graph_json` (size cap + shape), so a
- * pasted blob can never persist a malformed or oversized graph.
+ * to clipboard → paste anywhere → import on another machine). An imported Flow
+ * goes through the same limits as a saved one, gets card ids of its own, and
+ * arrives with nothing switched on. A verify command that is not one line of
+ * visible text arrives as it is, but cannot be armed or run until it is edited.
+ * The Rust `validate_graph_json` (size cap + shape) checks it again on save.
  */
 
-import type { WorkflowGraph } from "../../types";
+import {
+  parseWorkflow,
+  type WorkflowCard,
+  type WorkflowGraph,
+} from "../../types";
 import { validateGraph } from "./graph";
 
 /** Bump when the doc shape changes incompatibly. */
@@ -20,19 +25,43 @@ export interface FlowDoc {
   graph: WorkflowGraph;
 }
 
+/** Approvals belong to this Mac, and the approved folder is a local path. */
+function withoutApprovals(card: WorkflowCard): WorkflowCard {
+  const { armedWorkspace: _folder, egressAck: _web, ...rest } = card;
+  return rest;
+}
+
 /** Serialize a Flow to a portable, pretty-printed document string. */
 export function flowToDoc(name: string, graph: WorkflowGraph): string {
   const doc: FlowDoc = {
     froglips_flow: FLOW_SCHEMA_VERSION,
     name: name.trim() || "Imported Flow",
-    graph,
+    graph: { ...graph, cards: graph.cards.map(withoutApprovals) },
   };
   return JSON.stringify(doc, null, 2);
 }
 
 export type FlowImport =
-  | { ok: true; name: string; graph: WorkflowGraph }
+  | {
+      ok: true;
+      name: string;
+      graph: WorkflowGraph;
+      /** Schedules the document carried. They are never imported. */
+      removedSchedules: { card: string; schedule: string }[];
+    }
   | { ok: false; error: string };
+
+/** An imported card waits for review with every approval reset. */
+function inertImport(card: WorkflowCard, id: string): WorkflowCard {
+  return {
+    ...withoutApprovals(card),
+    id,
+    origin: "imported",
+    needsReview: true,
+    unattended: false,
+    schedule: null,
+  };
+}
 
 /** Parse + validate a pasted/loaded Flow document. Never throws. */
 export function flowFromDoc(text: string): FlowImport {
@@ -65,22 +94,47 @@ export function flowFromDoc(text: string): FlowImport {
       error: "Flow document is missing its cards/edges graph.",
     };
   }
-  // H1 (security): an imported/pasted Flow is a MORE-untrusted source than
-  // chat-authored cards (force-gated in create-flow.ts). Stamp every imported
-  // card so elevated tools can't run auto-approved on a "paste + Run": require
-  // human re-review and disable unattended auto-run. The user Arms cards after
-  // reviewing them. Single import chokepoint → covers every importer.
-  const cards = (g.cards as unknown as Array<Record<string, unknown>>).map(
-    (c) => ({ ...c, needsReview: true, unattended: false }),
-  ) as unknown as WorkflowGraph["cards"];
-  const graph: WorkflowGraph = { cards, edges: g.edges };
-  const v = validateGraph(graph);
+  const loaded = parseWorkflow({
+    id: 0,
+    name: "",
+    graph_json: JSON.stringify(g),
+    created_at: 0,
+    updated_at: 0,
+  }).graph;
+  if (
+    loaded.cards.length !== g.cards.length ||
+    loaded.edges.length !== g.edges.length
+  ) {
+    return {
+      ok: false,
+      error:
+        "Invalid Flow graph: some cards or connections are malformed or duplicated.",
+    };
+  }
+  const v = validateGraph(loaded);
   if (!v.ok) {
     return { ok: false, error: `Invalid Flow graph: ${v.error}` };
   }
+  // Fresh ids: an imported card must never be mistaken for one the user, or a
+  // bundled template, already has.
+  const newId = new Map(
+    loaded.cards.map((c) => [c.id, `card-${crypto.randomUUID()}`]),
+  );
+  const idFor = (old: string) => newId.get(old) as string;
+  const graph: WorkflowGraph = {
+    cards: loaded.cards.map((c) => inertImport(c, idFor(c.id))),
+    edges: loaded.edges.map((e) => ({ from: idFor(e.from), to: idFor(e.to) })),
+  };
   const name =
     typeof d.name === "string" && d.name.trim()
       ? d.name.trim()
       : "Imported Flow";
-  return { ok: true, name, graph };
+  return {
+    ok: true,
+    name,
+    graph,
+    removedSchedules: loaded.cards.flatMap((c) =>
+      c.schedule ? [{ card: c.name, schedule: c.schedule }] : [],
+    ),
+  };
 }

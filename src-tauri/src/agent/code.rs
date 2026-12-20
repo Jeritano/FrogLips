@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use super::fs::{
-    err_string, search_files, validate_for_read, workspace_root_clone, SearchResult, ToolError,
+    chosen_root, err_string, search_files, validate_for_read, SearchResult, ToolError,
     MAX_READ_BYTES,
 };
 use super::injection_scan;
@@ -23,7 +23,8 @@ pub async fn find_definition(symbol: String, path: Option<String>) -> Result<Sea
     }
     let root = match path {
         Some(p) => p,
-        None => workspace_root_clone()
+        None => chosen_root()
+            .map_err(|e| err_string(ToolError::invalid(e)))?
             .ok_or_else(|| err_string(ToolError::invalid("no workspace root set; pass path")))?
             .to_string_lossy()
             .into_owned(),
@@ -50,7 +51,8 @@ pub async fn find_references(symbol: String, path: Option<String>) -> Result<Sea
     }
     let root = match path {
         Some(p) => p,
-        None => workspace_root_clone()
+        None => chosen_root()
+            .map_err(|e| err_string(ToolError::invalid(e)))?
             .ok_or_else(|| err_string(ToolError::invalid("no workspace root set; pass path")))?
             .to_string_lossy()
             .into_owned(),

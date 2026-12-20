@@ -3435,7 +3435,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         "non-network tools, so the saved Flow cannot exfiltrate or modify the system on its own. " +
         "Pick a `role` per step; the app assigns a curated, exfil-safe tool set.\n" +
         "• mode='advanced': you may additionally set per-step nodeType (critic/cascade/moa/consistency loops), " +
-        "a verifyCmd (critic/cascade only), and a wider tools[] (web/edit/shell). Advanced Flows are SAVED DISABLED " +
+        "a verifyCmd (critic only), and a wider tools[] (web/edit/shell). Advanced Flows are SAVED DISABLED " +
         "pending review — every elevated card is flagged for human review, and neither the runner nor the scheduler " +
         "will run it until the USER opens the Flow editor and ARMS each elevated card. Use advanced only when the " +
         "user explicitly wants a powerful Flow and accepts arming it before it can run.",
@@ -3492,7 +3492,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
                 verifyCmd: {
                   type: "string",
                   description:
-                    "ADVANCED + critic/cascade ONLY. A shell command run before each critique pass so the score is grounded in real execution (e.g. 'npm test'). Ignored otherwise.",
+                    "ADVANCED + critic ONLY. A shell command run before each critique pass so the score is grounded in real execution (e.g. 'npm test'). Ignored otherwise.",
                 },
                 tools: {
                   type: "array",
@@ -3653,9 +3653,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async (args) => {
-        const { getEntry } = await import("../workflow/scratchpad");
-        const r = getEntry(String(args.key ?? ""));
-        return JSON.stringify(r);
+        const { readEntryForModel } = await import("../workflow/scratchpad");
+        return JSON.stringify(readEntryForModel(String(args.key ?? "")));
       },
     },
   },
@@ -3684,9 +3683,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async () => {
-        const { listKeys } = await import("../workflow/scratchpad");
-        const r = listKeys();
-        return JSON.stringify(r);
+        const { listKeysForModel } = await import("../workflow/scratchpad");
+        return JSON.stringify(listKeysForModel());
       },
     },
   },
@@ -3746,7 +3744,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           // The workflow_id must be the *current* run's workflow_id — we
           // read it from the active scratchpad so a card can't accidentally
           // peek into a different workflow's history.
-          const { snapshot } = await import("../workflow/scratchpad");
+          const { snapshot, fenceStoredText } = await import(
+            "../workflow/scratchpad"
+          );
           const snap = snapshot();
           if (!snap) {
             return JSON.stringify({ ok: false, kind: "not_in_workflow" });
@@ -3774,7 +3774,10 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
                   ok: true,
                   run_id: r.id,
                   created_at: r.created_at,
-                  output: hit.output ?? "",
+                  output: fenceStoredText(
+                    hit.output ?? "",
+                    "workflow-prior-run",
+                  ),
                 });
               }
             } catch {
@@ -3939,13 +3942,14 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       kind: "api",
       run: async () => {
         const { snapshot } = await import("../workflow/scratchpad");
+        const { skillForModel } = await import("../workflow/skill-text");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
         }
         try {
           const skills = await api.workflowSkillList(snap.workflowId);
-          return JSON.stringify({ ok: true, skills });
+          return JSON.stringify({ ok: true, skills: skills.map(skillForModel) });
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           return JSON.stringify({ ok: false, kind: "list_failed", message });
@@ -3983,6 +3987,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       kind: "api",
       run: async (args) => {
         const { snapshot } = await import("../workflow/scratchpad");
+        const { skillForModel } = await import("../workflow/skill-text");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
@@ -4004,7 +4009,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
               name: skillName,
             });
           }
-          return JSON.stringify({ ok: true, skill });
+          return JSON.stringify({ ok: true, skill: skillForModel(skill) });
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           return JSON.stringify({ ok: false, kind: "get_failed", message });

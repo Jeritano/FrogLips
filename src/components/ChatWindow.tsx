@@ -56,6 +56,7 @@ import { logDiag } from "../lib/diagnostics";
 import { useAgentSettings } from "../hooks/useAgentSettings";
 import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useApprovalQueue } from "../hooks/useApprovalQueue";
+import { useWorkspaceRoot } from "../hooks/useWorkspaceRoot";
 import { useQuickPromptToast } from "../hooks/useQuickPromptToast";
 import { useChatSend } from "../hooks/useChatSend";
 import { useMessageActions } from "../hooks/useMessageActions";
@@ -362,7 +363,7 @@ export function ChatWindow({
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
   const approvals = useApprovalQueue();
   const [showAgentSettings, setShowAgentSettings] = useState(false);
-  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const workspaceRoot = useWorkspaceRoot() ?? null;
   const [workspaceErr, setWorkspaceErr] = useState<string | null>(null);
   const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
   const [showToolHistory, setShowToolHistory] = useState(false);
@@ -399,20 +400,6 @@ export function ChatWindow({
 
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
   const convRef = useRef<Conversation | null>(null);
-
-  useEffect(() => {
-    api
-      .agentGetWorkspace()
-      .then(setWorkspaceRoot)
-      .catch((err) =>
-        logDiag({
-          level: "warn",
-          source: "chat-window",
-          message: "agentGetWorkspace failed on mount",
-          detail: err,
-        }),
-      );
-  }, []);
 
   // Refresh the active project policy whenever the workspace changes.
   // Missing / malformed `.froglips/policy.json` → null (silent).
@@ -585,9 +572,16 @@ export function ChatWindow({
       // `agent_set_workspace` directly via DiagnosticsPanel.
       return;
     }
+    // Closing the picker keeps the current folder.
+    if (picked) await setWorkspace(picked);
+  }
+
+  /** null = no folder: the agent is limited to the home folder. The new root
+   *  comes back through the workspace-changed event, like in every window. */
+  async function setWorkspace(path: string | null) {
+    setWorkspaceErr(null);
     try {
-      const set = await api.agentSetWorkspace(picked);
-      setWorkspaceRoot(set);
+      await api.agentSetWorkspace(path);
     } catch (e) {
       setWorkspaceErr(String(e));
     }
@@ -684,7 +678,6 @@ export function ChatWindow({
     agentMode,
     agentAvailable,
     workspaceRoot,
-    projectPolicy,
     convParams,
     agent,
     messages,
@@ -1285,6 +1278,7 @@ export function ChatWindow({
             onDismissWorkspaceErr={() => setWorkspaceErr(null)}
             updateMsg={updateMsg}
             onChooseWorkspace={chooseWorkspace}
+            onClearWorkspace={() => void setWorkspace(null)}
             onCheckUpdates={checkUpdates}
           />
         )}
