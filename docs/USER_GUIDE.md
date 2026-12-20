@@ -408,17 +408,40 @@ On **Installed**, click **+ Add manually** and choose a type:
 - **Local (stdio)** — a **name**, a **command** (e.g. `npx`), space-separated
   **args** (e.g. `-y @modelcontextprotocol/server-filesystem ~/dir`), and an
   optional **env JSON** field. Local servers run with your full user
-  privileges — only add commands you trust.
+  privileges — only add commands you trust. The command, args and env are
+  saved in Froglips's settings file, not in the app's web storage.
 - **Remote (URL)** — a **name** and a streamable-HTTP endpoint URL
   (`https://…/mcp`). An optional **bearer token** is stored in the **macOS
-  Keychain** (with a `0600`-file fallback), never in plaintext settings.
+  Keychain** (with a `0600`-file fallback), never in plaintext settings. A
+  token is tied to the server address it was saved for: it is saved only once
+  the connection works, and it is never sent to a different address saved
+  under the same name (the form tells you when a saved token won't be used —
+  paste it again to reconnect). Don't put keys in the URL itself; use the
+  token field.
+- **Connect with browser** (remote) — signs in with OAuth instead of a token.
+  If the server sends you to sign in on a different site, Froglips first asks
+  you to confirm, showing both addresses. A public server can't direct the
+  sign-in to an address on your own machine or local network.
+
+Server names use letters, digits, `-` and single `_` between them; other
+characters are replaced with `-`. With the anonymizing proxy on (Privacy
+settings), remote servers and sign-in go through the proxy; a server on your
+local network can't be reached that way, so Froglips says so instead of
+connecting directly.
 
 ### Managing installed servers
 
 The **Installed** tab lists every server with a colored status dot and a
 `stdio` / `remote` badge. For each you can **Start** / **Stop** it, see its live
-tool count + tool chips, and **Remove** it (two-click confirm; removing a remote
-server also deletes its stored token). A failed start shows its error inline.
+tool count + tool chips, and **Remove** it (two-click confirm). Removing a
+server — from the Tools hub or from Agent settings — stops it and deletes every
+token or sign-in stored for it. A failed start shows its error inline, and if
+a change can't be saved Froglips says so and leaves the list as it was.
+
+Turning a server **off** (the switch on its row) also stops it, so its tools
+disappear right away; turning it back on lets it start at the next launch or
+when you click **Start**. Servers carried over from an older version start out
+off — turn on the ones you still want.
 
 > **Note.** MCP tools are always confirmation-gated in the agent — they can
 > never be auto-approved even with a session "approve all" active, and they're

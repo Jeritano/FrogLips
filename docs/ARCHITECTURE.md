@@ -64,7 +64,7 @@ The Tauri command layer — every `#[tauri::command]` wrapper that JS reaches vi
 - `commands/models.rs` — model list / pull / delete.
 - `commands/history.rs` — conversation + message persistence.
 - `commands/memory.rs` — memory store and recall.
-- `commands/mcp.rs` — MCP server management: stdio (`mcp_start_server`) and remote streamable-HTTP (`mcp_start_remote_server`) start/stop, tool listing + `mcp_call_tool`, remote bearer-token secret-store helpers (`mcp_remote_has_token` / `mcp_delete_remote_token`, account `mcp:<name>` in `secrets.json`), and `mcp_registry_search` — a cached (5-min TTL, per-source) proxy over the official `registry.modelcontextprotocol.io` registry and PulseMCP, normalized into `McpRegistryEntry { transport, remote_url, package_registry, package_name, stars, … }`.
+- `commands/mcp.rs` — MCP server management: stdio (`mcp_start_server`) and remote streamable-HTTP (`mcp_start_remote_server`) start/stop, tool listing + `mcp_call_tool`, `mcp_remote_token_status` (whether a token saved under a name is bound to the given URL's origin; account `mcp:<name>` stores `{origin, token}`), `mcp_remove_server` (stop + delete every credential stored for the name), `mcp_oauth_connect`, and `mcp_registry_search` — a cached (5-min TTL, per-source) proxy over the official `registry.modelcontextprotocol.io` registry and PulseMCP, normalized into `McpRegistryEntry { transport, remote_url, package_registry, package_name, stars, … }`.
 - `commands/data.rs` — data backup, JSON export, and additive import.
 - `commands/workflows.rs` — workflow CRUD, scheduler control, and run history (backs the Workflows canvas).
 - `commands/misc.rs` — settings, diagnostics, crash-log read, the diagnostics bundle, and the remaining odds and ends.
@@ -228,7 +228,7 @@ Renders the chat transcript. The wrapper owns the scroll container, the rAF-coal
 
 ### `components/McpView.tsx`
 
-Top-level **Tools** (MCP) surface — two tabs. **Installed**: the configured server set (persisted to `localStorage` + mirrored to settings.json), each with a live status dot, stdio/remote badge, tool chips, and start/stop/remove; start dispatches to `mcp_start_server` (stdio) or `mcp_start_remote_server` (remote). **Browse**: searches the Official registry and PulseMCP via `mcp_registry_search`, rendering `McpRegistryEntry` cards; one-click **Add** maps a package entry to a stdio launch (`npx -y <pkg>` / `uvx <pkg>`) or opens the prefilled form for remote endpoints.
+Top-level **Tools** (MCP) surface — two tabs. **Installed**: the configured server set (settings.json is authoritative; `localStorage` keeps only a name/transport/enabled index for first paint), each with a live status dot, stdio/remote badge, tool chips, and start/stop/remove; start dispatches to `mcp_start_server` (stdio) or `mcp_start_remote_server` (remote). **Browse**: searches the Official registry and PulseMCP via `mcp_registry_search`, rendering `McpRegistryEntry` cards; one-click **Add** maps a package entry to a stdio launch (`npx -y <pkg>` / `uvx <pkg>`) or opens the prefilled form for remote endpoints.
 
 ### `App.tsx` nav (`NAV_ITEMS` / `ViewNav` / `ViewId`)
 
