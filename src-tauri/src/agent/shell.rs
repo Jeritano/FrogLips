@@ -324,10 +324,22 @@ pub async fn run_shell(
     }
 
     let env_pairs = opts.env.clone();
-    let cmd_str = command.clone();
+    // A reading git command runs with the same protections as the git tools:
+    // nothing the repository configures may start a program.
+    let read_only_git = super::git::is_read_only_git(&command);
+    let cmd_str = if read_only_git {
+        super::git::without_external_programs(&command)
+    } else {
+        command.clone()
+    };
 
     let task = tokio::spawn(async move {
         let started = Instant::now();
+        let git_overrides = if read_only_git {
+            Some(super::git::read_only_overrides(cwd_path.as_deref()).await)
+        } else {
+            None
+        };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let mut cmd = base_command(&["sh", "-c", &cmd_str]);
         cmd.stdout(Stdio::piped())
@@ -338,6 +350,9 @@ pub async fn run_shell(
         }
         // Minimal env (clear + allowlist + user env) — no app-env leak (A23).
         harden_env(&mut cmd, env_pairs.as_deref());
+        if let Some(o) = &git_overrides {
+            super::git::apply_overrides(&mut cmd, o);
+        }
 
         let timeout = std::time::Duration::from_secs(timeout_secs);
         // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
