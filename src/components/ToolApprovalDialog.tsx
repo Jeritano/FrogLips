@@ -117,7 +117,10 @@ export function ToolApprovalDialog({
     fields.reduce((n, f) => n + countHidden(f.value), 0) +
     (diff ? countHidden(diff) : 0) +
     (egress ? countHidden(egress.url) : 0);
-  const routine = rememberableCommand(toolName, args, risk, workspaceRoot);
+  const runChoices = context?.offersRunChoices !== false;
+  const routine = runChoices
+    ? rememberableCommand(toolName, args, risk, workspaceRoot)
+    : null;
   const blocked =
     !armed || (risk === "destructive" && !destructiveAck) || (mustScroll && !seenEnd);
 
@@ -225,8 +228,8 @@ export function ToolApprovalDialog({
       {egress && (
         <div className="agent-risk-warning" data-testid="agent-confirm-egress">
           This would contact {egress.host} after the task has read files, results,
-          answers or other content. Anything in the address below is sent to that
-          site:
+          answers or other content. The full address below, and any headers or
+          body listed further down, are sent to that site:
           <pre className="agent-confirm-args" data-testid="agent-confirm-egress-url">
             <Revealed text={egress.url} />
           </pre>
@@ -290,7 +293,7 @@ export function ToolApprovalDialog({
       )}
       {/* Per-run trust: normal-risk calls only; irreversible actions,
           programs and scripts, and new sites still ask. */}
-      {risk === "normal" && (
+      {risk === "normal" && runChoices && (
         <label className="agent-confirm-remember" data-testid="agent-confirm-trust-run">
           <input
             type="checkbox"

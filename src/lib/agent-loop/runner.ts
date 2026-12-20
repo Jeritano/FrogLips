@@ -33,6 +33,7 @@ import {
 } from "./approvals";
 import {
   EgressGuard,
+  noteContent,
   noteUserText,
   openEgressState,
   rememberConversationContent,
@@ -41,8 +42,11 @@ import {
 import {
   checkToolPermission,
   isToolPermitted,
+  isUnattendedOrigin,
+  loadSavedSwitches,
   narrowPermissions,
   resolvePermissions,
+  withSavedSwitches,
 } from "./permissions";
 import { buildSystemPrompt } from "./system-prompt";
 import { classifyToolFitness } from "../model-capabilities";
@@ -248,10 +252,11 @@ const CLAUDE_SKILLS_STUB_HEADER =
 /** Longest skill description placed in the system prompt. */
 const SKILL_DESCRIPTION_MAX = 300;
 
+/** Returns true when any imported skill text was placed in the prompt. */
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
-): Promise<void> {
+): Promise<boolean> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
     enabled = await api.claudeSkillList(true);
@@ -263,9 +268,9 @@ async function injectClaudeSkillsContext(
         "claude_skill_list failed at chat start — continuing without skill context",
       detail: { error: e instanceof Error ? e.message : String(e) },
     });
-    return;
+    return false;
   }
-  if (!enabled || enabled.length === 0) return;
+  if (!enabled || enabled.length === 0) return false;
 
   const pinned = enabled.filter((s) => s.pinned);
   const nonPinned = enabled.filter((s) => !s.pinned);
@@ -276,6 +281,7 @@ async function injectClaudeSkillsContext(
   // expects the canonical system rules) and slots the skill context
   // between rules and user history.
   let insertAt = 1;
+  let injected = false;
 
   // Stub first so pinned-body messages slot above it (closer to user
   // history). Pinned reference text reads more authoritatively when
@@ -298,6 +304,7 @@ async function injectClaudeSkillsContext(
       content: stub,
     });
     insertAt += 1;
+    injected = true;
   }
 
   // Pinned-skill bodies — one combined system message with per-skill
@@ -330,8 +337,10 @@ async function injectClaudeSkillsContext(
         role: "system",
         content: parts.join("").trimStart(),
       });
+      injected = true;
     }
   }
+  return injected;
 }
 
 // Default agent turn budget. Raised 40 → 80 (2026-06-12): a whole-app build
@@ -643,8 +652,26 @@ export async function runAgentLoop(
 
   // What this run may call, and what it may send where. Both are handed to
   // `executeTool` so every route to a tool obeys them. `let`: loading a skill
-  // with declared tools narrows the permissions for the rest of the run.
-  let permissions = resolvePermissions(opts);
+  // with declared tools narrows the permissions for the rest of the run. The
+  // saved Skills & Tools switches apply whatever the caller passed.
+  const savedSwitches = await loadSavedSwitches();
+  if (!savedSwitches && isUnattendedOrigin(opts.origin)) {
+    const notice =
+      "[Not started: the tool switches in Skills & Tools could not be read, " +
+      "so this run cannot tell which tools are turned off. Try again once " +
+      "the app's settings load.]";
+    msgs.push({
+      _tmpKey: makeTmpKey(),
+      conversation_id: opts.conversationId,
+      role: "assistant",
+      content: notice,
+    });
+    onUpdate([...msgs]);
+    onStatusChange("done");
+    return notice;
+  }
+  const switches = withSavedSwitches(opts, savedSwitches);
+  let permissions = resolvePermissions(switches);
   const egressState = openEgressState(opts, incoming);
   // Every approval this run asks for names the run and is withdrawn when the
   // run stops, so a stopped run never leaves a window waiting.
@@ -914,11 +941,10 @@ export async function runAgentLoop(
       opts.savedApiNames ?? [],
       // ragCorpora is resolved elsewhere; keep the chat default (none) here.
       [],
-      // Skills & Tools hub gating: globally-disabled built-ins + per-server MCP
-      // enable state. Both default to "nothing gated" = today's behavior.
-      opts.disabledTools ?? [],
-      opts.mcpServerConfigs ?? [],
-      opts.computerUseEnabled ?? false,
+      // Skills & Tools hub gating: the caller's switches plus the saved ones.
+      switches.disabledTools,
+      switches.mcpServerConfigs,
+      switches.computerUseEnabled,
     ),
   };
   msgs.unshift(sysMsg);
@@ -938,13 +964,20 @@ export async function runAgentLoop(
   // later user-profile / handoff context, so user-most-recent ordering
   // is preserved. Failures here are non-fatal — a Rust IPC outage at
   // chat start logs a diag and the loop runs without skills.
-  await injectClaudeSkillsContext(msgs, opts.conversationId);
+  // Imported skill text was written by whoever made the skill: the run holds
+  // outside content from its first request on.
+  if (await injectClaudeSkillsContext(msgs, opts.conversationId)) {
+    noteContent(egressState, "untrusted");
+  }
 
   // What a subagent starts from: this run's limits as they stand now, and the
   // same egress state, so neither can be widened by delegating.
   const childOpts = (): AgentRunOptions => ({
     ...opts,
     toolAllowlist: permissions.allow ? [...permissions.allow] : undefined,
+    disabledTools: switches.disabledTools,
+    mcpServerConfigs: switches.mcpServerConfigs,
+    computerUseEnabled: switches.computerUseEnabled,
     projectPolicy,
     egressState,
   });
@@ -966,6 +999,10 @@ export async function runAgentLoop(
   const permittedTools = () =>
     allTools.filter((t) => isToolPermitted(permissions, t.function.name));
   let tools = permittedTools();
+  // MCP tool definitions are written by their servers.
+  if (tools.some((t) => isMcpToolName(t.function.name))) {
+    noteContent(egressState, "untrusted");
+  }
 
   // Track "research without writing" so we can nudge the model when it
   // spins on web_search/web_fetch and never delivers the file the user

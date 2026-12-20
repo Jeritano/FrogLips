@@ -37,6 +37,11 @@ import ReactDOM from "react-dom/client";
 import { parseDetachedParams } from "./lib/detached-params";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { recordBootTiming } from "./lib/diagnostics";
+import { installPasteRecorder } from "./lib/agent-loop/pasted-text";
+
+// Remember what is pasted in this window, so a site named only in pasted
+// text is not treated as named by the user.
+installPasteRecorder();
 
 // Perf review (2026-06-13, medium): lazy-load the three window roots so each
 // auxiliary webview boots from its own chunk instead of the full chat bundle.

@@ -83,6 +83,14 @@ function staysInProject(word: string, workspaceRoot: string | null): boolean {
   return !!root && (value === root || value.startsWith(`${root}/`));
 }
 
+/** Is a working folder given with a command inside the project? */
+export function cwdStaysInProject(
+  cwd: string,
+  workspaceRoot: string | null,
+): boolean {
+  return !cwd.startsWith("-") && staysInProject(cwd, workspaceRoot);
+}
+
 interface Rule {
   /** Options that write files, run programs, or point at another project. */
   deny?: readonly string[];

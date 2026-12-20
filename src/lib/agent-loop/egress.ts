@@ -4,8 +4,11 @@
 
 import type { Message } from "../../types";
 import { api } from "../tauri-api";
+import { USER_PROFILE_LEAD } from "../user-profile";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { isMcpToolName } from "./mcp-tools";
+import { canonicalHost, hostsIn } from "./hosts";
+import { holdsPastedText, isPastedHost } from "./pasted-text";
 import type { AgentRunOptions, ConfirmDecision, Risk } from "./types";
 
 /**
@@ -53,20 +56,6 @@ export const SENDS_REQUESTS: ReadonlySet<string> = new Set([
 
 /* ── Hosts named by the user ── */
 
-/** File names such as `main.rs` or `notes.md` look like hosts but are not. */
-const FILE_LIKE_ENDINGS = new Set(
-  "rs py sh md pl cc so zip mov ps mk ml mm tf vi pm am app la st do in js ts go java json txt csv log html css toml yaml yml lock cfg ini pdf doc docx png jpg svg".split(
-    " ",
-  ),
-);
-
-function canonicalHost(host: string): string {
-  return host
-    .toLowerCase()
-    .replace(/\.$/, "")
-    .replace(/^www\./, "");
-}
-
 /** Cut from the first `open` to the last `close`, or to the end without one. */
 function cutBlock(text: string, open: RegExp, close: RegExp): string {
   const start = text.search(open);
@@ -93,26 +82,12 @@ function userWrittenText(text: string): string {
     .replace(/^\s*>.*$/gm, " ");
 }
 
-/** Hosts written out in `text`, either in a link or on their own. */
+/**
+ * Hosts the user wrote in `text`, either in a link or on their own. Hosts that
+ * appeared inside text pasted this session do not count.
+ */
 export function hostsNamedIn(text: string): string[] {
-  const written = userWrittenText(text);
-  const out = new Set<string>();
-  const rest = written.replace(/https?:\/\/[^\s<>"'`)\]]+/gi, (raw) => {
-    try {
-      out.add(canonicalHost(new URL(raw).hostname));
-    } catch {
-      /* not a usable address */
-    }
-    return " ";
-  });
-  const bare =
-    /(?<![\w@./~-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,24}))(?![\w-])(?!\.[a-z])/gi;
-  for (const m of rest.matchAll(bare)) {
-    if (!FILE_LIKE_ENDINGS.has(m[2].toLowerCase())) {
-      out.add(canonicalHost(m[1]));
-    }
-  }
-  return [...out];
+  return hostsIn(userWrittenText(text)).filter((h) => !isPastedHost(h));
 }
 
 /* ── State ── */
@@ -121,9 +96,11 @@ export function createEgressState(): EgressState {
   return { carries: new Set(), namedHosts: new Set(), approved: new Set() };
 }
 
-/** Record text the user wrote. Only this can name a host. */
+/** Record a message the user sent. Only this can name a host; pasted text in
+ *  it counts as outside content. */
 export function noteUserText(state: EgressState, text: string): void {
   for (const h of hostsNamedIn(text)) state.namedHosts.add(h);
+  if (holdsPastedText(text)) state.carries.add("untrusted");
 }
 
 export function noteContent(state: EgressState, origin: ContentOrigin): void {
@@ -147,7 +124,7 @@ const MEMORY_MARKER = /<recalled_memories\b/i;
  */
 const conversationContent = new Map<
   number,
-  { answers: number; carries: EgressState["carries"] }
+  { answers: number; carries: EgressState["carries"]; namedHosts: Set<string> }
 >();
 
 function countAnswers(messages: readonly Message[]): number {
@@ -160,15 +137,27 @@ function countAnswers(messages: readonly Message[]): number {
  * The state a run starts with. A subagent or Flow card helper gets its
  * parent's object, and its messages name no hosts because a model wrote them.
  * Otherwise the state is built from the incoming messages: earlier tool
- * results, fenced data, dropped files, recalled memories and pictures count as
- * content, and so do earlier answers this app session has no record of.
+ * results, fenced data, dropped or pasted text, recalled memories, the user's
+ * profile and pictures count as content, and so do earlier answers this app
+ * session has no record of. Hosts count as named when they are in the latest
+ * user message or were named in an earlier run of this conversation this app
+ * session; older history cannot show what was typed and what was pasted.
  */
 export function openEgressState(
   opts: Pick<AgentRunOptions, "egressState" | "conversationId">,
   messages: readonly Message[],
 ): EgressState {
   const state = opts.egressState ?? createEgressState();
-  for (const m of messages) {
+  const fresh = !opts.egressState;
+  const known =
+    fresh && opts.conversationId !== 0
+      ? conversationContent.get(opts.conversationId)
+      : undefined;
+  let latestUser = -1;
+  messages.forEach((m, i) => {
+    if (m.role === "user") latestUser = i;
+  });
+  messages.forEach((m, i) => {
     const text = m.content ?? "";
     if (
       m.role === "tool" ||
@@ -179,14 +168,20 @@ export function openEgressState(
       state.carries.add("untrusted");
     }
     if (MEMORY_MARKER.test(text)) state.carries.add("private");
+    if (m.role === "system" && text.startsWith(USER_PROFILE_LEAD)) {
+      state.carries.add("private");
+    }
     if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
       state.carries.add("answer");
     }
-    if (!opts.egressState && m.role === "user") noteUserText(state, text);
-  }
+    if (m.role === "user" && holdsPastedText(text)) {
+      state.carries.add("untrusted");
+    }
+    if (fresh && i === latestUser) noteUserText(state, text);
+  });
+  if (known) for (const h of known.namedHosts) state.namedHosts.add(h);
   const answers = countAnswers(messages);
-  if (!opts.egressState && answers > 0) {
-    const known = conversationContent.get(opts.conversationId);
+  if (fresh && answers > 0) {
     if (known && known.answers >= answers) {
       for (const c of known.carries) state.carries.add(c);
     } else {
@@ -202,9 +197,11 @@ export function rememberConversationContent(
   messages: readonly Message[],
   state: EgressState,
 ): void {
+  if (conversationId === 0) return;
   conversationContent.set(conversationId, {
     answers: countAnswers(messages),
     carries: new Set(state.carries),
+    namedHosts: new Set(state.namedHosts),
   });
 }
 
@@ -234,9 +231,19 @@ export async function egressTarget(
   const fromUrl = (raw: string): EgressTarget | null => {
     try {
       const u = new URL(raw);
-      if (u.protocol === "data:" || u.protocol === "about:") return null;
+      // `about:` pages load nothing from anywhere.
+      if (u.protocol === "about:") return null;
       const host = canonicalHost(u.hostname);
-      if (host) return { key: host, host, url: raw };
+      if (host && (u.protocol === "http:" || u.protocol === "https:")) {
+        return { key: host, host, url: raw };
+      }
+      // A page carried in the address itself (data:, blob:, …) can load
+      // anything from anywhere once opened.
+      return {
+        key: `?${raw}`,
+        host: `a ${u.protocol} page that can contact any site`,
+        url: raw,
+      };
     } catch {
       /* fall through */
     }
@@ -313,6 +320,14 @@ export class EgressGuard {
     readonly policy: EgressPolicy | undefined,
     private readonly confirm: AgentRunOptions["requestConfirmation"],
   ) {}
+
+  /**
+   * True when a request to a host nobody cleared would need an answer, so a
+   * redirect to another host must come back as a new request instead.
+   */
+  staysOnHost(): boolean {
+    return this.policy?.mode !== "allow" && this.state.carries.size > 0;
+  }
 
   /** Record what a finished call brought into the run. */
   noteResult(name: string): void {
@@ -403,10 +418,15 @@ export class EgressGuard {
     }
     const once = name + ONCE_SEPARATOR + v.target.url;
     if (this.#once.delete(once)) return { ok: true };
+    // Asked from inside a tool (a replayed skill step): choices that last for
+    // the run are made by the run's own approval step, so none are offered.
     const accepted = this.accept(
       name,
       v.target,
-      await this.confirm(name, args, risk, { egress: v.target }),
+      await this.confirm(name, args, risk, {
+        egress: v.target,
+        offersRunChoices: false,
+      }),
     );
     if (accepted.ok) this.#once.delete(once);
     return accepted;

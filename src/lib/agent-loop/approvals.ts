@@ -3,7 +3,11 @@
 
 import type { ProjectPolicy } from "../../types";
 import { IRREVERSIBLE_TOOLS, SHELL_TOOL } from "./dispatch";
-import { approvedByList, routineCommand } from "./shell-approvals";
+import {
+  approvedByList,
+  cwdStaysInProject,
+  routineCommand,
+} from "./shell-approvals";
 import { isFileTool, toolTargets } from "./tool-targets";
 import type { Risk } from "./types";
 
@@ -232,6 +236,10 @@ export function coveredByAdvanceApproval(
     const command = String(args.command ?? "");
     const routine = routineCommand(command, workspaceRoot);
     if (!routine) return false;
+    // A routine command run in another folder reads, or builds, another project.
+    if (args.cwd != null && !cwdStaysInProject(String(args.cwd), workspaceRoot)) {
+      return false;
+    }
     return (
       given.approveAllShell === true ||
       approvedByList(command, given.approvedShellPrefixes, workspaceRoot) ||

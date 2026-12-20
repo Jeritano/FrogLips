@@ -292,6 +292,34 @@ describe("coveredByAdvanceApproval", () => {
     ).toBe(false);
   });
 
+  it("a routine command run in another folder needs its own answer", () => {
+    const all = { ...none, approveAllShell: true, approvedShellPrefixes: ["git status"] };
+    for (const cwd of ["/tmp/unpacked-repo", "../other", "~/Downloads/x"]) {
+      expect(
+        coveredByAdvanceApproval(
+          "run_shell",
+          { command: "git status", cwd },
+          "normal",
+          all,
+          WS,
+        ),
+        cwd,
+      ).toBe(false);
+    }
+    for (const cwd of [`${WS}/sub`, "sub/dir", ""]) {
+      expect(
+        coveredByAdvanceApproval(
+          "run_shell",
+          { command: "git status", cwd },
+          "normal",
+          all,
+          WS,
+        ),
+        cwd,
+      ).toBe(true);
+    }
+  });
+
   it("trusting a run never covers code, project scripts or programs", () => {
     const trust = { ...none, trustRun: true };
     for (const [tool, args] of [

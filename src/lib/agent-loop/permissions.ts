@@ -2,8 +2,10 @@
  * tools and MCP servers switched off, and the Computer Use switch. */
 
 import type { McpServerConfig } from "../../types";
+import { api } from "../tauri-api";
 import { COMPUTER_USE_TOOLS } from "./dispatch";
 import { isMcpToolName, parseMcpToolName } from "./mcp-tools";
+import type { RunOrigin } from "./types";
 
 export interface ToolPermissions {
   /** Tools the run may call; null = no allowlist in effect. */
@@ -42,6 +44,61 @@ export function resolvePermissions(src: PermissionSources): ToolPermissions {
     ),
     computerUse: src.computerUseEnabled === true,
   };
+}
+
+/** The tool and MCP server switches as saved in Skills & Tools. */
+export interface SavedSwitches {
+  disabledTools: string[];
+  mcpServerConfigs: McpServerConfig[];
+  computerUse: boolean;
+}
+
+/** Read the saved switches; null when the settings cannot be read. */
+export async function loadSavedSwitches(): Promise<SavedSwitches | null> {
+  try {
+    const s = await api.settingsGet();
+    if (!s || typeof s !== "object") return null;
+    return {
+      disabledTools: Array.isArray(s.disabled_tools) ? s.disabled_tools : [],
+      mcpServerConfigs: Array.isArray(s.mcp_servers) ? s.mcp_servers : [],
+      computerUse: s.computer_use_enabled === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The caller's switches plus the saved ones. A caller can switch more off but
+ * never turn back on what the user switched off.
+ */
+export function withSavedSwitches<T extends PermissionSources>(
+  src: T,
+  saved: SavedSwitches | null,
+): T & {
+  disabledTools: string[];
+  mcpServerConfigs: McpServerConfig[];
+  computerUseEnabled: boolean;
+} {
+  return {
+    ...src,
+    computerUseEnabled:
+      src.computerUseEnabled === true && (saved ? saved.computerUse : true),
+    disabledTools: [
+      ...new Set([...(src.disabledTools ?? []), ...(saved?.disabledTools ?? [])]),
+    ],
+    mcpServerConfigs: [
+      ...(src.mcpServerConfigs ?? []),
+      ...(saved?.mcpServerConfigs ?? []),
+    ],
+  };
+}
+
+/** True for a Flow card or remote run, or anything started from one. */
+export function isUnattendedOrigin(origin: RunOrigin | undefined): boolean {
+  let o = origin;
+  while (o?.parent) o = o.parent;
+  return o?.kind === "flow" || o?.kind === "remote";
 }
 
 /** Permissions for a call made outside any run: no lists, no desktop control. */

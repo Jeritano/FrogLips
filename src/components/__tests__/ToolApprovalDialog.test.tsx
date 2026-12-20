@@ -137,6 +137,26 @@ describe("ToolApprovalDialog", () => {
     expect(got).toEqual(["a:aborted", "b:aborted"]);
   });
 
+  it("offers run-wide choices only where the run will honour them", () => {
+    const { queue } = mount();
+    const egress = { key: "x.test", host: "x.test", url: "https://x.test/?d=1" };
+    act(() => {
+      void queue().request("web_fetch", { url: egress.url }, "normal", { egress });
+    });
+    expect(q('[data-testid="agent-confirm-trust-run"]')).not.toBeNull();
+    expect(q('[data-testid="agent-confirm-egress"]')!.textContent).toMatch(/headers or/);
+    act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
+    act(() => {
+      void queue().request("web_fetch", { url: egress.url }, "normal", {
+        egress,
+        offersRunChoices: false,
+      });
+    });
+    expect(q('[data-testid="agent-confirm-trust-run"]')).toBeNull();
+    // Allowing the site for the run still works from there.
+    expect(q('[data-testid="agent-confirm-allow-host"]')).not.toBeNull();
+  });
+
   it("needs the acknowledgement for destructive calls", () => {
     const { queue } = mount();
     act(() => void queue().request("delete_path", { path: "/w/x" }, "destructive"));

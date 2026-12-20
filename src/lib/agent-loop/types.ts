@@ -126,6 +126,9 @@ export interface RunOrigin {
 export interface ConfirmContext {
   /** Set when the call would contact a site the user did not name. */
   egress?: EgressTarget;
+  /** False when asked from inside a tool rather than by the run's own approval
+   *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
+  offersRunChoices?: boolean;
   /** The run that asks. */
   origin?: RunOrigin;
   /** Aborts when that run stops; the request is then withdrawn. */
