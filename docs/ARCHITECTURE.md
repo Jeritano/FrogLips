@@ -311,7 +311,7 @@ ModelBrowser.pull()
 | MCP remote SSRF / DNS-rebinding | `validate_remote_url` + `resolve_pinned_addrs`: resolve host, reject blocked IPs (link-local incl. `169.254.169.254`, unspecified, multicast, Alibaba `100.100.100.200`), pin the client to the validated addresses |
 | MCP remote response flooding | Chunk-bounded body read against `MAX_RESULT_BYTES`; 256-tool-per-server cap; tool name/description/schema sanitized for prompt injection |
 | Cloud API keys (custom backends, MCP remotes) | macOS Keychain by default (account → key, e.g. `mcp:<name>`; ACL bound to the notarized signature), `0600` `secrets.json` fallback w/ auto-migration; read server-side per request, redacted from settings + logs |
-| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest: no read/write/connect in credential rows, no write to startup files and system paths, no rename of their parent folders, no SSH agent, no `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox, commands run only when a person approves each one in chat |
+| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest: no read/write/connect in credential rows, no write to startup files, Python startup-code entries and system paths, no replacing a link that leads to one, no rename of their parent folders, no SSH agent, no `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox the shell, code and AppleScript tools don't run |
 | Subprocess leaks | All children use `kill_on_drop(true)` + timeouts + a killed process group |
 
 ## Configuration
