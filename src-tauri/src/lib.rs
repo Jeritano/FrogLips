@@ -36,6 +36,8 @@ mod sse_decode;
 mod stream_cancel;
 mod task_queue;
 mod util;
+#[cfg(test)]
+mod window_access_tests;
 mod workflow_skills;
 mod workflows;
 
@@ -78,6 +80,12 @@ pub fn is_shutting_down() -> bool {
 
 use backend_process::ServerState;
 use commands::{NativeHandle, ServerHandle};
+
+/// The app's generated config, icons and window permissions. Generated once
+/// per crate, so tests use it from here too.
+fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 fn ensure_path_for_gui() {
@@ -872,7 +880,7 @@ pub fn run() {
             commands::maintenance::db_maintenance_vacuum,
             commands::maintenance::db_maintenance_restore_archived,
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application");
 
     // kill_on_drop on the child handles teardown; this is belt-and-suspenders

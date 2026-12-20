@@ -1,8 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Capability for the main, quick-prompt, and detached per-conversation windows (conv-*)",
-  "windows": ["main", "quick", "conv-*"],
+  "identifier": "conversation",
+  "description": "Detached per-conversation windows (conv-*): chat, agent and model commands, and file dialogs.",
+  "windows": [
+    "conv-*"
+  ],
   "permissions": [
     "core:default",
     "core:window:default",
@@ -16,15 +18,8 @@
     "core:window:allow-hide",
     "core:window:allow-close",
     "core:window:allow-set-focus",
-    "core:webview:allow-create-webview-window",
-    "updater:default",
-    "process:default",
-    "process:allow-restart",
+    "conversation-window",
     "dialog:default",
-    "dialog:allow-open",
-    "global-shortcut:default",
-    "global-shortcut:allow-register",
-    "global-shortcut:allow-unregister",
-    "global-shortcut:allow-is-registered"
+    "dialog:allow-open"
   ]
 }

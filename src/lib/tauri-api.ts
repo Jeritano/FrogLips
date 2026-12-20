@@ -1,4 +1,18 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
+
+/** Message for a command this window is not allowed to call. */
+export const MAIN_WINDOW_ONLY =
+  "This can only be done from the main Froglips window.";
+
+/** Calls an app command; one this window may not use fails with MAIN_WINDOW_ONLY. */
+function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  return tauriInvoke<T>(cmd, args).catch((e: unknown) => {
+    if (typeof e === "string" && e.includes(`${cmd} not allowed`)) {
+      throw MAIN_WINDOW_ONLY;
+    }
+    throw e;
+  });
+}
 
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
