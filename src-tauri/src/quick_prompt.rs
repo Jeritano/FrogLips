@@ -3,9 +3,9 @@
 // `quick-prompt-completed` event so the main ChatWindow can toast.
 //
 // Routes to whichever backend (MLX or Ollama) is currently running. Falls back
-// to the persisted `last_model` / `last_backend` if no server is live — this
-// is purely best-effort; if neither path resolves we emit an error chunk and
-// complete. Strict v1.3: no images, no history, no memory, no model picker.
+// to the persisted `last_model` / `last_backend` if none is — Ollama can answer
+// for those; for MLX we say that the model has to be started. If neither path
+// resolves we emit an error chunk and complete. Strict v1.3: no images, no history, no memory, no model picker.
 
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
@@ -211,9 +211,19 @@ pub fn toggle_window(app: &AppHandle) {
     }
 }
 
-/// Resolve the model + backend to use. Prefers the currently running server
-/// (read from settings.last_*), but does not start anything.
-fn resolve_default() -> Result<(String, String)> {
+fn server_state(app: &AppHandle) -> Result<crate::commands::ServerHandle> {
+    app.try_state::<crate::commands::ServerHandle>()
+        .map(|s| s.inner().clone())
+        .context("the model server is not available")
+}
+
+/// Resolve the model + backend to use: the running one, else the last one used.
+/// Does not start anything.
+async fn resolve_default(app: &AppHandle) -> Result<(String, String)> {
+    let running = server_state(app)?.status().await;
+    if let (true, Some(model), Some(backend)) = (running.running, running.model, running.backend) {
+        return Ok((model, backend));
+    }
     let s = settings::load();
     let backend = s
         .last_backend
@@ -235,11 +245,11 @@ async fn stream_mlx(
     model: String,
     prompt: String,
 ) -> Result<String> {
-    let url = format!(
-        "http://{}:{}/v1/chat/completions",
-        crate::backend_process::MLX_HOST,
-        crate::backend_process::MLX_PORT
-    );
+    let server = server_state(&app)?
+        .mlx_endpoint(&model)
+        .await?
+        .with_context(|| format!("\"{model}\" is not running — start it first"))?;
+    let url = format!("{}/v1/chat/completions", server.base_url());
     let body = serde_json::json!({
         "model": model,
         "stream": true,
@@ -252,6 +262,7 @@ async fn stream_mlx(
     // QUICK_HTTP definition site.
     let resp = QUICK_HTTP
         .post(&url)
+        .bearer_auth(server.token())
         .json(&body)
         .send()
         .await
@@ -437,7 +448,7 @@ pub async fn run(app: AppHandle, op_id: String, text: String) -> Result<(), Stri
         return Err("prompt too long (max 8 KiB)".into());
     }
 
-    let (model, backend) = match resolve_default() {
+    let (model, backend) = match resolve_default(&app).await {
         Ok(t) => t,
         Err(e) => {
             let _ = app.emit(

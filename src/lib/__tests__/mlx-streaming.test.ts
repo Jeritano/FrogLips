@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { streamChat } from "../mlx-client";
 import type { ServerStatus } from "../../types";
+
+const mlxEndpoint = vi.hoisted(() =>
+  vi.fn(async (_model: string) => ({
+    base_url: "http://127.0.0.1:50123",
+    token: "launch-secret",
+  })),
+);
+vi.mock("../tauri-api", () => ({ api: { mlxEndpoint } }));
+
+import { streamChat } from "../mlx-client";
 
 /**
  * Build a Response whose body is a ReadableStream emitting the given chunks
@@ -107,5 +116,57 @@ describe("streamChat — SSE line buffering", () => {
     const { deltas, sawDone } = await drain(streamChat(STATUS, []));
     expect(deltas.join("")).toBe("partial");
     expect(sawDone).toBe(true);
+  });
+});
+
+describe("streamChat — reaching the app's MLX server", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    mlxEndpoint.mockClear();
+  });
+
+  it("asks Rust for the running server and sends its secret", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      sseResponse(["data: [DONE]\n"]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await drain(streamChat(STATUS, []));
+    expect(mlxEndpoint).toHaveBeenCalledWith("test-model");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://127.0.0.1:50123/v1/chat/completions");
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer launch-secret",
+    );
+  });
+
+  it("leaves Ollama's OpenAI endpoint as it was", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      sseResponse(["data: [DONE]\n"]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const ollama = { ...STATUS, backend: "ollama", port: 11434 };
+    await drain(streamChat(ollama, []));
+    expect(mlxEndpoint).not.toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://localhost:11434/v1/chat/completions");
+    expect(init.headers).not.toHaveProperty("Authorization");
+  });
+
+  it("surfaces why the server cannot be reached, without fetching", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    mlxEndpoint.mockRejectedValueOnce("No model is running");
+    await expect(drain(streamChat(STATUS, []))).rejects.toThrow(
+      "No model is running",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stops waiting for a loading server when the user aborts", async () => {
+    mlxEndpoint.mockReturnValueOnce(new Promise(() => {}));
+    const ctrl = new AbortController();
+    const pending = drain(streamChat(STATUS, [], { signal: ctrl.signal }));
+    ctrl.abort();
+    await expect(pending).rejects.toBeDefined();
   });
 });

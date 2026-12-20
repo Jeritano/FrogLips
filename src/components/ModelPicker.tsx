@@ -639,9 +639,17 @@ export function ModelPicker({
         <div className="backend-recovery" role="alert">
           <div className="backend-recovery-head">
             <strong>
-              {gaveUp.model} ({gaveUp.backend}) kept crashing — auto-restart
-              gave up after {gaveUp.attempts}{" "}
-              {gaveUp.attempts === 1 ? "attempt" : "attempts"}.
+              {gaveUp.attempts === 0 ? (
+                <>
+                  {gaveUp.model} ({gaveUp.backend}) could not be started.
+                </>
+              ) : (
+                <>
+                  {gaveUp.model} ({gaveUp.backend}) kept crashing — auto-restart
+                  gave up after {gaveUp.attempts}{" "}
+                  {gaveUp.attempts === 1 ? "attempt" : "attempts"}.
+                </>
+              )}
             </strong>
             <button
               type="button"
@@ -681,11 +689,13 @@ export function ModelPicker({
             )}
           </div>
           <p className="backend-recovery-hint">
-            {recoverySuggestion
-              ? "The model likely needs more memory than this Mac can give it. Try the smaller model above, or lower its context window."
-              : "The model likely needs more memory than this Mac can give it, or its files are incomplete. Try re-downloading it or picking a smaller model."}
+            {gaveUp.attempts === 0
+              ? gaveUp.stderr_tail
+              : recoverySuggestion
+                ? "The model likely needs more memory than this Mac can give it. Try the smaller model above, or lower its context window."
+                : "The model likely needs more memory than this Mac can give it, or its files are incomplete. Try re-downloading it or picking a smaller model."}
           </p>
-          {gaveUp.stderr_tail.trim() && (
+          {gaveUp.attempts > 0 && gaveUp.stderr_tail.trim() && (
             <details className="backend-recovery-log">
               <summary>Show the last backend log lines</summary>
               <pre>{gaveUp.stderr_tail}</pre>

@@ -24,6 +24,17 @@ pub async fn start_server(
     state: State<'_, ServerHandle>,
     app: tauri::AppHandle,
 ) -> Result<ServerStatus, String> {
+    let status = start_model(&state, model, backend).await?;
+    let _ = app.emit("server-status", &status);
+    Ok(status)
+}
+
+/// Validate the pick, finish its download if needed, and start it.
+async fn start_model(
+    state: &ServerHandle,
+    model: String,
+    backend: String,
+) -> Result<ServerStatus, String> {
     if backend != "mlx" && backend != "ollama" {
         return Err(format!("invalid backend: {backend}"));
     }
@@ -40,9 +51,49 @@ pub async fn start_server(
         "mlx" => super::validate_hf_repo(&model)?,
         _ => unreachable!("backend already validated above"),
     }
-    let status = state.start(model, backend).await.map_err(map_err)?;
-    let _ = app.emit("server-status", &status);
-    Ok(status)
+    let request = state.begin_request();
+    if backend == "mlx" {
+        // The server itself runs offline, so every file has to be here first.
+        super::models::complete_hf_download(&model).await?;
+        let options = crate::mlx_server::LaunchOptions::from_settings();
+        if let Some(draft) = options.draft_model {
+            super::models::complete_hf_download(&draft).await?;
+        }
+        if !state.is_latest_request(request) {
+            return Ok(state.status().await);
+        }
+    }
+    state.start(model, backend).await.map_err(map_err)
+}
+
+/// How the app's own windows reach the running MLX server.
+#[derive(serde::Serialize)]
+pub struct MlxAccess {
+    base_url: String,
+    token: String,
+}
+
+/// Address and one-launch secret of the MLX server for `model`, waiting while
+/// it loads. If another model is running it is switched to `model`; if nothing
+/// is running this fails, so a stopped model is never started behind the
+/// user's back.
+#[tauri::command]
+pub async fn mlx_endpoint(
+    model: String,
+    state: State<'_, ServerHandle>,
+) -> Result<MlxAccess, String> {
+    super::validate_hf_repo(&model)?;
+    let mut server = state.mlx_endpoint(&model).await.map_err(map_err)?;
+    if server.is_none() {
+        start_model(&state, model.clone(), "mlx".into()).await?;
+        server = state.mlx_endpoint(&model).await.map_err(map_err)?;
+    }
+    let server =
+        server.ok_or_else(|| format!("Another model was started instead of \"{model}\""))?;
+    Ok(MlxAccess {
+        base_url: server.base_url(),
+        token: server.token().to_string(),
+    })
 }
 
 #[tauri::command]

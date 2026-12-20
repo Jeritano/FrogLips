@@ -377,10 +377,41 @@ fn metadata_from_hf_config(config: &serde_json::Map<String, serde_json::Value>) 
     }
 }
 
-/// Locate and parse a cached HF repo's `config.json`. The repo lives at
-/// `<hub>/models--<org>--<name>/snapshots/<rev>/config.json`; there may be
-/// several snapshot revisions, so pick the most recently modified. Returns the
-/// parsed JSON object, or None if the repo/config isn't present.
+/// Folder of one repo inside the HF hub cache.
+fn hf_repo_dir(hub: &Path, repo_id: &str) -> PathBuf {
+    hub.join(format!("models--{}", repo_id.replace('/', "--")))
+}
+
+/// The snapshot the Hugging Face libraries load for `repo_id`: the revision
+/// `refs/main` names. None when the repo is not cached.
+pub(crate) fn hf_snapshot_dir(hub: &Path, repo_id: &str) -> Option<PathBuf> {
+    let repo = hf_repo_dir(hub, repo_id);
+    let rev = std::fs::read_to_string(repo.join("refs/main")).ok()?;
+    let rev = rev.trim();
+    if rev.is_empty() || !rev.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(repo.join("snapshots").join(rev)).filter(|d| d.is_dir())
+}
+
+/// The most recently modified snapshot, for a cache without a usable
+/// `refs/main`.
+fn newest_snapshot(hub: &Path, repo_id: &str) -> Option<PathBuf> {
+    std::fs::read_dir(hf_repo_dir(hub, repo_id).join("snapshots"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .max_by_key(|e| {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
+        .map(|e| e.path())
+}
+
+/// Locate and parse a cached HF repo's `config.json`, from the revision that
+/// would be loaded. Returns the parsed JSON object, or None if the repo/config
+/// isn't present.
 fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
     // Reject anything that isn't a clean org/name HF repo so we never build a
     // traversal path from a hostile id (defense in depth — ids are validated
@@ -393,25 +424,7 @@ fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::V
         return None;
     }
     let hub = hf_hub_dir();
-    let encoded = format!("models--{}", repo_id.replace('/', "--"));
-    let snapshots = hub.join(&encoded).join("snapshots");
-
-    // Newest snapshot dir wins (a re-pull adds a new revision).
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(&snapshots).ok()?.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-            best = Some((mtime, p));
-        }
-    }
-    let snapshot = best?.1;
+    let snapshot = hf_snapshot_dir(&hub, repo_id).or_else(|| newest_snapshot(&hub, repo_id))?;
     let config_path = snapshot.join("config.json");
     let bytes = std::fs::read(&config_path).ok()?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -483,7 +496,7 @@ pub fn list_all_models() -> Result<ModelLists> {
     })
 }
 
-fn hf_hub_dir() -> PathBuf {
+pub(crate) fn hf_hub_dir() -> PathBuf {
     if let Ok(p) = std::env::var("HF_HOME") {
         return PathBuf::from(p).join("hub");
     }

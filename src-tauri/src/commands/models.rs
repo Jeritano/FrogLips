@@ -488,14 +488,48 @@ async fn run_ollama_signin() -> Result<(), String> {
     }
 }
 
+/// Download whatever is missing of `repo_id`, so it can be loaded without the
+/// network. Does nothing when the files are here, or while another download of
+/// the same repo runs (starting the model reports that one).
+pub(super) async fn complete_hf_download(repo_id: &str) -> Result<(), String> {
+    validate_hf_repo(repo_id)?;
+    if crate::download_registry::is_active(repo_id)
+        || crate::mlx_server::looks_complete(&models::hf_hub_dir(), repo_id)
+    {
+        return Ok(());
+    }
+    crate::diagnostics::info(
+        "models",
+        &format!("\"{repo_id}\" is not fully downloaded; downloading it before loading"),
+    );
+    pull_hf_model(repo_id.to_string())
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            format!("\"{repo_id}\" is not fully downloaded, and downloading it failed: {e}")
+        })
+}
+
+/// Environment for the external `hf` downloader: the app's own cache folder,
+/// and its egress proxy if one is set. The optional native transfer engines do
+/// not follow proxy settings, so they stay off while a proxy is in use.
+fn hf_download_env(cmd: &mut tokio::process::Command) {
+    cmd.env("HF_HUB_CACHE", models::hf_hub_dir());
+    let proxy = crate::net::proxy_env();
+    if !proxy.is_empty() {
+        cmd.env("HF_HUB_DISABLE_XET", "1")
+            .env_remove("HF_HUB_ENABLE_HF_TRANSFER")
+            .envs(proxy);
+    }
+}
+
 #[tauri::command]
 pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     validate_hf_repo(&repo_id)?;
     // Single-flight: mark this repo as downloading and hold the guard for the
     // whole pull. Refuse if a download is already in flight for it — a second
-    // concurrent downloader (another pull, or `mlx_lm.server` auto-started on
-    // select) races the same `.incomplete` blobs and corrupts the partial
-    // download. The guard clears the marker on return/drop (incl. the
+    // concurrent downloader races the same `.incomplete` blobs and corrupts the
+    // partial download. The guard clears the marker on return/drop (incl. the
     // kill_on_drop timeout path), so `start_server` can load once we finish.
     let _dl = crate::download_registry::begin(&repo_id)
         .ok_or_else(|| format!("{repo_id} is already downloading"))?;
@@ -521,18 +555,18 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
         // progress to stderr) so a long pull cannot buffer unbounded.
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg(sub).arg("--").arg(&repo_id);
-        // Route the external `hf` downloader through the anonymizing proxy too,
-        // so a HuggingFace pull doesn't leak the real IP while the in-app HTTP
-        // egress is proxied. No-op when no proxy is configured.
-        for (k, v) in crate::net::proxy_env() {
-            cmd.env(k, v);
-        }
+        hf_download_env(&mut cmd);
         match tokio::time::timeout(PULL_TIMEOUT, run_capped_pull(cmd)).await {
             Ok(Ok((success, stderr))) => {
                 if success && !stderr.contains("deprecated and no longer works") {
                     return Ok(format!("Downloaded {repo_id}"));
                 }
                 last_err = stderr;
+                if last_err.contains("socksio") {
+                    last_err = "the Hugging Face downloader cannot use your SOCKS proxy yet. \
+                                Install its support with: ~/.venvs/mlx/bin/pip install socksio"
+                        .into();
+                }
             }
             Ok(Err(e)) => {
                 last_err = e;
@@ -566,6 +600,22 @@ pub async fn ollama_library_fetch() -> Result<Vec<ollama_library::OllamaLibraryE
 #[tauri::command]
 pub async fn native_supported() -> bool {
     native_inference::native_enabled()
+}
+
+/// Where the native engine reads `model_id` from: the downloaded files, which
+/// needs no network. Its own downloader ignores the egress proxy, so it is only
+/// a fallback when no proxy is set.
+async fn native_model_source(model_id: &str) -> Result<String, String> {
+    let complete = complete_hf_download(model_id).await;
+    let files = models::hf_snapshot_dir(&models::hf_hub_dir(), model_id);
+    match (complete, files) {
+        (Ok(()), Some(dir)) => Ok(dir.to_string_lossy().into_owned()),
+        (Err(e), _) if crate::net::proxy_enabled() => Err(e),
+        (Ok(()), None) if crate::net::proxy_enabled() => Err(format!(
+            "\"{model_id}\" is still downloading — wait for the pull to finish, then press Start"
+        )),
+        _ => Ok(model_id.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -604,7 +654,11 @@ pub async fn native_load_model(
     }
 
     let _ = app.emit("native-loading", &model_id);
-    let rt = match native_inference::NativeRuntime::load(model_id.clone()).await {
+    let loaded = match native_model_source(&model_id).await {
+        Ok(source) => native_inference::NativeRuntime::load_from(model_id.clone(), source).await,
+        Err(e) => Err(anyhow::anyhow!(e)),
+    };
+    let rt = match loaded {
         Ok(rt) => rt,
         Err(e) => {
             // Emit `native-error` so the frontend's loading spinner stops.

@@ -21,10 +21,16 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::process::Command;
 
-/// Default port for the managed `llmpm serve` process. 8080 is llmpm's own
-/// default; we pick a less-common one to avoid clashing with other dev servers.
-const LLMPM_PORT: u16 = 8123;
 const LLMPM_HOST: &str = "localhost";
+
+/// A port nothing listens on right now, so a server that is already running is
+/// never mistaken for the one started here.
+fn free_port() -> Result<u16, String> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("no free local port: {e}"))
+}
 
 /// One managed `llmpm serve` child + what it's serving.
 #[derive(Default)]
@@ -180,6 +186,7 @@ pub async fn llmpm_install(
         cmd.arg("--quant").arg(q);
     }
     cmd.env("NO_COLOR", "1")
+        .envs(crate::net::proxy_env())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
@@ -242,7 +249,7 @@ pub async fn llmpm_serve(
     // Stop any existing serve first (single-port model).
     stop_inner(&state);
 
-    let port = LLMPM_PORT;
+    let port = free_port()?;
     let mut cmd = Command::new(&bin);
     cmd.arg("serve")
         .arg(&repo)
@@ -251,6 +258,7 @@ pub async fn llmpm_serve(
         .arg("--host")
         .arg(LLMPM_HOST)
         .env("NO_COLOR", "1")
+        .envs(crate::net::proxy_env())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // Reap the child when its handle drops (stop / app-exit teardown).
@@ -272,9 +280,12 @@ pub async fn llmpm_serve(
     // Readiness probe — model load can take tens of seconds.
     let base_url = format!("http://{LLMPM_HOST}:{port}/v1");
     let probe = format!("{base_url}/models");
-    let client = reqwest::Client::new();
+    let client = crate::mlx_server::loopback_client();
     let mut ready = false;
     for _ in 0..60 {
+        if !is_serving(&state, port) {
+            return Err(format!("llmpm serve stopped before {repo} was ready"));
+        }
         if client
             .get(&probe)
             .timeout(Duration::from_secs(3))
@@ -303,6 +314,14 @@ pub async fn llmpm_serve(
     })
 }
 
+/// True while the child started on `port` is the current one and still running.
+fn is_serving(state: &LlmpmState, port: u16) -> bool {
+    let mut guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .as_mut()
+        .is_some_and(|p| p.port == port && matches!(p.child.try_wait(), Ok(None)))
+}
+
 #[tauri::command]
 pub fn llmpm_stop(state: tauri::State<'_, LlmpmState>) -> Result<(), String> {
     stop_inner(&state);
@@ -311,18 +330,11 @@ pub fn llmpm_stop(state: tauri::State<'_, LlmpmState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn llmpm_serve_status(state: tauri::State<'_, LlmpmState>) -> LlmpmServeStatus {
-    let guard = match state.inner.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            return LlmpmServeStatus {
-                serving: false,
-                repo: None,
-                port: None,
-                base_url: None,
-            }
-        }
-    };
-    match guard.as_ref() {
+    let mut guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    let running = guard
+        .as_mut()
+        .and_then(|p| matches!(p.child.try_wait(), Ok(None)).then_some(p));
+    match running {
         Some(p) => LlmpmServeStatus {
             serving: true,
             repo: Some(p.repo.clone()),

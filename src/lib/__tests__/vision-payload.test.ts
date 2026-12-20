@@ -1,4 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("../tauri-api", () => ({
+  api: {
+    mlxEndpoint: async () => ({
+      base_url: "http://127.0.0.1:18080",
+      token: "launch-secret",
+    }),
+  },
+}));
 import { toOllamaMessages } from "../agent-loop/ollama-client";
 import { streamOllamaChat } from "../agent-loop/ollama-client";
 import { streamChat } from "../mlx-client";

@@ -21,6 +21,7 @@ mod maintenance;
 mod mcp;
 mod memory;
 mod messaging;
+mod mlx_server;
 mod models;
 mod native_inference;
 mod net;
@@ -352,21 +353,6 @@ pub fn run() {
                     });
                 }
 
-                // Reap an orphaned mlx_lm.server left holding the MLX port by a
-                // PRIOR app instance that exited uncleanly (force-quit / crash /
-                // external kill — where kill_on_drop never fired). Single-instance
-                // lock guarantees no live sibling owns it, so any squatter is a
-                // stale orphan. Without this it keeps ~model-sized RAM AND blocks
-                // the next spawn's bind, surfacing as "model server crashed
-                // repeatedly". Off the first-paint path.
-                // M2: gate the reap on idle + serialize it via the inner lock so
-                // it can never SIGKILL a child a concurrent start_server just
-                // spawned (which would read as a crash + spurious restart).
-                let s_reap = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    s_reap.reap_orphans_if_idle().await;
-                });
-
                 let s = state.clone();
                 let shutdown = shutdown_signal();
                 tauri::async_runtime::spawn(async move {
@@ -410,6 +396,13 @@ pub fn run() {
                         }
                         match s.poll().await {
                             WatchOutcome::Idle => {
+                                // Still loading after a crash: keep counting, or
+                                // a model that always dies while loading would
+                                // be restarted forever.
+                                let status = s.status().await;
+                                if status.running && !status.ready {
+                                    continue;
+                                }
                                 // Server seen healthy (or intentionally stopped):
                                 // a fresh crash budget AND clear any degraded /
                                 // gave-up health recorded earlier.
@@ -419,6 +412,20 @@ pub fn run() {
                                 attempts = 0;
                                 // Recovery re-arms the per-episode degraded warn.
                                 backend_degraded_warned = false;
+                            }
+                            WatchOutcome::StartFailed {
+                                model,
+                                backend,
+                                reason,
+                            } => {
+                                attempts = 0;
+                                s.emit_start_failed(&model, &backend, &reason);
+                                diagnostics::error_with(
+                                    "backend",
+                                    "the model could not be started",
+                                    serde_json::json!({ "model": model, "reason": reason }),
+                                );
+                                health::set("backend", health::HealthState::Failed, &reason);
                             }
                             WatchOutcome::Crashed { model, backend } => {
                                 // Ollama is externally managed — never relaunch
@@ -459,12 +466,17 @@ pub fn run() {
                                         "backoff_secs": backoff,
                                     }),
                                 );
+                                let request = s.latest_request();
                                 tokio::select! {
                                     _ = shutdown.notified() => break,
                                     _ = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => {}
                                 }
                                 if is_shutting_down() {
                                     break;
+                                }
+                                // The user started or stopped a model meanwhile.
+                                if !s.is_latest_request(request) {
+                                    continue;
                                 }
                                 if let Err(e) = s.start(model.clone(), backend.clone()).await {
                                     diagnostics::error_with(
@@ -517,7 +529,7 @@ pub fn run() {
                                 // Ollama is externally managed — surface degraded
                                 // but NEVER kill it. MLX is ours: route the wedged
                                 // server through the SAME restart machinery a crash
-                                // uses (stop first so the new spawn gets the port).
+                                // uses (stop first, so only one copy is in memory).
                                 if backend != "mlx" {
                                     continue;
                                 }
@@ -544,17 +556,21 @@ pub fn run() {
                                 attempts += 1;
                                 s.emit_restarting(&model, &backend, attempts);
                                 let backoff = restart_backoff_secs(attempts);
-                                // Stop the wedged child before relaunch so the new
-                                // spawn can bind the port. stop() sets the
-                                // intentional-stop flag, so the kill is not
-                                // re-classified as a crash by the next poll.
+                                // Stop the wedged child before relaunch. stop()
+                                // sets the intentional-stop flag, so the kill is
+                                // not re-classified as a crash by the next poll.
                                 s.stop().await;
+                                let request = s.latest_request();
                                 tokio::select! {
                                     _ = shutdown.notified() => break,
                                     _ = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => {}
                                 }
                                 if is_shutting_down() {
                                     break;
+                                }
+                                // The user started or stopped a model meanwhile.
+                                if !s.is_latest_request(request) {
+                                    continue;
                                 }
                                 if let Err(e) = s.start(model.clone(), backend.clone()).await {
                                     diagnostics::error_with(
@@ -619,6 +635,7 @@ pub fn run() {
             commands::server::start_server,
             commands::server::stop_server,
             commands::server::server_status,
+            commands::server::mlx_endpoint,
             commands::llmpm::llmpm_available,
             commands::llmpm::llmpm_installed_models,
             commands::llmpm::llmpm_install,

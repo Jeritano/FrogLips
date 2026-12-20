@@ -269,6 +269,11 @@ export const api = {
     invoke<ServerStatus>("start_server", { model, backend }),
   stopServer: () => invoke<void>("stop_server"),
   serverStatus: () => invoke<ServerStatus>("server_status"),
+  /** Address and per-launch secret of the MLX server for `model`, once it has
+   *  loaded. Switches the server to `model` if another one is loaded; rejects
+   *  when no model is running. */
+  mlxEndpoint: (model: string) =>
+    invoke<{ base_url: string; token: string }>("mlx_endpoint", { model }),
 
   /** Live host-machine facts (RAM / cores / CPU) for hardware-aware model sizing. */
   systemInfo: () => invoke<SystemInfo>("system_info"),

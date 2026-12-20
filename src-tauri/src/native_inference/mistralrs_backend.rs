@@ -54,11 +54,13 @@ impl Drop for Inner {
 }
 
 impl NativeRuntime {
-    /// Load a HF model by repo id (e.g. `"mlx-community/Llama-3.2-3B-Instruct-4bit"`)
-    /// onto the Metal device. Runs the heavy `load_model_from_hf` on a
-    /// blocking thread so the async runtime stays responsive.
-    pub async fn load(model_id: String) -> Result<Self> {
-        let id_for_load = model_id.clone();
+    /// Load the HF model `model_id` (e.g. `"mlx-community/Llama-3.2-3B-Instruct-4bit"`)
+    /// onto the Metal device. `source` is its downloaded snapshot folder, which
+    /// is read without any network access, or the repo id itself. Runs the heavy
+    /// `load_model_from_hf` on a blocking thread so the async runtime stays
+    /// responsive.
+    pub async fn load_from(model_id: String, source: String) -> Result<Self> {
+        let id_for_load = source;
         let pipeline = tokio::task::spawn_blocking(move || -> Result<_> {
             let device = candle_device()?;
             let loader = NormalLoaderBuilder::new(
@@ -451,7 +453,7 @@ impl NativeBackend for NativeRuntime {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
         Box::pin(async move {
             match model_ref {
-                ModelRef::HfRepo(id) => NativeRuntime::load(id).await,
+                ModelRef::HfRepo(id) => NativeRuntime::load_from(id.clone(), id).await,
                 ModelRef::GgufPath(_) => Err(anyhow!(
                     "mistralrs backend does not support local GGUF paths (use llama.cpp backend)"
                 )),

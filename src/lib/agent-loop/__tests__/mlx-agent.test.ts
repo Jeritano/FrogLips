@@ -24,6 +24,10 @@ vi.mock("../../tauri-api", () => {
       agentCancelShell: vi.fn(async () => {}),
       agentAuditRecord: vi.fn(async () => {}),
       agentSessionMetricsRecord: vi.fn(async () => {}),
+      mlxEndpoint: vi.fn(async (model: string) => ({
+        base_url: "http://127.0.0.1:4321",
+        token: `secret-for-${model}`,
+      })),
     },
   };
 });
@@ -31,6 +35,8 @@ vi.mock("../../tauri-api", () => {
 import { runAgentLoop } from "../runner";
 import type { AgentRunOptions } from "../types";
 import { streamMlxAgentChat } from "../../mlx-client";
+import { streamAgentChat } from "../agent-chat";
+import { api } from "../../tauri-api";
 
 const STATUS: ServerStatus = {
   running: true,
@@ -192,6 +198,10 @@ describe("runAgentLoop — backend:'mlx'", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstCall = fetchMock.mock.calls[0] as unknown[];
     expect(String(firstCall[0])).toContain("/v1/chat/completions");
+    const init = firstCall[1] as RequestInit;
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer secret-for-mlx-test-model",
+    );
 
     // The list_dir tool call was dispatched — a `tool` message with the
     // dispatcher's result is present in the final transcript.
@@ -272,5 +282,42 @@ describe("runAgentLoop — backend:'mlx'", () => {
     );
     expect(capMsg).toBeDefined();
     expect(final).toBe(capMsg?.content);
+  });
+});
+
+describe("streamAgentChat — backend:'mlx'", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("asks for the run's own model, not the one the status last named", async () => {
+    let body: Record<string, unknown> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        body = JSON.parse(String(init.body));
+        return sseResponse(["data: [DONE]\n\n"]);
+      }),
+    );
+    const opts = {
+      model: "flow-card-model",
+      messages: [],
+      conversationId: 0,
+      workspaceRoot: null,
+      backend: "mlx",
+      serverStatus: STATUS,
+      onUpdate: () => {},
+      onStatusChange: () => {},
+      requestConfirmation: async () => ({ approve: true }),
+      signal: new AbortController().signal,
+    } as AgentRunOptions;
+    await streamAgentChat(
+      opts,
+      [{ conversation_id: 0, role: "user", content: "hi" }],
+      [],
+      opts.signal!,
+      () => {},
+      () => {},
+    );
+    expect(api.mlxEndpoint).toHaveBeenLastCalledWith("flow-card-model");
+    expect(body.model).toBe("flow-card-model");
   });
 });
