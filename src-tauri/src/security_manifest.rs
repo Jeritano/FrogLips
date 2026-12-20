@@ -82,6 +82,8 @@ pub struct SecretPatterns {
     pub secret_name_words: Vec<String>,
     #[serde(rename = "nameExemptSuffixes")]
     pub name_exempt_suffixes: Vec<String>,
+    #[serde(rename = "nameExemptWords", default)]
+    pub name_exempt_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

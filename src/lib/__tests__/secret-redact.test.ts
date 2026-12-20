@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  endpointOrigin,
   hasCredentialShape,
+  nameIsSecret,
   redactSecretText,
   redactSecretValue,
   redactUrl,
@@ -83,5 +85,64 @@ describe("secret-redact", () => {
     expect(sameOrigin("https://api.x.example", "https://evil.example")).toBe(false);
     expect(sameOrigin("https://api.x.example", "http://api.x.example")).toBe(false);
     expect(sameOrigin("not a url", "not a url")).toBe(false);
+    expect(sameOrigin("api.x.example", "https://api.x.example/v1")).toBe(true);
+    expect(endpointOrigin("matrix.example.org")).toBe("https://matrix.example.org");
+    expect(endpointOrigin("  ")).toBeNull();
+  });
+
+  it("compares names word by word", () => {
+    for (const n of [
+      "api_key",
+      "apiKey",
+      "X-Api-Key",
+      "--access-token",
+      "OPENAI_API_KEY",
+      "Authorization",
+      "JSESSIONID",
+      "set-cookie",
+      "credentials",
+      "GITHUB_PAT",
+    ]) {
+      expect(nameIsSecret(n), n).toBe(true);
+    }
+    for (const n of [
+      "tokenizer",
+      "author",
+      "keyword",
+      "sessions",
+      "max_tokens",
+      "monkey",
+    ]) {
+      expect(nameIsSecret(n), n).toBe(false);
+    }
+    const line = "tokenizer: qwen2 author: Jane Roe sessions: 3 keyword=apple";
+    expect(redactSecretText(line)).toBe(line);
+  });
+
+  it("masks a whole Authorization header value whatever the scheme", () => {
+    for (const line of [
+      "Authorization: Token opaque0value1",
+      "authorization: Bot abc.def.ghi",
+    ]) {
+      expect(redactSecretText(line)).toMatch(/: <redacted>$/);
+    }
+    const out = redactSecretText(
+      "Authorization: Bearer opaqueBearerValue1 then sendMessage failed",
+    );
+    expect(out).toContain("then sendMessage failed");
+    expect(out).not.toContain("opaqueBearerValue1");
+  });
+
+  it("does not flag prose that follows an auth-scheme word", () => {
+    for (const prose of [
+      "User prefers basic explanations without jargon",
+      "Wants a weekly digest newsletter summary",
+    ]) {
+      expect(hasCredentialShape(prose)).toBe(false);
+      expect(looksLikeSecret(prose)).toBe(false);
+      expect(redactSecretText(prose)).toBe(prose);
+    }
+    expect(hasCredentialShape("Bearer abcdefghijklmnop0123")).toBe(true);
+    expect(hasCredentialShape("Basic dXNlcjpwYXNz")).toBe(true);
   });
 });

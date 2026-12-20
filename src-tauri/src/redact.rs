@@ -13,8 +13,10 @@ pub const MASK: &str = "<redacted>";
 struct Patterns {
     words: Vec<String>,
     exempt: Vec<String>,
+    exempt_words: Vec<String>,
     url: Regex,
     auth_scheme: Regex,
+    auth_header: Regex,
     flag_value: Regex,
     name_value: Regex,
     prefix_token: Regex,
@@ -49,9 +51,17 @@ static PATTERNS: Lazy<Patterns> = Lazy::new(|| {
             .iter()
             .map(|w| w.to_ascii_lowercase())
             .collect(),
+        exempt_words: sp
+            .name_exempt_words
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect(),
         url: re(r#"(?i)\b[a-z][a-z0-9+.\-]{1,15}://[^\s"'<>`]+"#),
         auth_scheme: re(
             r"(?i)\b(?P<scheme>bearer|basic|digest)(?P<ws>\s+)(?P<val>[A-Za-z0-9._~+/=\-]{8,})",
+        ),
+        auth_header: re(
+            r#"(?i)(?P<name>\b(?:proxy-)?authorization)(?P<sep>[ \t]*:[ \t]*)(?P<val>(?:[A-Za-z]{2,20}[ \t]+)?[^\s"',;]+)"#,
         ),
         flag_value: re(&format!(
             r#"(?i)(?P<flag>(?:^|\s)--?[a-z0-9_\-]*(?:{word_alt})[a-z0-9_\-]*)(?P<ws>\s+)(?P<val>"[^"]*"|'[^']*'|[^\s"'\-][^\s"']*)"#
@@ -68,28 +78,94 @@ static PATTERNS: Lazy<Patterns> = Lazy::new(|| {
 });
 
 /// Whether a key, header, flag or query-parameter NAME marks its value as a
-/// secret (`api_key`, `X-Api-Key`, `--access-token`, `GITHUB_PAT`).
+/// secret (`api_key`, `X-Api-Key`, `--access-token`, `GITHUB_PAT`). Names are
+/// compared word by word, so `tokenizer`, `author` or `keyword` are not secret.
 pub fn name_is_secret(name: &str) -> bool {
     let p = &*PATTERNS;
-    let l = name
-        .trim_matches(|c: char| c == '-' || c == '"' || c == '\'' || c.is_whitespace())
-        .to_ascii_lowercase();
+    let trimmed =
+        name.trim_matches(|c: char| c == '-' || c == '"' || c == '\'' || c.is_whitespace());
+    let l = trimmed.to_ascii_lowercase();
     if l.is_empty() || p.exempt.iter().any(|s| l.ends_with(s.as_str())) {
         return false;
     }
-    p.words.iter().any(|w| l.contains(w.as_str()))
-        || l == "pat"
-        || l.ends_with("-pat")
-        || l.ends_with("_pat")
+    if l == "pat" || l.ends_with("-pat") || l.ends_with("_pat") {
+        return true;
+    }
+    name_words(trimmed)
+        .iter()
+        .any(|w| word_is_secret(p, w.as_str()))
+}
+
+/// Lower-cased words of a name, split at non-alphanumerics and camelCase.
+fn name_words(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// One name word is secret when, after an optional `s`/`id`/`orization`
+/// tail, it is or ends with a listed word (`apikey`, `cookies`, `sessionid`).
+fn word_is_secret(p: &Patterns, word: &str) -> bool {
+    if p.exempt_words.iter().any(|e| e == word) {
+        return false;
+    }
+    ["", "s", "id", "orization"].iter().any(|tail| {
+        word.strip_suffix(tail).is_some_and(|base| {
+            !base.is_empty()
+                && !p.exempt_words.iter().any(|e| e == base)
+                && p.words.iter().any(|w| base.ends_with(w.as_str()))
+        })
+    })
+}
+
+/// Whether the value after an auth scheme is a credential rather than the
+/// next word of prose: an encoded-looking value (a digit, `=`, `+`, `/`, or an
+/// uppercase letter after the first), or after `Bearer` also a long or
+/// punctuated token.
+fn auth_value_is_secret(scheme: &str, val: &str) -> bool {
+    let encoded = val
+        .chars()
+        .any(|ch| ch.is_ascii_digit() || matches!(ch, '=' | '+' | '/'))
+        || val.chars().skip(1).any(|ch| ch.is_ascii_uppercase());
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return encoded;
+    }
+    encoded || val.len() >= 16 || val.chars().any(|ch| matches!(ch, '.' | '_' | '-' | '~'))
+}
+
+fn has_auth_secret(s: &str) -> bool {
+    PATTERNS
+        .auth_scheme
+        .captures_iter(s)
+        .any(|c| auth_value_is_secret(&c["scheme"], &c["val"]))
 }
 
 /// Whether `s` contains a credential shape (known token prefix, token shape,
-/// bearer value or URL userinfo).
+/// auth-scheme credential or URL userinfo). Uses the same rules as
+/// [`redact_text`], so ordinary prose is not flagged.
 pub fn looks_secret(s: &str) -> bool {
     let p = &*PATTERNS;
     p.prefix_token.is_match(s)
         || p.shapes.iter().any(|r| r.is_match(s))
-        || p.auth_scheme.is_match(s)
+        || has_auth_secret(s)
         || url_has_userinfo(s)
 }
 
@@ -184,7 +260,7 @@ fn redact_tokens(s: &str) -> String {
 }
 
 /// Mask credentials anywhere in free text: URLs (via [`redact_url`]),
-/// `Bearer <value>`, `--token <value>`, `name=value` / `"name": "value"` /
+/// `Bearer <value>`, whole `Authorization:` header values, `--token <value>`, `name=value` / `"name": "value"` /
 /// `Name: value` with a secret-looking name, known token prefixes and token
 /// shapes. Ordinary words, paths and numbers stay readable.
 pub fn redact_text(s: &str) -> String {
@@ -195,17 +271,16 @@ pub fn redact_text(s: &str) -> String {
     let out = p.url.replace_all(s, |c: &Captures| redact_url(&c[0]));
     let out = p.auth_scheme.replace_all(&out, |c: &Captures| {
         let scheme = &c["scheme"];
-        let val = &c["val"];
-        // `basic`/`digest` also start ordinary prose; only mask an
-        // encoded-looking value for those.
-        let encoded = val
-            .chars()
-            .any(|ch| ch.is_ascii_digit() || matches!(ch, '=' | '+' | '/'));
-        if scheme.eq_ignore_ascii_case("bearer") || encoded {
+        if auth_value_is_secret(scheme, &c["val"]) {
             format!("{scheme}{}{MASK}", &c["ws"])
         } else {
             c[0].to_string()
         }
+    });
+    // An `Authorization:` header value (scheme and credential) is secret
+    // whatever the scheme.
+    let out = p.auth_header.replace_all(&out, |c: &Captures| {
+        format!("{}{}{MASK}", &c["name"], &c["sep"])
     });
     let out = p.flag_value.replace_all(&out, |c: &Captures| {
         if name_is_secret(&c["flag"]) {
@@ -344,6 +419,23 @@ pub fn url_origin(raw: &str) -> Option<String> {
     ))
 }
 
+/// Origin a stored credential is bound to. Like [`url_origin`], but a value
+/// without a scheme counts as `https://` (as the messaging connectors read a
+/// bare host), and a non-empty value that still does not parse is kept as
+/// written, so changing it always counts as a change. Blank is `None`.
+pub fn endpoint_origin(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let with_scheme = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    url_origin(&with_scheme).or_else(|| Some(format!("unparsed:{}", t.to_ascii_lowercase())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +519,82 @@ mod tests {
         assert_eq!(redact_text(line), line);
         let basic = "basic setup finished for the bearer of good news";
         assert_eq!(redact_text(basic), basic);
+    }
+
+    #[test]
+    fn names_are_compared_word_by_word() {
+        for secret in [
+            "api_key",
+            "apiKey",
+            "X-Api-Key",
+            "--access-token",
+            "OPENAI_API_KEY",
+            "Authorization",
+            "Proxy-Authorization",
+            "sessionid",
+            "JSESSIONID",
+            "set-cookie",
+            "client_secret",
+            "credentials",
+            "GITHUB_PAT",
+        ] {
+            assert!(name_is_secret(secret), "{secret} should be secret");
+        }
+        for plain in [
+            "tokenizer",
+            "author",
+            "keyword",
+            "keyboard",
+            "sessions",
+            "max_tokens",
+            "monkey",
+            "authored_by",
+        ] {
+            assert!(!name_is_secret(plain), "{plain} should not be secret");
+        }
+        let line = "tokenizer: qwen2 author: Jane Roe sessions: 3 keyword=apple";
+        assert_eq!(redact_text(line), line);
+    }
+
+    #[test]
+    fn authorization_header_value_is_masked_whatever_the_scheme() {
+        for line in [
+            "Authorization: Token opaque0value1",
+            "authorization: Bot abc.def.ghi",
+            "Proxy-Authorization: Negotiate YIIabc",
+        ] {
+            let out = redact_text(line);
+            assert!(out.ends_with(": <redacted>"), "{line} -> {out}");
+        }
+    }
+
+    #[test]
+    fn prose_after_auth_scheme_words_is_not_a_credential() {
+        for prose in [
+            "User prefers basic explanations without jargon",
+            "Wants a weekly digest newsletter summary",
+            "basic configuration of the router",
+        ] {
+            assert!(!looks_secret(prose), "{prose}");
+            assert_eq!(redact_text(prose), prose);
+        }
+        assert!(looks_secret("Bearer abcdefghijklmnop0123"));
+        assert!(looks_secret("Basic dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn endpoint_origin_reads_bare_hosts_as_https() {
+        assert_eq!(
+            endpoint_origin("matrix.example.org").as_deref(),
+            Some("https://matrix.example.org:443")
+        );
+        assert_eq!(
+            endpoint_origin("https://matrix.example.org/").as_deref(),
+            endpoint_origin("matrix.example.org").as_deref()
+        );
+        assert_eq!(endpoint_origin("  "), None);
+        assert_ne!(endpoint_origin("a b c"), endpoint_origin("d e f"));
+        assert!(endpoint_origin("a b c").is_some());
     }
 
     #[test]

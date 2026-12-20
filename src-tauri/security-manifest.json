@@ -89,7 +89,7 @@
   },
 
   "secretPatterns": {
-    "_doc": "Credential shapes masked before text leaves the app (diagnostics bundle, logs, audit rows, frontend diagnostics) and refused as memories. Shared by src-tauri/src/redact.rs and src/lib/secret-redact.ts. tokenPrefixes: a token that starts at a word boundary with the prefix and continues with at least minTokenBody chars of [A-Za-z0-9_.+/=-]. tokenShapes: regexes valid in both Rust regex and JavaScript. secretNameWords: a key, header, flag or query name containing one of these words (case-folded) marks its value as secret; names ending in a word from nameExemptSuffixes are counters, not secrets.",
+    "_doc": "Credential shapes masked before text leaves the app (diagnostics bundle, logs, audit rows, frontend diagnostics) and refused as memories. Shared by src-tauri/src/redact.rs and src/lib/secret-redact.ts. tokenPrefixes: a token that starts at a word boundary with the prefix and continues with at least minTokenBody chars of [A-Za-z0-9_.+/=-]. tokenShapes: regexes valid in both Rust regex and JavaScript. secretNameWords: a key, header, flag or query name containing one of these words (case-folded) marks its value as secret; names are split into words at separators and camelCase; a word matches when it is a listed word, ends with one (apikey), or is one plus s/id/orization (cookies, sessionid, authorization); names ending in nameExemptSuffixes and words in nameExemptWords are counters or ordinary words, not secrets.",
     "minTokenBody": 16,
     "tokenPrefixes": [
       "sk-", "sk_", "pk_live_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
@@ -105,6 +105,7 @@
       "key", "token", "secret", "password", "passwd", "pwd", "auth", "credential",
       "bearer", "cookie", "session", "signature"
     ],
-    "nameExemptSuffixes": ["tokens", "keys", "_count", "_len"]
+    "nameExemptSuffixes": ["tokens", "keys", "sessions", "_count", "_len"],
+  "nameExemptWords": ["tokens", "keys", "sessions", "monkey", "donkey", "turkey", "hockey", "jockey", "whiskey", "turnkey", "lackey", "hotkey", "hotkeys"]
   }
 }
