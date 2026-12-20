@@ -75,7 +75,7 @@ Shared helpers extracted from the old monolith: `expand_home`, blob/`Vec` conver
 
 ### `agent/`
 
-Agent logic split into a module tree (`agent/fs.rs`, `agent/git.rs`, `agent/shell.rs`, `agent/web.rs`, `agent/code.rs`, `agent/system.rs`, `agent/browser.rs`, `agent/fs_watcher.rs`). Pure logic — no Tauri dependency aside from being called by command wrappers. Defines:
+Agent logic split into a module tree (`agent/fs.rs`, `agent/git.rs`, `agent/shell.rs`, `agent/web.rs`, `agent/code.rs`, `agent/format.rs`, `agent/safe_io.rs`, `agent/system.rs`, `agent/browser.rs`, `agent/fs_watcher.rs`). Pure logic — no Tauri dependency aside from being called by command wrappers. Defines:
 
 - `validate_path` / `resolve_path` — canonicalize, reject `..`, then check against `is_protected_for_read` / `is_protected_for_write` and `within_workspace`.
 - `ToolError` enum, JSON-serialized — `not_found`, `permission_denied`, `protected`, `outside_workspace`, `invalid_argument`, `too_large`, `timeout`, `cancelled`, `io`.
@@ -164,7 +164,7 @@ Incidental concerns remain in focused hooks under `src/hooks/`:
 
 - `useChatSend` — the send pipeline (above).
 - `useAgentSettings` — agent preset, allowlist, approval flags, shell-prefix approvals.
-- `useCitationOpener` — workspace-confined citation-chip file opens.
+- `useCitationOpener` — workspace-confined citation-chip file opens; asks the backend for the real file first and confirms it once per file.
 - `useAskUserModal` — the `ask_user` modal state.
 - `useQuickPromptToast` — quick-prompt completion toast.
 - `usePlatformChrome` / `useWindowGeometry` — window chrome and geometry.
@@ -299,7 +299,8 @@ ModelBrowser.pull()
 | Threat | Mitigation |
 |---|---|
 | Path traversal (`../../etc/passwd`) | `resolve_path` rejects `..` explicitly + canonicalizes via `fs::canonicalize` |
-| Symlink escape (`/tmp/link → /etc/passwd`) | Canonical path checked against protected list and workspace root |
+| Symlink escape (`/tmp/link → /etc/passwd`) | Canonical path checked against protected list and workspace root, then opened with `O_NOFOLLOW_ANY` (`agent/safe_io.rs`) so a link swapped in later is refused |
+| Repository-named programs (hooks, filters, diff/textconv, signing, fsmonitor) | Git tools override them by config, refuse discovered bare repos, and run git under a Seatbelt profile allowing no other program; `.git` contents write-blocked for file tools |
 | Reading credentials | `is_protected_for_read` blocks `.env*`, `credentials*`, `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, Cookies, sudoers, TCC |
 | Writing to system paths | `is_protected_for_write` adds `/System`, `/etc`, `/private/etc`, `/Applications/Froglips.app` |
 | Destructive shell | `classify_shell_risk` flags `rm -rf /`, `mkfs`, `dd of=/dev/`, `:(){:|:&};:`, fork-bombs, `sudo`, `curl … | sh` — UI shows red banner |

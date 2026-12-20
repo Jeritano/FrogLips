@@ -202,7 +202,7 @@ The agent has direct access via these tools. Grouped:
 | `applescript_run` | Execute AppleScript via osascript (approval) |
 | `open_app` | Launch an app by name via `open -a` (approval) |
 | `show_notification` | Native notification |
-| `screenshot` | `screencapture -x -t png` |
+| `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
 | `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (set requires approval) |
 
 **Git**
@@ -213,7 +213,9 @@ The agent has direct access via these tools. Grouped:
 | `git_log` | Oneline log (default 20, max 200) |
 | `git_show` | Inspect a commit / tag / ref |
 | `git_branches` | List local + remote branches |
-| `git_commit` | Commit already-staged changes (approval) |
+| `git_commit` | Commit already-staged changes (approval). Hooks are not run; refuses when commits must be signed |
+
+The git tools never run programs a repository names (hooks, filters such as Git LFS, external diff tools, signing programs). Results can therefore differ from your own git: the result then carries a `note` naming the setting. A bare repository nested inside a project is refused.
 
 **Web**
 | Tool | What it does |
@@ -227,7 +229,7 @@ The agent has direct access via these tools. Grouped:
 |---|---|
 | `find_definition` | Heuristic regex for fn/def/class/struct/etc. defs of a symbol |
 | `find_references` | Word-boundary regex references |
-| `format_code` | prettier / rustfmt / black / gofmt / swift-format by extension |
+| `format_code` | prettier / rustfmt / black / gofmt / swift-format by extension. Uses the project's settings as data only; a Prettier config written in JavaScript, or one with plugins, is refused (use `run_shell`). Undoable |
 
 **Background tasks + control flow**
 | Tool | What it does |
@@ -256,7 +258,7 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 - The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`).
 - **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow all remaining actions for this task** before clicking **Allow**. For the rest of *that single agent run* every normal-risk tool call auto-approves so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive-risk calls, shell, or MCP tools — those always re-confirm. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
 - **Path-aware risk escalation** — writes targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
-- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
+- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
 - **MCP server tools always require confirmation** — they can't be auto-approved, even with a session "approve all" active, and they're explicitly excluded from the unattended scheduled-workflow auto-approve.
@@ -510,7 +512,7 @@ Shift+Enter) to step through hits; Esc closes the bar.
 - **Sidebar collapse**: a collapse/expand toggle hides the conversation sidebar to give the chat full width. State is remembered.
 - **Resizable sidebars**: drag the grab handle on the left nav's outer edge to set its width, and the handle on a Templates rail's inner edge to set the rail's width. Both widths persist. The whole-app frame is a tight 4px perimeter.
 - **Markdown rendering**: assistant + user messages render Markdown with code-block syntax highlighting for 20+ languages.
-- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips confirms the resolved path and opens it. Opens are confined to the workspace root; absolute or traversal paths are rejected.
+- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips shows the real file it points to (and the link it came through, if any), asks once per file, and opens it in your editor or text editor. Opens are confined to the workspace root; absolute or traversal paths are rejected, and only text and source files open.
 - **Scroll behavior**: the chat sticks to the bottom while a reply streams, but if you scroll up to read, autoscroll pauses so you aren't yanked back down — it resumes when you return to the bottom.
 - **Empty-chat landing**: a brand-new chat shows clickable example prompts instead of a blank surface; click one to drop it into the composer.
 - **Reduced motion**: entrance animations are disabled when your system "reduce motion" setting is on.
