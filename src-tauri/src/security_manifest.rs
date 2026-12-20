@@ -68,6 +68,22 @@ pub struct InjectionRoleTokens {
     pub tokens: Vec<InjectionRoleToken>,
 }
 
+/// Credential shapes shared by the Rust redactor (`redact.rs`) and the TS
+/// redactor (`src/lib/secret-redact.ts`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretPatterns {
+    #[serde(rename = "minTokenBody")]
+    pub min_token_body: usize,
+    #[serde(rename = "tokenPrefixes")]
+    pub token_prefixes: Vec<String>,
+    #[serde(rename = "tokenShapes")]
+    pub token_shapes: Vec<String>,
+    #[serde(rename = "secretNameWords")]
+    pub secret_name_words: Vec<String>,
+    #[serde(rename = "nameExemptSuffixes")]
+    pub name_exempt_suffixes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SecurityManifest {
     #[serde(rename = "protectedPaths")]
@@ -76,6 +92,8 @@ pub struct SecurityManifest {
     pub credential_basenames: CredentialBasenames,
     #[serde(rename = "injectionRoleTokens")]
     pub injection_role_tokens: InjectionRoleTokens,
+    #[serde(rename = "secretPatterns")]
+    pub secret_patterns: SecretPatterns,
 }
 
 /// Raw manifest text, baked into the binary at compile time.

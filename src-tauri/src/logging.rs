@@ -19,10 +19,10 @@ static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 fn log_dir() -> Option<PathBuf> {
     let base = dirs::home_dir()?.join(".local-llm-app");
     std::fs::create_dir_all(&base).ok()?;
-    // Restrict the runtime dir to 0700 so the rolling app.log / diag.log (which
-    // the appender creates with default perms) — and the DB — aren't readable by
-    // other local users. crash.log/settings/secrets are already 0600 per-file;
-    // this protects the logs that aren't (sec audit 2026-06).
+    // Restrict the runtime dir to 0700 so the rolling app.<date>.log / diag.log
+    // (created with default perms) and the DB aren't readable by other local
+    // users. crash.log is 0600 per-file; settings.json and secrets.json live in
+    // the config dir and are written 0600 by settings.rs.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -31,9 +31,37 @@ fn log_dir() -> Option<PathBuf> {
     Some(base)
 }
 
-/// Path of the active log file.
+/// Base path in the runtime dir used to locate sibling files (diag.log). The
+/// rolling appender itself writes `app.<date>.log`; see [`current_log_file`].
 pub fn log_path() -> Option<PathBuf> {
     log_dir().map(|d| d.join("app.log"))
+}
+
+/// The newest rolling log file in `dir`: `app.<date>.log` written by the daily
+/// appender (or a legacy plain `app.log`), chosen by modification time.
+fn newest_log_in(dir: &std::path::Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n == "app.log" || (n.starts_with("app.") && n.ends_with(".log"))
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.modified().ok()?, e.path()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, p)| p)
+}
+
+/// Path of the log file the appender is currently writing.
+pub fn current_log_file() -> Option<PathBuf> {
+    newest_log_in(&log_dir()?)
 }
 
 /// Initialize the rolling on-disk logger. Idempotent — only the first call
@@ -72,10 +100,10 @@ pub fn init() {
         .try_init();
 }
 
-/// Read the tail of the current `app.log`, capped at `max_bytes`. Returns an
+/// Read the tail of the newest log file, capped at `max_bytes`. Returns an
 /// empty string when no log exists. Used by the diagnostics bundle exporter.
 pub fn read_tail(max_bytes: usize) -> String {
-    let Some(path) = log_path() else {
+    let Some(path) = current_log_file() else {
         return String::new();
     };
     let Ok(data) = std::fs::read(&path) else {
@@ -83,4 +111,28 @@ pub fn read_tail(max_bytes: usize) -> String {
     };
     let start = data.len().saturating_sub(max_bytes);
     String::from_utf8_lossy(&data[start..]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_log_picks_dated_rolling_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("diag.log"), "frontend").unwrap();
+        std::fs::write(dir.path().join("app.2026-12-18.log"), "older").unwrap();
+        // Ensure a strictly newer mtime for the second file.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.path().join("app.2026-12-19.log"), "newest").unwrap();
+        let got = newest_log_in(dir.path()).expect("a log file");
+        assert_eq!(got.file_name().unwrap(), "app.2026-12-19.log");
+    }
+
+    #[test]
+    fn newest_log_none_when_no_app_log() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("diag.log"), "frontend").unwrap();
+        assert!(newest_log_in(dir.path()).is_none());
+    }
 }

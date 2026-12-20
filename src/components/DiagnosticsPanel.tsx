@@ -567,7 +567,7 @@ export function DiagnosticsPanel({ open, onClose }: Props) {
               href="https://github.com/Jeritano/FrogLips/issues/new"
               target="_blank"
               rel="noreferrer"
-              title="Open a new issue on GitHub (attach the diagnostics bundle)"
+              title="Open a new issue on GitHub. The diagnostics bundle masks keys and personal fields; review it before attaching."
             >
               Report an issue ↗
             </a>

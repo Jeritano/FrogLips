@@ -1,0 +1,78 @@
+import { describe, expect, it } from "vitest";
+import {
+  hasCredentialShape,
+  redactSecretText,
+  redactSecretValue,
+  redactUrl,
+} from "../secret-redact";
+import { looksLikeSecret } from "../memory-client";
+
+describe("secret-redact", () => {
+  it("masks current key formats, flags, headers and bot tokens", () => {
+    const line = [
+      "spawn --token=ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      '{"api_key":"opaque-value-1","note":"sk-ant-' + 'api03-AAAAAAAAAAAAAAAAAAAA"}',
+      "Authorization: Bearer opaqueBearerValue1",
+      "sendMessage failed (https://api.telegram.org/bot123456789:" +
+        "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ/sendMessage)",
+      "x-api-key: sk-or-v1-" + "0123456789abcdef0123",
+      "--access-token opaque0123456789value",
+    ].join(" ");
+    const out = redactSecretText(line);
+    for (const leaked of [
+      "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "opaque-value-1",
+      "sk-ant-api03",
+      "opaqueBearerValue1",
+      "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ",
+      "sk-or-v1",
+      "opaque0123456789value",
+    ]) {
+      expect(out).not.toContain(leaked);
+    }
+    expect(out).toContain("api.telegram.org");
+  });
+
+  it("leaves ordinary diagnostics readable", () => {
+    const line =
+      "ingested 12 files from /Users/me/notes in 340ms (max_tokens=4096, model=qwen2.5)";
+    expect(redactSecretText(line)).toBe(line);
+  });
+
+  it("masks URL userinfo and query values", () => {
+    expect(redactUrl("https://u:p@host.example:8443/a?api_key=s&x=1#f")).toBe(
+      "https://<redacted>@host.example:8443/a?api_key=<redacted>&x=<redacted>#<redacted>",
+    );
+  });
+
+  it("masks values by key name in structured detail", () => {
+    const out = JSON.stringify(
+      redactSecretValue({
+        headers: { "x-api-key": "opaque", Accept: "application/json" },
+        env: { DATABASE_URL: "anything" },
+        message: "plain",
+      }),
+    );
+    expect(out).not.toContain("opaque");
+    expect(out).not.toContain("anything");
+    expect(out).toContain("application/json");
+    expect(out).toContain("plain");
+  });
+
+  it("memory secret filter recognises formats the old list missed", () => {
+    for (const v of [
+      "sk-ant-" + "api03-abcdefghijklmnopqrstuvwxyz",
+      "sk-proj-" + "abcdefghijklmnopqrstuvwxyz0123",
+      "sk-or-v1-0123456789abcdef0123456789",
+      "github_pat_" + "11ABCDEFG0123456789_abcdefghij",
+      "glpat-" + "abcdefghijklmnopqrst",
+      "AIza" + "SyA1234567890abcdefghijklmnopqrstuv",
+      "xapp-" + "1-A0123456789-0123456789-abcdef",
+      "ghu_" + "abcdefghijklmnopqrstuvwxyz0123456789",
+    ]) {
+      expect(looksLikeSecret(v)).toBe(true);
+      expect(hasCredentialShape(v)).toBe(true);
+    }
+    expect(looksLikeSecret("I prefer dark mode and short answers")).toBe(false);
+  });
+});

@@ -18,6 +18,8 @@
  *     observe failures here without altering control flow.
  */
 
+import { redactSecretText, redactSecretValue } from "./secret-redact";
+
 export type DiagLevel = "info" | "warn" | "error";
 
 export interface DiagEntry {
@@ -66,8 +68,16 @@ function hydrate(): void {
           ? item.level
           : "info";
       const source = typeof item.source === "string" ? item.source : "unknown";
-      const message = typeof item.message === "string" ? item.message : "";
-      entries.push({ ts, level, source, message, detail: item.detail });
+      const message =
+        typeof item.message === "string" ? redactSecretText(item.message) : "";
+      // Entries persisted by an older build may predate redaction.
+      entries.push({
+        ts,
+        level,
+        source,
+        message,
+        detail: redactSecretValue(item.detail),
+      });
     }
   } catch {
     /* hydration failure is non-fatal — start with empty buffer */
@@ -134,12 +144,14 @@ function notify(): void {
 export function logDiag(entry: Omit<DiagEntry, "ts">): void {
   hydrate();
   try {
+    // Credentials never enter the ring buffer, localStorage or the copied
+    // JSON: message and detail are redacted before they are stored.
     const e: DiagEntry = {
       ts: Date.now(),
       level: entry.level,
       source: entry.source,
-      message: entry.message,
-      detail: normaliseDetail(entry.detail),
+      message: redactSecretText(entry.message),
+      detail: redactSecretValue(normaliseDetail(entry.detail)),
     };
     entries.push(e);
     while (entries.length > CAP_ENTRIES) entries.shift();

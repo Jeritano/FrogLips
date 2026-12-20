@@ -648,54 +648,9 @@ pub async fn start_server(
     }
 
     // Log the command line + env var NAMES so a surprise/unexpected server spawn
-    // is visible in Diagnostics. MCP args routinely carry secrets positionally
-    // (`--token ghp_…`, `--api-key sk_…`, `postgres://u:p@host`), so redact them
-    // before logging — env values were already withheld; args were not, and the
-    // log feeds the shareable diagnostics bundle (sec audit 2026-06). Uses the
-    // shared credential-shape predicate so the rule stays in one place.
-    let safe_args: Vec<String> = {
-        let secret_flag = |s: &str| {
-            let l = s.to_ascii_lowercase();
-            l.contains("token")
-                || l.contains("secret")
-                || l.contains("password")
-                || l.contains("apikey")
-                || l.contains("api-key")
-                || l.contains("api_key")
-                || l.ends_with("key")
-                || l.ends_with("-pat")
-        };
-        let mut out = Vec::with_capacity(args.len());
-        let mut redact_next = false;
-        for a in &args {
-            if redact_next {
-                out.push("<redacted>".to_string());
-                redact_next = false;
-                continue;
-            }
-            if let Some((k, v)) = a.split_once('=') {
-                if !v.is_empty() && secret_flag(k) {
-                    out.push(format!("{k}=<redacted>"));
-                    continue;
-                }
-            }
-            if a.starts_with('-') && secret_flag(a) {
-                out.push(a.clone());
-                redact_next = true; // next positional is the secret value
-                continue;
-            }
-            if a.contains("://") {
-                out.push(crate::commands::misc::mask_url_userinfo(a));
-                continue;
-            }
-            if crate::commands::misc::value_looks_secret(a) {
-                out.push("<redacted>".to_string());
-                continue;
-            }
-            out.push(a.clone());
-        }
-        out
-    };
+    // is visible in Diagnostics. Args go through the shared redactor (the same
+    // one the diagnostics bundle uses); env values are never logged.
+    let safe_args: Vec<String> = crate::redact::redact_args(&args);
     crate::diagnostics::warn_with(
         "mcp",
         &format!(
@@ -1299,22 +1254,10 @@ fn resolve_pinned_addrs(raw: &str) -> Result<(String, Vec<std::net::SocketAddr>)
     Ok((host, addrs))
 }
 
-/// Return a display copy of `raw` with any embedded userinfo
-/// (`scheme://user:pass@host/…`) stripped, safe for diagnostics logging.
-/// Falls back to the original string if it doesn't parse as a URL (it always
-/// will here — the caller already ran it through `build_pinned_client`).
+/// Display copy of `raw` safe for diagnostics logging: userinfo, query values
+/// and fragment are masked (shared rule in `crate::redact::redact_url`).
 fn redact_url_userinfo(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
-            // set_username/set_password only fail for cannot-be-a-base URLs,
-            // which http/https never are; ignore the Result.
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.to_string()
-        }
-        Ok(_) => raw.to_string(),
-        Err(_) => raw.to_string(),
-    }
+    crate::redact::redact_url(raw)
 }
 
 /// Connect to a remote (streamable-HTTP) MCP server. `token`, if present, is
@@ -1710,15 +1653,15 @@ mod tests {
 
     #[test]
     fn redact_url_userinfo_strips_credentials() {
-        // Embedded user:pass is removed; host/path/query preserved.
+        // Embedded user:pass and query values are masked; host/path preserved.
         assert_eq!(
             redact_url_userinfo("https://user:secret@host.example/mcp?x=1"),
-            "https://host.example/mcp?x=1"
+            "https://<redacted>@host.example/mcp?x=<redacted>"
         );
-        // Username-only is also stripped.
+        // Username-only is also masked.
         assert_eq!(
             redact_url_userinfo("https://user@host.example/mcp"),
-            "https://host.example/mcp"
+            "https://<redacted>@host.example/mcp"
         );
         // No userinfo → unchanged.
         assert_eq!(

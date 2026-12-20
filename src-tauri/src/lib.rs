@@ -28,6 +28,7 @@ mod ollama_library;
 mod policy;
 mod quick_prompt;
 mod rag;
+mod redact;
 mod roundtable;
 mod security_manifest;
 mod settings;

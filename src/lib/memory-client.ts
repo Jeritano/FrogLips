@@ -1,3 +1,4 @@
+import { hasCredentialShape } from "./secret-redact";
 import { api } from "./tauri-api";
 import { logDiag } from "./diagnostics";
 import { withTimeout as withTimeoutBase } from "./signal-utils";
@@ -506,7 +507,7 @@ export interface ExtractedFact {
 // 2026-05-25 maturity review.
 const SECRET_PATTERNS: RegExp[] = [
   /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}\b/, // AWS access key
-  /\b(?:sk|pk)-[A-Za-z0-9]{20,}\b/, // OpenAI-style dash form
+  /\b(?:sk|pk)-[A-Za-z0-9_-]{20,}/, // OpenAI/Anthropic/OpenRouter dash forms (sk-proj-, sk-ant-api03-, sk-or-v1-)
   /\b(?:sk|pk|rk)_(?:test|live)_[A-Za-z0-9]{20,}\b/, // Stripe underscore form (added)
   /\bghp_[A-Za-z0-9]{30,}\b/, // GitHub personal token
   /\bgh[oprs]_[A-Za-z0-9]{30,}\b/, // GitHub other tokens
@@ -526,9 +527,10 @@ const SECRET_PATTERNS: RegExp[] = [
   /xoxb-[A-Za-z0-9-]{20,}/, // Slack bot token (precise)
 ];
 
-/** Exported for unit tests. */
+/** Exported for unit tests. Local patterns plus the shared manifest shapes
+ *  (the same list the Rust redactor uses), so the two sides cannot drift. */
 export function looksLikeSecret(s: string): boolean {
-  return SECRET_PATTERNS.some((re) => re.test(s));
+  return SECRET_PATTERNS.some((re) => re.test(s)) || hasCredentialShape(s);
 }
 
 const MAX_FACTS_PER_TURN = 5;
