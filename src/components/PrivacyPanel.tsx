@@ -1,33 +1,66 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { api } from "../lib/tauri-api";
 import { AuditLog } from "./AuditLog";
+import type { ServerStatus } from "../types";
+import {
+  cloudProviderLabel,
+  isCloudModel,
+  modelLocation,
+} from "../lib/model-locality";
+import { loadRoutes } from "../lib/chat-router";
+import {
+  getCloudShare,
+  setCloudShare,
+  type CloudShareKind,
+} from "../lib/cloud-sharing";
 
 /* ── Privacy & safety panel ─────────────────────────────────────────────────
  *
- * Makes the (extensive) local-first + agent-sandbox posture VISIBLE — a calm,
- * confident trust surface, not a nag. Shows whether the session is 100% local,
- * what the agent can touch (workspace), what is always blocked (credential /
- * system / SSRF gates), and the local-only agent activity log. Self-contained:
- * reads serverStatus + workspace on open; no prop threading.
+ * States where the active chat model runs and exactly what a send carries,
+ * what the agent can touch, what is always blocked, and the local-only agent
+ * activity log. The verdict comes from the live App status and the shared
+ * locality test, never from a backend name alone.
  *
- * Copy mirrors the real gates documented in SECURITY.md. Read-only.
+ * Copy mirrors the real gates documented in SECURITY.md. The confirmation
+ * claims below are pinned against the tool registry by a unit test.
  */
 
-const LOCAL_BACKENDS = new Set(["ollama", "mlx", "native"]);
+/** Tools the panel says always ask before running. */
+export const PANEL_ASKS_FIRST_TOOLS = [
+  "write_file",
+  "edit_file",
+  "delete_path",
+  "run_shell",
+] as const;
+/** Tools the panel says run without a per-call prompt. */
+export const PANEL_NO_PROMPT_TOOLS = ["web_search", "web_fetch"] as const;
+
+const SHARE_ROWS: Array<{ kind: CloudShareKind; label: string }> = [
+  { kind: "profile", label: "About You profile" },
+  { kind: "memories", label: "Recalled memories" },
+  { kind: "documents", label: "Indexed document excerpts" },
+];
 
 export function PrivacyPanel({
   open,
   onClose,
+  status,
 }: {
   open: boolean;
   onClose: () => void;
+  /** Live chat status from App (the same object the chat sends with). */
+  status: ServerStatus | null;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useModalA11y({ open, onClose, containerRef: ref });
 
-  const [backend, setBackend] = useState<string | null>(null);
+  const [share, setShare] = useState<Record<CloudShareKind, boolean>>(() => ({
+    profile: getCloudShare("profile"),
+    memories: getCloudShare("memories"),
+    documents: getCloudShare("documents"),
+  }));
   const [workspace, setWorkspace] = useState<string | null>(null);
 
   // Anonymizing egress proxy (Tor/SOCKS). `proxy` is the editable input;
@@ -102,12 +135,6 @@ export function PrivacyPanel({
     if (!open) return;
     void (async () => {
       try {
-        const s = await api.serverStatus();
-        setBackend(s.running ? s.backend : null);
-      } catch {
-        setBackend(null);
-      }
-      try {
         setWorkspace(await api.agentGetWorkspace());
       } catch {
         setWorkspace(null);
@@ -122,8 +149,33 @@ export function PrivacyPanel({
     })();
   }, [open]);
 
-  // No running model, or a local backend → nothing leaves the machine.
-  const isLocal = backend == null || LOCAL_BACKENDS.has(backend);
+  const active = status?.running && status.model ? status : null;
+  const location = active
+    ? modelLocation(active.backend, active.model)
+    : ("none" as const);
+  const cloudRoutes = useMemo(() => {
+    if (!open) return [];
+    let on = false;
+    try {
+      on = localStorage.getItem("chat.autoRoute") === "1";
+    } catch {
+      on = false;
+    }
+    if (!on) return [];
+    return loadRoutes().filter((r) => isCloudModel(r.backend, r.model));
+  }, [open]);
+  const isLocal = location === "local" && cloudRoutes.length === 0;
+  const provider = active
+    ? cloudProviderLabel(active.backend, active.model)
+    : "";
+  const sharedNames = SHARE_ROWS.filter((r) => share[r.kind]).map((r) =>
+    r.label.toLowerCase(),
+  );
+
+  function toggleShare(kind: CloudShareKind, on: boolean) {
+    setCloudShare(kind, on);
+    setShare((prev) => ({ ...prev, [kind]: on }));
+  }
 
   return (
     <div
@@ -157,26 +209,72 @@ export function PrivacyPanel({
         </div>
 
         <div className="privacy-body">
-          <div className={`privacy-trust ${isLocal ? "is-local" : "is-cloud"}`}>
-          {isLocal ? (
+          <div
+            className={`privacy-trust ${isLocal || location === "none" ? "is-local" : "is-cloud"}`}
+            data-testid="privacy-verdict"
+          >
+          {location === "none" ? (
             <>
               <Lock size={16} aria-hidden="true" />
               <span>
-                <strong>100% local.</strong> Your prompts, files, memory, and
-                chat history never leave this Mac. No accounts, no telemetry.
+                <strong>No model running.</strong> Nothing is being sent.
+                Local models (Ollama, MLX, native) keep chats on this Mac;
+                cloud models send each message to their provider.
+              </span>
+            </>
+          ) : location === "local" ? (
+            <>
+              <Lock size={16} aria-hidden="true" />
+              <span>
+                <strong>Local model active ({active?.model}).</strong> Prompts,
+                files, memory and chat history are processed on this Mac. No
+                accounts, no telemetry. Web tools reach the internet only when
+                the agent uses them.
               </span>
             </>
           ) : (
             <>
               <Cloud size={16} aria-hidden="true" />
               <span>
-                <strong>Cloud model active ({backend}).</strong> Only the
-                messages you send to it leave your Mac — your files, memory, and
-                history stay local.
+                <strong>
+                  Cloud model active ({active?.model} via {provider}).
+                </strong>{" "}
+                Each message you send goes to {provider} together with this
+                chat&apos;s earlier messages, attached images and any tool
+                results in it.{" "}
+                {sharedNames.length > 0
+                  ? `Also sent: ${sharedNames.join(", ")}.`
+                  : "Your About You profile, memories and document excerpts are not sent."}
               </span>
             </>
           )}
         </div>
+        {cloudRoutes.length > 0 && (
+          <p className="privacy-muted" data-testid="privacy-cloud-routes">
+            Auto-route can send messages to cloud models:{" "}
+            {cloudRoutes.map((r) => `${r.label} (${r.model})`).join(", ")}.
+            Before a conversation that has stayed on this Mac moves to one of
+            them, you are asked first.
+          </p>
+        )}
+
+        <section className="privacy-section">
+          <h3>Sharing with cloud models</h3>
+          <p className="privacy-muted">
+            Private context is added to messages sent to a cloud model only if
+            you switch it on here. Local models always get it.
+          </p>
+          {SHARE_ROWS.map((r) => (
+            <label key={r.kind} className="privacy-share-row">
+              <input
+                type="checkbox"
+                checked={share[r.kind]}
+                onChange={(e) => toggleShare(r.kind, e.target.checked)}
+              />{" "}
+              Send my {r.label.toLowerCase()} to cloud models
+            </label>
+          ))}
+        </section>
 
         <section className="privacy-section">
           <h3>What the agent can touch</h3>
@@ -187,9 +285,12 @@ export function PrivacyPanel({
               ? " — file reads and writes are confined to this folder."
               : " — set a workspace to confine file access to one folder."}
           </p>
-          <p className="privacy-muted">
-            Every write, delete, shell command, and outbound network call is
-            gated behind an explicit confirmation before it runs.
+          <p className="privacy-muted" data-testid="privacy-confirm-claim">
+            File writes, deletes and shell commands ask before they run. Web
+            search and page fetches run without asking until the run has read
+            your files, memories or other private or untrusted content; after
+            that, requests to sites you did not name ask first, and scheduled
+            or remote runs refuse them.
           </p>
         </section>
 

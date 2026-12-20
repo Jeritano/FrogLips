@@ -4,7 +4,7 @@ import { api } from "../lib/tauri-api";
 import { announce } from "../lib/announce";
 import { logDiag } from "../lib/diagnostics";
 import type { ClaudeSkillRow, ClaudeSkillSummary } from "../types";
-import { ConfirmDialog } from "./ConfirmDialog";
+import { SkillImportReview } from "./SkillImportReview";
 import { EmptyState } from "./EmptyState";
 import { ErrorBar } from "./ErrorBar";
 import { useModalA11y } from "../lib/use-modal-a11y";
@@ -39,18 +39,16 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   const [list, setList] = useState<ClaudeSkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [importing, setImporting] = useState(false);
 
   // View-body sub-modal carries the full row (we need body_md +
   // allowed_tools_json + source_path for the Re-import button).
   const [viewing, setViewing] = useState<ClaudeSkillRow | null>(null);
 
-  // Two confirm-dialog flows: name-collision overwrite during import,
-  // and destructive delete. Each stores the data it needs to act on.
-  const [pendingOverwrite, setPendingOverwrite] = useState<{
+  // Import / re-import review: every import is shown (and, for a replace,
+  // diffed) before anything is written.
+  const [review, setReview] = useState<{
     folder: string;
-    existingPath: string;
-    skillName: string;
+    expectedName?: string;
   } | null>(null);
 
   const refresh = useCallback(async () => {
@@ -76,96 +74,27 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   useEffect(() => {
     if (!open) return;
     setViewing(null);
-    setPendingOverwrite(null);
+    setReview(null);
     void refresh();
   }, [open, refresh]);
 
-  /**
-   * Parse an error thrown by `claude_skill_import` for the
-   * `kind: name_collision` marker the Rust side emits when the skill
-   * name already exists. Falls back to null on any other shape so the
-   * caller surfaces it as a plain error toast.
-   */
-  function parseCollision(
-    e: unknown,
-  ): { existingPath: string; skillName: string } | null {
-    // Tauri serializes thrown errors to whatever the Rust side returns.
-    // The contract: a payload with `kind === "name_collision"` carrying
-    // `existing_path` and `name`. Accept both an object and a JSON-ish
-    // string with the marker.
-    if (e && typeof e === "object") {
-      const obj = e as Record<string, unknown>;
-      if (
-        obj.kind === "name_collision" &&
-        typeof obj.existing_path === "string" &&
-        typeof obj.name === "string"
-      ) {
-        return { existingPath: obj.existing_path, skillName: obj.name };
-      }
-    }
-    const text = typeof e === "string" ? e : String(e ?? "");
-    if (text.includes("name_collision")) {
-      // Best-effort parse: look for an embedded JSON object.
+  async function onImported(row: ClaudeSkillRow) {
+    setReview(null);
+    announce(`Imported skill ${row.name}`);
+    await refresh();
+    // Refresh an open viewer with the stored copy.
+    if (viewing && viewing.name === row.name) {
       try {
-        const match = text.match(/\{[^]*\}/);
-        if (match) {
-          const parsed = JSON.parse(match[0]) as Record<string, unknown>;
-          if (
-            parsed.kind === "name_collision" &&
-            typeof parsed.existing_path === "string" &&
-            typeof parsed.name === "string"
-          ) {
-            return {
-              existingPath: parsed.existing_path,
-              skillName: parsed.name,
-            };
-          }
-        }
+        const full = await api.claudeSkillGet(row.name);
+        if (full) setViewing(full);
       } catch {
-        /* fall through */
+        /* best-effort */
       }
-    }
-    return null;
-  }
-
-  async function runImport(folder: string, overwrite: boolean) {
-    if (!supported) return;
-    setImporting(true);
-    setErr(null);
-    try {
-      const row = await api.claudeSkillImport(folder, overwrite);
-      announce(`Imported skill ${row.name}`);
-      await refresh();
-    } catch (e) {
-      const collision = parseCollision(e);
-      if (collision && !overwrite) {
-        setPendingOverwrite({
-          folder,
-          existingPath: collision.existingPath,
-          skillName: collision.skillName,
-        });
-        return;
-      }
-      const msg =
-        e &&
-        typeof e === "object" &&
-        "message" in (e as Record<string, unknown>)
-          ? String((e as { message: unknown }).message)
-          : String(e);
-      setErr(`Import failed: ${msg}`);
-      logDiag({
-        level: "warn",
-        source: "claude-skills-panel",
-        message: "claudeSkillImport failed",
-        detail: e,
-      });
-    } finally {
-      setImporting(false);
     }
   }
 
   async function onImportClick() {
-    if (!supported || importing) return;
+    if (!supported || review) return;
     let folder: string | null = null;
     try {
       const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
@@ -182,14 +111,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
       return;
     }
     if (!folder) return; // user canceled — no-op per spec
-    await runImport(folder, false);
-  }
-
-  async function onConfirmOverwrite() {
-    if (!pendingOverwrite) return;
-    const { folder } = pendingOverwrite;
-    setPendingOverwrite(null);
-    await runImport(folder, true);
+    setReview({ folder });
   }
 
   async function onView(skill: ClaudeSkillSummary) {
@@ -237,15 +159,8 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
     }
   }
 
-  async function onReimport(skill: ClaudeSkillRow) {
-    await runImport(skill.source_path, true);
-    // Refresh the viewer with the latest row content after re-import.
-    try {
-      const full = await api.claudeSkillGet(skill.name);
-      if (full) setViewing(full);
-    } catch {
-      /* best-effort */
-    }
+  function onReimport(skill: ClaudeSkillRow) {
+    setReview({ folder: skill.source_path, expectedName: skill.name });
   }
 
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -256,7 +171,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
     // Skip autofocus while a sub-modal owns focus — ConfirmDialog and
     // the body viewer each install their own a11y kit and will fight
     // us for the active element otherwise.
-    autoFocus: !viewing && !pendingOverwrite,
+    autoFocus: !viewing && !review,
   });
 
   if (!open) return null;
@@ -280,10 +195,10 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
             type="button"
             className="cs-panel-import"
             onClick={() => void onImportClick()}
-            disabled={!supported || importing}
+            disabled={!supported || review != null}
             data-testid="claude-skills-import"
           >
-            {importing ? "Importing…" : "+ Import"}
+            + Import
           </button>
           <button
             type="button"
@@ -310,7 +225,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
             <EmptyState
               icon={<Puzzle size={24} />}
               heading="No Skills imported"
-              sub="Import a folder containing a SKILL.md file. The agent in chat mode can then call list_claude_skills() and load_claude_skill(name) to use it."
+              sub="Import a folder containing a SKILL.md file. You review it before it is saved, and it starts turned off. Once enabled, the agent in chat can call list_claude_skills() and load_claude_skill(name) to use it."
               data-testid="claude-skills-empty"
             />
           ) : (
@@ -328,56 +243,19 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
           <BodyViewer
             skill={viewing}
             onClose={() => setViewing(null)}
-            onReimport={() => void onReimport(viewing)}
-            busy={importing}
+            onReimport={() => onReimport(viewing)}
+            busy={review != null}
           />
         )}
 
-        {pendingOverwrite && (
-          <ConfirmDialog
-            ariaLabel={`Overwrite skill ${pendingOverwrite.skillName}`}
-            data-testid="claude-skills-overwrite-confirm"
-            boxClassName="risk-destructive"
-            title={
-              <>
-                A skill named <code>{pendingOverwrite.skillName}</code> already
-                exists at <code>{pendingOverwrite.existingPath}</code>.
-                Overwrite with the new version from{" "}
-                <code>{pendingOverwrite.folder}</code>?
-              </>
-            }
-            onDismiss={() => {
-              if (!importing) setPendingOverwrite(null);
-            }}
-            actions={
-              <>
-                <button
-                  type="button"
-                  className="agent-confirm-deny"
-                  onClick={() => setPendingOverwrite(null)}
-                  disabled={importing}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="agent-confirm-allow"
-                  data-testid="claude-skills-overwrite-confirm-allow"
-                  onClick={() => void onConfirmOverwrite()}
-                  disabled={importing}
-                >
-                  {importing ? "Importing…" : "Overwrite"}
-                </button>
-              </>
-            }
-          >
-            <div className="cs-confirm-body">
-              The existing skill body and metadata will be replaced. This cannot
-              be undone.
-            </div>
-          </ConfirmDialog>
+        {review && (
+          <SkillImportReview
+            folder={review.folder}
+            expectedName={review.expectedName}
+            onDone={(row) => void onImported(row)}
+            onCancel={() => setReview(null)}
+          />
         )}
-
       </div>
     </div>
   );
@@ -477,6 +355,11 @@ function SkillsTable({
                   className="cs-btn"
                   onClick={() => onTogglePinned(s)}
                   data-testid={`claude-skills-toggle-pinned-${s.name}`}
+                  title={
+                    s.pinned
+                      ? "Stop adding this skill's full text to every agent run"
+                      : "Add this skill's full text to every interactive agent run (its tool limit then applies to those runs)"
+                  }
                 >
                   {s.pinned ? "Unpin" : "Pin"}
                 </button>
@@ -570,7 +453,7 @@ function BodyViewer({
               disabled={busy}
               data-testid="claude-skills-reimport"
             >
-              {busy ? "Re-importing…" : "Re-import"}
+              Re-import
             </button>
           </div>
           {tools.length > 0 && (

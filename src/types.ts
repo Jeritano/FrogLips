@@ -1553,8 +1553,9 @@ export interface SkillFull extends SkillSummary {
  * by chat-mode agents on demand via `list_claude_skills()` and
  * `load_claude_skill(name)`.
  *
- * `enabled` controls whether the chat agent can see the skill;
- * `pinned` is purely a UI hint for ordering / starring favorites.
+ * `enabled` controls whether the chat agent can see the skill (new imports
+ * start disabled); `pinned` puts the skill's whole body into the context of
+ * every interactive agent run and applies its declared tool limit there.
  */
 export interface ClaudeSkillSummary {
   id: number;
@@ -1583,4 +1584,18 @@ export interface ClaudeSkillRow extends ClaudeSkillSummary {
   body_md: string;
   allowed_tools_json: string | null;
   imported_at: number;
+}
+
+/** A parsed skill folder shown for review before import (nothing written). */
+export interface ClaudeSkillPreview {
+  name: string;
+  description: string;
+  body_md: string;
+  allowed_tools: string[] | null;
+  category: string;
+  source_path: string;
+  /** SHA-256 of the reviewed SKILL.md; the import refuses if it changed. */
+  content_sha256: string;
+  /** The stored skill this would replace, when one has the same name. */
+  existing: ClaudeSkillRow | null;
 }

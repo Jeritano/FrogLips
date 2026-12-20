@@ -1,0 +1,217 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import type { Conversation, ServerStatus } from "../../types";
+
+// ── Module stubs ───────────────────────────────────────────────────────────
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("../../lib/tauri-api", () => ({
+  api: {
+    addMessage: vi.fn(async () => 1),
+    touchMemories: vi.fn(async () => undefined),
+    settingsGet: vi.fn(async () => ({
+      user_profile: { enabled: true, name: "Pat Example" },
+    })),
+  },
+}));
+
+type Hist = { role: string; content: string }[];
+const calls: { kind: string; model: string; history: Hist }[] = [];
+vi.mock("../../lib/mlx-client", () => ({
+  streamChat: async function* (status: ServerStatus, history: Hist) {
+    calls.push({ kind: "openai", model: status.model ?? "", history });
+    yield { delta: "ok", done: false };
+    yield { delta: "", done: true };
+  },
+}));
+vi.mock("../../lib/ollama-plain-client", () => ({
+  streamOllamaPlain: async function* (
+    _h: string,
+    _p: number,
+    model: string,
+    history: Hist,
+  ) {
+    calls.push({ kind: "ollama-local", model, history });
+    yield { delta: "ok", done: false };
+    yield { delta: "", done: true };
+  },
+}));
+vi.mock("../../lib/native-client", () => ({
+  streamNativeChat: async function* () {
+    yield { delta: "", done: true };
+  },
+}));
+vi.mock("../../lib/agent-loop", () => ({
+  runAgentLoop: vi.fn(async () => null),
+  cancelActiveShell: vi.fn(),
+}));
+vi.mock("../../lib/memory-client", () => ({
+  getMemoryMode: () => "off",
+  recall: vi.fn(async () => []),
+  formatRecallBlock: () => null,
+  extractFacts: vi.fn(async () => []),
+  saveMemory: vi.fn(async () => ({ deduped: false })),
+  getRagContextEnabled: () => false,
+  retrieveRagContext: vi.fn(async () => []),
+  formatRagContextBlock: () => null,
+}));
+let decision: Record<string, unknown> | null = null;
+vi.mock("../../lib/chat-router", () => ({
+  loadRoutes: () => [{ id: "r1" }],
+  routeChatMessage: vi.fn(async () => decision),
+}));
+
+import { useChatSend, type ChatSendConfig } from "../useChatSend";
+import type { AgentSettings } from "../useAgentSettings";
+
+(
+  globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+const store = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, String(v)),
+    removeItem: (k: string) => void store.delete(k),
+    clear: () => store.clear(),
+  },
+});
+
+const LOCAL: ServerStatus = {
+  running: true,
+  model: "llama3:8b",
+  backend: "ollama",
+  host: "127.0.0.1",
+  port: 11434,
+} as ServerStatus;
+const CLOUD: ServerStatus = { ...LOCAL, model: "gpt-oss:120b-cloud" };
+const CONV: Conversation = { id: 7, title: "t", model: null, created_at: 1 };
+
+function makeConfig(over: Partial<ChatSendConfig> = {}): ChatSendConfig {
+  return {
+    status: LOCAL,
+    agentMode: false,
+    agentAvailable: true,
+    workspaceRoot: null,
+    projectPolicy: null,
+    convParams: {
+      temperature: null,
+      top_p: null,
+      max_tokens: null,
+      system_prompt: null,
+    },
+    agent: { allowlist: [], dryRun: false } as unknown as AgentSettings,
+    messages: [],
+    ensureConversation: async () => CONV,
+    convRef: { current: CONV },
+    requestConfirmation: async () => ({ approve: false, remember: false }),
+    setMessages: vi.fn(),
+    setStreaming: vi.fn(),
+    setErr: vi.fn(),
+    setRecalled: vi.fn(),
+    setAgentStatus: vi.fn(),
+    setAgentMetrics: vi.fn(),
+    routingEnabled: true,
+    ...over,
+  };
+}
+
+let captured: ReturnType<typeof useChatSend> | null = null;
+function Harness({ config }: { config: ChatSendConfig }) {
+  captured = useChatSend(config);
+  return null;
+}
+let root: Root;
+async function render(config: ChatSendConfig) {
+  root = createRoot(document.createElement("div"));
+  await act(async () => {
+    root.render(<Harness config={config} />);
+  });
+}
+
+const route = (model: string) => ({
+  routeId: "r1",
+  label: "Big",
+  model,
+  backend: "ollama",
+  preset: null,
+  method: "keyword",
+});
+const hasProfile = (h: Hist) => h.some((m) => m.content.includes("Pat Example"));
+
+beforeEach(() => {
+  calls.length = 0;
+  store.clear();
+});
+afterEach(() => {
+  if (root) act(() => root.unmount());
+});
+
+describe("useChatSend cloud gating", () => {
+  it("keeps a local chat local when the user declines a cloud route", async () => {
+    decision = route("gpt-oss:120b-cloud");
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(makeConfig({ confirmCloudSend }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].model).toBe("llama3:8b");
+    // Local sends still carry the profile.
+    expect(hasProfile(calls[0].history)).toBe(true);
+  });
+
+  it("without a confirm handler a cloud route is not taken", async () => {
+    decision = route("gpt-oss:120b-cloud");
+    await render(makeConfig());
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(calls[0].model).toBe("llama3:8b");
+  });
+
+  it("an approved cloud route is asked once and sends no private profile", async () => {
+    decision = route("gpt-oss:120b-cloud");
+    const confirmCloudSend = vi.fn(async () => true);
+    await render(makeConfig({ confirmCloudSend }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    await act(async () => {
+      await captured!.send("again");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledTimes(1);
+    expect(calls.map((c) => c.model)).toEqual([
+      "gpt-oss:120b-cloud",
+      "gpt-oss:120b-cloud",
+    ]);
+    expect(calls.some((c) => hasProfile(c.history))).toBe(false);
+  });
+
+  it("does not fall back to the cloud model when a matched local route is unavailable", async () => {
+    decision = { ...route("qwen-local"), backend: "mlx" };
+    const setErr = vi.fn();
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(makeConfig({ status: CLOUD, confirmCloudSend, setErr }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "local-route-unavailable" }),
+    );
+    expect(calls).toHaveLength(0);
+    expect(setErr).toHaveBeenCalledWith(expect.stringContaining("Not sent"));
+  });
+
+  it("shares the profile with a cloud model only when that sharing is on", async () => {
+    decision = null;
+    await render(makeConfig({ status: CLOUD }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(hasProfile(calls[0].history)).toBe(false);
+  });
+});

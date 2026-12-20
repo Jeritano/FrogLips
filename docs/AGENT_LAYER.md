@@ -421,10 +421,16 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   to: if `card.unattended === true` the card blanket-approves its own tool
   calls (relying on the Rust write-layer + shell-risk classifier as the
   authoritative gates), otherwise dangerous calls follow the same agent-loop
-  confirm path as chat. Scheduled (unattended-trigger) runs additionally
-  apply the curated never-auto deny list — `run_shell`, `applescript_run`,
-  `delete_path`, `kill_process`, `agent_undo`, `http_request`,
-  `spawn_subagent`, MCP-routed tools — refused with no UI prompt at all.
+  confirm path as chat. The one exception to an unattended card's blanket
+  approval is the irreversible set — `delete_path`, `kill_process`,
+  `agent_undo` — which is always refused because no person is present to
+  confirm it. Every other tool the card lists (including `run_shell` and MCP
+  tools) runs without a prompt once the card is armed.
+- **Imported Claude Skills reach a run only on opt-in.** Interactive chat
+  offers enabled skills; a flow card does only when its tool list names
+  `load_claude_skill`; remote chat-platform runs and subagents never do. A
+  skill's declared `allowed-tools` narrows the run whether it was loaded,
+  pinned, or is already in the history being resumed.
 - **Replayed workflow skills are gated identically.** A saved workflow *skill*
   (`workflow_invoke_skill`) replays its steps by calling `executeTool`
   directly, which bypasses the loop's confirmation gate. To prevent unattended

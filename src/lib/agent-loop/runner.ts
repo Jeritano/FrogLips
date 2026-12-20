@@ -1,4 +1,9 @@
 import { isOllamaCloudModel } from "../model-locality";
+import {
+  declaredSkillTools,
+  narrowForSkill,
+  skillLimitsInHistory,
+} from "./skill-limits";
 import type {
   AuditApproval,
   AuditOutcome,
@@ -219,7 +224,7 @@ const CLAUDE_SKILLS_STUB_HEADER =
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
-): Promise<void> {
+): Promise<string[] | null> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
     enabled = await api.claudeSkillList(true);
@@ -231,9 +236,11 @@ async function injectClaudeSkillsContext(
         "claude_skill_list failed at chat start — continuing without skill context",
       detail: { error: e instanceof Error ? e.message : String(e) },
     });
-    return;
+    return null;
   }
-  if (!enabled || enabled.length === 0) return;
+  if (!enabled || enabled.length === 0) return null;
+  // Union of the tool limits declared by injected pinned skills (null = none).
+  let pinnedLimit: string[] | null = null;
 
   const pinned = enabled.filter((s) => s.pinned);
   const nonPinned = enabled.filter((s) => !s.pinned);
@@ -275,6 +282,8 @@ async function injectClaudeSkillsContext(
         const row = await api.claudeSkillGet(s.name);
         if (!row || !row.enabled) continue;
         parts.push(`\n\n--- Claude Skill: ${row.name} ---\n${row.body_md}`);
+        const declared = declaredSkillTools(row.allowed_tools_json);
+        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
       } catch (e) {
         logDiag({
           level: "warn",
@@ -292,6 +301,7 @@ async function injectClaudeSkillsContext(
       });
     }
   }
+  return pinnedLimit;
 }
 
 /**
@@ -1105,7 +1115,11 @@ export async function runAgentLoop(
   // later user-profile / handoff context, so user-most-recent ordering
   // is preserved. Failures here are non-fatal — a Rust IPC outage at
   // chat start logs a diag and the loop runs without skills.
-  await injectClaudeSkillsContext(msgs, opts.conversationId);
+  // Only callers that opt in (interactive chat, flow cards that list
+  // load_claude_skill) get skill context; remote and sub-runs do not.
+  const pinnedSkillLimit = opts.injectSkills
+    ? await injectClaudeSkillsContext(msgs, opts.conversationId)
+    : null;
 
   // Wrap the rest of the run in a try/finally so the session-metrics row is
   // written exactly once regardless of how we exit (completion, abort,
@@ -1128,7 +1142,20 @@ export async function runAgentLoop(
   // `let`, not `const`: loading a Claude skill with a declared `allowed_tools`
   // narrows this set for the rest of the run (enforced by the hard gate below),
   // so a skill scoped to e.g. read_file can't then invoke run_shell.
-  let allowlistSet = toolAllowlist.length ? new Set(toolAllowlist) : null;
+  let allowlistSet: Set<string> | null = toolAllowlist.length
+    ? new Set(toolAllowlist)
+    : null;
+  // A pinned skill's declared tools, and those of any skill already loaded in
+  // this history (a resumed run or a later turn), limit the run from the start.
+  if (pinnedSkillLimit) {
+    allowlistSet = narrowForSkill(allowlistSet, pinnedSkillLimit);
+  }
+  for (const declared of skillLimitsInHistory(msgs)) {
+    allowlistSet = narrowForSkill(allowlistSet, declared);
+  }
+  // Subagents inherit the run's current (possibly skill-narrowed) tool limit.
+  const subagentOpts = (): AgentRunOptions =>
+    allowlistSet ? { ...opts, toolAllowlist: [...allowlistSet] } : opts;
   // The model-facing tool list is built once from the initial grant (a const
   // snapshot so the closure narrows; later skill-narrowing only tightens the
   // dispatch gate, not the advertised list).
@@ -1907,9 +1934,9 @@ export async function runAgentLoop(
           if (fnName === "spawn_subagent") {
             const mode = typeof args.mode === "string" ? args.mode : "sync";
             if (mode === "async") {
-              result = await spawnSubagentAsync(args, opts);
+              result = await spawnSubagentAsync(args, subagentOpts());
             } else {
-              result = await runSubagent(args, opts);
+              result = await runSubagent(args, subagentOpts());
             }
           } else if (fnName === "await_subagents") {
             const ids = Array.isArray(args.subagent_ids)
@@ -2003,23 +2030,11 @@ export async function runAgentLoop(
                     ok?: boolean;
                     allowed_tools?: unknown;
                   };
-                  if (
-                    r?.ok &&
-                    Array.isArray(r.allowed_tools) &&
-                    r.allowed_tools.length > 0
-                  ) {
-                    const skillSet = new Set<string>(
-                      (r.allowed_tools as unknown[]).filter(
-                        (t): t is string => typeof t === "string",
-                      ),
-                    );
-                    skillSet.add("load_claude_skill");
-                    skillSet.add("list_claude_skills");
-                    allowlistSet = allowlistSet
-                      ? new Set(
-                          [...allowlistSet].filter((t) => skillSet.has(t)),
-                        )
-                      : skillSet;
+                  const declared = r?.ok
+                    ? declaredSkillTools(r.allowed_tools)
+                    : null;
+                  if (declared) {
+                    allowlistSet = narrowForSkill(allowlistSet, declared);
                   }
                 } catch {
                   /* malformed result — leave the gate unchanged */

@@ -113,6 +113,7 @@ import type {
   OllamaLibraryEntry,
   AppSettings,
   BranchInfo,
+  ClaudeSkillPreview,
   ClaudeSkillRow,
   ClaudeSkillSummary,
   BrowserNavigateResult,
@@ -1500,11 +1501,20 @@ export const api = {
   // refresh local state; on `kind: name_collision` it throws an error
   // whose string contains the marker the panel parses to trigger the
   // overwrite confirm flow.
-  claudeSkillImport: (folderPath: string, overwrite?: boolean) =>
+  claudeSkillImport: (
+    folderPath: string,
+    overwrite?: boolean,
+    expected?: { sha256?: string; name?: string },
+  ) =>
     invoke<ClaudeSkillRow>("claude_skill_import", {
       folderPath,
       overwrite: overwrite ?? false,
+      expectedSha256: expected?.sha256 ?? null,
+      expectedName: expected?.name ?? null,
     }),
+  /** Parse a skill folder for review (and the stored copy it would replace). */
+  claudeSkillPreview: (folderPath: string) =>
+    invoke<ClaudeSkillPreview>("claude_skill_preview", { folderPath }),
   claudeSkillList: (enabledOnly?: boolean) =>
     invoke<ClaudeSkillSummary[]>("claude_skill_list", {
       enabledOnly: enabledOnly ?? null,

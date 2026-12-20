@@ -1816,6 +1816,7 @@ function App() {
           <PrivacyPanel
             open={privacyOpen}
             onClose={() => setPrivacyOpen(false)}
+            status={status}
           />
         </Suspense>
       )}

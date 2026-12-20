@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Copy, Plus, Trash2, X } from "lucide-react";
 import type { ModelEntry, ServerStatus } from "../types";
 import { api } from "../lib/tauri-api";
+import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
 import { loadAllPresets } from "../lib/agent-presets";
 import {
   createConfig,
@@ -306,11 +307,14 @@ export function RoutesSettings({
                         key={`${m.backend}::${m.id}`}
                         value={`${m.backend}::${m.id}`}
                       >
-                        {m.id} ({m.backend})
+                        {isCloudModel(m.backend, m.id) ? "☁ " : ""}
+                        {m.id} ({m.backend}
+                        {isCloudModel(m.backend, m.id) ? ", cloud" : ""})
                       </option>
                     ))}
                     {r.model && !models.some((m) => m.id === r.model) && (
                       <option value={`${r.backend}::${r.model}`}>
+                        {isCloudModel(r.backend, r.model) ? "☁ " : ""}
                         {r.model} ({r.backend})
                       </option>
                     )}
@@ -391,6 +395,15 @@ function RouteTester({
   return (
     <div className="routes-tester">
       <span className="routes-tester-title">Test routing</span>
+      <span className="routes-tester-hint" data-testid="routes-tester-target">
+        {status?.model
+          ? `The classifier step runs on ${status.model}${
+              isCloudModel(status.backend, status.model)
+                ? ` (cloud: ${cloudProviderLabel(status.backend, status.model)}); skipped when any route is local`
+                : " on this Mac"
+            }.`
+          : "No model is running, so only keywords and example messages are tested."}
+      </span>
       <div className="routes-tester-row">
         <input
           value={q}

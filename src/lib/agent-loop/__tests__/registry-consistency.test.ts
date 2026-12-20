@@ -170,6 +170,8 @@ const FROZEN_DANGEROUS_TOOLS = [
   "cu_key",
   "create_flow",
   "remember",
+  "workflow_save_skill",
+  "workflow_delete_skill",
   "watch_path",
   "stop_watch",
   "task_cancel",
@@ -431,8 +433,15 @@ describe("registry ↔ Rust join targets", () => {
   it("every dangerous tool with an approval binding is backend-bound", () => {
     // A descriptor that mints an approval token MUST be dangerous (shows the
     // modal). The inverse (dangerous without binding) is the documented
-    // client-side set: create_flow / remember / spawn_subagent.
-    const CLIENT_SIDE = new Set(["create_flow", "remember", "spawn_subagent"]);
+    // client-side set: create_flow / remember / spawn_subagent and the
+    // workflow skill save/delete tools.
+    const CLIENT_SIDE = new Set([
+      "create_flow",
+      "remember",
+      "spawn_subagent",
+      "workflow_save_skill",
+      "workflow_delete_skill",
+    ]);
     for (const d of TOOL_REGISTRY) {
       if (d.approval) {
         expect(d.dangerous, `${d.name} binds a token but isn't dangerous`).toBe(

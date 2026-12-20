@@ -270,6 +270,12 @@ export interface AgentRunOptions {
    * cu_* tools are dropped from the advertised list AND hard-blocked at dispatch.
    */
   computerUseEnabled?: boolean;
+  /**
+   * Offer the user's enabled Claude Skills (catalog + pinned bodies) in this
+   * run's context. Default false: only interactive chat sets it; flow cards set
+   * it when their allowlist includes load_claude_skill; remote runs never do.
+   */
+  injectSkills?: boolean;
 }
 
 /**

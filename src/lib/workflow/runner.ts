@@ -441,6 +441,8 @@ function buildCardOptions(
         ? card.systemPrompt
         : preset?.systemPromptOverride,
     toolAllowlist,
+    // Imported skills reach a card only when it lists the skill tools.
+    injectSkills: toolAllowlist.includes("load_claude_skill"),
     // Phase 1.3: per-card model params override the backend default
     // when present. `params` is already on AgentRunOptions; the
     // backend client (ollama-client, mlx-client, native-client) reads

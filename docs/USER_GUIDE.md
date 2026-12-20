@@ -128,12 +128,23 @@ backend + role** to:
 - optional **example messages (utterances)** — embedded locally so similar
   messages match by meaning in a few milliseconds, no LLM call.
 
-Mark one route as the **default** fallback.
+Mark one route as the **default** fallback if you want one; without a default,
+messages that fit no route stay with the active model.
 
-**How a message is routed:** keyword fast-path → semantic match (utterances) →
-small-LLM classifier on the active model → default. The first stages are
-near-instant; the classifier only runs when the faster stages are unsure. If
-nothing routes, the active model answers (no failure).
+**How a message is routed:** whole-word keyword fast-path → semantic match
+(utterances) → small-LLM classifier on the active model → your default route.
+Only the text you type steers routing; the contents of attached files are
+ignored. The first stages are near-instant; the classifier only runs when the
+faster stages are unsure, and it can answer "none of these". If nothing routes,
+the active model answers (no failure). When the active model is a cloud model
+and any route is local, the classifier is skipped so your message is not sent
+to the cloud just to pick a route.
+
+**Cloud routes:** cloud models are marked ☁ in the route editor and on the route
+chip. The first time a route would move a conversation that has stayed on this
+Mac to a cloud model, Froglips asks first and names the provider. If a message
+matches a local route whose model is not loaded while a cloud model is active,
+Froglips asks before sending it to the cloud model instead.
 
 **Configurations:** save a whole set of routes as a named **configuration**
 (e.g. "Hybrid cloud+local", "All-local private"), add **notes**, and switch
@@ -373,10 +384,10 @@ sidebar (the 🧩 Workflows entry).
   flow only fires while Froglips is open and the machine is awake — not if the
   app is quit or the Mac is asleep. The trigger is handled at app scope, so it
   no longer matters which view (Chat/Table/Flows) you happen to be on.
-  Even with `unattended`, the curated never-auto list (`run_shell`,
-  `applescript_run`, `delete_path`, `kill_process`, `agent_undo`,
-  `http_request`, `spawn_subagent`, MCP tools) ALWAYS requires explicit
-  confirmation — they're refused on scheduled runs with no UI involved.
+  Even with `unattended`, irreversible tools (`delete_path`, `kill_process`,
+  `agent_undo`) are always refused, because nobody is there to confirm them.
+  Every other tool the card lists runs without asking once it is armed, so
+  give an unattended card only the tools it needs.
 - **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
   The form validator matches what the Rust scheduler actually accepts; an
   invalid schedule disables Save with an inline hint.
