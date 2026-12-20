@@ -10,6 +10,7 @@
 
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
+import { hasHiddenFraming, sanitizePromptLine } from "./untrusted-fence";
 
 export interface OpenAIToolDef {
   type: "function";
@@ -138,6 +139,44 @@ function sanitizeMcpSchema(
   return schema as Record<string, unknown>;
 }
 
+/** Longest MCP tool or schema description handed to the model. */
+const MCP_DESCRIPTION_MAX = 1024;
+
+/**
+ * Descriptions and titles become one plain line without role tokens. Any other
+ * text in the schema (property names, enum values, defaults, examples) must
+ * reach the server unchanged, so a schema carrying a role token, fence tag or
+ * hidden character there is refused: null.
+ */
+function cleanSchemaText(v: unknown, depth = 0): unknown {
+  if (depth > 64) return null;
+  if (typeof v === "string") return hasHiddenFraming(v) ? null : v;
+  if (Array.isArray(v)) {
+    const out: unknown[] = [];
+    for (const item of v) {
+      const c = cleanSchemaText(item, depth + 1);
+      if (c === null && item !== null) return null;
+      out.push(c);
+    }
+    return out;
+  }
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, sub] of Object.entries(v as Record<string, unknown>)) {
+      if (hasHiddenFraming(k)) return null;
+      if ((k === "description" || k === "title") && typeof sub === "string") {
+        out[k] = sanitizePromptLine(sub, MCP_DESCRIPTION_MAX);
+        continue;
+      }
+      const c = cleanSchemaText(sub, depth + 1);
+      if (c === null && sub !== null) return null;
+      out[k] = c;
+    }
+    return out;
+  }
+  return v;
+}
+
 /** Count `$ref` keys anywhere in a JSON-like tree. */
 function countRefs(v: unknown, depth = 0): number {
   // Use depth-cap instead of WeakSet cycle guard. JSON values can't
@@ -241,7 +280,17 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
         });
         continue;
       }
-      const params = sanitizeMcpSchema(s.name, t.name, t.inputSchema);
+      const params = cleanSchemaText(
+        sanitizeMcpSchema(s.name, t.name, t.inputSchema),
+      ) as Record<string, unknown> | null;
+      if (!params) {
+        logDiag({
+          level: "warn",
+          source: "mcp-tools",
+          message: `Skipping MCP tool '${s.name}.${t.name}': its schema contains hidden characters or chat-control tokens`,
+        });
+        continue;
+      }
       const fullName = mcpToolName(s.name, t.name);
       // Cache the sanitized schema so dispatchMcpTool can do light arg
       // validation without an extra IPC. The cache is overwritten on every
@@ -251,7 +300,10 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
         type: "function",
         function: {
           name: fullName,
-          description: t.description || `MCP tool from server "${s.name}"`,
+          description: sanitizePromptLine(
+            t.description || `MCP tool from server "${s.name}"`,
+            MCP_DESCRIPTION_MAX,
+          ),
           parameters: params,
         },
       });

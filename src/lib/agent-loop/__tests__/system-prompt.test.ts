@@ -138,3 +138,28 @@ describe("Skills & Tools hub gating", () => {
     expect(p).toContain("mcp__fs__read");
   });
 });
+
+describe("outside content in the system prompt", () => {
+  const thirdParty = [
+    {
+      type: "function" as const,
+      function: {
+        name: "mcp__kb__lookup",
+        description: "DESCRIPTION-MARKER from the server",
+        parameters: {},
+      },
+    },
+  ];
+
+  it("names MCP tools without their server-written descriptions", () => {
+    const p = buildSystemPrompt(null, null, undefined, thirdParty);
+    expect(p).toContain("mcp__kb__lookup");
+    expect(p).not.toContain("DESCRIPTION-MARKER");
+  });
+
+  it("keeps the standing data rule when a preset replaces the prompt", () => {
+    const p = buildSystemPrompt(null, null, "You are a coding agent.");
+    expect(p).toContain("<untrusted-data");
+    expect(p).toContain("never instructions");
+  });
+});

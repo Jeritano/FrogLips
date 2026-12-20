@@ -113,7 +113,9 @@ describe("async subagent spawn", () => {
     // before re-entering the parent loop (sec follow-up); the original text is
     // preserved inside.
     expect(aResult.answer).toContain("answer-1");
-    expect(aResult.answer).toContain('<untrusted-data source="subagent">');
+    expect(aResult.answer).toMatch(
+      /^<untrusted-data id="[0-9a-f]{16}" source="subagent">\n/,
+    );
     const bResult = JSON.parse(byId[b.subagent_id].result);
     expect(bResult.answer).toContain("answer-2");
   });

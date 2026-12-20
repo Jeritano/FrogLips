@@ -659,7 +659,7 @@ describe("runner — handoff content rules", () => {
     // and the outer fence (`<untrusted-data source="previous-card">`).
     // The inner pair the model emitted should be sanitized away.
     expect(handoffBody.match(/<untrusted-data/g)?.length).toBe(2);
-    expect(handoffBody.match(/<\/untrusted-data>/g)?.length).toBe(1);
+    expect(handoffBody.match(/<\/untrusted-data\b[^>]*>/g)?.length).toBe(1);
     expect(handoffBody).toContain("before  sneaky  after");
   });
 

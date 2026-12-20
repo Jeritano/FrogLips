@@ -156,5 +156,8 @@ pub async fn git_commit(message: String, path: Option<String>) -> Result<GitResu
         return Err(err_string(ToolError::invalid("commit message too long")));
     }
     let cwd = resolve_git_cwd(path, true)?;
-    git_invoke(cwd, &["commit", "-m", &message]).await
+    // Hook output and file names come from the repo: wrap like the readers.
+    git_invoke(cwd, &["commit", "-m", &message])
+        .await
+        .map(wrap_stdout)
 }

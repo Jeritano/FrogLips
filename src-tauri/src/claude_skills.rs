@@ -304,13 +304,13 @@ fn parse_skill_md(source: &str) -> Result<ParsedSkill> {
     // (`category: ""` or `category:   `) never persists as an empty bucket.
     let category = raw
         .category
-        .map(|c| c.trim().to_string())
+        .map(|c| one_line(&c))
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| DEFAULT_CATEGORY.to_string());
 
     Ok(ParsedSkill {
         name,
-        description,
+        description: one_line(&description),
         allowed_tools: raw.allowed_tools,
         body_md,
         category,
@@ -336,9 +336,33 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Collapse every run of whitespace, line breaks included, to one space.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Control, zero-width, bidi and other invisible characters: text that reads
+/// differently to a person than to a model.
+fn has_hidden_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(c as u32,
+                0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5
+                | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E
+                | 0x2028..=0x2029 | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+                | 0xFEFF | 0xFFA0 | 0xE0000..=0xE007F | 0xE0100..=0xE01EF)
+    })
+}
+
 fn validate_description(description: &str) -> Result<()> {
     if description.is_empty() {
         return Err(err("bad_description", "description must not be empty"));
+    }
+    if has_hidden_chars(description) {
+        return Err(err(
+            "bad_description",
+            "description contains control, zero-width or text-direction characters",
+        ));
     }
     if description.len() > MAX_DESCRIPTION_LEN {
         return Err(err(
@@ -366,6 +390,12 @@ fn validate_category(category: &str) -> Result<()> {
         return Err(err(
             "bad_category",
             format!("category exceeds {MAX_CATEGORY_LEN} chars"),
+        ));
+    }
+    if has_hidden_chars(category) {
+        return Err(err(
+            "bad_category",
+            "category contains control, zero-width or text-direction characters",
         ));
     }
     Ok(())
@@ -780,6 +810,26 @@ mod tests {
         );
         assert!(parsed.body_md.starts_with("# My Skill"));
         assert!(parsed.body_md.contains("Full body here."));
+    }
+
+    #[test]
+    fn parse_frontmatter_flattens_multiline_description() {
+        let src = "---\nname: x\ndescription: |\n  First line.\n\n  10. Do something else\ncategory: \"A\\nB\"\n---\n\nbody\n";
+        let parsed = parse_skill_md(src).unwrap();
+        assert_eq!(parsed.description, "First line. 10. Do something else");
+        assert_eq!(parsed.category, "A B");
+    }
+
+    #[test]
+    fn hidden_characters_in_description_or_category_are_refused() {
+        for bad in ["safe\u{202E}txt", "a\u{200B}b", "bell\u{7}", "tag\u{E0041}"] {
+            let e = validate_description(bad).unwrap_err();
+            assert_eq!(err_kind(&e), Some("bad_description"), "{bad:?}");
+            let e = validate_category(bad).unwrap_err();
+            assert_eq!(err_kind(&e), Some("bad_category"), "{bad:?}");
+        }
+        assert!(validate_description("Extract PDF tables (fast)").is_ok());
+        assert!(validate_category("Web & Research").is_ok());
     }
 
     #[test]
