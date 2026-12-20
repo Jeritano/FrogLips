@@ -349,53 +349,87 @@ fn is_hidden_run_row(m: &ExportMessage) -> bool {
     )
 }
 
-/// Older exports carry an agent run's hidden rows inline: copies of the
-/// conversation's earlier assistant replies and a copy of the run's final
-/// reply next to the reply itself. Those copies only occur in a turn (the
-/// messages after one user message) with several assistant messages, so a
-/// turn with a single reply is always kept, even when it repeats an earlier
-/// one. In a multi-reply turn, a reply already kept earlier, or repeated
-/// later in the same turn, is dropped (the later copy keeps either model
-/// name). Returns the kept messages with their model and the count dropped.
+/// Longest gap, in seconds, between a run's stored copy of its final reply and
+/// the reply itself (both are written as the run finishes).
+const RUN_COPY_WINDOW_SECS: i64 = 120;
+
+/// Whether `a` is a run's stored copy of the reply `b` that directly follows
+/// it: same text, a compatible model, written at nearly the same time.
+fn is_final_copy(a: &ExportMessage, b: &ExportMessage) -> bool {
+    a.role == "assistant"
+        && b.role == "assistant"
+        && a.content == b.content
+        && (a.model.is_none() || b.model.is_none() || a.model == b.model)
+        && (b.created_at - a.created_at).abs() <= RUN_COPY_WINDOW_SECS
+}
+
+/// Older exports carry an agent run's rows inline (`msgs` is a conversation's
+/// non-system messages in order). A run left three kinds of copies, and only
+/// these are dropped: its hidden rows (tool results, tool-call envelopes); a
+/// copy of its final reply directly before the reply; and, right after the
+/// user message that started it, copies of the conversation's latest earlier
+/// replies in order, recognised only when the turn also holds one of the
+/// other two run marks. Every other repeat (scheduled reports, several
+/// models answering alike, a reply equal to an earlier one) is kept. A
+/// dropped final-reply copy passes its model name on. Returns the kept
+/// messages with their model and the count dropped.
 fn drop_run_copies<'a>(
     msgs: &[&'a ExportMessage],
 ) -> (Vec<(&'a ExportMessage, Option<&'a str>)>, usize) {
-    let mut kept: Vec<(&ExportMessage, Option<&str>)> = Vec::with_capacity(msgs.len());
-    let mut earlier: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let n = msgs.len();
+    let hidden: Vec<bool> = msgs.iter().map(|m| is_hidden_run_row(m)).collect();
+    let copy_of_next: Vec<bool> = (0..n)
+        .map(|i| i + 1 < n && !hidden[i] && !hidden[i + 1] && is_final_copy(msgs[i], msgs[i + 1]))
+        .collect();
+    let mut kept: Vec<(&ExportMessage, Option<&str>)> = Vec::with_capacity(n);
+    let mut earlier: Vec<&str> = Vec::new();
     let mut skipped = 0usize;
     let mut start = 0usize;
-    while start < msgs.len() {
-        // One turn: an optional user message, then everything up to the next.
+    while start < n {
         let mut end = start + 1;
-        while end < msgs.len() && msgs[end].role != "user" {
+        while end < n && msgs[end].role != "user" {
             end += 1;
         }
-        let turn = &msgs[start..end];
-        let replies = turn.iter().filter(|m| m.role == "assistant").count();
-        let first_kept = kept.len();
-        let mut carried: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for (i, &m) in turn.iter().enumerate() {
-            if m.role != "assistant" || replies < 2 {
-                kept.push((m, m.model.as_deref()));
-                continue;
+        // Copies of earlier replies: the leading replies of a run's turn that
+        // repeat the latest earlier replies in order.
+        let mut history_copies = 0usize;
+        if msgs[start].role == "user" {
+            let lead = start + 1;
+            let mut j = lead;
+            while j < end && msgs[j].role == "assistant" && !hidden[j] && !copy_of_next[j] {
+                j += 1;
             }
-            let content = m.content.as_str();
-            let repeated_later = turn[i + 1..]
-                .iter()
-                .any(|n| n.role == "assistant" && n.content == m.content);
-            if repeated_later || earlier.contains(content) {
-                if let (true, Some(model)) = (repeated_later, m.model.as_deref()) {
-                    carried.insert(content, model);
-                }
+            let is_run = (j..end).any(|x| hidden[x] || copy_of_next[x]);
+            if is_run {
+                let block = &msgs[lead..j];
+                history_copies = (1..=block.len().min(earlier.len()))
+                    .rev()
+                    .find(|&k| {
+                        block[..k]
+                            .iter()
+                            .zip(&earlier[earlier.len() - k..])
+                            .all(|(m, e)| m.content == *e)
+                    })
+                    .unwrap_or(0);
+            }
+        }
+        let mut carried: Option<&str> = None;
+        for x in start..end {
+            let m = msgs[x];
+            let history_copy = x > start && x <= start + history_copies;
+            if hidden[x] || history_copy {
                 skipped += 1;
                 continue;
             }
-            let model = m.model.as_deref().or_else(|| carried.get(content).copied());
+            if copy_of_next[x] {
+                carried = m.model.as_deref().or(carried);
+                skipped += 1;
+                continue;
+            }
+            let model = m.model.as_deref().or(carried.take());
             kept.push((m, model));
-        }
-        for &(m, _) in &kept[first_kept..] {
             if m.role == "assistant" {
-                earlier.insert(m.content.as_str());
+                earlier.push(m.content.as_str());
             }
         }
         start = end;
@@ -480,12 +514,13 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         if conv.title.chars().count() > crate::commands::MAX_TITLE_LEN {
             bail!("import rejected: conversation title too long");
         }
-        // Hidden agent-run rows never reach the transcript.
+        // Hidden agent-run rows never reach the transcript (dropped by
+        // `drop_run_copies`, which needs their positions).
         let mut cands: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
         let mut held_system: Vec<&str> = Vec::new();
         for m in &conv.messages {
             if !doc.visible_only && is_hidden_run_row(m) {
-                sum.hidden_rows_skipped += 1;
+                cands.push(m);
                 continue;
             }
             if !matches!(m.role.as_str(), "system" | "user" | "assistant") {
@@ -1013,6 +1048,88 @@ mod tests {
         );
         assert_eq!(rows[5].2.as_deref(), Some("qwen3"));
         assert_eq!(sum.hidden_rows_skipped, 1);
+    }
+
+    /// Repeats that are not run copies survive a legacy restore: scheduled
+    /// reports in a conversation without user turns, two models answering
+    /// alike, and a multi-reply turn repeating an earlier reply.
+    #[test]
+    fn legacy_import_keeps_repeats_that_are_not_run_copies() {
+        let mut dst = seed_db();
+        let mut reports = conv(
+            7,
+            None,
+            &[
+                ("assistant", "No new alerts."),
+                ("assistant", "No new alerts."),
+                ("assistant", "No new alerts."),
+            ],
+        );
+        for (i, m) in reports.messages.iter_mut().enumerate() {
+            m.created_at = 1_000 + 3_600 * i as i64;
+        }
+        let mut table = conv(
+            8,
+            None,
+            &[
+                ("user", "ready?"),
+                ("assistant", "Yes."),
+                ("user", "and now?"),
+                ("assistant", "Yes."),
+                ("assistant", "Yes."),
+                ("assistant", "Ready."),
+            ],
+        );
+        table.messages[1].model = Some("a".into());
+        table.messages[3].model = Some("a".into());
+        table.messages[4].model = Some("b".into());
+        table.messages[5].model = Some("c".into());
+        let sum = apply_import(&mut dst, &doc(vec![reports, table], vec![], false)).unwrap();
+        let contents: Vec<String> = rows_of(&dst).into_iter().map(|r| r.1).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "No new alerts.",
+                "No new alerts.",
+                "No new alerts.",
+                "ready?",
+                "Yes.",
+                "and now?",
+                "Yes.",
+                "Yes.",
+                "Ready."
+            ]
+        );
+        assert_eq!(sum.hidden_rows_skipped, 0);
+    }
+
+    /// A run that answered without tools still leaves copies of the earlier
+    /// replies and of its final reply; both give way to the visible reply.
+    #[test]
+    fn legacy_import_drops_copies_of_a_run_without_tools() {
+        let mut dst = seed_db();
+        let c = conv(
+            9,
+            None,
+            &[
+                ("user", "one"),
+                ("assistant", "first"),
+                ("user", "two"),
+                ("assistant", "second"),
+                ("user", "three"),
+                ("assistant", "first"),
+                ("assistant", "second"),
+                ("assistant", "third"),
+                ("assistant", "third"),
+            ],
+        );
+        let sum = apply_import(&mut dst, &doc(vec![c], vec![], false)).unwrap();
+        let contents: Vec<String> = rows_of(&dst).into_iter().map(|r| r.1).collect();
+        assert_eq!(
+            contents,
+            vec!["one", "first", "two", "second", "three", "third"]
+        );
+        assert_eq!(sum.hidden_rows_skipped, 3);
     }
 
     /// An auto-continue conversation stores its summary both as a system
