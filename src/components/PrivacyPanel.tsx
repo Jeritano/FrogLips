@@ -98,12 +98,19 @@ export function PrivacyPanel({
     try {
       await api.settingsSet({ web_proxy: proxy.trim() || null });
       // Saving here is the user's choice that ends a pause from unreadable settings.
-      if (proxyStatus?.held) await api.webProxyResume();
+      let resumeNote = "";
+      if (proxyStatus?.held) {
+        try {
+          await api.webProxyResume();
+        } catch (e) {
+          resumeNote = ` Note: ${e}.`;
+        }
+      }
       await refreshProxyStatus();
       setProxyMsg(
-        proxy.trim()
-          ? "Saved. New requests go through the proxy. Programs already running, such as the Ollama service, keep the setting they started with until they restart."
-          : "Proxy disabled — requests go out directly.",
+        (proxy.trim()
+          ? "Saved. New requests go through the proxy. Programs already running, such as the Ollama service or the MLX server, keep the setting they started with until they restart."
+          : "Proxy disabled — requests go out directly.") + resumeNote,
       );
     } catch (e) {
       setProxyMsg(`Couldn't save: ${e}`);
@@ -314,10 +321,14 @@ export function PrivacyPanel({
             </p>
           )}
           <p className="privacy-muted">
-            Programs Froglips starts, such as the Ollama service, the Hugging
-            Face downloader and llmpm, get the proxy when they start and use it
-            only if they support it. One that was already running keeps the
-            setting it started with until it restarts.
+            Programs Froglips starts (the Ollama service, the Hugging Face
+            downloader and llmpm) get the proxy when they start and use it only
+            if they support it. While a proxy is set, the MLX server looks
+            nothing up online and loads only models already downloaded. A
+            program that was already running keeps the setting it started with
+            until it restarts. The Ollama service keeps running after Froglips
+            quits, so it picks up a new setting only once it has been quit and
+            started again.
           </p>
           <p className="privacy-muted">
             Honest scope: this hides your IP from the sites these requests

@@ -325,6 +325,8 @@ impl ServerState {
                             }
                         }
                     }
+                    // Waiting for the user's proxy choice: say so, not "unreachable".
+                    Err(e) if crate::net::outbound_hold().is_some() => return Err(e),
                     Err(e) => {
                         crate::diagnostics::warn_with(
                             "backend",
@@ -424,6 +426,7 @@ impl ServerState {
                 cmd.arg("--max-tokens").arg(max.to_string());
             }
         }
+        cmd.envs(mlx_network_env());
         // Reclaim the port before binding. An orphaned mlx_lm.server (left by an
         // unclean app exit, or an OS-killed parent that skipped Drop) keeps the
         // port bound; without this, the spawn below dies on bind and the watcher
@@ -860,7 +863,10 @@ impl ServerState {
         // decode — so the probe answers promptly even while a generation runs.
         // The kill path therefore only trips on a genuinely wedged server.
         let url = format!("http://{host}:{port}{path}");
-        match probe_client().get(&url).timeout(PROBE_TIMEOUT).send().await {
+        let Some(client) = probe_client() else {
+            return true; // No client to ask with: the open port has to do.
+        };
+        match client.get(&url).timeout(PROBE_TIMEOUT).send().await {
             Ok(resp) => resp.status().is_success(),
             Err(_) => false, // timeout / connection reset mid-request => wedged
         }
@@ -1169,9 +1175,23 @@ async fn kill_child(child: &mut Child) {
 /// user-launched ollama, and the lesser evil vs an orphaned runner holding
 /// gigabytes of VRAM.
 fn spawn_ollama_daemon() -> Result<()> {
-    let keep = crate::settings::load()
-        .ollama_keep_alive
-        .unwrap_or_else(|| "30m".to_string());
+    let _child = ollama_daemon_command(crate::settings::load().ollama_keep_alive)?
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+        .context("spawn `ollama serve` (is ollama installed?)")?;
+    Ok(())
+}
+
+/// The `ollama serve` command [`spawn_ollama_daemon`] runs.
+fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
+    // The daemon outlives the app and keeps the proxy it starts with, so it
+    // must not start with the stand-in used while the proxy choice is unknown.
+    crate::net::check_not_held().map_err(|reason| {
+        anyhow!("{reason}. Froglips starts the Ollama service once you have saved it")
+    })?;
+    let keep = keep_alive.unwrap_or_else(|| "30m".to_string());
     // kill_on_drop(false): dropping the handle leaves the OS process running.
     let mut cmd = Command::new("ollama");
     cmd.arg("serve")
@@ -1182,16 +1202,20 @@ fn spawn_ollama_daemon() -> Result<()> {
     // Route the daemon's OUTBOUND egress (e.g. `:cloud` model calls to
     // ollama.com) through the anonymizing proxy. NO_PROXY keeps the local
     // serving socket (127.0.0.1:11434) direct. No-op when no proxy is set.
-    for (k, v) in crate::net::proxy_env() {
-        cmd.env(k, v);
+    cmd.envs(crate::net::proxy_env());
+    Ok(cmd)
+}
+
+/// Network settings for `mlx_lm.server`, which looks every model up on Hugging
+/// Face and downloads what is not cached. While a proxy is set it stays
+/// offline, so cached models still load and nothing goes around the proxy;
+/// the proxy is passed too, for anything that ignores offline mode.
+fn mlx_network_env() -> Vec<(&'static str, String)> {
+    let mut env = crate::net::proxy_env();
+    if crate::net::proxy_enabled() {
+        env.push(("HF_HUB_OFFLINE", "1".to_string()));
     }
-    let _child = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(false)
-        .spawn()
-        .context("spawn `ollama serve` (is ollama installed?)")?;
-    Ok(())
+    env
 }
 
 /// Cached `mlx_lm.server --help` text — spawning a Python interpreter per
@@ -1255,11 +1279,13 @@ fn liveness_probe_enabled() -> bool {
 /// Long-lived reqwest client for the liveness probe (perf review 2026-06-14).
 /// Rebuilding a client every ~2s tick reallocated a connection pool + TLS
 /// config each time; one shared client (per-request timeout) eliminates that
-/// churn. If the one-time build fails we fall back to a default client.
-fn probe_client() -> &'static reqwest::Client {
+/// churn. Loopback only; `None` if it cannot be built, and then nothing is probed.
+fn probe_client() -> Option<&'static reqwest::Client> {
     use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| crate::net::client_builder().build().unwrap_or_default())
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net::loopback_client_builder().build().ok())
+        .as_ref()
 }
 
 fn mlx_server_binary() -> Result<PathBuf> {
@@ -1282,6 +1308,37 @@ fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ollama_service_starts_only_with_a_known_proxy_choice() {
+        let env = |cmd: &Command| -> Vec<(String, String)> {
+            cmd.as_std()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.into(), v?.to_str()?.into())))
+                .collect()
+        };
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
+        let cmd = ollama_daemon_command(None).unwrap();
+        assert!(env(&cmd).contains(&("ALL_PROXY".into(), "socks5h://127.0.0.1:9050".into())));
+        // While the choice is unknown it would keep a stand-in proxy for good.
+        crate::net::hold_outbound("settings could not be read");
+        let err = ollama_daemon_command(None).unwrap_err().to_string();
+        assert!(err.starts_with("settings could not be read"), "{err}");
+        crate::net::resume_outbound();
+        assert!(ollama_daemon_command(None).is_ok());
+    }
+
+    #[test]
+    fn the_mlx_server_stays_offline_while_a_proxy_is_set() {
+        let has = |k: &str| mlx_network_env().iter().any(|(key, _)| *key == k);
+        // No proxy: model look-ups and downloads work as before.
+        assert!(mlx_network_env().is_empty());
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
+        assert!(has("HF_HUB_OFFLINE") && has("ALL_PROXY"));
+        crate::net::set_proxy(None);
+        crate::net::hold_outbound("settings could not be read");
+        assert!(has("HF_HUB_OFFLINE"));
+    }
 
     #[test]
     fn is_live_mlx_rejects_unkillable_pids() {

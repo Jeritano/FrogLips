@@ -12,8 +12,10 @@
 //! code elsewhere opens connections of its own, except the files it lists.
 //!
 //! Not covered yet: [`NOT_PROXIED`] names what still connects directly. The
-//! Privacy panel shows that list. Child programs get the proxy through
-//! [`proxy_env`] when they start, and keep what they started with.
+//! Privacy panel shows that list. Programs the app starts (the Ollama service,
+//! the Hugging Face downloader, llmpm) get the proxy through [`proxy_env`] when
+//! they start, use it only if they support it, and keep what they started
+//! with. With a proxy set, the MLX server runs offline.
 //!
 //! What a proxy does and does not give: it hides the IP address. Cloud APIs
 //! still see the account and the content, and timing or browser fingerprints
@@ -26,8 +28,10 @@
 //!   * **Loopback stays direct**, so Ollama, MLX and llama.cpp keep working.
 //!
 //! When the proxy setting is unknown, because the settings file could not be
-//! read, [`hold_outbound`] stops everything but loopback until the user saves
-//! a choice in the Privacy panel.
+//! read, [`hold_outbound`] stops everything that uses this module, except
+//! loopback, until the user saves a choice in the Privacy panel, on this launch
+//! and the next ones. A save never turns the proxy off unless the user
+//! cleared it ([`proxy_for_save`]).
 //!
 //! Clients read the proxy when they are built. Cached ones are tied to the
 //! proxy they were built with ([`SharedClient`], [`pinned_client`]), so a
@@ -42,6 +46,7 @@ use once_cell::sync::Lazy;
 
 mod addr;
 mod confine;
+mod hold;
 mod read;
 mod relay;
 #[cfg(test)]
@@ -49,6 +54,7 @@ pub mod test_support;
 
 pub use addr::*;
 pub use confine::*;
+pub use hold::*;
 pub use read::*;
 #[cfg_attr(not(feature = "browser-automation"), allow(unused_imports))]
 pub use relay::*;
@@ -59,7 +65,10 @@ pub const NOT_PROXIED: &[&str] = &[
     "remote MCP servers and their sign-in",
     "MCP servers that run as programs on this Mac",
     "chat connectors (Telegram, Discord, Slack, Matrix, Mattermost, email)",
-    "model downloads by the built-in engine",
+    "model downloads by the Native (built-in) engine",
+    "commands the agent runs in a shell or as code",
+    "model downloads and cloud models through an Ollama service Froglips did not start, \
+     such as the Ollama app",
 ];
 
 /// Generic, non-identifying User-Agent. Replaces the old "Froglips/0.x" strings
@@ -74,7 +83,7 @@ struct ProxyState {
     url: Option<String>,
     /// The proxy URL the user confirmed cannot reach their local network.
     confirmed: Option<String>,
-    /// Why nothing but loopback may connect until the user chooses a proxy.
+    /// Why requests made here, except to loopback, wait for the proxy choice.
     held: Option<String>,
 }
 
@@ -126,63 +135,37 @@ pub fn validate_proxy_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Set (or clear) the active proxy. Called at startup from the persisted setting
-/// and whenever settings are saved. Empty/whitespace clears it.
+fn non_empty(url: Option<String>) -> Option<String> {
+    url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Set (or clear) the active proxy: at startup from the saved setting, and when
+/// the user saves a proxy choice. Empty/whitespace clears it.
 pub fn set_proxy(url: Option<String>) {
-    let url = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let url = non_empty(url);
     with_proxy_state(|p| p.url = url);
 }
 
 /// Record which proxy URL the user confirmed cannot reach their local network.
 /// It only counts while it equals the active proxy.
 pub fn set_confirmed_proxy(url: Option<String>) {
-    let url = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let url = non_empty(url);
     with_proxy_state(|p| p.confirmed = url);
 }
 
-/// Stop every connection that leaves this Mac until [`resume_outbound`]: used
-/// when the proxy setting could not be read. Loopback keeps working.
-pub fn hold_outbound(reason: &str) {
-    with_proxy_state(|p| p.held = Some(reason.to_string()));
-}
-
-/// End a [`hold_outbound`], after the user saved their proxy choice.
-pub fn resume_outbound() {
-    with_proxy_state(|p| p.held = None);
-}
-
-/// Why outbound connections are stopped, if they are.
-pub fn outbound_hold() -> Option<String> {
-    with_proxy_state(|p| p.held.clone())
-}
-
-/// Why outbound connections wait after the settings file could not be read.
-pub const LOST_PROXY_CHOICE: &str = "Froglips could not read its settings file at startup, so \
-    it does not know whether you use a proxy. Nothing leaves this Mac until you save your proxy \
-    choice in the Privacy panel";
-
-/// Whether the proxy choice may have been lost at startup. `file` is the
-/// settings file as read before loading (`None` when there is none), `loaded`
-/// the proxy the loaded settings carry. Lost when the file could not be read
-/// as settings and does not plainly show the same proxy, or none.
-pub fn proxy_choice_lost(file: Option<std::io::Result<String>>, loaded: Option<&str>) -> bool {
-    let text = match file {
-        None => return false,
-        Some(Err(_)) => return loaded.is_none(),
-        Some(Ok(text)) => text,
-    };
-    if serde_json::from_str::<crate::settings::Settings>(&text).is_ok() {
-        return false;
-    }
-    let raw = serde_json::from_str::<serde_json::Value>(&text).ok();
-    match raw.as_ref().map(|v| v.get("web_proxy")) {
-        Some(None | Some(serde_json::Value::Null)) => false,
-        Some(Some(serde_json::Value::String(url))) => {
-            let url = url.trim();
-            !url.is_empty() && loaded != Some(url)
-        }
-        _ => loaded.is_none(),
-    }
+/// The proxy and confirmation a settings save writes, made active. Settings
+/// that carry none keep the active ones, so settings read from a file that
+/// failed to load cannot turn the proxy off. Clearing it is an explicit
+/// [`set_proxy`] before the save.
+pub fn proxy_for_save(
+    url: Option<String>,
+    confirmed: Option<String>,
+) -> (Option<String>, Option<String>) {
+    with_proxy_state(|p| {
+        p.url = non_empty(url).or_else(|| p.url.clone());
+        p.confirmed = non_empty(confirmed).or_else(|| p.confirmed.clone());
+        (p.url.clone(), p.confirmed.clone())
+    })
 }
 
 /// The proxy every outbound connection must use, if any. While outbound is
@@ -515,6 +498,25 @@ mod tests {
         assert!(!proxy_enabled());
         assert!(proxy_env().is_empty());
     }
+
+    #[test]
+    fn a_save_turns_the_proxy_off_only_after_the_user_cleared_it() {
+        let tor = || Some("socks5h://127.0.0.1:9050".to_string());
+        set_proxy(tor());
+        set_confirmed_proxy(tor());
+        // Settings that lost the proxy, e.g. read from a file that failed to load.
+        assert_eq!(proxy_for_save(None, None), (tor(), tor()));
+        assert_eq!(proxy_url(), tor());
+        // A new proxy in the settings is taken as given.
+        let other = Some("socks5h://127.0.0.1:9150".to_string());
+        assert_eq!(proxy_for_save(other.clone(), None).0, other);
+        assert_eq!(proxy_url(), other);
+        // The user's explicit choice of none sticks.
+        set_proxy(None);
+        set_confirmed_proxy(None);
+        assert_eq!(proxy_for_save(None, Some(" ".into())), (None, None));
+        assert!(!proxy_enabled());
+    }
     /// Looking anything up here would reveal the site to the local network.
     async fn no_lookup(_: String, _: u16) -> std::io::Result<Vec<SocketAddr>> {
         panic!("looked up a name on this Mac");
@@ -666,29 +668,6 @@ mod tests {
         assert!(ok.await.is_ok());
     }
 
-    #[test]
-    fn a_proxy_choice_is_lost_only_when_the_settings_cannot_show_it() {
-        let file = |t: &str| Some(Ok(t.to_string()));
-        let tor = Some("socks5h://127.0.0.1:9050");
-        // Readable settings, or none at all: nothing lost.
-        assert!(!proxy_choice_lost(None, None));
-        assert!(!proxy_choice_lost(file("{}"), None));
-        // A wrong type elsewhere: the proxy can still be read from the file.
-        let typed = r#"{"setup_complete":"yes","web_proxy":"socks5h://127.0.0.1:9050"}"#;
-        assert!(proxy_choice_lost(file(typed), None));
-        assert!(!proxy_choice_lost(file(typed), tor));
-        assert!(!proxy_choice_lost(
-            file(r#"{"setup_complete":"yes"}"#),
-            None
-        ));
-        // Cut short or unreadable: unknown unless the loaded settings name one.
-        let cut = r#"{"theme":"dark","messaging":{"#;
-        assert!(proxy_choice_lost(file(cut), None));
-        assert!(!proxy_choice_lost(file(cut), tor));
-        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(proxy_choice_lost(Some(Err(denied)), None));
-    }
-
     #[tokio::test]
     async fn readers_stop_at_their_limit() {
         use test_support::{response, FakeServer};
@@ -792,27 +771,91 @@ mod tests {
 
     fn direct_connection_pattern() -> regex::Regex {
         regex::Regex::new(concat!(
-            r"\b(Client::(builder|new|default)|ClientBuilder::new|",
+            r"\b(Client::(builder|new|default)|ClientBuilder::(new|default)|",
             r"reqwest(013)?::(blocking::)?get|connect_async\w*|TcpStream::connect\w*|",
             r"TcpSocket|UdpSocket::bind|lookup_host|to_socket_addrs|(Async)?SmtpTransport|",
             r"async_imap::connect|ureq::|isahc::|attohttpc::)",
+            // A name for the client type, or a client from Default.
+            r"|\btype\s+\w+\s*=\s*(\w+::)*Client(Builder)?\s*;",
+            r"|\bClient(Builder)?\s*=\s*Default::default\(\)",
         ))
         .unwrap()
     }
 
+    /// The lines of `text` outside test code that may connect on their own:
+    /// the calls above, a failed client build falling back to a default
+    /// client, and a client field filled in by `#[derive(Default)]`.
+    fn direct_connections(text: &str) -> Vec<(usize, String)> {
+        let direct = direct_connection_pattern();
+        let fallback = regex::Regex::new(r"\.build\(\)\s*\.unwrap_or_default\(\)").unwrap();
+        let client_field =
+            regex::Regex::new(r"^(pub(\([\w:]+\))?\s+)?\w+\s*:\s*(\w+::)*Client\s*,?$").unwrap();
+        let tuple_client =
+            regex::Regex::new(r"struct\s+\w+\s*\(\s*(pub\s+)?(\w+::)*Client\s*\)").unwrap();
+        let struct_start = regex::Regex::new(r"^(pub(\([\w:]+\))?\s+)?struct\s").unwrap();
+        let lines = non_test_lines(text);
+        let mut out = Vec::new();
+        let mut derives_default = false;
+        let mut in_default_struct = false;
+        let mut prev = "";
+        for &(n, line) in &lines {
+            let code = line.trim();
+            if code.starts_with("//") {
+                continue;
+            }
+            let joined = format!("{}{code}", prev.trim());
+            if code.starts_with("#[derive(") {
+                derives_default = code.contains("Default");
+            } else if struct_start.is_match(code) {
+                in_default_struct = derives_default && code.ends_with('{');
+                if derives_default && tuple_client.is_match(code) {
+                    out.push((n, code.to_string()));
+                }
+                derives_default = false;
+            } else if !code.starts_with("#[") {
+                derives_default = false;
+            }
+            if in_default_struct && code == "}" {
+                in_default_struct = false;
+            }
+            let field = in_default_struct && client_field.is_match(code);
+            if direct.is_match(code) || fallback.is_match(&joined) || field {
+                out.push((n, code.to_string()));
+            }
+            prev = line;
+        }
+        out
+    }
+
     #[test]
     fn the_connection_check_sees_the_usual_ways_to_connect() {
-        let direct = direct_connection_pattern();
         for line in [
             "let c = reqwest::Client::builder().build();",
             "let c = reqwest::Client::default();",
+            "let b = reqwest::ClientBuilder::default();",
             "std::net::TcpStream::connect_timeout(&a, t)",
             "tokio_tungstenite::connect_async_tls_with_config(url, None, false, None)",
             "let s = tokio::net::TcpSocket::new_v4()?;",
             "AsyncSmtpTransport::<Tokio1Executor>::relay(&host)",
             "let r = ureq::get(url).call();",
+            "type Http = reqwest::Client;",
+            "let c: reqwest::Client = Default::default();",
+            "let c = net::client_builder().build().unwrap_or_default();",
+            "let c = net::client_builder()\n    .build()\n    .unwrap_or_default();",
+            "#[derive(Default)]\nstruct S {\n    http: reqwest::Client,\n}",
+            "#[derive(Clone, Default)]\n#[allow(dead_code)]\npub struct S(reqwest::Client);",
+            "#[derive(Default)]\npub(super) struct S {\n    pub http: reqwest::blocking::Client,\n}",
         ] {
-            assert!(direct.is_match(line), "{line}");
+            assert_eq!(direct_connections(line).len(), 1, "{line}");
+        }
+        for line in [
+            "let c = crate::net::client_builder().build()?;",
+            "let n = s.parse::<u32>().unwrap_or_default();",
+            "#[derive(Default)]\nstruct S {\n    http: Option<reqwest::Client>,\n}",
+            "#[derive(Clone)]\nstruct S {\n    http: reqwest::Client,\n}",
+            "// reqwest::Client::new() is not used here",
+        ] {
+            assert!(direct_connections(line).is_empty(), "{line}");
         }
         let text = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { x }\n}\nfn b() { y }\n";
         let kept: Vec<&str> = non_test_lines(text).into_iter().map(|(_, l)| l).collect();
@@ -825,7 +868,6 @@ mod tests {
 
     #[test]
     fn every_outbound_connection_goes_through_this_module() {
-        let direct = direct_connection_pattern();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         let mut stack = vec![root.join("src")];
@@ -855,16 +897,13 @@ mod tests {
             if own || test_files.contains(rel) {
                 continue;
             }
-            for (n, line) in non_test_lines(text) {
-                if !direct.is_match(line) || line.trim_start().starts_with("//") {
-                    continue;
-                }
+            for (n, line) in direct_connections(text) {
                 let allowed = OWN_CONNECTIONS
                     .iter()
                     .position(|(p, call, _)| rel.starts_with(p) && line.contains(call));
                 match allowed {
                     Some(i) => used[i] = true,
-                    None => found.push(format!("{rel}:{n}: {}", line.trim())),
+                    None => found.push(format!("{rel}:{n}: {line}")),
                 }
             }
         }

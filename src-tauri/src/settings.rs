@@ -726,6 +726,11 @@ pub fn settings_path_for_diagnostics() -> Option<PathBuf> {
     settings_path()
 }
 
+/// Where [`load`] moves a settings file it cannot parse.
+pub fn quarantine_path(settings: &std::path::Path) -> PathBuf {
+    settings.with_file_name("settings.json.corrupt")
+}
+
 /// Load settings with API keys resolved from the Keychain. Performs a
 /// one-time migration: any plaintext key still present in settings.json is
 /// moved into the Keychain and blanked on disk.
@@ -747,7 +752,7 @@ pub fn load() -> Settings {
             // with defaults against a now-absent path (a fresh file is
             // written on the next save).
             Err(e) => {
-                let quarantine = p.with_file_name("settings.json.corrupt");
+                let quarantine = quarantine_path(&p);
                 let _ = std::fs::rename(&p, &quarantine);
                 crate::diagnostics::warn_with(
                     "settings",
@@ -846,8 +851,9 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
 /// with an empty placeholder in settings.json so no secret is stored cleartext.
 pub fn save(s: &Settings) -> std::io::Result<()> {
     // Applies to the next request; cached clients are tied to their proxy.
-    crate::net::set_proxy(s.web_proxy.clone());
-    crate::net::set_confirmed_proxy(s.web_proxy_confirmed.clone());
+    // Settings without a proxy keep the active one (see net::proxy_for_save).
+    let (proxy, confirmed) =
+        crate::net::proxy_for_save(s.web_proxy.clone(), s.web_proxy_confirmed.clone());
     let Some(p) = settings_path() else {
         return Ok(());
     };
@@ -856,6 +862,8 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     }
     // Clone so we can strip keys for disk without disturbing the caller's copy.
     let mut on_disk = s.clone();
+    on_disk.web_proxy = proxy;
+    on_disk.web_proxy_confirmed = confirmed;
     if let Some(backends) = on_disk.custom_backends.as_mut() {
         for b in backends.iter_mut() {
             match b.api_key.take() {
@@ -1029,6 +1037,33 @@ mod tests {
             save(&s).expect("save 2");
             let s2 = load();
             assert_eq!(s2.setup_complete, Some(false));
+        });
+    }
+
+    #[test]
+    fn a_save_from_settings_that_failed_to_load_keeps_the_proxy() {
+        with_tempdir(|dir| {
+            let tor = Some("socks5h://127.0.0.1:9050".to_string());
+            // The proxy as startup applied it, then the file breaks mid-session.
+            crate::net::set_proxy(tor.clone());
+            std::fs::write(dir.join("settings.json"), b"{\"web_proxy\":").unwrap();
+            let mut s = load();
+            assert_eq!(s.web_proxy, None);
+            s.setup_complete = Some(true);
+            save(&s).expect("save");
+            assert_eq!(crate::net::proxy_url(), tor);
+            let back = load();
+            assert_eq!(back.web_proxy, tor);
+            assert_eq!(back.setup_complete, Some(true));
+            // Turning it off is the user's explicit choice, and that sticks.
+            crate::net::set_proxy(None);
+            save(&Settings {
+                web_proxy: None,
+                ..back
+            })
+            .expect("save");
+            assert_eq!(load().web_proxy, None);
+            assert!(!crate::net::proxy_enabled());
         });
     }
 

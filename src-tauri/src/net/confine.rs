@@ -39,7 +39,7 @@ pub struct ProxyStatus {
     /// The user has to confirm the proxy cannot reach their local network
     /// before web tools may use it.
     pub needs_confirmation: bool,
-    /// Why nothing but loopback may connect until the proxy choice is saved.
+    /// Why requests that use the proxy wait until the proxy choice is saved.
     pub held: Option<String>,
     /// Outbound paths that do not use the proxy yet.
     pub not_covered: Vec<String>,

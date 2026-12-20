@@ -509,6 +509,8 @@ mod tests {
         sleep(Duration::from_millis(400)).await;
     }
 
+    // The lock only keeps workspace-changing tests apart; no other task takes it.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn watcher_detects_file_create() {
         // watch_path enforces within_workspace against the process-global

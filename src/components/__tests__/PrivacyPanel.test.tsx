@@ -238,6 +238,28 @@ describe("PrivacyPanel proxy coverage", () => {
     expect(apiMocks.webProxyResume).toHaveBeenCalledTimes(1);
   });
 
+  it("says how each program Froglips starts treats the proxy", async () => {
+    await mount(null, []);
+    for (const program of ["Ollama service", "Hugging", "llmpm"]) {
+      expect(container.textContent).toContain(program);
+    }
+    expect(container.textContent).toContain(
+      "the MLX server looks nothing up online",
+    );
+    expect(container.textContent).toContain("keeps running after Froglips quits");
+  });
+
+  it("keeps a saved choice when the pause cannot be recorded for the next launch", async () => {
+    await mount("settings could not be read", []);
+    apiMocks.webProxyResume.mockRejectedValueOnce(
+      "Froglips asks again at the next launch",
+    );
+    await act(async () => save().click());
+    expect(container.textContent).toContain("Proxy disabled");
+    expect(container.textContent).toContain("asks again at the next launch");
+    expect(container.textContent).not.toContain("Couldn't save");
+  });
+
   it("does not resume anything when nothing is paused", async () => {
     await mount(null, []);
     await act(async () => save().click());

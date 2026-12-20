@@ -947,6 +947,13 @@ pub fn settings_set(
         }
     }
     let updated: settings::Settings = serde_json::from_value(current).map_err(|e| e.to_string())?;
+    // Only a patch that names the proxy changes it; other saves keep it.
+    if patch_obj.contains_key("web_proxy") {
+        crate::net::set_proxy(updated.web_proxy.clone());
+    }
+    if patch_obj.contains_key("web_proxy_confirmed") {
+        crate::net::set_confirmed_proxy(updated.web_proxy_confirmed.clone());
+    }
     settings::save(&updated).map_err(|e| e.to_string())?;
     // Code review M5: notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
@@ -985,11 +992,12 @@ pub async fn web_proxy_status() -> crate::net::ProxyStatus {
 }
 
 /// Let connections leave this Mac again after the user saved their proxy
-/// choice in the Privacy panel, ending a hold from an unreadable settings file.
+/// choice in the Privacy panel, ending a hold from an unreadable settings file
+/// on this launch and the next ones.
 #[tauri::command]
-pub fn web_proxy_resume() {
-    crate::net::resume_outbound();
+pub fn web_proxy_resume() -> Result<(), String> {
     crate::health::clear("network");
+    crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref())
 }
 
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */

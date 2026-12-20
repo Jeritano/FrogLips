@@ -172,6 +172,8 @@ pub async fn llmpm_install(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     validate_repo(&repo)?;
+    // Downloads wait while the proxy choice is unknown.
+    crate::net::check_not_held()?;
     let bin = llmpm_bin().ok_or("llmpm not found on PATH (install: pip install llmpm)")?;
     let mut cmd = Command::new(&bin);
     cmd.arg("install").arg(&repo);

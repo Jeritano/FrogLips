@@ -327,6 +327,8 @@ fn emit_pull_frame(
 #[tauri::command]
 pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<String, String> {
     validate_ollama_name(&name)?;
+    // Downloads wait while the proxy choice is unknown.
+    crate::net::check_not_held()?;
     // Cloud models (`<name>:cloud`) aren't a local download — Ollama serves
     // them remotely and the pull only resolves once the user is signed in to
     // ollama.com. If the first pull fails with an auth error, run
@@ -491,6 +493,8 @@ async fn run_ollama_signin() -> Result<(), String> {
 #[tauri::command]
 pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     validate_hf_repo(&repo_id)?;
+    // Downloads wait while the proxy choice is unknown.
+    crate::net::check_not_held()?;
     // Single-flight: mark this repo as downloading and hold the guard for the
     // whole pull. Refuse if a download is already in flight for it — a second
     // concurrent downloader (another pull, or `mlx_lm.server` auto-started on
