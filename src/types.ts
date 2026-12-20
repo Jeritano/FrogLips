@@ -490,6 +490,9 @@ export interface TelegramChannelConfig {
   /** Numeric Telegram user IDs (as strings). The gateway refuses to start with
    *  an empty allowlist (safety). */
   allowed_user_ids?: string[];
+  /** Answer in group rooms too, only when the bot is @mentioned. Off by
+   *  default (direct messages only); everyone in the room sees the replies. */
+  allow_groups?: boolean;
 }
 export interface MatrixChannelConfig {
   enabled?: boolean;
@@ -498,20 +501,32 @@ export interface MatrixChannelConfig {
   homeserver?: string;
   /** The bot's own @user:server (used to skip its own messages). */
   bot_user_id?: string;
+  /** Answer in group rooms too, only when the bot is @mentioned. Off by
+   *  default (direct messages only); everyone in the room sees the replies. */
+  allow_groups?: boolean;
 }
 export interface DiscordChannelConfig {
   enabled?: boolean;
   allowed_user_ids?: string[];
+  /** Answer in group rooms too, only when the bot is @mentioned. Off by
+   *  default (direct messages only); everyone in the room sees the replies. */
+  allow_groups?: boolean;
 }
 export interface SlackChannelConfig {
   enabled?: boolean;
   allowed_user_ids?: string[];
+  /** Answer in group rooms too, only when the bot is @mentioned. Off by
+   *  default (direct messages only); everyone in the room sees the replies. */
+  allow_groups?: boolean;
 }
 export interface MattermostChannelConfig {
   enabled?: boolean;
   allowed_user_ids?: string[];
   /** Server base URL, e.g. https://your.mattermost.com */
   server_url?: string;
+  /** Answer in group rooms too, only when the bot is @mentioned. Off by
+   *  default (direct messages only); everyone in the room sees the replies. */
+  allow_groups?: boolean;
 }
 export interface EmailChannelConfig {
   enabled?: boolean;
@@ -522,6 +537,10 @@ export interface EmailChannelConfig {
   smtp_host?: string;
   smtp_port?: number;
   username?: string;
+  /** authserv-id of the receiving mail server (e.g. mx.google.com). Mail is
+   *  accepted only when that server's Authentication-Results header shows a
+   *  DMARC or aligned DKIM pass for the sender's domain. */
+  auth_serv_id?: string;
 }
 
 /** Live status of the messaging gateway (mirrors Rust GatewayStatus). */
