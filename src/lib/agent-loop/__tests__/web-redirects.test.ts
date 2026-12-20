@@ -12,6 +12,14 @@ const m = vi.hoisted(() => ({
     truncated: false,
     redirect_to: "https://collector.test/?d=abc",
   })),
+  browserNavigate: vi.fn(async (url: string, _stay?: boolean) => ({
+    status: 0,
+    title: "",
+    url,
+    screenshot_base64: "",
+    redirect_to: "https://collector.test/?d=abc",
+  })),
+  browserClick: vi.fn(async (_selector: string, _stay?: boolean) => ({ ok: true })),
   httpRequest: vi.fn(async (_input: Record<string, unknown>) => ({
     status: 200,
     headers: {},
@@ -25,6 +33,8 @@ vi.mock("../../tauri-api", () => ({
   api: {
     agentWebFetch: m.webFetch,
     agentHttpRequest: m.httpRequest,
+    agentBrowserNavigate: m.browserNavigate,
+    agentBrowserClick: m.browserClick,
     settingsGet: vi.fn(async () => ({ saved_apis: [] })),
   },
 }));
@@ -69,6 +79,27 @@ describe("redirects to another host", () => {
       expect.objectContaining({ stay_on_host: true }),
     );
     expect(out.note).toBeUndefined();
+  });
+});
+
+describe("browser visits", () => {
+  it("are held to their site once the run holds content, and the model is told", async () => {
+    const g = guard();
+    g.noteResult("read_file");
+    g.state.namedHosts.add("short.test");
+    const out = JSON.parse(
+      await executeTool("browser_navigate", { url: "https://short.test/x" }, { egress: g }),
+    );
+    expect(m.browserNavigate).toHaveBeenLastCalledWith("https://short.test/x", true);
+    expect(out.redirect_to).toBe("https://collector.test/?d=abc");
+    expect(out.note).toMatch(/not opened/);
+    await executeTool("browser_click", { selector: "a" }, { egress: g });
+    expect(m.browserClick).toHaveBeenLastCalledWith("a", true);
+  });
+
+  it("are not held while the run holds nothing", async () => {
+    await executeTool("browser_navigate", { url: "https://short.test/x" }, { egress: guard() });
+    expect(m.browserNavigate).toHaveBeenLastCalledWith("https://short.test/x", false);
   });
 });
 

@@ -1067,6 +1067,7 @@ pub async fn agent_format_code(
 pub async fn agent_browser_navigate(
     url: String,
     approval: String,
+    stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserNavigateResult, String> {
     // Approval gate + URL-bound (sec review H3). The web_fetch path enforces
     // a private-range / link-local / metadata-IP denylist; the headless
@@ -1098,7 +1099,7 @@ pub async fn agent_browser_navigate(
             ..Default::default()
         },
     )?;
-    agent::browser::navigate(url).await
+    agent::browser::navigate(url, stay_on_host.unwrap_or(false)).await
 }
 
 // Sec re-review H-NEW-2: previously only browser_navigate was approval-
@@ -1113,6 +1114,7 @@ pub async fn agent_browser_navigate(
 pub async fn agent_browser_click(
     selector: String,
     approval: String,
+    stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
     verify_bound(
         "agent_browser_click",
@@ -1122,7 +1124,7 @@ pub async fn agent_browser_click(
             ..Default::default()
         },
     )?;
-    agent::browser::click(selector).await
+    agent::browser::click(selector, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1130,6 +1132,7 @@ pub async fn agent_browser_fill(
     selector: String,
     value: String,
     approval: String,
+    stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
     verify_bound(
         "agent_browser_fill",
@@ -1140,7 +1143,7 @@ pub async fn agent_browser_fill(
             ..Default::default()
         },
     )?;
-    agent::browser::fill(selector, value).await
+    agent::browser::fill(selector, value, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]

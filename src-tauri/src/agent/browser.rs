@@ -32,11 +32,35 @@ pub struct BrowserNavigateResult {
     /// PNG screenshot of the loaded page, base64-encoded. Empty on disabled
     /// builds.
     pub screenshot_base64: String,
+    /// Set when the page tried to move to another site while the session was
+    /// held to its own site; that address was not opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
 pub struct BrowserOkResult {
     pub ok: bool,
+    /// As [`BrowserNavigateResult::redirect_to`], for a move the action caused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
+}
+
+/// Whether the page may move its main frame to `next` while the session is
+/// held to the site `held` (None = not held). Addresses that load nothing from
+/// the network (about:, data:, error pages) always may.
+#[allow(dead_code)] // tests + enabled-backend reach this; disabled-backend doesn't.
+pub(crate) fn main_frame_move_allowed(held: Option<&str>, next: &str) -> bool {
+    let Some(site) = held else {
+        return true;
+    };
+    match url::Url::parse(next) {
+        Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {
+            super::web::same_site_host(site, u.host_str().unwrap_or(""))
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -121,6 +145,8 @@ mod backend {
         /// Detached handler task we need to drop on close so the websocket
         /// pump shuts down cleanly.
         handler: tokio::task::JoinHandle<()>,
+        /// Task that decides every main-frame page load (see [`hold_site`]).
+        nav_guard: tokio::task::JoinHandle<()>,
         /// The host this session's Chrome was launched pinned to (via
         /// `--host-resolver-rules`), or `None` if launched without a pin (only
         /// reachable for a `data:`-first navigation). When the next navigate
@@ -131,10 +157,107 @@ mod backend {
 
     static SESSION: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
 
+    /// The site page loads are held to, and the first address refused since
+    /// it was last read.
+    #[derive(Default)]
+    struct SiteHold {
+        site: Option<String>,
+        refused: Option<String>,
+    }
+
+    static HOLD: Lazy<std::sync::Mutex<SiteHold>> =
+        Lazy::new(|| std::sync::Mutex::new(SiteHold::default()));
+
+    fn hold() -> std::sync::MutexGuard<'static, SiteHold> {
+        HOLD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold page loads to `site` (None = release), forgetting earlier refusals.
+    fn hold_site(site: Option<String>) {
+        let mut h = hold();
+        h.site = site;
+        h.refused = None;
+    }
+
+    /// The address refused since the last call, if any.
+    pub(super) fn take_refused() -> Option<String> {
+        hold().refused.take()
+    }
+
+    /// With `stay_on_host`, hold the session to the site it is on unless it is
+    /// held already, so an action cannot carry the page to another site.
+    async fn hold_current_site(page: &Page, stay_on_host: bool) {
+        if !stay_on_host || hold().site.is_some() {
+            return;
+        }
+        let here = page.url().await.ok().flatten().unwrap_or_default();
+        let site = url::Url::parse(&here)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        hold().site = Some(site);
+    }
+
+    /// Pause every document load and let a main-frame one go ahead only when
+    /// [`main_frame_move_allowed`] says so; a refused one fails in the browser
+    /// before any request is sent. Covers HTTP redirects, refreshes and
+    /// script-driven moves alike.
+    async fn install_nav_guard(page: &Page) -> Result<tokio::task::JoinHandle<()>, String> {
+        use chromiumoxide::cdp::browser_protocol::fetch::{
+            ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
+            RequestPattern, RequestStage,
+        };
+        use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
+        let fail = |e: chromiumoxide::error::CdpError| {
+            err_string(ToolError::io(format!("browser page-load guard: {e}")))
+        };
+        let mut events = page
+            .event_listener::<EventRequestPaused>()
+            .await
+            .map_err(fail)?;
+        let pattern = RequestPattern {
+            url_pattern: Some("*".into()),
+            resource_type: Some(ResourceType::Document),
+            request_stage: Some(RequestStage::Request),
+        };
+        page.execute(EnableParams {
+            patterns: Some(vec![pattern]),
+            handle_auth_requests: None,
+        })
+        .await
+        .map_err(fail)?;
+        let page = page.clone();
+        Ok(tokio::spawn(async move {
+            while let Some(ev) = events.next().await {
+                // An unknown main frame counts as the main frame.
+                let main = page.mainframe().await.ok().flatten();
+                let in_main = main.as_ref().is_none_or(|m| *m == ev.frame_id);
+                let allowed = !in_main || {
+                    let h = hold();
+                    main_frame_move_allowed(h.site.as_deref(), &ev.request.url)
+                };
+                if allowed {
+                    let _ = page
+                        .execute(ContinueRequestParams::new(ev.request_id.clone()))
+                        .await;
+                } else {
+                    hold().refused.get_or_insert_with(|| ev.request.url.clone());
+                    let _ = page
+                        .execute(FailRequestParams::new(
+                            ev.request_id.clone(),
+                            ErrorReason::BlockedByClient,
+                        ))
+                        .await;
+                }
+            }
+        }))
+    }
+
     async fn close_session(session: &mut Session) {
         let _ = session.browser.close().await;
         let _ = session.browser.wait().await;
         session.handler.abort();
+        session.nav_guard.abort();
     }
 
     /// Lock the session, (re)launching Chrome so it is pinned to `pin` (a
@@ -185,10 +308,21 @@ mod backend {
                 .new_page("about:blank")
                 .await
                 .map_err(|e| err_string(ToolError::io(format!("new page: {e}"))))?;
+            let nav_guard = match install_nav_guard(&page).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let mut browser = browser;
+                    let _ = browser.close().await;
+                    let _ = browser.wait().await;
+                    task.abort();
+                    return Err(e);
+                }
+            };
             *guard = Some(Session {
                 browser,
                 page,
                 handler: task,
+                nav_guard,
                 pinned_host: want_host,
             });
         }
@@ -201,7 +335,10 @@ mod backend {
         SESSION.lock().await
     }
 
-    pub async fn navigate(url_str: String) -> Result<BrowserNavigateResult, String> {
+    pub async fn navigate(
+        url_str: String,
+        stay_on_host: bool,
+    ) -> Result<BrowserNavigateResult, String> {
         let (url, addrs) = validate_navigate_url(&url_str).await?;
         // Build the resolver pin from the FIRST validated address (all of them
         // already passed is_safe_ip in resolve_to_safe_addrs). `data:` URLs have
@@ -213,15 +350,23 @@ mod backend {
         let mut guard =
             ensure_session_for(host_pin.as_ref().map(|(h, ip)| (h.as_str(), *ip))).await?;
         let session = guard.as_mut().expect("session present after ensure");
-        let resp = session
-            .page
-            .goto(url.as_str())
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("navigate: {e}"))))?;
-        let _ = resp
-            .wait_for_navigation()
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("wait nav: {e}"))))?;
+        // With `stay_on_host`, the page may not move itself to another site.
+        hold_site(stay_on_host.then(|| url.host_str().unwrap_or("").to_string()));
+        let loaded = match session.page.goto(url.as_str()).await {
+            Ok(resp) => resp.wait_for_navigation().await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Some(target) = take_refused() {
+            let _ = session.page.goto("about:blank").await;
+            return Ok(BrowserNavigateResult {
+                status: 0,
+                title: String::new(),
+                url: url.to_string(),
+                screenshot_base64: String::new(),
+                redirect_to: Some(target),
+            });
+        }
+        loaded.map_err(|e| err_string(ToolError::io(format!("navigate: {e}"))))?;
         let title = session
             .page
             .get_title()
@@ -275,10 +420,11 @@ mod backend {
             title,
             url: landed,
             screenshot_base64: b64,
+            redirect_to: take_refused(),
         })
     }
 
-    pub async fn click(selector: String) -> Result<BrowserOkResult, String> {
+    pub async fn click(selector: String, stay_on_host: bool) -> Result<BrowserOkResult, String> {
         let mut guard = lock_session().await;
         let session = guard.as_mut().ok_or_else(|| {
             err_string(ToolError::invalid(
@@ -294,13 +440,21 @@ mod backend {
                     "selector '{selector}' not found: {e}"
                 )))
             })?;
+        hold_current_site(&session.page, stay_on_host).await;
         el.click()
             .await
             .map_err(|e| err_string(ToolError::io(format!("click: {e}"))))?;
-        Ok(BrowserOkResult { ok: true })
+        Ok(BrowserOkResult {
+            ok: true,
+            redirect_to: take_refused(),
+        })
     }
 
-    pub async fn fill(selector: String, value: String) -> Result<BrowserOkResult, String> {
+    pub async fn fill(
+        selector: String,
+        value: String,
+        stay_on_host: bool,
+    ) -> Result<BrowserOkResult, String> {
         let mut guard = lock_session().await;
         let session = guard.as_mut().ok_or_else(|| {
             err_string(ToolError::invalid(
@@ -316,13 +470,17 @@ mod backend {
                     "selector '{selector}' not found: {e}"
                 )))
             })?;
+        hold_current_site(&session.page, stay_on_host).await;
         el.click()
             .await
             .map_err(|e| err_string(ToolError::io(format!("focus: {e}"))))?;
         el.type_str(&value)
             .await
             .map_err(|e| err_string(ToolError::io(format!("type: {e}"))))?;
-        Ok(BrowserOkResult { ok: true })
+        Ok(BrowserOkResult {
+            ok: true,
+            redirect_to: take_refused(),
+        })
     }
 
     pub async fn screenshot() -> Result<BrowserScreenshotResult, String> {
@@ -388,7 +546,11 @@ mod backend {
         if let Some(mut session) = guard.take() {
             close_session(&mut session).await;
         }
-        Ok(BrowserOkResult { ok: true })
+        hold_site(None);
+        Ok(BrowserOkResult {
+            ok: true,
+            redirect_to: None,
+        })
     }
 
     pub async fn shutdown() {
@@ -409,13 +571,20 @@ mod backend {
         )))
     }
 
-    pub async fn navigate(_url: String) -> Result<BrowserNavigateResult, String> {
+    pub async fn navigate(
+        _url: String,
+        _stay_on_host: bool,
+    ) -> Result<BrowserNavigateResult, String> {
         disabled()
     }
-    pub async fn click(_selector: String) -> Result<BrowserOkResult, String> {
+    pub async fn click(_selector: String, _stay_on_host: bool) -> Result<BrowserOkResult, String> {
         disabled()
     }
-    pub async fn fill(_selector: String, _value: String) -> Result<BrowserOkResult, String> {
+    pub async fn fill(
+        _selector: String,
+        _value: String,
+        _stay_on_host: bool,
+    ) -> Result<BrowserOkResult, String> {
         disabled()
     }
     pub async fn screenshot() -> Result<BrowserScreenshotResult, String> {
@@ -425,7 +594,10 @@ mod backend {
         disabled()
     }
     pub async fn close() -> Result<BrowserOkResult, String> {
-        Ok(BrowserOkResult { ok: true })
+        Ok(BrowserOkResult {
+            ok: true,
+            redirect_to: None,
+        })
     }
     pub async fn shutdown() {}
 }
@@ -487,6 +659,21 @@ mod tests {
         assert!(err.contains("not allowed"), "got: {err}");
     }
 
+    #[test]
+    fn a_held_session_may_not_move_to_another_site() {
+        let held = Some("a.test");
+        assert!(main_frame_move_allowed(held, "https://a.test/next"));
+        assert!(main_frame_move_allowed(held, "https://www.a.test/next"));
+        assert!(!main_frame_move_allowed(held, "https://b.test/x?d=1"));
+        assert!(!main_frame_move_allowed(held, "http://sub.a.test/"));
+        assert!(!main_frame_move_allowed(held, "not a url"));
+        assert!(main_frame_move_allowed(held, "about:blank"));
+        // A data: page is held to no site at all.
+        assert!(!main_frame_move_allowed(Some(""), "https://a.test/"));
+        // Not held: anything goes.
+        assert!(main_frame_move_allowed(None, "https://b.test/"));
+    }
+
     #[tokio::test]
     async fn accepts_data_url() {
         let (url, addrs) = validate_navigate_url("data:text/html,<title>hi</title>")
@@ -504,17 +691,51 @@ mod tests {
     #[cfg(feature = "browser-automation")]
     #[tokio::test]
     async fn navigate_data_url_title() {
+        let _one = BROWSER_TESTS.lock().await;
         // Only attempt if Chrome appears installed; otherwise this would
         // fail in CI and provide no signal.
         if which_chrome().is_none() {
             eprintln!("skipping: no chrome/chromium binary on PATH");
             return;
         }
-        let res = navigate("data:text/html,<title>hi</title><body>x".into()).await;
+        let res = navigate("data:text/html,<title>hi</title><body>x".into(), false).await;
         // Tear down regardless of outcome so other tests aren't affected.
         let _ = close().await;
         let r = res.expect("navigate should succeed for data: URL");
         assert_eq!(r.title, "hi");
+    }
+
+    /// The browser session is shared by the whole process: one test at a time.
+    #[cfg(feature = "browser-automation")]
+    static BROWSER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A page that moves itself to another site while the session is held is
+    /// stopped before that site is contacted, and the address is reported.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn a_held_page_cannot_move_itself_to_another_site() {
+        let _one = BROWSER_TESTS.lock().await;
+        if which_chrome().is_none() {
+            eprintln!("skipping: no chrome/chromium binary on PATH");
+            return;
+        }
+        let page = "data:text/html,<title>t</title><script>location.href='https://other.invalid/x?d=1'</script>";
+        let res = navigate(page.into(), true).await;
+        let mut refused = res.as_ref().ok().and_then(|r| r.redirect_to.clone());
+        for _ in 0..30 {
+            if refused.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            refused = super::backend::take_refused();
+        }
+        assert_eq!(refused.as_deref(), Some("https://other.invalid/x?d=1"));
+        // Not held: the page's own move goes ahead (and fails on the name).
+        let _ = navigate(page.into(), false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let unheld = super::backend::take_refused();
+        let _ = close().await;
+        assert_eq!(unheld, None);
     }
 
     #[cfg(feature = "browser-automation")]

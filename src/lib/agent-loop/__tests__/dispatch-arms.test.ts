@@ -259,7 +259,7 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'browser_navigate' routes to api.agentBrowserNavigate", async () => {
     await executeTool("browser_navigate", { url: "https://x" });
-    expect(api.agentBrowserNavigate).toHaveBeenCalledWith("https://x");
+    expect(api.agentBrowserNavigate).toHaveBeenCalledWith("https://x", false);
   });
 
   it("'task_create' routes to api.taskCreate", async () => {

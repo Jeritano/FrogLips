@@ -339,7 +339,7 @@ where
 
 /// Host names equal for redirect purposes: case, a trailing dot and a leading
 /// `www.` aside.
-fn same_site_host(a: &str, b: &str) -> bool {
+pub(crate) fn same_site_host(a: &str, b: &str) -> bool {
     fn canon(h: &str) -> String {
         let h = h.trim_end_matches('.').to_ascii_lowercase();
         h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
@@ -347,18 +347,34 @@ fn same_site_host(a: &str, b: &str) -> bool {
     canon(a) == canon(b)
 }
 
+/// The address a response with `status` and `location` sent from `base`
+/// redirects to, or None when it is not a redirect.
+fn redirect_target(
+    status: reqwest::StatusCode,
+    base: &url::Url,
+    location: Option<&str>,
+) -> Option<String> {
+    if !status.is_redirection() {
+        return None;
+    }
+    base.join(location?).ok().map(|u| u.to_string())
+}
+
 /// The address a redirect response points to, when `send_with_redirects`
 /// stopped at it.
 fn stopped_redirect(resp: &reqwest::Response) -> Option<String> {
-    if !resp.status().is_redirection() {
-        return None;
-    }
     let loc = resp
         .headers()
-        .get(reqwest::header::LOCATION)?
-        .to_str()
-        .ok()?;
-    resp.url().join(loc).ok().map(|u| u.to_string())
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok());
+    redirect_target(resp.status(), resp.url(), loc)
+}
+
+/// Whether a redirect to `next` is followed. With `stay_on_host`, only
+/// redirects that stay on the site of the first request (`origin_host`) are,
+/// however many hops came before.
+fn follows_redirect(origin_host: &str, next: &url::Url, stay_on_host: bool) -> bool {
+    !stay_on_host || same_site_host(origin_host, next.host_str().unwrap_or(""))
 }
 
 /// As `send_following_redirects`. With `stay_on_host`, a redirect to another
@@ -414,7 +430,7 @@ where
         let next = url
             .join(loc)
             .map_err(|e| err_string(ToolError::invalid(format!("bad redirect Location: {e}"))))?;
-        if stay_on_host && !same_site_host(&origin_host, next.host_str().unwrap_or("")) {
+        if !follows_redirect(&origin_host, &next, stay_on_host) {
             return Ok(resp);
         }
         url = next;
@@ -1073,6 +1089,80 @@ mod tests {
         assert!(!same_site_host("example.com", "attacker.test"));
         assert!(!same_site_host("docs.example.com", "example.com"));
         assert!(!same_site_host("example.com", ""));
+    }
+
+    /// Walk a redirect chain the way `send_with_redirects` does; returns the
+    /// address it stops at, or None when every hop is followed.
+    fn stop_in_chain(chain: &[&str], stay_on_host: bool) -> Option<String> {
+        let first = url::Url::parse(chain[0]).unwrap();
+        let origin = first.host_str().unwrap().to_string();
+        chain[1..].iter().find_map(|hop| {
+            let next = url::Url::parse(hop).unwrap();
+            (!follows_redirect(&origin, &next, stay_on_host)).then(|| next.to_string())
+        })
+    }
+
+    #[test]
+    fn a_redirect_chain_stops_where_it_leaves_the_first_site() {
+        let chain = [
+            "https://a.test/x?d=1",
+            "https://www.a.test/x?d=1",
+            "https://b.test/x?d=1",
+        ];
+        assert_eq!(
+            stop_in_chain(&chain, true).as_deref(),
+            Some("https://b.test/x?d=1")
+        );
+        assert_eq!(
+            stop_in_chain(&["https://a.test/", "https://b.test/"], true).as_deref(),
+            Some("https://b.test/")
+        );
+        // Judged against the first site, not the hop before.
+        assert_eq!(
+            stop_in_chain(
+                &[
+                    "https://a.test/",
+                    "https://www.a.test/",
+                    "https://www.b.test/"
+                ],
+                true
+            )
+            .as_deref(),
+            Some("https://www.b.test/")
+        );
+        // Same-site hops, and any hop when not asked to stay, are followed.
+        assert_eq!(
+            stop_in_chain(&["https://a.test/", "https://www.a.test/p"], true),
+            None
+        );
+        assert_eq!(stop_in_chain(&chain, false), None);
+    }
+
+    #[test]
+    fn a_stopped_redirect_reports_the_full_new_address() {
+        let base = url::Url::parse("https://a.test/start?q=1").unwrap();
+        assert_eq!(
+            redirect_target(
+                reqwest::StatusCode::FOUND,
+                &base,
+                Some("https://b.test/n?d=2")
+            )
+            .as_deref(),
+            Some("https://b.test/n?d=2")
+        );
+        assert_eq!(
+            redirect_target(reqwest::StatusCode::MOVED_PERMANENTLY, &base, Some("/next"))
+                .as_deref(),
+            Some("https://a.test/next")
+        );
+        assert_eq!(
+            redirect_target(reqwest::StatusCode::OK, &base, Some("https://b.test/")),
+            None
+        );
+        assert_eq!(
+            redirect_target(reqwest::StatusCode::FOUND, &base, None),
+            None
+        );
     }
 
     #[test]

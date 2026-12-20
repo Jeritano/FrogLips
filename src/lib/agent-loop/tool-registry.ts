@@ -59,7 +59,7 @@ import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
  *  the next request goes through the same checks as any other. */
 function withRedirectNote<T extends { redirect_to?: string }>(
   r: T,
-  tool: "web_fetch" | "http_request",
+  tool: "web_fetch" | "http_request" | "browser_navigate",
 ): T | (T & { note: string }) {
   if (!r?.redirect_to) return r;
   return {
@@ -2663,9 +2663,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentBrowserNavigate(String(args.url ?? ""));
-        return JSON.stringify(r);
+      run: async (args, options) => {
+        const r = await api.agentBrowserNavigate(
+          String(args.url ?? ""),
+          options.egress?.staysOnHost() ?? false,
+        );
+        return JSON.stringify(withRedirectNote(r, "browser_navigate"));
       },
     },
   },
@@ -2700,9 +2703,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentBrowserClick(String(args.selector ?? ""));
-        return JSON.stringify(r);
+      run: async (args, options) => {
+        const r = await api.agentBrowserClick(
+          String(args.selector ?? ""),
+          options.egress?.staysOnHost() ?? false,
+        );
+        return JSON.stringify(withRedirectNote(r, "browser_navigate"));
       },
     },
   },
@@ -2741,12 +2747,13 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
         const r = await api.agentBrowserFill(
           String(args.selector ?? ""),
           String(args.value ?? ""),
+          options.egress?.staysOnHost() ?? false,
         );
-        return JSON.stringify(r);
+        return JSON.stringify(withRedirectNote(r, "browser_navigate"));
       },
     },
   },

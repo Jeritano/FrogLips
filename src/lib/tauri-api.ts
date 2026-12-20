@@ -1003,23 +1003,26 @@ export const api = {
     }),
 
   // Browser automation
-  agentBrowserNavigate: async (url: string) =>
+  agentBrowserNavigate: async (url: string, stayOnHost = false) =>
     invoke<BrowserNavigateResult>("agent_browser_navigate", {
       url,
+      stayOnHost,
       approval: await mintApproval("agent_browser_navigate", { url }),
     }),
   // Sec re-review H-NEW-2: each interactive browser action is approval-
   // gated and bound to the target selector / value. Previously only
   // navigate gated; the rest rode the post-navigate session.
-  agentBrowserClick: async (selector: string) =>
+  agentBrowserClick: async (selector: string, stayOnHost = false) =>
     invoke<BrowserOkResult>("agent_browser_click", {
       selector,
+      stayOnHost,
       approval: await mintApproval("agent_browser_click", { text: selector }),
     }),
-  agentBrowserFill: async (selector: string, value: string) =>
+  agentBrowserFill: async (selector: string, value: string, stayOnHost = false) =>
     invoke<BrowserOkResult>("agent_browser_fill", {
       selector,
       value,
+      stayOnHost,
       approval: await mintApproval("agent_browser_fill", {
         text: selector,
         body: value,

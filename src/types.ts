@@ -333,10 +333,14 @@ export interface BrowserNavigateResult {
   title: string;
   url: string;
   screenshot_base64: string;
+  /** The page tried to move to another site, which was not opened. */
+  redirect_to?: string;
 }
 
 export interface BrowserOkResult {
   ok: boolean;
+  /** The action moved the page toward another site, which was not opened. */
+  redirect_to?: string;
 }
 
 export interface BrowserScreenshotResult {
