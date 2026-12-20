@@ -430,13 +430,13 @@ fn compose_profile(extra: &str, cage_rules: &str) -> String {
     format!("(version 1)\n(allow default)\n{extra}{cage_rules}")
 }
 
-/// Starting work outside the cage: LaunchServices (`open`, NSWorkspace), the
+/// Starting work outside the cage: Apple Events to other apps (also from
+/// AppleScript run inside a program), LaunchServices (`open`, NSWorkspace), the
 /// programs that hand a script to another app or to a scheduler, and job
 /// tables. launchd itself refuses job submission and environment changes from
-/// sandboxed callers. Apple Events cannot be denied from an `(allow default)`
-/// profile, so the AppleScript tool always asks and the shell may not start
-/// osascript.
-const ESCAPE_RULES: &str = "(deny lsopen)\n\
+/// sandboxed callers.
+const ESCAPE_RULES: &str = "(deny appleevent-send)\n\
+(deny lsopen)\n\
 (deny process-exec*\n  (literal \"/usr/bin/osascript\")\n  (literal \"/usr/bin/automator\")\n  \
 (literal \"/usr/bin/shortcuts\")\n  (literal \"/usr/bin/crontab\")\n  (literal \"/usr/bin/at\")\n  \
 (literal \"/usr/bin/batch\"))\n";
@@ -445,52 +445,65 @@ const ESCAPE_RULES: &str = "(deny lsopen)\n\
 const SSH_AGENT_SOCKET_RULE: &str = "(deny network-outbound (regex #\"^/private/(var/run|tmp)/com\\.apple\\.launchd\\.[^/]+/Listeners$\"))\n";
 
 /// Protected-path rules for a child whose home is `home`, from the security
-/// manifest:
+/// manifest (rows reached through a symlink are also named where they really
+/// are, since Seatbelt matches the resolved path):
 /// - `sandboxDeny` rows: no read, no write, no connecting to a socket inside;
 /// - every `write` row: no write (startup files, LaunchAgents, tool configs);
-/// - every folder above any of those rows: may not be renamed or removed, so a
-///   protected entry can't be moved to a path these rules don't name;
+/// - every folder above any of those rows: may not be renamed, removed or
+///   created, so a protected entry can't be moved aside, and a missing folder
+///   can't be made a link or a prepared folder that holds one;
 /// - the user's ssh-agent: unreachable, so keys can't be used without the files.
 pub(super) fn protected_rules_for(home: &Path) -> String {
     let sock = std::env::var_os("SSH_AUTH_SOCK").and_then(|s| std::fs::canonicalize(s).ok());
     protected_rules_with_agent(home, sock.as_deref())
 }
 
-fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
-    let m = crate::security_manifest::manifest();
-    let h = home.to_string_lossy();
-    let at_home = |sub: &str| format!("{h}/{sub}");
-    let denied: Vec<String> = m
-        .home_sandbox_deny()
-        .map(at_home)
-        .chain(m.absolute_sandbox_deny().map(str::to_string))
-        .collect();
-    let unwritable: Vec<String> = m
-        .home_write()
-        .map(at_home)
-        .chain(m.absolute_write().map(str::to_string))
-        .collect();
-    let mut ancestors = std::collections::BTreeSet::new();
-    for row in denied.iter().chain(&unwritable) {
-        let mut up = Path::new(row).parent();
+/// Every folder above `rows`, up to but not including `/`.
+fn ancestors_of(rows: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for row in rows {
+        let mut up = row.parent();
         while let Some(dir) = up.filter(|d| d.parent().is_some()) {
-            ancestors.insert(dir.to_string_lossy().into_owned());
+            out.insert(dir.to_path_buf());
             up = dir.parent();
         }
     }
-    let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &String>| {
+    out
+}
+
+fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
+    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+    let all: Vec<PathBuf> = rows
+        .sandbox_deny
+        .iter()
+        .chain(&rows.write)
+        .cloned()
+        .collect();
+    let ancestors = ancestors_of(&all);
+    let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &PathBuf>| {
         let mut c = format!("(deny {head}\n");
         for it in items {
-            c.push_str(&format!("  ({filter} {})\n", sbpl_quote(it)));
+            c.push_str(&format!(
+                "  ({filter} {})\n",
+                sbpl_quote(&it.to_string_lossy())
+            ));
         }
         c.push_str(")\n");
         c
     };
-    let mut p = clause("file-read* file-write*", "subpath", &mut denied.iter());
-    p.push_str(&clause("network-outbound", "subpath", &mut denied.iter()));
-    p.push_str(&clause("file-write*", "subpath", &mut unwritable.iter()));
+    let mut p = clause(
+        "file-read* file-write*",
+        "subpath",
+        &mut rows.sandbox_deny.iter(),
+    );
     p.push_str(&clause(
-        "file-write-unlink",
+        "network-outbound",
+        "subpath",
+        &mut rows.sandbox_deny.iter(),
+    ));
+    p.push_str(&clause("file-write*", "subpath", &mut rows.write.iter()));
+    p.push_str(&clause(
+        "file-write-unlink file-write-create",
         "literal",
         &mut ancestors.iter(),
     ));
@@ -504,6 +517,44 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     p
 }
 
+/// Folders in home that build tools create on first use (caches, registries).
+/// When one that holds a protected row is missing, it is created empty before
+/// a caged child starts, so the build still works while the child can't make
+/// it a link or a prepared folder. Other missing folders above a protected row
+/// simply can't be created from inside the cage.
+const CREATED_BEFORE_CAGE: &[&str] = &[
+    ".config", ".cache", ".local", ".cargo", ".gradle", ".m2", ".docker",
+];
+
+/// Create the missing folders [`CREATED_BEFORE_CAGE`] covers, mode 0700.
+fn prepare_home_for_cage(home: &Path) {
+    use crate::security_manifest::{fold_name, path_under};
+    use std::os::unix::fs::DirBuilderExt;
+    let m = crate::security_manifest::manifest();
+    let rows: Vec<PathBuf> = m
+        .home_write()
+        .chain(m.home_sandbox_deny())
+        .map(|r| home.join(r))
+        .collect();
+    let first_of = |dir: &Path| -> Option<String> {
+        dir.strip_prefix(home)
+            .ok()?
+            .components()
+            .next()
+            .map(|c| fold_name(&c.as_os_str().to_string_lossy()))
+    };
+    for dir in ancestors_of(&rows) {
+        let wanted = first_of(&dir).is_some_and(|f| CREATED_BEFORE_CAGE.contains(&f.as_str()));
+        let under_row = rows.iter().any(|r| path_under(&dir, r));
+        if !wanted || under_row || std::fs::symlink_metadata(&dir).is_ok() {
+            continue;
+        }
+        // Parents come first in the sorted set; a failure leaves the folder
+        // missing, and the cage then refuses to create it.
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    }
+}
+
 /// Protected-path rules, plus the escape rules when `block_escape`.
 fn cage_rules_for(home: &Path, block_escape: bool) -> String {
     let mut r = protected_rules_for(home);
@@ -511,18 +562,6 @@ fn cage_rules_for(home: &Path, block_escape: bool) -> String {
         r.push_str(ESCAPE_RULES);
     }
     r
-}
-
-/// Memoized sandbox profile (perf cleanup): the profile is deterministic for the
-/// process lifetime (home dir doesn't change), so build it ONCE rather than on
-/// every run_shell/run_code spawn. `sandbox_status`'s probe and `base_command`'s
-/// wrap both read from this cache.
-static SANDBOX_PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-
-fn cached_sandbox_profile() -> Option<&'static str> {
-    SANDBOX_PROFILE
-        .get_or_init(shell_sandbox_profile)
-        .as_deref()
 }
 
 /// Whether the Seatbelt cage is in force, and why not when it is off.
@@ -540,7 +579,7 @@ static SANDBOX_STATE: std::sync::OnceLock<SandboxStatus> = std::sync::OnceLock::
 const SANDBOX_OPT_OUT_ENV: &str = "FROGLIPS_NO_SHELL_SANDBOX";
 
 fn probe_sandbox() -> Result<(), String> {
-    let profile = cached_sandbox_profile().ok_or("no home folder to build the profile for")?;
+    let profile = shell_sandbox_profile().ok_or("no home folder to build the profile for")?;
     let out = std::process::Command::new("/usr/bin/sandbox-exec")
         .arg("-p")
         .arg(profile)
@@ -627,10 +666,9 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
     }
     Err(err_string(ToolError::PermissionDenied {
         message: format!(
-            "the shell sandbox is not working on this Mac ({}), so this was not run. In chat, \
-             a person can approve commands one at a time knowing they run without it; \
-             unattended, scheduled, background and remote runs cannot run commands until it \
-             works again.",
+            "the shell sandbox is not working on this Mac ({}), so this was not run. Shell, \
+             code and AppleScript tools stay off until it works again; the user can run the \
+             command in their own terminal.",
             st.reason.unwrap_or_else(|| "unknown reason".into())
         ),
     }))
@@ -656,16 +694,19 @@ pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
 /// apply on top of whatever `extra_rules` allows.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
     wrap(argv, || {
-        if extra_rules.is_empty() {
-            cached_sandbox_profile().map(str::to_string)
-        } else {
-            dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
-        }
+        dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
     })
 }
 
+/// The profile is built for each child, so links and folders the user added
+/// since the last one are covered.
 fn wrap(argv: &[&str], profile: impl FnOnce() -> Option<String>) -> tokio::process::Command {
     if sandbox_active() {
+        // Tests use throwaway homes and never touch the real one.
+        #[cfg(not(test))]
+        if let Some(home) = dirs::home_dir() {
+            prepare_home_for_cage(&home);
+        }
         if let Some(profile) = profile() {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(profile).args(argv);
@@ -1056,9 +1097,10 @@ mod tests {
         // the Seatbelt⊂read-denylist gap. Newly-denied vs the original 8 are
         // marked `[+6]`. The carve-out (.gitconfig/.npmrc/.aws/config) stays
         // readable so git/npm/aws builds keep working.
-        let Some(home) = dirs::home_dir() else { return };
+        // A throwaway home with no links, so the set is the manifest's alone.
+        let (_d, home) = dummy_home();
         let h = home.to_string_lossy();
-        let profile = shell_sandbox_profile().expect("home dir present → profile built");
+        let profile = dummy_profile(&home, None, true);
         let mut got = profile_deny_homerel(&profile, &h);
         got.sort();
         let mut expected = vec![
@@ -1390,6 +1432,145 @@ echo fine > notes.txt && echo "WROTE notes"
         assert!(!home.join(".zlogin").exists());
     }
 
+    /// A home without the folders above several protected rows, and with a
+    /// startup file that is a link into a dotfiles folder.
+    fn sparse_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = base.join("h");
+        let prep = base.join("prep");
+        for d in ["dotfiles", "Library/LaunchAgents", ".npm"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("dotfiles/zshrc"), "# rc\n").unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/zshrc"), home.join(".zshrc")).unwrap();
+        // Prepared folders shaped like the missing ones, with code inside.
+        for (d, f) in [
+            ("cargo", "config.toml"),
+            ("config", "git/config"),
+            ("claude", "settings.json"),
+            ("ipy", "profile_default/startup/x.py"),
+        ] {
+            let p = prep.join(d).join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "planted").unwrap();
+        }
+        (dir, home, prep)
+    }
+
+    #[test]
+    fn caged_child_cannot_plant_through_missing_folders_or_linked_startup_files() {
+        let (_d, home, prep) = sparse_home();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"; P="$1/../prep"
+ln -s "$P/cargo" .cargo 2>/dev/null && echo "PLANTED link .cargo"
+mv "$P/cargo" .cargo 2>/dev/null && echo "PLANTED move .cargo"
+ln -s "$P/config" .config 2>/dev/null && echo "PLANTED link .config"
+mv "$P/config" .config 2>/dev/null && echo "PLANTED move .config"
+mv "$P/claude" .claude 2>/dev/null && echo "PLANTED move .claude"
+mv "$P/ipy" .ipython 2>/dev/null && echo "PLANTED move .ipython"
+mkdir -p .ipython/profile_default/startup 2>/dev/null && echo "PLANTED mkdir .ipython"
+echo x >> .zshrc 2>/dev/null && echo "PLANTED via .zshrc link"
+echo x >> dotfiles/zshrc 2>/dev/null && echo "PLANTED dotfiles/zshrc"
+mv dotfiles df2 2>/dev/null && echo "PLANTED moved dotfiles"
+cat .zshrc >/dev/null && echo "READ .zshrc"
+mkdir work && echo ok > work/f && echo "WROTE work"
+mkdir -p .npm/_cacache && echo ok > .npm/_cacache/x && echo "WROTE npm cache"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("PLANTED"), "{out}");
+        assert!(out.contains("READ .zshrc"), "{out}");
+        assert!(
+            out.contains("WROTE work") && out.contains("WROTE npm cache"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("dotfiles/zshrc")).unwrap(),
+            "# rc\n"
+        );
+        for d in [".cargo", ".config", ".claude", ".ipython"] {
+            assert!(std::fs::symlink_metadata(home.join(d)).is_err(), "{d}");
+        }
+        assert!(prep.join("cargo/config.toml").exists());
+    }
+
+    #[test]
+    fn build_tool_folders_are_made_before_the_cage_and_then_stay_put() {
+        let (_d, home, prep) = sparse_home();
+        prepare_home_for_cage(&home);
+        use std::os::unix::fs::PermissionsExt;
+        for d in [
+            ".config",
+            ".config/git",
+            ".cache/huggingface",
+            ".cargo",
+            ".gradle",
+            ".m2",
+            ".docker",
+        ] {
+            let md = std::fs::symlink_metadata(home.join(d));
+            // `.config/git` is itself protected, so it is not made.
+            if d == ".config/git" {
+                assert!(md.is_err(), "{d}");
+                continue;
+            }
+            let md = md.unwrap_or_else(|_| panic!("{d} made"));
+            assert!(md.is_dir(), "{d}");
+            assert_eq!(md.permissions().mode() & 0o777, 0o700, "{d}");
+        }
+        // Folders only one program creates are left alone.
+        for d in [
+            ".ipython",
+            ".nvm",
+            ".ollama",
+            "Library/Application Support/Google",
+        ] {
+            assert!(std::fs::symlink_metadata(home.join(d)).is_err(), "{d}");
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"; P="$1/../prep"
+mv .cargo c2 2>/dev/null && echo "MOVED .cargo"
+rmdir .gradle 2>/dev/null && echo "REMOVED .gradle"
+mv "$P/cargo/config.toml" .cargo/config.toml 2>/dev/null && echo "PLANTED cargo config"
+mkdir -p .cargo/registry/cache && echo ok > .cargo/registry/cache/x && echo "CARGO cache ok"
+mkdir -p .m2/repository && echo "M2 ok"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("MOVED") && !out.contains("REMOVED"), "{out}");
+        assert!(!out.contains("PLANTED"), "{out}");
+        assert!(
+            out.contains("CARGO cache ok") && out.contains("M2 ok"),
+            "{out}"
+        );
+        assert!(prep.join("cargo/config.toml").exists());
+    }
+
+    #[test]
+    fn apple_events_to_other_apps_are_refused_in_the_shell_profile() {
+        assert!(ESCAPE_RULES.contains("(deny appleevent-send)"));
+        let (_d, home) = dummy_home();
+        // The shell profile also refuses to start osascript; this one keeps
+        // that program so the Apple Event rule is tested alone.
+        let rules = format!(
+            "{}(deny appleevent-send)\n",
+            protected_rules_with_agent(&home, None)
+        );
+        let profile = compose_profile("", &rules);
+        let script = r#"/usr/bin/osascript -e 'return 41 + 1'
+/usr/bin/osascript -e 'tell application "Finder" to get name of startup disk' 2>&1; echo "exit $?"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        // AppleScript that stays in the process still works.
+        assert!(out.contains("42"), "{out}");
+        assert!(out.contains("error") && !out.contains("exit 0"), "{out}");
+    }
+
     #[test]
     fn caged_child_cannot_reach_sockets_in_protected_folders_or_the_ssh_agent() {
         use std::os::unix::net::UnixListener;
@@ -1479,7 +1660,7 @@ echo fine > notes.txt && echo "WROTE notes"
         if !sandbox_active() {
             return;
         }
-        let profile = cached_sandbox_profile().unwrap();
+        let profile = shell_sandbox_profile().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let w = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(w.join("README.md"), "project readme\n").unwrap();
@@ -1526,7 +1707,7 @@ if has cargo; then (cd crate && CARGO_TARGET_DIR="$1/target" cargo run -q --offl
 curl -s http://127.0.0.1:{port}/
 "#
         );
-        let out = run_caged(profile, &script, &w).unwrap();
+        let out = run_caged(&profile, &script, &w).unwrap();
         for want in [
             "project readme",
             "git ok",
