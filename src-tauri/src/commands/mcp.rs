@@ -109,6 +109,7 @@ pub async fn mcp_start_remote_server(
     token: Option<String>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
+    mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
     let payload = ApprovalPayload {
         mcp_command: Some(url.clone()),
         mcp_args: Some(Vec::new()),
@@ -142,7 +143,7 @@ pub async fn mcp_start_remote_server(
 /// Whether a Keychain token is stored for a remote MCP server.
 #[tauri::command]
 pub fn mcp_remote_has_token(name: String) -> bool {
-    crate::settings::keychain_get(&format!("mcp:{name}")).is_some()
+    crate::settings::mcp_has_token(&name)
 }
 
 /// Drop a remote MCP server's stored token + any OAuth creds (call on remove).
@@ -162,6 +163,7 @@ pub async fn mcp_oauth_connect(
     url: String,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
+    mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
     let payload = ApprovalPayload {
         mcp_command: Some(url.clone()),
         mcp_args: Some(Vec::new()),

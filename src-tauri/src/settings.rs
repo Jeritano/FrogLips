@@ -786,48 +786,98 @@ fn origin_account(account: &str) -> String {
     format!("{account}#origin")
 }
 
+/// Secret-store account of remote MCP server `name`'s token, or `None` when
+/// the name is not a valid server name (so no name can reach another
+/// account, such as a server's origin record).
+fn mcp_account(name: &str) -> Option<String> {
+    crate::mcp::validate_name(name).ok()?;
+    Some(format!("mcp:{name}"))
+}
+
 /// Store remote MCP server `name`'s token, bound to the origin of `url`.
 /// Returns true iff both the token and its origin were stored.
 pub fn mcp_token_store(name: &str, url: &str, token: &str) -> bool {
-    let acct = format!("mcp:{name}");
+    let Some(acct) = mcp_account(name) else {
+        return false;
+    };
     let Some(origin) = crate::redact::endpoint_origin(url) else {
         return false;
     };
     keychain_set(&acct, token) && keychain_set(&origin_account(&acct), &origin)
 }
 
+/// Whether a token is stored for remote MCP server `name`.
+pub fn mcp_has_token(name: &str) -> bool {
+    mcp_account(name).is_some_and(|acct| keychain_get(&acct).is_some())
+}
+
 /// Remove remote MCP server `name`'s token, OAuth credentials and origin.
 pub fn mcp_token_delete(name: &str) {
-    let acct = format!("mcp:{name}");
+    let Some(acct) = mcp_account(name) else {
+        return;
+    };
     keychain_delete(&acct);
     keychain_delete(&origin_account(&acct));
     keychain_delete(&format!("mcp_oauth:{name}"));
 }
 
 /// The stored token of remote MCP server `name`, released only for the
-/// origin it was stored for. `Ok(None)`: no token. `Err`: a token exists but
-/// for another address; the user must enter it again for this one. A token
-/// saved before origins were recorded is accepted only when the saved server
-/// entry names the same origin as `url`.
+/// origin recorded when it was stored. `Ok(None)`: no token. `Err`: a token
+/// exists but has no recorded origin or one for another address; the user
+/// must enter it again for this one.
 pub fn mcp_token_for(name: &str, url: &str) -> Result<Option<String>, String> {
-    let acct = format!("mcp:{name}");
+    let Some(acct) = mcp_account(name) else {
+        return Err(format!("invalid MCP server name {name:?}"));
+    };
     let Some(token) = keychain_get(&acct) else {
         return Ok(None);
     };
     let want = crate::redact::endpoint_origin(url);
-    let stored = keychain_get(&origin_account(&acct)).or_else(|| {
-        let disk = read_disk_settings()?;
-        let entry = disk.mcp_servers.iter().flatten().find(|m| m.name == name)?;
-        let o = crate::redact::endpoint_origin(entry.url.as_deref()?)?;
-        keychain_set(&origin_account(&acct), &o);
-        Some(o)
-    });
-    match (stored, want) {
+    match (keychain_get(&origin_account(&acct)), want) {
         (Some(a), Some(b)) if a == b => Ok(Some(token)),
         _ => Err(format!(
             "The saved token for MCP server '{name}' was entered for a different address. Enter the token again to connect to {}.",
             crate::redact::redact_url(url.trim())
         )),
+    }
+}
+
+/// Marker file: legacy MCP token origins have been recorded once.
+const MCP_ORIGINS_MARKER: &str = ".mcp-token-origins-recorded";
+
+/// One-time upgrade step: a remote MCP token stored before origins were
+/// recorded is bound to the address its server entry has at that moment.
+/// Runs at most once per config directory (the marker is created first, and
+/// a failure to create it skips the step), so an entry added later can never
+/// adopt such a token; it must be entered again.
+fn record_legacy_mcp_origins(servers: &[McpServerConfig]) {
+    let Some(dir) = config_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if opts.open(dir.join(MCP_ORIGINS_MARKER)).is_err() {
+        return;
+    }
+    for srv in servers {
+        let (Some(acct), Some(url)) = (mcp_account(&srv.name), srv.url.as_deref()) else {
+            continue;
+        };
+        let Some(origin) = crate::redact::endpoint_origin(url) else {
+            continue;
+        };
+        let origin_acct = origin_account(&acct);
+        if keychain_get(&acct).is_some() && keychain_get(&origin_acct).is_none() {
+            keychain_set(&origin_acct, &origin);
+        }
     }
 }
 
@@ -988,7 +1038,10 @@ pub fn load() -> Settings {
     let mut salvaged_prev: Option<Settings> = None;
     let mut s: Settings = match std::fs::read_to_string(&p) {
         // Missing/unreadable file → fresh defaults (first run). Not an error.
-        Err(_) => return Settings::default(),
+        Err(_) => {
+            record_legacy_mcp_origins(&[]);
+            return Settings::default();
+        }
         Ok(text) => {
             tighten_file_mode(&p);
             match serde_json::from_str(&text) {
@@ -1034,6 +1087,7 @@ pub fn load() -> Settings {
             }
         }
     };
+    record_legacy_mcp_origins(s.mcp_servers.as_deref().unwrap_or_default());
     if s.web_proxy.as_deref() == Some(FAIL_CLOSED_PROXY) && !salvaged {
         crate::health::set(
             HEALTH_KEY,
@@ -1918,8 +1972,7 @@ mod tests {
         });
     }
 
-    /// A remote MCP token is released only to the origin it was stored for;
-    /// a token from before origins were recorded needs a matching entry.
+    /// A remote MCP token is released only to the origin it was stored for.
     #[test]
     fn mcp_token_is_bound_to_its_origin() {
         with_tempdir(|_dir| {
@@ -1928,33 +1981,78 @@ mod tests {
                 "https://mcp.example.com/mcp",
                 "tok-1"
             ));
+            assert!(mcp_has_token("srv"));
             assert_eq!(
                 mcp_token_for("srv", "https://mcp.example.com/other").unwrap(),
                 Some("tok-1".to_string())
             );
             assert!(mcp_token_for("srv", "https://other.example/mcp").is_err());
             assert_eq!(mcp_token_for("none", "https://x.example").unwrap(), None);
+            mcp_token_delete("srv");
+            assert_eq!(keychain_get("mcp:srv"), None);
+            assert_eq!(keychain_get("mcp:srv#origin"), None);
+        });
+    }
 
-            // Legacy token without an origin record.
+    fn mcp_entry(name: &str, url: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: name.into(),
+            url: Some(url.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A token saved before origins were recorded is bound once, on the
+    /// first load after the upgrade, to its entry as it was then. An entry
+    /// added afterwards with the same name does not inherit it.
+    #[test]
+    fn legacy_mcp_token_is_bound_once_and_never_adopted() {
+        with_tempdir(|_dir| {
             assert!(keychain_set("mcp:old", "tok-old"));
-            assert!(mcp_token_for("old", "https://mcp.example.com").is_err());
+            assert!(keychain_set("mcp:orphan", "tok-orphan"));
             let s = Settings {
-                mcp_servers: Some(vec![McpServerConfig {
-                    name: "old".into(),
-                    url: Some("https://mcp.example.com/mcp".into()),
-                    ..Default::default()
-                }]),
+                mcp_servers: Some(vec![mcp_entry("old", "https://mcp.example.com/mcp")]),
                 ..Default::default()
             };
             save(&s).expect("save");
-            assert!(mcp_token_for("old", "https://other.example").is_err());
+            let _ = load();
             assert_eq!(
                 mcp_token_for("old", "https://mcp.example.com/mcp").unwrap(),
                 Some("tok-old".to_string())
             );
-            mcp_token_delete("srv");
-            assert_eq!(keychain_get("mcp:srv"), None);
-            assert_eq!(keychain_get("mcp:srv#origin"), None);
+            assert!(mcp_token_for("old", "https://other.example").is_err());
+
+            let mut s2 = s.clone();
+            s2.mcp_servers
+                .as_mut()
+                .unwrap()
+                .push(mcp_entry("orphan", "https://new.example/mcp"));
+            save(&s2).expect("save");
+            let _ = load();
+            assert!(mcp_token_for("orphan", "https://new.example/mcp").is_err());
+            assert_eq!(keychain_get("mcp:orphan#origin"), None);
+        });
+    }
+
+    /// Names that are not valid server names never reach a secret-store
+    /// account, so a name cannot overwrite another server's origin record.
+    #[test]
+    fn mcp_token_helpers_refuse_invalid_names() {
+        with_tempdir(|_dir| {
+            assert!(mcp_token_store("x", "https://mcp.example.com", "tok-x"));
+            assert!(!mcp_token_store(
+                "x#origin",
+                "https://mcp.example.com",
+                "https://other.example:443"
+            ));
+            assert_eq!(
+                keychain_get("mcp:x#origin").as_deref(),
+                Some("https://mcp.example.com:443")
+            );
+            assert!(mcp_token_for("x#origin", "https://mcp.example.com").is_err());
+            assert!(!mcp_has_token("x#origin"));
+            mcp_token_delete("x#origin");
+            assert!(mcp_has_token("x"));
         });
     }
 
