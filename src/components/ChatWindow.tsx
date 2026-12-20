@@ -1656,8 +1656,8 @@ export function ChatWindow({
         </ConfirmDialog>
       )}
 
-      {/* Citation open confirmation — shows the resolved absolute path so the
-          user sees exactly which file an untrusted model is asking to open. */}
+      {/* Citation open confirmation — shows the real file (links followed) so
+          the user sees exactly which file an untrusted model is asking to open. */}
       {citation.citationConfirm && (
         <ConfirmDialog
           ariaLabel="Open file in editor"
@@ -1689,15 +1689,27 @@ export function ChatWindow({
               color: "var(--text-muted)",
             }}
           >
-            This citation was written by the model. It will open in an external
-            editor:
+            This citation was written by the model. This file will open in an
+            external editor:
           </div>
-          <pre className="agent-confirm-args">
+          <pre
+            className="agent-confirm-args"
+            data-testid="citation-confirm-path"
+          >
             {citation.citationConfirm.resolved}
             {citation.citationConfirm.line
               ? `:${citation.citationConfirm.line}`
               : ""}
           </pre>
+          {citation.citationConfirm.linkedFrom && (
+            <div
+              data-testid="citation-confirm-link"
+              style={{ fontSize: 12, color: "var(--text-muted)" }}
+            >
+              The citation named {citation.citationConfirm.linkedFrom}, which is
+              a link to this file.
+            </div>
+          )}
         </ConfirmDialog>
       )}
 

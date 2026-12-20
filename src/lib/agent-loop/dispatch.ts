@@ -649,7 +649,8 @@ export async function classifyToolRisk(
     fnName === "multi_edit" ||
     fnName === "move_path" ||
     fnName === "copy_path" ||
-    fnName === "make_dir"
+    fnName === "make_dir" ||
+    fnName === "format_code"
   ) {
     // Collect every plausible path argument. write_file/edit_file/
     // multi_edit/make_dir use `path`. move_path/copy_path use `{from, to}`

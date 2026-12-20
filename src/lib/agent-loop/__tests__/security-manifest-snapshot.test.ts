@@ -103,6 +103,20 @@ describe("risk-badge sensitive-path superset (Step 5)", () => {
     ).toBe("destructive");
   });
 
+  it("escalates format_code on a sensitive path like any other write", async () => {
+    expect(
+      await classifyToolRisk("format_code", { path: `${home}/.zshrc` }),
+    ).toBe("destructive");
+    expect(
+      await classifyToolRisk("format_code", {
+        path: `${home}/Library/LaunchAgents/x.json`,
+      }),
+    ).toBe("destructive");
+    expect(
+      await classifyToolRisk("format_code", { path: `${home}/proj/src/a.ts` }),
+    ).not.toBe("destructive");
+  });
+
   it("now ALSO escalates manifest paths the old checks missed (superset)", async () => {
     for (const sub of [
       ".docker/config.json",

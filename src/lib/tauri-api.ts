@@ -928,6 +928,12 @@ export const api = {
       // (sec re-review M-NEW-1 — previous joined-string was collision-prone).
       approval: await mintApproval("agent_show_notification", { title, body }),
     }),
+  /** Which file a citation path really is (links followed). Opens nothing. */
+  agentResolveOpenTarget: (path: string) =>
+    invoke<{ path: string; redirected: boolean }>(
+      "agent_resolve_open_target",
+      { path },
+    ),
   agentOpenPathInEditor: async (path: string, line?: number) =>
     invoke<string>("agent_open_path_in_editor", {
       path,

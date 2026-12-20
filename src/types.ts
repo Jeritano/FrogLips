@@ -257,6 +257,8 @@ export interface GitResult {
   stderr: string;
   exit_code: number;
   cwd: string;
+  /** Repository settings that were not applied (filters, hooks), when any. */
+  note?: string;
 }
 
 export interface WebFetchResult {
