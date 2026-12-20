@@ -422,8 +422,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   except `IRREVERSIBLE_TOOLS` (relying on the Rust write-layer + shell-risk
   classifier as the authoritative gates); otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
-  same rule. A card's `verifyCmd` goes through the same disabled-tool check,
-  risk class, project policy, approval and audit row as `run_shell`.
+  same rule. A card's `verifyCmd` must be one line of visible text (no line
+  breaks, control, invisible or direction-changing characters); import,
+  `create_flow`, the editor and the runner all refuse other text. It then goes
+  through the same disabled-tool check, risk class, project policy, approval
+  and audit row as `run_shell`, and runs exactly as the Arm banner shows it.
 - **One start check for every Flow entry point** (`workflow/review.ts`): Run,
   run one card, run from here, Test, the scheduler and `runWorkflow` itself
   refuse a card with `needsReview`, and no model is preloaded before that check
@@ -431,11 +434,26 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   chain, uses the folder the lease names, loads the project policy and the
   user's disabled tools and MCP servers once, and refuses a card whose
   `armedWorkspace` names another folder (scheduled runs also refuse one with
-  none). Leases are per window and per run, so a reload drops only that
-  window's runs. A router route only narrows its card's tools.
+  none). Every card is pinned to that folder (`workspacePinned`) and stops
+  instead of following a change. Leases are per window, page load and run: a
+  reload drops only the earlier page's runs, a remount drops none, and the run
+  provider stops its flow when it unmounts. A router route only narrows its
+  card's tools.
+- **Flow egress**: every card runs with `egressPolicy` `{mode: "deny",
+  allowedHosts: <hosts named in its prompt>}` unless the user ticked **Let it
+  send requests to any site** for it (`egressAck`, then `"allow"`). The agent
+  loop applies the rule once the run holds local, private or untrusted content.
+  Shell commands (`run_shell`, `verifyCmd`) and MCP servers reach the network
+  on their own; the banner says so, and the site limit does not cover them.
+- **Text between cards is data**: the handoff, sub-run hand-offs, and the
+  values `workflow_get`, `workflow_keys` and `workflow_get_prior_run` return
+  are wrapped in `<untrusted-data>`; numbers and booleans pass as they are.
 - **Workspace states**: no folder chosen = home folder; chosen and reachable =
   that folder; chosen but unavailable at startup = file and shell tools are
   refused (no fallback to home) until the folder returns or another is chosen.
+  When it returns on its own, `workspace-changed` is broadcast like any other
+  change. The Flows view shows the unavailable folder by name, records no
+  approval for it, and starts no run until it is back.
 - **Replayed workflow skills are gated identically.** A saved workflow *skill*
   (`workflow_invoke_skill`) replays its steps by calling `executeTool`
   directly, which bypasses the loop's confirmation gate. To prevent unattended

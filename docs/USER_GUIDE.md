@@ -361,11 +361,15 @@ sidebar (the 🧩 Workflows entry).
   run the flow once by hand (or press **Approve for this folder** in the card)
   before its schedule can fire. The workspace cannot be changed while any agent
   run, in any window, is in progress.
-- **Local data and the web** — a card that can see data from this Mac (or gets
-  it from an earlier card) and can also reach the web is marked in its editor.
-  Unless you tick **Let it send requests to any site**, its requests are held to
-  the sites named in its instructions once such data is in the run. You are
-  asked once, before its first run.
+- **Local data and the web** — a card with web tools shows whether it can reach
+  the web and, when it can also see data from this Mac (or gets it from an
+  earlier card), says so. Unless you tick **Let it send requests to any site**,
+  once the card has read local data, a web page or another card's text, its
+  requests only go to the sites named in its instructions; others are refused,
+  because nobody is there to approve them during a Flow. You are asked once,
+  before its first manual run. Shell commands (including a verify command) and
+  MCP tools reach the network on their own, so the site limit does not cover
+  them; the card says so.
 - **Ask me before the next card** — in a card's Advanced section you can enter a
   yes/no question. Froglips itself asks it when the card finishes, over whatever
   view is open, and shows what the card reported. Only **Yes** continues; No,
@@ -378,10 +382,20 @@ sidebar (the 🧩 Workflows entry).
   for review cannot run and its model is not loaded until you open it and press
   **Arm this card**. The banner lists everything you are approving: the tools
   (including a role's tools, or "every tool"), every model and backend it can
-  start, the schedule, the full verify command and the folder. Exports leave out
-  your approvals and folder paths.
+  start, the schedule, the full verify command with its length, the folder and
+  its web access. A card with a verify command is armed only after you tick that
+  you have read the whole command. A verify command must be one line of visible
+  text: a Flow whose command has line breaks or invisible or
+  direction-changing characters is not imported, the editor will not save one,
+  and such a command never runs. Exports leave out your approvals and folder
+  paths.
 - **Navigation keeps runs going** — leaving the Workflows view does not stop a
-  run. Come back to Flows to watch it or press Stop.
+  run. Come back to Flows to watch it or press Stop. Reloading the window, or
+  **Retry** after a crash, stops it.
+- **Folder not available** — while the chosen workspace folder cannot be
+  reached (for example an unplugged drive), Flows shows it by name, does not
+  record approvals for it, and does not start a run. It picks the folder up
+  again on its own once it is back.
 - **Run History** — click the **History** button to open a panel of this
   workflow's past runs (manual and scheduled). Each entry records when it ran,
   its overall status, and a per-card summary you can expand to see what each card
