@@ -289,9 +289,15 @@ fn resolve_backend(id: &str) -> Result<(String, String, Option<String>)> {
     // (vLLM / LM Studio / llama.cpp / a box on the LAN) are a primary
     // supported use case for custom backends.
     reject_ssrf_base(&base)?;
-    // The on-disk api_key is the redacted marker after migration; the real
-    // secret lives in the Keychain keyed by the backend id.
-    let key = settings::keychain_get(id);
+    // The real secret lives in the Keychain keyed by the backend id (bound to
+    // this backend's origin by settings::save). A failed read is reported
+    // rather than silently sending the request without a key.
+    let key = settings::secret_read(id).map_err(|e| {
+        anyhow!(
+            "the API key for '{}' could not be read from the Keychain ({e}); unlock the Keychain or allow access, then try again",
+            backend.name
+        )
+    })?;
     Ok((base, backend.model, key))
 }
 

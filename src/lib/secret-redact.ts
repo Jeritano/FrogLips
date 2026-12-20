@@ -164,3 +164,13 @@ export function redactSecretValue(v: unknown, depth = 0): unknown {
   }
   return v;
 }
+
+/** Whether two URLs share scheme, host and port. Stored credentials are bound
+ *  to the origin they were saved for (see settings.rs `save`). */
+export function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a.trim()).origin === new URL(b.trim()).origin;
+  } catch {
+    return false;
+  }
+}

@@ -949,8 +949,15 @@ pub fn settings_set(
             c.insert(k.clone(), v.clone());
         }
     }
-    let updated: settings::Settings = serde_json::from_value(current).map_err(|e| e.to_string())?;
-    settings::save(&updated).map_err(|e| e.to_string())?;
+    let mut updated: settings::Settings =
+        serde_json::from_value(current).map_err(|e| e.to_string())?;
+    settings::save_reflecting(&mut updated).map_err(|e| e.to_string())?;
+    // The user saved a proxy choice: a "proxy lost" notice no longer applies.
+    if patch_obj.contains_key("web_proxy")
+        && updated.web_proxy.as_deref() != Some(settings::FAIL_CLOSED_PROXY)
+    {
+        crate::health::clear("settings");
+    }
     // Code review M5: notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
     // is non-fatal.

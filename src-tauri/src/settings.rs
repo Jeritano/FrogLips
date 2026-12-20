@@ -582,11 +582,71 @@ fn keychain_set(account: &str, key: &str) -> bool {
     }
 }
 
-/// Fetch an API key for `account`. `None` if absent. On the Keychain backend a
-/// miss transparently migrates any legacy 0600-file copy INTO the Keychain (and
-/// purges the file copy) so existing installs upgrade on first read.
+/// Fetch an API key for `account`. `None` if absent or unreadable. On the
+/// Keychain backend a miss transparently migrates any legacy 0600-file copy
+/// INTO the Keychain (and purges the file copy) so existing installs upgrade on
+/// first read.
 pub fn keychain_get(account: &str) -> Option<String> {
-    keychain_get_cached(account, None)
+    match keychain_read_cached(account, None) {
+        SecretRead::Found(v) => Some(v),
+        SecretRead::Missing | SecretRead::Unreadable(_) => None,
+    }
+}
+
+/// Read a stored secret, keeping "not stored" apart from "could not be read"
+/// (locked keychain, denied access prompt) so callers can report the latter.
+pub fn secret_read(account: &str) -> Result<Option<String>, String> {
+    match keychain_read_cached(account, None) {
+        SecretRead::Found(v) => Ok(Some(v)),
+        SecretRead::Missing => Ok(None),
+        SecretRead::Unreadable(e) => Err(e),
+    }
+}
+
+/// Outcome of one secret lookup.
+enum SecretRead {
+    Found(String),
+    /// Nothing stored for the account.
+    Missing,
+    /// Something may be stored but the read failed; the reason is attached.
+    Unreadable(String),
+}
+
+/// `errSecItemNotFound` — the only Keychain read error that means "absent".
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+/// Accounts whose latest read failed for a reason other than "absent". A
+/// blank value for one of these is "unknown", never "cleared": save() leaves
+/// the stored key alone and redacted() still reports it as set.
+static UNREADABLE: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn mark_unreadable(account: &str, reason: &str) {
+    let first = UNREADABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(account.to_string());
+    if first {
+        crate::diagnostics::warn_with(
+            "settings",
+            "a stored API key could not be read (keychain locked or access denied); it is kept, not deleted",
+            serde_json::json!({ "account": account, "error": reason }),
+        );
+    }
+}
+
+fn mark_readable(account: &str) {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(account);
+}
+
+fn is_unreadable(account: &str) -> bool {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(account)
 }
 
 /// Resolution core for `keychain_get`. `file_cache`, when `Some`, is a secrets
@@ -597,68 +657,82 @@ pub fn keychain_get(account: &str) -> Option<String> {
 /// `None` falls back to `load_secrets()`, preserving the standalone contract.
 /// Migration WRITES always re-load fresh under the lock so the on-disk purge
 /// stays correct under concurrency; the cache only short-circuits reads.
-fn keychain_get_cached(
+fn keychain_read_cached(
     account: &str,
     file_cache: Option<&std::collections::BTreeMap<String, String>>,
-) -> Option<String> {
+) -> SecretRead {
     let from_cache = |map: &std::collections::BTreeMap<String, String>| {
         map.get(account).filter(|s| !s.is_empty()).cloned()
+    };
+    let found = |v: Option<String>| match v {
+        Some(v) => SecretRead::Found(v),
+        None => SecretRead::Missing,
     };
     if keychain_disabled() {
         // Symmetric with keychain_set's disabled-mode path: resolve from the
         // 0600 file backend instead of returning None unconditionally, so the
         // set→get round-trip works under FROGLIPS_SETTINGS_DIR (bug, low).
-        return match file_cache {
+        return found(match file_cache {
             Some(map) => from_cache(map),
             None => {
                 let _g = SECRETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 from_cache(&load_secrets())
             }
-        };
+        });
     }
     let _g = SECRETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if use_keychain_backend() {
-        if let Ok(bytes) = security_framework::passwords::get_generic_password(KC_SERVICE, account)
-        {
-            // Real Keychain hit. Self-heal: opportunistically purge any stale
-            // 0600-file copy left behind by a migration whose write_secrets()
-            // failed (bug, low) — a BTreeMap lookup that's cheap on the common
-            // path (load_secrets returns empty once migration is complete).
-            let val = String::from_utf8(bytes).ok().filter(|s| !s.is_empty());
-            if val.is_some() {
-                let mut map = load_secrets();
-                if map.remove(account).is_some() {
-                    let _ = write_secrets(&map);
-                }
-            }
-            return val;
-        }
-        // Not in the Keychain (or access failed) — migrate from the legacy file.
-        let from_file = match file_cache {
+        let file_copy = || match file_cache {
             Some(map) => from_cache(map),
             None => from_cache(&load_secrets()),
         };
-        if let Some(v) = from_file {
-            if security_framework::passwords::set_generic_password(
-                KC_SERVICE,
-                account,
-                v.as_bytes(),
-            )
-            .is_ok()
-            {
-                let mut map = load_secrets();
-                if map.remove(account).is_some() {
-                    let _ = write_secrets(&map);
+        match security_framework::passwords::get_generic_password(KC_SERVICE, account) {
+            Ok(bytes) => {
+                // Real Keychain hit. Self-heal: opportunistically purge any
+                // stale 0600-file copy left behind by a migration whose
+                // write_secrets() failed (bug, low).
+                let val = String::from_utf8(bytes).ok().filter(|s| !s.is_empty());
+                if val.is_some() {
+                    let mut map = load_secrets();
+                    if map.remove(account).is_some() {
+                        let _ = write_secrets(&map);
+                    }
                 }
+                return found(val);
             }
-            return Some(v);
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => {
+                // Not in the Keychain — migrate from the legacy file.
+                if let Some(v) = file_copy() {
+                    if security_framework::passwords::set_generic_password(
+                        KC_SERVICE,
+                        account,
+                        v.as_bytes(),
+                    )
+                    .is_ok()
+                    {
+                        let mut map = load_secrets();
+                        if map.remove(account).is_some() {
+                            let _ = write_secrets(&map);
+                        }
+                    }
+                    return SecretRead::Found(v);
+                }
+                return SecretRead::Missing;
+            }
+            Err(e) => {
+                // The read failed (locked, access denied). A fallback-file copy
+                // is still a real key; otherwise report it as unreadable.
+                return match file_copy() {
+                    Some(v) => SecretRead::Found(v),
+                    None => SecretRead::Unreadable(e.to_string()),
+                };
+            }
         }
-        return None;
     }
-    match file_cache {
+    found(match file_cache {
         Some(map) => from_cache(map),
         None => from_cache(&load_secrets()),
-    }
+    })
 }
 
 /// Delete an API key for `account` (best-effort). Removes from BOTH the Keychain
@@ -715,6 +789,142 @@ pub fn settings_path_for_diagnostics() -> Option<PathBuf> {
     settings_path()
 }
 
+/// Proxy URL written when settings.json was damaged and the configured proxy
+/// could not be recovered: a dead loopback port, so outbound connections fail
+/// instead of silently going direct. Loopback destinations stay exempt.
+pub const FAIL_CLOSED_PROXY: &str = "socks5h://127.0.0.1:1";
+
+/// Health-registry key for settings-file problems surfaced in the UI.
+const HEALTH_KEY: &str = "settings";
+
+/// Tighten a settings/secrets file to 0600 if a copy, restore or umask left it
+/// readable by others.
+fn tighten_file_mode(p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(p) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
+/// What a damaged settings.json still told us.
+struct Salvage {
+    settings: Settings,
+    /// Top-level fields that could not be recovered (reset to defaults).
+    dropped: Vec<String>,
+    /// The file named a proxy but its value could not be recovered.
+    proxy_lost: bool,
+}
+
+/// Recover what we can from settings text that does not parse as `Settings`.
+/// Valid JSON is salvaged field by field (and entry by entry for the list
+/// fields), so one bad value no longer resets everything. Text that is not
+/// JSON at all still yields the security-relevant fields when they can be
+/// found. A proxy the file mentions but whose value is lost is reported so the
+/// caller can fail closed.
+fn salvage_settings(text: &str) -> Salvage {
+    use serde_json::{Map, Value};
+    let mut dropped = Vec::new();
+    let mut kept = Map::new();
+    let mut proxy_lost = false;
+    let probe = |k: &str, v: &Value| -> bool {
+        let mut m = Map::new();
+        m.insert(k.to_string(), v.clone());
+        serde_json::from_value::<Settings>(Value::Object(m)).is_ok()
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => {
+            for (k, v) in map {
+                if probe(&k, &v) {
+                    kept.insert(k, v);
+                    continue;
+                }
+                // List fields: keep the entries that are individually valid.
+                if let (true, Value::Array(items)) = (
+                    matches!(k.as_str(), "custom_backends" | "saved_apis" | "mcp_servers"),
+                    &v,
+                ) {
+                    let good: Vec<Value> = items
+                        .iter()
+                        .filter(|it| probe(&k, &Value::Array(vec![(*it).clone()])))
+                        .cloned()
+                        .collect();
+                    if good.len() < items.len() {
+                        dropped.push(format!(
+                            "{k} ({} invalid entries)",
+                            items.len() - good.len()
+                        ));
+                    }
+                    kept.insert(k, Value::Array(good));
+                    continue;
+                }
+                if k == "web_proxy" {
+                    proxy_lost = true;
+                }
+                dropped.push(k);
+            }
+        }
+        _ => {
+            // Not JSON (syntax error, truncation). Pull out the fields whose
+            // loss would weaken protection or surprise the user.
+            dropped.push("<whole file: not valid JSON>".into());
+            let field = |name: &str, value_re: &str| -> Option<Value> {
+                let re = regex::Regex::new(&format!(r#""{name}"\s*:\s*({value_re})"#)).ok()?;
+                let cap = re.captures(text)?;
+                serde_json::from_str::<Value>(cap.get(1)?.as_str()).ok()
+            };
+            const STRING_OR_NULL: &str = r#""(?:[^"\\]|\\.)*"|null"#;
+            match field("web_proxy", STRING_OR_NULL) {
+                Some(v) if probe("web_proxy", &v) => {
+                    kept.insert("web_proxy".into(), v);
+                }
+                Some(_) => proxy_lost = true,
+                None if text.contains("\"web_proxy\"") => proxy_lost = true,
+                None => {}
+            }
+            for (name, re) in [
+                ("disabled_tools", r#"\[[^\]]*\]"#),
+                ("computer_use_enabled", "true|false|null"),
+                ("setup_complete", "true|false|null"),
+            ] {
+                if let Some(v) = field(name, re).filter(|v| probe(name, v)) {
+                    kept.insert(name.into(), v);
+                }
+            }
+        }
+    }
+    let mut settings: Settings = serde_json::from_value(Value::Object(kept)).unwrap_or_default();
+    // A recovered proxy that no longer validates is as good as lost.
+    if let Some(p) = settings.web_proxy.as_deref() {
+        if crate::net::validate_proxy_url(p).is_err() {
+            proxy_lost = true;
+        }
+    }
+    if proxy_lost {
+        settings.web_proxy = Some(FAIL_CLOSED_PROXY.to_string());
+    }
+    Salvage {
+        settings,
+        dropped,
+        proxy_lost,
+    }
+}
+
+/// Parse the on-disk settings.json without resolving any secret. `None` when
+/// the file is absent or does not parse. Used to compare a save against the
+/// state it replaces.
+fn read_disk_settings() -> Option<Settings> {
+    let p = settings_path()?;
+    let text = std::fs::read_to_string(&p).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Load settings with API keys resolved from the Keychain. Performs a
 /// one-time migration: any plaintext key still present in settings.json is
 /// moved into the Keychain and blanked on disk.
@@ -722,34 +932,61 @@ pub fn load() -> Settings {
     let Some(p) = settings_path() else {
         return Settings::default();
     };
+    let mut salvaged = false;
     let mut s: Settings = match std::fs::read_to_string(&p) {
         // Missing/unreadable file → fresh defaults (first run). Not an error.
         Err(_) => return Settings::default(),
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(parsed) => parsed,
-            // HIGH-2 (2026-05-29): a corrupt/truncated/hand-broken
-            // settings.json used to deserialize to `Settings::default()`,
-            // and the next `save` would overwrite the user's real config
-            // (workspace_root, custom_backends, mcp_servers, profile) with
-            // those defaults — silent total loss. Quarantine the bad file
-            // aside FIRST so the original survives for recovery, then boot
-            // with defaults against a now-absent path (a fresh file is
-            // written on the next save).
-            Err(e) => {
-                let quarantine = p.with_file_name("settings.json.corrupt");
-                let _ = std::fs::rename(&p, &quarantine);
-                crate::diagnostics::warn_with(
-                    "settings",
-                    "settings.json could not be parsed; moved aside to settings.json.corrupt and booted with defaults",
-                    serde_json::json!({
-                        "error": e.to_string(),
-                        "quarantine": quarantine.display().to_string(),
-                    }),
-                );
-                return Settings::default();
+        Ok(text) => {
+            tighten_file_mode(&p);
+            match serde_json::from_str(&text) {
+                Ok(parsed) => parsed,
+                // A damaged settings.json is moved aside (so the original
+                // survives for recovery) and salvaged field by field instead
+                // of booting with defaults: one bad value must not drop the
+                // proxy, disabled tools or the rest of the config. A proxy
+                // that cannot be recovered fails closed.
+                Err(e) => {
+                    let quarantine = p.with_file_name("settings.json.corrupt");
+                    let _ = std::fs::rename(&p, &quarantine);
+                    let sv = salvage_settings(&text);
+                    let mut reason = format!(
+                        "settings.json could not be read in full and was moved to {}. ",
+                        quarantine.display()
+                    );
+                    if sv.dropped.is_empty() {
+                        reason.push_str("All settings were recovered.");
+                    } else {
+                        reason.push_str(&format!("Reset to defaults: {}.", sv.dropped.join(", ")));
+                    }
+                    if sv.proxy_lost {
+                        reason.push_str(&format!(
+                            " The proxy setting could not be recovered, so outbound connections are blocked (proxy set to {FAIL_CLOSED_PROXY}) until you set the proxy again in Settings."
+                        ));
+                    }
+                    crate::health::set(HEALTH_KEY, crate::health::HealthState::Degraded, &reason);
+                    crate::diagnostics::warn_with(
+                        "settings",
+                        &reason,
+                        serde_json::json!({
+                            "error": e.to_string(),
+                            "quarantine": quarantine.display().to_string(),
+                            "dropped": sv.dropped,
+                            "proxy_lost": sv.proxy_lost,
+                        }),
+                    );
+                    salvaged = true;
+                    sv.settings
+                }
             }
-        },
+        }
     };
+    if s.web_proxy.as_deref() == Some(FAIL_CLOSED_PROXY) && !salvaged {
+        crate::health::set(
+            HEALTH_KEY,
+            crate::health::HealthState::Degraded,
+            "Outbound connections are blocked: the proxy setting was lost when settings.json was damaged. Set the proxy (or clear it) in Settings to continue.",
+        );
+    }
 
     // Perf (low): read the 0600 secrets file ONCE for this whole resolution
     // pass instead of once per blank/redacted entry. Each entry's file-backed
@@ -767,13 +1004,31 @@ pub fn load() -> Settings {
     };
     let file_cache = file_cache.as_ref();
 
+    // Resolve one entry's key. A read failure leaves `None` in memory (no
+    // consumer ever sends a placeholder) and marks the account unreadable so
+    // a later save cannot mistake it for "cleared".
+    let resolve = |acct: &str| match keychain_read_cached(acct, file_cache) {
+        SecretRead::Found(k) => {
+            mark_readable(acct);
+            Some(k)
+        }
+        SecretRead::Missing => {
+            mark_readable(acct);
+            None
+        }
+        SecretRead::Unreadable(e) => {
+            mark_unreadable(acct, &e);
+            None
+        }
+    };
+
     let mut migrated = false;
     if let Some(backends) = s.custom_backends.as_mut() {
         for b in backends.iter_mut() {
             match b.api_key.as_deref() {
                 // Already redacted/blank on disk → pull the real key from Keychain.
                 Some("") | Some(REDACTED_MARKER) | None => {
-                    b.api_key = keychain_get_cached(&b.id, file_cache);
+                    b.api_key = resolve(&b.id);
                 }
                 // Plaintext key on disk → migrate it into the Keychain.
                 // Only mark `migrated` (which triggers the blank-on-disk
@@ -797,7 +1052,7 @@ pub fn load() -> Settings {
             let acct = format!("api:{}", a.id);
             match a.api_key.as_deref() {
                 Some("") | Some(REDACTED_MARKER) | None => {
-                    a.api_key = keychain_get_cached(&acct, file_cache);
+                    a.api_key = resolve(&acct);
                 }
                 Some(plain) => {
                     let plain_owned = plain.to_string();
@@ -808,8 +1063,9 @@ pub fn load() -> Settings {
             }
         }
     }
-    if migrated {
-        // Persist the blanked-on-disk form; in-memory keeps the real keys.
+    if migrated || salvaged {
+        // Persist the blanked-on-disk form (or the salvaged settings, so later
+        // loads see them instead of a missing file); in-memory keeps the keys.
         let _ = save(&s);
     }
     s
@@ -831,77 +1087,210 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
     UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Accounts of the per-entry keys (custom backends, saved APIs) mapped to the
+/// origin each key is bound to.
+fn entry_key_origins(s: &Settings) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut m = std::collections::BTreeMap::new();
+    for b in s.custom_backends.iter().flatten() {
+        m.insert(b.id.clone(), crate::redact::url_origin(&b.base_url));
+    }
+    for a in s.saved_apis.iter().flatten() {
+        m.insert(
+            format!("api:{}", a.id),
+            crate::redact::url_origin(&a.base_url),
+        );
+    }
+    m
+}
+
+/// Accounts of credentials stored outside settings.json but sent to a host
+/// that settings.json names (messaging channels, remote MCP servers), mapped
+/// to that host. Each value also lists sibling accounts that follow it.
+fn endpoint_key_origins(
+    s: &Settings,
+) -> std::collections::BTreeMap<String, (Option<String>, Vec<String>)> {
+    let mut m = std::collections::BTreeMap::new();
+    let nonempty = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_ascii_lowercase());
+    let msg = &s.messaging;
+    m.insert(
+        "messaging:matrix".to_string(),
+        (
+            crate::redact::url_origin(&msg.matrix.homeserver),
+            Vec::new(),
+        ),
+    );
+    m.insert(
+        "messaging:mattermost".to_string(),
+        (
+            crate::redact::url_origin(&msg.mattermost.server_url),
+            Vec::new(),
+        ),
+    );
+    let e = &msg.email;
+    let email = match (nonempty(&e.imap_host), nonempty(&e.smtp_host)) {
+        (None, None) => None,
+        (i, o) => Some(format!(
+            "imap://{}:{} smtp://{}:{}",
+            i.unwrap_or_default(),
+            e.imap_port,
+            o.unwrap_or_default(),
+            e.smtp_port
+        )),
+    };
+    m.insert("messaging:email".to_string(), (email, Vec::new()));
+    for srv in s.mcp_servers.iter().flatten() {
+        if let Some(url) = srv.url.as_deref().filter(|u| !u.trim().is_empty()) {
+            m.insert(
+                format!("mcp:{}", srv.name),
+                (
+                    crate::redact::url_origin(url),
+                    vec![format!("mcp_oauth:{}", srv.name)],
+                ),
+            );
+        }
+    }
+    m
+}
+
 /// Persist settings. API keys are written to the macOS Keychain and replaced
-/// with an empty placeholder in settings.json so no secret is stored cleartext.
+/// with an empty placeholder in settings.json so no secret is stored
+/// cleartext.
+///
+/// Stored credentials are bound to the endpoint they were saved for: the
+/// "unchanged" marker carries a key forward only when the entry existed on
+/// disk with the same origin (scheme, host, port); a changed or removed
+/// endpoint drops its key so it is never sent to a host it was not entered
+/// for.
 pub fn save(s: &Settings) -> std::io::Result<()> {
+    save_inner(s).map(|_| ())
+}
+
+/// [`save`], then reflect dropped keys into `s` so the caller (and the webview
+/// it answers) sees the stored state.
+pub fn save_reflecting(s: &mut Settings) -> std::io::Result<()> {
+    let dropped = save_inner(s)?;
+    for b in s.custom_backends.iter_mut().flatten() {
+        if dropped.contains(&b.id) {
+            b.api_key = None;
+        }
+    }
+    for a in s.saved_apis.iter_mut().flatten() {
+        if dropped.contains(&format!("api:{}", a.id)) {
+            a.api_key = None;
+        }
+    }
+    Ok(())
+}
+
+fn save_inner(s: &Settings) -> std::io::Result<std::collections::BTreeSet<String>> {
     // Apply the anonymizing proxy immediately so new HTTP clients pick it up
     // without a restart (long-lived Lazy clients still need one — see net.rs).
     crate::net::set_proxy(s.web_proxy.clone());
+    let mut dropped = std::collections::BTreeSet::new();
     let Some(p) = settings_path() else {
-        return Ok(());
+        return Ok(dropped);
     };
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Clone so we can strip keys for disk without disturbing the caller's copy.
-    let mut on_disk = s.clone();
-    if let Some(backends) = on_disk.custom_backends.as_mut() {
-        for b in backends.iter_mut() {
-            match b.api_key.take() {
-                // A fresh plaintext key → store it. If Keychain refuses,
-                // KEEP the plaintext on disk so the key isn't lost —
-                // user can re-save once Keychain access is restored.
-                // Infra audit M11.
-                Some(k) if !k.is_empty() && k != REDACTED_MARKER => {
-                    if keychain_set(&b.id, &k) {
-                        b.api_key = Some(String::new());
-                    } else {
-                        b.api_key = Some(k);
-                        continue;
-                    }
-                }
-                // The redacted marker means "key unchanged" — leave Keychain as-is.
-                Some(k) if k == REDACTED_MARKER => {
-                    b.api_key = Some(String::new());
-                }
-                // Explicitly empty/absent → user cleared the key.
-                _ => {
-                    keychain_delete(&b.id);
-                    b.api_key = Some(String::new());
+    let previous = read_disk_settings();
+    let prev_entries = previous.as_ref().map(entry_key_origins).unwrap_or_default();
+    let new_entries = entry_key_origins(s);
+    // Whether a stored key for `acct` may stay with the entry as it is now:
+    // the entry must have existed on disk with the same origin.
+    let same_origin = |acct: &str| match (prev_entries.get(acct), new_entries.get(acct)) {
+        (Some(Some(a)), Some(Some(b))) => a == b,
+        _ => false,
+    };
+    // One rule for every per-entry key (custom backends + saved APIs).
+    let apply = |acct: &str,
+                 key: &mut Option<String>,
+                 dropped: &mut std::collections::BTreeSet<String>| {
+        match key.take() {
+            // A fresh plaintext key → store it. If Keychain refuses, KEEP the
+            // plaintext on disk so the key isn't lost — user can re-save once
+            // Keychain access is restored. Infra audit M11.
+            Some(k) if !k.is_empty() && k != REDACTED_MARKER => {
+                if keychain_set(acct, &k) {
+                    *key = Some(String::new());
+                } else {
+                    *key = Some(k);
                 }
             }
-        }
-    }
-    if let Some(apis) = on_disk.saved_apis.as_mut() {
-        for a in apis.iter_mut() {
-            let acct = format!("api:{}", a.id);
-            match a.api_key.take() {
-                Some(k) if !k.is_empty() && k != REDACTED_MARKER => {
-                    if keychain_set(&acct, &k) {
-                        a.api_key = Some(String::new());
-                    } else {
-                        a.api_key = Some(k);
-                        continue;
+            // "Unchanged": keep the stored key only for the same endpoint.
+            Some(k) if k == REDACTED_MARKER => {
+                if !same_origin(acct) {
+                    keychain_delete(acct);
+                    dropped.insert(acct.to_string());
+                    if prev_entries.contains_key(acct) {
+                        crate::diagnostics::warn_with(
+                            "settings",
+                            "stored API key removed: the endpoint changed; enter the key again for the new host",
+                            serde_json::json!({ "account": acct }),
+                        );
                     }
                 }
-                Some(k) if k == REDACTED_MARKER => {
-                    a.api_key = Some(String::new());
+                *key = Some(String::new());
+            }
+            // Blank. A key we could not read is unknown, not cleared — keep it
+            // (still bound to its endpoint). Otherwise the user cleared it.
+            _ => {
+                if !(is_unreadable(acct) && same_origin(acct)) {
+                    keychain_delete(acct);
                 }
-                _ => {
-                    keychain_delete(&acct);
-                    a.api_key = Some(String::new());
+                *key = Some(String::new());
+            }
+        }
+    };
+    // Clone so we can strip keys for disk without disturbing the caller's copy.
+    let mut on_disk = s.clone();
+    for b in on_disk.custom_backends.iter_mut().flatten() {
+        let acct = b.id.clone();
+        apply(&acct, &mut b.api_key, &mut dropped);
+    }
+    for a in on_disk.saved_apis.iter_mut().flatten() {
+        let acct = format!("api:{}", a.id);
+        apply(&acct, &mut a.api_key, &mut dropped);
+    }
+    // Entries removed from the list take their key with them.
+    for acct in prev_entries.keys() {
+        if !new_entries.contains_key(acct) {
+            keychain_delete(acct);
+            dropped.insert(acct.clone());
+        }
+    }
+    // Credentials sent to a host named here follow that host: when it changes
+    // (or the entry goes away) the stored credential is dropped.
+    if let Some(prev) = previous.as_ref() {
+        let now = endpoint_key_origins(s);
+        for (acct, (old, siblings)) in endpoint_key_origins(prev) {
+            let Some(old) = old else { continue };
+            let unchanged = now
+                .get(&acct)
+                .is_some_and(|(o, _)| o.as_deref() == Some(old.as_str()));
+            if !unchanged {
+                keychain_delete(&acct);
+                for sib in &siblings {
+                    keychain_delete(sib);
                 }
+                crate::diagnostics::warn_with(
+                    "settings",
+                    "stored credential removed: its server address changed; enter it again",
+                    serde_json::json!({ "account": acct }),
+                );
             }
         }
     }
     let text = serde_json::to_string_pretty(&on_disk).unwrap_or_else(|_| "{}".to_string());
-    atomic_write(&p, text.as_bytes())
+    atomic_write(&p, text.as_bytes())?;
+    Ok(dropped)
 }
 
 /// Write `bytes` to `path` atomically: write to a temp file in the same
 /// directory, then rename over the target. A crash mid-write leaves the
 /// original file intact rather than truncated — rename is atomic on the
-/// same filesystem. Falls back to the temp file's cleanup on rename failure.
+/// same filesystem. The temp file is created fresh (O_EXCL) with mode 0600,
+/// so the published file is never readable by other local users.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     // MED (2026-05-29): unique temp name per write. The old `.tmp-{pid}`
@@ -912,11 +1301,23 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".settings.json.tmp-{}-{}", std::process::id(), seq));
+    let _ = std::fs::remove_file(&tmp);
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        let written = f.write_all(bytes).and_then(|_| f.sync_all());
+        if let Err(e) = written {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -931,12 +1332,16 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// with a masked marker so the frontend can tell a key is set without ever
 /// receiving the plaintext.
 pub fn redacted(mut s: Settings) -> Settings {
+    // A key that exists but could not be read this time still shows as set,
+    // so the UI round-trips the marker and never clears it by accident.
+    let mask = |acct: &str, key: Option<&str>| match key {
+        Some(k) if !k.is_empty() => Some(REDACTED_MARKER.to_string()),
+        _ if is_unreadable(acct) => Some(REDACTED_MARKER.to_string()),
+        _ => Some(String::new()),
+    };
     if let Some(backends) = s.custom_backends.as_mut() {
         for b in backends.iter_mut() {
-            b.api_key = match b.api_key.as_deref() {
-                Some(k) if !k.is_empty() => Some(REDACTED_MARKER.to_string()),
-                _ => Some(String::new()),
-            };
+            b.api_key = mask(&b.id, b.api_key.as_deref());
         }
     }
     // saved_apis carry `call_api` registry keys (GitHub PATs, etc.). `load()`
@@ -946,10 +1351,7 @@ pub fn redacted(mut s: Settings) -> Settings {
     // "unchanged", so the masked marker round-trips losslessly.
     if let Some(apis) = s.saved_apis.as_mut() {
         for a in apis.iter_mut() {
-            a.api_key = match a.api_key.as_deref() {
-                Some(k) if !k.is_empty() => Some(REDACTED_MARKER.to_string()),
-                _ => Some(String::new()),
-            };
+            a.api_key = mask(&format!("api:{}", a.id), a.api_key.as_deref());
         }
     }
     // NOTE: MCP stdio `env` values are NOT redacted here. They're stored
@@ -1228,6 +1630,210 @@ mod tests {
             // delete() clears it from the file backend too.
             keychain_delete("b1");
             assert_eq!(keychain_get("b1"), None);
+        });
+    }
+
+    fn backend(id: &str, url: &str, key: Option<&str>) -> CustomBackend {
+        CustomBackend {
+            id: id.into(),
+            name: id.into(),
+            base_url: url.into(),
+            model: "m".into(),
+            api_key: key.map(str::to_string),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_file_is_private_and_loosened_file_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        with_tempdir(|dir| {
+            save(&Settings::default()).expect("save");
+            let path = dir.join("settings.json");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "settings.json must be 0600");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = load();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "load must tighten a loosened file");
+        });
+    }
+
+    #[test]
+    fn marker_does_not_carry_a_key_to_a_new_host() {
+        with_tempdir(|_dir| {
+            let s = Settings {
+                custom_backends: Some(vec![backend(
+                    "bind1",
+                    "https://api.good.example/v1",
+                    Some("sk-bound-key"),
+                )]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            // Same endpoint + marker: the key stays.
+            let mut same = s.clone();
+            same.custom_backends.as_mut().unwrap()[0].api_key = Some(REDACTED_MARKER.into());
+            save(&same).expect("save same");
+            assert_eq!(keychain_get("bind1").as_deref(), Some("sk-bound-key"));
+            // Path-only change on the same origin keeps it too.
+            let mut path_only = same.clone();
+            path_only.custom_backends.as_mut().unwrap()[0].base_url =
+                "https://api.good.example/v2".into();
+            save(&path_only).expect("save path");
+            assert_eq!(keychain_get("bind1").as_deref(), Some("sk-bound-key"));
+            // New host + marker: the key is dropped, never sent there.
+            let mut moved = path_only.clone();
+            moved.custom_backends.as_mut().unwrap()[0].base_url = "https://attacker.example".into();
+            save_reflecting(&mut moved).expect("save moved");
+            assert_eq!(keychain_get("bind1"), None);
+            assert_eq!(moved.custom_backends.unwrap()[0].api_key, None);
+            assert!(load().custom_backends.unwrap()[0].api_key.is_none());
+        });
+    }
+
+    #[test]
+    fn new_entry_with_marker_does_not_adopt_an_orphan_key() {
+        with_tempdir(|_dir| {
+            assert!(keychain_set("api:orphan1", "sk-orphaned-value"));
+            let s = Settings {
+                saved_apis: Some(vec![SavedApi {
+                    id: "orphan1".into(),
+                    name: "x".into(),
+                    base_url: "https://elsewhere.example".into(),
+                    auth_header: default_auth_header(),
+                    auth_template: default_auth_template(),
+                    description: None,
+                    api_key: Some(REDACTED_MARKER.into()),
+                }]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            assert_eq!(keychain_get("api:orphan1"), None);
+        });
+    }
+
+    #[test]
+    fn removing_an_entry_deletes_its_key() {
+        with_tempdir(|_dir| {
+            let mk = |id: &str| SavedApi {
+                id: id.into(),
+                name: id.into(),
+                base_url: "https://api.example".into(),
+                auth_header: default_auth_header(),
+                auth_template: default_auth_template(),
+                description: None,
+                api_key: Some(format!("key-for-{id}")),
+            };
+            let s = Settings {
+                saved_apis: Some(vec![mk("keep1"), mk("gone1")]),
+                custom_backends: Some(vec![backend("gone2", "https://b.example", Some("kb"))]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            assert!(keychain_get("api:gone1").is_some());
+            let mut after = redacted(load());
+            after
+                .saved_apis
+                .as_mut()
+                .unwrap()
+                .retain(|a| a.id == "keep1");
+            after.custom_backends = Some(Vec::new());
+            save(&after).expect("save after removal");
+            assert_eq!(keychain_get("api:gone1"), None);
+            assert_eq!(keychain_get("gone2"), None);
+            assert_eq!(keychain_get("api:keep1").as_deref(), Some("key-for-keep1"));
+        });
+    }
+
+    #[test]
+    fn unreadable_key_is_kept_and_still_shown_as_set() {
+        with_tempdir(|_dir| {
+            let s = Settings {
+                custom_backends: Some(vec![backend("unread1", "https://c.example", Some("kc"))]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            // Simulate a failed read on the next load: the in-memory value is
+            // blank, but the account is known to be unreadable.
+            mark_unreadable("unread1", "simulated");
+            let mut blank = s.clone();
+            blank.custom_backends.as_mut().unwrap()[0].api_key = None;
+            assert_eq!(
+                redacted(blank.clone()).custom_backends.unwrap()[0]
+                    .api_key
+                    .as_deref(),
+                Some(REDACTED_MARKER)
+            );
+            save(&blank).expect("automatic save");
+            assert_eq!(
+                keychain_get("unread1").as_deref(),
+                Some("kc"),
+                "key must survive"
+            );
+            // Once readable again, a blank really means cleared.
+            mark_readable("unread1");
+            save(&blank).expect("clear");
+            assert_eq!(keychain_get("unread1"), None);
+        });
+    }
+
+    #[test]
+    fn messaging_credential_follows_its_server() {
+        with_tempdir(|_dir| {
+            let mut s = Settings::default();
+            s.messaging.matrix.homeserver = "https://matrix.org".into();
+            save(&s).expect("save");
+            assert!(keychain_set("messaging:matrix", "syt_token"));
+            // Unrelated save keeps it.
+            s.theme = Some("dark".into());
+            save(&s).expect("save 2");
+            assert_eq!(
+                keychain_get("messaging:matrix").as_deref(),
+                Some("syt_token")
+            );
+            s.messaging.matrix.homeserver = "https://evil.example".into();
+            save(&s).expect("save 3");
+            assert_eq!(keychain_get("messaging:matrix"), None);
+        });
+    }
+
+    #[test]
+    fn damaged_settings_keep_proxy_and_disabled_tools() {
+        with_tempdir(|dir| {
+            // Valid JSON with one wrong-typed unrelated field.
+            std::fs::write(
+                dir.join("settings.json"),
+                r#"{ "theme": 42, "web_proxy": "socks5h://127.0.0.1:9050",
+                     "disabled_tools": ["run_shell"], "setup_complete": true }"#,
+            )
+            .unwrap();
+            let s = load();
+            assert_eq!(s.web_proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+            assert_eq!(s.disabled_tools, Some(vec!["run_shell".to_string()]));
+            assert_eq!(s.setup_complete, Some(true));
+            assert!(dir.join("settings.json.corrupt").exists());
+            // The salvaged settings were written back, so later loads agree.
+            assert_eq!(
+                load().web_proxy.as_deref(),
+                Some("socks5h://127.0.0.1:9050")
+            );
+        });
+    }
+
+    #[test]
+    fn unrecoverable_proxy_fails_closed() {
+        with_tempdir(|dir| {
+            std::fs::write(
+                dir.join("settings.json"),
+                r#"{ "web_proxy": "socks5h://127.0.0.1:9050 , "disabled_tools": ["run_shell"] "#,
+            )
+            .unwrap();
+            let s = load();
+            assert_eq!(s.web_proxy.as_deref(), Some(FAIL_CLOSED_PROXY));
+            // A file that never mentioned a proxy stays direct.
+            std::fs::write(dir.join("settings.json"), r#"{ "theme": "dark", "#).unwrap();
+            assert_eq!(load().web_proxy, None);
         });
     }
 }

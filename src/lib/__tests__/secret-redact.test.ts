@@ -4,6 +4,7 @@ import {
   redactSecretText,
   redactSecretValue,
   redactUrl,
+  sameOrigin,
 } from "../secret-redact";
 import { looksLikeSecret } from "../memory-client";
 
@@ -74,5 +75,13 @@ describe("secret-redact", () => {
       expect(hasCredentialShape(v)).toBe(true);
     }
     expect(looksLikeSecret("I prefer dark mode and short answers")).toBe(false);
+  });
+
+  it("compares origins for key binding", () => {
+    expect(sameOrigin("https://api.x.example/v1", "https://api.x.example/v2")).toBe(true);
+    expect(sameOrigin("https://api.x.example", "https://api.x.example:443/")).toBe(true);
+    expect(sameOrigin("https://api.x.example", "https://evil.example")).toBe(false);
+    expect(sameOrigin("https://api.x.example", "http://api.x.example")).toBe(false);
+    expect(sameOrigin("not a url", "not a url")).toBe(false);
   });
 });
