@@ -7,12 +7,14 @@ import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
 import type { EgressGuard } from "./egress";
+import type { RunOrigin } from "./types";
 import {
   DEFAULT_PERMISSIONS,
   checkToolPermission,
   type ToolPermissions,
 } from "./permissions";
 import { toolTargets } from "./tool-targets";
+import { restoreCopiedText } from "./wire-messages";
 
 // Re-exported for importers that resolve them from `./dispatch`.
 export { classifyToolRisk } from "./risk";
@@ -84,8 +86,8 @@ export const CU_SCREENSHOT_TOOL = "cu_screenshot";
 
 /* ── Human-readable confirmation summary ── */
 
-/** Clamp a free-form string for a one-line summary so a giant command /
- *  URL / content blob can't blow out the modal title row. */
+/** Clamp a free-form string for the one-line summary. The approval window
+ *  shows every argument in full below it (approval-view.ts). */
 function clampSummary(s: string, max = 140): string {
   const oneLine = s.replace(/\s+/g, " ").trim();
   if (oneLine.length <= max) return oneLine;
@@ -93,15 +95,10 @@ function clampSummary(s: string, max = 140): string {
 }
 
 /**
- * One-line, plain-English description of what a tool call will do, keyed on the
- * tool name. Replaces the raw `JSON.stringify(args)` preview in the confirmation
- * modal (item 2): the user sees "Run shell: npm test" / "Delete file: src/x.ts"
- * / "Fetch https://…" instead of having to read a JSON blob. The full args stay
- * available in the collapsible raw view beneath the summary.
- *
- * Centralised here (the dispatch layer) so the modal, audit tooling and any
- * future surface share ONE source of truth keyed on the dispatch tool name —
- * there is no behavior change, this is presentation only.
+ * One-line, plain-English heading for a tool call ("Run shell: npm test"). It
+ * reads only keys the tool's schema declares, so a model cannot choose the
+ * wording with an extra argument. The approval window lists every argument in
+ * full beneath it.
  */
 export function summarizeToolCall(
   name: string,
@@ -185,13 +182,13 @@ export function summarizeToolCall(
     case "browser_click":
       return `Browser click: ${clampSummary(str("selector")) || "(no selector)"}`;
     case "browser_fill":
-      return `Browser fill: ${clampSummary(str("selector")) || "(no selector)"}`;
+      return `Browser fill ${clampSummary(str("selector")) || "(no selector)"} with: ${clampSummary(str("value"))}`;
     case "clipboard_get":
       return "Read the clipboard";
     case "clipboard_set":
-      return "Set clipboard contents";
+      return `Set the clipboard to: ${clampSummary(str("text"))}`;
     case "open_app":
-      return `Open app: ${str("name") || str("app") || "(unnamed)"}`;
+      return `Open app: ${str("name") || "(unnamed)"}`;
     case "show_notification":
       return `Show notification: ${clampSummary(str("title") || str("body"))}`;
     case "screenshot":
@@ -211,28 +208,72 @@ export function summarizeToolCall(
     case "cu_type":
       return `Type into the front app: ${clampSummary(str("text"))}`;
     case "cu_key":
-      return `Press keys in the front app: ${clampSummary(str("keys") || str("combo") || str("key"))}`;
+      return `Press keys in the front app: ${clampSummary(str("keys"))}`;
     case "remember":
-      return `Save to memory: ${clampSummary(str("content") || str("text"))}`;
+      return `Save to memory: ${clampSummary(str("content"))}`;
     case "spawn_subagent":
-      return `Start a subagent${str("preset") ? ` (${str("preset")})` : ""}: ${clampSummary(str("prompt") || str("task"))}`;
+      return `Start a subagent${str("preset") ? ` (${str("preset")})` : ""}: ${clampSummary(str("prompt"))}`;
+    case "create_flow":
+      return `Create a Flow: ${clampSummary(str("name")) || "(unnamed)"}`;
     case "task_create":
       return `Run in the background: ${clampSummary(str("command")) || "(empty command)"}`;
     case "task_cancel":
-      return `Cancel background task: ${str("task_id") || "(no id)"}`;
+      return `Cancel background task: ${str("id") || "(no id)"}`;
     default: {
-      // MCP + any unlisted tool: name + best-effort target hint. The raw args
-      // collapsible below the summary still carries the full payload.
-      const hint = str("path") || str("url") || str("command") || str("target");
-      const pretty = isMcpToolName(name)
-        ? `MCP tool ${name}`
-        : `Tool ${name}`;
-      return hint ? `${pretty}: ${clampSummary(hint)}` : pretty;
+      // Every argument is listed in full under the heading.
+      const n = Object.keys(args).length;
+      const pretty = isMcpToolName(name) ? `MCP tool ${name}` : `Tool ${name}`;
+      return `${pretty} (${n} argument${n === 1 ? "" : "s"})`;
     }
   }
 }
 
 /* ── Tool execution helpers ── */
+
+/** The argument schema of a built-in tool; null for MCP and unknown tools. */
+export function declaredProperties(
+  name: string,
+): Record<string, unknown> | null {
+  if (isMcpToolName(name)) return null;
+  const params = REGISTRY_BY_NAME.get(name)?.schema.parameters as
+    | { properties?: unknown }
+    | undefined;
+  const props = params?.properties;
+  return props && typeof props === "object"
+    ? (props as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * The arguments a call is judged and run with. A built-in tool keeps only the
+ * keys its schema declares, so nothing undeclared can reach a summary, a risk
+ * check or a handler; file text copied from a fenced read is restored to its
+ * original bytes. MCP tools keep every key: their server checks them.
+ */
+export function normalizeToolArgs(
+  name: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  let out = args;
+  const props = declaredProperties(name);
+  if (props) {
+    const keys = Object.keys(args);
+    const own = (k: string) => Object.prototype.hasOwnProperty.call(props, k);
+    if (!keys.every(own)) {
+      out = Object.fromEntries(keys.filter(own).map((k) => [k, args[k]]));
+    }
+  }
+  return restoreCopiedText(name, out);
+}
+
+/** `parseArgs` followed by `normalizeToolArgs`. */
+export function parseToolArgs(
+  name: string,
+  raw: unknown,
+): { ok: true; args: Record<string, unknown> } | { ok: false; err: string } {
+  const p = parseArgs(raw);
+  return p.ok ? { ok: true, args: normalizeToolArgs(name, p.args) } : p;
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -694,6 +735,8 @@ export interface ExecuteToolOptions {
   permissions?: ToolPermissions;
   /** The run's rule for contacting hosts the user did not name. */
   egress?: EgressGuard;
+  /** Who started the run; shown with the questions it asks. */
+  origin?: RunOrigin;
 }
 
 export async function executeTool(
@@ -751,7 +794,7 @@ export async function executeTool(
     }
   }
   try {
-    return await runTool(name, args, options);
+    return await runTool(name, normalizeToolArgs(name, args), options);
   } finally {
     // Failures count too: error text can quote what was read.
     options.egress?.noteResult(name);

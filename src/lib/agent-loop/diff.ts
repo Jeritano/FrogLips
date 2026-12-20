@@ -53,8 +53,8 @@ export function makeUnifiedDiff(
 }
 
 /** Cap a preview so a whole-file write or a giant patch can't flood the
- *  confirmation modal. The full payload is always in the raw-args collapsible. */
-function clampPreview(s: string, max = 4000): string {
+ *  window; the cut is marked with the number of characters left out. */
+function clampTo(s: string, max: number): string {
   if (s.length <= max) return s;
   return `${s.slice(0, max)}\n…[truncated ${s.length - max} chars]`;
 }
@@ -76,7 +76,9 @@ function clampPreview(s: string, max = 4000): string {
 export function buildConfirmDiff(
   name: string,
   args: Record<string, unknown>,
+  max = 4000,
 ): string | null {
+  const clampPreview = (t: string) => clampTo(t, max);
   const str = (k: string, src: Record<string, unknown> = args): string =>
     typeof src[k] === "string" ? (src[k] as string) : "";
   switch (name) {

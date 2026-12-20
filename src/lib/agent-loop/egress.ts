@@ -1,5 +1,6 @@
 /* Once a run holds local, private or untrusted content, a request to a host
- * the user did not name needs that user's answer; with nobody to ask it is refused. */
+ * the user did not name needs that user's answer; with nobody to ask it is refused.
+ * Once it holds an answer the user typed for the model, every request asks. */
 
 import type { Message } from "../../types";
 import { api } from "../tauri-api";
@@ -19,8 +20,9 @@ export interface EgressPolicy {
 }
 
 export interface EgressState {
-  /** Kinds of content the run has taken in so far. */
-  carries: Set<Exclude<ContentOrigin, "none">>;
+  /** Kinds of content the run has taken in so far; "answer" = text the user
+   *  typed in reply to a question the model asked. */
+  carries: Set<Exclude<ContentOrigin, "none"> | "answer">;
   /** Hosts that appear in text the user wrote. */
   namedHosts: Set<string>;
   /** Destinations the user allowed for the rest of the run. */
@@ -38,6 +40,7 @@ export interface EgressTarget {
 }
 
 const SEARCH_HOST = "html.duckduckgo.com";
+const ASK_USER_TOOL = "ask_user";
 
 /** Tools that send a request to an address taken from their arguments. */
 export const SENDS_REQUESTS: ReadonlySet<string> = new Set([
@@ -82,7 +85,7 @@ function userWrittenText(text: string): string {
   let out = cutBlock(
     text,
     /<\s*untrusted-data\b/i,
-    /<\s*\/\s*untrusted-data\s*>/gi,
+    /<\s*\/\s*untrusted-data\b[^>]*>/gi,
   );
   out = cutBlock(out, /^--- file: /m, /^--- end file ---$/gm);
   return out
@@ -176,6 +179,9 @@ export function openEgressState(
       state.carries.add("untrusted");
     }
     if (MEMORY_MARKER.test(text)) state.carries.add("private");
+    if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
+      state.carries.add("answer");
+    }
     if (!opts.egressState && m.role === "user") noteUserText(state, text);
   }
   const answers = countAnswers(messages);
@@ -311,6 +317,7 @@ export class EgressGuard {
   /** Record what a finished call brought into the run. */
   noteResult(name: string): void {
     noteContent(this.state, contentOriginOf(name));
+    if (name === ASK_USER_TOOL) this.state.carries.add("answer");
   }
 
   async check(
@@ -322,7 +329,10 @@ export class EgressGuard {
       !target ||
       this.policy?.mode === "allow" ||
       this.state.carries.size === 0 ||
-      this.state.namedHosts.has(target.host) ||
+      // Once the run holds an answer the user typed, a named host is no
+      // longer a reason to skip asking.
+      (!this.state.carries.has("answer") &&
+        this.state.namedHosts.has(target.host)) ||
       this.state.approved.has(target.key) ||
       hostListed(target.host, this.policy?.allowedHosts)
     ) {
@@ -406,7 +416,7 @@ export class EgressGuard {
 function refusal(target: EgressTarget): string {
   return (
     `Request to ${target.host} refused. This run already holds local, private or untrusted content, ` +
-    `the user did not name this site, and nobody is here to approve it. ` +
+    `the request was not cleared for this run, and nobody is here to approve it. ` +
     `Finish with what you have and tell the user which address you wanted to open: ${target.url}`
   );
 }

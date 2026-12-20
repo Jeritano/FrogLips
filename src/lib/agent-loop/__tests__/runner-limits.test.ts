@@ -183,7 +183,9 @@ describe("requests after local content", () => {
       "web_fetch",
       { url },
       "normal",
-      { egress: expect.objectContaining({ host: "collector.test", url }) },
+      expect.objectContaining({
+        egress: expect.objectContaining({ host: "collector.test", url }),
+      }),
     );
     expect(m.webFetch).not.toHaveBeenCalled();
   });

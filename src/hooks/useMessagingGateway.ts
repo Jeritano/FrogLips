@@ -150,6 +150,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
           model: st.model,
           messages: msgs,
           conversationId: convId,
+          origin: { kind: "remote", label: m.channel },
           workspaceRoot: workspaceRef.current,
           backend: resolveBackend(st.backend),
           serverStatus: st,

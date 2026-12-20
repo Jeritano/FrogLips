@@ -113,10 +113,23 @@ export interface ConfirmDecision {
   reason?: "user_allow" | "user_deny" | "aborted" | "unattended_denied";
 }
 
+/** Who started a run, shown with its approvals and questions. */
+export interface RunOrigin {
+  kind: "chat" | "flow" | "subagent" | "remote" | "other";
+  /** Chat title, card name, or the subagent's task. */
+  label?: string;
+  /** For a subagent: the run that started it. */
+  parent?: RunOrigin;
+}
+
 /** Extra facts shown with a confirmation. */
 export interface ConfirmContext {
   /** Set when the call would contact a site the user did not name. */
   egress?: EgressTarget;
+  /** The run that asks. */
+  origin?: RunOrigin;
+  /** Aborts when that run stops; the request is then withdrawn. */
+  signal?: AbortSignal;
 }
 
 export interface AgentRunOptions {
@@ -215,6 +228,11 @@ export interface AgentRunOptions {
     context?: ConfirmContext,
   ) => Promise<ConfirmDecision>;
   signal: AbortSignal;
+  /**
+   * Who started the run: shown with every approval and question it raises.
+   * Absent = described as "an agent run".
+   */
+  origin?: RunOrigin;
   /** Internal: depth counter for spawn_subagent recursion guard. */
   _subagentDepth?: number;
   /**

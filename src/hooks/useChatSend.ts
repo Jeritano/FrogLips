@@ -778,6 +778,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             model: status.model,
             messages: historyForApi,
             conversationId: conv.id,
+            // Named on this run's approvals and questions.
+            origin: { kind: "chat", label: conv.title },
             // RESUME: hand the runner the interrupted run's rehydrated agent
             // turns so it continues from where it left off (past tool calls are
             // reconstructed as history only, never re-executed). Absent for a

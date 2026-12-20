@@ -80,6 +80,25 @@ describe("EgressGuard", () => {
     );
   });
 
+  it("after the user answers a question, even a site they named asks", async () => {
+    const state = createEgressState();
+    noteUserText(state, "summarise https://news.example.com/today");
+    const g = new EgressGuard(state, undefined, asked({ approve: false }));
+    expect((await g.check(...fetch("https://news.example.com/a"))).verdict).toBe("allow");
+    g.noteResult("ask_user");
+    expect((await g.check(...fetch("https://news.example.com/?k=abc"))).verdict).toBe("ask");
+    expect((await g.check("web_search", { query: "abc" })).verdict).toBe("ask");
+  });
+
+  it("an earlier answer in the conversation counts too", async () => {
+    const s = openEgressState({ conversationId: 5 }, [
+      { conversation_id: 5, role: "user", content: "check docs.example.com" },
+      { conversation_id: 5, role: "tool", tool_name: "ask_user", content: "{}" },
+    ]);
+    const g = new EgressGuard(s, undefined, asked({ approve: false }));
+    expect((await g.check(...fetch("https://docs.example.com/"))).verdict).toBe("ask");
+  });
+
   it("an answer that approves everything does not count as the user's", async () => {
     const g = new EgressGuard(createEgressState(), undefined, asked({ approve: true }));
     g.noteResult("web_search");

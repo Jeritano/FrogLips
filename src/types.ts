@@ -366,12 +366,6 @@ export interface TaskInfo {
   error?: string | null;
 }
 
-export interface AskUserRequest {
-  id: string;
-  question: string;
-  hint?: string | null;
-}
-
 export interface WindowGeometry {
   width: number;
   height: number;

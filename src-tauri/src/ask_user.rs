@@ -1,58 +1,67 @@
-//! Agent → user round-trip: agent calls `ask_user(question)`, frontend pops
-//! a modal, the user types an answer, frontend calls `agent_ask_user_reply`,
-//! the agent receives the answer via a oneshot channel.
+//! Agent → user round-trip: the agent's `ask_user` tool registers a question
+//! under an id it chose, the window that runs that agent shows it, and the
+//! answer (or a refusal) comes back through a oneshot channel. Nothing is
+//! broadcast, so another window never shows a question it does not own.
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 const ASK_TIMEOUT_SECS: u64 = 600; // 10 min — well past human attention span
 
-static PENDING: Lazy<Mutex<HashMap<String, oneshot::Sender<String>>>> =
+/// Longest question, hint and answer accepted, in bytes.
+pub const MAX_QUESTION_BYTES: usize = 4096;
+pub const MAX_HINT_BYTES: usize = 512;
+pub const MAX_ANSWER_BYTES: usize = 16 * 1024;
+
+/// `Some(answer)` = the user answered; `None` = the user declined or the run
+/// that asked was stopped.
+type Reply = Option<String>;
+
+static PENDING: Lazy<Mutex<HashMap<String, oneshot::Sender<Reply>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Serialize, Clone, Debug)]
-pub struct AskUserRequest {
-    pub id: String,
-    pub question: String,
-    pub hint: Option<String>,
+/// Error text when the user chose not to answer; the caller matches on it.
+pub const DECLINED: &str = "ask_user_declined";
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix("ask-").is_some_and(|rest| {
+        (8..=64).contains(&rest.len())
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
 }
 
-/// Returns the request payload + a receiver so the Tauri command layer can
-/// emit the event before awaiting the answer. (A single `ask()` flavor that
-/// hides the emit would be cleaner but the AppHandle lives in the command
-/// layer, not here.)
+/// Register a question under `id` and return the receiver for its answer.
 pub fn prepare(
-    question: String,
-    hint: Option<String>,
-) -> Result<(AskUserRequest, oneshot::Receiver<String>), String> {
+    id: &str,
+    question: &str,
+    hint: Option<&str>,
+) -> Result<oneshot::Receiver<Reply>, String> {
+    if !valid_id(id) {
+        return Err("invalid question id".into());
+    }
     if question.trim().is_empty() {
         return Err("question must not be empty".into());
     }
-    if question.len() > 4096 {
+    if question.len() > MAX_QUESTION_BYTES {
         return Err("question too long".into());
     }
-    // nanos alone collide when two asks prepare in the same nanosecond, which
-    // overwrites the first's PENDING entry and hangs it until the 600s timeout.
-    // Append a process-global atomic sequence for uniqueness (same pattern as
-    // task_queue.rs). Sec/review 2026-06.
-    static ASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = ASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let id = format!("ask-{nanos:x}-{seq:x}");
+    if hint.is_some_and(|h| h.len() > MAX_HINT_BYTES) {
+        return Err("hint too long".into());
+    }
     let (tx, rx) = oneshot::channel();
-    PENDING.lock().insert(id.clone(), tx);
-    Ok((AskUserRequest { id, question, hint }, rx))
+    let mut pending = PENDING.lock();
+    if pending.contains_key(id) {
+        return Err("a question with this id is already waiting".into());
+    }
+    pending.insert(id.to_string(), tx);
+    Ok(rx)
 }
 
-pub async fn await_reply(rx: oneshot::Receiver<String>, id: &str) -> Result<String, String> {
-    let answer = tokio::time::timeout(Duration::from_secs(ASK_TIMEOUT_SECS), rx)
+pub async fn await_reply(rx: oneshot::Receiver<Reply>, id: &str) -> Result<String, String> {
+    let reply = tokio::time::timeout(Duration::from_secs(ASK_TIMEOUT_SECS), rx)
         .await
         .map_err(|_| {
             PENDING.lock().remove(id);
@@ -62,6 +71,7 @@ pub async fn await_reply(rx: oneshot::Receiver<String>, id: &str) -> Result<Stri
             PENDING.lock().remove(id);
             format!("ask_user channel closed: {e}")
         })?;
+    let answer = reply.ok_or_else(|| DECLINED.to_string())?;
     // Sec review M2: the user is trusted for INTENT (they typed the answer
     // into our modal), but the *content* of the answer can carry attacker-
     // influenced text — most commonly because the user pasted error output
@@ -73,17 +83,23 @@ pub async fn await_reply(rx: oneshot::Receiver<String>, id: &str) -> Result<Stri
 }
 
 pub fn reply(id: &str, answer: String) -> Result<(), String> {
+    if answer.len() > MAX_ANSWER_BYTES {
+        return Err("answer too long".into());
+    }
     let tx = PENDING
         .lock()
         .remove(id)
-        .ok_or_else(|| format!("no pending ask {id}"))?;
-    tx.send(answer)
-        .map_err(|_| "reply receiver dropped".to_string())?;
+        .ok_or_else(|| "this question is no longer waiting for an answer".to_string())?;
+    tx.send(Some(answer))
+        .map_err(|_| "this question is no longer waiting for an answer".to_string())?;
     Ok(())
 }
 
+/// The user declined, or the run that asked stopped. Idempotent.
 pub fn cancel(id: &str) {
-    PENDING.lock().remove(id);
+    if let Some(tx) = PENDING.lock().remove(id) {
+        let _ = tx.send(None);
+    }
 }
 
 #[cfg(test)]
@@ -97,60 +113,78 @@ mod tests {
     #[test]
     fn prepare_rejects_empty_question() {
         let _g = TEST_LOCK.lock();
-        let err = prepare("   ".into(), None).unwrap_err();
+        let err = prepare("ask-aaaaaaaa01", "   ", None).unwrap_err();
         assert!(err.contains("must not be empty"));
     }
 
     #[test]
-    fn prepare_rejects_oversized_question() {
+    fn prepare_rejects_oversized_question_and_hint() {
         let _g = TEST_LOCK.lock();
-        let big = "x".repeat(4097);
-        let err = prepare(big, None).unwrap_err();
-        assert!(err.contains("too long"));
+        let big = "x".repeat(MAX_QUESTION_BYTES + 1);
+        assert!(prepare("ask-aaaaaaaa02", &big, None)
+            .unwrap_err()
+            .contains("too long"));
+        let hint = "h".repeat(MAX_HINT_BYTES + 1);
+        assert!(prepare("ask-aaaaaaaa03", "ok?", Some(&hint))
+            .unwrap_err()
+            .contains("hint too long"));
+        // A hint at the limit is fine.
+        let hint = "h".repeat(MAX_HINT_BYTES);
+        let _rx = prepare("ask-aaaaaaaa04", "ok?", Some(&hint)).unwrap();
+        cancel("ask-aaaaaaaa04");
     }
 
     #[test]
-    fn prepare_yields_unique_ids() {
+    fn prepare_rejects_bad_or_duplicate_ids() {
         let _g = TEST_LOCK.lock();
-        let (a, _rx_a) = prepare("Q1?".into(), None).unwrap();
-        let (b, _rx_b) = prepare("Q2?".into(), Some("h".into())).unwrap();
-        assert_ne!(a.id, b.id);
-        // Cleanup so the global map doesn't carry pendings into other tests.
-        cancel(&a.id);
-        cancel(&b.id);
+        for bad in ["", "ask-", "ask-short", "x-aaaaaaaaaa", "ask-aaaa aaaa"] {
+            assert!(prepare(bad, "q?", None).is_err(), "{bad:?}");
+        }
+        let _rx = prepare("ask-dup0000001", "q?", None).unwrap();
+        assert!(prepare("ask-dup0000001", "q2?", None)
+            .unwrap_err()
+            .contains("already waiting"));
+        cancel("ask-dup0000001");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_reply_round_trips_the_answer() {
         let _g = TEST_LOCK.lock();
-        let (req, rx) = prepare("ok?".into(), None).unwrap();
-        reply(&req.id, "yes please".into()).unwrap();
-        // Drop the registry lock before awaiting — the reply is already queued
-        // and `rx` is keyed by a unique id, so no concurrent test can race it.
-        // (Also satisfies clippy::await_holding_lock under `cargo clippy --tests`.)
+        let rx = prepare("ask-round00001", "ok?", None).unwrap();
+        reply("ask-round00001", "yes please".into()).unwrap();
         drop(_g);
-        let answer = await_reply(rx, &req.id).await.unwrap();
-        // injection_scan::scan_and_wrap rewrites benign answers verbatim;
-        // make sure the round-trip carries the payload, not None/empty.
+        let answer = await_reply(rx, "ask-round00001").await.unwrap();
         assert!(answer.contains("yes please"));
     }
 
-    #[test]
-    fn reply_on_unknown_id_errors() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_reports_a_decline_not_an_answer() {
         let _g = TEST_LOCK.lock();
-        let err = reply("not-a-real-id", "noop".into()).unwrap_err();
-        assert!(err.contains("no pending"));
+        let rx = prepare("ask-decline001", "ok?", None).unwrap();
+        cancel("ask-decline001");
+        drop(_g);
+        let err = await_reply(rx, "ask-decline001").await.unwrap_err();
+        assert_eq!(err, DECLINED);
     }
 
     #[test]
-    fn cancel_removes_pending_and_is_idempotent() {
+    fn reply_on_unknown_or_cancelled_id_errors() {
         let _g = TEST_LOCK.lock();
-        let (req, _rx) = prepare("cancel-me?".into(), None).unwrap();
-        cancel(&req.id);
-        // Second cancel is a no-op (no panic, no error).
-        cancel(&req.id);
-        // Subsequent reply on the cancelled id is an error.
-        let err = reply(&req.id, "late".into()).unwrap_err();
-        assert!(err.contains("no pending"));
+        let err = reply("ask-notreal0001", "noop".into()).unwrap_err();
+        assert!(err.contains("no longer waiting"));
+        let _rx = prepare("ask-cancel0001", "cancel-me?", None).unwrap();
+        cancel("ask-cancel0001");
+        cancel("ask-cancel0001");
+        let err = reply("ask-cancel0001", "late".into()).unwrap_err();
+        assert!(err.contains("no longer waiting"));
+    }
+
+    #[test]
+    fn reply_rejects_an_oversized_answer() {
+        let _g = TEST_LOCK.lock();
+        let _rx = prepare("ask-bigans0001", "q?", None).unwrap();
+        let err = reply("ask-bigans0001", "a".repeat(MAX_ANSWER_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too long"));
+        cancel("ask-bigans0001");
     }
 }

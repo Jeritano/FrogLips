@@ -1079,8 +1079,8 @@ export const api = {
   // consumer; opportunistic prune already runs inside task_queue::create.
 
   // ask_user
-  agentAskUser: (question: string, hint?: string) =>
-    invoke<string>("agent_ask_user", { question, hint: hint ?? null }),
+  agentAskUser: (id: string, question: string, hint?: string) =>
+    invoke<string>("agent_ask_user", { id, question, hint: hint ?? null }),
   agentAskUserReply: (id: string, answer: string) =>
     invoke<void>("agent_ask_user_reply", { id, answer }),
   agentAskUserCancel: (id: string) =>

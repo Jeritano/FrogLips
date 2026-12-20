@@ -9,7 +9,6 @@ import {
 } from "react";
 import {
   Zap,
-  Clock,
   ShieldCheck,
   Shuffle,
   ChevronDown,
@@ -24,9 +23,6 @@ import { api, type RunCheckpoint } from "../lib/tauri-api";
 import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib/memory-client";
 import type { ConfirmDecision } from "../lib/agent-loop";
 import type { ConfirmContext } from "../lib/agent-loop/types";
-import { rememberableCommand } from "../lib/agent-loop/approvals";
-import { summarizeToolCall } from "../lib/agent-loop/dispatch";
-import { buildConfirmDiff } from "../lib/agent-loop/diff";
 import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import type { AgentMetrics, AgentStatus } from "../lib/agent-loop";
@@ -46,6 +42,7 @@ import { ToolHistory } from "./ToolHistory";
 import { ParamsPanel } from "./ParamsPanel";
 import { ContextMeter } from "./ContextMeter";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ToolApprovalDialog } from "./ToolApprovalDialog";
 import { ErrorBar } from "./ErrorBar";
 import { AgentToolbar } from "./AgentToolbar";
 import { AgentSettingsPanel } from "./AgentSettingsPanel";
@@ -58,7 +55,7 @@ import {
 import { logDiag } from "../lib/diagnostics";
 import { useAgentSettings } from "../hooks/useAgentSettings";
 import { useCitationOpener } from "../hooks/useCitationOpener";
-import { useAskUserModal } from "../hooks/useAskUserModal";
+import { useApprovalQueue } from "../hooks/useApprovalQueue";
 import { useQuickPromptToast } from "../hooks/useQuickPromptToast";
 import { useChatSend } from "../hooks/useChatSend";
 import { useMessageActions } from "../hooks/useMessageActions";
@@ -91,14 +88,6 @@ interface Props {
   ensureModel?: () => Promise<boolean>;
 }
 
-interface ConfirmState {
-  toolName: string;
-  args: Record<string, unknown>;
-  risk: string;
-  /** Set when the call would contact a site the user did not name. */
-  egress?: ConfirmContext["egress"];
-}
-
 /**
  * Owns the per-frame streaming TEXT so ChatWindow doesn't have to (perf
  * 2026-06-12). It registers its own `setStreaming` into the parent's ref on
@@ -124,78 +113,6 @@ const StreamingMessageList = memo(function StreamingMessageList({
     return () => registerStreamSetter(null);
   }, [registerStreamSetter]);
   return <MessageList {...listProps} streaming={streaming} />;
-});
-
-/**
- * Render a unified-diff string with minimal +/− line coloring so the user can
- * scan a write/edit at a glance instead of reading raw JSON (item 1). Plain
- * presentational; the colors are inline so no CSS ownership is needed.
- */
-const ConfirmDiff = memo(function ConfirmDiff({ diff }: { diff: string }) {
-  return (
-    <pre
-      className="agent-confirm-args"
-      data-testid="agent-confirm-diff"
-      style={{ whiteSpace: "pre", overflowX: "auto", wordBreak: "normal" }}
-    >
-      {diff.split("\n").map((line, i) => {
-        const color =
-          line.startsWith("+") && !line.startsWith("+++")
-            ? "var(--success-fg, #4ade80)"
-            : line.startsWith("-") && !line.startsWith("---")
-              ? "var(--danger-fg, #fca5a5)"
-              : line.startsWith("@@")
-                ? "var(--text-muted)"
-                : undefined;
-        return (
-          <div key={i} style={color ? { color } : undefined}>
-            {line || " "}
-          </div>
-        );
-      })}
-    </pre>
-  );
-});
-
-/**
- * Body of the tool-confirmation modal: a one-line plain-English action summary
- * (item 2), a readable unified DIFF for write/edit tools (item 1), and the raw
- * JSON args tucked into a collapsible `<details>` so the full payload is still
- * available without dominating the modal.
- */
-const ConfirmBody = memo(function ConfirmBody({
-  toolName,
-  args,
-}: {
-  toolName: string;
-  args: Record<string, unknown>;
-}) {
-  const summary = summarizeToolCall(toolName, args);
-  const diff = buildConfirmDiff(toolName, args);
-  return (
-    <>
-      <div className="agent-confirm-summary" data-testid="agent-confirm-summary">
-        {summary}
-      </div>
-      {diff != null && <ConfirmDiff diff={diff} />}
-      <details className="agent-confirm-raw">
-        <summary
-          data-testid="agent-confirm-raw-toggle"
-          style={{
-            cursor: "pointer",
-            fontSize: 12,
-            color: "var(--text-muted)",
-            marginBottom: 6,
-          }}
-        >
-          Raw arguments
-        </summary>
-        <pre className="agent-confirm-args" data-testid="agent-confirm-args">
-          {JSON.stringify(args, null, 2)}
-        </pre>
-      </details>
-    </>
-  );
 });
 
 /**
@@ -442,20 +359,11 @@ export function ChatWindow({
   const [routedNotice, setRoutedNotice] = useState<RouteDecision | null>(null);
   const [showRoutes, setShowRoutes] = useState(false);
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
-  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
+  const approvals = useApprovalQueue();
   const [showAgentSettings, setShowAgentSettings] = useState(false);
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceErr, setWorkspaceErr] = useState<string | null>(null);
   const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
-  const [rememberPrefix, setRememberPrefix] = useState(false);
-  const [destructiveAck, setDestructiveAck] = useState(false);
-  // Item 5: "Allow remaining routine actions for this task" — per-run trust ticked
-  // at a confirmation modal. Reset at each new confirmation request; the runner
-  // keeps the armed state for the rest of the run once it's sent.
-  const [trustRun, setTrustRun] = useState(false);
-  // "Allow this site for this run", offered when the call would contact a site
-  // the user did not name.
-  const [allowHost, setAllowHost] = useState(false);
   const [showToolHistory, setShowToolHistory] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
@@ -477,7 +385,6 @@ export function ChatWindow({
   const [resumeBusy, setResumeBusy] = useState(false);
 
   const agent = useAgentSettings();
-  const askUser = useAskUserModal(setErr);
   const { quickToast, dismissToast } = useQuickPromptToast();
 
   const onCitationOpened = useCallback((label: string) => {
@@ -491,12 +398,6 @@ export function ChatWindow({
 
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
   const convRef = useRef<Conversation | null>(null);
-  const confirmResolveRef = useRef<((v: ConfirmDecision) => void) | null>(null);
-  // Confirmations are shown one at a time, in the order they were asked for
-  // (subagents can ask while another is open). Stopping the run answers every
-  // waiting one with "aborted".
-  const confirmQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-  const confirmEpochRef = useRef(0);
 
   useEffect(() => {
     api
@@ -625,32 +526,16 @@ export function ChatWindow({
 
   /* ── Confirmation gate for dangerous agent tools ── */
 
+  // One window at a time, first asked first shown; each answer goes to the
+  // request it was given for (subagents can ask while another is open).
   const requestConfirmation = useEvent(
     (
       toolName: string,
       args: Record<string, unknown>,
       risk: string,
       context?: ConfirmContext,
-    ): Promise<ConfirmDecision> => {
-      const epoch = confirmEpochRef.current;
-      const shown = confirmQueueRef.current.then(
-        () =>
-          new Promise<ConfirmDecision>((resolve) => {
-            if (epoch !== confirmEpochRef.current) {
-              resolve({ approve: false, reason: "aborted" });
-              return;
-            }
-            setRememberPrefix(false);
-            setDestructiveAck(false);
-            setTrustRun(false);
-            setAllowHost(false);
-            confirmResolveRef.current = resolve;
-            setConfirmState({ toolName, args, risk, egress: context?.egress });
-          }),
-      );
-      confirmQueueRef.current = shown.catch(() => undefined);
-      return shown;
-    },
+    ): Promise<ConfirmDecision> =>
+      approvals.request(toolName, args, risk, context),
   );
 
   async function chooseWorkspace() {
@@ -724,51 +609,10 @@ export function ChatWindow({
     }
   }
 
-  function handleConfirm(approved: boolean) {
-    // Destructive actions must clear the explicit ack checkbox — defends
-    // against single-click approval fatigue and prompt-injection chains
-    // that flash a dangerous-looking command past the user.
-    if (approved && confirmState?.risk === "destructive" && !destructiveAck) {
-      return;
-    }
-    const remember = approved && rememberPrefix;
-    // Item 5: only arm per-run trust on an APPROVE. A destructive call never
-    // arms it (the trust checkbox is hidden for non-normal risk below), so this
-    // can only carry through for a normal-risk approval.
-    const trust = approved && trustRun;
-    const host = approved && allowHost;
-    setConfirmState(null);
-    setRememberPrefix(false);
-    setDestructiveAck(false);
-    setTrustRun(false);
-    setAllowHost(false);
-    confirmResolveRef.current?.({
-      approve: approved,
-      remember,
-      trustRun: trust,
-      allowHost: host,
-      reason: approved ? "user_allow" : "user_deny",
-    });
-    confirmResolveRef.current = null;
-  }
-
-  // Settle a pending tool-confirmation as a deny-aborted when the run is
-  // stopped. Without this the agent loop stays parked on `await
-  // requestConfirmation` forever (modal lingers over a dead loop) and, on a
-  // late "Allow", would execute the very tool the user tried to cancel. The
-  // runner also re-checks abort after the gate, so this is the un-park half.
-  // Round 6 HIGH (2026-05-30).
+  // Stopping the run answers every waiting approval with "aborted", so no
+  // loop stays parked and a late Allow cannot run the cancelled tool.
   const abortWithConfirm = useEvent(() => {
-    confirmEpochRef.current += 1;
-    setAllowHost(false);
-    if (confirmResolveRef.current) {
-      confirmResolveRef.current({ approve: false, reason: "aborted" });
-      confirmResolveRef.current = null;
-    }
-    setConfirmState(null);
-    setRememberPrefix(false);
-    setDestructiveAck(false);
-    setTrustRun(false);
+    approvals.settleAll({ approve: false, reason: "aborted" });
     abort();
   });
 
@@ -1559,75 +1403,6 @@ export function ChatWindow({
         />
       )}
 
-      {askUser.askUserReq && (
-        <ConfirmDialog
-          ariaLabel="Agent question"
-          onDismiss={askUser.cancelAskUser}
-          title="Agent asks:"
-          actions={
-            <>
-              <button
-                className="agent-confirm-deny"
-                onClick={askUser.cancelAskUser}
-              >
-                Cancel
-              </button>
-              <button
-                className="agent-confirm-allow"
-                onClick={askUser.submitAskUser}
-                disabled={!askUser.askUserAnswer.trim()}
-              >
-                Send
-              </button>
-            </>
-          }
-        >
-          <div style={{ padding: "8px 0", fontSize: 13 }}>
-            {askUser.askUserReq.question}
-          </div>
-          {askUser.askUserReq.hint && (
-            <div
-              style={{
-                padding: "0 0 8px 0",
-                fontSize: 11,
-                color: "var(--text-muted)",
-              }}
-            >
-              {askUser.askUserReq.hint}
-            </div>
-          )}
-          <textarea
-            className="ask-user-input"
-            value={askUser.askUserAnswer}
-            onChange={(e) => askUser.setAskUserAnswer(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                askUser.submitAskUser();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                askUser.cancelAskUser();
-              }
-            }}
-            placeholder="Your answer (Cmd+Enter to send, Esc to cancel)…"
-            autoFocus
-            rows={3}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              background: "var(--surface)",
-              color: "var(--text)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-              padding: 8,
-              fontSize: 13,
-              fontFamily: "inherit",
-              resize: "vertical",
-            }}
-          />
-        </ConfirmDialog>
-      )}
-
       {/* Edit-and-retry modal */}
       {editState && (
         <ConfirmDialog
@@ -1734,214 +1509,16 @@ export function ChatWindow({
       )}
 
       {/* Tool confirmation modal */}
-      {confirmState && (
-        <ConfirmDialog
-          ariaLabel={`Confirm tool ${confirmState.toolName}`}
-          data-testid="agent-confirm-modal"
-          boxClassName={`risk-${confirmState.risk}`}
-          onDismiss={() => handleConfirm(false)}
-          title={
-            <>
-              Allow <code>{confirmState.toolName}</code>?
-              {confirmState.risk !== "normal" && (
-                <span className={`agent-risk-badge risk-${confirmState.risk}`}>
-                  {confirmState.risk}
-                </span>
-              )}
-            </>
+      {approvals.current && (
+        <ToolApprovalDialog
+          key={approvals.current.id}
+          request={approvals.current}
+          waiting={approvals.waiting}
+          workspaceRoot={workspaceRoot}
+          onDecide={(d) =>
+            approvals.current && approvals.settle(approvals.current.id, d)
           }
-          actions={
-            <>
-              <button
-                data-testid="agent-confirm-deny"
-                className="agent-confirm-deny"
-                onClick={() => handleConfirm(false)}
-              >
-                Deny
-              </button>
-              <button
-                data-testid="agent-confirm-allow"
-                className="agent-confirm-allow"
-                onClick={() => handleConfirm(true)}
-                disabled={
-                  confirmState.risk === "destructive" && !destructiveAck
-                }
-              >
-                Allow
-              </button>
-            </>
-          }
-        >
-          {confirmState.risk === "destructive" && (
-            <>
-              <div className="agent-risk-warning">
-                ⚠ This action matches a known destructive pattern. Read it
-                carefully before approving.
-              </div>
-              <label
-                className="agent-confirm-remember"
-                style={{ color: "var(--danger-fg, #fca5a5)" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={destructiveAck}
-                  onChange={(e) => setDestructiveAck(e.target.checked)}
-                />
-                I have read this and accept the consequences
-              </label>
-            </>
-          )}
-          {/* UX re-review H-3: surface a "Long-running" chip when the
-              model requested a non-default timeout_secs so the user
-              isn't surprised by a 5-min hang from a JSON arg buried in
-              the &lt;pre&gt; below. */}
-          {confirmState.toolName === "run_shell" &&
-            (() => {
-              const t = (confirmState.args as Record<string, unknown>)
-                .timeout_secs;
-              if (typeof t === "number" && t > 60) {
-                return (
-                  <div
-                    className="agent-confirm-chip"
-                    data-testid="agent-confirm-long-running"
-                  >
-                    <Clock size={16} /> Long-running ({t}s budget)
-                  </div>
-                );
-              }
-              return null;
-            })()}
-          {/* UX re-review M10: kill_process modal previously showed raw
-              {pid: 12345} with no process name — the user couldn't tell
-              if pid 12345 was their editor or Finder. Surface pid +
-              signal in plain language. */}
-          {confirmState.toolName === "kill_process" &&
-            (() => {
-              const a = confirmState.args as Record<string, unknown>;
-              const pid = typeof a.pid === "number" ? a.pid : "?";
-              const signal =
-                typeof a.signal === "string" ? a.signal.toUpperCase() : "TERM";
-              return (
-                <div
-                  className="agent-confirm-chip danger"
-                  data-testid="agent-confirm-kill"
-                >
-                  ⚠ Send SIG{signal} to pid {String(pid)} — irreversible
-                </div>
-              );
-            })()}
-          {/* UX re-review M10 generalized: every IRREVERSIBLE tool gets a
-              loud plain-language chip in addition to the destructive
-              risk badge. */}
-          {(confirmState.toolName === "delete_path" ||
-            confirmState.toolName === "agent_undo") &&
-            (() => {
-              const a = confirmState.args as Record<string, unknown>;
-              if (confirmState.toolName === "delete_path") {
-                const recursive = a.recursive === true;
-                const path = typeof a.path === "string" ? a.path : "?";
-                return (
-                  <div
-                    className="agent-confirm-chip"
-                    style={{
-                      background: "var(--danger-bg)",
-                      color: "var(--danger-fg)",
-                    }}
-                    data-testid="agent-confirm-delete"
-                  >
-                    ⚠ {recursive ? "Recursively delete" : "Delete"}{" "}
-                    <code>{path}</code> — cannot be undone unless captured by
-                    agent_undo
-                  </div>
-                );
-              }
-              // UX re-review L-new-3: the modal doesn't have access to
-              // list_undo() here, so we can't tell whether the top entry
-              // was an Absent-marker (create → undo deletes) or a Bytes
-              // entry (edit → undo restores). Surface both possibilities.
-              return (
-                <div
-                  className="agent-confirm-chip danger"
-                  data-testid="agent-confirm-undo"
-                >
-                  ⚠ Revert the most recent agent file write (may delete a
-                  created file) — cannot be redone
-                </div>
-              );
-            })()}
-          {confirmState.egress && (
-            <div
-              className="agent-risk-warning"
-              data-testid="agent-confirm-egress"
-            >
-              This would contact {confirmState.egress.host}, a site you did not
-              name, after the task has read files, results or other content.
-              Anything in the address below is sent to that site:
-              <pre
-                className="agent-confirm-args"
-                data-testid="agent-confirm-egress-url"
-                style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}
-              >
-                {confirmState.egress.url}
-              </pre>
-            </div>
-          )}
-          <ConfirmBody
-            toolName={confirmState.toolName}
-            args={confirmState.args}
-          />
-          {confirmState.egress && (
-            <label
-              className="agent-confirm-remember"
-              data-testid="agent-confirm-allow-host"
-            >
-              <input
-                type="checkbox"
-                checked={allowHost}
-                onChange={(e) => setAllowHost(e.target.checked)}
-              />
-              Allow {confirmState.egress.host} for this run
-            </label>
-          )}
-          {(() => {
-            const routine = rememberableCommand(
-              confirmState.toolName,
-              confirmState.args,
-              confirmState.risk,
-              workspaceRoot,
-            );
-            if (!routine) return null;
-            return (
-              <label className="agent-confirm-remember">
-                <input
-                  type="checkbox"
-                  checked={rememberPrefix}
-                  onChange={(e) => setRememberPrefix(e.target.checked)}
-                />
-                Also approve <code>{routine}</code> this session (that exact
-                command form only)
-              </label>
-            );
-          })()}
-          {/* Per-run "trust this task", shown only for normal-risk calls.
-              Covers this run's remaining normal-risk actions, except
-              irreversible ones, commands that run code, and sites you did not
-              name. Does NOT persist past this run. */}
-          {confirmState.risk === "normal" && (
-            <label
-              className="agent-confirm-remember"
-              data-testid="agent-confirm-trust-run"
-            >
-              <input
-                type="checkbox"
-                checked={trustRun}
-                onChange={(e) => setTrustRun(e.target.checked)}
-              />
-              Allow remaining routine actions for this task (this run only;
-              deletes, programs and scripts, and new sites still ask)
-            </label>
-          )}
-        </ConfirmDialog>
+        />
       )}
 
       {quickToast &&

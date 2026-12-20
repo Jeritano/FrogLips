@@ -1,7 +1,7 @@
 import type { AgentRunOptions } from "./types";
 import { runAgentLoop } from "./runner";
 import { cancelActiveShell } from "./dispatch";
-import { fenceUntrustedData } from "./untrusted-fence";
+import { fenceUntrustedData, sanitizePromptLine } from "./untrusted-fence";
 import { logDiag } from "../diagnostics";
 import { openEgressState } from "./egress";
 import { allowlistFromSelection, intersectAllowlists } from "./permissions";
@@ -213,6 +213,12 @@ function buildSubOpts(
     onMetrics: () => {},
     requestConfirmation: parent.requestConfirmation,
     signal: childSignal,
+    // Shown with the child's approvals and questions.
+    origin: {
+      kind: "subagent",
+      label: sanitizePromptLine(prompt, 80),
+      parent: parent.origin,
+    },
     _subagentDepth: depth,
   };
 }

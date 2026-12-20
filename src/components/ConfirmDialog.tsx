@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { useRef, type ReactNode, type RefObject } from "react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 
 interface Props {
@@ -19,6 +19,9 @@ interface Props {
   /** Pass `false` for modals that focus a custom element themselves
    *  (e.g. an empty textarea the user must fill before submitting). */
   autoFocus?: boolean;
+  /** The scrolling area between the title and the actions. */
+  bodyRef?: RefObject<HTMLDivElement | null>;
+  onBodyScroll?: () => void;
 }
 
 /**
@@ -36,6 +39,8 @@ export function ConfirmDialog({
   onDismiss,
   boxClassName,
   autoFocus,
+  bodyRef,
+  onBodyScroll,
   ...rest
 }: Props) {
   // Audit H9 (2026-05-27): the four ConfirmDialog instances in ChatWindow
@@ -67,8 +72,11 @@ export function ConfirmDialog({
         aria-modal="true"
         aria-label={ariaLabel}
       >
+        {/* Title and actions stay in view; only the body scrolls. */}
         <div className="agent-confirm-title">{title}</div>
-        {children}
+        <div className="agent-confirm-body" ref={bodyRef} onScroll={onBodyScroll}>
+          {children}
+        </div>
         <div className="agent-confirm-actions">{actions}</div>
       </div>
     </div>

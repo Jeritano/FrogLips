@@ -6,6 +6,7 @@ import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
 import { ChatWindow } from "./ChatWindow";
 import { ErrorBar } from "./ErrorBar";
+import { AskUserHost } from "./AskUserHost";
 
 /**
  * Single-conversation view for detached windows.
@@ -135,6 +136,7 @@ export function DetachedChatView({ conversationId }: Props) {
       data-testid="detached-ready"
       data-conv-id={conversation.id}
     >
+      <AskUserHost />
       <main className="main detached-main">
         <header>
           <ModelPicker status={status} onStatusChange={setStatus} />

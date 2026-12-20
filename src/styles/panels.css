@@ -1427,6 +1427,8 @@ button.cancel {
   }
 }
 
+/* The box never outgrows the window: title and actions stay in view and
+   only the body between them scrolls. */
 .agent-confirm-box {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -1434,14 +1436,158 @@ button.cancel {
   padding: 20px;
   width: 420px;
   max-width: 90vw;
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   box-shadow: var(--elev-4);
+}
+.agent-confirm-box.agent-confirm-wide {
+  width: 560px;
 }
 
 .agent-confirm-title {
+  flex: none;
   font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text);
   margin-bottom: 12px;
+}
+
+.agent-confirm-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.agent-confirm-origin {
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-normal);
+  color: var(--text-muted);
+}
+
+.agent-confirm-summary {
+  font-size: var(--fs-md);
+  color: var(--text);
+  margin: 0 0 8px;
+}
+
+.agent-confirm-note {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin: 0 0 8px;
+}
+
+.agent-confirm-fields {
+  margin: 0 0 12px;
+}
+.agent-confirm-field dt {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin: 6px 0 2px;
+}
+.agent-confirm-field dd {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  word-break: break-all;
+}
+.agent-confirm-field dd code {
+  font-family: var(--mono, monospace);
+  white-space: pre-wrap;
+}
+.agent-confirm-field .agent-confirm-args {
+  margin: 0;
+  max-height: none;
+}
+
+/* A hidden, bidi or control character, shown by name. */
+.agent-hidden-char {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: var(--radius-2xs);
+  padding: 0 2px;
+  font-size: 0.9em;
+}
+
+.agent-confirm-diff {
+  white-space: pre;
+  overflow-x: auto;
+  word-break: normal;
+}
+.agent-confirm-diff .diff-add {
+  color: var(--green-fg);
+}
+.agent-confirm-diff .diff-del {
+  color: var(--danger-fg);
+}
+.agent-confirm-diff .diff-hunk {
+  color: var(--text-muted);
+}
+
+.agent-confirm-hold {
+  margin-right: auto;
+  align-self: center;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.agent-confirm-ack {
+  color: var(--danger-fg);
+}
+
+.agent-confirm-allow:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Questions from the model: their own look, distinct from approvals. */
+.ask-user-box {
+  border-left: 4px solid var(--warn);
+}
+.ask-user-warning {
+  flex: none;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-fg);
+  font-size: var(--fs-sm);
+  border-radius: var(--radius-sm);
+}
+.ask-user-question {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-md);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ask-user-hint {
+  margin: 0 0 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ask-user-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  font-size: var(--fs-md);
+  font-family: inherit;
+  resize: vertical;
+}
+.ask-user-secret {
+  margin-top: 8px;
 }
 
 .agent-confirm-title code {
@@ -1492,9 +1638,11 @@ button.cancel {
 }
 
 .agent-confirm-actions {
+  flex: none;
   display: flex;
   gap: 8px;
   justify-content: flex-end;
+  margin-top: 12px;
 }
 
 .agent-confirm-deny {

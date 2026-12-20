@@ -1285,21 +1285,16 @@ pub fn task_cancel(id: String, approval: String) -> Result<(), String> {
 
 /* ── ask_user ────────────────────────────────────────────────────────────── */
 
+/// Wait for the user's answer to a question the calling window shows. The id
+/// is chosen by that window, so no event is broadcast to other windows.
 #[tauri::command]
 pub async fn agent_ask_user(
+    id: String,
     question: String,
     hint: Option<String>,
-    app: tauri::AppHandle,
 ) -> Result<String, String> {
-    use tauri::Emitter;
-    let (req, rx) = ask_user::prepare(question, hint)?;
-    let id = req.id.clone();
-    let _ = app.emit("ask-user", &req);
-    let result = ask_user::await_reply(rx, &id).await;
-    if result.is_err() {
-        let _ = app.emit("ask-user-cancel", &id);
-    }
-    result
+    let rx = ask_user::prepare(&id, &question, hint.as_deref())?;
+    ask_user::await_reply(rx, &id).await
 }
 
 #[tauri::command]

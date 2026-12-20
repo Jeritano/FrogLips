@@ -73,6 +73,7 @@ import {
   useWorkflowRunControl,
 } from "./lib/workflow/run-context";
 import { ScheduledWorkflowRunner } from "./lib/workflow/use-scheduled-run";
+import { AskUserHost } from "./components/AskUserHost";
 import {
   RoundtableRunProvider,
   useRoundtableRun,
@@ -1047,6 +1048,8 @@ function App() {
           listener used to live in WorkflowsPage and unmounted off-view). Renders
           nothing. Still requires the app to be open + awake — no headless run. */}
       <ScheduledWorkflowRunner status={status} />
+      {/* Questions from agent runs in this window (chats and Flow cards). */}
+      <AskUserHost />
       {/* Window drag strip — sits at the very top of the window, behind
           everything else (low z-index, pointer-events transparent except
           on this element). titleBarStyle: Overlay strips the OS drag bar

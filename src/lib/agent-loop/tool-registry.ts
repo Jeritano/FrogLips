@@ -52,6 +52,8 @@ import {
 import type { ExecuteToolOptions } from "./dispatch";
 import type { ContentOrigin } from "./egress";
 import type { RiskRule } from "./risk";
+import { sanitizePromptLine } from "./untrusted-fence";
+import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
 
 /** Per-tool function-call schema (OpenAI function format payload). */
 export interface ToolSchema {
@@ -2374,7 +2376,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Pause the agent and prompt the user for an answer. Use when you genuinely need info you can't get from tools (preference, missing parameter, ambiguity). Returns the user's typed text.",
+        "Pause the agent and prompt the user for an answer. Use when you genuinely need info you can't get from tools (preference, missing parameter, ambiguity). Never ask for passwords, API keys or codes. Returns the user's typed text, or that they chose not to answer.",
       parameters: {
         type: "object",
         properties: {
@@ -2389,7 +2391,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
-    contentOrigin: "none",
+    // The answer is the user's own text; once a run holds one, every
+    // outbound request asks first (egress.ts).
+    contentOrigin: "private",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_ask_user",
@@ -2403,12 +2407,30 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const answer = await api.agentAskUser(
+      run: async (args, options) => {
+        if (!takeQuestionSlot(options.signal)) {
+          return JSON.stringify({
+            ok: false,
+            kind: "ask_limit",
+            message: `This run has already asked the user ${MAX_QUESTIONS_PER_RUN} questions. Continue with what you have, or finish and tell the user what you still need.`,
+          });
+        }
+        const out = await askUser(
           String(args.question ?? ""),
-          args.hint ? String(args.hint) : undefined,
+          args.hint ? String(args.hint) : null,
+          { signal: options.signal, origin: options.origin },
         );
-        return JSON.stringify({ ok: true, answer });
+        if (out.kind === "answer") {
+          return JSON.stringify({ ok: true, answer: out.text });
+        }
+        return JSON.stringify({
+          ok: false,
+          kind: out.kind === "declined" ? "declined" : "aborted",
+          message:
+            out.kind === "declined"
+              ? "The user chose not to answer. Do not ask the same thing again; continue without it or stop."
+              : "The run was stopped before the user answered.",
+        });
       },
     },
   },
@@ -4274,7 +4296,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           ok: true,
           skills: rows.map((r) => ({
             name: r.name,
-            description: r.description,
+            description: sanitizePromptLine(r.description, 300),
           })),
         });
       },
