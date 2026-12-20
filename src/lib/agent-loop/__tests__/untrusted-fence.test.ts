@@ -161,10 +161,12 @@ describe("role-token catalogue", () => {
   const FAMILIES: Record<string, string[]> = {
     chatml: ["<|im_start|>", "<|im_end|>"],
     llama3: ["<|start_header_id|>", "<|eot_id|>"],
+    llama4: ["<|header_start|>", "<|header_end|>", "<|eot|>", "<|eom|>"],
     llama2: ["[INST]", "<<SYS>>"],
     mistral: ["[SYSTEM_PROMPT]", "[TOOL_RESULTS]"],
     gemma: ["<start_of_turn>", "<end_of_turn>"],
-    phi: ["<|user|>", "<|end|>", "<|im_sep|>"],
+    phi: ["<|user|>", "<|end|>", "<|im_sep|>", "<|tool|>", "<|tool_call|>"],
+    idefics_smolvlm: ["<end_of_utterance>"],
     qwen_hermes: ["<tool_response>", "</tool_response>", "<tool_call>"],
     harmony: ["<|start|>", "<|message|>", "<|channel|>"],
     deepseek: ["<\uff5cUser\uff5c>", "<\uff5cAssistant\uff5c>"],
@@ -179,6 +181,7 @@ describe("role-token catalogue", () => {
       for (const t of toks) {
         expect(ROLE_FRAMING_TOKENS, `${family}: ${t}`).toContain(t);
         expect(stripRoleFraming(`a ${t} b`), `${family}: ${t}`).not.toContain(t);
+        expect(neutralizeRoleTokens(`a ${t} b`), `${family}: ${t}`).not.toContain(t);
       }
     }
   });
