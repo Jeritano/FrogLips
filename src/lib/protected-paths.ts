@@ -114,6 +114,9 @@ export function isHomeConfigLocation(
   }
   if (!workspaceRoot) return true;
   const ws = foldPath(workspaceRoot).replace(/\/+$/, "");
-  if (new RegExp(`^${HOME_ROOT}$`).test(ws)) return true;
+  // Home, or a folder above it, is not a project workspace.
+  if (ws === "" || ws === "/users" || new RegExp(`^${HOME_ROOT}$`).test(ws)) {
+    return true;
+  }
   return !(folded === ws || folded.startsWith(`${ws}/`));
 }

@@ -746,11 +746,14 @@ export async function classifyToolRisk(
     if (candidates.some(isSensitive)) {
       return "destructive";
     }
-    // A move takes its source away: refuse to carry protected files along.
+    // A move takes its source away, and its destination becomes a folder a
+    // protected entry may sit inside: neither may hold one.
     if (
       fnName === "move_path" &&
-      typeof args.from === "string" &&
-      holdsProtectedPath(foldPath(normalizePath(args.from)))
+      [args.from, args.to].some(
+        (p) =>
+          typeof p === "string" && holdsProtectedPath(foldPath(normalizePath(p))),
+      )
     ) {
       return "destructive";
     }

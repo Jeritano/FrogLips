@@ -244,6 +244,23 @@ describe("risk badge: new protected rows, folding, moves and home config", () =>
     ).toBe("normal");
   });
 
+  it("escalates moving a folder to where protected entries would sit inside", async () => {
+    for (const to of [
+      `${home}/.cargo`,
+      `${home}/.config`,
+      `${home}/Library/Application Support/Google`,
+    ]) {
+      expect(
+        await risk(
+          "move_path",
+          { from: `${home}/projects/app/prep`, to },
+          { workspaceRoot: home },
+        ),
+        to,
+      ).toBe("destructive");
+    }
+  });
+
   it("checks every path of write_files and apply_patch", async () => {
     expect(
       await risk("write_files", {

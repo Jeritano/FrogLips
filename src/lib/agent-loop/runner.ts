@@ -1743,7 +1743,7 @@ export async function runAgentLoop(
         // are gated explicitly here — classifyToolRisk returns a non-normal
         // risk for them, and a careless/malicious MCP tool must never auto-run.
         if (DANGEROUS_TOOLS.has(fnName) || isMcp) {
-          const risk = await classifyToolRisk(fnName, args);
+          const risk = await classifyToolRisk(fnName, args, { workspaceRoot });
 
           // Policy wins over session approval state. A loaded policy can
           // either auto-approve (skip confirmation) or deny outright. Risk is

@@ -84,5 +84,9 @@ describe("protected-paths", () => {
       isHomeConfigLocation("/users/u/.dotfiles/x", "/Users/u/.dotfiles"),
     ).toBe(false);
     expect(isHomeConfigLocation("/users/u/.myapp/x", "/Users/u")).toBe(true);
+    // A workspace above home is no narrower than home.
+    expect(isHomeConfigLocation("/users/u/.myapp/x", "/")).toBe(true);
+    expect(isHomeConfigLocation("/users/u/.myapp/x", "/Users/")).toBe(true);
+    expect(isHomeConfigLocation("/users/u/projects/x", "/")).toBe(false);
   });
 });
