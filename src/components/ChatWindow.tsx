@@ -25,8 +25,7 @@ import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib
 import type { ConfirmDecision } from "../lib/agent-loop";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { buildConfirmDiff } from "../lib/agent-loop/diff";
-import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { checkForUpdate } from "../lib/updater";
 import type { AgentMetrics, AgentStatus } from "../lib/agent-loop";
 import type {
   ChatImage,
@@ -690,9 +689,9 @@ export function ChatWindow({
         return;
       }
       setUpdateMsg(`Update available: v${upd.version}. Downloading…`);
-      await upd.downloadAndInstall();
+      // Installs, then relaunches the app.
+      await upd.install();
       setUpdateMsg("Installed. Relaunching…");
-      await relaunch();
     } catch (e) {
       setUpdateMsg(`Update failed: ${e}`);
     }

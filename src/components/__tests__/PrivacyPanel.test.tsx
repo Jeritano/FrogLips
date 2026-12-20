@@ -13,6 +13,15 @@ import { createRoot, type Root } from "react-dom/client";
 const apiMocks = vi.hoisted(() => ({
   serverStatus: vi.fn(),
   agentGetWorkspace: vi.fn(async () => "/Users/me/proj"),
+  settingsGet: vi.fn(async () => ({}) as Record<string, unknown>),
+  settingsSet: vi.fn(async () => ({})),
+  webProxyStatus: vi.fn(async () => ({
+    enabled: false,
+    url: null as string | null,
+    reachable: null as boolean | null,
+    remote_dns: false,
+    needs_confirmation: false,
+  })),
 }));
 vi.mock("../../lib/tauri-api", () => ({ api: apiMocks }));
 vi.mock("../AuditLog", () => ({ AuditLog: () => null }));
@@ -97,3 +106,73 @@ describe("PrivacyPanel trust labeling", () => {
     expect(container.textContent).toContain("/Users/me/proj");
   });
 });
+
+describe("PrivacyPanel proxy confirmation", () => {
+  const PROXY = "socks5h://10.0.0.2:1080";
+  let container: HTMLDivElement;
+  let root: Root;
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.clearAllMocks();
+  });
+
+  async function mount(needsConfirmation: boolean, confirmed: string | null) {
+    apiMocks.serverStatus.mockResolvedValue(status(null));
+    apiMocks.settingsGet.mockResolvedValue({
+      web_proxy: PROXY,
+      web_proxy_confirmed: confirmed,
+    });
+    apiMocks.webProxyStatus.mockResolvedValue({
+      enabled: true,
+      url: PROXY,
+      reachable: true,
+      remote_dns: true,
+      needs_confirmation: needsConfirmation,
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<PrivacyPanel open={true} onClose={() => {}} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+
+  it("asks for a proxy that is not Tor and saves the answer for that proxy", async () => {
+    await mount(true, null);
+    const box = container.querySelector(
+      '[data-testid="proxy-confirm"] input',
+    ) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    await act(async () => {
+      box.click();
+    });
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({
+      web_proxy_confirmed: PROXY,
+    });
+  });
+
+  it("does not ask when the proxy needs no confirmation", async () => {
+    await mount(false, null);
+    expect(container.querySelector('[data-testid="proxy-confirm"]')).toBeNull();
+  });
+
+  it("lets a confirmation be taken back", async () => {
+    await mount(false, PROXY);
+    const box = container.querySelector(
+      '[data-testid="proxy-confirm"] input',
+    ) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    await act(async () => {
+      box.click();
+    });
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({
+      web_proxy_confirmed: null,
+    });
+  });
+});
+

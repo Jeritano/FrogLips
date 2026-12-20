@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
-import { api } from "../lib/tauri-api";
+import { api, type ProxyStatus } from "../lib/tauri-api";
 import { AuditLog } from "./AuditLog";
 
 /* ── Privacy & safety panel ─────────────────────────────────────────────────
@@ -30,25 +30,37 @@ export function PrivacyPanel({
   const [backend, setBackend] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<string | null>(null);
 
-  // Anonymizing egress proxy (Tor/SOCKS). `proxy` is the editable input;
-  // `proxyStatus` is the live reachability of whatever is currently saved.
+  // Outbound proxy (Tor/SOCKS). `proxy` is the editable input; `proxyStatus`
+  // is the live state of whatever is currently saved.
   const [proxy, setProxy] = useState("");
-  const [proxyStatus, setProxyStatus] = useState<{
-    enabled: boolean;
-    reachable: boolean | null;
-  } | null>(null);
+  const [proxyStatus, setProxyStatus] = useState<ProxyStatus | null>(null);
+  // The saved proxy URL the user confirmed cannot reach their local network.
+  const [confirmed, setConfirmed] = useState<string | null>(null);
   const [proxyBusy, setProxyBusy] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<string | null>(null);
 
   // Silent refresh for on-open / after-save (no message spam).
   const refreshProxyStatus = async () => {
     try {
-      const st = await api.webProxyStatus();
-      setProxyStatus({ enabled: st.enabled, reachable: st.reachable });
+      setProxyStatus(await api.webProxyStatus());
     } catch {
       setProxyStatus(null);
     }
   };
+
+  async function setConfirmation(on: boolean) {
+    const url = proxyStatus?.url ?? null;
+    setProxyBusy(true);
+    try {
+      await api.settingsSet({ web_proxy_confirmed: on ? url : null });
+      setConfirmed(on ? url : null);
+      await refreshProxyStatus();
+    } catch (e) {
+      setProxyMsg(`Couldn't save: ${e}`);
+    } finally {
+      setProxyBusy(false);
+    }
+  }
 
   // Test button: ALWAYS reports a result so the click is never silent —
   // reachable / not reachable / no proxy saved / error.
@@ -57,20 +69,20 @@ export function PrivacyPanel({
     setProxyMsg("Checking…");
     try {
       const st = await api.webProxyStatus();
-      setProxyStatus({ enabled: st.enabled, reachable: st.reachable });
+      setProxyStatus(st);
       if (!st.enabled) {
         setProxyMsg(
           proxy.trim()
             ? "No proxy saved yet — click Save first, then Test."
-            : "No proxy configured — egress is direct (not anonymized).",
+            : "No proxy configured — requests go out directly.",
         );
       } else if (st.reachable === true) {
         setProxyMsg(
-          `● Reachable — ${st.url} is answering. Outbound HTTP is routed through it.`,
+          `● Reachable — ${st.url} is answering. Requests go through it.`,
         );
       } else {
         setProxyMsg(
-          `● NOT reachable — ${st.url ?? "the proxy"} isn't answering on its port. Requests fail-closed (no direct fallback). Start Tor (SOCKS 9050) or fix the URL.`,
+          `● NOT reachable — ${st.url ?? "the proxy"} isn't answering on its port. Requests fail (there is no direct fallback). Start Tor (SOCKS 9050) or fix the URL.`,
         );
       }
     } catch (e) {
@@ -88,8 +100,8 @@ export function PrivacyPanel({
       await refreshProxyStatus();
       setProxyMsg(
         proxy.trim()
-          ? "Saved. New connections route through the proxy; restart to be sure all do."
-          : "Proxy disabled — egress is direct.",
+          ? "Saved. New requests go through the proxy."
+          : "Proxy disabled — requests go out directly.",
       );
     } catch (e) {
       setProxyMsg(`Couldn't save: ${e}`);
@@ -115,6 +127,7 @@ export function PrivacyPanel({
       try {
         const s = await api.settingsGet();
         setProxy(s.web_proxy ?? "");
+        setConfirmed(s.web_proxy_confirmed ?? null);
       } catch {
         setProxy("");
       }
@@ -220,13 +233,15 @@ export function PrivacyPanel({
         </section>
 
         <section className="privacy-section">
-          <h3>Anonymizing egress proxy</h3>
+          <h3>Outbound proxy</h3>
           <p className="privacy-muted">
-            Route all outbound HTTP (web tools, cloud APIs, HuggingFace, the
-            updater) through a proxy — typically Tor. Use{" "}
-            <code>socks5h://127.0.0.1:9050</code> (the <code>h</code> resolves
-            DNS at the proxy — no leak). Loopback is never proxied, so local
-            Ollama/MLX keep working.
+            Send the app's requests to the internet through a proxy — typically
+            Tor: web tools, cloud model APIs and custom backends, the Hugging
+            Face, ModelScope and Ollama catalogs, and the updater. Use{" "}
+            <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
+            proxy look up site names, so this Mac never does. With plain{" "}
+            <code>socks5://</code> names are looked up here. Loopback is never
+            proxied, so local Ollama/MLX keep working.
           </p>
           <div className="privacy-proxy-row">
             <input
@@ -260,12 +275,28 @@ export function PrivacyPanel({
           {proxyStatus?.enabled && (
             <p className="privacy-muted" data-testid="proxy-status">
               {proxyStatus.reachable === true
-                ? "● Proxy reachable — egress is anonymized."
+                ? "● Proxy reachable — requests go through it."
                 : proxyStatus.reachable === false
-                  ? "● Proxy NOT reachable — requests will FAIL (fail-closed, no direct fallback). Start Tor, or clear the field."
+                  ? "● Proxy NOT reachable — requests will FAIL (there is no direct fallback). Start Tor, or clear the field."
                   : "Proxy configured."}
             </p>
           )}
+          {proxyStatus?.enabled &&
+            proxyStatus.remote_dns &&
+            (proxyStatus.needs_confirmation ||
+              (confirmed !== null && confirmed === proxyStatus.url)) && (
+              <label className="privacy-muted" data-testid="proxy-confirm">
+                <input
+                  type="checkbox"
+                  checked={confirmed !== null && confirmed === proxyStatus.url}
+                  disabled={proxyBusy}
+                  onChange={(e) => void setConfirmation(e.target.checked)}
+                />{" "}
+                This proxy cannot reach my local network. Froglips can't see
+                where a site leads when the proxy looks up names, so web tools
+                use a proxy other than Tor only after this confirmation.
+              </label>
+            )}
           {proxyMsg && <p className="privacy-muted">{proxyMsg}</p>}
           <p className="privacy-muted">
             Honest scope: this hides your IP for the HTTP paths. It does NOT make

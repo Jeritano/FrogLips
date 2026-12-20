@@ -30,6 +30,28 @@ interface Props {
 
 const REDACTED = "__keychain__";
 
+/** True when a key sent to `url` would cross the network unencrypted. */
+function keyWouldBeExposed(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:") return false;
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return !(
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "::1" ||
+      /^127\./.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+const LAN_HINT =
+  "Allow this server to be on your Mac or local network. Addresses such as 192.168.1.5 or nas.local count as local without this.";
+const HTTP_KEY_HINT =
+  "The address uses http://, so anyone on the network can read the key. Use https:// when the server supports it.";
+
 /** Stable, human-readable id slug from a display name. Keeps the picker +
  *  status.model value readable instead of a uuid. Collisions are guarded
  *  against in `addOrUpdate`. */
@@ -52,6 +74,8 @@ export function CustomBackendsSettings({ onChanged }: Props) {
   const [draftUrl, setDraftUrl] = useState("");
   const [draftModel, setDraftModel] = useState("");
   const [draftKey, setDraftKey] = useState("");
+  const [draftLan, setDraftLan] = useState(false);
+  const [draftHttpKey, setDraftHttpKey] = useState(false);
   const removeConfirm = useTwoClickConfirm();
   // Read/write through the central settings store. The editor keeps a local
   // working copy (`backends`) so edits apply optimistically; the store is the
@@ -88,6 +112,8 @@ export function CustomBackendsSettings({ onChanged }: Props) {
     setDraftUrl("");
     setDraftModel("");
     setDraftKey("");
+    setDraftLan(false);
+    setDraftHttpKey(false);
     setShowKey(false);
     setAdding(false);
   }
@@ -113,6 +139,12 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       id = `${id}-${n}`;
     }
     const key = draftKey.trim();
+    if (key && keyWouldBeExposed(base_url) && !draftHttpKey) {
+      setErr(
+        "This address uses http://, which would send the API key unencrypted. Use https://, or tick “Send key unencrypted”.",
+      );
+      return;
+    }
     const cb: CustomBackend = {
       id,
       name,
@@ -122,9 +154,17 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       // and blanks the on-disk copy. Empty = no key (some local/self-hosted
       // endpoints need none).
       api_key: key.length > 0 ? key : null,
+      ...(draftLan ? { allow_lan: true } : {}),
+      ...(key && draftHttpKey ? { allow_http_key: true } : {}),
     };
     void persist([...backends, cb]);
     resetDraft();
+  }
+
+  function setFlag(id: string, flag: "allow_lan" | "allow_http_key", on: boolean) {
+    void persist(
+      backends.map((b) => (b.id === id ? { ...b, [flag]: on || null } : b)),
+    );
   }
 
   function removeBackend(id: string) {
@@ -198,6 +238,28 @@ export function CustomBackendsSettings({ onChanged }: Props) {
             >
               <code>{b.base_url}/v1/chat/completions</code> · model{" "}
               <code>{b.model}</code>
+            </div>
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+              <label className="agent-settings-hint" title={LAN_HINT}>
+                <input
+                  type="checkbox"
+                  checked={b.allow_lan === true}
+                  onChange={(e) => setFlag(b.id, "allow_lan", e.target.checked)}
+                />{" "}
+                Local network
+              </label>
+              {hasKey && keyWouldBeExposed(b.base_url) && (
+                <label className="agent-settings-hint" title={HTTP_KEY_HINT}>
+                  <input
+                    type="checkbox"
+                    checked={b.allow_http_key === true}
+                    onChange={(e) =>
+                      setFlag(b.id, "allow_http_key", e.target.checked)
+                    }
+                  />{" "}
+                  Send key unencrypted
+                </label>
+              )}
             </div>
           </div>
         );
@@ -278,6 +340,24 @@ export function CustomBackendsSettings({ onChanged }: Props) {
               {showKey ? "Hide" : "Show"}
             </button>
           </div>
+          <label className="agent-settings-hint" title={LAN_HINT}>
+            <input
+              type="checkbox"
+              checked={draftLan}
+              onChange={(e) => setDraftLan(e.target.checked)}
+            />{" "}
+            Local network: the server is on this Mac or my local network
+          </label>
+          {draftKey.trim() && keyWouldBeExposed(draftUrl.trim()) && (
+            <label className="agent-settings-hint" title={HTTP_KEY_HINT}>
+              <input
+                type="checkbox"
+                checked={draftHttpKey}
+                onChange={(e) => setDraftHttpKey(e.target.checked)}
+              />{" "}
+              Send key unencrypted (anyone on the network can read it)
+            </label>
+          )}
           <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
             The base URL must NOT include <code>/v1/chat/completions</code> —
             that's appended automatically.

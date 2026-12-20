@@ -2,26 +2,12 @@ import { test, expect } from "./fixtures/tauri-mock";
 
 // ModelPicker disables its <select> when a model is running. Mark the server
 // as stopped so the picker is interactable and the browser overlay can be opened.
+// The Hugging Face list comes from the app's hf_list_models command.
 test.use({
   tauriHandlers: {
-    server_status: () => ({
-      running: false,
-      ready: false,
-      model: null,
-      backend: null,
-      host: "",
-      port: 0,
-      last_error: null,
-    }),
-  },
-});
-
-test("ModelBrowser renders HuggingFace results after a search query", async ({ page }) => {
-  await page.route("**/huggingface.co/api/models**", async (route) => {
-    await route.fulfill({
-      status: 200,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify([
+    hf_list_models: () => ({
+      total_count: 2,
+      models: [
         {
           id: "mlx-community/llama-3-8b",
           downloads: 1234,
@@ -36,10 +22,21 @@ test("ModelBrowser renders HuggingFace results after a search query", async ({ p
           tags: ["mlx"],
           pipeline_tag: "text-generation",
         },
-      ]),
-    });
-  });
+      ],
+    }),
+    server_status: () => ({
+      running: false,
+      ready: false,
+      model: null,
+      backend: null,
+      host: "",
+      port: 0,
+      last_error: null,
+    }),
+  },
+});
 
+test("ModelBrowser renders HuggingFace results after a search query", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("app-ready")).toBeVisible();
 
@@ -52,7 +49,7 @@ test("ModelBrowser renders HuggingFace results after a search query", async ({ p
 
   await page.getByTestId("model-search").fill("llama");
 
-  // Debounced fetch fires ~250ms later. Cards render with our mock payload.
+  // Debounced request fires ~250ms later. Cards render with our mock payload.
   await expect(page.getByTestId("hf-model-card").first()).toBeVisible({ timeout: 5000 });
   await expect(page.getByTestId("hf-model-card")).toHaveCount(2);
 });

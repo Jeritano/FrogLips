@@ -1,10 +1,10 @@
 /**
  * Unit tests for the loader helpers in hf-library/loader.ts.
  *
- * Covers URL construction, fan-out for multi-task selection, and the
+ * Covers request construction, fan-out for multi-task selection, and the
  * client-side filter helpers (apps / providers / params).
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   loadHuggingFace,
   matchesApps,
@@ -13,34 +13,23 @@ import {
   extractParams,
   type HfModel,
 } from "../hf-library/loader";
+import { hfCalls, setHfAnswers } from "./hf-command-stub";
 
-function stubFetch(returnValue: HfModel[] = []): {
-  calls: string[];
-  fn: ReturnType<typeof vi.fn>;
-} {
-  const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
-    calls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ "x-total-count": "5" }),
-      json: async () => returnValue,
-    } as unknown as Response;
-  });
-  globalThis.fetch = fn as unknown as typeof fetch;
-  return { calls, fn };
+vi.mock("../../lib/tauri-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/tauri-api")>();
+  const hf = await import("./hf-command-stub");
+  return {
+    ...real,
+    api: { ...real.api, hfListModels: hf.hfListModels, hfRepoFiles: hf.hfRepoFiles },
+  };
+});
+
+function stubFetch(returnValue: HfModel[] = []): { calls: string[] } {
+  setHfAnswers({ models: returnValue, total: 5 });
+  return { calls: hfCalls };
 }
 
 describe("loadHuggingFace", () => {
-  let originalFetch: typeof fetch | undefined;
-  beforeEach(() => {
-    originalFetch = globalThis.fetch;
-  });
-  afterEach(() => {
-    if (originalFetch) globalThis.fetch = originalFetch;
-  });
-
   it("emits a single fetch with no params when filters are empty", async () => {
     const { calls } = stubFetch();
     const ctrl = new AbortController();
@@ -93,14 +82,8 @@ describe("loadHuggingFace", () => {
   });
 
   it("propagates abort via AbortSignal", async () => {
-    globalThis.fetch = (async (_u: string, init?: RequestInit) => {
-      // Simulate a hung request that respects the signal.
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () =>
-          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
-        );
-      });
-    }) as unknown as typeof fetch;
+    // A request that never answers; only the abort can settle it.
+    setHfAnswers({ hang: true });
     const ctrl = new AbortController();
     const p = loadHuggingFace({
       query: "",

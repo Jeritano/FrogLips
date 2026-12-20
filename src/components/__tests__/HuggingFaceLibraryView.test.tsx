@@ -2,13 +2,23 @@
  * Tests for the new HuggingFaceLibraryView.
  *
  * We mount the view directly (NOT through ModelBrowser) so we can drive
- * the props in isolation. The HF API is mocked via a fetch stub that
- * returns predictable repos and reports URL params we can assert on.
+ * the props in isolation. The Hugging Face command is stubbed to return
+ * predictable repos and record the requests we can assert on.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { HuggingFaceLibraryView } from "../HuggingFaceLibraryView";
+import { hfCalls, setHfAnswers } from "./hf-command-stub";
+
+vi.mock("../../lib/tauri-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/tauri-api")>();
+  const hf = await import("./hf-command-stub");
+  return {
+    ...real,
+    api: { ...real.api, hfListModels: hf.hfListModels, hfRepoFiles: hf.hfRepoFiles },
+  };
+});
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -58,18 +68,8 @@ const SAMPLE_MODELS = [
 ];
 
 function mockFetch() {
-  const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
-    calls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ "x-total-count": "2898041" }),
-      json: async () => SAMPLE_MODELS,
-    } as unknown as Response;
-  });
-  globalThis.fetch = fn as unknown as typeof fetch;
-  return { fn, calls };
+  setHfAnswers({ models: SAMPLE_MODELS, total: 2898041 });
+  return { calls: hfCalls };
 }
 
 async function flush() {
@@ -102,14 +102,11 @@ function mountView(
 }
 
 describe("HuggingFaceLibraryView", () => {
-  let originalFetch: typeof fetch | undefined;
   beforeEach(() => {
-    originalFetch = globalThis.fetch;
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
   afterEach(() => {
     vi.useRealTimers();
-    if (originalFetch) globalThis.fetch = originalFetch;
   });
 
   it("renders sidebar + toolbar skeleton on first mount, then cards once fetch resolves", async () => {

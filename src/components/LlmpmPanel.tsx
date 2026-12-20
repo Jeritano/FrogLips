@@ -188,18 +188,14 @@ export function LlmpmPanel({
     setSearching(true);
     setSearchErr(null);
     try {
-      const params = new URLSearchParams({
-        limit: "60",
+      const res = await api.hfListModels({
+        limit: 60,
         sort: "downloads",
-        direction: "-1",
-        filter: "gguf",
-        full: "true",
+        filter: ["gguf"],
+        full: true,
+        search: q.trim(),
       });
-      if (q.trim()) params.set("search", q.trim());
-      const res = await fetch(`https://huggingface.co/api/models?${params}`);
-      if (!res.ok) throw new Error(`HF ${res.status}`);
-      const data: HfModel[] = await res.json();
-      setHits(data);
+      setHits(res.models as HfModel[]);
     } catch (err) {
       setSearchErr(
         err instanceof Error ? err.message : "couldn't reach HuggingFace",

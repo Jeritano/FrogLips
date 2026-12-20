@@ -31,8 +31,12 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
-vi.mock("../../lib/tauri-api", () => ({
+vi.mock("../../lib/tauri-api", async () => {
+  const hf = await import("./hf-command-stub");
+  return {
   api: {
+    hfListModels: hf.hfListModels,
+    hfRepoFiles: hf.hfRepoFiles,
     listAllModels: vi.fn(async () => ({
       ollama: [],
       mlx: [],
@@ -48,13 +52,15 @@ vi.mock("../../lib/tauri-api", () => ({
     deleteMlxModel: vi.fn(async () => undefined),
     openExternal: vi.fn(async () => undefined),
   },
-}));
+  };
+});
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { ModelBrowser } from "../ModelBrowser";
+import { hfCalls, setHfAnswers } from "./hf-command-stub";
 
 const SAMPLE_REPO = {
   id: "bartowski/Llama-3.2-3B-Instruct-GGUF",
@@ -79,32 +85,8 @@ const SAMPLE_TREE = [
 ];
 
 function mockFetch() {
-  const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
-    calls.push(url);
-    if (url.includes("/api/models?")) {
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ "x-total-count": "1" }),
-        json: async () => [SAMPLE_REPO],
-      } as unknown as Response;
-    }
-    if (url.includes("/tree/main")) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => SAMPLE_TREE,
-      } as unknown as Response;
-    }
-    return {
-      ok: false,
-      status: 404,
-      json: async () => ({}),
-    } as unknown as Response;
-  });
-  globalThis.fetch = fn as unknown as typeof fetch;
-  return { fn, calls };
+  setHfAnswers({ models: [SAMPLE_REPO], total: 1, files: SAMPLE_TREE });
+  return { calls: hfCalls };
 }
 
 async function flush() {
@@ -116,19 +98,16 @@ async function flush() {
 }
 
 describe("ModelBrowser — HF GGUF tab", () => {
-  let originalFetch: typeof fetch | undefined;
   beforeEach(() => {
-    originalFetch = globalThis.fetch;
     // Browser timer fakes — but use modern fake timers so microtasks still run.
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
   afterEach(() => {
     vi.useRealTimers();
-    if (originalFetch) globalThis.fetch = originalFetch;
   });
 
   it("renders the hf-gguf option and queries HF with filter=gguf when selected", async () => {
-    const { fn: fetchSpy, calls } = mockFetch();
+    const { calls } = mockFetch();
 
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -187,7 +166,7 @@ describe("ModelBrowser — HF GGUF tab", () => {
     for (const u of hfCalls) {
       expect(u).not.toContain("author=mlx-community");
     }
-    expect(fetchSpy).toHaveBeenCalled();
+    expect(calls.length).toBeGreaterThan(0);
 
     await act(async () => {
       root.unmount();
