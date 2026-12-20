@@ -11,6 +11,8 @@ import { lazyDerivedSet } from "../agent-loop/lazy-set";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { TOOL_REGISTRY } from "../agent-loop/tool-registry";
 import type { AgentRunOptions } from "../agent-loop/types";
+import { intersectAllowlists as intersectRunAllowlists } from "../agent-loop/allowlist";
+import { hostsNamedIn as hostsNamedByUser } from "../agent-loop/egress";
 import { FlowBlockedError } from "./review";
 
 type Presets = ReturnType<typeof loadAllPresets>;
@@ -20,19 +22,13 @@ export type Allowlist = readonly string[] | null;
 
 /** Tools both lists permit. `null` is "no restriction"; `[]` is "nothing". */
 export function intersectAllowlists(a: Allowlist, b: Allowlist): Allowlist {
-  if (a == null) return b;
-  if (b == null) return a;
-  const allowed = new Set(b);
-  return a.filter((t) => allowed.has(t));
+  return intersectRunAllowlists(a, b) ?? null;
 }
 
-/** Matches no tool. An empty list would read as "unrestricted" further down. */
-const NO_TOOLS = "__no_tools__";
-
-/** The `toolAllowlist` run option for an allowlist. */
+/** The `toolAllowlist` run option for an allowlist. In run options an empty
+ *  list means no tools at all, the same as here. */
 export function toRunAllowlist(list: Allowlist): string[] | undefined {
-  if (list == null) return undefined;
-  return list.length > 0 ? [...list] : [NO_TOOLS];
+  return list == null ? undefined : [...list];
 }
 
 /** Inverse of {@link toRunAllowlist} for a list already in run options. */
@@ -197,18 +193,10 @@ export function assertAnySiteAllowed(
   }
 }
 
-/** Hosts written as URLs in the card's own prompt. */
+/** Hosts the card's own prompt names, read exactly as the run's site rule
+ *  reads a saved prompt (links and bare host names, outside quoted data). */
 export function hostsNamedIn(text: string): string[] {
-  const hosts = new Set<string>();
-  for (const m of text.matchAll(/https?:\/\/[^\s"'`<>)\]]+/gi)) {
-    try {
-      const url = new URL(m[0].replace(/[.,;:!?]+$/, ""));
-      hosts.add(url.hostname.toLowerCase().replace(/\.$/, ""));
-    } catch {
-      /* not a URL after all */
-    }
-  }
-  return [...hosts];
+  return hostsNamedByUser(text, true);
 }
 
 /**

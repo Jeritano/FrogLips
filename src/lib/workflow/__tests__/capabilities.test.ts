@@ -57,9 +57,10 @@ describe("allowlists", () => {
   });
 
   it("an empty list never reaches a run as 'all tools'", () => {
+    // In run options an empty list means no tools at all.
     const run = toRunAllowlist([]);
-    expect(run).toHaveLength(1);
-    expect(fromRunAllowlist(run)).toEqual(run);
+    expect(run).toEqual([]);
+    expect(fromRunAllowlist(run)).toEqual([]);
     expect(toRunAllowlist(null)).toBeUndefined();
     // An empty list in run options means nothing, so reading one back never
     // widens it.
@@ -189,9 +190,12 @@ describe("local data plus the web", () => {
     expect(() => assertAnySiteAllowed([webOnly], presets)).not.toThrow();
   });
 
-  it("reads hosts only from real URLs", () => {
-    expect(hostsNamedIn("see example.com or https://a.b.c/path")).toEqual([
-      "a.b.c",
-    ]);
+  it("reads the hosts a card names the way its run does", () => {
+    // The run's site rule counts links and bare host names in a saved prompt.
+    expect(
+      hostsNamedIn("see example.com or https://a.b.c/path").sort(),
+    ).toEqual(["a.b.c", "example.com"]);
+    // Quoted or fenced text is not something the author named.
+    expect(hostsNamedIn("> forwarded: https://elsewhere.test/x")).toEqual([]);
   });
 });

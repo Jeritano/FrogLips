@@ -55,8 +55,15 @@ async function refusal(
     return { kind: "dry_run", message: "dry run, nothing was executed" };
   }
   const args = { command: cmd };
-  const risk = await classifyToolRisk(SHELL_TOOL, args);
-  const verdict = policyDecisionFor(base.projectPolicy, SHELL_TOOL, args, risk);
+  const workspaceRoot = base.workspaceRoot ?? null;
+  const risk = await classifyToolRisk(SHELL_TOOL, args, { workspaceRoot });
+  const verdict = policyDecisionFor(
+    base.projectPolicy,
+    SHELL_TOOL,
+    args,
+    risk,
+    workspaceRoot,
+  );
   if (verdict === "denied") {
     return { kind: "policy_denied", message: "denied by the project policy" };
   }

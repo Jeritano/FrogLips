@@ -377,13 +377,17 @@ describe("subagent tool limits", () => {
   });
 
   it("gives the child the tools both permit and the run's other limits", async () => {
-    const parent = narrowParent();
+    const parent: AgentRunOptions = {
+      ...narrowParent(),
+      egressPolicy: { mode: "deny", allowedHosts: [] },
+    };
     await runSubagent({ prompt: "x", preset: "reader" }, parent);
     const child = runAgentLoopMock.mock.calls[0][0] as AgentRunOptions;
     expect(child.toolAllowlist).toEqual(["read_file"]);
     expect(child.disabledTools).toEqual(["run_shell"]);
     expect(child.mcpServerConfigs).toEqual(parent.mcpServerConfigs);
     expect(child.egressState).toBeDefined();
+    expect(child.egressPolicy).toEqual(parent.egressPolicy);
   });
 
   it("a preset that lists no tools keeps the run's own list", async () => {

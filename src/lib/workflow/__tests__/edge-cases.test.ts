@@ -956,12 +956,20 @@ describe("runner — buildCardOptions paths", () => {
       {},
       { model: "m", scheduled: true },
     );
-    // run_shell is approved at the JS layer; the Rust shell-risk
-    // classifier still enforces the destructive-pattern denylist on
-    // the actual exec call.
-    const shellApprove = await gate!("run_shell", { cmd: "ls" }, "destructive");
+    // A routine run_shell call is approved at the JS layer; the Rust
+    // shell-risk classifier still enforces its denylist on the exec call.
+    const shellApprove = await gate!("run_shell", { cmd: "ls" }, "normal");
     expect(shellApprove.approve).toBe(true);
     expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
+    // A call the risk check marks destructive needs a person.
+    const risky = await gate!("run_shell", { cmd: "ls" }, "destructive");
+    expect(risky).toEqual({ approve: false, reason: "unattended_denied" });
+    expect((await gate!("run_shell", {}, "pipe-from-network")).approve).toBe(
+      false,
+    );
+    expect((await gate!("run_code", {}, "privileged")).approve).toBe(true);
+    // MCP tools always classify as destructive; arming approves them.
+    expect((await gate!("mcp__srv__do", {}, "destructive")).approve).toBe(true);
   });
 
   it("unattended approves regardless of allowlist (allowlist enforced elsewhere)", async () => {
@@ -980,7 +988,7 @@ describe("runner — buildCardOptions paths", () => {
     // Under the unified policy `unattended` short-circuits to approve
     // for every tool; the per-card allowlist is enforced by the agent
     // loop BEFORE the confirmation gate is hit (see runner.ts:716).
-    const decision = await gate!("write_file", {}, "destructive");
+    const decision = await gate!("write_file", {}, "normal");
     expect(decision.approve).toBe(true);
     // callerGate is never reached under unattended.
     expect(callerGate).not.toHaveBeenCalled();

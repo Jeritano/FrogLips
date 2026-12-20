@@ -358,7 +358,10 @@ sidebar (the 🧩 Workflows entry).
   `run_shell`, `applescript_run`, MCP tools and the card's verify command —
   relying on the Rust write-layer protected-prefix list and the shell-risk
   classifier as the authoritative gates. Irreversible tools such as
-  `delete_path` stay refused. When the box is NOT ticked, a Flow never stops to
+  `delete_path` stay refused, and so does any call the risk check marks
+  destructive or piped from the network (for example a write to a protected,
+  startup or settings location, or a destructive shell command); MCP tools are
+  not affected by this. When the box is NOT ticked, a Flow never stops to
   ask: tools that need approval are refused, and a card that needs one fails at
   the start with a message saying so. The flag persists with the card.
 - **Approved folder** — turning on auto-approve, setting a schedule or arming a

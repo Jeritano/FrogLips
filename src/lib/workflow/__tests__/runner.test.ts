@@ -237,7 +237,10 @@ describe("runWorkflow — unattended opt-in", () => {
     // Tool NOT in allowlist → still approved. The Rust-side
     // protected-prefix list + shell-risk classifier remain the
     // authoritative gates; the JS layer trusts the unattended opt-in.
-    expect((await gate!("run_shell", {}, "destructive")).approve).toBe(true);
+    expect((await gate!("run_shell", {}, "normal")).approve).toBe(true);
+    // A call the risk check marks destructive (a protected or startup
+    // location, a destructive command) is never approved without a person.
+    expect((await gate!("write_file", {}, "destructive")).approve).toBe(false);
   });
 
   it("auto-approves on a MANUAL run too — unattended is unconditional", async () => {

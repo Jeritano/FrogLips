@@ -8,6 +8,7 @@ import type {
 import type { AgentRunOptions } from "../agent-loop";
 import { runAgentLoop } from "../agent-loop";
 import { IRREVERSIBLE_TOOLS } from "../agent-loop/dispatch";
+import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 import { loadAllPresets } from "../agent-presets";
 import { logDiag } from "../diagnostics";
@@ -322,9 +323,25 @@ const denyAll: AgentRunOptions["requestConfirmation"] = async () => ({
  * would otherwise approve one on the fall-through `requestConfirmation` path.
  * (Normally unreachable — these tools are not selectable in the CardForm
  * picker — but a hand-edited `graph_json` could list one. Defense in depth.)
+ * Destructive and piped-from-network calls are refused for the same reason.
  */
-const approveAll: AgentRunOptions["requestConfirmation"] = async (toolName) => {
+const approveAll: AgentRunOptions["requestConfirmation"] = async (
+  toolName,
+  _args,
+  risk = "normal",
+) => {
   if (IRREVERSIBLE_TOOLS.has(toolName)) {
+    return { approve: false, reason: "unattended_denied" };
+  }
+  // A call the risk check marks destructive (protected, startup or settings
+  // locations, moves of folders that hold them, destructive commands or
+  // scripts) or piped from the network needs a person. MCP tools are always
+  // marked destructive because they describe themselves; arming the card and
+  // its site choice are what approve them.
+  if (
+    (risk === "destructive" || risk === "pipe-from-network") &&
+    !isMcpToolName(toolName)
+  ) {
     return { approve: false, reason: "unattended_denied" };
   }
   return { approve: true };
@@ -434,10 +451,10 @@ function buildCardOptions(
 
   // Approval gate. Per the workflow UX contract, the per-card `unattended`
   // checkbox in the CardForm is the SOLE approval surface. When checked, the
-  // card runs every tool call it issues without prompting — no risk-class
-  // carve-outs, no never-auto deny list, no MCP exclusion. The user opted in
-  // explicitly at edit time on their own machine; the workflow does not
-  // second-guess that decision at run time.
+  // card runs the tool calls it issues without prompting, except irreversible
+  // tools and calls the risk check marks destructive or piped from the network
+  // (see approveAll). The user opted in explicitly at edit time on their own
+  // machine.
   //
   // When unchecked, the card uses the caller-supplied gate (default deny-all),
   // so a card without the checkbox NEVER auto-runs a dangerous tool.

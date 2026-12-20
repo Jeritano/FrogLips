@@ -508,8 +508,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
   to: if `card.unattended === true` the card approves its own tool calls,
-  except `IRREVERSIBLE_TOOLS` (relying on the Rust write-layer + shell-risk
-  classifier as the authoritative gates); otherwise every call that needs
+  except `IRREVERSIBLE_TOOLS` and calls whose risk class is `destructive` or
+  `pipe-from-network` (MCP tools excepted: they always classify as
+  destructive, and arming plus the site choice approve them), relying on the
+  Rust write-layer + shell-risk classifier as the authoritative gates;
+  otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
   same rule. A card's `verifyCmd` must be one line of visible text (no line
   breaks, control, format, private-use, unassigned, default-ignorable or
