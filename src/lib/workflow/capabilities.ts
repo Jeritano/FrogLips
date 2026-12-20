@@ -36,7 +36,7 @@ export function toRunAllowlist(list: Allowlist): string[] | undefined {
 
 /** Inverse of {@link toRunAllowlist} for a list already in run options. */
 export function fromRunAllowlist(list: string[] | null | undefined): Allowlist {
-  return list == null || list.length === 0 ? null : list;
+  return list ?? null;
 }
 
 /** A role's own tools. A role that lists none grants every tool. */
@@ -75,6 +75,8 @@ const WEB_CATEGORIES = new Set(["Web", "Browser"]);
 
 const LOCAL_READ_TOOLS = lazyDerivedSet(() => [
   ...CODE_EXEC_TOOLS,
+  // Earlier runs of this flow may have recorded file contents.
+  "workflow_get_prior_run",
   "find_definition",
   "find_references",
   "screenshot",
@@ -85,15 +87,22 @@ const LOCAL_READ_TOOLS = lazyDerivedSet(() => [
     (d) => LOCAL_CATEGORIES.has(d.category) && d.sideEffect === "read",
   ).map((d) => d.name),
 ]);
-const WEB_TOOLS = lazyDerivedSet(() => [
-  ...CODE_EXEC_TOOLS,
-  ...TOOL_REGISTRY.filter((d) => WEB_CATEGORIES.has(d.category)).map(
+/** Tools that send a request to a site. The flow's site limit applies to them. */
+const WEB_REQUEST_TOOLS = lazyDerivedSet(() =>
+  TOOL_REGISTRY.filter((d) => WEB_CATEGORIES.has(d.category)).map(
     (d) => d.name,
   ),
-]);
+);
 
-function grants(list: Allowlist, set: ReadonlySet<string>): boolean {
-  return list == null || list.some((t) => set.has(t) || isMcpToolName(t));
+/** Any granted tool in `set`; MCP tools count for every set unless excluded. */
+function grants(
+  list: Allowlist,
+  set: ReadonlySet<string>,
+  mcp = true,
+): boolean {
+  return (
+    list == null || list.some((t) => set.has(t) || (mcp && isMcpToolName(t)))
+  );
 }
 
 export function canReadLocalData(
@@ -106,8 +115,33 @@ export function canReadLocalData(
   );
 }
 
+/**
+ * True when commands it runs or MCP servers it calls can reach the network on
+ * their own. The site limit does not cover them.
+ */
+export function reachesNetworkDirectly(
+  card: WorkflowCard,
+  presets: Presets,
+): boolean {
+  return (
+    cardVerifyCommand(card) != null ||
+    grants(cardAllowlist(card, presets), CODE_EXEC_TOOLS)
+  );
+}
+
+/** True when the card has web tools, the ones the site limit governs. */
+export function sendsWebRequests(
+  card: WorkflowCard,
+  presets: Presets,
+): boolean {
+  return grants(cardAllowlist(card, presets), WEB_REQUEST_TOOLS, false);
+}
+
+/** True when the card can send anything off this Mac, its own command included. */
 export function canReachWeb(card: WorkflowCard, presets: Presets): boolean {
-  return grants(cardAllowlist(card, presets), WEB_TOOLS);
+  return (
+    sendsWebRequests(card, presets) || reachesNetworkDirectly(card, presets)
+  );
 }
 
 /**
@@ -140,22 +174,16 @@ export function hostsNamedIn(text: string): string[] {
 }
 
 /**
- * Egress rule for a card's run. Nobody answers prompts during a flow, so a card
- * that can read local data and reach the web is held to the hosts its prompt
- * names unless the user allowed the combination.
+ * Egress rule for a card's run. Nobody answers prompts during a flow, so once
+ * the run holds local or untrusted content its requests stay with the hosts
+ * the prompt names, unless the user allowed any site for this card.
  */
 export function cardEgressPolicy(
   card: WorkflowCard,
-  presets: Presets,
-  upstream: readonly WorkflowCard[] = [],
 ): NonNullable<AgentRunOptions["egressPolicy"]> {
-  if (
-    card.egressAck === true ||
-    !readsAndReachesWeb(card, presets, upstream)
-  ) {
-    return { mode: "allow" };
-  }
-  return { mode: "deny", allowedHosts: hostsNamedIn(card.prompt) };
+  return card.egressAck === true
+    ? { mode: "allow" }
+    : { mode: "deny", allowedHosts: hostsNamedIn(card.prompt) };
 }
 
 /** Tools (and the card's own command) that need approval before they run. */

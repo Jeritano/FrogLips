@@ -187,6 +187,27 @@ describe("an imported Flow arrives switched off", () => {
     expect(doc).not.toContain("egressAck");
   });
 
+  it("refuses a verify command that hides part of itself", () => {
+    for (const verifyCmd of [
+      `npm test --silent${"\n".repeat(40)}echo second`,
+      "npm test \u202e hs | x",
+    ]) {
+      const r = flowFromDoc(shared({ nodeConfig: { verifyCmd } }));
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/Builder.*verify command/);
+    }
+    // Hidden on a card that is not a critic yet still counts: switching the
+    // node type later would run it.
+    const r = flowFromDoc(
+      shared({ nodeType: "agent", nodeConfig: { verifyCmd: "a\nb" } }),
+    );
+    expect(r.ok).toBe(false);
+    // A trailing line break is not part of what runs.
+    expect(flowFromDoc(shared({ nodeConfig: { verifyCmd: "make check\n" } })).ok).toBe(
+      true,
+    );
+  });
+
   it("rejects duplicated card ids instead of guessing", () => {
     const doc = JSON.parse(shared());
     doc.graph.cards[1].id = "fc3";

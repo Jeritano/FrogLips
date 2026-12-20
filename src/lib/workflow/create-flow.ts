@@ -37,6 +37,7 @@ import type {
   WorkflowNodeConfig,
   WorkflowNodeType,
 } from "../../types";
+import { verifyCommandProblem } from "./command-text";
 import { NODE_META } from "./node-handlers/metadata";
 
 export const MAX_FLOW_STEPS = 12;
@@ -400,6 +401,14 @@ export function buildAdvancedFlow(
         typeof step.verifyCmd === "string" && step.verifyCmd.trim()
           ? clamp(step.verifyCmd.trim(), MAX_VERIFY_CMD)
           : null;
+      const hidden = verifyCommandProblem(verifyCmd);
+      if (hidden) {
+        return {
+          ok: false,
+          kind: "bad_verify_cmd",
+          message: `step ${index}: ${hidden}`,
+        };
+      }
 
       // tools: an explicit list INTERSECTED with the advanced allowlist.
       // Anything outside (incl. every forbidden tool) is silently dropped. When

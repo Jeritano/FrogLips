@@ -380,7 +380,6 @@ function buildCardOptions(
   signal: AbortSignal,
   presets: ReturnType<typeof loadAllPresets>,
   env: RunEnvironment,
-  upstream: readonly WorkflowCard[],
 ): AgentRunOptions {
   const preset = presets.find((p) => p.id === card.preset);
   if (card.preset && !preset) {
@@ -457,7 +456,10 @@ function buildCardOptions(
     projectPolicy: env.projectPolicy,
     disabledTools: env.disabledTools,
     mcpServerConfigs: env.mcpServerConfigs,
-    egressPolicy: cardEgressPolicy(card, presets, upstream),
+    egressPolicy: cardEgressPolicy(card),
+    // The flow holds this folder for the whole run; a card never follows a
+    // folder change.
+    workspacePinned: true,
     backend,
     serverStatus: opts.serverStatus ?? null,
     // Per-card systemPrompt wins over the preset's systemPromptOverride.
@@ -705,7 +707,6 @@ async function runCards(
           signal,
           presets,
           env,
-          cards.slice(0, ci),
         );
         // Phase 1.6: per-card retry. `card.retry.max` extra attempts on
         // a thrown error; on each attempt the abort signal is re-checked

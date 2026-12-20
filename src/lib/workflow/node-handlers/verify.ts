@@ -1,8 +1,9 @@
 /* ── Verify command ──────────────────────────────────────────────────────────
  *
- * A card's own shell command. It gets the same treatment as a `run_shell` tool
- * call: tool settings, risk class, project policy, approval, then an audit row
- * for every outcome, refusals included.
+ * A card's own shell command. It must be one line of visible text, then gets
+ * the same treatment as a `run_shell` tool call: tool settings, risk class,
+ * project policy, approval, then an audit row for every outcome, refusals
+ * included.
  */
 
 import type { AuditApproval, AuditOutcome } from "../../../types";
@@ -13,6 +14,7 @@ import {
 } from "../../agent-loop/dispatch";
 import { policyDecisionFor } from "../../agent-loop/runner";
 import { api } from "../../tauri-api";
+import { verifyCommandProblem } from "../command-text";
 import { errMsg } from "./shared";
 import type { NodeRunContext } from "./types";
 
@@ -35,6 +37,9 @@ async function refusal(
   cmd: string,
 ): Promise<{ kind: string; message: string } | null> {
   const { base } = ctx;
+  // Only text the user could read in full when approving it may run.
+  const hidden = verifyCommandProblem(cmd);
+  if (hidden) return { kind: "hidden_characters", message: hidden };
   if (base.disabledTools?.includes(SHELL_TOOL)) {
     return {
       kind: "tool_disabled",

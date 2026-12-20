@@ -3436,9 +3436,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async (args) => {
-        const { getEntry } = await import("../workflow/scratchpad");
-        const r = getEntry(String(args.key ?? ""));
-        return JSON.stringify(r);
+        const { readEntryForModel } = await import("../workflow/scratchpad");
+        return JSON.stringify(readEntryForModel(String(args.key ?? "")));
       },
     },
   },
@@ -3466,9 +3465,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async () => {
-        const { listKeys } = await import("../workflow/scratchpad");
-        const r = listKeys();
-        return JSON.stringify(r);
+        const { listKeysForModel } = await import("../workflow/scratchpad");
+        return JSON.stringify(listKeysForModel());
       },
     },
   },
@@ -3527,7 +3525,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           // The workflow_id must be the *current* run's workflow_id — we
           // read it from the active scratchpad so a card can't accidentally
           // peek into a different workflow's history.
-          const { snapshot } = await import("../workflow/scratchpad");
+          const { snapshot, fenceStoredText } = await import(
+            "../workflow/scratchpad"
+          );
           const snap = snapshot();
           if (!snap) {
             return JSON.stringify({ ok: false, kind: "not_in_workflow" });
@@ -3555,7 +3555,10 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
                   ok: true,
                   run_id: r.id,
                   created_at: r.created_at,
-                  output: hit.output ?? "",
+                  output: fenceStoredText(
+                    hit.output ?? "",
+                    "workflow-prior-run",
+                  ),
                 });
               }
             } catch {

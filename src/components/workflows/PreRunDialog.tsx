@@ -1,14 +1,10 @@
 import { useState } from "react";
 import type { WorkflowCard } from "../../types";
 import { workspaceLabel } from "../../lib/workflow/review";
+import type { RunQuestions } from "../../lib/workflow/pre-run";
 import { ConfirmDialog } from "../ConfirmDialog";
 
-export interface PreRunCheck {
-  /** Cards that act without asking and are not approved for this folder. */
-  folder: WorkflowCard[];
-  /** Cards that see local data and reach the web, not decided yet. */
-  web: WorkflowCard[];
-  root: string | null;
+export interface PreRunCheck extends RunQuestions {
   /** Record the answers and start. `anySite` is the user's choice for `web`. */
   approve: (anySite: boolean) => void;
 }
@@ -27,6 +23,8 @@ export function PreRunDialog({
   onCancel: () => void;
 }) {
   const [anySite, setAnySite] = useState(false);
+  const local = check.web.filter((w) => w.local).map((w) => w.card);
+  const webOnly = check.web.filter((w) => !w.local).map((w) => w.card);
   const elsewhere = [
     ...new Set(
       check.folder.flatMap((c) =>
@@ -66,8 +64,15 @@ export function PreRunDialog({
         )}
         {check.web.length > 0 && (
           <div>
-            {names(check.web)} can see data from this Mac and can also reach the
-            web, so that data could be sent out.
+            {local.length > 0 && (
+              <div>
+                {names(local)} can see data from this Mac and can also reach the
+                web, so that data could be sent out.
+              </div>
+            )}
+            {webOnly.length > 0 && (
+              <div>{names(webOnly)} can reach the web.</div>
+            )}
             <label
               style={{ display: "flex", gap: 8, marginTop: 6 }}
               className="wf-field-check"
@@ -79,8 +84,9 @@ export function PreRunDialog({
                 onChange={(e) => setAnySite(e.target.checked)}
               />
               <span>
-                Let it send requests to any site. Unticked: only sites named in
-                its instructions.
+                Let them send requests to any site. Unticked: once a card has
+                read local data, a web page or another card&apos;s text, it only
+                contacts sites named in its instructions.
               </span>
             </label>
           </div>

@@ -6,6 +6,7 @@
  */
 
 import type { WorkflowNodeConfig } from "../../../types";
+import { cardVerifyCommand } from "../capabilities";
 import { NODE_META } from "./metadata";
 import {
   coerceBackend,
@@ -65,10 +66,10 @@ export async function runCritic(ctx: NodeRunContext): Promise<string> {
     // EXCEPT the terminal iteration: the loop exits straight after scoring it,
     // so a verify (a real build/test run) on the last pass only feeds a score
     // that's immediately discarded. Skip it — the draft is already final.
+    // The command as the Arm banner showed it.
+    const verifyCmd = cardVerifyCommand(ctx.card);
     const verify =
-      cfg.verifyCmd && !isLastIter
-        ? await runVerifyCommand(ctx, cfg.verifyCmd)
-        : null;
+      verifyCmd && !isLastIter ? await runVerifyCommand(ctx, verifyCmd) : null;
     if (ctx.signal.aborted) break;
     const criticInstr =
       (cfg.criticPrompt ??

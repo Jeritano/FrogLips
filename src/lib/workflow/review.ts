@@ -96,6 +96,13 @@ export function workspaceLabel(root: string | null | undefined): string {
   return root ? root : "your home folder (no workspace chosen)";
 }
 
+/** The folder line for a live status; an unavailable folder is never "home". */
+export function workspaceStatusLabel(status: WorkspaceStatus): string {
+  return status.unavailable
+    ? `${status.unavailable} (not available)`
+    : workspaceLabel(status.workspace_root);
+}
+
 /** Record that the user approved `card` for the workspace now in force. */
 export function approveForWorkspace(
   card: WorkflowCard,

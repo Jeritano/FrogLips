@@ -11,7 +11,11 @@ import { WORKFLOW_CARD_COLORS, WORKFLOW_NODE_TYPES } from "../../types";
 import { loadAllPresets } from "../../lib/agent-presets";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { generateAgentName } from "../../lib/agent-name";
-import { api } from "../../lib/tauri-api";
+import { api, type WorkspaceStatus } from "../../lib/tauri-api";
+import {
+  verifyCommandProblem,
+  visibleCommandText,
+} from "../../lib/workflow/command-text";
 import { approvedHere, CardApprovals, ReviewBanner } from "./CardSafety";
 import {
   applyMasterToggle,
@@ -37,8 +41,8 @@ interface Props {
   card: WorkflowCard;
   /** Cards that run before this one. Their output can carry local data here. */
   upstream?: readonly WorkflowCard[];
-  /** The live agent workspace: null = none chosen, undefined = not known yet. */
-  workspaceRoot?: string | null;
+  /** The live agent workspace; undefined = not known yet. */
+  workspace?: WorkspaceStatus;
   origin: FormOrigin | null;
   /**
    * True when the form is creating a brand-new card. On save the card
@@ -476,7 +480,7 @@ function decodeSchedule(schedule: string | null): {
 export function CardForm({
   card,
   upstream = NO_CARDS,
-  workspaceRoot,
+  workspace,
   origin,
   isNew,
   onSave,
@@ -559,6 +563,12 @@ export function CardForm({
   }, []);
 
   const schedErr = scheduleError(draft.schedule ?? "");
+  // Only a critic runs its verify command; it must be one line of visible text.
+  const cmdErr =
+    draft.nodeType === "critic"
+      ? verifyCommandProblem(draft.nodeConfig?.verifyCmd?.trim())
+      : null;
+  const saveErr = schedErr ?? cmdErr;
   // Soft, non-blocking notice for a past one-shot `at` datetime — surfaced as a
   // hint, not the `wf-field-error` (which gates Save). A past one-shot just
   // fires once on the next scheduler tick.
@@ -603,14 +613,14 @@ export function CardForm({
       setDraft((d) => {
         if ((d.schedule ?? null) === s) return d;
         const next = { ...d, schedule: s };
-        return s ? approvedHere(next, workspaceRoot) : next;
+        return s ? approvedHere(next, workspace) : next;
       }),
-    [workspaceRoot],
+    [workspace],
   );
   const setUnattended = (on: boolean) =>
     setDraft((d) => {
       const next = { ...d, unattended: on };
-      return on ? approvedHere(next, workspaceRoot) : next;
+      return on ? approvedHere(next, workspace) : next;
     });
   const patchDraft = (patch: Partial<WorkflowCard>) =>
     setDraft((d) => ({ ...d, ...patch }));
@@ -641,7 +651,7 @@ export function CardForm({
   }
 
   function handleSave() {
-    if (schedErr != null) return;
+    if (saveErr != null) return;
     // New card materializes on the canvas: fade out in place so the motion
     // never implies the card went back into the deck.
     exit(() => onSave(draft), isNew ? "fade" : "fly");
@@ -704,7 +714,7 @@ export function CardForm({
                 card={draft}
                 presets={presets}
                 upstream={upstream}
-                workspaceRoot={workspaceRoot}
+                workspace={workspace}
                 onChange={patchDraft}
               />
             )}
@@ -954,7 +964,7 @@ export function CardForm({
                 card={draft}
                 presets={presets}
                 upstream={upstream}
-                workspaceRoot={workspaceRoot}
+                workspace={workspace}
                 onChange={patchDraft}
               />
             )}
@@ -1291,8 +1301,8 @@ export function CardForm({
               type="button"
               className="wf-btn wf-btn-primary"
               onClick={handleSave}
-              disabled={schedErr != null}
-              title={schedErr ?? "Save card"}
+              disabled={saveErr != null}
+              title={saveErr ?? "Save card"}
             >
               Save
             </button>
@@ -1704,6 +1714,18 @@ const SchedulePicker = memo(function SchedulePicker({
   );
 });
 
+/** Why the verify command cannot be saved, with every hidden character shown. */
+function VerifyCommandError({ command }: { command?: string | null }) {
+  const trimmed = command?.trim();
+  const problem = verifyCommandProblem(trimmed);
+  if (!trimmed || !problem) return null;
+  return (
+    <p className="wf-field-error" data-testid="wf-verify-cmd-error">
+      {problem} As written: <code>{visibleCommandText(trimmed)}</code>
+    </p>
+  );
+}
+
 /* ── Orchestration node config editor ────────────────────────────────────
  * Shown only for non-"agent" node types. Renders the subset of
  * WorkflowNodeConfig fields relevant to the active node type. Each control
@@ -1867,6 +1889,7 @@ function NodeConfigEditor({
               onChange={(e) => patch({ verifyCmd: e.target.value || null })}
             />
           </label>
+          <VerifyCommandError command={config.verifyCmd} />
           <small
             className="wf-field-hint"
             style={{ color: "var(--danger, #d33)" }}

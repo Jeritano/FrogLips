@@ -514,6 +514,42 @@ describe("Critic node — the verify command is gated like run_shell", () => {
     expect(shellCalls).toHaveLength(0);
   });
 
+  it("never runs a command with hidden lines or characters, even when approved", async () => {
+    const { api } = await import("../../tauri-api");
+    const audit = vi.spyOn(api, "agentAuditRecord");
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    for (const verifyCmd of [
+      `npm test --silent${"\n".repeat(40)}echo second`,
+      "npm test \u202e tail",
+    ]) {
+      await runWorkflowNode(
+        ctx({ ...critic, nodeConfig: { verifyCmd, maxIters: 2 } }, approving()),
+      );
+    }
+    expect(shellCalls).toHaveLength(0);
+    expect(firstCritique()).toContain("did not run");
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tool_name: "run_shell",
+        outcome: "denied",
+        error_kind: "hidden_characters",
+      }),
+    );
+  });
+
+  it("runs exactly the command the banner shows", async () => {
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(
+      ctx(
+        { ...critic, nodeConfig: { verifyCmd: "  npm test\n", maxIters: 2 } },
+        approving(),
+      ),
+    );
+    expect(shellCalls.map((c) => c.command)).toEqual(["npm test"]);
+  });
+
   it("runs and is audited once approved", async () => {
     const { api } = await import("../../tauri-api");
     const audit = vi.spyOn(api, "agentAuditRecord");

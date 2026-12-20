@@ -10,6 +10,8 @@ import {
   Minimize2,
 } from "lucide-react";
 import type { CardRunState } from "./AgentCardNode";
+import type { WorkspaceStatus } from "../../lib/tauri-api";
+import { workspaceUnavailableReason } from "../../lib/run-lease";
 import type { WorkflowNodeType } from "../../types";
 
 export interface CardRunInfo {
@@ -43,12 +45,12 @@ interface Props {
    */
   onStopCard: (id: string) => void;
   /**
-   * Active agent write-workspace (`api.agentGetWorkspace()` result). `null`
-   * means no project folder is set, so file-writing cards fall back to the
-   * home dir — we surface that as a warning chip so "where do files go?" is
-   * never a mystery during a run. `undefined` = not yet loaded (render nothing).
+   * Active agent workspace. No folder chosen means file-writing cards fall
+   * back to the home folder, and a chosen folder that is not available stops
+   * every run; both show as a warning chip. `undefined` = not yet loaded
+   * (render nothing).
    */
-  workspace?: string | null;
+  workspace?: WorkspaceStatus;
 }
 
 const STATE_ICON: Record<CardRunState, ReactNode> = {
@@ -373,14 +375,26 @@ export function RunPanel({
           Surface the destination so it's never a mystery. `undefined` = the
           workspace fetch hasn't resolved yet, so render nothing. */}
       {workspace !== undefined &&
-        (workspace ? (
+        (workspace.unavailable ? (
+          <div
+            className="wf-run-workspace wf-run-workspace-warn"
+            data-testid="wf-run-workspace-unavailable"
+            role="status"
+            title={workspaceUnavailableReason(workspace) ?? undefined}
+          >
+            ⚠ The workspace folder {workspace.unavailable} is not available —
+            flows do not run until it is back
+          </div>
+        ) : workspace.workspace_root ? (
           <div
             className="wf-run-workspace"
             data-testid="wf-run-workspace"
-            title={`Files write to: ${workspace}`}
+            title={`Files write to: ${workspace.workspace_root}`}
           >
             <span className="wf-run-workspace-label">Files write to:</span>
-            <span className="wf-run-workspace-path">{workspace}</span>
+            <span className="wf-run-workspace-path">
+              {workspace.workspace_root}
+            </span>
           </div>
         ) : (
           <div

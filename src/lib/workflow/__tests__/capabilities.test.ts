@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowCard } from "../../../types";
 import {
+  canReachWeb,
+  canReadLocalData,
   cardEgressPolicy,
   cardModels,
   cardVerifyCommand,
@@ -8,8 +10,10 @@ import {
   fromRunAllowlist,
   hostsNamedIn,
   intersectAllowlists,
+  reachesNetworkDirectly,
   readsAndReachesWeb,
   routeGrants,
+  sendsWebRequests,
   toRunAllowlist,
 } from "../capabilities";
 
@@ -53,6 +57,10 @@ describe("allowlists", () => {
     expect(run).toHaveLength(1);
     expect(fromRunAllowlist(run)).toEqual(run);
     expect(toRunAllowlist(null)).toBeUndefined();
+    // An empty list in run options means nothing, so reading one back never
+    // widens it.
+    expect(fromRunAllowlist([])).toEqual([]);
+    expect(fromRunAllowlist(undefined)).toBeNull();
   });
 });
 
@@ -110,14 +118,44 @@ describe("local data plus the web", () => {
       preset: "wide",
       prompt: "Read https://api.example.com/v1/x then http://docs.example.org.",
     });
-    expect(cardEgressPolicy(c, presets)).toEqual({
+    expect(cardEgressPolicy(c)).toEqual({
       mode: "deny",
       allowedHosts: ["api.example.com", "docs.example.org"],
     });
-    expect(cardEgressPolicy({ ...c, egressAck: true }, presets)).toEqual({
+    expect(cardEgressPolicy({ ...c, egressAck: true })).toEqual({
       mode: "allow",
     });
-    expect(cardEgressPolicy(card(), presets)).toEqual({ mode: "allow" });
+    // Every card gets the rule; the agent loop applies it once the run holds
+    // local or untrusted content. Only the user's tick turns it off.
+    expect(cardEgressPolicy(card({ preset: "web" }))).toEqual({
+      mode: "deny",
+      allowedHosts: [],
+    });
+    expect(cardEgressPolicy(card({ preset: "web", egressAck: false }))).toEqual({
+      mode: "deny",
+      allowedHosts: [],
+    });
+  });
+
+  it("counts a verify command and earlier runs' output", () => {
+    const critic = card({
+      tools: ["read_file"],
+      nodeType: "critic",
+      nodeConfig: { verifyCmd: "npm test" },
+    });
+    expect(canReachWeb(critic, presets)).toBe(true);
+    expect(reachesNetworkDirectly(critic, presets)).toBe(true);
+    expect(sendsWebRequests(critic, presets)).toBe(false);
+    expect(canReachWeb(card(), presets)).toBe(false);
+
+    const prior = card({ tools: ["workflow_get_prior_run"] });
+    expect(canReadLocalData(prior, presets)).toBe(true);
+    expect(
+      readsAndReachesWeb(card({ preset: "web" }), presets, [prior]),
+    ).toBe(true);
+    expect(canReadLocalData(card({ tools: ["workflow_keys"] }), presets)).toBe(
+      false,
+    );
   });
 
   it("reads hosts only from real URLs", () => {

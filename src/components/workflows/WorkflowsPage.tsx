@@ -7,6 +7,7 @@ import { api } from "../../lib/tauri-api";
 import type {
   WorkflowRunRecord,
   WorkflowRunResultRecord,
+  WorkspaceStatus,
 } from "../../lib/tauri-api";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { validateGraph } from "../../lib/workflow";
@@ -39,16 +40,17 @@ import { healStaleTemplateClones } from "../../lib/workflow/heal-templates";
 import { flowToDoc, flowFromDoc } from "../../lib/workflow/export";
 import { preloadCardModels } from "../../lib/workflow/model-preload";
 import {
-  approveForWorkspace,
   assertCardsReviewed,
   assertMayStart,
   cardsBefore,
   cardsForRun,
-  cardsNeedingWorkspace,
   type RunScope,
 } from "../../lib/workflow/review";
-import { useWorkspaceRoot } from "../../hooks/useWorkspaceRoot";
-import { readsAndReachesWeb } from "../../lib/workflow/capabilities";
+import { useWorkspaceStatus } from "../../hooks/useWorkspaceRoot";
+import {
+  applyRunAnswers,
+  questionsBeforeRun,
+} from "../../lib/workflow/pre-run";
 import { PreRunDialog, type PreRunCheck } from "./PreRunDialog";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { CardForm, type FormOrigin } from "./CardForm";
@@ -140,8 +142,8 @@ export function WorkflowsPage({ status }: Props) {
   const getSettings = useSettingsGetter();
   // Active agent write-workspace, surfaced in the RunPanel so the user always
   // knows where a flow's file-writing cards land. `undefined` = not yet loaded
-  // (render nothing); `null` = unset (warn: files scatter under ~).
-  const workspace = useWorkspaceRoot();
+  // (render nothing).
+  const workspace = useWorkspaceStatus();
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshList = useCallback(async () => {
@@ -709,28 +711,21 @@ export function WorkflowsPage({ status }: Props) {
       try {
         const scoped = cardsForRun(graph, scope);
         assertCardsReviewed(scoped);
-        const { workspace_root: root } = await api.agentWorkspaceStatus();
-        const folder = cardsNeedingWorkspace(scoped, root);
-        const presets = loadAllPresets();
-        const web = scoped.filter(
-          (c, i) =>
-            c.egressAck === undefined &&
-            readsAndReachesWeb(c, presets, scoped.slice(0, i)),
+        // A folder that is not there stops here, before anything is asked.
+        const questions = questionsBeforeRun(
+          scoped,
+          await api.agentWorkspaceStatus(),
+          loadAllPresets(),
         );
-        if (folder.length === 0 && web.length === 0) {
+        if (questions.folder.length === 0 && questions.web.length === 0) {
           launch(graph, scope);
           return;
         }
         setPreRun({
-          folder,
-          web,
-          root,
+          ...questions,
           approve: (anySite) => {
             setPreRun(null);
-            const approved = cards.map((c) => {
-              const here = folder.includes(c) ? approveForWorkspace(c, root) : c;
-              return web.includes(c) ? { ...here, egressAck: anySite } : here;
-            });
+            const approved = applyRunAnswers(cards, questions, anySite);
             setCards(approved);
             launch({ cards: approved, edges }, scope);
           },
@@ -1195,7 +1190,7 @@ export function WorkflowsPage({ status }: Props) {
         <CardForm
           card={formCard}
           upstream={formUpstream}
-          workspaceRoot={workspace}
+          workspace={workspace}
           origin={formOrigin}
           isNew={formIsNew}
           onSave={saveCard}
@@ -1248,7 +1243,7 @@ interface RunSurfaceProps {
   /** Lets the canvas hand its imperative node-focuser up to the page. */
   onRegisterFocus: (fn: ((id: string) => void) | null) => void;
   /** Active agent write-workspace for the RunPanel's "where do files go" chip. */
-  workspace?: string | null;
+  workspace?: WorkspaceStatus;
 }
 
 /**

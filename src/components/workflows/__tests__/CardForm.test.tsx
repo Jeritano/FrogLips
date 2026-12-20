@@ -35,6 +35,11 @@ vi.mock("../../../lib/tauri-api", () => ({
 
 import { CardForm } from "../CardForm";
 
+const ws = (root: string | null, unavailable: string | null = null) => ({
+  workspace_root: root,
+  unavailable,
+});
+
 function baseCard(over: Partial<WorkflowCard> = {}): WorkflowCard {
   return {
     id: "c1",
@@ -361,7 +366,7 @@ describe("CardForm — needsReview Arm control", () => {
         nodeType: "critic",
         nodeConfig: { verifyCmd: cmd, criticModel: "judge", criticBackend: "ollama" },
       }),
-      { workspaceRoot: "/proj" },
+      { workspace: ws("/proj") },
     );
     const text = h.container.querySelector(".wf-review-banner")!.textContent!;
     expect(text).toContain("imported");
@@ -380,7 +385,7 @@ describe("CardForm — needsReview Arm control", () => {
   it("arming records the folder and the web choice", async () => {
     const h = await mount(
       baseCard({ needsReview: true, preset: "general", tools: [] }),
-      { workspaceRoot: "/proj" },
+      { workspace: ws("/proj") },
     );
     const ack = h.container.querySelector<HTMLInputElement>(
       "[data-testid=wf-egress-ack]",
@@ -396,7 +401,7 @@ describe("CardForm — needsReview Arm control", () => {
 
   it("turning on auto-approve approves the open folder; another folder asks again", async () => {
     const h = await mount(baseCard({ tools: ["read_file"] }), {
-      workspaceRoot: "/proj",
+      workspace: ws("/proj"),
     });
     const auto = Array.from(
       h.container.querySelectorAll<HTMLInputElement>("input[type=checkbox]"),
@@ -411,7 +416,7 @@ describe("CardForm — needsReview Arm control", () => {
 
     const h2 = await mount(
       baseCard({ tools: ["read_file"], unattended: true, armedWorkspace: "/old" }),
-      { workspaceRoot: "/proj" },
+      { workspace: ws("/proj") },
     );
     expect(h2.container.textContent).toContain("approved for /old");
     await click(
@@ -423,16 +428,141 @@ describe("CardForm — needsReview Arm control", () => {
     await h2.cleanup();
   });
 
+  it("shows a padded verify command in full and refuses to treat it as approvable", async () => {
+    const cmd = `npm test --silent${"\n".repeat(40)}echo second`;
+    const h = await mount(
+      baseCard({
+        needsReview: true,
+        origin: "imported",
+        tools: ["read_file"],
+        nodeType: "critic",
+        nodeConfig: { verifyCmd: cmd },
+      }),
+      { workspace: ws("/proj") },
+    );
+    const pre = h.container.querySelector<HTMLElement>(
+      "[data-testid=wf-review-verify]",
+    )!;
+    expect(pre.style.maxHeight).toBe("");
+    expect(pre.style.overflow).toBe("");
+    expect(pre.textContent).toContain("echo second");
+    expect(pre.textContent).toContain("⟨line break⟩");
+    expect(pre.textContent).not.toContain("\n");
+    expect(
+      h.container.querySelector("[data-testid=wf-review-verify-problem]")!
+        .textContent,
+    ).toMatch(/line break.*will not run/);
+    await h.cleanup();
+  });
+
+  it("arming a card with a command needs a tick for that exact command", async () => {
+    const h = await mount(
+      baseCard({
+        needsReview: true,
+        tools: ["read_file"],
+        nodeType: "critic",
+        nodeConfig: { verifyCmd: "npm test" },
+      }),
+      { workspace: ws("/proj") },
+    );
+    const arm = () =>
+      h.container.querySelector<HTMLButtonElement>(".wf-review-arm")!;
+    expect(arm().disabled).toBe(true);
+    await click(arm());
+    expect(h.container.querySelector(".wf-review-banner")).not.toBeNull();
+    await click(
+      h.container.querySelector<HTMLInputElement>(
+        "[data-testid=wf-review-verify-ack]",
+      )!,
+    );
+    expect(arm().disabled).toBe(false);
+    await click(arm());
+    expect(h.container.querySelector(".wf-review-banner")).toBeNull();
+    expect((await save(h)).needsReview).toBe(false);
+    await h.cleanup();
+  });
+
+  it("will not save a verify command with a hidden second line", async () => {
+    const h = await mount(
+      baseCard({
+        nodeType: "critic",
+        nodeConfig: { verifyCmd: "npm test\necho second" },
+      }),
+    );
+    expect(
+      h.container.querySelector("[data-testid=wf-verify-cmd-error]")!
+        .textContent,
+    ).toContain("npm test⟨line break⟩echo second");
+    const saveBtn = Array.from(
+      h.container.querySelectorAll<HTMLButtonElement>(".wf-form-foot button"),
+    ).find((b) => b.textContent?.trim() === "Save")!;
+    expect(saveBtn.disabled).toBe(true);
+    await h.cleanup();
+
+    const ok = await mount(
+      baseCard({ nodeType: "critic", nodeConfig: { verifyCmd: "npm test" } }),
+    );
+    expect(ok.container.querySelector("[data-testid=wf-verify-cmd-error]")).toBeNull();
+    expect((await save(ok)).nodeConfig?.verifyCmd).toBe("npm test");
+    await ok.cleanup();
+  });
+
+  it("records no approval while the folder is not available", async () => {
+    const gone = ws(null, "/Volumes/Work/proj");
+    const h = await mount(
+      baseCard({ needsReview: true, tools: ["read_file"] }),
+      { workspace: gone },
+    );
+    const banner = h.container.querySelector(".wf-review-banner")!;
+    expect(banner.textContent).toContain("/Volumes/Work/proj (not available)");
+    expect(banner.textContent).not.toContain("home folder");
+    expect(
+      h.container.querySelector<HTMLButtonElement>(".wf-review-arm")!.disabled,
+    ).toBe(true);
+    await h.cleanup();
+
+    const h2 = await mount(baseCard({ tools: ["read_file"] }), {
+      workspace: gone,
+    });
+    const auto = Array.from(
+      h2.container.querySelectorAll<HTMLInputElement>("input[type=checkbox]"),
+    ).find((el) =>
+      el.parentElement?.textContent?.includes("Auto-approve this agent"),
+    )!;
+    await click(auto);
+    expect(
+      h2.container.querySelector("[data-testid=wf-folder-unavailable]"),
+    ).not.toBeNull();
+    expect(h2.container.querySelector("[data-testid=wf-approve-folder]")).toBeNull();
+    const saved = await save(h2);
+    expect(saved.unattended).toBe(true);
+    expect(saved.armedWorkspace ?? null).toBeNull();
+    await h2.cleanup();
+  });
+
+  it("offers the site choice for a card that only reaches the web", async () => {
+    const h = await mount(baseCard({ tools: ["web_fetch"] }), {
+      workspace: ws("/proj"),
+    });
+    const egress = h.container.querySelector("[data-testid=wf-egress]")!;
+    expect(egress.textContent).toContain("This card can reach the web.");
+    await click(
+      h.container.querySelector<HTMLInputElement>("[data-testid=wf-egress-ack]")!,
+    );
+    expect((await save(h)).egressAck).toBe(true);
+    await h.cleanup();
+  });
+
   it("says plainly when a scheduled card will run its tools without asking", async () => {
     const warn = "runs its tools without you";
     const h = await mount(
       baseCard({ schedule: "every 1h", unattended: true, armedWorkspace: "/proj" }),
-      { workspaceRoot: "/proj" },
+      { workspace: ws("/proj") },
     );
     expect(h.container.textContent).toContain(warn);
     await h.cleanup();
     const h2 = await mount(baseCard({ schedule: "every 1h" }), {
-      workspaceRoot: "/proj",
+      workspace: ws("/proj"),
     });
     expect(h2.container.textContent).not.toContain(warn);
     await h2.cleanup();

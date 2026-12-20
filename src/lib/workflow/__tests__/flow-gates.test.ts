@@ -306,14 +306,32 @@ describe("web requests from a card that sees local data", () => {
     });
   });
 
-  it("counts local data handed over by an earlier card", async () => {
+  it("gives every card the rule until the user allows any site for it", async () => {
     const reader = card("a");
     const fetcher = card("b", { tools: ["web_fetch"] });
     await runWorkflow(chain(reader, fetcher), {}, { model: "m" });
     expect(h.runAgentLoop.mock.calls[1][0].egressPolicy?.mode).toBe("deny");
 
+    // A web-only card is held too: the agent loop applies the rule once a
+    // page or another card's text is in the run.
     h.runAgentLoop.mockClear();
     await runWorkflow(chain(fetcher), {}, { model: "m" });
-    expect(h.runAgentLoop.mock.calls[0][0].egressPolicy?.mode).toBe("allow");
+    expect(h.runAgentLoop.mock.calls[0][0].egressPolicy).toEqual({
+      mode: "deny",
+      allowedHosts: [],
+    });
+
+    h.runAgentLoop.mockClear();
+    await runWorkflow(chain({ ...fetcher, egressAck: true }), {}, { model: "m" });
+    expect(h.runAgentLoop.mock.calls[0][0].egressPolicy).toEqual({
+      mode: "allow",
+    });
+  });
+
+  it("pins every card to the folder the flow holds", async () => {
+    await runWorkflow(chain(card("a")), {}, { model: "m" });
+    const opts = h.runAgentLoop.mock.calls[0][0];
+    expect(opts.workspaceRoot).toBe("/proj");
+    expect(opts.workspacePinned).toBe(true);
   });
 });

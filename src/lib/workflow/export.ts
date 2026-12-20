@@ -12,6 +12,7 @@ import {
   type WorkflowCard,
   type WorkflowGraph,
 } from "../../types";
+import { verifyCommandProblem } from "./command-text";
 import { validateGraph } from "./graph";
 
 /** Bump when the doc shape changes incompatibly. */
@@ -113,6 +114,16 @@ export function flowFromDoc(text: string): FlowImport {
   const v = validateGraph(loaded);
   if (!v.ok) {
     return { ok: false, error: `Invalid Flow graph: ${v.error}` };
+  }
+  // A command is approved by reading it, so a shared one must be all visible.
+  for (const c of loaded.cards) {
+    const problem = verifyCommandProblem(c.nodeConfig?.verifyCmd?.trim());
+    if (problem) {
+      return {
+        ok: false,
+        error: `Not imported: card "${c.name}". ${problem}`,
+      };
+    }
   }
 
   // Fresh ids: an imported card must never be mistaken for one the user, or a
