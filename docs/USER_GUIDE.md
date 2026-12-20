@@ -369,7 +369,9 @@ sidebar (the 🧩 Workflows entry).
   because nobody is there to approve them during a Flow. You are asked once,
   before its first manual run. Shell commands (including a verify command) and
   MCP tools reach the network on their own, so the site limit does not cover
-  them; the card says so.
+  them; the card says so. A card that runs them with auto-approve therefore
+  runs only once you tick **Let it send requests to any site** for it: a manual
+  run asks first, and a scheduled run is skipped with a notification.
 - **Ask me before the next card** — in a card's Advanced section you can enter a
   yes/no question. Froglips itself asks it when the card finishes, over whatever
   view is open, and shows what the card reported. Only **Yes** continues; No,
@@ -385,10 +387,13 @@ sidebar (the 🧩 Workflows entry).
   start, the schedule, the full verify command with its length, the folder and
   its web access. A card with a verify command is armed only after you tick that
   you have read the whole command. A verify command must be one line of visible
-  text: a Flow whose command has line breaks or invisible or
-  direction-changing characters is not imported, the editor will not save one,
-  and such a command never runs. Exports leave out your approvals and folder
-  paths.
+  text. The field takes one line; pasted lines are joined with `&&` only after
+  you see the result and press **Use this**. A command with line breaks, tabs
+  or invisible, blank or direction-changing characters (for example from an
+  older version or an imported Flow) is shown with each hidden character
+  written out, cannot be armed or saved until it is fixed, and never runs. If
+  a verify command is refused or cannot start, its card fails. Exports leave
+  out your approvals and folder paths.
 - **Navigation keeps runs going** — leaving the Workflows view does not stop a
   run. Come back to Flows to watch it or press Stop. Reloading the window, or
   **Retry** after a crash, stops it.

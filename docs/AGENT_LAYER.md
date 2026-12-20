@@ -423,10 +423,14 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   classifier as the authoritative gates); otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
   same rule. A card's `verifyCmd` must be one line of visible text (no line
-  breaks, control, invisible or direction-changing characters); import,
-  `create_flow`, the editor and the runner all refuse other text. It then goes
-  through the same disabled-tool check, risk class, project policy, approval
-  and audit row as `run_shell`, and runs exactly as the Arm banner shows it.
+  breaks, control, format, private-use, unassigned, default-ignorable or
+  blank-looking characters, and no accent marks without a letter under them);
+  `create_flow`, the editor (a single-line field) and the runner refuse other
+  text, and an imported card with such a command cannot be armed until it is
+  edited. It then goes through the same disabled-tool check, risk class,
+  project policy, approval and audit row as `run_shell`, and runs exactly as
+  the Arm banner shows it. A command that is refused or cannot start fails the
+  card (a dry run excepted), so no score is reported without it.
 - **One start check for every Flow entry point** (`workflow/review.ts`): Run,
   run one card, run from here, Test, the scheduler and `runWorkflow` itself
   refuse a card with `needsReview`, and no model is preloaded before that check
@@ -444,10 +448,17 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   send requests to any site** for it (`egressAck`, then `"allow"`). The agent
   loop applies the rule once the run holds local, private or untrusted content.
   Shell commands (`run_shell`, `verifyCmd`) and MCP servers reach the network
-  on their own; the banner says so, and the site limit does not cover them.
-- **Text between cards is data**: the handoff, sub-run hand-offs, and the
-  values `workflow_get`, `workflow_keys` and `workflow_get_prior_run` return
-  are wrapped in `<untrusted-data>`; numbers and booleans pass as they are.
+  on their own and the site limit does not cover them, so an auto-approved
+  card that has them runs only with `egressAck` set: the banner and card
+  editor ask for it, a manual run asks before it starts, and `assertMayStart`
+  and `runWorkflow` refuse a run (scheduled runs with a notification) without
+  it.
+- **Text between cards is data**: the handoff, sub-run hand-offs, the values
+  `workflow_get`, `workflow_keys` and `workflow_get_prior_run` return, and the
+  skill descriptions and steps from `workflow_list_skills` and
+  `workflow_get_skill` are wrapped in `<untrusted-data>`; numbers and booleans
+  pass as they are. Fence tags inside the text are removed until none is left,
+  so nested or split tags cannot close the fence.
 - **Workspace states**: no folder chosen = home folder; chosen and reachable =
   that folder; chosen but unavailable at startup = file and shell tools are
   refused (no fallback to home) until the folder returns or another is chosen.
