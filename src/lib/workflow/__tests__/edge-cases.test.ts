@@ -21,8 +21,9 @@ vi.mock("../../agent-loop", () => ({
   runAgentLoop: runAgentLoopMock,
 }));
 
-vi.mock("../../tauri-api", () => ({
+vi.mock("../../tauri-api", async () => ({
   api: {
+    ...(await import("./run-env-mock")).RUN_ENV_API,
     workflowRunRecord: workflowRunRecordMock,
     workflowGet: workflowGetMock,
   },
@@ -53,6 +54,8 @@ function card(id: string, overrides: Partial<WorkflowCard> = {}): WorkflowCard {
     prompt: `prompt ${id}`,
     tools: [],
     schedule: null,
+    // Approved for the folder the mocked run lease reports.
+    armedWorkspace: "",
     backend: null,
     x: 0,
     y: 0,
@@ -1108,6 +1111,7 @@ describe("handleWorkflowTrigger", () => {
             tools: [],
             schedule: null,
             backend: null,
+            armedWorkspace: "",
             x: 0,
             y: 0,
           },
@@ -1119,6 +1123,7 @@ describe("handleWorkflowTrigger", () => {
             tools: [],
             schedule: null,
             backend: null,
+            armedWorkspace: "",
             x: 0,
             y: 0,
           },

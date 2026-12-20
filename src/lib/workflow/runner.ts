@@ -1,13 +1,34 @@
-import type { Message, WorkflowCard, WorkflowGraph } from "../../types";
+import type {
+  McpServerConfig,
+  Message,
+  ProjectPolicy,
+  WorkflowCard,
+  WorkflowGraph,
+} from "../../types";
 import type { AgentRunOptions } from "../agent-loop";
 import { runAgentLoop } from "../agent-loop";
-import { DANGEROUS_TOOLS, IRREVERSIBLE_TOOLS } from "../agent-loop/dispatch";
+import { IRREVERSIBLE_TOOLS } from "../agent-loop/dispatch";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 import { loadAllPresets } from "../agent-presets";
 import { logDiag } from "../diagnostics";
-import { api } from "../tauri-api";
-import { resolveLinearOrder } from "./graph";
+import { withRunLease } from "../run-lease";
+import { api, type RunLease } from "../tauri-api";
+import {
+  cardAllowlist,
+  cardEgressPolicy,
+  dangerousCapabilities,
+  toRunAllowlist,
+} from "./capabilities";
+import { gateQuestion, replaceRetiredCard } from "./legacy-cards";
 import { hasCardBudget, isOrchestratorNode, runWorkflowNode } from "./nodes";
+import {
+  assertCardsReviewed,
+  assertWorkspaceApproved,
+  cardsBefore,
+  cardsForRun,
+  FlowBlockedError,
+  type RunScope,
+} from "./review";
 import {
   beginRun as beginScratchpadRun,
   endRun as endScratchpadRun,
@@ -42,7 +63,8 @@ export interface WorkflowRunResult {
   status: "ok" | "failed";
   cards: CardResult[];
   /**
-   * Set when a card's `haltWhen` gate matched and stopped the chain early.
+   * Set when a card's `haltWhen` gate matched, or its yes/no question was not
+   * answered with Yes, and that stopped the chain early.
    * A halt is a CLEAN stop — `status` stays `"ok"` and the downstream cards
    * are recorded as `skipped`. The visible "halted by <card>: <key>=<value>"
    * line is emitted through the halting card's `onCardOutput` stream, so the
@@ -121,35 +143,44 @@ function safeHook(label: string, fn: (() => void) | undefined): void {
   }
 }
 
-export interface RunWorkflowOptions {
+export interface ContinueQuestion {
+  cardName: string;
+  question: string;
+  /** What the card reported. Model-written text: show it, never act on it. */
+  report: string;
+  signal: AbortSignal;
+}
+
+export interface RunWorkflowOptions extends RunScope {
   /** The persisted workflow id — used to record the run. Null skips recording. */
   workflowId?: number | null;
   /**
    * True when the run was started by the scheduler (a `workflow-trigger`
-   * event) rather than the user clicking Run. Provenance only — a card's
-   * `unattended` opt-in auto-approves its tool calls on BOTH manual and
-   * scheduled runs (the CardForm UI states this explicitly). This flag does
-   * not gate approval; it exists for logging / scheduler glue.
+   * event) rather than the user clicking Run. A scheduled run only starts in
+   * the workspace its cards were approved for. A card's `unattended` opt-in
+   * auto-approves its tool calls on BOTH manual and scheduled runs (the
+   * CardForm UI states this explicitly).
    */
   scheduled?: boolean;
   /** Stops the chain when aborted; remaining cards are marked skipped. */
   signal?: AbortSignal;
-  /** Workspace root threaded into every card's agent run. */
-  workspaceRoot?: string | null;
   /** Model used when a card does not pin its own. Required to actually run. */
   model: string;
   /** Default backend when a card's `backend` is null. */
   defaultBackend?: AgentRunOptions["backend"];
   /** MLX connection details, forwarded to the agent loop when backend is mlx. */
   serverStatus?: AgentRunOptions["serverStatus"];
-  /** Card index to start from (used by the scheduler glue). Defaults to 0. */
-  startCardId?: string | null;
   /**
    * Confirmation gate forwarded to each card's agent run. Defaults to a
    * deny-all gate so an unattended workflow never silently runs a dangerous
    * tool.
    */
   requestConfirmation?: AgentRunOptions["requestConfirmation"];
+  /**
+   * Put a card's yes/no question (`confirmBeforeNext`) to the user. Resolves
+   * true only for an explicit Yes. Without it, such a card stops the flow.
+   */
+  askToContinue?: (ask: ContinueQuestion) => Promise<boolean>;
   /**
    * Pre-formatted "About You" profile block. When set, it is prepended as a
    * system message to every card's agent run so workflow agents share the
@@ -231,42 +262,19 @@ function buildHandoffMessage(previousOutput: string): Message {
 }
 
 /**
- * Resolve a card's effective tool allowlist exactly as {@link buildCardOptions}
- * does: card-level `tools` win when non-empty, otherwise the preset's allowlist
- * (an empty preset allowlist deliberately means "all tools", but for the
- * arming gate below we only care about the explicitly-listed tools — an empty
- * list lists no dangerous tool by name, so it can't be the source of a
- * silently-denied action card).
- */
-function effectiveAllowlist(
-  card: WorkflowCard,
-  presets: ReturnType<typeof loadAllPresets>,
-): string[] {
-  if (card.tools.length > 0) return card.tools;
-  const preset = presets.find((p) => p.id === card.preset);
-  return preset?.allowedTools ?? [];
-}
-
-/**
- * Arming gate (fail-loud, v0.13.2). A card that needs a DANGEROUS tool but is
- * NOT marked `unattended`, run with no interactive confirm handler (always the
- * case for a Flow run — the runner passes no `requestConfirmation`), would hit
- * the `denyAll` gate and silently produce nothing: write_file/run_shell calls
- * are refused one by one and the agent loops until it gives up with an empty
- * result. That looked like a hang to the user in the demo. Detect it up front
- * and surface a clear, actionable error instead of the silent no-op.
- *
- * Returns the human-readable error message when the card is unarmed-dangerous,
- * else null. Mirrors the needsReview fail-fast: only fires when there is no
- * confirm handler to fall back on (`opts.requestConfirmation` absent) — a chat
- * run that CAN prompt the user per call is unaffected.
+ * Arming gate (fail-loud, v0.13.2). A card that needs a DANGEROUS tool, or runs
+ * a verify command, but is NOT marked `unattended`, run with no interactive
+ * confirm handler (always the case for a Flow run), would be refused call by
+ * call and silently produce nothing. Detect it up front and return a clear,
+ * actionable message, else null. Only used when there is no confirm handler to
+ * fall back on (`opts.requestConfirmation` absent).
  */
 function unarmedDangerousError(
   card: WorkflowCard,
-  allowlist: string[],
+  presets: ReturnType<typeof loadAllPresets>,
 ): string | null {
   if (card.unattended === true) return null;
-  const dangerous = allowlist.filter((t) => DANGEROUS_TOOLS.has(t));
+  const dangerous = dangerousCapabilities(card, presets);
   if (dangerous.length === 0) return null;
   const list = dangerous.join(", ");
   return (
@@ -274,6 +282,25 @@ function unarmedDangerousError(
     `unattended. Open it in the editor and enable Unattended, or run it from ` +
     `chat where you can approve each call.`
   );
+}
+
+/** Ask the user a card's yes/no question. Anything but an explicit Yes is no. */
+async function askToContinue(
+  opts: RunWorkflowOptions,
+  ask: ContinueQuestion,
+): Promise<boolean> {
+  if (!opts.askToContinue || ask.signal.aborted) return false;
+  try {
+    return (await opts.askToContinue(ask)) === true;
+  } catch (e) {
+    logDiag({
+      level: "warn",
+      source: "workflow",
+      message: `could not ask "${ask.cardName}" question; stopping the flow`,
+      detail: e,
+    });
+    return false;
+  }
 }
 
 /** Default confirmation gate for cards that have NOT opted into unattended: deny every dangerous call. */
@@ -352,6 +379,8 @@ function buildCardOptions(
   hooks: WorkflowHooks,
   signal: AbortSignal,
   presets: ReturnType<typeof loadAllPresets>,
+  env: RunEnvironment,
+  upstream: readonly WorkflowCard[],
 ): AgentRunOptions {
   const preset = presets.find((p) => p.id === card.preset);
   if (card.preset && !preset) {
@@ -365,12 +394,9 @@ function buildCardOptions(
         `Edit the card and pick a valid role before running.`,
     );
   }
-  // Card-level `tools` win when non-empty; otherwise fall back to the preset's
-  // allowlist (which itself may be empty = all tools). With the preset-existence
-  // check above, the fallback is now safe: an empty allowlist on a *known*
-  // preset is explicitly that preset's intent.
-  const toolAllowlist =
-    card.tools.length > 0 ? card.tools : (preset?.allowedTools ?? []);
+  // With the preset-existence check above, an unrestricted list can only come
+  // from a *known* role that grants every tool.
+  const toolAllowlist = toRunAllowlist(cardAllowlist(card, presets));
 
   const messages: Message[] = [];
   // NOTE: `opts.userProfile` is intentionally NOT injected here. The "About
@@ -427,7 +453,11 @@ function buildCardOptions(
     model,
     messages,
     conversationId: 0,
-    workspaceRoot: opts.workspaceRoot ?? null,
+    workspaceRoot: env.workspaceRoot,
+    projectPolicy: env.projectPolicy,
+    disabledTools: env.disabledTools,
+    mcpServerConfigs: env.mcpServerConfigs,
+    egressPolicy: cardEgressPolicy(card, presets, upstream),
     backend,
     serverStatus: opts.serverStatus ?? null,
     // Per-card systemPrompt wins over the preset's systemPromptOverride.
@@ -473,6 +503,39 @@ function buildCardOptions(
   };
 }
 
+/** What applies to every card of one run, resolved once when the run starts. */
+interface RunEnvironment {
+  workspaceRoot: string | null;
+  projectPolicy: ProjectPolicy | null;
+  disabledTools: string[];
+  mcpServerConfigs: McpServerConfig[];
+}
+
+/**
+ * Load the project policy and the user's tool settings. Nobody is watching a
+ * flow, so a run whose limits cannot be read does not start.
+ */
+async function loadRunEnvironment(lease: RunLease): Promise<RunEnvironment> {
+  const root = lease.workspace_root;
+  try {
+    const [settings, projectPolicy] = await Promise.all([
+      api.settingsGet(),
+      root ? api.policyLoad(root) : Promise.resolve(null),
+    ]);
+    return {
+      workspaceRoot: root,
+      projectPolicy: projectPolicy ?? null,
+      disabledTools: settings.disabled_tools ?? [],
+      mcpServerConfigs: settings.mcp_servers ?? [],
+    };
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    throw new Error(
+      `Could not read your tool settings and project policy, so the flow was not started: ${why}`,
+    );
+  }
+}
+
 /**
  * Execute a workflow graph as a linear chain. Each card runs once through the
  * existing agent loop; the previous card's final text is injected as a user
@@ -488,9 +551,54 @@ export async function runWorkflow(
   opts: RunWorkflowOptions,
 ): Promise<WorkflowRunResult> {
   // Reuse a caller-supplied order when present (the scheduler already resolved
-  // it for its needsReview pre-gate); otherwise resolve it here. Same graph
-  // either way — see RunWorkflowOptions.precomputedOrder.
-  const order = opts.precomputedOrder ?? resolveLinearOrder(graph);
+  // it for its needsReview pre-gate). Same graph either way — see
+  // RunWorkflowOptions.precomputedOrder.
+  const cards = cardsForRun(graph, opts, opts.precomputedOrder).map(
+    replaceRetiredCard,
+  );
+  // Only cards this run would execute gate it.
+  assertCardsReviewed(cards);
+  // One lease for the whole chain, so the workspace cannot change between two
+  // cards, during a verify command or while a retry waits.
+  return withRunLease(async (lease) => {
+    assertWorkspaceApproved(cards, lease, {
+      scheduled: opts.scheduled === true,
+    });
+    await askSkippedQuestions(graph, opts);
+    return runCards(cards, hooks, opts, await loadRunEnvironment(lease));
+  });
+}
+
+/** Starting part-way through a flow does not skip the questions before it. */
+async function askSkippedQuestions(
+  graph: WorkflowGraph,
+  opts: RunWorkflowOptions,
+): Promise<void> {
+  if (!opts.startCardId) return;
+  for (const card of cardsBefore(graph, opts.startCardId).reverse()) {
+    const question = gateQuestion(card);
+    if (!question) continue;
+    const yes = await askToContinue(opts, {
+      cardName: card.name,
+      question,
+      report: "",
+      signal: opts.signal ?? new AbortController().signal,
+    });
+    if (!yes) {
+      throw new FlowBlockedError(
+        "not_confirmed",
+        `The flow was not started: "${question}" was not answered with Yes.`,
+      );
+    }
+  }
+}
+
+async function runCards(
+  cards: WorkflowCard[],
+  hooks: WorkflowHooks,
+  opts: RunWorkflowOptions,
+  env: RunEnvironment,
+): Promise<WorkflowRunResult> {
   const signal = opts.signal ?? new AbortController().signal;
 
   // Phase 1.1: initialize the workflow scratchpad for this run. Any
@@ -527,35 +635,6 @@ export async function runWorkflow(
   // a later chat-mode `workflow_*` tool call resolve against a stale run
   // instead of returning `not_in_workflow`.
   try {
-    // Optional start-card offset (scheduler triggers a workflow from one card).
-    let cards = order;
-    if (opts.startCardId) {
-      const idx = order.findIndex((c) => c.id === opts.startCardId);
-      if (idx < 0) {
-        throw new Error(
-          `Start card "${opts.startCardId}" is not in the workflow graph.`,
-        );
-      }
-      cards = order.slice(idx);
-    }
-
-    // needsReview gate (2026-06-12): a card the chat model authored with
-    // elevated capabilities carries `needsReview === true` until the user
-    // opens it in the editor and "Arm"s it (CardForm flips it to false). The
-    // runner REFUSES to execute ANY card while a reachable card in this run is
-    // unreviewed — fail fast at the start with the offending name(s) so the
-    // user can't accidentally run a powerful chat-authored Flow before vetting
-    // it. Only the UI clears the flag; the model can never set it false.
-    // Checked against `cards` (post-startCardId slice) so only cards the run
-    // would actually execute gate the run.
-    const unreviewed = cards.filter((c) => c.needsReview === true);
-    if (unreviewed.length > 0) {
-      const names = unreviewed.map((c) => `"${c.name}"`).join(", ");
-      throw new Error(
-        `Card ${names} needs review — open it in the editor and Arm it before running.`,
-      );
-    }
-
     // Hoist preset load once for the whole run (audit M8). Loaded inside
     // buildCardOptions previously — 10-card chain = 10 redundant loads.
     const presets = loadAllPresets();
@@ -571,10 +650,7 @@ export async function runWorkflow(
     // slice) so only cards the run would execute gate it.
     if (opts.requestConfirmation == null) {
       for (const card of cards) {
-        const msg = unarmedDangerousError(
-          card,
-          effectiveAllowlist(card, presets),
-        );
+        const msg = unarmedDangerousError(card, presets);
         if (msg) throw new Error(msg);
       }
     }
@@ -628,6 +704,8 @@ export async function runWorkflow(
           hooks,
           signal,
           presets,
+          env,
+          cards.slice(0, ci),
         );
         // Phase 1.6: per-card retry. `card.retry.max` extra attempts on
         // a thrown error; on each attempt the abort signal is re-checked
@@ -791,6 +869,29 @@ export async function runWorkflow(
                 ),
               );
             }
+          }
+        }
+        const question = gateQuestion(card);
+        if (question && haltInfo == null && ci < cards.length - 1) {
+          const yes = await askToContinue(opts, {
+            cardName: card.name,
+            question,
+            report: output,
+            signal,
+          });
+          if (!yes && !signal.aborted) {
+            haltInfo = {
+              cardId: card.id,
+              cardName: card.name,
+              key: question,
+              value: "not answered with Yes",
+            };
+            safeHook("onCardOutput(halt)", () =>
+              hooks.onCardOutput?.(
+                card.id,
+                `\nstopped at ${card.name}: "${question}" was not answered with Yes\n`,
+              ),
+            );
           }
         }
       } catch (err) {

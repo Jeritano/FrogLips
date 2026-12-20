@@ -3222,7 +3222,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         "non-network tools, so the saved Flow cannot exfiltrate or modify the system on its own. " +
         "Pick a `role` per step; the app assigns a curated, exfil-safe tool set.\n" +
         "• mode='advanced': you may additionally set per-step nodeType (critic/cascade/moa/consistency loops), " +
-        "a verifyCmd (critic/cascade only), and a wider tools[] (web/edit/shell). Advanced Flows are SAVED DISABLED " +
+        "a verifyCmd (critic only), and a wider tools[] (web/edit/shell). Advanced Flows are SAVED DISABLED " +
         "pending review — every elevated card is flagged for human review, and neither the runner nor the scheduler " +
         "will run it until the USER opens the Flow editor and ARMS each elevated card. Use advanced only when the " +
         "user explicitly wants a powerful Flow and accepts arming it before it can run.",
@@ -3279,7 +3279,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
                 verifyCmd: {
                   type: "string",
                   description:
-                    "ADVANCED + critic/cascade ONLY. A shell command run before each critique pass so the score is grounded in real execution (e.g. 'npm test'). Ignored otherwise.",
+                    "ADVANCED + critic ONLY. A shell command run before each critique pass so the score is grounded in real execution (e.g. 'npm test'). Ignored otherwise.",
                 },
                 tools: {
                   type: "array",

@@ -965,6 +965,21 @@ export interface WorkflowCard {
    * Flow that will not run until a human reviews and arms each elevated card.
    */
   needsReview?: boolean;
+  /** Who wrote the card, when it was not the user. Shown in the Arm banner. */
+  origin?: "imported" | "assistant" | null;
+  /**
+   * Canonical workspace root in force when the user last approved this card
+   * (Armed it, turned on auto-approve or set a schedule). `""` = no folder was
+   * chosen (home folder). Null/absent = never recorded, so the card may not run
+   * on a schedule until the user approves it for a folder.
+   */
+  armedWorkspace?: string | null;
+  /**
+   * The user's answer to "this card can read local data AND reach the web".
+   * true = requests may go to any site; false = the user declined; absent = not
+   * asked yet. Only the UI sets it.
+   */
+  egressAck?: boolean;
 }
 
 /**
@@ -1071,10 +1086,19 @@ export interface WorkflowNodeConfig {
    * skipped, run still records ok). Null = never halt.
    */
   haltWhen?: { key: string; equals: string } | null;
+  /**
+   * any node: a yes/no question the APP puts to the user after this card and
+   * before the next one. Only an explicit Yes continues; No, a closed dialog, a
+   * timeout or nobody to ask stops the flow. Null = no question.
+   */
+  confirmBeforeNext?: string | null;
   /** parallel: explicit per-branch task prompts; each runs concurrently as its
    *  own branch (overrides `members`). */
   branchPrompts?: string[] | null;
 }
+
+/** Most sub-runs one card may fan out to (proposers, samples, branches). */
+export const WORKFLOW_MAX_FANOUT = 8;
 
 /** Node types selectable in the CardForm UI, with human labels + blurbs. */
 export const WORKFLOW_NODE_TYPES: ReadonlyArray<{
@@ -1285,6 +1309,11 @@ function normalizeWorkflowCard(raw: unknown): WorkflowCard | null {
     // explicitly flagged it for human review. Persisted so the arm state
     // survives reload; only the CardForm "Arm" action clears it.
     needsReview: c.needsReview === true,
+    origin:
+      c.origin === "imported" || c.origin === "assistant" ? c.origin : null,
+    armedWorkspace:
+      typeof c.armedWorkspace === "string" ? c.armedWorkspace : null,
+    ...(typeof c.egressAck === "boolean" ? { egressAck: c.egressAck } : {}),
     model: typeof c.model === "string" ? c.model : null,
     // Legacy workflows pre-date the deck/canvas split — every card was on the
     // canvas. Missing `placed` therefore defaults to `true` so old workflows
@@ -1351,6 +1380,7 @@ function normalizeWorkflowCard(raw: unknown): WorkflowCard | null {
         "router",
         "blackboard",
         "budget",
+        "parallel",
       ];
       return typeof c.nodeType === "string" &&
         (valid as string[]).includes(c.nodeType)
@@ -1380,7 +1410,7 @@ function normalizeNodeConfig(raw: unknown): WorkflowNodeConfig | null {
     return Math.max(lo, Math.min(hi, Math.floor(v)));
   };
   const out: WorkflowNodeConfig = {};
-  const members = intIn(r.members, 2, 8);
+  const members = intIn(r.members, 2, WORKFLOW_MAX_FANOUT);
   if (members != null) out.members = members;
   const synthPrompt = str(r.synthPrompt);
   if (synthPrompt) out.synthPrompt = synthPrompt;
@@ -1441,9 +1471,11 @@ function normalizeNodeConfig(raw: unknown): WorkflowNodeConfig | null {
       typeof h.equals === "string" ? h.equals.slice(0, STR_CAP) : null;
     if (key && equals != null) out.haltWhen = { key, equals };
   }
+  out.confirmBeforeNext = str(r.confirmBeforeNext);
   if (Array.isArray(r.branchPrompts)) {
     const prompts = r.branchPrompts
       .filter((p): p is string => typeof p === "string")
+      .slice(0, WORKFLOW_MAX_FANOUT)
       .map((p) => p.slice(0, STR_CAP));
     if (prompts.length > 0) out.branchPrompts = prompts;
   }

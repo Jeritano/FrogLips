@@ -6,8 +6,10 @@ import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import { formatUserProfile } from "../user-profile";
 import { parseWorkflow, type ServerStatus, type WorkflowCard } from "../../types";
-import { resolveLinearOrder } from "./graph";
+import { preloadCardModels } from "./model-preload";
+import { assertMayStart, cardsForRun } from "./review";
 import { parseWorkflowTrigger } from "./schedule";
+import { reportScheduledRefusal } from "./schedule-notify";
 import { useWorkflowRunControl } from "./run-context";
 import type { RunWorkflowOptions } from "./runner";
 
@@ -61,35 +63,6 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
     };
   }, [getSettings]);
 
-  // Best-effort: bring up the card's pinned local model before the run, exactly
-  // like WorkflowsPage's manual entry points — otherwise a scheduled local-model
-  // flow runs with no server up and times out. Cloud (`:cloud`) models are
-  // daemon-routed and need no start.
-  const ensureCardModelLoaded = useCallback(
-    async (card: WorkflowCard): Promise<void> => {
-      if (!card.model) return;
-      if (card.model.endsWith(":cloud")) return;
-      if (status?.model === card.model && status?.running) return;
-      const backend =
-        card.backend === "native" ||
-        card.backend === "mlx" ||
-        card.backend === "ollama"
-          ? card.backend
-          : (status?.backend ?? "ollama");
-      try {
-        await api.startServer(card.model, backend);
-      } catch (e) {
-        logDiag({
-          level: "info",
-          source: "workflow-schedule",
-          message: `ensureCardModelLoaded: startServer failed for ${card.model} (${backend}); continuing`,
-          detail: e,
-        });
-      }
-    },
-    [status],
-  );
-
   useTauriEvent<unknown>(
     "workflow-trigger",
     useCallback(
@@ -112,25 +85,21 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
             const raw = await api.workflowGet(trigger.workflow_id);
             if (!raw) return;
             const wf = parseWorkflow(raw);
-            const order = resolveLinearOrder(wf.graph);
-            const startIdx = trigger.card_id
-              ? Math.max(
-                  0,
-                  order.findIndex((c) => c.id === trigger.card_id),
-                )
-              : 0;
-            const reachable = order.slice(startIdx);
-
-            // Mirror the runner's needsReview gate: refuse to auto-run a flow
-            // the chat model authored with elevated tools until the user arms
-            // it. Silent no-op + diagnostic, never a scary "run failed".
-            const unreviewed = reachable.filter((c) => c.needsReview === true);
-            if (unreviewed.length > 0) {
-              logDiag({
-                level: "warn",
-                source: "workflow-schedule",
-                message: `scheduled run skipped — ${unreviewed.length} card(s) still need review; Arm the flow first`,
+            // The runner and the run context check all of this again. Doing it
+            // here keeps a flow that cannot run from replacing the last run on
+            // screen.
+            let reachable: WorkflowCard[];
+            try {
+              reachable = cardsForRun(wf.graph, {
+                startCardId: trigger.card_id,
               });
+              await assertMayStart(reachable, { scheduled: true });
+            } catch (err) {
+              reportScheduledRefusal(
+                wf.id,
+                wf.name,
+                err instanceof Error ? err.message : String(err),
+              );
               return;
             }
 
@@ -140,11 +109,11 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
             const missing = reachable.filter((c) => !c.model);
             const fallbackModel = status?.model ?? "";
             if (missing.length > 0 && !fallbackModel) {
-              logDiag({
-                level: "warn",
-                source: "workflow-schedule",
-                message: `scheduled run skipped — ${missing.length} card(s) have no model and no default is loaded`,
-              });
+              reportScheduledRefusal(
+                wf.id,
+                wf.name,
+                `${missing.length} card(s) have no model and none is loaded.`,
+              );
               return;
             }
 
@@ -164,15 +133,11 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
               graph: wf.graph,
               workflowName: wf.name,
               opts,
-              preflight: async (signal) => {
-                const loaded = new Set<string>();
-                for (const c of reachable) {
-                  if (signal.aborted) break;
-                  if (c.model && loaded.has(c.model)) continue;
-                  await ensureCardModelLoaded(c);
-                  if (c.model) loaded.add(c.model);
-                }
-              },
+              preflight: (signal) =>
+                preloadCardModels(reachable, {
+                  getStatus: () => status,
+                  signal,
+                }),
             });
           } catch (err) {
             logDiag({
@@ -184,7 +149,7 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
           }
         })();
       },
-      [run, status, userProfile, ensureCardModelLoaded],
+      [run, status, userProfile],
     ),
   );
 }

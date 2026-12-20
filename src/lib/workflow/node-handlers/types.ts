@@ -48,7 +48,7 @@ export interface NodeHandler {
   /**
    * Mint a minimal valid `nodeConfig` for this node type when the advanced
    * `create_flow` builder requests it. `verifyCmd` is only meaningful for the
-   * critic/cascade types (the loop runs it before each critique pass); other
+   * critic type (the loop runs it before each critique pass); other
    * handlers ignore it. Returns `null` for types that carry no config (agent).
    */
   buildDefaultConfig: (verifyCmd: string | null) => WorkflowNodeConfig | null;

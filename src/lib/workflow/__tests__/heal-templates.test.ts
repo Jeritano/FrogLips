@@ -28,8 +28,8 @@ const FEATURE_CREW = FLOW_TEMPLATES.find((t) => t.id === "feature-crew")!;
 /**
  * Produce a STALE clone of a template: structurally identical (same card ids
  * + prompts) but with the pre-v0.13.1 frozen execution config — every action
- * card de-armed (`unattended:false`) and any `verifyCmd` reverted to the old
- * `"npm test"` literal that exited 254 and looped the critic.
+ * card with auto-approve off (`unattended:false`) and any `verifyCmd` reverted
+ * to the old `"npm test"` literal that exited 254 and looped the critic.
  */
 function staleClone(id: number, name: string, templateId: string): Workflow {
   const t = FLOW_TEMPLATES.find((x) => x.id === templateId)!;
@@ -44,7 +44,7 @@ function staleClone(id: number, name: string, templateId: string): Workflow {
 }
 
 describe("healStaleTemplateClones", () => {
-  it("heals an unmodified stale clone back to the template execution config", () => {
+  it("swaps the stale verify command but never turns auto-approve back on", () => {
     const stale = staleClone(1, "Feature Crew", "feature-crew");
 
     // Sanity: the clone really is stale before healing.
@@ -55,22 +55,18 @@ describe("healStaleTemplateClones", () => {
     const [res] = healStaleTemplateClones([stale]);
     expect(res.changed).toBe(true);
 
-    const tplById = new Map(FEATURE_CREW.graph.cards.map((c) => [c.id, c]));
+    const before = new Map(stale.graph.cards.map((c) => [c.id, c]));
     for (const card of res.workflow.graph.cards) {
-      const tpl = tplById.get(card.id)!;
-      // Execution fields re-synced from the template…
-      expect(card.unattended === true).toBe(tpl.unattended === true);
-      expect(card.tools).toEqual(tpl.tools ?? []);
-      expect(card.nodeConfig ?? null).toEqual(tpl.nodeConfig ?? null);
-      // …user-owned fields preserved.
-      expect(card.prompt).toBe(tpl.prompt);
-      expect(card.name).toBe(tpl.name);
+      const old = before.get(card.id)!;
+      // Approvals and tools are the user's: untouched.
+      expect(card.unattended).toBe(false);
+      expect(card.tools).toEqual(old.tools);
+      expect(card.prompt).toBe(old.prompt);
+      expect(card.name).toBe(old.name);
     }
 
-    // The specific demo bug is fixed: Implementer is armed + has the safe cmd.
     const fc3 = res.workflow.graph.cards.find((c) => c.id === "fc3")!;
     const fc3Tpl = FEATURE_CREW.graph.cards.find((c) => c.id === "fc3")!;
-    expect(fc3.unattended).toBe(true);
     expect(fc3.nodeConfig?.verifyCmd).toBe(fc3Tpl.nodeConfig?.verifyCmd);
     expect(fc3.nodeConfig?.verifyCmd).not.toBe("npm test");
   });
@@ -86,9 +82,89 @@ describe("healStaleTemplateClones", () => {
     const [res] = healStaleTemplateClones([stale]);
     expect(res.changed).toBe(true);
     const fc3 = res.workflow.graph.cards.find((c) => c.id === "fc3")!;
-    expect(fc3.unattended).toBe(true); // re-armed
+    expect(fc3.unattended).toBe(false); // still the user's choice
     expect(fc3.nodeConfig?.verifyCmd).not.toBe("npm test"); // verify swapped
     expect(fc3.prompt).toContain("older wording"); // prompt preserved
+  });
+
+  it("gives no card a command while it still waits for review", () => {
+    const stale = staleClone(9, "Feature Crew", "feature-crew");
+    const fc3 = stale.graph.cards.find((c) => c.id === "fc3")!;
+    fc3.needsReview = true;
+    const [res] = healStaleTemplateClones([stale]);
+    const healed = res.workflow.graph.cards.find((c) => c.id === "fc3")!;
+    expect(healed.nodeConfig?.verifyCmd).toBe("npm test");
+  });
+
+  it("never adds a tool or auto-approve to any template's stale copy", () => {
+    for (const t of FLOW_TEMPLATES) {
+      const stale = staleClone(10, t.name, t.id);
+      const [res] = healStaleTemplateClones([stale]);
+      res.workflow.graph.cards.forEach((card, i) => {
+        const old = stale.graph.cards[i];
+        expect(card.unattended === true).toBe(old.unattended === true);
+        for (const tool of card.tools) expect(old.tools).toContain(tool);
+      });
+    }
+  });
+
+  it("replaces a card that asks for a password, in any flow", () => {
+    const old = wf(11, "Hand-made exposure check", {
+      cards: [
+        {
+          id: "p1",
+          name: "Password check",
+          preset: "general",
+          prompt:
+            "Hash it locally. ONLY if the user explicitly provides a password to test, use ask_user.",
+          tools: ["run_shell", "ask_user", "workflow_set"],
+          schedule: null,
+          backend: null,
+          unattended: true,
+          x: 5,
+          y: 6,
+        },
+      ],
+      edges: [],
+    });
+    const [res] = healStaleTemplateClones([old]);
+    expect(res.changed).toBe(true);
+    const card = res.workflow.graph.cards[0];
+    expect(card.id).toBe("p1");
+    expect(card.x).toBe(5);
+    expect(card.unattended).toBe(false);
+    expect(card.tools).not.toContain("run_shell");
+    expect(card.tools).not.toContain("ask_user");
+    expect(card.prompt).toMatch(/never ask for/i);
+  });
+
+  it("adds the yes/no question to an authorization card in any flow", () => {
+    const old = wf(12, "My scope check", {
+      cards: [
+        {
+          id: "g1",
+          name: "Scope",
+          preset: "general",
+          prompt: "ask the user",
+          tools: ["ask_user", "workflow_set"],
+          schedule: null,
+          backend: null,
+          nodeConfig: {
+            maxMs: 600_000,
+            haltWhen: { key: "authorized", equals: "no" },
+          },
+          x: 0,
+          y: 0,
+        },
+      ],
+      edges: [],
+    });
+    const [res] = healStaleTemplateClones([old]);
+    expect(res.changed).toBe(true);
+    const cfg = res.workflow.graph.cards[0].nodeConfig!;
+    expect(cfg.confirmBeforeNext).toBeTruthy();
+    expect(cfg.onExceed).toBe("stop");
+    expect(healStaleTemplateClones([res.workflow])[0].changed).toBe(false);
   });
 
   it("does NOT re-arm a card whose tools the user changed", () => {

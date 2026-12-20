@@ -50,8 +50,11 @@ let shellResponder: (cmd: string) => ShellReply = () => ({
   duration_ms: 1,
   timed_out: false,
 });
-vi.mock("../../tauri-api", () => ({
+vi.mock("../../tauri-api", async () => ({
   api: {
+    ...(await import("./run-env-mock")).RUN_ENV_API,
+    agentClassifyShell: vi.fn(async () => "normal"),
+    agentCancelShell: vi.fn(async () => undefined),
     agentRunShell: vi.fn(
       async (
         command: string,
@@ -323,6 +326,15 @@ describe("Critic node", () => {
   });
 });
 
+/** The run options an auto-approved (unattended) card gets. */
+function approving(over: Partial<AgentRunOptions> = {}): AgentRunOptions {
+  return {
+    ...baseOpts(),
+    requestConfirmation: async () => ({ approve: true }),
+    ...over,
+  };
+}
+
 describe("Critic node — execution-grounded verification (verifyCmd)", () => {
   it("runs verifyCmd and injects exit code + output into the critique prompt", async () => {
     shellResponder = () => ({
@@ -335,10 +347,13 @@ describe("Critic node — execution-grounded verification (verifyCmd)", () => {
     responder = (o) =>
       lastUser(o).includes("Candidate answer") ? "SCORE: 95 fine" : "draft1";
     const out = await runWorkflowNode(
-      ctx({
-        nodeType: "critic",
-        nodeConfig: { verifyCmd: "npm test", maxIters: 3 },
-      }),
+      ctx(
+        {
+          nodeType: "critic",
+          nodeConfig: { verifyCmd: "npm test", maxIters: 3 },
+        },
+        approving(),
+      ),
     );
     expect(out).toBe("draft1");
     expect(shellCalls).toHaveLength(1);
@@ -366,7 +381,10 @@ describe("Critic node — execution-grounded verification (verifyCmd)", () => {
     responder = (o) =>
       lastUser(o).includes("Candidate answer") ? "SCORE: 95" : "draft1";
     await runWorkflowNode(
-      ctx({ nodeType: "critic", nodeConfig: { verifyCmd: "make check" } }),
+      ctx(
+        { nodeType: "critic", nodeConfig: { verifyCmd: "make check" } },
+        approving(),
+      ),
     );
     const u = lastUser(
       calls.find((c) => lastUser(c).includes("Candidate answer"))!,
@@ -390,10 +408,13 @@ describe("Critic node — execution-grounded verification (verifyCmd)", () => {
       return "draft1";
     };
     await runWorkflowNode(
-      ctx({
-        nodeType: "critic",
-        nodeConfig: { verifyCmd: "npm test", maxIters: 3 },
-      }),
+      ctx(
+        {
+          nodeType: "critic",
+          nodeConfig: { verifyCmd: "npm test", maxIters: 3 },
+        },
+        approving(),
+      ),
     );
     expect(shellCalls).toHaveLength(2); // one verification per critique pass
   });
@@ -433,13 +454,76 @@ describe("Critic node — execution-grounded verification (verifyCmd)", () => {
       return "draft1";
     };
     await runWorkflowNode(
-      ctx({
-        nodeType: "critic",
-        nodeConfig: { verifyCmd: "npm test", maxIters: 2 },
-      }),
+      ctx(
+        {
+          nodeType: "critic",
+          nodeConfig: { verifyCmd: "npm test", maxIters: 2 },
+        },
+        approving(),
+      ),
     );
     expect(critiques).toBe(2); // both iterations critiqued
     expect(shellCalls).toHaveLength(1); // verify only on the non-terminal pass
+  });
+});
+
+describe("Critic node — the verify command is gated like run_shell", () => {
+  const critic = {
+    nodeType: "critic" as const,
+    nodeConfig: { verifyCmd: "npm test", maxIters: 2 },
+  };
+  const firstCritique = () =>
+    lastUser(calls.find((c) => lastUser(c).includes("Candidate answer"))!);
+
+  it("does not run without approval, and records the refusal", async () => {
+    const { api } = await import("../../tauri-api");
+    const audit = vi.spyOn(api, "agentAuditRecord");
+    const asked: string[] = [];
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(
+      ctx(critic, {
+        ...baseOpts(),
+        requestConfirmation: async (tool) => {
+          asked.push(tool);
+          return { approve: false, reason: "unattended_denied" };
+        },
+      }),
+    );
+    expect(asked).toEqual(["run_shell"]);
+    expect(shellCalls).toHaveLength(0);
+    expect(firstCritique()).toContain("did not run");
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ tool_name: "run_shell", outcome: "denied" }),
+    );
+  });
+
+  it("is refused when run_shell is switched off in settings", async () => {
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(
+      ctx(critic, approving({ disabledTools: ["run_shell"] })),
+    );
+    expect(shellCalls).toHaveLength(0);
+  });
+
+  it("executes nothing in a dry run", async () => {
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(ctx(critic, approving({ dryRun: true })));
+    expect(shellCalls).toHaveLength(0);
+  });
+
+  it("runs and is audited once approved", async () => {
+    const { api } = await import("../../tauri-api");
+    const audit = vi.spyOn(api, "agentAuditRecord");
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(ctx(critic, approving()));
+    expect(shellCalls).toHaveLength(1);
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ tool_name: "run_shell", outcome: "ok" }),
+    );
   });
 });
 

@@ -38,8 +38,11 @@ vi.mock("../../agent-loop", () => ({
   runAgentLoop: runAgentLoopMock,
 }));
 
-vi.mock("../../tauri-api", () => ({
-  api: { workflowRunRecord: workflowRunRecordMock },
+vi.mock("../../tauri-api", async () => ({
+  api: {
+    ...(await import("./run-env-mock")).RUN_ENV_API,
+    workflowRunRecord: workflowRunRecordMock,
+  },
 }));
 
 vi.mock("../../agent-presets", () => ({

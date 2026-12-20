@@ -26,7 +26,7 @@ export interface NodeMeta {
   /** Whether `create_flow` ADVANCED mode may author this node type. */
   advancedAllowed: boolean;
   /** Mint a minimal valid `nodeConfig` for the advanced builder. `verifyCmd` is
-   *  only honored by critic/cascade; other types ignore it and may return null. */
+   *  only honored by critic; other types ignore it and may return null. */
   buildDefaultConfig: (verifyCmd: string | null) => WorkflowNodeConfig | null;
 }
 
@@ -75,11 +75,10 @@ export const NODE_META: Record<WorkflowNodeType, NodeMeta> = {
     label: "Cascade",
     blurb: "Cheap model first; escalate to a stronger one if weak.",
     advancedAllowed: true,
-    buildDefaultConfig: (verifyCmd) => ({
+    buildDefaultConfig: () => ({
       passThreshold: 75,
       escalateModel: null,
       escalateBackend: null,
-      ...(verifyCmd ? { verifyCmd } : {}),
     }),
   },
   router: {

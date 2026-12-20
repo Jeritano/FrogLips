@@ -18,7 +18,7 @@ import {
 import { logDiag } from "../../lib/diagnostics";
 import { announce } from "../../lib/announce";
 import { useSettingsGetter } from "../../contexts/SettingsContext";
-import { BUILTIN_PRESETS } from "../../lib/agent-presets";
+import { BUILTIN_PRESETS, loadAllPresets } from "../../lib/agent-presets";
 import { EmptyState } from "../EmptyState";
 import { CollapsibleSidebar } from "../CollapsibleSidebar";
 import {
@@ -37,6 +37,19 @@ import {
 } from "../../lib/workflow/templates";
 import { healStaleTemplateClones } from "../../lib/workflow/heal-templates";
 import { flowToDoc, flowFromDoc } from "../../lib/workflow/export";
+import { preloadCardModels } from "../../lib/workflow/model-preload";
+import {
+  approveForWorkspace,
+  assertCardsReviewed,
+  assertMayStart,
+  cardsBefore,
+  cardsForRun,
+  cardsNeedingWorkspace,
+  type RunScope,
+} from "../../lib/workflow/review";
+import { useWorkspaceRoot } from "../../hooks/useWorkspaceRoot";
+import { readsAndReachesWeb } from "../../lib/workflow/capabilities";
+import { PreRunDialog, type PreRunCheck } from "./PreRunDialog";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { CardForm, type FormOrigin } from "./CardForm";
 import { RunPanel, type CardRunInfo } from "./RunPanel";
@@ -95,6 +108,7 @@ export function WorkflowsPage({ status }: Props) {
   // sole subtree that re-renders during streaming.
   const run = useWorkflowRunControl();
   const [err, setErr] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   // Approval policy: per-card `unattended` checkbox is the SOLE approval
   // surface. Cards with the box checked auto-approve every tool call.
   // Cards without it use the runner's default deny-all gate. Either way
@@ -127,9 +141,7 @@ export function WorkflowsPage({ status }: Props) {
   // Active agent write-workspace, surfaced in the RunPanel so the user always
   // knows where a flow's file-writing cards land. `undefined` = not yet loaded
   // (render nothing); `null` = unset (warn: files scatter under ~).
-  const [workspace, setWorkspace] = useState<string | null | undefined>(
-    undefined,
-  );
+  const workspace = useWorkspaceRoot();
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshList = useCallback(async () => {
@@ -193,15 +205,9 @@ export function WorkflowsPage({ status }: Props) {
     })();
   }, [refreshList]);
 
-  // Heal stale template clones once per load (v0.13.2). Workflows cloned from
-  // a gallery template BEFORE the v0.13.1 fix froze the old config — action
-  // cards with `unattended:false` (so write_file/run_shell silently deny-gated
-  // → the flow produced nothing) and a `verifyCmd:"npm test"` that exited 254
-  // and looped the critic. `healStaleTemplateClones` re-syncs the execution
-  // config of UNMODIFIED clones (same card ids + identical prompts) from their
-  // source template; user-customized clones are left untouched. Idempotent: a
-  // re-heal of an already-healed clone reports `changed:false`, so this is safe
-  // to run on every mount.
+  // Bring saved flows up to date once per load: the few template mistakes that
+  // live on in copies (see heal-templates.ts). It never turns on auto-approve
+  // or adds a tool. Idempotent, so it is safe to run on every mount.
   const healed = useRef(false);
   useEffect(() => {
     if (healed.current) return;
@@ -222,7 +228,7 @@ export function WorkflowsPage({ status }: Props) {
         logDiag({
           level: "info",
           source: "workflows",
-          message: `healed ${changed.length} stale template clone(s) to current template config`,
+          message: `brought ${changed.length} saved flow(s) up to date`,
         });
         await refreshList();
       } catch (e) {
@@ -249,23 +255,6 @@ export function WorkflowsPage({ status }: Props) {
         }),
       );
   }, [getSettings]);
-
-  // Resolve the active agent write-workspace for the RunPanel indicator.
-  // Mirrors ChatWindow's mount fetch. A failed read must not block or error
-  // the page — leave it `undefined` so the indicator simply stays hidden.
-  useEffect(() => {
-    api
-      .agentGetWorkspace()
-      .then(setWorkspace)
-      .catch((e) =>
-        logDiag({
-          level: "warn",
-          source: "workflows",
-          message: "agentGetWorkspace failed — workspace indicator hidden",
-          detail: e,
-        }),
-      );
-  }, []);
 
   // Non-throwing graph validation drives both the inline warning and the
   // run-button gate. Only the *topology* (which cards exist + how they're
@@ -405,6 +394,7 @@ export function WorkflowsPage({ status }: Props) {
   useEffect(() => () => flushSave(), [flushSave]);
 
   function openWorkflow(w: Workflow) {
+    setNotice(null);
     setSelected(w);
     setName(w.name);
     setCards(w.graph.cards);
@@ -516,6 +506,14 @@ export function WorkflowsPage({ status }: Props) {
         created_at: now,
         updated_at: now,
       });
+      const schedules = parsed.removedSchedules
+        .map((r) => `${r.card} (${r.schedule})`)
+        .join(", ");
+      setNotice(
+        `Imported. Open each card and Arm it before the Flow can run.${
+          schedules ? ` Schedules were not imported: ${schedules}.` : ""
+        }`,
+      );
     } catch (e) {
       setImportErr(`Failed to import: ${e}`);
     }
@@ -661,98 +659,102 @@ export function WorkflowsPage({ status }: Props) {
     [status, userProfile, cards],
   );
 
-  /**
-   * Best-effort: start the local server for the card's pinned model if
-   * it differs from the currently-loaded one. Cloud Ollama models
-   * (anything ending with `:cloud`) bypass startup — the daemon routes
-   * them directly. Native + MLX + local Ollama models need a Start call
-   * so the agent loop has a serving endpoint.
-   */
-  async function ensureCardModelLoaded(card: WorkflowCard): Promise<void> {
-    if (!card.model) return;
-    if (card.model.endsWith(":cloud")) return; // daemon-routed, no start needed
-    if (status?.model === card.model && status?.running) return;
-    const backend =
-      card.backend === "native" ||
-      card.backend === "mlx" ||
-      card.backend === "ollama"
-        ? card.backend
-        : (status?.backend ?? "ollama");
-    try {
-      // The App-level `server-status` listener picks up the new state
-      // on the next tick — no setter wiring needed here.
-      await api.startServer(card.model, backend);
-    } catch (e) {
-      // Non-fatal — the agent loop may still succeed (cloud routing,
-      // pre-existing daemon, etc.). Surface in the diag layer so the
-      // user has a breadcrumb if the run fails downstream.
-      logDiag({
-        level: "info",
-        source: "workflows",
-        message: `ensureCardModelLoaded: startServer failed for ${card.model} (${backend}); continuing`,
-        detail: e,
+  // The latest backend status, for code that outlives the render it started in.
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
+  /** Approvals a run still needs from the user, asked before anything starts. */
+  const [preRun, setPreRun] = useState<PreRunCheck | null>(null);
+
+  /** Cards that run before the one being edited. */
+  const formUpstream = useMemo(
+    () => (formCard ? cardsBefore({ cards, edges }, formCard.id) : []),
+    [formCard, cards, edges],
+  );
+
+  const launch = useCallback(
+    (graph: WorkflowGraph, scope: RunScope) => {
+      if (!selected) return;
+      const scoped = cardsForRun(graph, scope);
+      const opts = baseRunOpts(scoped);
+      if (!opts) return;
+      // Provider owns the gating + AbortController. `start()` returns
+      // false synchronously when a run is already in flight, so two
+      // near-simultaneous entry points can't both spawn.
+      const accepted = run.start({
+        workflowId: selected.id,
+        graph,
+        opts: { ...opts, ...scope },
+        // Native + MLX cold-starts can be 10-30s; cloud paths no-op.
+        preflight: (signal) =>
+          preloadCardModels(scoped, {
+            getStatus: () => statusRef.current,
+            signal,
+          }),
       });
-    }
-  }
+      if (!accepted) setErr("A run is already in progress.");
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `run.start` is memoized in the provider; the `run` aggregate is not.
+    [selected, baseRunOpts, run.start],
+  );
+
+  /**
+   * The one way this page starts a run. Review comes first, then the folder the
+   * cards were approved for; only then does the provider load a model.
+   */
+  const startRun = useCallback(
+    async (scope: RunScope) => {
+      setErr(null);
+      const graph: WorkflowGraph = { cards, edges };
+      try {
+        const scoped = cardsForRun(graph, scope);
+        assertCardsReviewed(scoped);
+        const { workspace_root: root } = await api.agentWorkspaceStatus();
+        const folder = cardsNeedingWorkspace(scoped, root);
+        const presets = loadAllPresets();
+        const web = scoped.filter(
+          (c, i) =>
+            c.egressAck === undefined &&
+            readsAndReachesWeb(c, presets, scoped.slice(0, i)),
+        );
+        if (folder.length === 0 && web.length === 0) {
+          launch(graph, scope);
+          return;
+        }
+        setPreRun({
+          folder,
+          web,
+          root,
+          approve: (anySite) => {
+            setPreRun(null);
+            const approved = cards.map((c) => {
+              const here = folder.includes(c) ? approveForWorkspace(c, root) : c;
+              return web.includes(c) ? { ...here, egressAck: anySite } : here;
+            });
+            setCards(approved);
+            launch({ cards: approved, edges }, scope);
+          },
+        });
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [cards, edges, launch],
+  );
 
   function runWorkflowNow() {
-    setErr(null);
     if (!selected || !validation.ok) {
       setErr("Fix the chain warning before running.");
       return;
     }
-    const opts = baseRunOpts();
-    if (!opts) return;
-    // Provider owns the gating + AbortController. `start()` returns
-    // false synchronously when a run is already in flight, so two
-    // near-simultaneous entry points can't both spawn.
-    const accepted = run.start({
-      workflowId: selected.id,
-      graph: { cards, edges },
-      opts,
-      preflight: async (signal) => {
-        // Pre-load each card's model under the abort signal. Native +
-        // MLX cold-starts can be 10-30s; cloud paths no-op.
-        const loaded = new Set<string>();
-        for (const c of cards) {
-          if (signal.aborted) break;
-          if (c.model && loaded.has(c.model)) continue;
-          await ensureCardModelLoaded(c);
-          if (c.model) loaded.add(c.model);
-        }
-      },
-    });
-    if (!accepted) {
-      setErr("A run is already in progress.");
-    }
+    void startRun({});
   }
 
   // Stable identity so the canvas's per-node `onRun` wiring (and thus its
-  // `nodes` memo) doesn't churn on every streamed token. Depends on
-  // `run.start` — which is memoized in the provider — rather than the whole
-  // `run` aggregate (that object is rebuilt per token by `useWorkflowRun`).
+  // `nodes` memo) doesn't churn on every streamed token.
   const runSingleCard = useCallback(
-    (id: string) => {
-      setErr(null);
-      const card = cards.find((c) => c.id === id);
-      if (!card || !selected) return;
-      const opts = baseRunOpts([card]);
-      if (!opts) return;
-      const accepted = run.start({
-        workflowId: selected.id,
-        graph: { cards: [card], edges: [] },
-        opts,
-        preflight: async (signal) => {
-          if (signal.aborted) return;
-          await ensureCardModelLoaded(card);
-        },
-      });
-      if (!accepted) {
-        setErr("A run is already in progress.");
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `ensureCardModelLoaded` is recreated each render but only reads `status`, which already drives `baseRunOpts`; capturing it via that dep keeps the model gate fresh without re-creating this callback per token.
-    [cards, selected, baseRunOpts, run.start],
+    (id: string) => void startRun({ startCardId: id, onlyStartCard: true }),
+    [startRun],
   );
 
   // Re-run the whole graph but resume from a specific card (review UX #6):
@@ -763,35 +765,13 @@ export function WorkflowsPage({ status }: Props) {
   // downstream. Stable identity so `<RunSurface>` doesn't re-render per token.
   const runFromCard = useCallback(
     (id: string) => {
-      setErr(null);
-      if (!selected || !validation.ok) {
+      if (!validation.ok) {
         setErr("Fix the chain warning before running.");
         return;
       }
-      const startIdx = cards.findIndex((c) => c.id === id);
-      if (startIdx < 0) return;
-      const opts = baseRunOpts(cards.slice(startIdx));
-      if (!opts) return;
-      const accepted = run.start({
-        workflowId: selected.id,
-        graph: { cards, edges },
-        opts: { ...opts, startCardId: id },
-        preflight: async (signal) => {
-          const loaded = new Set<string>();
-          for (const c of cards.slice(startIdx)) {
-            if (signal.aborted) break;
-            if (c.model && loaded.has(c.model)) continue;
-            await ensureCardModelLoaded(c);
-            if (c.model) loaded.add(c.model);
-          }
-        },
-      });
-      if (!accepted) {
-        setErr("A run is already in progress.");
-      }
+      void startRun({ startCardId: id });
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- see runSingleCard: ensureCardModelLoaded reads `status`, which already drives `baseRunOpts`.
-    [cards, edges, selected, validation, baseRunOpts, run.start],
+    [validation, startRun],
   );
 
   // "Test this card" dry-run (CardForm). Runs ONE card in isolation against a
@@ -819,12 +799,21 @@ export function WorkflowsPage({ status }: Props) {
           "Load a model first (assign one to this card, or load a default in the chat picker).",
         );
       }
-      await ensureCardModelLoaded(card);
+      await assertMayStart([card], { scheduled: false });
+      await preloadCardModels([card], {
+        getStatus: () => statusRef.current,
+        signal,
+      });
       if (signal.aborted) throw new Error("Test cancelled.");
       const { runWorkflow } = await import("../../lib/workflow/runner");
       let finalOutput = "";
       const result = await runWorkflow(
-        { cards: [card], edges: [] },
+        // The card as edited, in its place in the flow, so a question asked
+        // before it in a real run is asked here too.
+        {
+          cards: [...cards.filter((c) => c.id !== card.id), card],
+          edges,
+        },
         {
           onCardOutput: (_id, text) => onDelta(text),
           onCardDone: (_id, r) => {
@@ -832,6 +821,8 @@ export function WorkflowsPage({ status }: Props) {
           },
         },
         {
+          startCardId: card.id,
+          onlyStartCard: true,
           // workflowId null → the run is NOT recorded in history (a test is not
           // a real run). initialInput seeds the card as if upstream produced it.
           workflowId: null,
@@ -842,6 +833,7 @@ export function WorkflowsPage({ status }: Props) {
           serverStatus: status,
           initialInput: sampleInput,
           signal,
+          askToContinue: run.askToContinue,
         },
       );
       const errored = result.cards.find((c) => c.status === "error");
@@ -851,8 +843,7 @@ export function WorkflowsPage({ status }: Props) {
       if (signal.aborted) throw new Error("Test cancelled.");
       return finalOutput;
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- ensureCardModelLoaded reads `status`, already a dep; run.runningWorkflowId read at call time via the captured `run`.
-    [status, run],
+    [status, run, cards, edges],
   );
 
   // Imperative focus hook the canvas registers into (review UX #5): clicking a
@@ -1017,8 +1008,9 @@ export function WorkflowsPage({ status }: Props) {
             <div className="dashboard-modal wf-import-modal">
               <h2 className="wf-import-title">Import a Flow</h2>
               <p className="wf-import-sub">
-                Paste a Flow you exported (or someone shared). It's validated
-                before it's saved.
+                Paste a Flow you exported (or someone shared). It arrives
+                switched off: no schedule, no auto-approve, and every card waits
+                for your review.
               </p>
               <textarea
                 className="wf-import-textarea"
@@ -1166,6 +1158,22 @@ export function WorkflowsPage({ status }: Props) {
           {err}
         </div>
       )}
+      {notice && (
+        <div
+          className="wf-warning"
+          data-testid="wf-notice"
+          onClick={() => setNotice(null)}
+        >
+          {notice}
+        </div>
+      )}
+      {preRun && (
+        <PreRunDialog
+          check={preRun}
+          onCancel={() => setPreRun(null)}
+          onApprove={preRun.approve}
+        />
+      )}
       <div className="wf-editor-body">
         <RunSurface
           cards={cards}
@@ -1186,6 +1194,8 @@ export function WorkflowsPage({ status }: Props) {
       {formCard && (
         <CardForm
           card={formCard}
+          upstream={formUpstream}
+          workspaceRoot={workspace}
           origin={formOrigin}
           isNew={formIsNew}
           onSave={saveCard}

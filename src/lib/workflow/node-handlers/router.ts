@@ -7,6 +7,7 @@
  */
 
 import type { WorkflowNodeConfig } from "../../../types";
+import { presetAllowlist } from "../capabilities";
 import { NODE_META } from "./metadata";
 import {
   coerceBackend,
@@ -46,7 +47,8 @@ export async function runRouter(ctx: NodeRunContext): Promise<string> {
     model: chosen.model,
     backend: coerceBackend(chosen.backend),
     systemPromptOverride: preset?.systemPromptOverride,
-    toolAllowlist: preset?.allowedTools,
+    // The role narrows the card's tools, it never adds one (see runSub).
+    narrowTo: preset ? presetAllowlist(ctx.presets, preset.id) : null,
     stream: true,
   });
 }

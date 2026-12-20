@@ -12,6 +12,7 @@ import { loadAllPresets } from "../../lib/agent-presets";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { generateAgentName } from "../../lib/agent-name";
 import { api } from "../../lib/tauri-api";
+import { approvedHere, CardApprovals, ReviewBanner } from "./CardSafety";
 import {
   applyMasterToggle,
   defaultCollapsed,
@@ -30,8 +31,14 @@ export interface FormOrigin {
   h: number;
 }
 
+const NO_CARDS: readonly WorkflowCard[] = [];
+
 interface Props {
   card: WorkflowCard;
+  /** Cards that run before this one. Their output can carry local data here. */
+  upstream?: readonly WorkflowCard[];
+  /** The live agent workspace: null = none chosen, undefined = not known yet. */
+  workspaceRoot?: string | null;
   origin: FormOrigin | null;
   /**
    * True when the form is creating a brand-new card. On save the card
@@ -468,6 +475,8 @@ function decodeSchedule(schedule: string | null): {
  */
 export function CardForm({
   card,
+  upstream = NO_CARDS,
+  workspaceRoot,
   origin,
   isNew,
   onSave,
@@ -587,10 +596,24 @@ export function CardForm({
   // identities lets their `memo` wrappers skip re-render on unrelated keystrokes
   // (typing in another field no longer repaints either block).
   const setTools = useCallback((next: string[]) => set("tools", next), [set]);
+  // Setting a schedule, like turning on auto-approve, approves the card for the
+  // folder that is open now.
   const setSchedule = useCallback(
-    (s: string | null) => set("schedule", s),
-    [set],
+    (s: string | null) =>
+      setDraft((d) => {
+        if ((d.schedule ?? null) === s) return d;
+        const next = { ...d, schedule: s };
+        return s ? approvedHere(next, workspaceRoot) : next;
+      }),
+    [workspaceRoot],
   );
+  const setUnattended = (on: boolean) =>
+    setDraft((d) => {
+      const next = { ...d, unattended: on };
+      return on ? approvedHere(next, workspaceRoot) : next;
+    });
+  const patchDraft = (patch: Partial<WorkflowCard>) =>
+    setDraft((d) => ({ ...d, ...patch }));
 
   // Animate the card out, then run the callback once the transition ends.
   // `mode` "fly" returns it to the origin rect; "fade" dissolves it in place.
@@ -678,9 +701,11 @@ export function CardForm({
           <div className="wf-form-body">
             {draft.needsReview === true && (
               <ReviewBanner
-                tools={draft.tools}
-                nodeType={draft.nodeType}
-                onArm={() => set("needsReview", false)}
+                card={draft}
+                presets={presets}
+                upstream={upstream}
+                workspaceRoot={workspaceRoot}
+                onChange={patchDraft}
               />
             )}
             <label className="wf-field">
@@ -903,19 +928,36 @@ export function CardForm({
               warning={schedWarn}
               onChange={setSchedule}
             />
+            {draft.schedule && draft.unattended === true && (
+              <p className="wf-field-hint wf-sched-warn">
+                Scheduled with auto-approve: when it fires, this card runs its
+                tools without you, shell commands and MCP tools included.
+              </p>
+            )}
             <label className="wf-field wf-field-check">
               <input
                 type="checkbox"
                 checked={draft.unattended === true}
-                onChange={(e) => set("unattended", e.target.checked)}
+                onChange={(e) => setUnattended(e.target.checked)}
               />
               <span>Auto-approve this agent's tool calls.</span>
             </label>
             <p className="wf-field-hint" style={{ marginTop: "-4px" }}>
-              When checked, this agent runs every tool call it issues without
-              prompting. Applies to manual and scheduled runs. Leave unchecked
-              if you want to review each tool call before it executes.
+              When checked, this agent runs its tool calls without asking, in
+              manual and scheduled runs, inside the folder you approve it for.
+              Irreversible actions such as deleting files stay blocked.
+              Unchecked: tools that need approval are refused, because a Flow
+              never stops to ask.
             </p>
+            {draft.needsReview !== true && (
+              <CardApprovals
+                card={draft}
+                presets={presets}
+                upstream={upstream}
+                workspaceRoot={workspaceRoot}
+                onChange={patchDraft}
+              />
+            )}
             {/* Phase 1.3 — per-card model params. Three optional inputs;
                 blank = backend default. Kept in a single row so the form
                 doesn't sprawl. */}
@@ -1073,6 +1115,7 @@ export function CardForm({
               <summary className="wf-collapse-summary">
                 <span>Advanced (halt gate · budget)</span>
                 {(draft.nodeConfig?.haltWhen != null ||
+                  draft.nodeConfig?.confirmBeforeNext != null ||
                   draft.nodeConfig?.maxTokens != null ||
                   draft.nodeConfig?.maxMs != null) && (
                   <span
@@ -1134,6 +1177,23 @@ export function CardForm({
                   shared scratchpad entry at the key equals the value (cards
                   write entries via the workflow_set tool). Blank key = never
                   halt.
+                </small>
+                <label>
+                  <span>Ask me before the next card</span>
+                  <input
+                    placeholder="a yes/no question, e.g. Do you own this system?"
+                    maxLength={500}
+                    data-testid="wf-confirm-question"
+                    value={draft.nodeConfig?.confirmBeforeNext ?? ""}
+                    onChange={(e) =>
+                      patchCfg({ confirmBeforeNext: e.target.value || null })
+                    }
+                  />
+                </label>
+                <small className="wf-field-hint">
+                  Froglips asks you this itself after the card finishes. Only Yes
+                  continues; No, closing the question, or 10 minutes without an
+                  answer stops the flow. Blank = do not ask.
                 </small>
                 {draft.nodeType !== "budget" && (
                   <>
@@ -1644,61 +1704,6 @@ const SchedulePicker = memo(function SchedulePicker({
   );
 });
 
-/* ── needsReview "Arm" banner ─────────────────────────────────────────────
- * A prominent warning shown ONLY while `draft.needsReview === true` — i.e. a
- * card the chat model authored with elevated capabilities. It lists the tools
- * the card was granted (and its nodeType when non-agent) so the human can see
- * what they're approving, and an "Arm this card" button that flips
- * `needsReview` to false. The runner + scheduler REFUSE to run the card until
- * this clears; saving alone never clears it (only the explicit button does),
- * so the gate can't be bypassed by hitting Save.
- */
-function ReviewBanner({
-  tools,
-  nodeType,
-  onArm,
-}: {
-  tools: string[];
-  nodeType?: WorkflowNodeType;
-  onArm: () => void;
-}) {
-  const nonAgent = nodeType && nodeType !== "agent" ? nodeType : null;
-  const nodeLabel = nonAgent
-    ? (WORKFLOW_NODE_TYPES.find((nt) => nt.value === nonAgent)?.label ??
-      nonAgent)
-    : null;
-  return (
-    <div className="wf-review-banner" role="alert">
-      <p className="wf-review-banner-title">
-        ⚠ This card was authored by the assistant with elevated tools and needs
-        review.
-      </p>
-      {nodeLabel && (
-        <p className="wf-review-banner-line">
-          Node type: <strong>{nodeLabel}</strong>
-        </p>
-      )}
-      <p className="wf-review-banner-line">
-        Tools granted:
-        {tools.length === 0 ? (
-          <span className="wf-review-banner-none"> role default (none)</span>
-        ) : (
-          <span className="wf-review-banner-tools">
-            {tools.map((t) => (
-              <code key={t} className="wf-review-banner-tool">
-                {t}
-              </code>
-            ))}
-          </span>
-        )}
-      </p>
-      <button type="button" className="wf-btn wf-review-arm" onClick={onArm}>
-        Arm this card
-      </button>
-    </div>
-  );
-}
-
 /* ── Orchestration node config editor ────────────────────────────────────
  * Shown only for non-"agent" node types. Renders the subset of
  * WorkflowNodeConfig fields relevant to the active node type. Each control
@@ -1855,7 +1860,8 @@ function NodeConfigEditor({
           </label>
           <label>
             <span>Verify command (optional)</span>
-            <input
+            <textarea
+              rows={2}
               placeholder="e.g. npm test --silent"
               value={config.verifyCmd ?? ""}
               onChange={(e) => patch({ verifyCmd: e.target.value || null })}
@@ -1866,8 +1872,9 @@ function NodeConfigEditor({
             style={{ color: "var(--danger, #d33)" }}
           >
             Runs as a REAL shell command on your machine before every critique
-            pass — exit code + output ground the critic's score. Only set
-            commands you would run yourself in a terminal.
+            pass — exit code + output ground the critic's score. Needs
+            auto-approve, like the run_shell tool. Only set commands you would
+            run yourself in a terminal.
           </small>
         </>
       )}
@@ -2331,8 +2338,10 @@ const ToolPicker = memo(function ToolPicker({
         })}
       </div>
       <p className="wf-field-hint">
-        No tools selected = role default tools. Click a category checkbox to
-        toggle every tool in that group at once.
+        No tools selected = the role&apos;s own tools. A role without a tool
+        list, such as General, gets every tool, including shell, the web and
+        connected MCP servers. Click a category checkbox to toggle every tool in
+        that group at once.
       </p>
     </div>
   );

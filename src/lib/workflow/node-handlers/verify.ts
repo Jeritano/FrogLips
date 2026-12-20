@@ -1,0 +1,149 @@
+/* ── Verify command ──────────────────────────────────────────────────────────
+ *
+ * A card's own shell command. It gets the same treatment as a `run_shell` tool
+ * call: tool settings, risk class, project policy, approval, then an audit row
+ * for every outcome, refusals included.
+ */
+
+import type { AuditApproval, AuditOutcome } from "../../../types";
+import {
+  classifyToolRisk,
+  recordAuditSafe,
+  SHELL_TOOL,
+} from "../../agent-loop/dispatch";
+import { policyDecisionFor } from "../../agent-loop/runner";
+import { api } from "../../tauri-api";
+import { errMsg } from "./shared";
+import type { NodeRunContext } from "./types";
+
+/** Tail of the verify command's combined stdout+stderr fed to the critic. */
+const VERIFY_OUTPUT_TAIL = 2000;
+/** Wall-clock budget (seconds) for a verify command — builds/test suites
+ *  routinely outlive the 30s shell default. Rust clamps to [1, 600]. */
+const VERIFY_TIMEOUT_SECS = 300;
+
+export interface VerifyOutcome {
+  /** Process exit code; null when the command did not run. */
+  exitCode: number | null;
+  /** Last ~{@link VERIFY_OUTPUT_TAIL} chars of combined stdout+stderr. */
+  tail: string;
+}
+
+/** Why the command may not run, or null when it may. */
+async function refusal(
+  ctx: NodeRunContext,
+  cmd: string,
+): Promise<{ kind: string; message: string } | null> {
+  const { base } = ctx;
+  if (base.disabledTools?.includes(SHELL_TOOL)) {
+    return {
+      kind: "tool_disabled",
+      message: "run_shell is switched off in Skills & Tools",
+    };
+  }
+  if (base.dryRun) {
+    return { kind: "dry_run", message: "dry run, nothing was executed" };
+  }
+  const args = { command: cmd };
+  const risk = await classifyToolRisk(SHELL_TOOL, args);
+  const verdict = policyDecisionFor(base.projectPolicy, SHELL_TOOL, args, risk);
+  if (verdict === "denied") {
+    return { kind: "policy_denied", message: "denied by the project policy" };
+  }
+  if (verdict === "auto") return null;
+  const decision = await base.requestConfirmation(SHELL_TOOL, args, risk);
+  if (decision.approve) return null;
+  return {
+    kind: decision.reason ?? "user_deny",
+    message:
+      "not approved (turn on auto-approve for this card to let it run its verify command)",
+  };
+}
+
+/**
+ * Run `cmd` through the confined shell. A refusal or an execution failure folds
+ * into the outcome instead of failing the card: the critic still gets a signal
+ * to score against.
+ */
+export async function runVerifyCommand(
+  ctx: NodeRunContext,
+  cmd: string,
+): Promise<VerifyOutcome> {
+  const started = performance.now();
+  const audit = (
+    approval: AuditApproval,
+    outcome: AuditOutcome,
+    resultBody: string,
+    errorKind: string | null = null,
+  ) =>
+    recordAuditSafe({
+      toolName: SHELL_TOOL,
+      args: { command: cmd },
+      resultBody,
+      durationMs: performance.now() - started,
+      approval,
+      outcome,
+      errorKind,
+      conversationId: ctx.base.conversationId,
+      workflowRunId: ctx.base.workflowRunId ?? null,
+    });
+
+  let refused: { kind: string; message: string } | null;
+  try {
+    refused = await refusal(ctx, cmd);
+  } catch (e) {
+    refused = { kind: "risk_check_failed", message: errMsg(e) };
+  }
+  if (!refused && ctx.signal.aborted) {
+    refused = { kind: "aborted", message: "the run was stopped" };
+  }
+  if (refused) {
+    audit("denied", "denied", refused.message, refused.kind);
+    ctx.emit(`Verification did not run: ${refused.message}\n`);
+    return {
+      exitCode: null,
+      tail: `[verification command did not run: ${refused.message}]`,
+    };
+  }
+
+  ctx.emit(`Running verification: ${cmd}\n`);
+  // Cancel the exact operation when the run is stopped or a time budget fires;
+  // otherwise the command outlives the run by up to VERIFY_TIMEOUT_SECS.
+  const opId = `wf-verify-${crypto.randomUUID()}`;
+  const onAbort = () => {
+    void api.agentCancelShell(opId).catch(() => undefined);
+  };
+  ctx.signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const r = await api.agentRunShell(
+      cmd,
+      {
+        cwd: ctx.base.workspaceRoot ?? undefined,
+        timeout_secs: VERIFY_TIMEOUT_SECS,
+      },
+      opId,
+    );
+    audit("user_allowed", "ok", JSON.stringify(r));
+    const combined = [r.stdout, r.stderr].filter(Boolean).join("\n");
+    const tail =
+      combined.length > VERIFY_OUTPUT_TAIL
+        ? `…${combined.slice(-VERIFY_OUTPUT_TAIL)}`
+        : combined;
+    ctx.emit(
+      `Verification exit code: ${r.exit_code}${r.timed_out ? " (timed out)" : ""}\n`,
+    );
+    return {
+      exitCode: r.exit_code,
+      tail: r.timed_out ? `${tail}\n[verification timed out]` : tail,
+    };
+  } catch (e) {
+    audit("user_allowed", "error", errMsg(e), "verify_failed");
+    ctx.emit(`Verification failed to run: ${errMsg(e)}\n`);
+    return {
+      exitCode: null,
+      tail: `[verification command failed to execute: ${errMsg(e)}]`,
+    };
+  } finally {
+    ctx.signal.removeEventListener("abort", onAbort);
+  }
+}

@@ -6,7 +6,13 @@
 
 import type { WorkflowNodeConfig } from "../../../types";
 import { NODE_META } from "./metadata";
-import { coerceBackend, parseScore, runSub, taskText } from "./shared";
+import {
+  coerceBackend,
+  fencedSubRun,
+  parseScore,
+  runSub,
+  taskText,
+} from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
 
 /** Compile-time structural view of the config fields this handler reads. */
@@ -18,7 +24,6 @@ export type CascadeConfig = Pick<
   | "criticBackend"
   | "escalateModel"
   | "escalateBackend"
-  | "verifyCmd"
 >;
 
 /** Cascade: cheap/local model first; escalate to a stronger model if it scores low. */
@@ -33,7 +38,7 @@ export async function runCascade(ctx: NodeRunContext): Promise<string> {
     cfg.criticPrompt ??
     "Score 0-100 how well this answer solves the task. Reply with only 'SCORE: <number>' followed by one short reason.";
   const critique = await runSub(ctx, {
-    userContent: `${scoreInstr}\n\n## Task\n${task}\n\n## Answer\n${baseAns}`,
+    userContent: `${scoreInstr}\n\n## Task\n${task}\n\n## Answer\n${fencedSubRun(baseAns, "draft")}`,
     model: cfg.criticModel,
     backend: coerceBackend(cfg.criticBackend),
     stream: false,
@@ -46,7 +51,7 @@ export async function runCascade(ctx: NodeRunContext): Promise<string> {
   // short (the critique) so it builds on the cheap pass instead of re-solving
   // from scratch. Mirrors the critic loop's revise prompt.
   return runSub(ctx, {
-    userContent: `A cheaper model produced the draft below; a critic judged it insufficient. Produce a better, correct, and complete answer — fix the problems the critique raises rather than starting over. Output ONLY the improved answer.\n\n## Task\n${task}\n\n## Previous draft\n${baseAns}\n\n## Critique\n${critique}`,
+    userContent: `A cheaper model produced the draft below; a critic judged it insufficient. Produce a better, correct, and complete answer — fix the problems the critique raises rather than starting over. Output ONLY the improved answer.\n\n## Task\n${task}\n\n## Previous draft\n${fencedSubRun(baseAns, "draft")}\n\n## Critique\n${fencedSubRun(critique, "critique")}`,
     model: cfg.escalateModel,
     backend: coerceBackend(cfg.escalateBackend),
     stream: true,

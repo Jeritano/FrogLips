@@ -15,6 +15,11 @@ const h = vi.hoisted(() => ({
   ),
   workflowGet: vi.fn(),
   startServer: vi.fn(async () => undefined),
+  workspaceStatus: vi.fn(async () => ({
+    workspace_root: "/proj" as string | null,
+    unavailable: null as string | null,
+  })),
+  notify: vi.fn(async () => undefined),
   parseWorkflow: vi.fn(),
   resolveLinearOrder: vi.fn(),
   runningWorkflowId: null as number | null,
@@ -31,7 +36,12 @@ vi.mock("@tauri-apps/api/event", () => ({
   ),
 }));
 vi.mock("../../tauri-api", () => ({
-  api: { workflowGet: h.workflowGet, startServer: h.startServer },
+  api: {
+    workflowGet: h.workflowGet,
+    startServer: h.startServer,
+    agentWorkspaceStatus: h.workspaceStatus,
+    agentShowNotification: h.notify,
+  },
 }));
 vi.mock("../run-context", () => ({
   useWorkflowRunControl: () => ({
@@ -63,6 +73,8 @@ function card(over: Record<string, unknown> = {}) {
     model: "llama",
     backend: "ollama",
     needsReview: false,
+    unattended: true,
+    armedWorkspace: "/proj",
     ...over,
   };
 }
@@ -99,10 +111,8 @@ async function fireTrigger() {
     h.handlers["workflow-trigger"]?.({
       payload: { workflow_id: 1, card_id: "c1" },
     });
-    // let the handler's async IIFE settle: workflowGet → parse → start
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    // let the handler's async IIFE settle: workflowGet → checks → start
+    for (let i = 0; i < 10; i++) await Promise.resolve();
   });
 }
 
@@ -114,6 +124,12 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
     h.parseWorkflow.mockReset();
     h.resolveLinearOrder.mockReset();
     h.runningWorkflowId = null;
+    h.notify.mockClear();
+    h.startServer.mockClear();
+    h.workspaceStatus.mockResolvedValue({
+      workspace_root: "/proj",
+      unavailable: null,
+    });
   });
 
   afterEach(() => {
@@ -147,6 +163,42 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
   it("ignores a trigger while another run is already in progress", async () => {
     h.runningWorkflowId = 7;
     seed([card()]);
+    await mount();
+    await fireTrigger();
+    expect(h.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses a card approved for another folder, and says so once", async () => {
+    seed([card({ armedWorkspace: "/other" })]);
+    await mount();
+    await fireTrigger();
+    await fireTrigger();
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.startServer).not.toHaveBeenCalled();
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(String(h.notify.mock.calls[0])).toContain("/other");
+  });
+
+  it("refuses a card that was never approved for a folder", async () => {
+    seed([card({ armedWorkspace: null })]);
+    await mount();
+    await fireTrigger();
+    expect(h.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses while the chosen folder is unavailable", async () => {
+    h.workspaceStatus.mockResolvedValue({
+      workspace_root: null,
+      unavailable: "/Volumes/Drive/proj",
+    });
+    seed([card({ armedWorkspace: "/Volumes/Drive/proj" })]);
+    await mount();
+    await fireTrigger();
+    expect(h.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses a trigger for a card that is no longer in the flow", async () => {
+    seed([card({ id: "other" })]);
     await mount();
     await fireTrigger();
     expect(h.start).not.toHaveBeenCalled();
