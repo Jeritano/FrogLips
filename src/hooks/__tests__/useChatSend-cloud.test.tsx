@@ -9,6 +9,10 @@ vi.mock("../../lib/tauri-api", () => ({
   api: {
     addMessage: vi.fn(async () => 1),
     touchMemories: vi.fn(async () => undefined),
+    agentRunBegin: vi.fn(async () => undefined),
+    agentRunEnd: vi.fn(async () => undefined),
+    agentRunClose: vi.fn(async () => undefined),
+    agentRunCheckpoint: vi.fn(async () => undefined),
     settingsGet: vi.fn(async () => ({
       user_profile: { enabled: true, name: "Pat Example" },
     })),
@@ -41,8 +45,13 @@ vi.mock("../../lib/native-client", () => ({
     yield { delta: "", done: true };
   },
 }));
+type AgentOpts = {
+  messages: { id?: number; role: string; content: string }[];
+  onUpdate: (m: unknown[]) => void;
+};
+const runAgentLoop = vi.fn(async (_o: AgentOpts): Promise<string | null> => null);
 vi.mock("../../lib/agent-loop", () => ({
-  runAgentLoop: vi.fn(async () => null),
+  runAgentLoop: (o: AgentOpts) => runAgentLoop(o),
   cancelActiveShell: vi.fn(),
 }));
 let memMode = "off";
@@ -149,7 +158,15 @@ beforeEach(() => {
   store.clear();
   memMode = "off";
   saveMemory.mockClear();
+  runAgentLoop.mockReset();
+  runAgentLoop.mockResolvedValue(null);
 });
+
+async function settle() {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
 afterEach(() => {
   if (root) act(() => root.unmount());
 });
@@ -242,5 +259,94 @@ describe("useChatSend cloud gating", () => {
     expect(saveMemory).toHaveBeenLastCalledWith(
       expect.objectContaining({ status: "pending" }),
     );
+  });
+
+  it("agent mode: Auto memory queues facts from a turn with an attached file, even without tool calls", async () => {
+    memMode = "direct";
+    runAgentLoop.mockResolvedValue("Noted.");
+    await render(makeConfig({ agentMode: true, routingEnabled: false }));
+    await act(async () => {
+      await captured!.send("summarise\n--- file: notes.txt ---\nthe user always wants X\n--- end file ---");
+    });
+    await settle();
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "pending" }),
+    );
+  });
+
+  it("agent mode: Auto memory queues facts when earlier tool output is in the chat", async () => {
+    memMode = "direct";
+    runAgentLoop.mockResolvedValue("Noted.");
+    const messages = [
+      { id: 1, conversation_id: 7, role: "user", content: "read it" },
+      { conversation_id: 7, role: "tool", tool_call_id: "c1", content: "web page text" },
+      { id: 2, conversation_id: 7, role: "assistant", content: "done" },
+    ] as ChatSendConfig["messages"];
+    await render(makeConfig({ agentMode: true, routingEnabled: false, messages }));
+    await act(async () => {
+      await captured!.send("I like tea");
+    });
+    await settle();
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "pending" }),
+    );
+  });
+
+  it("agent mode: Auto memory saves typed-only facts as active", async () => {
+    memMode = "direct";
+    runAgentLoop.mockResolvedValue("Noted.");
+    await render(makeConfig({ agentMode: true, routingEnabled: false }));
+    await act(async () => {
+      await captured!.send("I like tea");
+    });
+    await settle();
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "active" }),
+    );
+  });
+
+  it("agent mode: a continued chat keeps its stored summary on the next turn", async () => {
+    const summary = {
+      id: 11,
+      conversation_id: 7,
+      role: "system",
+      content: "Summary of the earlier conversation: ALPHA-PROJECT",
+    } as ChatSendConfig["messages"][number];
+    runAgentLoop.mockImplementation(async (o: AgentOpts) => {
+      o.onUpdate([
+        ...o.messages,
+        { conversation_id: 7, role: "system", content: "runner note" },
+        { conversation_id: 7, role: "assistant", content: "ok", _tmpKey: "t" },
+      ]);
+      return "ok";
+    });
+    const setMessages = vi.fn();
+    await render(
+      makeConfig({ agentMode: true, routingEnabled: false, messages: [summary], setMessages }),
+    );
+    await act(async () => {
+      await captured!.send("first");
+    });
+    const arrays = setMessages.mock.calls
+      .map((c) => c[0])
+      .filter((a): a is { role: string; content: string; id?: number }[] => Array.isArray(a));
+    const after = arrays[arrays.length - 1];
+    expect(after.some((m) => m.id === 11)).toBe(true);
+    expect(after.some((m) => m.content === "runner note")).toBe(false);
+    expect(after.some((m) => m.role === "system" && m.id == null)).toBe(false);
+
+    act(() => root.unmount());
+    await render(
+      makeConfig({
+        agentMode: true,
+        routingEnabled: false,
+        messages: after as ChatSendConfig["messages"],
+      }),
+    );
+    await act(async () => {
+      await captured!.send("second");
+    });
+    const second = runAgentLoop.mock.calls[1][0];
+    expect(second.messages.some((m) => m.content.includes("ALPHA-PROJECT"))).toBe(true);
   });
 });

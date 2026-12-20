@@ -6,8 +6,12 @@
  *   - Ollama cloud tags, both `<name>:cloud` and `<name>:<size>-cloud`, plus any
  *     Ollama model the daemon itself reports as remote (renamed copies);
  *   - the built-in OpenRouter backend (always remote);
- *   - user custom backends, decided by the host of their `base_url`
- *     (loopback / private / `.local` hosts are local).
+ *   - user custom backends, decided by the host of their `base_url`.
+ *
+ * Two questions use different host rules. The inference gate asks "does this
+ * use local hardware I must protect?" (loopback and private-network hosts:
+ * yes). Privacy asks "does this content leave this Mac?" (only loopback stays
+ * on the Mac; a LAN, VPN or tailnet box is another machine).
  */
 
 /** True for an Ollama tag that the daemon forwards to ollama.com. */
@@ -18,14 +22,14 @@ export function isOllamaCloudTag(model: string | null | undefined): boolean {
 }
 
 /**
- * Whether a host (from a custom backend's `base_url`) is a LOCAL inference
- * server: loopback, RFC1918 / CGNAT private space, link-local, IPv6 ULA, or an
- * mDNS `.local` name. Returns null when the URL cannot be parsed, so each
- * caller picks its own conservative default.
+ * Where a custom backend's `base_url` host is: "mac" (loopback only),
+ * "network" (RFC1918 / CGNAT private space, link-local, IPv6 ULA, mDNS
+ * `.local`), or "remote". Null when the URL cannot be parsed, so each caller
+ * picks its own conservative default.
  */
-export function classifyInferenceHost(
+export function classifyHostReach(
   baseUrl: string | undefined | null,
-): "local" | "remote" | null {
+): "mac" | "network" | "remote" | null {
   if (typeof baseUrl !== "string" || baseUrl.length === 0) return null;
   let host: string;
   try {
@@ -40,24 +44,38 @@ export function classifyInferenceHost(
     .replace(/^\[/, "")
     .replace(/\]$/, "");
   if (h === "") return null;
-  if (h === "localhost" || h.endsWith(".localhost")) return "local";
-  if (h.endsWith(".local")) return "local";
-  if (h === "::1" || h === "::") return "local";
-  if (h.startsWith("fe80:")) return "local";
-  if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return "local";
+  if (h === "localhost" || h.endsWith(".localhost")) return "mac";
+  if (h === "::1" || h === "::") return "mac";
+  if (h.endsWith(".local")) return "network";
+  if (h.startsWith("fe80:")) return "network";
+  if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return "network";
   const v4 = h.match(/^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (v4) {
     const o = v4.slice(1).map((n) => Number(n));
     if (o.some((n) => n > 255)) return "remote";
     const [a, b] = o;
-    if (a === 127 || a === 10) return "local";
-    if (a === 192 && b === 168) return "local";
-    if (a === 172 && b >= 16 && b <= 31) return "local";
-    if (a === 169 && b === 254) return "local";
-    if (a === 100 && b >= 64 && b <= 127) return "local";
+    if (a === 127) return "mac";
+    if (a === 0 && o.every((n) => n === 0)) return "mac";
+    if (a === 10) return "network";
+    if (a === 192 && b === 168) return "network";
+    if (a === 172 && b >= 16 && b <= 31) return "network";
+    if (a === 169 && b === 254) return "network";
+    if (a === 100 && b >= 64 && b <= 127) return "network";
     return "remote";
   }
   return "remote";
+}
+
+/**
+ * Inference-gate view of a host: "local" for anything on this Mac or the
+ * private network (protect local hardware), else "remote"; null if unparseable.
+ */
+export function classifyInferenceHost(
+  baseUrl: string | undefined | null,
+): "local" | "remote" | null {
+  const r = classifyHostReach(baseUrl);
+  if (r === null) return null;
+  return r === "remote" ? "remote" : "local";
 }
 
 /** id → base_url for the user's custom backends (populated from settings). */
@@ -110,7 +128,8 @@ export function isOllamaCloudModel(model: string | null | undefined): boolean {
 }
 
 /**
- * Where a backend/model pair runs. "remote" = data leaves this Mac;
+ * Where a backend/model pair runs. "local" = on this Mac; "network" = a custom
+ * backend on another machine in the private network; "remote" = the internet;
  * "unknown" = a custom backend whose host is not registered or parseable.
  * For custom backends `model` carries the backend id (the picker convention).
  */
@@ -118,13 +137,13 @@ export function modelLocation(
   backend: string | null | undefined,
   model: string | null | undefined,
   baseUrl?: string | null,
-): "local" | "remote" | "unknown" {
+): "local" | "network" | "remote" | "unknown" {
   if (backend === "openrouter") return "remote";
   if (backend === "custom") {
     const url = baseUrl ?? customBackendBaseUrl(model);
-    const cls = classifyInferenceHost(url);
+    const cls = classifyHostReach(url);
     if (cls === null) return "unknown";
-    return cls;
+    return cls === "mac" ? "local" : cls;
   }
   if (backend === "mlx" || backend === "native") return "local";
   // "ollama" and the unset/unknown default both run through the Ollama daemon.
@@ -132,9 +151,9 @@ export function modelLocation(
 }
 
 /**
- * Privacy test: true when content sent to this model may leave the Mac. An
- * unclassifiable custom backend counts as cloud, so private context is never
- * sent on a guess.
+ * Privacy test: true when content sent to this model leaves this Mac (cloud,
+ * another machine on the network, or an unclassifiable custom backend), so
+ * private context is never sent on a guess.
  */
 export function isCloudModel(
   backend: string | null | undefined,

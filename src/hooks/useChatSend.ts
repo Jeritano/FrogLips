@@ -57,11 +57,11 @@ import { formatUserProfile } from "../lib/user-profile";
 import {
   loadRoutes,
   routeChatMessage,
-  typedTextOnly,
   type RouteDecision,
 } from "../lib/chat-router";
 import { loadAllPresets } from "../lib/agent-presets";
 import { privateContextAllowed } from "../lib/cloud-sharing";
+import { turnHasExternalContent } from "../lib/auto-memory-trust";
 import {
   loadRunSettings,
   mergeResumeSettings,
@@ -848,7 +848,11 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             // this send's controller was aborted.
             if (ctrl.signal.aborted) return;
             if (snap && isStreamConvActive()) {
-              setMessages(snap.filter((m) => m.role !== "system"));
+              // Drop this send's preamble and the runner's own system notes;
+              // keep stored system rows (a continued chat's summary).
+              setMessages(
+                snap.filter((m) => m.role !== "system" || m.id != null),
+              );
               // Retire the in-flight bubble unless a new iteration already
               // started streaming into the accumulator (cleared synchronously
               // in onUpdate, so non-empty here means fresh text arrived since).
@@ -1118,13 +1122,18 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             }
 
             if (mode === "queue" || mode === "direct") {
-              // Facts drawn from a turn that read tool output wait for the
-              // user's approval even in Auto mode.
+              // Facts drawn from a turn whose context held tool output or
+              // attached files wait for the user's approval even in Auto mode.
+              const external = turnHasExternalContent({
+                text,
+                history: baseHistory,
+                toolOutputSeen,
+              });
               void extractAndSaveFacts(
                 text,
                 finalText,
                 conv.id,
-                toolOutputSeen ? "queue" : mode,
+                external ? "queue" : mode,
                 "agent-mode",
                 () => onMemoriesChanged?.(),
                 ctrl.signal,
@@ -1498,9 +1507,13 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
 
         if (mode === "queue" || mode === "direct") {
-          // Facts from a turn that carried attached files or document
-          // excerpts wait for approval even in Auto mode.
-          const external = ragBlock != null || typedTextOnly(text) !== text;
+          // Facts from a turn that carried attached files, document excerpts
+          // or tool output wait for approval even in Auto mode.
+          const external = turnHasExternalContent({
+            text,
+            history: baseHistory,
+            ragUsed: ragBlock != null,
+          });
           void extractAndSaveFacts(
             text,
             acc,

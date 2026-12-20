@@ -24,6 +24,52 @@ describe("renderMarkdown limits", () => {
     expect(Date.now() - t0).toBeLessThan(500);
   });
 
+  it("strikethrough runs count toward the inline limit", () => {
+    const t0 = Date.now();
+    const out = renderMarkdown("~a ".repeat(30000));
+    expect(out).toContain("md-plain-fallback");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it.each([
+    ["dash list markers", "- ".repeat(3000) + "x"],
+    ["numbered list markers", "1. ".repeat(3000) + "x"],
+    ["mixed quote and list markers", "> - ".repeat(1500) + "x"],
+  ])("deep nesting on one line (%s) falls back quickly", (_name, md) => {
+    const t0 = Date.now();
+    const out = renderMarkdown(md);
+    expect(out).toContain("md-plain-fallback");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it.each([
+    ["exclamation marks", "!".repeat(150000)],
+    ["backslashes", "\\".repeat(150000)],
+    ["angle autolinks", "<a@b.c> ".repeat(15000)],
+  ])("long runs of other inline openers (%s) fall back quickly", (_name, md) => {
+    const t0 = Date.now();
+    const out = renderMarkdown(md);
+    expect(out).toContain("md-plain-fallback");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it("a long code reply with many underscores and stars still renders as markdown", () => {
+    const body = Array.from(
+      { length: 1100 },
+      (_, i) => `def some_func_${i}(arg_one, arg_two):\n    return arg_one * arg_two ** 2`,
+    ).join("\n");
+    const out = renderMarkdown("Here is the module:\n\n```python\n" + body + "\n```\n");
+    expect(out).not.toContain("md-plain-fallback");
+    expect(out).toContain("<pre");
+    expect(out).toContain("some_func_1099");
+  });
+
+  it("snake_case identifiers in prose do not count as emphasis", () => {
+    const out = renderMarkdown("Use the_var_name ".repeat(3000) + "and **bold**");
+    expect(out).not.toContain("md-plain-fallback");
+    expect(out).toContain("<strong>bold</strong>");
+  });
+
   it("a parser failure falls back to plain text", async () => {
     await ensureKatexLoaded();
     const spy = vi.spyOn(katex, "renderToString").mockImplementation(() => {

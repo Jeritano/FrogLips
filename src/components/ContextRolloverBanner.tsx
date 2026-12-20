@@ -25,14 +25,23 @@ interface Props {
 /** Seconds to wait before auto-firing the rollover after the banner appears. */
 const AUTO_FIRE_DELAY_S = 5;
 
+/** True when the list is loaded for `convId` (not a previous chat's rows). */
+function messagesBelongTo(messages: Message[], convId: number): boolean {
+  if (messages.length === 0) return false;
+  return (
+    messages[0].conversation_id === convId &&
+    messages[messages.length - 1].conversation_id === convId
+  );
+}
+
 /**
  * Banner above the composer when the active conversation is past the
  * auto-continue threshold (~85% of the model's context window).
  *
  *  - Auto-fires after a short countdown only for a local model, once per
  *    conversation, after the real context size is known and the conversation
- *    has grown while open. A cloud model always needs an explicit click that
- *    names the provider.
+ *    has grown since its messages finished loading. A cloud model always
+ *    needs an explicit click that names the provider.
  *  - Never shows or fires while a reply or agent run is in progress.
  *  - A failure stops the countdown and offers "Try again"; the summary call
  *    can be cancelled while it runs.
@@ -71,9 +80,12 @@ export function ContextRolloverBanner({
   const [dismissedId, setDismissedId] = useState<number | null>(null);
   // Conversations that already had their one automatic attempt.
   const autoFiredRef = useRef<Set<number>>(new Set());
-  // Message count when this conversation/model was opened: opening or
-  // switching models alone never auto-fires.
-  const baselineRef = useRef<number>(messages.length);
+  // Message count from the first message list that belongs to this
+  // conversation and model: opening a chat (while its messages load) or
+  // switching models never auto-fires; only growth after that does.
+  const baselineRef = useRef<{ convId: number; key: string; count: number } | null>(
+    null,
+  );
   const workingRef = useRef(isWorking);
   workingRef.current = isWorking;
 
@@ -82,9 +94,26 @@ export function ContextRolloverBanner({
     setErr(null);
     setRolling(false);
     setReadyId(null);
-    baselineRef.current = messages.length;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversation?.id, sizeKey]);
+
+  const convId = conversation?.id ?? null;
+  useEffect(() => {
+    const b = baselineRef.current;
+    if (convId == null) {
+      baselineRef.current = null;
+      return;
+    }
+    if (b && b.convId === convId && b.key === sizeKey) return;
+    baselineRef.current = messagesBelongTo(messages, convId)
+      ? { convId, key: sizeKey, count: messages.length }
+      : null;
+  }, [convId, sizeKey, messages]);
+  const baseline = baselineRef.current;
+  const grewWhileOpen =
+    baseline != null &&
+    baseline.convId === convId &&
+    baseline.key === sizeKey &&
+    messages.length > baseline.count;
 
   const supported =
     !!status?.running && !!model && ROLLOVER_BACKENDS.has(status.backend ?? "");
@@ -106,7 +135,7 @@ export function ContextRolloverBanner({
     sizeKnown === sizeKey &&
     conversation != null &&
     !autoFiredRef.current.has(conversation.id) &&
-    messages.length > baselineRef.current;
+    grewWhileOpen;
 
   useEffect(() => {
     setCountdown(AUTO_FIRE_DELAY_S);

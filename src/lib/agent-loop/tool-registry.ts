@@ -52,6 +52,7 @@ function fenceSkillText<T extends { description?: unknown; steps_json?: unknown 
   return out;
 }
 import { recall, saveMemory } from "../memory-client";
+import { notSharedResult, privateContextAllowedFor } from "../cloud-sharing";
 import {
   DANGEROUS_TOOLS,
   agentRagSearch,
@@ -853,6 +854,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             kind: "empty",
             message: "query required",
           });
+        if (!privateContextAllowedFor(options.backend, options.model).memories)
+          return notSharedResult("memories");
         const k =
           typeof args.k === "number" && args.k > 0
             ? Math.min(20, Math.floor(args.k))
@@ -2727,7 +2730,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
+        if (!privateContextAllowedFor(options.backend, options.model).documents)
+          return notSharedResult("documents");
         const hits = await agentRagSearch(
           String(args.corpus_name ?? ""),
           String(args.query ?? ""),

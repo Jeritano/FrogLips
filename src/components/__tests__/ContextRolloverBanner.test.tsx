@@ -28,17 +28,22 @@ import { ContextRolloverBanner } from "../ContextRolloverBanner";
 const CONV = { id: 5, title: "c", model: null, created_at: 1 } as Conversation;
 const LOCAL = { running: true, backend: "ollama", model: "llama3:8b" } as ServerStatus;
 const CLOUD = { ...LOCAL, model: "gpt-oss:120b-cloud" } as ServerStatus;
-const msgs = (n: number) =>
-  Array.from({ length: n }, (_, i) => ({ conversation_id: 5, role: i % 2 ? "assistant" : "user", content: "x" }) as Message);
+const msgs = (n: number, convId = 5) =>
+  Array.from({ length: n }, (_, i) => ({ conversation_id: convId, role: i % 2 ? "assistant" : "user", content: "x" }) as Message);
 
 let root: Root;
 let el: HTMLElement;
 const onContinued = vi.fn();
-async function render(p: { status: ServerStatus; messages: Message[]; isWorking?: boolean }) {
+async function render(p: {
+  status: ServerStatus;
+  messages: Message[];
+  isWorking?: boolean;
+  conversation?: Conversation;
+}) {
   await act(async () => {
     root.render(
       <ContextRolloverBanner
-        conversation={CONV}
+        conversation={p.conversation ?? CONV}
         onContinued={onContinued}
         status={p.status}
         messages={p.messages}
@@ -93,6 +98,32 @@ describe("ContextRolloverBanner", () => {
     await render({ status: LOCAL, messages: msgs(8) });
     await tick(10);
     expect(runContinuation).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-fire when a long chat is opened and its messages load late", async () => {
+    const other = { ...CONV, id: 6 } as Conversation;
+    await render({ status: LOCAL, messages: msgs(2, 6), conversation: other });
+    // Switch to conversation 5: the previous chat's rows are still shown...
+    await render({ status: LOCAL, messages: msgs(2, 6) });
+    // ...then its own messages arrive.
+    await render({ status: LOCAL, messages: msgs(40) });
+    await tick(10);
+    expect(runContinuation).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-fire when a restored chat loads after an empty first render", async () => {
+    await render({ status: LOCAL, messages: [] });
+    await render({ status: LOCAL, messages: msgs(40) });
+    await tick(10);
+    expect(runContinuation).not.toHaveBeenCalled();
+  });
+
+  it("auto-continues once a late-loaded chat then grows", async () => {
+    await render({ status: LOCAL, messages: [] });
+    await render({ status: LOCAL, messages: msgs(40) });
+    await render({ status: LOCAL, messages: msgs(42) });
+    await tick(6);
+    expect(runContinuation).toHaveBeenCalledTimes(1);
   });
 
   it("stays hidden while a reply or run is in progress", async () => {

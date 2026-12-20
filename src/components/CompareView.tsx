@@ -11,12 +11,25 @@ import {
 import type { AllModels, Message, ServerStatus } from "../types";
 import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
 
-/** Earlier chat turns Compare may include: typed and replied text only (no
- *  tool results), so file contents an agent read are never sent along. */
+/** Earlier chat turns Compare may include: typed and replied text only. Tool
+ *  results and the agent's tool calls (with their arguments) are dropped, so
+ *  every request carries plain, well-formed turns. */
 export function compareContext(history: Message[]): Message[] {
-  return history.filter(
-    (m) => m.role === "user" || m.role === "assistant" || m.role === "system",
-  );
+  const out: Message[] = [];
+  for (const m of history) {
+    if (m.role !== "user" && m.role !== "assistant" && m.role !== "system") {
+      continue;
+    }
+    if (m.role === "assistant" && !(m.content ?? "").trim()) continue;
+    out.push({
+      id: m.id,
+      conversation_id: m.conversation_id,
+      role: m.role,
+      content: m.content,
+      ...(m.images ? { images: m.images } : {}),
+    });
+  }
+  return out;
 }
 
 /** Max models the user can line up side-by-side. Three columns is the practical

@@ -1,5 +1,5 @@
 import type { ServerStatus, WorkflowCard } from "../../types";
-import { isCloudModel } from "../model-locality";
+import { isCloudModel, isOllamaCloudModel } from "../model-locality";
 
 /**
  * Decide whether a flow card's pinned model needs `start_server` before the run,
@@ -14,6 +14,8 @@ export function cardModelToStart(
   status: ServerStatus | null | undefined,
 ): { model: string; backend: "ollama" | "mlx" | "native" } | null {
   if (!card.model) return null;
+  // A cloud tag only runs through Ollama, whatever backend is active now.
+  if (isOllamaCloudModel(card.model)) return null;
   const backend =
     card.backend === "native" ||
     card.backend === "mlx" ||

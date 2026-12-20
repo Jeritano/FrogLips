@@ -237,7 +237,9 @@ export function PrivacyPanel({
               <Cloud size={16} aria-hidden="true" />
               <span>
                 <strong>
-                  Cloud model active ({active?.model} via {provider}).
+                  {location === "network"
+                    ? `Model on another machine active (${active?.model} via ${provider}).`
+                    : `Cloud model active (${active?.model} via ${provider}).`}
                 </strong>{" "}
                 Each message you send goes to {provider} together with this
                 chat&apos;s earlier messages, attached images and any tool
@@ -261,8 +263,10 @@ export function PrivacyPanel({
         <section className="privacy-section">
           <h3>Sharing with cloud models</h3>
           <p className="privacy-muted">
-            Private context is added to messages sent to a cloud model only if
-            you switch it on here. Local models always get it.
+            Private context is added to messages sent to a cloud model, or to
+            a model on another machine in your network, only if you switch it
+            on here. Models on this Mac always get it. In agent mode the memory
+            and knowledge-search tools follow the same switches.
           </p>
           {SHARE_ROWS.map((r) => (
             <label key={r.kind} className="privacy-share-row">

@@ -1578,6 +1578,8 @@ export async function runAgentLoop(
                 conversationId: opts.conversationId,
                 workspaceRoot,
                 workflowRunId: opts.workflowRunId ?? null,
+                backend: opts.backend ?? "ollama",
+                model: opts.model,
               }),
               signal,
             );
@@ -2015,6 +2017,9 @@ export async function runAgentLoop(
                   // invocation start/end markers) can correlate back to the
                   // run that produced them. L-A2 (2026-05-28).
                   workflowRunId: opts.workflowRunId ?? null,
+                  // Run target, for the cloud-sharing checks in memory/RAG tools.
+                  backend: opts.backend ?? "ollama",
+                  model: opts.model,
                 }),
                 signal,
               );

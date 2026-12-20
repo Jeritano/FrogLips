@@ -2,7 +2,9 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
+  classifyHostReach,
   classifyInferenceHost,
+  customBackendBaseUrl,
   isCloudModel,
   isOllamaCloudModel,
   isOllamaCloudTag,
@@ -49,6 +51,26 @@ describe("model locality", () => {
     expect(modelLocation("custom", "missing")).toBe("unknown");
     expect(isCloudModel("custom", "missing")).toBe(true);
     expect(isCloudModel("openrouter", "anything")).toBe(true);
+  });
+
+  it("treats a custom backend on another machine in the network as off this Mac", () => {
+    registerCustomBackendHosts([
+      { id: "lan", base_url: "http://192.168.1.20:8000/v1" },
+      { id: "tailnet", base_url: "http://100.101.1.2:8000/v1" },
+      { id: "mdns", base_url: "http://gpu-box.local:8000/v1" },
+      { id: "loop", base_url: "http://127.0.0.1:1234/v1" },
+      { id: "loop6", base_url: "http://[::1]:1234/v1" },
+    ]);
+    for (const id of ["lan", "tailnet", "mdns"]) {
+      expect(modelLocation("custom", id), id).toBe("network");
+      expect(isCloudModel("custom", id), id).toBe(true);
+      // The inference gate still treats them as local hardware.
+      expect(classifyInferenceHost(customBackendBaseUrl(id)), id).toBe("local");
+    }
+    expect(isCloudModel("custom", "loop")).toBe(false);
+    expect(isCloudModel("custom", "loop6")).toBe(false);
+    expect(classifyHostReach("http://10.1.2.3")).toBe("network");
+    expect(classifyHostReach("http://localhost:11434")).toBe("mac");
   });
 
   it("does not take a public name ending in a private IP for a local host", () => {

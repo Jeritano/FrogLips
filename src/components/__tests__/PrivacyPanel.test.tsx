@@ -69,6 +69,7 @@ describe("PrivacyPanel trust labeling", () => {
     registerCustomBackendHosts([
       { id: "cb-remote", base_url: "https://api.example.com/v1", name: "Ex" },
       { id: "cb-local", base_url: "http://127.0.0.1:1234/v1", name: "LM" },
+      { id: "cb-lan", base_url: "http://192.168.1.20:8000/v1", name: "Box" },
     ]);
   });
 
@@ -130,6 +131,14 @@ describe("PrivacyPanel trust labeling", () => {
     await mount(st("custom", "cb-remote"));
     expect(verdict()).toContain("Cloud model active");
     expect(verdict()).toContain("api.example.com");
+  });
+
+  it("does not call a custom backend on another machine 'on this Mac'", async () => {
+    await mount(st("custom", "cb-lan"));
+    expect(verdict()).toContain("Model on another machine active");
+    expect(verdict()).toContain("192.168.1.20");
+    expect(verdict()).not.toContain("processed on this Mac");
+    expect(verdict()).toContain("are not sent");
   });
 
   it("does not claim local when no model is running", async () => {

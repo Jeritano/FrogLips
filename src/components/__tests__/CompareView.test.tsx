@@ -95,4 +95,37 @@ describe("CompareView", () => {
   it("compareContext drops tool rows", () => {
     expect(compareContext(HISTORY)).toHaveLength(2);
   });
+
+  it("compareContext drops agent tool calls and their arguments", () => {
+    const agentRun = [
+      { id: 1, conversation_id: 1, role: "user", content: "write it" },
+      {
+        conversation_id: 1,
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "write_file", arguments: '{"content":"secret"}' } },
+        ],
+      },
+      { conversation_id: 1, role: "tool", tool_call_id: "c1", content: "ok" },
+      {
+        conversation_id: 1,
+        role: "assistant",
+        content: "Let me check.",
+        tool_calls: [
+          { id: "c2", type: "function", function: { name: "web_fetch", arguments: '{"url":"https://x"}' } },
+        ],
+      },
+      { conversation_id: 1, role: "tool", tool_call_id: "c2", content: "page" },
+      { id: 4, conversation_id: 1, role: "assistant", content: "Done." },
+    ] as unknown as Message[];
+    const ctx = compareContext(agentRun);
+    expect(ctx.map((m) => [m.role, m.content])).toEqual([
+      ["user", "write it"],
+      ["assistant", "Let me check."],
+      ["assistant", "Done."],
+    ]);
+    expect(ctx.some((m) => m.tool_calls || m.tool_call_id)).toBe(false);
+    expect(JSON.stringify(ctx)).not.toContain("secret");
+  });
 });

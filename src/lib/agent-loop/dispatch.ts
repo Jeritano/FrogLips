@@ -884,6 +884,10 @@ export interface ExecuteToolOptions {
    * interactive chat turns. Audit L-A2 (2026-05-28).
    */
   workflowRunId?: number | null;
+  /** Backend and model of the run, so tools that return private context
+   *  (memories, document excerpts) can apply the cloud-sharing switches. */
+  backend?: string | null;
+  model?: string | null;
 }
 
 export async function executeTool(

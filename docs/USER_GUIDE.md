@@ -97,11 +97,20 @@ Before each turn, Froglips embeds your message using `nomic-embed-text`, looks f
 
 If vector search returns nothing, it falls back to keyword search.
 
+With a cloud model, or a custom backend on another machine in your network,
+recalled memories (and in agent mode the `recall_memory` tool) are sent only if
+**Privacy → Send my recalled memories to cloud models** is on. The same rule
+applies to your About You profile and to indexed document excerpts.
+
 ### How extraction works
 
 After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fallbacks) to extract JSON facts from your message + the assistant's reply. Facts are deduped against existing memories at 0.85 cosine before insert.
 
 Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
+
+In **Auto** mode, facts from a turn whose context held attached files, document
+excerpts or tool output (in this turn or earlier in the chat) go to the
+**pending** queue instead, so you approve them first.
 
 ### Memories panel
 
@@ -142,7 +151,9 @@ to the cloud just to pick a route.
 
 **Cloud routes:** cloud models are marked ☁ in the route editor and on the route
 chip. The first time a route would move a conversation that has stayed on this
-Mac to a cloud model, Froglips asks first and names the provider. If a message
+Mac to a cloud model, Froglips asks first and names the provider. A custom
+backend on another machine (LAN, VPN or tailnet address) counts as leaving this
+Mac for this check. If a message
 matches a local route whose model is not loaded while a cloud model is active,
 Froglips asks before sending it to the cloud model instead.
 
@@ -164,7 +175,9 @@ model (routing applies to plain chat).
 
 Point Froglips at a local folder and it indexes the files so the agent can
 **semantically search** them via the `search_project_knowledge` tool. Open the
-RAG panel from the Knowledge surface.
+RAG panel from the Knowledge surface. With a cloud model the tool returns
+excerpts only if **Privacy → Send my indexed document excerpts to cloud
+models** is on.
 
 **Index a folder:** enter a corpus **name**, an **absolute folder path** (or
 drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then

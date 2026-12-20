@@ -1,4 +1,4 @@
-import { marked, type Tokens } from "marked";
+import { marked, type Token, type Tokens } from "marked";
 import { markedHighlight } from "marked-highlight";
 import hljs from "highlight.js/lib/core";
 import type { LanguageFn } from "highlight.js";
@@ -942,28 +942,151 @@ export function renderMathPlaceholders(
 
 /** Inputs past these limits render as escaped plain text instead of markdown. */
 export const MAX_MARKDOWN_CHARS = 200_000;
-const MAX_QUOTE_DEPTH = 50;
+/** Nested containers (quotes and list markers) opened on one line. */
+const MAX_CONTAINER_DEPTH = 50;
 const MAX_LIST_INDENT = 200;
-const MAX_EMPHASIS_MARKS = 4_000;
+/**
+ * Inline parse time grows with the square of the delimiters inside one text
+ * block and linearly across blocks, so both are capped. "Delimiters" are the
+ * emphasis/link openers (`*`, `_`, `~`, `[`); "openers" are the other costly
+ * starts (`!`, backslash, `<`, backticks, `$`, bare `www.` / `://`).
+ */
+const MAX_INLINE_PER_BLOCK = 1_000;
+const MAX_INLINE_TOTAL = 8_000;
+
+/** Quote and list markers that open containers at the start of a line. */
+function lineContainerDepth(line: string): { depth: number; indent: number } {
+  let depth = 0;
+  let i = 0;
+  let indent = 0;
+  for (;;) {
+    const start = i;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+    indent += i - start;
+    if (i >= line.length) break;
+    const c = line[i];
+    const spaceAfter = (j: number) =>
+      j >= line.length || line[j] === " " || line[j] === "\t";
+    if (c === ">") {
+      depth++;
+      i++;
+      continue;
+    }
+    if ((c === "-" || c === "*" || c === "+") && spaceAfter(i + 1)) {
+      depth++;
+      i++;
+      continue;
+    }
+    if (c >= "0" && c <= "9") {
+      let j = i;
+      while (j < line.length && j - i < 9 && line[j] >= "0" && line[j] <= "9") j++;
+      if ((line[j] === "." || line[j] === ")") && spaceAfter(j + 1)) {
+        depth++;
+        i = j + 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return { depth, indent };
+}
+
+const isWordChar = (c: string | undefined) => !!c && /[\p{L}\p{N}]/u.test(c);
+
+interface InlineCost {
+  delimiters: number;
+  openers: number;
+}
+
+/** Inline-parser cost of one text block; stops counting once past the cap. */
+function inlineCost(text: string): InlineCost {
+  const acc: InlineCost = { delimiters: 0, openers: 0 };
+  for (
+    let i = 0;
+    i < text.length &&
+    acc.delimiters <= MAX_INLINE_PER_BLOCK &&
+    acc.openers <= MAX_INLINE_PER_BLOCK;
+    i++
+  ) {
+    const c = text[i];
+    if (c === "*" || c === "~" || c === "[") acc.delimiters++;
+    // An underscore between two letters/digits (snake_case) can never open or
+    // close emphasis, so it costs the parser nothing.
+    else if (c === "_") {
+      if (!(isWordChar(text[i - 1]) && isWordChar(text[i + 1]))) acc.delimiters++;
+    } else if (c === "!" || c === "\\" || c === "<" || c === "`" || c === "$") {
+      acc.openers++;
+    } else if (c === "w" && text.startsWith("www.", i)) acc.openers++;
+    else if (c === ":" && text.startsWith("://", i)) acc.openers++;
+  }
+  return acc;
+}
+
+/** Walk block tokens, costing only text the inline parser will process (code
+ *  blocks and raw HTML are skipped). True once a block or the total is over. */
+function inlineBudgetExceeded(tokens: Token[]): boolean {
+  const total: InlineCost = { delimiters: 0, openers: 0 };
+  const add = (text: string): boolean => {
+    const c = inlineCost(text);
+    total.delimiters += c.delimiters;
+    total.openers += c.openers;
+    return (
+      c.delimiters > MAX_INLINE_PER_BLOCK ||
+      c.openers > MAX_INLINE_PER_BLOCK ||
+      total.delimiters > MAX_INLINE_TOTAL ||
+      total.openers > MAX_INLINE_TOTAL
+    );
+  };
+  const visit = (list: readonly Token[]): boolean => {
+    for (const t of list) {
+      switch (t.type) {
+        case "code":
+        case "html":
+        case "space":
+        case "hr":
+        case "def":
+          continue;
+        case "table": {
+          const tb = t as Tokens.Table;
+          for (const cell of [...tb.header, ...tb.rows.flat()]) {
+            if (add(cell.text)) return true;
+          }
+          continue;
+        }
+        case "list":
+          if (visit((t as Tokens.List).items)) return true;
+          continue;
+        case "list_item":
+        case "blockquote":
+          if (visit((t as Tokens.ListItem | Tokens.Blockquote).tokens)) return true;
+          continue;
+        default: {
+          const text = (t as { text?: unknown }).text;
+          if (typeof text === "string" && add(text)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  return visit(tokens);
+}
 
 /** True when the text is too large or too deeply nested to parse safely. */
 function tooComplexForMarkdown(md: string): boolean {
   if (md.length > MAX_MARKDOWN_CHARS) return true;
-  let emphasis = 0;
+  // Cheap line checks first: deep nesting is what makes block parsing slow.
   for (const line of md.split("\n")) {
-    let quotes = 0;
-    let i = 0;
-    while (i < line.length && (line[i] === ">" || line[i] === " " || line[i] === "\t")) {
-      if (line[i] === ">") quotes++;
-      i++;
-    }
-    if (quotes > MAX_QUOTE_DEPTH || i > MAX_LIST_INDENT) return true;
+    const { depth, indent } = lineContainerDepth(line);
+    if (depth > MAX_CONTAINER_DEPTH || indent > MAX_LIST_INDENT) return true;
   }
-  for (let i = 0; i < md.length; i++) {
-    const c = md[i];
-    if ((c === "*" || c === "_") && ++emphasis > MAX_EMPHASIS_MARKS) return true;
+  // Block structure from the same parser, so fenced code is never counted.
+  let blocks: Token[];
+  try {
+    blocks = new marked.Lexer(marked.defaults).blockTokens(md, []);
+  } catch {
+    return true;
   }
-  return false;
+  return inlineBudgetExceeded(blocks);
 }
 
 /** Escaped plain-text rendering used when markdown cannot be rendered. */

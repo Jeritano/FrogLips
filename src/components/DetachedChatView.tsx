@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/tauri-api";
 import { configureMemory } from "../lib/memory-client";
+import { registerCustomBackendHosts } from "../lib/model-locality";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
@@ -34,12 +35,16 @@ export function DetachedChatView({ conversationId }: Props) {
     setLoadError(null);
     (async () => {
       try {
+        // The model list is awaited before the chat shows so the shared
+        // locality test knows which installed models run remotely.
         const [convs, s, settings] = await Promise.all([
           api.listConversations(),
           api.serverStatus(),
           api.settingsGet(),
+          api.listAllModels().catch(() => null),
         ]);
         if (cancelled) return;
+        registerCustomBackendHosts(settings.custom_backends);
         const conv = convs.find((c) => c.id === conversationId) ?? null;
         if (!conv) {
           setLoadError(`Conversation ${conversationId} not found.`);
