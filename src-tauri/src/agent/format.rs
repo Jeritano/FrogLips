@@ -292,9 +292,15 @@ fn prettier_settings(dirs: &[PathBuf]) -> Result<Option<(&PathBuf, Value)>, Stri
             if !is_data {
                 return Err(needs_project_code(name));
             }
-            let parsed = serde_json::from_str::<Value>(&text)
-                .ok()
-                .or_else(|| serde_yaml::from_str::<Value>(&text).ok());
+            let parsed = if text.trim().is_empty() {
+                Some(Value::Null)
+            } else if name.ends_with(".json5") {
+                parse_json5(&text)
+            } else {
+                serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .or_else(|| serde_yaml::from_str::<Value>(&text).ok())
+            };
             let config = if name.starts_with("package.") {
                 // Only a `prettier` key makes a package file a config.
                 match parsed.as_ref().and_then(|p| p.get("prettier")) {
@@ -302,12 +308,272 @@ fn prettier_settings(dirs: &[PathBuf]) -> Result<Option<(&PathBuf, Value)>, Stri
                     None => continue,
                 }
             } else {
-                parsed.unwrap_or(Value::Null)
+                match parsed {
+                    // An empty settings file (or only comments) sets nothing.
+                    Some(Value::Null) => Value::Object(Map::new()),
+                    Some(v) => v,
+                    None => Value::Null,
+                }
             };
             return Ok(Some((dir, data_only_prettier(&config, name)?)));
         }
     }
     Ok(None)
+}
+
+/// JSON5 (comments, trailing commas, single quotes, bare keys, hex and
+/// signed numbers) as data. `None` when the text is not JSON5. Only style
+/// options are taken from the result, so a value read differently from
+/// Prettier can change style at most.
+fn parse_json5(text: &str) -> Option<Value> {
+    let mut p = Json5 {
+        s: text.chars().collect(),
+        i: 0,
+    };
+    let v = p.value(0)?;
+    p.skip_space()?;
+    (p.i == p.s.len()).then_some(v)
+}
+
+struct Json5 {
+    s: Vec<char>,
+    i: usize,
+}
+
+impl Json5 {
+    const MAX_DEPTH: usize = 64;
+
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+
+    /// Skips white space and comments; `None` for an unclosed comment.
+    fn skip_space(&mut self) -> Option<()> {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() || c == '\u{FEFF}' => self.i += 1,
+                Some('/') if self.s.get(self.i + 1) == Some(&'/') => {
+                    while self
+                        .peek()
+                        .is_some_and(|c| !"\n\r\u{2028}\u{2029}".contains(c))
+                    {
+                        self.i += 1;
+                    }
+                }
+                Some('/') if self.s.get(self.i + 1) == Some(&'*') => {
+                    self.i += 2;
+                    loop {
+                        match self.bump()? {
+                            '*' if self.peek() == Some('/') => {
+                                self.i += 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return Some(()),
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        self.skip_space()?;
+        match self.peek()? {
+            '{' => self.object(depth),
+            '[' => self.array(depth),
+            '"' | '\'' => self.string().map(Value::String),
+            c if c.is_ascii_digit() || "+-.".contains(c) => self.number(),
+            _ => match self.word()?.as_str() {
+                "true" => Some(Value::Bool(true)),
+                "false" => Some(Value::Bool(false)),
+                // Not representable as JSON; no style option takes them.
+                "null" | "Infinity" | "NaN" => Some(Value::Null),
+                _ => None,
+            },
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Option<Value> {
+        self.i += 1;
+        let mut map = Map::new();
+        loop {
+            self.skip_space()?;
+            if self.peek()? == '}' {
+                self.i += 1;
+                return Some(Value::Object(map));
+            }
+            let key = match self.peek()? {
+                '"' | '\'' => self.string()?,
+                _ => self.word()?,
+            };
+            self.skip_space()?;
+            if self.bump()? != ':' {
+                return None;
+            }
+            let v = self.value(depth + 1)?;
+            map.insert(key, v);
+            self.skip_space()?;
+            match self.bump()? {
+                ',' => {}
+                '}' => return Some(Value::Object(map)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<Value> {
+        self.i += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_space()?;
+            if self.peek()? == ']' {
+                self.i += 1;
+                return Some(Value::Array(items));
+            }
+            items.push(self.value(depth + 1)?);
+            self.skip_space()?;
+            match self.bump()? {
+                ',' => {}
+                ']' => return Some(Value::Array(items)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn hex(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0;
+        for _ in 0..n {
+            v = v * 16 + self.bump()?.to_digit(16)?;
+        }
+        Some(v)
+    }
+
+    fn unicode_escape(&mut self) -> Option<char> {
+        let hi = self.hex(4)?;
+        if (0xD800..0xDC00).contains(&hi)
+            && self.s.get(self.i..self.i + 2) == Some(&['\\', 'u'][..])
+        {
+            self.i += 2;
+            let lo = self.hex(4)?;
+            return char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo.checked_sub(0xDC00)?));
+        }
+        char::from_u32(hi)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let quote = self.bump()?;
+        let mut out = String::new();
+        loop {
+            match self.bump()? {
+                c if c == quote => return Some(out),
+                '\n' | '\r' => return None,
+                '\\' => match self.bump()? {
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'v' => out.push('\u{b}'),
+                    '0' => out.push('\0'),
+                    'x' => out.push(char::from_u32(self.hex(2)?)?),
+                    'u' => out.push(self.unicode_escape()?),
+                    // A backslash before a line break continues the string.
+                    '\r' => {
+                        if self.peek() == Some('\n') {
+                            self.i += 1;
+                        }
+                    }
+                    '\n' | '\u{2028}' | '\u{2029}' => {}
+                    c => out.push(c),
+                },
+                c => out.push(c),
+            }
+        }
+    }
+
+    /// A bare key or literal: identifier characters and `\uXXXX` escapes.
+    fn word(&mut self) -> Option<String> {
+        let mut out = String::new();
+        while let Some(c) = self.peek() {
+            if c == '\\' && self.s.get(self.i + 1) == Some(&'u') {
+                self.i += 2;
+                out.push(self.unicode_escape()?);
+            } else if c.is_alphanumeric()
+                || c == '_'
+                || c == '$'
+                || c == '\u{200C}'
+                || c == '\u{200D}'
+            {
+                out.push(c);
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        let negative = match self.peek()? {
+            '-' => {
+                self.i += 1;
+                true
+            }
+            '+' => {
+                self.i += 1;
+                false
+            }
+            _ => false,
+        };
+        let sign = if negative { -1.0 } else { 1.0 };
+        if self.peek()?.is_alphabetic() {
+            return match self.word()?.as_str() {
+                "Infinity" | "NaN" => Some(Value::Null),
+                _ => None,
+            };
+        }
+        if self.peek() == Some('0') && matches!(self.s.get(self.i + 1), Some('x' | 'X')) {
+            self.i += 2;
+            let start = self.i;
+            while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.i += 1;
+            }
+            let digits: String = self.s[start..self.i].iter().collect();
+            let v = i64::from_str_radix(&digits, 16).ok()?;
+            return Some(Value::from(if negative { -v } else { v }));
+        }
+        let start = self.i;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_digit() || ".eE+-".contains(c))
+        {
+            self.i += 1;
+        }
+        let text: String = self.s[start..self.i].iter().collect();
+        if !text.contains(['.', 'e', 'E']) {
+            if let Ok(v) = text.parse::<i64>() {
+                return Some(Value::from(if negative { -v } else { v }));
+            }
+        }
+        let text = if text.starts_with('.') {
+            format!("0{text}")
+        } else {
+            text
+        };
+        let text = text.strip_suffix('.').map(str::to_string).unwrap_or(text);
+        let v: f64 = text.parse().ok()?;
+        serde_json::Number::from_f64(sign * v).map(Value::Number)
+    }
 }
 
 /* ── Private folder ──────────────────────────────────────────────────────── */
@@ -583,6 +849,63 @@ echo "text=$(cat)""#;
     }
 
     #[tokio::test]
+    async fn json5_and_empty_prettier_settings_are_read_like_prettier_reads_them() {
+        let (_t, root) = project();
+        std::fs::write(
+            root.join(".prettierrc.json5"),
+            "// team style\n{\n  semi: false, /* no semicolons */\n  'singleQuote': true,\n  tabWidth: 0x4,\n  plugins: [],\n}\n",
+        )
+        .unwrap();
+        let (r, text) = run_fake(&root, REPORT).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(text.contains(r#""semi":false"#), "{text}");
+        assert!(text.contains(r#""singleQuote":true"#), "{text}");
+        assert!(text.contains(r#""tabWidth":4"#), "{text}");
+        for (name, body) in [
+            (".prettierrc", ""),
+            (".prettierrc", "# nothing yet\n"),
+            (".prettierrc.json", " \n"),
+        ] {
+            let (_t, root) = project();
+            std::fs::write(root.join(name), body).unwrap();
+            let (r, text) = run_fake(&root, REPORT).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{name:?} {body:?}: {}", r.stderr);
+            assert!(text.contains("config={}"), "{name:?} {body:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn json5_parsing_handles_its_syntax_and_rejects_broken_text() {
+        let v = parse_json5(
+            "{a: 1, b: +2.5, c: .5, d: -0x10, e: 'it\\'s', f: \"\\u0041\\x42\", g: [1, 2,], h: null, i: Infinity,}",
+        )
+        .unwrap();
+        assert_eq!(v["a"], 1);
+        assert_eq!(v["b"], 2.5);
+        assert_eq!(v["c"], 0.5);
+        assert_eq!(v["d"], -16);
+        assert_eq!(v["e"], "it's");
+        assert_eq!(v["f"], "AB");
+        assert_eq!(v["g"], serde_json::json!([1, 2]));
+        assert!(v["h"].is_null() && v["i"].is_null());
+        // Escapes in bare keys spell the same key Prettier sees.
+        assert!(parse_json5("{\\u0070lugins: ['x']}").unwrap()["plugins"].is_array());
+        for bad in [
+            "{a: 1",
+            "{a 1}",
+            "[1 2]",
+            "/* open",
+            "{a: 'x\n'}",
+            "{a: 1} x",
+            "nope",
+        ] {
+            assert!(parse_json5(bad).is_none(), "{bad:?}");
+        }
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json5(&deep).is_none());
+    }
+
+    #[tokio::test]
     async fn prettier_settings_that_load_project_code_are_refused() {
         for (name, body, says) in [
             (
@@ -609,6 +932,11 @@ echo "text=$(cat)""#;
                 "plugins",
             ),
             (".prettierrc", r#"{"parser":"./p.js"}"#, "custom parser"),
+            (
+                ".prettierrc.json5",
+                "{ // loads code\n  \\u0070lugins: ['./p.js'], }",
+                "plugins",
+            ),
             (
                 ".prettierrc.yaml",
                 "overrides:\n  - files: '*.ts'\n    options: { plugins: ['./p.js'] }",
