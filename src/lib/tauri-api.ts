@@ -11,6 +11,10 @@ export interface ProxyStatus {
   /** Web tools wait for the user to confirm this proxy cannot reach the
    *  local network. */
   needs_confirmation: boolean;
+  /** Why nothing but this Mac may be reached until the proxy choice is saved. */
+  held: string | null;
+  /** Outbound paths that do not use the proxy yet. */
+  not_covered: string[];
 }
 
 /** Arguments of one Hugging Face model-list request. */
@@ -1175,6 +1179,8 @@ export const api = {
     invoke<AppSettings>("settings_set", { patch }),
   // Proxy status for the Privacy panel (reachable is null when no proxy is set).
   webProxyStatus: () => invoke<ProxyStatus>("web_proxy_status"),
+  // Lets connections leave this Mac again after the proxy choice was saved.
+  webProxyResume: () => invoke<void>("web_proxy_resume"),
 
   // First-run setup wizard
   setupCompleteGet: () => invoke<boolean>("setup_complete_get"),

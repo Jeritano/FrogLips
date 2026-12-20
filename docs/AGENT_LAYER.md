@@ -218,6 +218,8 @@ All share one address check (`net::host_allowed` / `net::ip_allowed`, also used 
 
 With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
 
+The browser tool (off-by-default `browser-automation` feature) applies the same rules to everything Chrome loads: Chrome is started with a SOCKS relay inside the app as its only proxy, loopback included, and with no name lookups of its own. The relay checks each connection (public address, web port, the proxy rules above) and connects to the checked address or through the configured proxy. An `https://` proxy cannot carry these connections, so the browser tool refuses to start with one.
+
 #### `web_fetch(url)`
 GET only. 15 s timeout, 1 MiB response cap. HTML (by Content-Type) is converted to text by `html2text` in a short-lived child process with memory, CPU and time limits; a page it cannot handle comes back with its tags stripped instead. Returns `{url, status, content, bytes, truncated}`.
 

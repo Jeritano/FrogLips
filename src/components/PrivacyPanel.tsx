@@ -78,7 +78,7 @@ export function PrivacyPanel({
         );
       } else if (st.reachable === true) {
         setProxyMsg(
-          `● Reachable — ${st.url} is answering. Requests go through it.`,
+          `● Reachable — ${st.url} is answering. Requests go through it, except those listed as not covered.`,
         );
       } else {
         setProxyMsg(
@@ -97,10 +97,12 @@ export function PrivacyPanel({
     setProxyMsg(null);
     try {
       await api.settingsSet({ web_proxy: proxy.trim() || null });
+      // Saving here is the user's choice that ends a pause from unreadable settings.
+      if (proxyStatus?.held) await api.webProxyResume();
       await refreshProxyStatus();
       setProxyMsg(
         proxy.trim()
-          ? "Saved. New requests go through the proxy."
+          ? "Saved. New requests go through the proxy. Programs already running, such as the Ollama service, keep the setting they started with until they restart."
           : "Proxy disabled — requests go out directly.",
       );
     } catch (e) {
@@ -236,8 +238,9 @@ export function PrivacyPanel({
           <h3>Outbound proxy</h3>
           <p className="privacy-muted">
             Send the app's requests to the internet through a proxy — typically
-            Tor: web tools, cloud model APIs and custom backends, the Hugging
-            Face, ModelScope and Ollama catalogs, and the updater. Use{" "}
+            Tor: web tools and the browser tool, cloud model APIs and custom
+            backends, the Hugging Face, ModelScope and Ollama catalogs, and the
+            updater. Use{" "}
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
             proxy look up site names, so this Mac never does. With plain{" "}
             <code>socks5://</code> names are looked up here. Loopback is never
@@ -272,10 +275,16 @@ export function PrivacyPanel({
               Test
             </button>
           </div>
+          {proxyStatus?.held && (
+            <p className="privacy-muted" role="alert" data-testid="proxy-held">
+              ● Paused: {proxyStatus.held}. Enter your proxy, or leave the field
+              blank to connect directly, then press Save.
+            </p>
+          )}
           {proxyStatus?.enabled && (
             <p className="privacy-muted" data-testid="proxy-status">
               {proxyStatus.reachable === true
-                ? "● Proxy reachable — requests go through it."
+                ? "● Proxy reachable — requests go through it, except those listed as not covered."
                 : proxyStatus.reachable === false
                   ? "● Proxy NOT reachable — requests will FAIL (there is no direct fallback). Start Tor, or clear the field."
                   : "Proxy configured."}
@@ -298,11 +307,23 @@ export function PrivacyPanel({
               </label>
             )}
           {proxyMsg && <p className="privacy-muted">{proxyMsg}</p>}
+          {(proxyStatus?.not_covered?.length ?? 0) > 0 && (
+            <p className="privacy-muted" data-testid="proxy-not-covered">
+              Not covered yet — these still connect directly:{" "}
+              {proxyStatus!.not_covered.join("; ")}.
+            </p>
+          )}
           <p className="privacy-muted">
-            Honest scope: this hides your IP for the HTTP paths. It does NOT make
-            you untraceable — authenticated cloud APIs still log your account +
-            content, and the computer-use browser can leak via fingerprinting.
-            For real privacy, keep inference local.
+            Programs Froglips starts, such as the Ollama service, the Hugging
+            Face downloader and llmpm, get the proxy when they start and use it
+            only if they support it. One that was already running keeps the
+            setting it started with until it restarts.
+          </p>
+          <p className="privacy-muted">
+            Honest scope: this hides your IP from the sites these requests
+            reach. It does NOT make you untraceable — authenticated cloud APIs
+            still log your account + content, and the browser tool can still be
+            fingerprinted. For real privacy, keep inference local.
           </p>
         </section>
 

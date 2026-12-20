@@ -21,7 +21,10 @@ const apiMocks = vi.hoisted(() => ({
     reachable: null as boolean | null,
     remote_dns: false,
     needs_confirmation: false,
+    held: null as string | null,
+    not_covered: [] as string[],
   })),
+  webProxyResume: vi.fn(async () => {}),
 }));
 vi.mock("../../lib/tauri-api", () => ({ api: apiMocks }));
 vi.mock("../AuditLog", () => ({ AuditLog: () => null }));
@@ -130,6 +133,8 @@ describe("PrivacyPanel proxy confirmation", () => {
       reachable: true,
       remote_dns: true,
       needs_confirmation: needsConfirmation,
+      held: null,
+      not_covered: [],
     });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -176,3 +181,66 @@ describe("PrivacyPanel proxy confirmation", () => {
   });
 });
 
+describe("PrivacyPanel proxy coverage", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.clearAllMocks();
+  });
+
+  async function mount(held: string | null, notCovered: string[]) {
+    apiMocks.serverStatus.mockResolvedValue(status(null));
+    apiMocks.settingsGet.mockResolvedValue({});
+    apiMocks.webProxyStatus.mockResolvedValue({
+      enabled: false,
+      url: null,
+      reachable: null,
+      remote_dns: false,
+      needs_confirmation: false,
+      held,
+      not_covered: notCovered,
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<PrivacyPanel open={true} onClose={() => {}} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+
+  function save() {
+    return [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Save",
+    )!;
+  }
+
+  it("names the paths the proxy does not cover yet", async () => {
+    await mount(null, ["remote MCP servers", "chat connectors"]);
+    const line = container.querySelector('[data-testid="proxy-not-covered"]');
+    expect(line?.textContent).toContain("remote MCP servers; chat connectors");
+    expect(container.textContent).toContain("keeps the setting it started with");
+  });
+
+  it("explains a pause and ends it only when the user saves a choice", async () => {
+    await mount("settings could not be read", []);
+    expect(
+      container.querySelector('[data-testid="proxy-held"]')?.textContent,
+    ).toContain("settings could not be read");
+    expect(apiMocks.webProxyResume).not.toHaveBeenCalled();
+    await act(async () => save().click());
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({ web_proxy: null });
+    expect(apiMocks.webProxyResume).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resume anything when nothing is paused", async () => {
+    await mount(null, []);
+    await act(async () => save().click());
+    expect(apiMocks.webProxyResume).not.toHaveBeenCalled();
+  });
+});
