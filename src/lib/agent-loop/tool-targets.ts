@@ -2,6 +2,14 @@
  * rules, the sensitive-location check and the confirmation summary. */
 
 import securityManifest from "../../../src-tauri/security-manifest.json";
+import {
+  foldPath,
+  holdsProtectedPath,
+  isCredentialName,
+  isHomeConfigLocation,
+  isLookalikeHiddenName,
+  matchesProtectedPath,
+} from "../protected-paths";
 
 export interface ToolTargets {
   /** Paths the call creates, changes or removes, exactly as given. */
@@ -150,12 +158,24 @@ function hasSegments(lower: string, token: string): boolean {
  * True when `raw` is a system, credential, auto-run or tool-configuration
  * location. Writes there always ask, whatever blanket approval is active. The
  * native write gate stays authoritative for what is refused outright.
+ * Names are compared the way macOS compares them (protected-paths.ts).
+ * `workspaceRoot` is the run's explicitly chosen workspace, if any: a hidden
+ * home folder chosen as the workspace is not a settings location for itself.
  */
-export function isSensitivePath(raw: string): boolean {
-  const lower = collapsePath(raw).toLowerCase();
+export function isSensitivePath(
+  raw: string,
+  workspaceRoot?: string | null,
+): boolean {
+  const collapsed = collapsePath(raw);
+  const lower = foldPath(collapsed);
   const base = lower.split("/").pop() ?? lower;
   const cb = securityManifest.credentialBasenames;
   return (
+    // The same protected set and name rules the Rust gates enforce.
+    matchesProtectedPath(lower) ||
+    isCredentialName(lower) ||
+    collapsed.split("/").some(isLookalikeHiddenName) ||
+    isHomeConfigLocation(lower, workspaceRoot) ||
     ABSOLUTE_TOKENS.some((t) => lower === t || lower.startsWith(`${t}/`)) ||
     HOME_TOKENS.some((t) => hasSegments(lower, t)) ||
     EXTRA_TOKENS.some((t) => hasSegments(lower, t)) ||
@@ -176,4 +196,10 @@ export function isSensitivePath(raw: string): boolean {
     base === ".gitattributes" ||
     base === ".gitmodules"
   );
+}
+
+/** True when moving `raw` away would carry a protected entry with it: home,
+ *  or a folder above a protected entry. */
+export function holdsProtectedEntry(raw: string): boolean {
+  return holdsProtectedPath(foldPath(collapsePath(raw)));
 }

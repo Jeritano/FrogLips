@@ -103,6 +103,20 @@ describe("risk-badge sensitive-path superset (Step 5)", () => {
     ).toBe("destructive");
   });
 
+  it("escalates format_code on a sensitive path like any other write", async () => {
+    expect(
+      await classifyToolRisk("format_code", { path: `${home}/.zshrc` }),
+    ).toBe("destructive");
+    expect(
+      await classifyToolRisk("format_code", {
+        path: `${home}/Library/LaunchAgents/x.json`,
+      }),
+    ).toBe("destructive");
+    expect(
+      await classifyToolRisk("format_code", { path: `${home}/proj/src/a.ts` }),
+    ).not.toBe("destructive");
+  });
+
   it("now ALSO escalates manifest paths the old checks missed (superset)", async () => {
     for (const sub of [
       ".docker/config.json",
@@ -139,10 +153,160 @@ describe("risk-badge sensitive-path superset (Step 5)", () => {
       }),
     ).toBe("normal");
     // A prefix-sibling of a protected dir must NOT match (component-anchored).
+    // Checked below home's top level: a hidden folder directly in home is now
+    // a startup/config location in its own right (see the next block).
     expect(
       await classifyToolRisk("write_file", {
-        path: `${home}/.sshfoo/notes.txt`,
+        path: `${home}/projects/.sshfoo/notes.txt`,
       }),
     ).toBe("normal");
+  });
+});
+
+describe("risk badge: new protected rows, folding, moves and home config", () => {
+  const home = "/Users/tester";
+  const risk = (
+    tool: string,
+    args: Record<string, unknown>,
+    ctx?: { workspaceRoot?: string | null },
+  ) => classifyToolRisk(tool, args, ctx);
+
+  it("escalates writes to token stores, startup files and other browsers", async () => {
+    for (const sub of [
+      ".git-credentials",
+      ".cache/huggingface/token",
+      ".cargo/credentials.toml",
+      ".tauri/release.key",
+      ".zlogin",
+      ".config/fish/config.fish",
+      ".config/git/config",
+      ".claude/settings.json",
+      "Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+      "Library/WebKit/com.joseph.froglips/x",
+    ]) {
+      expect(await risk("write_file", { path: `${home}/${sub}` })).toBe(
+        "destructive",
+      );
+    }
+    expect(
+      await risk("write_file", { path: `${home}/proj/keys/id_ed25519` }),
+    ).toBe("destructive");
+    expect(await risk("write_file", { path: `${home}/proj/.npmrc` })).toBe(
+      "destructive",
+    );
+  });
+
+  it("folds Unicode spellings macOS treats as the protected name", async () => {
+    for (const p of [
+      `${home}/.z\u017Fhenv`,
+      `${home}/.\u017F\u017Fh/authorized_keys`,
+      `${home}/.\u212Aube/config`,
+      `${home}/proj/.e\u200Cnv`,
+    ]) {
+      expect(await risk("write_file", { path: p }), p).toBe("destructive");
+    }
+    // A hidden name whose spelling folds to plain ASCII is flagged anywhere,
+    // even when unlisted; a Cyrillic letter is a different name on disk.
+    expect(
+      await risk(
+        "write_file",
+        { path: "/w/proj/.prettierr\u0441" },
+        { workspaceRoot: "/w/proj" },
+      ),
+    ).toBe("normal");
+    expect(
+      await risk(
+        "write_file",
+        { path: "/w/proj/.e\u017Flintrc" },
+        { workspaceRoot: "/w/proj" },
+      ),
+    ).toBe("destructive");
+  });
+
+  it("escalates moving a folder that holds protected files", async () => {
+    for (const from of [
+      `${home}/.config`,
+      `${home}/.docker/`,
+      `${home}/Library/Application Support/Google`,
+      `${home}`,
+      "~",
+    ]) {
+      expect(await risk("move_path", { from, to: `${home}/x` }), from).toBe(
+        "destructive",
+      );
+    }
+    expect(
+      await risk(
+        "move_path",
+        { from: `${home}/projects/app/old`, to: `${home}/projects/app/new` },
+        { workspaceRoot: `${home}/projects/app` },
+      ),
+    ).toBe("normal");
+  });
+
+  it("escalates moving a folder to where protected entries would sit inside", async () => {
+    for (const to of [
+      `${home}/.cargo`,
+      `${home}/.config`,
+      `${home}/Library/Application Support/Google`,
+    ]) {
+      expect(
+        await risk(
+          "move_path",
+          { from: `${home}/projects/app/prep`, to },
+          { workspaceRoot: home },
+        ),
+        to,
+      ).toBe("destructive");
+    }
+  });
+
+  it("checks every path of write_files and apply_patch", async () => {
+    expect(
+      await risk("write_files", {
+        files: [
+          { path: `${home}/projects/app/a.ts`, content: "" },
+          { path: `${home}/.ssh/authorized_keys`, content: "" },
+        ],
+      }),
+    ).toBe("destructive");
+    // Relative diff paths land in home when no workspace is chosen.
+    expect(
+      await risk("apply_patch", {
+        patch: "--- /dev/null\n+++ b/.zlogin\n@@ -0,0 +1 @@\n+x\n",
+      }),
+    ).toBe("destructive");
+    expect(
+      await risk(
+        "apply_patch",
+        { patch: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-x\n+y\n" },
+        { workspaceRoot: `${home}/projects/app` },
+      ),
+    ).toBe("normal");
+  });
+
+  it("treats hidden folders in home and ~/Library as config locations", async () => {
+    expect(await risk("write_file", { path: `${home}/.myapp/rc` })).toBe(
+      "destructive",
+    );
+    expect(await risk("make_dir", { path: "~/Library/Services/x" })).toBe(
+      "destructive",
+    );
+    // Unless the chosen workspace is that folder.
+    expect(
+      await risk(
+        "write_file",
+        { path: `${home}/.dotfiles/zsh/aliases.zsh` },
+        { workspaceRoot: `${home}/.dotfiles` },
+      ),
+    ).toBe("normal");
+    // Choosing home itself as the workspace does not waive it.
+    expect(
+      await risk(
+        "write_file",
+        { path: `${home}/.myapp/rc` },
+        { workspaceRoot: home },
+      ),
+    ).toBe("destructive");
   });
 });

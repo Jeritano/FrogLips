@@ -76,7 +76,8 @@ function staysInProject(word: string, workspaceRoot: string | null): boolean {
     if (eq < 0) return !word.includes("/");
     value = word.slice(eq + 1);
   }
-  if (value.split("/").includes("..") || isSensitivePath(value)) return false;
+  if (value.split("/").includes("..") || isSensitivePath(value, workspaceRoot))
+    return false;
   if (value.startsWith("~")) return false;
   if (!value.startsWith("/")) return true;
   const root = workspaceRoot?.replace(/\/+$/, "");

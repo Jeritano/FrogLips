@@ -6,7 +6,11 @@ import { logDiag } from "../diagnostics";
 import { redactDiagDetail } from "./dispatch";
 import { isMcpToolName } from "./mcp-tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
-import { isSensitivePath, toolTargets } from "./tool-targets";
+import {
+  holdsProtectedEntry,
+  isSensitivePath,
+  toolTargets,
+} from "./tool-targets";
 import type { Risk } from "./types";
 
 /**
@@ -82,9 +86,32 @@ async function requestRisk(
 
 const SHELL_LANGUAGES = new Set(["bash", "sh", "shell", "zsh"]);
 
+/** Context of the run a call belongs to. */
+export interface RiskContext {
+  /** The run's explicitly chosen workspace, if any. */
+  workspaceRoot?: string | null;
+}
+
+/**
+ * Where a file target lands. Relative diff paths resolve against the
+ * workspace, or home when none is set (`resolve_patch_path` in fs.rs).
+ */
+function resolvedTargets(
+  fnName: string,
+  paths: string[],
+  ctx: RiskContext,
+): string[] {
+  if (fnName !== "apply_patch") return paths;
+  const base = (ctx.workspaceRoot ?? "~").replace(/\/+$/, "");
+  return paths.map((p) =>
+    p.startsWith("/") || p.startsWith("~") ? p : `${base}/${p}`,
+  );
+}
+
 export async function classifyToolRisk(
   fnName: string,
   args: Record<string, unknown>,
+  ctx: RiskContext = {},
 ): Promise<Risk> {
   // MCP tools run out of process and describe themselves.
   if (isMcpToolName(fnName)) return "destructive";
@@ -99,9 +126,17 @@ export async function classifyToolRisk(
       return rule;
     case "by-files": {
       const { writes, reads, complete } = toolTargets(fnName, args);
-      return !complete || [...writes, ...reads].some(isSensitivePath)
-        ? "destructive"
-        : "normal";
+      if (!complete) return "destructive";
+      const targets = resolvedTargets(fnName, [...writes, ...reads], ctx);
+      if (targets.some((p) => isSensitivePath(p, ctx.workspaceRoot))) {
+        return "destructive";
+      }
+      // A move takes its source away, and its destination becomes a folder a
+      // protected entry may sit inside: neither may hold one.
+      if (fnName === "move_path" && writes.some(holdsProtectedEntry)) {
+        return "destructive";
+      }
+      return "normal";
     }
     case "by-command":
       return classified("shell", () =>

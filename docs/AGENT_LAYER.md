@@ -174,11 +174,18 @@ Returns `{ edits_applied, total_replacements, new_size }`.
 
 ### `git_status(path?)`
 
-Runs `git status --short --branch` with `current_dir = path ?? workspace_root`. Returns `{stdout, stderr, exit_code, cwd}`. 10 s timeout. Read-only — does not require user approval.
+Runs `git status --short --branch` with `current_dir = path ?? workspace_root`. Returns `{stdout, stderr, exit_code, cwd, note?}`. 10 s timeout. Read-only — does not require user approval.
+
+**How every git tool runs.** A repository is treated as untrusted input, because its config, attributes and hooks can name programs. No git tool (status, diff, log, show, branches, commit, and `diff_files`) runs any of them:
+
+- Settings passed through `GIT_CONFIG_COUNT`/`KEY`/`VALUE` override every config file: no fsmonitor, hooks path `/dev/null`, every config-defined hook and every content filter (clean/smudge/process, by the names the repository defines, includes followed) switched off, signature programs and signature display off, editor/pager/askpass/ssh/credential helpers neutralised, no network protocols, no lazy fetch in partial clones, submodules reported by commit and never entered. Diffs use `--no-ext-diff --no-textconv`. Inherited `GIT_*` variables are dropped except author/committer identity and `GIT_CONFIG_GLOBAL`; system config is skipped.
+- `safe.bareRepository=explicit`: a bare repository found by walking up (one can arrive inside an ordinary clone) is refused with git's own message. A `core.worktree` that points the repository at a different folder is refused.
+- The real git binary runs under its own Seatbelt profile: it may start no program but itself, has no network, and may write nothing — except, for `git_commit`, the repository's git directory. The shell cage's credential denies apply on top. Each layer blocks the known routes on its own.
+- When results differ from the user's own git because a content filter (Git LFS, for example) was not run, `note` says so; files the filter manages can show as modified. `git_commit` likewise notes that the repository's hooks were not run.
 
 ### `git_diff(path?, staged?)`
 
-Runs `git diff --no-color` (or `git diff --no-color --staged` when `staged: true`). Same return shape + timeout as `git_status`.
+Runs `git diff --no-color --no-ext-diff --no-textconv` (plus `--staged` when `staged: true`). Same return shape, timeout and restrictions as `git_status`.
 
 ### `file_exists(path)`
 
@@ -232,13 +239,13 @@ Text-extract a PDF via `pdf-extract` on a blocking thread. Default output cap = 
 `git log --oneline --decorate -n <limit>` (default 20, max 200). Read-only.
 
 #### `git_show(reference, path?)`
-`git show --no-color <ref>`. `reference` must match `[A-Za-z0-9._/-]+` (argv-injection guard). Read-only.
+`git show --no-color --format=medium <ref> --`. `reference` must match `[A-Za-z0-9._/-]+` and not start with `-` (argv-injection guard). Read-only.
 
 #### `git_branches(path?)`
 `git branch -a --no-color` — local + remote branches.
 
 #### `git_commit(message, path?)`
-Commits already-staged changes. Does NOT stage files itself — use `run_shell "git add …"` first. Message length capped at 8 KiB. Requires user approval (in `DANGEROUS_TOOLS`).
+Commits already-staged changes. Does NOT stage files itself — use `run_shell "git add …"` first. Message length capped at 8 KiB. Requires user approval (in `DANGEROUS_TOOLS`). Hooks are not run. With nothing staged it returns the status and exit code 1 without committing. When `commit.gpgSign` is on, it refuses and leaves the commit to the user, since signing needs an outside program. Output is fenced like the read tools.
 
 ### Web tools (v0.8+)
 
@@ -258,7 +265,7 @@ Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other met
 ### macOS automation (v0.8+)
 
 #### `screenshot(out_path?)`
-`screencapture -x -t png`. Defaults to `$TMPDIR/froglips-screenshot-<ms>.png`. Returns `{path, bytes}`.
+`screencapture -x -t png`. Defaults to `$TMPDIR/froglips-screenshot-<ms>.png`. With `out_path`, the image is taken in the temp dir and then written to the checked path the way file tools write (symlinks refused, undo snapshot). Returns `{path, bytes}`.
 
 #### `clipboard_get()` / `clipboard_set(text)`
 `pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get never returns content a password manager marked as concealed or transient.
@@ -305,7 +312,9 @@ Heuristic regex across the workspace for common definition patterns: `fn|def|fun
 Word-boundary regex search for the symbol. Returns a `SearchResult`.
 
 #### `format_code(path)`
-Runs the right formatter for the file's extension: `prettier --write` (ts/tsx/js/jsx/json/css/html/md/yaml/yml), `rustfmt` (rs), `black` (py), `gofmt -w` (go), `swift-format -i` (swift). 30 s timeout. Returns `{formatter, stdout, stderr, exit_code, duration_ms}`.
+Formats one file with the formatter for its extension: `prettier` (ts/tsx/js/jsx/json/css/html/md/yaml/yml), `rustfmt` (rs), `black` (py), `gofmt` (go), `swift-format` (swift), found on `PATH`. 30 s timeout. Returns `{formatter, stdout, stderr, exit_code, duration_ms}`.
+
+Formatting never runs project code. The formatter reads the file's text on stdin, in a private temp folder that mirrors the file's place in the project and holds only settings copied as data (`.prettierrc`/JSON/YAML or a `prettier` key in `package.json`, `.editorconfig`, `rustfmt.toml`, `pyproject.toml`, `.swift-format`). It runs under Seatbelt with no network and no writes outside that folder. A Prettier setup that needs project code — a `.js`/`.ts`/`.mjs`/`.cjs` config, `plugins`, a shared config named by string, a custom `parser` — is refused with a message naming it (run prettier through `run_shell` instead). The result is written back only on exit 0 and when it changed, through the same path as `edit_file`, so it can be undone.
 
 ### Background tasks (v0.9+)
 
@@ -388,21 +397,48 @@ Three complementary layers:
 
 ### Protected paths (always blocked)
 
-Read-blocked: `/Library/Keychains`, `/private/var/db/sudo`, `/var/db/sudo`, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Application Support/com.apple.TCC`, files named `.env*` / `credentials` / `credentials.json`. The read-protected list also covers extra credential files and browser profile directories: `.netrc`, `.npmrc`, the `gh` and `gcloud` config dirs, Chrome / Firefox / Safari profiles, and Froglips' own `settings.json`.
+The list lives in `src-tauri/security-manifest.json`; the Rust gates and the renderer's risk badge both read it, so they cannot drift. File names are compared the way macOS compares them: case-insensitive, Unicode-normalized, with the characters HFS+ ignores removed, so every spelling the disk treats as the same name matches. A new hidden file whose name uses non-ASCII characters that read as a plain name is refused.
 
-Write-blocked: all of the above plus `/System`, `/private/etc`, `/etc`, `/private/var/db/sudo`, `/var/db/sudo`, `/Library/Keychains`, `/Library/Application Support/com.apple.TCC`, `/Applications/Froglips.app`, `~/.aws`, `~/.config/gh`, `~/Library/Mail`, `~/Library/Messages`.
+Read-blocked: `/Library/Keychains`, sudo state, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, TCC, Mail, Messages, `~/.tauri` signing keys, Froglips' own store and its WebKit storage, plaintext token stores (git, cargo, Hugging Face, Terraform, Azure, OCI, doctl, fly, wrangler, Vercel, Firebase, Vault, Postgres/MySQL, rclone, `gh`/`glab`/`hub`, gcloud, Claude/Codex CLIs), password-manager data (1Password, pass, LastPass, Bitwarden, Secretive), shell and REPL histories, and the profiles of every common browser (Chrome and its channels, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Yandex, Orion, Firefox and its forks, Thunderbird, Safari) and the Claude desktop app. File names blocked in any folder: `.env*`, `credentials*`, SSH private-key names (`id_rsa*`, `id_ed25519*`, …), `*_history`, `*.p12`/`*.pfx`/`*.p8`, `*.kdbx`, `*.keychain[-db]`, `.git-credentials`, `.netrc`, `.npmrc`, `.pgpass`, `.pypirc`, `.vault-token`, `.my.cnf`, `.mylogin.cnf`, `.dockercfg`.
+
+Write-blocked: anything inside a `.git` folder at any depth (its config, attributes and hooks name programs git runs; change them through git), plus all of the above plus `/System`, `/etc`, LaunchAgents/LaunchDaemons, cron and `at` tables, `/Applications/Froglips.app`, `~/.aws`, `~/.config/gh`, and every listed file that runs code when a shell, editor or tool starts: zsh/bash/sh startup and logout files, fish, git config, vim/neovim/emacs, tmux, `~/.cargo/config*` and `~/.cargo/env*`, nvm's scripts, zsh plugin managers (Oh My Zsh, Prezto, zim, antigen, zplug, zinit), prompt and fuzzy-finder scripts (`.p10k.zsh`, starship, `.fzf.*`), iTerm2 shell integration and AutoLaunch scripts, terminal and window-manager configs (WezTerm, kitty, Alacritty, Ghostty, Hammerspoon, Karabiner, skhd, yabai, SketchyBar, AeroSpace), direnv, mise, IPython startup, REPL and database-client startup files (`.psqlrc`, `.sqliterc`, `.irbrc`, `.pryrc`, `.Rprofile`, `.Renviron`, Julia's `config`, `.ghci`, `.mongoshrc.js`), Mercurial config, PowerShell profiles, `.screenrc`, the files dotfiles commonly source (`.aliases`, `.functions`, `.exports`, `.extra`, `.zshrc.d`, `.bashrc.d`, `*.local` rc files), debugger startup files, curl/wget defaults, package-manager settings that choose where code is installed from (pip, gem, conda, yarn), editor user settings and extensions (VS Code, Cursor, VSCodium, Sublime, JetBrains, Zed), Gradle init scripts, Claude/Codex/Cursor settings, macOS Services, and the Login Items store.
+
+Startup-code folders (`startupCodeFolders` in the manifest): in the Python user site (`~/Library/Python/*/lib/python/site-packages`, `~/.local/lib/python*/site-packages`) every `*.pth` file and `usercustomize`/`sitecustomize` module runs when Python starts, and `~/.jupyter/*_config.py` runs when Jupyter starts. Those entries are write-blocked; ordinary packages in the same folders are not. The folder and the folders above it can't be moved or removed, and nothing can be moved there.
+
+A protected row reached through a symlink (for example `~/.zshrc` linked into a dotfiles repository) is also protected where the link really points, by the file tools, the write gate and the shell sandbox alike. Every symlink on the way is protected too (for example `~/dotfiles` or `~/Dropbox` when they are themselves links): it can't be replaced, removed or moved, so the row can't be pointed somewhere else. What the link leads to stays ordinary apart from the row itself.
+
+Paths spelled through the data volume (`/System/Volumes/Data/Users/...`) are compared under their short spelling (`/Users/...`), and choosing `/System/Volumes/Data` as the workspace counts as choosing `/`.
+
+Folders above a protected entry (for example `~/.config`, `~/Library/Application Support`, home itself) cannot be moved or removed by the file tools, and `move_path` will not move a folder to where a protected entry would end up inside it, so protected files can't be carried aside or planted ready-made.
 
 ### Workspace root (opt-in sandbox)
 
-`agent_set_workspace(path)` canonicalizes the path and stores it in a `RwLock`. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed).
+`agent_set_workspace(path)` canonicalizes the path and stores it in a `RwLock`. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed). The tools then open, write, move and delete that canonical path with `O_NOFOLLOW_ANY` and directory-relative calls (`agent/safe_io.rs`), so a symlink swapped into the path after the check is refused instead of followed.
 
-When unset, the agent has full filesystem access (still subject to protected list and OS perms).
+When unset, the workspace is the home folder (still subject to the protected list and OS permissions). While the workspace is the whole home folder (unset, home, or a folder above it), the file tools, search, folder watches and folder ingest also leave out the home settings area: every hidden entry directly in home (`~/.something`) and `~/Library` (except iCloud Drive and `~/Library/CloudStorage`). Choosing a folder there as the workspace makes it usable.
 
 ### OS sandbox on shell/code (Seatbelt, default-on)
 
-The protected-path list above is enforced by the *filesystem tools* — it does nothing for a `run_shell`/`run_code` command that `cat`s a credential file directly. So those two tools additionally run their child under a macOS Seatbelt profile via `/usr/bin/sandbox-exec` (`agent/shell.rs` `base_command`). The profile is `(allow default)` with a `(deny file-read* file-write* …)` over the credential set no build legitimately reads: `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Mail`, `~/Library/Messages`, `~/.local-llm-app`, and `~/Library/Application Support/Froglips`. Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project files) are deliberately **left allowed** so git/npm/aws builds don't break.
+The protected-path list above is enforced by the *filesystem tools* — it does nothing for a `run_shell`/`run_code` command that `cat`s a credential file directly. So those two tools additionally run their child under a macOS Seatbelt profile via `/usr/bin/sandbox-exec` (`agent/shell.rs` `base_command`). The profile is `(allow default)` with, generated from the same manifest:
 
-A one-time probe (`sandbox-exec -p <profile> /usr/bin/true`, cached in a `OnceLock`) gates the wrapper: if `sandbox-exec` is missing or the profile fails to load, the child runs unsandboxed rather than failing — a bad profile can never brick the shell tool. Set `FROGLIPS_NO_SHELL_SANDBOX=1` to disable. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
+- no read, write or socket connection inside every row marked `sandboxDeny` (keys, keychains, token stores, password managers, histories, browser profiles, Froglips' own data);
+- no write to any write-protected row (startup files, LaunchAgents, tool configs, system paths);
+- no rename, removal or creation of any folder above those rows, so a protected folder can't be moved aside and replaced, and a missing one can't be created as a link or a prepared folder that holds a protected file. Before a `run_shell`, `run_code` or AppleScript child starts (not for git or formatters, which write nothing outside the project), folders build tools make on first use are created empty, mode 0700, when they are missing: `~/.config`, `~/.cache`, `~/.local`, `~/.gradle` and `~/.m2` always, and `~/.cargo`, `~/.docker`, `~/.julia`, `~/.ipython` and `~/.jupyter` only when that tool is installed. Other missing folders above a protected row (for example `~/.nvm`) can't be created from inside the sandbox — install those from a terminal. The same goes for a missing Python user site: `pip install --user` inside the sandbox works only when that folder already exists (a virtual environment always works);
+- no write to startup-code entries (`*.pth`, `usercustomize`, `sitecustomize`, Jupyter config) in the startup-code folders;
+- no write, replacement or removal of any symlink on the way to a protected row;
+- rows reached through a symlink are also denied at the link's real target;
+- no connection to the SSH agent socket, and `SSH_AUTH_SOCK`, `*_DSN`, `DATABASE_URL` and URL-embedded passwords are removed from the environment;
+- no sending Apple Events to other apps (this also covers AppleScript run inside a program), no launching apps or URLs through LaunchServices (`open`), and no running `osascript`, `automator`, `shortcuts`, `crontab`, `at` or `batch`. launchd already refuses job submission from sandboxed processes.
+
+The sandbox protects the listed locations; other files in home stay writable so ordinary tools keep working. The per-call approval prompt is the primary boundary.
+
+Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project files) stay **allowed** so git/npm/cargo/python builds keep working. The file-name rules (`.env*`, …) apply to the file tools only, not inside the shell, so projects that read their own `.env` still build.
+
+If the sandbox can't be applied (`sandbox-exec` missing or the profile rejected), the reason is written to diagnostics and `agent_sandbox_status` reports it; `run_shell`, `run_code` and `applescript_run` then refuse to run, and the error says so. The commands take an `allow_unsandboxed` flag, bound into the call's one-time approval so a token for a sandboxed run can't start an unsandboxed one, but the app has no control that sets it yet, so these tools stay off until the sandbox works again. Background, scheduled, unattended and remote runs never run commands without it. `FROGLIPS_NO_SHELL_SANDBOX=1` turns the sandbox off with the same rules. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
+
+`applescript_run` runs under the same file rules but is allowed to send Apple Events, since driving other apps is its purpose, so every call is classed above normal risk and always asks. Shell and code children can't send Apple Events.
+
+The git tools and `format_code` use the same wrapper with stricter rules on top (no programs but the tool itself for git, no network, writes confined as described in their sections).
 
 ## Authorization model
 

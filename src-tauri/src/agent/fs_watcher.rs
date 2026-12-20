@@ -22,7 +22,7 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -308,7 +308,7 @@ pub async fn watch_path(
             // APFS is case-insensitive and FSEvents can report a casing that
             // differs from the canonical root, which a case-sensitive
             // `starts_with` would wrongly drop.
-            if !crate::agent::fs::path_starts_with_ci(p, &root_for_cb) {
+            if !event_visible(p, &root_for_cb) {
                 continue;
             }
             // SECURITY (review H2): the watch ROOT is gated at registration, but
@@ -322,9 +322,6 @@ pub async fn watch_path(
             // here per event so a watcher can never become a credential-activity
             // oracle (reachable via prompt injection on a fresh install with no
             // workspace set).
-            if crate::agent::fs::is_protected_read_path(p) {
-                continue;
-            }
             let p_str = p.to_string_lossy().into_owned();
             if let Some(m) = &matcher_for_cb {
                 if !m.is_match(p) {
@@ -493,6 +490,15 @@ pub fn shutdown_all() {
     drop(drained); // explicit — drops all watchers
 }
 
+/// An event is reported only for a path under the watched root that the
+/// file tools could read: not protected, and inside the workspace (so a
+/// home-wide watch stays out of hidden settings folders and ~/Library).
+fn event_visible(p: &Path, root: &Path) -> bool {
+    crate::agent::fs::path_starts_with_ci(p, root)
+        && !crate::agent::fs::is_protected_read_path(p)
+        && crate::agent::fs::within_workspace(p)
+}
+
 /* ── Tests ──────────────────────────────────────────────────────────────── */
 
 #[cfg(test)]
@@ -510,17 +516,15 @@ mod tests {
     }
 
     #[tokio::test]
-    // The guard only keeps workspace-changing tests apart; nothing else waits on it.
+    // The lock only keeps other tests from changing the workspace meanwhile.
     #[allow(clippy::await_holding_lock)]
     async fn watcher_detects_file_create() {
-        // watch_path enforces within_workspace against the process-global
-        // WORKSPACE_ROOT. Serialize against fs.rs's workspace-mutating tests via
-        // the shared lock and pin the root to None (→ default $HOME, which
-        // contains tempdir_in_target) so a parallel test can't make this dir fall
-        // "outside the workspace" mid-run.
+        // watch_path confines to the process-global workspace: hold the shared
+        // lock and make the temp folder the workspace for the run.
         let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
-        let _ = crate::agent::fs::set_workspace_root(None);
         let tmp = tempdir_in_target("fs_watcher_create");
+        crate::agent::fs::set_workspace_root(Some(tmp.to_string_lossy().into_owned()))
+            .expect("workspace");
         let handle = watch_path(tmp.to_string_lossy().into_owned(), None, None)
             .await
             .expect("watch start");
@@ -547,7 +551,26 @@ mod tests {
         );
 
         let _ = stop_watch(handle.watch_id);
+        let _ = crate::agent::fs::set_workspace_root(None);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_home_wide_watch_reports_nothing_from_settings_folders() {
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
+        let _ = crate::agent::fs::set_workspace_root(None);
+        let Some(home) = dirs::home_dir() else { return };
+        // Path checks only; nothing in the real home is opened.
+        assert!(event_visible(&home.join("Documents/a.md"), &home));
+        for p in [
+            ".config/sometool/state",
+            ".p10k.zsh",
+            "Library/Preferences/x.plist",
+            ".ssh/known_hosts",
+        ] {
+            assert!(!event_visible(&home.join(p), &home), "{p}");
+        }
+        assert!(!event_visible(Path::new("/tmp/elsewhere"), &home));
     }
 
     /// Debounce collapse, driven through `debounce_admit` with an injected clock.
@@ -696,12 +719,8 @@ mod tests {
 
     /// Make a unique directory under the system temp dir.
     fn tempdir_in_target(name: &str) -> PathBuf {
-        // watch_path now confines to the workspace (default root = $HOME), so
-        // create the test dir under $HOME rather than $TMPDIR — otherwise the
-        // sandbox guard (correctly) rejects a path outside the workspace. No
-        // global WORKSPACE_ROOT mutation → no cross-test races under parallelism.
-        let mut p = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-        p.push(".froglips-test-tmp");
+        let mut p = std::env::temp_dir();
+        p.push("froglips-test-tmp");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())

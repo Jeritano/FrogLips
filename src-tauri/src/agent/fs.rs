@@ -8,22 +8,6 @@ use std::path::{Path, PathBuf};
 // parking_lot recovers cleanly.
 use parking_lot::RwLock;
 
-/// `O_NOFOLLOW` open flag. Defined per-target to avoid pulling in `libc` as a
-/// direct dependency. The values match the platforms' `<fcntl.h>`:
-///   - macOS / BSDs: 0x0100
-///   - Linux: 0o400000 (0x20000)
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0o400000;
-
 pub(super) const MAX_READ_BYTES: usize = 65_536;
 pub(super) const MAX_SHELL_OUTPUT: usize = 32_768;
 pub(super) const MAX_PATH_LEN: usize = 4096;
@@ -147,7 +131,16 @@ fn normalize_workspace_arg(path: Option<&str>) -> Result<Option<PathBuf>, String
             if !canon.is_dir() {
                 return Err("workspace root must be a directory".into());
             }
-            Ok(Some(canon))
+            // The data volume as a whole holds everything under `/`.
+            let data = Path::new("/System/Volumes/Data");
+            if crate::security_manifest::path_under(&canon, data)
+                && crate::security_manifest::path_under(data, &canon)
+            {
+                return Ok(Some(PathBuf::from("/")));
+            }
+            Ok(Some(crate::security_manifest::without_data_volume_prefix(
+                &canon,
+            )))
         }
     }
 }
@@ -194,7 +187,19 @@ pub(super) fn resolve_path(p: &str, must_exist: bool) -> Result<PathBuf> {
 /// there is no symlink to follow and re-running realpath + the protection checks
 /// is pure overhead. The parent-join (new-file) branch still needs the
 /// symlink-leaf guard, so the flag scopes the skip precisely.
+///
+/// The result never starts with `/System/Volumes/Data` when the shorter
+/// spelling is the same place, so the gates see one spelling of home.
 fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fully_canonical */)> {
+    resolve_path_spelled(p, must_exist).map(|(path, full)| {
+        (
+            crate::security_manifest::without_data_volume_prefix(&path),
+            full,
+        )
+    })
+}
+
+fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
     let raw = expand_home(p)?;
     // Reject explicit `..` traversal in the source string outright — prevents
     // write-side path tricks even if the parent canonicalizes elsewhere.
@@ -222,41 +227,15 @@ fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fu
     }
 }
 
-/// Absolute + `$HOME`-relative prefixes blocked for WRITE, sourced from the
-/// single security manifest (`security_manifest.json`) so the denylist lives in
-/// exactly ONE place. The write gate is a superset of the read gate (every
-/// `read:true` entry is also `write:true` — invariant pinned by a manifest
-/// test), so this returns every `write:true` row.
+/// Component-wise `Path::starts_with` that ignores ASCII case, for ALLOW
+/// checks (is this path inside the workspace?).
 ///
-/// Sec review H2: the write set covers macOS persistence (LaunchAgents),
-/// shell-init rc files, credential/config files, and Froglips' own data dir, so
-/// a prompt-injected agent can't plant persistence or rewrite our DB even when
-/// WORKSPACE_ROOT is unset on a fresh install.
-fn protected_prefixes() -> Vec<PathBuf> {
-    let m = crate::security_manifest::manifest();
-    let mut v: Vec<PathBuf> = m.absolute_write().map(PathBuf::from).collect();
-    if let Some(home) = dirs::home_dir() {
-        v.extend(m.home_write().map(|sub| home.join(sub)));
-    }
-    v
-}
-
-/// Component-wise, case-INSENSITIVE `Path::starts_with`.
-///
-/// Sec audit (2026-06, round 2): macOS (APFS) and Windows are case-insensitive
-/// but case-PRESERVING. `std::fs::canonicalize` (realpath) returns each
-/// component in the case the *caller* supplied unless that component crossed a
-/// symlink — so `~/.SSH/id_ed25519` canonicalizes to `/Users/u/.SSH/...` while
-/// the kernel still opens the real `.ssh` key. A case-sensitive `starts_with`
-/// against a `~/.ssh` denylist therefore MISSES it: a prompt-injected agent
-/// could read SSH/AWS/GPG keys and our own secret store just by changing case.
-/// The DENY gates must compare case-insensitively. ASCII-only folding is enough
-/// (every protected name is ASCII); non-ASCII bytes compare exactly, and the
-/// match stays component-wise so `/etc/sudoersfoo` never matches `/etc/sudoers`.
-///
-/// `pub(crate)` so `commands::path_safety` (which carries a parallel write-dest
-/// denylist for backup/export/import) reuses the exact same comparison — the
-/// security-critical logic must not drift between the two gates.
+/// `std::fs::canonicalize` keeps the caller's spelling of a component unless it
+/// crossed a symlink, so on case-insensitive APFS `~/PROJ` and `~/proj` are one
+/// folder. Non-ASCII bytes compare exactly here on purpose: folding them too
+/// would let a differently spelled sibling folder count as inside the
+/// workspace. Deny checks use the full Unicode fold in
+/// [`crate::security_manifest::path_under`] instead, which errs the other way.
 pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
     let mut pc = p.components();
     for pre in prefix.components() {
@@ -277,63 +256,81 @@ pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
     true
 }
 
+/// Read gate: the manifest's read rows (and where linked rows really are),
+/// compared with full Unicode folding, plus credential file names anywhere.
 pub(super) fn is_protected_for_read(p: &Path) -> bool {
-    // Read denylist is sourced from the single security manifest
-    // (`security_manifest.json`). Component-wise + case-insensitive (see
-    // `path_starts_with_ci`) so `/ETC/sudoers` and `~/.SSH` can't slip past,
-    // while `/etc/sudoersfoo` still does NOT match.
-    //
-    // Sec audit (2026-06): the READ gate must never be a strict subset of the
-    // WRITE gate for credential dirs — a path write-protected because it holds
-    // secrets would otherwise stay readable + exfiltratable. The manifest's
-    // `read:true` rows are the reconciled set (Keychains, /etc, sudo state,
-    // ~/.ssh/~/.aws/~/.gnupg, ~/.gitconfig/~/.npmrc/~/.pypirc, gh/gcloud,
-    // browser profiles, Mail/Messages, and Froglips' own 0600 store / DB).
-    let m = crate::security_manifest::manifest();
-    if m.absolute_read()
-        .any(|r| path_starts_with_ci(p, Path::new(r)))
-    {
-        return true;
-    }
-    if let Some(home) = dirs::home_dir() {
-        if m.home_read()
-            .any(|sub| path_starts_with_ci(p, &home.join(sub)))
-        {
-            return true;
-        }
-    }
-    // Block .env-style files / credential basenames anywhere. Case-fold the
-    // filename so `.ENV` / `Credentials` don't slip past on case-insensitive
-    // volumes. Sourced from the manifest's `credentialBasenames`.
-    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        let cb = &m.credential_basenames;
-        if cb.prefixes.iter().any(|pre| lower.starts_with(pre)) || cb.exact.contains(&lower) {
-            return true;
-        }
-    }
-    false
+    crate::security_manifest::protected_rows().blocks_read(p)
 }
 
+/// Write gate: the read gate, `.git` folders and every write row (startup
+/// files, LaunchAgents, tool configs, system paths, this app's data).
 fn is_protected_for_write(p: &Path) -> bool {
-    if is_protected_for_read(p) {
-        return true;
-    }
-    let prefixes = protected_prefixes();
-    prefixes.iter().any(|pre| path_starts_with_ci(p, pre))
+    crate::security_manifest::protected_rows().blocks_write(p)
 }
 
-/// Default workspace root used when no project has been explicitly set.
-/// Sec review H2: `within_workspace` previously returned `true` when no
-/// root was configured, letting the agent read/write anywhere not on the
-/// denylist on a fresh install. Now we fall back to the user's home dir
-/// (still blocked from the protected prefixes above) so the agent is at
-/// least scoped to their account by default.
+/// Default workspace root used when no project has been explicitly set: the
+/// home folder, minus its settings area (see [`in_home_settings_area`]).
 fn default_workspace_root() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+fn home_dirs() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut v = vec![home.clone()];
+    if let Ok(real) = std::fs::canonicalize(&home) {
+        if real != home {
+            v.push(real);
+        }
+    }
+    v
+}
+
+/// A hidden entry directly in `home` (and anything inside it) or `~/Library`,
+/// apart from iCloud Drive and cloud-storage folders. Tools keep settings,
+/// tokens and startup code there.
+fn in_settings_area_of(p: &Path, home: &Path) -> bool {
+    use crate::security_manifest::{fold_name, path_under};
+    use std::path::Component;
+    if !path_under(p, home) {
+        return false;
+    }
+    let mut parts = p
+        .components()
+        .skip(home.components().count())
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(fold_name(&n.to_string_lossy())),
+            _ => None,
+        });
+    match parts.next() {
+        Some(first) if first.starts_with('.') => true,
+        Some(first) if first == "library" => !matches!(
+            parts.next().as_deref(),
+            Some("mobile documents" | "cloudstorage")
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn in_home_settings_area(p: &Path) -> bool {
+    let p = crate::security_manifest::without_data_volume_prefix(p);
+    home_dirs().iter().any(|h| in_settings_area_of(&p, h))
+}
+
+/// True when `root` is the home folder or a folder above it, so it does not
+/// name a project.
+fn is_home_wide(root: &Path) -> bool {
+    home_dirs()
+        .iter()
+        .any(|h| crate::security_manifest::path_under(h, root))
+}
+
+/// Inside the workspace. When the workspace is the whole home folder (none
+/// chosen, or home or a folder above it chosen), the settings area of home is
+/// left out; choosing a folder there as the workspace makes it usable.
 pub(super) fn within_workspace(p: &Path) -> bool {
+    let p = &crate::security_manifest::without_data_volume_prefix(p);
     let root = workspace_root_clone().or_else(default_workspace_root);
     match root {
         None => false, // no home dir and no explicit root → refuse everything
@@ -342,7 +339,33 @@ pub(super) fn within_workspace(p: &Path) -> bool {
         // preserves the caller's case in non-symlink components, so a plain
         // `starts_with` could disagree with the denylist about path identity —
         // the kind of drift that has produced bypasses before (sec review 2026-06).
-        Some(root) => path_starts_with_ci(p, &root),
+        Some(root) => {
+            path_starts_with_ci(p, &root) && !(is_home_wide(&root) && in_home_settings_area(p))
+        }
+    }
+}
+
+/// The error for a path [`within_workspace`] refuses.
+fn outside_workspace(p: &Path) -> ToolError {
+    let home_wide = workspace_root_clone()
+        .or_else(default_workspace_root)
+        .is_some_and(|root| is_home_wide(&root));
+    if home_wide && in_home_settings_area(p) {
+        return ToolError::OutsideWorkspace {
+            message: "hidden folders in the home folder and ~/Library hold settings, sign-ins \
+                      and startup code, so the file tools do not use them while the workspace \
+                      is the whole home folder. To work there, choose that folder as the \
+                      workspace."
+                .into(),
+        };
+    }
+    ToolError::OutsideWorkspace {
+        message: format!(
+            "path is outside workspace root ({})",
+            workspace_root_clone()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
     }
 }
 
@@ -356,7 +379,7 @@ pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
     let canon =
         std::fs::canonicalize(root).map_err(|e| format!("ingest root not accessible: {e}"))?;
     if !within_workspace(&canon) {
-        return Err("ingest root is outside the workspace".into());
+        return Err(format!("ingest root: {}", outside_workspace(&canon)));
     }
     if is_protected_for_read(&canon) {
         return Err("ingest root is a protected directory".into());
@@ -434,14 +457,7 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
         });
     }
     if !within_workspace(&resolved) {
-        return Err(ToolError::OutsideWorkspace {
-            message: format!(
-                "path is outside workspace root ({})",
-                workspace_root_clone()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-        });
+        return Err(outside_workspace(&resolved));
     }
     Ok(resolved)
 }
@@ -449,24 +465,44 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
 pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     let (resolved, fully_canonical) =
         resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+    if crate::security_manifest::manifest().in_write_protected_dir(&resolved) {
+        return Err(ToolError::Protected {
+            message: "files inside .git can name programs that git runs, so the file tools do \
+                      not change them; use git itself (for example run_shell with git config)"
+                .into(),
+        });
+    }
     if is_protected_for_write(&resolved) {
         return Err(ToolError::Protected {
             message: "path is restricted for writes".into(),
         });
     }
     if !within_workspace(&resolved) {
-        return Err(ToolError::OutsideWorkspace {
-            message: "path is outside workspace root".into(),
-        });
+        return Err(outside_workspace(&resolved));
     }
     // Opt: when `resolve_path_status` fully canonicalized the path (the existing
     // non-`..` target), the leaf already followed any symlink to its real target,
     // so the symlink_metadata + second canonicalize below would just re-confirm
     // checks we ran on the already-canonical `resolved`. Skip them — the actual
-    // write uses O_NOFOLLOW for the leaf-swap TOCTOU defense regardless. Only the
-    // parent-join (not-yet-existing) case has an un-canonicalized leaf, so it
-    // still runs the symlink-leaf guard.
+    // write goes through `safe_io`, which refuses a symlink anywhere in the path.
+    // Only the parent-join (not-yet-existing) case has an un-canonicalized leaf,
+    // so it still runs the symlink-leaf guard.
     if !fully_canonical {
+        // A new hidden file spelled with characters that fold to an ASCII name
+        // would be read by shells and tools as that name.
+        let new_leaf = std::fs::symlink_metadata(&resolved).is_err();
+        if new_leaf
+            && resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::security_manifest::is_lookalike_hidden_name)
+        {
+            return Err(ToolError::Protected {
+                message: "this hidden file name uses characters that read as a different, \
+                          plain name; use the plain spelling"
+                    .into(),
+            });
+        }
         // resolve_path canonicalizes only the parent for write targets, so an
         // existing symlink leaf would let a write escape via the link target.
         // Reject symlinked leaves and re-check the canonical target.
@@ -483,12 +519,54 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
                     });
                 }
                 if !within_workspace(&canon) {
-                    return Err(ToolError::OutsideWorkspace {
-                        message: "path is outside workspace root".into(),
-                    });
+                    return Err(outside_workspace(&canon));
                 }
             }
         }
+    }
+    Ok(resolved)
+}
+
+/// Like [`validate_for_write`], for an operation that removes `p` from where it
+/// is (delete, or the source of a move). Also refuses a folder that contains a
+/// protected location, which would otherwise be deleted or carried along to a
+/// path the gates do not cover.
+pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
+    let resolved = validate_for_write(p)?;
+    let rows = crate::security_manifest::protected_rows();
+    let holds_protected = rows.holds_startup_code(&resolved)
+        || rows
+            .inside(&resolved)
+            .any(|row| std::fs::symlink_metadata(row).is_ok());
+    if holds_protected {
+        return Err(ToolError::Protected {
+            message: "this folder contains a protected location".into(),
+        });
+    }
+    Ok(resolved)
+}
+
+/// Like [`validate_for_write`], for the place a move puts a file or folder.
+/// Also refuses a destination that a protected location would sit inside
+/// (`~/.cargo` while it does not exist yet), since the moved folder's contents
+/// would land there.
+pub(super) fn validate_for_placement(p: &str) -> Result<PathBuf, ToolError> {
+    let resolved = validate_for_write(p)?;
+    let rows = crate::security_manifest::protected_rows();
+    if rows.holds_startup_code(&resolved) {
+        return Err(ToolError::Protected {
+            message: "files in this folder run as code when a tool starts, so nothing is \
+                      moved here"
+                .into(),
+        });
+    }
+    if let Some(row) = rows.inside(&resolved).next() {
+        return Err(ToolError::Protected {
+            message: format!(
+                "a protected location ({}) would end up inside what is moved here",
+                row.display()
+            ),
+        });
     }
     Ok(resolved)
 }
@@ -620,7 +698,7 @@ pub async fn read_file(
     let (buf, head): (Vec<u8>, Option<Vec<u8>>) =
         tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
             use std::io::{Read, Seek, SeekFrom};
-            let mut f = std::fs::File::open(&resolved2)?;
+            let mut f = super::safe_io::open_read(&resolved2)?;
             // Read the head only when the requested window does not already start
             // at offset 0 (the window itself covers the head in that case). Fill
             // up to 8 KiB (or EOF) so the binary scan sees the same head bytes the
@@ -803,38 +881,10 @@ pub async fn read_files(paths: Vec<String>) -> Result<serde_json::Value, String>
 
 pub async fn list_dir(path: String) -> Result<DirListing, String> {
     let resolved = validate_for_read(&path).map_err(err_string)?;
-    let mut entries: Vec<DirEntry> = Vec::new();
-    let mut rd = tokio::fs::read_dir(&resolved)
+    let (mut entries, truncated) = tokio::task::spawn_blocking(move || list_entries(&resolved))
         .await
+        .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(classify_io(&e)))?;
-    let mut truncated = false;
-    while let Some(e) = rd
-        .next_entry()
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?
-    {
-        if entries.len() >= MAX_LIST_ENTRIES {
-            truncated = true;
-            break;
-        }
-        let ft = match e.file_type().await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let meta = e.metadata().await.ok();
-        entries.push(DirEntry {
-            name: e.file_name().to_string_lossy().into_owned(),
-            kind: if ft.is_dir() {
-                "dir"
-            } else if ft.is_symlink() {
-                "symlink"
-            } else {
-                "file"
-            }
-            .to_string(),
-            size: meta.filter(|m| m.is_file()).map(|m| m.len()),
-        });
-    }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let injection_warning = dir_names_injection_warning(&entries);
     Ok(DirListing {
@@ -842,6 +892,33 @@ pub async fn list_dir(path: String) -> Result<DirListing, String> {
         truncated,
         injection_warning,
     })
+}
+
+/// Up to `MAX_LIST_ENTRIES` entries of a checked directory, and whether there
+/// were more.
+fn list_entries(dir: &Path) -> std::io::Result<(Vec<DirEntry>, bool)> {
+    use super::safe_io::{Dir, Kind};
+    let dir = Dir::open(dir)?;
+    let mut names = dir.names(MAX_LIST_ENTRIES + 1)?;
+    let truncated = names.len() > MAX_LIST_ENTRIES;
+    names.truncate(MAX_LIST_ENTRIES);
+    let entries = names
+        .into_iter()
+        .filter_map(|name| {
+            let meta = dir.meta(&name).ok()?;
+            Some(DirEntry {
+                name: name.to_string_lossy().into_owned(),
+                kind: match meta.kind {
+                    Kind::Dir => "dir",
+                    Kind::Symlink => "symlink",
+                    Kind::File | Kind::Other => "file",
+                }
+                .to_string(),
+                size: (meta.kind == Kind::File).then_some(meta.size),
+            })
+        })
+        .collect();
+    Ok((entries, truncated))
 }
 
 /// DATA-only warning if any entry NAME contains a prompt-injection pattern (a
@@ -870,91 +947,8 @@ fn dir_names_injection_warning(entries: &[DirEntry]) -> Option<String> {
 
 /* ── Write file ──────────────────────────────────────────────────────────── */
 
-/// Open `resolved` for writing with O_NOFOLLOW set, then write `bytes`.
-///
-/// Closes the TOCTOU at the leaf: `validate_for_write` checks the path, then
-/// previously a separate `tokio::fs::write` would re-open it — if an attacker
-/// races a symlink into place between the two operations, the write follows
-/// the symlink to an arbitrary target. With `O_NOFOLLOW` the kernel refuses
-/// to open a symlink at the final path component, so the race is closed.
-///
-/// `must_be_new` controls O_CREAT vs O_CREAT|O_EXCL semantics:
-///   - `true` → fail if any file exists at `resolved` (used when callers
-///     want true create-only behavior; we don't currently rely on it).
-///   - `false` → truncate-or-create existing regular files. Combined with
-///     `O_NOFOLLOW` this still rejects symlink leaves.
-pub(crate) fn write_nofollow_sync(
-    resolved: &Path,
-    bytes: &[u8],
-    must_be_new: bool,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(!must_be_new)
-        .custom_flags(O_NOFOLLOW);
-    if must_be_new {
-        opts.create_new(true);
-    }
-    let mut f = opts.open(resolved)?;
-    f.write_all(bytes)?;
-    // Audit H-R2 (2026-05-27): previously this was `sync_data().ok()` —
-    // silently dropping fsync failures meant callers (write_file,
-    // edit_file, multi_edit, undo restore, image_save_to indirectly)
-    // saw `Ok(())` on a failing disk. The bytes might be in-page-cache
-    // but not durable; an immediate crash or power loss would discard
-    // them. Propagate the error so classify_io can map it.
-    //
-    // Audit re-review LOW (2026-05-28): upgraded from sync_data to
-    // sync_all so metadata (mtime / size) is also durably committed.
-    // The image-gen write path already uses sync_all; matching here
-    // keeps the durability story consistent across all writers.
-    f.sync_all()?;
-    Ok(())
-}
-
-/// Re-confirm a write target's parent immediately before an O_NOFOLLOW write.
-/// `write_nofollow_sync` only guards the LEAF component; a concurrent same-uid
-/// attacker could swap an intermediate parent dir for a symlink in the
-/// validate→open window, redirecting the write outside the workspace or into a
-/// protected path. Re-canonicalize the parent and re-check BOTH `within_workspace`
-/// and `is_protected_for_write` on the re-resolved leaf (mirrors
-/// `validate_for_write`'s post-canonicalize branch). Called at EVERY write site
-/// (`write_one_validated`, `edit_file`, `multi_edit`) via this one helper so the
-/// guard can never drift per-path again (review L1/L2 — the v0.14.33 fix had
-/// landed only on `write_one_validated`).
-async fn reconfirm_parent_before_write(resolved: &Path) -> Result<(), String> {
-    let Some(parent) = resolved.parent() else {
-        return Ok(());
-    };
-    match tokio::fs::canonicalize(parent).await {
-        Ok(cp) => {
-            let target = match resolved.file_name() {
-                Some(name) => cp.join(name),
-                None => cp.clone(),
-            };
-            if !within_workspace(&target) || is_protected_for_write(&target) {
-                return Err(err_string(ToolError::Protected {
-                    message:
-                        "parent resolved outside the workspace or into a protected path before write (symlink race)"
-                            .into(),
-                }));
-            }
-        }
-        Err(_) => {
-            return Err(err_string(ToolError::Protected {
-                message: "parent directory could not be re-resolved before write (symlink race)"
-                    .into(),
-            }));
-        }
-    }
-    Ok(())
-}
-
-/// Write one file through the confined path: validate → size cap → parent
-/// `create_dir_all` → per-file undo snapshot → no-follow write. Shared by
+/// Write one file through the confined path: validate → size cap →
+/// per-file undo snapshot → symlink-refusing write. Shared by
 /// `write_file` (single) and `write_files` (multi) so both go through the
 /// identical confinement + snapshot discipline. `snapshot_label` tags the undo
 /// entry ("write_file" vs "write_files") for the undo UI.
@@ -972,8 +966,10 @@ async fn write_one_confined(
 /// gate (caller validated) so `apply_patch` can validate every target up front
 /// in its dry pass and then commit the EXACT canonical paths — no re-resolve,
 /// no read/write-gate divergence, no TOCTOU between validation and write
-/// (audit A35). Does the size cap → parent create → undo snapshot → no-follow
-/// write that `write_one_confined` does after its own validation.
+/// (audit A35). Does the size cap → undo snapshot → write that
+/// `write_one_confined` does after its own validation. Every tool that replaces
+/// a file's text (`write_*`, `edit_file`, `multi_edit`, `apply_patch`,
+/// `format_code`) ends here.
 ///
 /// `prior_bytes`: the file's CURRENT contents if the caller already has them in
 /// memory (e.g. `apply_patch`'s dry pass read each target to compute the patch).
@@ -982,7 +978,7 @@ async fn write_one_confined(
 /// low) — mirroring what `edit_file`/`multi_edit` already do. `None` (created
 /// files, or callers without the bytes) falls back to `capture`, which reads the
 /// file itself.
-async fn write_one_validated(
+pub(super) async fn write_one_validated(
     resolved: std::path::PathBuf,
     content: String,
     prior_bytes: Option<Vec<u8>>,
@@ -993,27 +989,29 @@ async fn write_one_validated(
             message: format!("content exceeds {MAX_WRITE_BYTES} bytes"),
         }));
     }
-    if let Some(parent) = resolved.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| err_string(classify_io(&e)))?;
-    }
-    // L5/L2/L1: re-confirm the parent right before the O_NOFOLLOW write (shared
-    // helper — called at EVERY write site so the guard can't drift per-path).
-    reconfirm_parent_before_write(&resolved).await?;
-    let snap_path = resolved.clone();
-    let _ = tokio::task::spawn_blocking(move || match prior_bytes {
-        Some(b) => super::snapshot::capture_with_bytes(&snap_path, b, snapshot_label),
-        None => super::snapshot::capture(&snap_path, snapshot_label),
+    tokio::task::spawn_blocking(move || {
+        match prior_bytes {
+            Some(b) => super::snapshot::capture_with_bytes(&resolved, b, snapshot_label),
+            None => super::snapshot::capture(&resolved, snapshot_label),
+        }
+        super::safe_io::write(&resolved, content.as_bytes(), false, 0o666)
     })
-    .await;
-    let bytes = content.into_bytes();
-    let target = resolved.clone();
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
+    .await
+    .map_err(|e| err_string(ToolError::io(e.to_string())))?
+    .map_err(|e| err_string(classify_io(&e)))
+}
+
+/// Read a file an edit is about to change: capped at `MAX_WRITE_BYTES`.
+pub(super) async fn read_for_edit(resolved: &Path) -> Result<Vec<u8>, String> {
+    let bytes = super::safe_io::read_async(resolved, MAX_WRITE_BYTES)
         .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(classify_io(&e)))?;
-    Ok(())
+    if bytes.len() > MAX_WRITE_BYTES {
+        return Err(err_string(ToolError::TooLarge {
+            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
+        }));
+    }
+    Ok(bytes)
 }
 
 pub async fn write_file(path: String, content: String) -> Result<(), String> {
@@ -1124,14 +1122,7 @@ pub async fn edit_file(
             "old_string must not be empty",
         )));
     }
-    let bytes = tokio::fs::read(&resolved)
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?;
-    if bytes.len() > MAX_WRITE_BYTES {
-        return Err(err_string(ToolError::TooLarge {
-            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
-        }));
-    }
+    let bytes = read_for_edit(&resolved).await?;
     let original = String::from_utf8(bytes)
         .map_err(|_| err_string(ToolError::invalid("file is not valid UTF-8 — cannot edit")))?;
     let replace_all = replace_all.unwrap_or(false);
@@ -1167,25 +1158,8 @@ pub async fn edit_file(
             message: format!("edited content exceeds {MAX_WRITE_BYTES} bytes"),
         }));
     }
-    let bytes = updated.into_bytes();
-    let target = resolved.clone();
-    // Capture for agent_undo before clobbering. Uses the original bytes we
-    // already have in memory so there's no extra disk read.
-    {
-        let snap_path = resolved.clone();
-        let original_bytes = original.into_bytes();
-        let _ = tokio::task::spawn_blocking(move || {
-            // Push a synthetic snapshot using the bytes we already loaded.
-            super::snapshot::capture_with_bytes(&snap_path, original_bytes, "edit_file");
-        })
-        .await;
-    }
-    // L1: same parent re-confirm as the write_file path before the leaf write.
-    reconfirm_parent_before_write(&target).await?;
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
-        .map_err(|e| err_string(classify_io(&e)))?;
+    // The undo snapshot reuses the original bytes already in memory.
+    write_one_validated(resolved, updated, Some(original.into_bytes()), "edit_file").await?;
     Ok(EditResult {
         replacements,
         new_size,
@@ -1365,11 +1339,10 @@ fn walk_search(
             if entry.metadata().is_ok_and(|md| md.len() > 2 * 1024 * 1024) {
                 continue; // skip files > 2 MiB without reading them
             }
-            let Ok(bytes) = std::fs::read(&p) else {
+            // The file may have grown since the stat above, so cap the read too.
+            let Ok(bytes) = super::safe_io::read(&p, 2 * 1024 * 1024) else {
                 continue;
             };
-            // Defensive fallback: the file may have grown between the stat above
-            // and this read (or metadata() failed), so still cap on actual size.
             if bytes.len() > 2 * 1024 * 1024 {
                 continue; // skip files > 2 MiB
             }
@@ -1524,24 +1497,8 @@ pub async fn multi_edit(path: String, edits: Vec<EditOp>) -> Result<MultiEditRes
         return Err(err_string(ToolError::invalid("at most 100 edits per call")));
     }
     let resolved = validate_for_write(&path).map_err(err_string)?;
-    let bytes = tokio::fs::read(&resolved)
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?;
-    if bytes.len() > MAX_WRITE_BYTES {
-        return Err(err_string(ToolError::TooLarge {
-            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
-        }));
-    }
-    // Capture for agent_undo using bytes we already loaded. Pre-edit copy
-    // so a botched multi-step diff is recoverable as one undo.
-    {
-        let snap_path = resolved.clone();
-        let prior_bytes = bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            super::snapshot::capture_with_bytes(&snap_path, prior_bytes, "multi_edit");
-        })
-        .await;
-    }
+    let bytes = read_for_edit(&resolved).await?;
+    let prior_bytes = bytes.clone();
     let mut content = String::from_utf8(bytes)
         .map_err(|_| err_string(ToolError::invalid("file is not valid UTF-8 — cannot edit")))?;
 
@@ -1587,14 +1544,8 @@ pub async fn multi_edit(path: String, edits: Vec<EditOp>) -> Result<MultiEditRes
         }));
     }
     let new_size = content.len() as u64;
-    let bytes = content.into_bytes();
-    let target = resolved.clone();
-    // L1: same parent re-confirm as the write_file path before the leaf write.
-    reconfirm_parent_before_write(&target).await?;
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
-        .map_err(|e| err_string(classify_io(&e)))?;
+    // Pre-edit copy, so a botched multi-step diff is recoverable as one undo.
+    write_one_validated(resolved, content, Some(prior_bytes), "multi_edit").await?;
     Ok(MultiEditResult {
         edits_applied: edits.len() as u32,
         total_replacements,
@@ -1918,14 +1869,9 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         let (orig_lines, orig_bytes): (Vec<String>, Option<Vec<u8>>) = if created {
             (split_lines(""), None)
         } else {
-            let bytes = tokio::fs::read(&resolved)
+            let bytes = read_for_edit(&resolved)
                 .await
-                .map_err(|e| format!("{}: {}", fp.new_path, err_string(classify_io(&e))))?;
-            if bytes.len() > MAX_WRITE_BYTES {
-                return Err(err_string(ToolError::TooLarge {
-                    message: format!("{} exceeds {MAX_WRITE_BYTES} bytes", fp.new_path),
-                }));
-            }
+                .map_err(|e| format!("{}: {e}", fp.new_path))?;
             let lines = {
                 let text = std::str::from_utf8(&bytes).map_err(|_| {
                     err_string(ToolError::invalid(format!(
@@ -2201,6 +2147,245 @@ mod tests {
         // Component-wise: a sibling that merely shares a prefix is NOT blocked.
         assert!(!is_protected_for_read(&home.join(".sshfoo/notes.txt")));
         assert!(!is_protected_for_read(Path::new("/etcfoo/file")));
+    }
+
+    #[test]
+    fn read_gate_blocks_plaintext_token_stores_histories_and_other_browsers() {
+        let Some(home) = dirs::home_dir() else { return };
+        for sub in [
+            ".git-credentials",
+            ".config/git/credentials",
+            ".cargo/credentials.toml",
+            ".cache/huggingface/token",
+            ".terraform.d/credentials.tfrc.json",
+            ".tauri/release.key",
+            ".azure/msal_token_cache.json",
+            ".config/doctl/config.yaml",
+            ".vault-token",
+            ".pgpass",
+            ".codex/auth.json",
+            ".zsh_history",
+            ".zsh_sessions/A.history",
+            "Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+            "Library/Application Support/Microsoft Edge/Default/Login Data",
+            "Library/Application Support/Arc/User Data/Default/Cookies",
+            "Library/WebKit/com.joseph.froglips/WebsiteData/LocalStorage/x",
+            // File-name rules apply in any folder.
+            "proj/.npmrc",
+            "proj/.git-credentials",
+            "proj/config/credentials.yml.enc",
+            "proj/keys/id_ed25519",
+            "proj/AuthKey_ABCD.p8",
+            // Unicode spellings macOS treats as the protected name.
+            ".\u{17F}\u{17F}h/id_ed25519",
+            ".con\u{FB01}g/gh/hosts.yml",
+        ] {
+            let p = home.join(sub);
+            assert!(
+                is_protected_for_read(&p),
+                "read gate must block {}",
+                p.display()
+            );
+        }
+        for sub in [
+            ".cache/huggingface/hub/models--x/config.json",
+            ".cargo/registry/index/x",
+            ".config/fish/config.fish",
+            "proj/src/identity.rs",
+            "proj/README.md",
+            "proj/docs/history.md",
+        ] {
+            let p = home.join(sub);
+            assert!(!is_protected_for_read(&p), "{} stays readable", p.display());
+        }
+    }
+
+    #[test]
+    fn write_gate_blocks_every_startup_file_and_tool_config_that_runs_code() {
+        let Some(home) = dirs::home_dir() else { return };
+        for sub in [
+            ".zlogin",
+            ".zlogout",
+            ".bash_login",
+            ".config/fish/config.fish",
+            ".config/fish/conf.d/x.fish",
+            ".config/git/config",
+            ".vimrc",
+            ".config/nvim/init.lua",
+            ".tmux.conf",
+            ".cargo/config.toml",
+            ".gradle/init.d/x.gradle",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            "Library/Application Support/iTerm2/Scripts/AutoLaunch/x.py",
+            ".z\u{17F}henv",
+            ".ZLOGIN",
+        ] {
+            let p = home.join(sub);
+            assert!(
+                is_protected_for_write(&p),
+                "write gate must block {}",
+                p.display()
+            );
+        }
+        // These stay readable for the agent (asking it to fix a PATH is normal).
+        for sub in [
+            ".zlogin",
+            ".config/git/config",
+            ".cargo/config.toml",
+            ".claude/settings.json",
+        ] {
+            assert!(
+                !is_protected_for_read(&home.join(sub)),
+                "{sub} stays readable"
+            );
+        }
+        assert!(is_protected_for_write(Path::new("/private/var/at/tabs/u")));
+    }
+
+    #[test]
+    fn the_settings_area_is_hidden_entries_in_home_and_library_minus_document_stores() {
+        let home = Path::new("/Users/u");
+        let yes = |p: &str| in_settings_area_of(Path::new(p), home);
+        for p in [
+            "/Users/u/.config/sometool/token",
+            "/Users/u/.p10k.zsh",
+            "/Users/u/.cargo",
+            "/Users/u/.Trash/x",
+            "/Users/u/Library/Preferences/x.plist",
+            "/Users/u/LIBRARY/Application Support/x",
+            "/Users/u/\u{200C}.hidden",
+        ] {
+            assert!(yes(p), "{p}");
+        }
+        for p in [
+            "/Users/u",
+            "/Users/u/Documents/.env.example",
+            "/Users/u/projects/app/.github/workflows/ci.yml",
+            "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/a.md",
+            "/Users/u/Library/CloudStorage/Dropbox/a.md",
+            "/Users/other/.config/x",
+            "/tmp/.x",
+        ] {
+            assert!(!yes(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn with_a_home_wide_workspace_the_settings_area_is_left_out() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        set_workspace_root(None).unwrap();
+        // Path checks only; nothing in the real home is opened.
+        assert!(!within_workspace(&home.join(".config/sometool/token")));
+        assert!(!within_workspace(&home.join("Library/Preferences/x.plist")));
+        assert!(within_workspace(&home.join("Documents/notes.md")));
+        assert!(within_workspace(
+            &home.join("Library/Mobile Documents/com~apple~CloudDocs/a.md")
+        ));
+        let err = outside_workspace(&home.join(".config/sometool/token")).to_string();
+        assert!(err.contains("choose that folder as the workspace"), "{err}");
+        assert!(is_home_wide(&home));
+        assert!(is_home_wide(Path::new("/")));
+        assert!(!is_home_wide(&home.join("projects/app")));
+        // A project workspace is unaffected, hidden folders inside it included.
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        assert!(within_workspace(&root.join(".github/workflows/ci.yml")));
+        assert!(!within_workspace(&home.join("Documents/notes.md")));
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn the_data_volume_spelling_of_home_gets_the_same_answers() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let data = Path::new("/System/Volumes/Data");
+        let long_home = data.join(home.strip_prefix("/").unwrap());
+        if !long_home.is_dir() {
+            return;
+        }
+        // The data volume as the workspace reads as `/`, which is home-wide.
+        set_workspace_root(Some(data.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(get_workspace_root().as_deref(), Some("/"));
+        // Path checks only; nothing in the real home is opened.
+        assert!(!within_workspace(&long_home.join(".config/sometool/token")));
+        assert!(!within_workspace(
+            &long_home.join("Library/Preferences/x.plist")
+        ));
+        assert!(within_workspace(&long_home.join("Documents/notes.md")));
+        assert!(is_protected_for_read(
+            &long_home.join(".local-llm-app/secrets.json")
+        ));
+        assert!(is_protected_for_read(
+            &long_home.join(".cache/huggingface/token")
+        ));
+        // A project picked through the long spelling works as usual.
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let long_root = data.join(root.strip_prefix("/").unwrap());
+        set_workspace_root(Some(long_root.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(
+            get_workspace_root(),
+            Some(root.to_string_lossy().into_owned())
+        );
+        let w = validate_for_write(&long_root.join("a.txt").to_string_lossy());
+        assert_eq!(w.ok(), Some(root.join("a.txt")));
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_move_may_not_put_code_where_python_runs_it_on_start() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let site = home.join("Library/Python");
+        if !site.is_dir() {
+            return;
+        }
+        // Path checks only; nothing is created or moved.
+        set_workspace_root(Some(site.to_string_lossy().into_owned())).unwrap();
+        let p = |sub: &str| site.join(sub).to_string_lossy().into_owned();
+        let err = validate_for_placement(&p("3.77")).unwrap_err().to_string();
+        assert!(err.contains("run as code"), "{err}");
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_move_may_not_put_a_folder_where_protected_entries_would_sit_inside() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let support = home.join("Library/Application Support");
+        if !support.is_dir() {
+            return;
+        }
+        // An explicit workspace there, so only the placement rule decides.
+        // Path checks only; nothing is created or moved.
+        set_workspace_root(Some(support.to_string_lossy().into_owned())).unwrap();
+        let p = |sub: &str| support.join(sub).to_string_lossy().into_owned();
+        let err = validate_for_placement(&p("Google"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("protected location"), "{err}");
+        assert!(validate_for_placement(&p("iTerm2")).is_err());
+        assert!(validate_for_placement(&p("froglips-test-new-folder")).is_ok());
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_new_hidden_file_with_a_lookalike_name_is_refused() {
+        let _g = WS_TEST_LOCK.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        let path = |n: &str| root.join(n).to_string_lossy().into_owned();
+        let err = validate_for_write(&path(".zl\u{17F}gin")).unwrap_err();
+        assert!(err.to_string().contains("plain"), "{err}");
+        // Plain hidden names and non-ASCII ordinary names are fine.
+        assert!(validate_for_write(&path(".prettierrc")).is_ok());
+        assert!(validate_for_write(&path("Stra\u{DF}e.md")).is_ok());
+        assert!(validate_for_write(&path(".caf\u{E9}")).is_ok());
+        set_workspace_root(None).unwrap();
     }
 
     #[test]
@@ -2657,6 +2842,52 @@ mod tests {
             write_block: false,
         },
     ];
+
+    #[test]
+    fn writes_into_git_folders_are_refused_with_a_reason() {
+        let _g = WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("r/.git/info")).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into())).unwrap();
+        for p in ["r/.git/config", "r/.git/info/attributes", "r/.GIT/hooks"] {
+            let err = validate_for_write(&root.join(p).to_string_lossy()).unwrap_err();
+            assert!(err.to_string().contains(".git"), "{p}: {err}");
+            assert!(validate_for_read(&root.join("r/.git/info").to_string_lossy()).is_ok());
+        }
+        for p in ["r/.gitignore", "r/.gitattributes", "r/src.git"] {
+            assert!(
+                validate_for_write(&root.join(p).to_string_lossy()).is_ok(),
+                "{p}"
+            );
+        }
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_write_after_the_check_does_not_follow_a_swapped_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let (checked, elsewhere) = (root.join("checked"), root.join("elsewhere"));
+        std::fs::create_dir(&checked).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let target = checked.join("f.txt");
+        // The folder is swapped for a link after the path was checked.
+        std::fs::remove_dir(&checked).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &checked).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(write_one_validated(target, "x".into(), None, "write_file"))
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!elsewhere.join("f.txt").exists());
+        let err = rt
+            .block_on(read_for_edit(&checked.join("f.txt")))
+            .unwrap_err();
+        assert!(err.contains("symlink") || err.contains("not"), "{err}");
+    }
 
     #[test]
     fn behavior_snapshot_read_write_battery() {

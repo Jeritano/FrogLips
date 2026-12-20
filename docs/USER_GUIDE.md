@@ -202,7 +202,7 @@ The agent has direct access via these tools. Grouped:
 | `applescript_run` | Execute AppleScript via osascript (approval) |
 | `open_app` | Launch an app by name via `open -a` (approval) |
 | `show_notification` | Native notification |
-| `screenshot` | `screencapture -x -t png` |
+| `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
 | `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; content a password manager marks as concealed is never read) |
 
 **Git**
@@ -213,7 +213,9 @@ The agent has direct access via these tools. Grouped:
 | `git_log` | Oneline log (default 20, max 200) |
 | `git_show` | Inspect a commit / tag / ref |
 | `git_branches` | List local + remote branches |
-| `git_commit` | Commit already-staged changes (approval) |
+| `git_commit` | Commit already-staged changes (approval). Hooks are not run; refuses when commits must be signed |
+
+The git tools never run programs a repository names (hooks, filters such as Git LFS, external diff tools, signing programs). Results can therefore differ from your own git: the result then carries a `note` naming the setting. A bare repository nested inside a project is refused.
 
 **Web**
 | Tool | What it does |
@@ -227,7 +229,7 @@ The agent has direct access via these tools. Grouped:
 |---|---|
 | `find_definition` | Heuristic regex for fn/def/class/struct/etc. defs of a symbol |
 | `find_references` | Word-boundary regex references |
-| `format_code` | prettier / rustfmt / black / gofmt / swift-format by extension |
+| `format_code` | prettier / rustfmt / black / gofmt / swift-format by extension. Uses the project's settings as data only; a Prettier config written in JavaScript, or one with plugins, is refused (use `run_shell`). Undoable |
 
 **Background tasks + control flow**
 | Tool | What it does |
@@ -259,7 +261,10 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 - **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, commands that run project scripts such as `npm test`), MCP tools, or requests to sites you did not name — those always re-confirm. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
 - **Sites you did not name** — once a task has read your files, the clipboard, memories, search results or any web or tool output, a request to a site you did not mention yourself (a fetch, search, API call or browser visit) asks first and shows the full address, because the address, and any headers or body, reach the site. Text you paste into a chat message, dropped files, imported skills (when the task may load them), MCP servers, recalled memories and your About You profile count as such content from the start. A Flow card's own prompt is your saved setting, so pasting it into the card editor changes nothing. Tick **Allow <site> for this run** to stop being asked about that site until the run ends. A site counts as named when you type it in your message; a site that only appears in a page, file or pasted text does not (pasting just a link on its own does count). After the app restarts, sites from earlier messages in a chat no longer count, so you may be asked once more. If a site redirects to another site, the agent is told the new address instead of being taken there, and a request to it asks like any other; in the browser, a page that tries to move to another site (by redirect, refresh or script, also after a click) is stopped before that site is contacted. Unattended Flow cards and remote messages refuse such requests unless you allowed it for that card. Because imported skills and MCP servers count as outside content, an unattended card with web tools on a Mac that has them may need its sites listed or allowed when you arm it.
 - **Path-aware risk escalation** — writes (including multi-file writes, patches, moves and copies) targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`, `.git/hooks/`, `.gitattributes`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
-- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
+- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
+- Writes to a hidden folder in your home folder (`~/.something`) or to `~/Library`, moves of a folder that holds protected files (such as `~/.config`), and file names that use look-alike characters always show the red `destructive` badge, unless the file is inside the workspace you chose. The AppleScript tool always asks, because a script can drive other apps.
+- **Shell sandbox.** Commands from `run_shell` and `run_code` can't read your keys, tokens, password managers, shell history or browser data, can't change the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there), can't add `.pth` or `usercustomize` files to your Python user site, can't create the missing folders those files would sit in, can't use your SSH agent, and can't open apps, send Apple Events to other apps, run AppleScript or schedule cron jobs. Installers that set up something under a hidden home folder for the first time (for example nvm or Oh My Zsh) need to run in your own terminal, and `pip install --user` there needs a Python user site that already exists (a virtual environment always works). If the sandbox can't start on your Mac, Froglips logs why in Diagnostics and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
+- **Home settings stay out of reach without a workspace.** While no workspace is chosen (or the workspace is your whole home folder), the file tools, search, folder watches and document ingest skip hidden folders in your home folder (`~/.something`) and `~/Library`, except iCloud Drive and `~/Library/CloudStorage`. To work in one of them, choose it as the workspace.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
 - **MCP server tools always require confirmation** — they can't be auto-approved, even with a session "approve all" active, and they're explicitly excluded from the unattended scheduled-workflow auto-approve.
@@ -513,7 +518,7 @@ Shift+Enter) to step through hits; Esc closes the bar.
 - **Sidebar collapse**: a collapse/expand toggle hides the conversation sidebar to give the chat full width. State is remembered.
 - **Resizable sidebars**: drag the grab handle on the left nav's outer edge to set its width, and the handle on a Templates rail's inner edge to set the rail's width. Both widths persist. The whole-app frame is a tight 4px perimeter.
 - **Markdown rendering**: assistant + user messages render Markdown with code-block syntax highlighting for 20+ languages.
-- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips confirms the resolved path and opens it. Opens are confined to the workspace root; absolute or traversal paths are rejected.
+- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips shows the real file it points to (and the link it came through, if any), asks once per file, and opens it in your editor or text editor. Opens are confined to the workspace root; absolute or traversal paths are rejected, and only text and source files open.
 - **Scroll behavior**: the chat sticks to the bottom while a reply streams, but if you scroll up to read, autoscroll pauses so you aren't yanked back down — it resumes when you return to the bottom.
 - **Empty-chat landing**: a brand-new chat shows clickable example prompts instead of a blank surface; click one to drop it into the composer.
 - **Reduced motion**: entrance animations are disabled when your system "reduce motion" setting is on.
@@ -580,7 +585,7 @@ Load a model first: model dropdown → **⚡ Load a HuggingFace model natively�
 First loads download weights from HuggingFace into `~/.cache/huggingface/hub`; a slow or interrupted download is the usual cause. Retry the load — completed shards are reused. Very large models may exceed available memory; try a smaller repo. Note: the native backend loads **standard** transformers checkpoints only — MLX-format repos (`mlx-community/*-4bit`, etc.) won't load natively; pick a plain safetensors repo (e.g. `Qwen/Qwen2.5-1.5B-Instruct`) or use the MLX backend for MLX models.
 
 **"Workspace root is outside" errors**
-Run an agent tool whose path falls outside the configured workspace. Either widen the workspace (settings ⚙) or move the file in.
+Run an agent tool whose path falls outside the configured workspace. Either widen the workspace (settings ⚙) or move the file in. With no workspace chosen, hidden folders in your home folder and `~/Library` are refused the same way; choose that folder as the workspace to work there.
 
 **Build failure on DMG**
 `hdiutil` sometimes leaves stale mounts. Fix:

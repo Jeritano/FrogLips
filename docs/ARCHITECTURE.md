@@ -75,7 +75,7 @@ Shared helpers extracted from the old monolith: `expand_home`, blob/`Vec` conver
 
 ### `agent/`
 
-Agent logic split into a module tree (`agent/fs.rs`, `agent/git.rs`, `agent/shell.rs`, `agent/web.rs`, `agent/code.rs`, `agent/system.rs`, `agent/browser.rs`, `agent/fs_watcher.rs`). Pure logic — no Tauri dependency aside from being called by command wrappers. Defines:
+Agent logic split into a module tree (`agent/fs.rs`, `agent/git.rs`, `agent/shell.rs`, `agent/web.rs`, `agent/code.rs`, `agent/format.rs`, `agent/safe_io.rs`, `agent/system.rs`, `agent/browser.rs`, `agent/fs_watcher.rs`). Pure logic — no Tauri dependency aside from being called by command wrappers. Defines:
 
 - `validate_path` / `resolve_path` — canonicalize, reject `..`, then check against `is_protected_for_read` / `is_protected_for_write` and `within_workspace`.
 - `ToolError` enum, JSON-serialized — `not_found`, `permission_denied`, `protected`, `outside_workspace`, `invalid_argument`, `too_large`, `timeout`, `cancelled`, `io`.
@@ -164,7 +164,7 @@ Incidental concerns remain in focused hooks under `src/hooks/`:
 
 - `useChatSend` — the send pipeline (above).
 - `useAgentSettings` — agent preset, allowlist, approval flags, commands approved for the session.
-- `useCitationOpener` — workspace-confined citation-chip file opens.
+- `useCitationOpener` — workspace-confined citation-chip file opens; asks the backend for the real file first and confirms it once per file.
 - `useApprovalQueue` — tool approvals, one at a time, answered by id (`ToolApprovalDialog`).
 - `AskUserHost` — questions from agent runs in this window (`lib/agent-loop/ask-user.ts`).
 - `useQuickPromptToast` — quick-prompt completion toast.
@@ -300,9 +300,10 @@ ModelBrowser.pull()
 | Threat | Mitigation |
 |---|---|
 | Path traversal (`../../etc/passwd`) | `resolve_path` rejects `..` explicitly + canonicalizes via `fs::canonicalize` |
-| Symlink escape (`/tmp/link → /etc/passwd`) | Canonical path checked against protected list and workspace root |
-| Reading credentials | `is_protected_for_read` blocks `.env*`, `credentials*`, `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, Cookies, sudoers, TCC |
-| Writing to system paths | `is_protected_for_write` adds `/System`, `/etc`, `/private/etc`, `/Applications/Froglips.app` |
+| Symlink escape (`/tmp/link → /etc/passwd`) | Canonical path checked against protected list and workspace root, then opened with `O_NOFOLLOW_ANY` (`agent/safe_io.rs`) so a link swapped in later is refused |
+| Repository-named programs (hooks, filters, diff/textconv, signing, fsmonitor) | Git tools override them by config, refuse discovered bare repos, and run git under a Seatbelt profile allowing no other program; `.git` contents write-blocked for file tools |
+| Reading credentials | `is_protected_for_read` blocks `.env*`, `credentials*`, key and token file names, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.tauri`, Keychains, Cookies, token stores, password managers, histories, browser profiles, sudoers, TCC; names are folded the way macOS compares them |
+| Writing to system paths | `is_protected_for_write` adds `/System`, `/etc`, `/private/etc`, LaunchAgents/Daemons, cron/`at` tables, shell/editor/tool startup files, `/Applications/Froglips.app`; folders above a protected entry can't be moved or removed |
 | Destructive shell | `classify_shell_risk` flags `rm -rf /`, `mkfs`, `dd of=/dev/`, `:(){:|:&};:`, fork-bombs, `sudo`, `curl … | sh` — UI shows red banner |
 | Prompt injection from file content | `<` HTML-escaped in `formatRecallBlock` so a `<memory>` tag in user data can't close ours |
 | Tampered update binary | Minisign signature verified against embedded public key before install |
@@ -311,7 +312,7 @@ ModelBrowser.pull()
 | MCP remote SSRF / DNS-rebinding | `validate_remote_url` + `resolve_pinned_addrs`: resolve host, reject blocked IPs (link-local incl. `169.254.169.254`, unspecified, multicast, Alibaba `100.100.100.200`), pin the client to the validated addresses |
 | MCP remote response flooding | Chunk-bounded body read against `MAX_RESULT_BYTES`; 256-tool-per-server cap; tool name/description/schema sanitized for prompt injection |
 | Cloud API keys (custom backends, MCP remotes) | macOS Keychain by default (account → key, e.g. `mcp:<name>`; ACL bound to the notarized signature), `0600` `secrets.json` fallback w/ auto-migration; read server-side per request, redacted from settings + logs |
-| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile denying `~/.ssh`/`~/.gnupg`/Keychains/cookies/Mail/Messages/app-stores; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core (`FROGLIPS_NO_SHELL_SANDBOX=1` opts out) |
+| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest: no read/write/connect in credential rows, no write to startup files, Python startup-code entries and system paths, no replacing a link that leads to one, no rename of their parent folders, no SSH agent, no `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox the shell, code and AppleScript tools don't run |
 | Subprocess leaks | All children use `kill_on_drop(true)` + timeouts + a killed process group |
 
 ## Configuration

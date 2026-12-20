@@ -4408,6 +4408,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-normalization",
  "url",
  "webpki-roots 0.26.11",
  "zip 9.9.0",

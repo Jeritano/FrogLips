@@ -36,10 +36,10 @@ struct Entry {
     /// Canonical parent path at capture time. Re-checked at undo to catch
     /// parent-dir symlink races: an attacker who swaps the parent to a
     /// symlink between capture and undo would otherwise have the restore
-    /// write the captured bytes into the swap target's filesystem.
-    /// `write_nofollow_sync` only protects the LEAF component; the parent
-    /// has no equivalent guard, so we cache the canonical at capture and
-    /// recanonicalize-and-compare at undo. (Audit C2-undo, 2026-05-26.)
+    /// write the captured bytes into the swap target's filesystem. The restore
+    /// itself refuses a symlink anywhere in the path (`safe_io`); this check
+    /// also notices a parent that was replaced by another real folder.
+    /// (Audit C2-undo, 2026-05-26.)
     canonical_parent: Option<PathBuf>,
     /// Wall-clock ms since epoch when the snapshot was taken. Surfaced to
     /// the user so the undo confirmation can show "from N seconds ago".
@@ -88,16 +88,17 @@ pub fn capture_with_bytes(path: &Path, prior_bytes: Vec<u8>, kind: &'static str)
 /// Snapshot the current contents of `path` (or mark it absent) before a
 /// mutating operation. Silently no-ops if the file is larger than the
 /// per-entry cap so we never block a legitimate large write — the user
-/// just loses undo coverage for that one file.
+/// just loses undo coverage for that one file. `path` must be canonical, as the
+/// path gates return it.
 pub fn capture(path: &Path, kind: &'static str) {
     let prior = match std::fs::metadata(path) {
         Ok(md) if md.is_file() => {
             if md.len() as usize > MAX_PER_ENTRY_BYTES {
                 return;
             }
-            match std::fs::read(path) {
-                Ok(b) => PriorState::Bytes(b),
-                Err(_) => return,
+            match super::safe_io::read(path, MAX_PER_ENTRY_BYTES) {
+                Ok(b) if b.len() <= MAX_PER_ENTRY_BYTES => PriorState::Bytes(b),
+                _ => return,
             }
         }
         Ok(_) => return, // directory — not a write_file target
@@ -165,8 +166,7 @@ pub fn undo_last() -> Result<UndoResult, String> {
     // Audit C2-undo (2026-05-26): re-validate the parent directory canonical
     // matches what we saw at capture time. If the parent has been swapped
     // for a symlink (or replaced wholesale) between capture and undo, refuse
-    // the restore — write_nofollow_sync only protects the LEAF, not the
-    // parent path, so a parent swap is enough to redirect the write.
+    // the restore.
     if let Some(captured_parent) = &entry.canonical_parent {
         let now_parent = canonical_parent_of(&path);
         if now_parent.as_ref() != Some(captured_parent) {
@@ -190,18 +190,9 @@ pub fn undo_last() -> Result<UndoResult, String> {
 
     match entry.prior {
         PriorState::Bytes(bytes) => {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            // SECURITY: `std::fs::write` follows symlinks at the leaf. Between
-            // the agent-tool call that captured this snapshot and the user
-            // clicking Undo, an attacker could race-swap the target with a
-            // symlink to e.g. `/etc/hosts` or `~/.ssh/authorized_keys` and
-            // the restore would happily write the captured bytes there.
-            // Reuse the existing `write_nofollow_sync` helper (the same
-            // primitive `write_file` / `edit_file` already use) so the
-            // kernel refuses to open a symlink at the final path component.
-            crate::agent::fs::write_nofollow_sync(&path, &bytes, false)
+            // `safe_io` refuses a symlink swapped in since the snapshot, so the
+            // bytes can only go back to the file they came from.
+            super::safe_io::write(&path, &bytes, false, 0o666)
                 .map_err(|e| format!("restore write failed: {e}"))?;
             Ok(UndoResult {
                 path: path.to_string_lossy().into_owned(),
@@ -214,7 +205,7 @@ pub fn undo_last() -> Result<UndoResult, String> {
             // File didn't exist before the captured edit — undoing the
             // create means deleting it. Ignore not-found in case the user
             // already removed it manually.
-            match std::fs::remove_file(&path) {
+            match super::safe_io::Entry::open(&path).and_then(|e| e.remove_file()) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("restore delete failed: {e}")),
@@ -250,9 +241,10 @@ mod tests {
     #[test]
     fn undo_restores_prior_bytes() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("a.txt");
+        let p = std::fs::canonicalize(dir.path()).unwrap().join("a.txt");
         std::fs::write(&p, b"hello").unwrap();
         capture(&p, "test");
         std::fs::write(&p, b"world").unwrap();
@@ -264,9 +256,10 @@ mod tests {
     #[test]
     fn undo_deletes_created_file() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("new.txt");
+        let p = std::fs::canonicalize(dir.path()).unwrap().join("new.txt");
         capture(&p, "test"); // file doesn't exist → records Absent
         std::fs::write(&p, b"created").unwrap();
         let r = undo_last().unwrap();
@@ -277,10 +270,13 @@ mod tests {
     #[test]
     fn stack_caps_at_max_entries() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
         for i in 0..(MAX_ENTRIES + 10) {
-            let p = dir.path().join(format!("f{i}.txt"));
+            let p = std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join(format!("f{i}.txt"));
             let mut f = std::fs::File::create(&p).unwrap();
             f.write_all(b"x").unwrap();
             capture(&p, "test");
@@ -291,6 +287,7 @@ mod tests {
     #[test]
     fn undo_empty_errors() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let r = undo_last();
         assert!(r.is_err());

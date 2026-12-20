@@ -812,7 +812,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_text_ext(path: &Path) -> bool {
+pub(crate) fn is_text_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -820,6 +820,12 @@ fn is_text_ext(path: &Path) -> bool {
 }
 
 /* ─────────────────────────── Folder walk ────────────────────────────── */
+
+/// A walk that starts outside the home settings area (hidden home folders,
+/// ~/Library) does not take files from inside it.
+fn enters_settings_area(root: &Path, file: &Path) -> bool {
+    crate::agent::fs::in_home_settings_area(file) && !crate::agent::fs::in_home_settings_area(root)
+}
 
 fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mut Vec<PathBuf>) {
     // Iterative DFS — avoids unbounded recursion on pathological symlinks.
@@ -1113,7 +1119,7 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
         // SEC-MED F2 (2026-05-30): a workspace rooted at $HOME still contains
         // ~/.ssh, ~/.aws, .env files, etc. Skip protected paths so credentials
         // never enter the corpus (and can't be exfiltrated via rag_search).
-        if crate::agent::is_protected_read_path(file) {
+        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -1199,8 +1205,17 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
         let text = if is_pdf {
             // pdf-extract is already a dependency (the read_pdf agent tool).
             // It is known to panic on exotic PDFs — contain that to a skip.
-            let path = file.clone();
-            match std::panic::catch_unwind(move || pdf_extract::extract_text(&path)) {
+            let bytes = match crate::agent::safe_io::read(file, MAX_FILE_BYTES as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    crate::diagnostics::info(
+                        "rag-ingest",
+                        &format!("skipping unreadable pdf {} ({})", file.display(), e),
+                    );
+                    continue;
+                }
+            };
+            match std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem(&bytes)) {
                 Ok(Ok(t)) => {
                     // Cap extracted text at the same budget as source files so
                     // one giant PDF can't dominate the chunk cap.
@@ -1231,7 +1246,11 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                 }
             }
         } else {
-            match std::fs::read_to_string(file) {
+            // `file` is below the canonical root, so a link swapped in since the
+            // walk is refused instead of followed.
+            let text = crate::agent::safe_io::read(file, MAX_FILE_BYTES as usize)
+                .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other));
+            match text {
                 Ok(t) => t,
                 Err(e) => {
                     crate::diagnostics::info(
@@ -1813,7 +1832,7 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
 
     let mut seen = 0usize;
     for file in &files {
-        if crate::agent::is_protected_read_path(file) {
+        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -1935,6 +1954,26 @@ pub fn delete_corpus(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_from_home_skips_library_but_one_started_there_does_not() {
+        let Some(home) = dirs::home_dir() else { return };
+        let lib = home.join("Library/Application Support/x/notes.txt");
+        assert!(enters_settings_area(&home, &lib));
+        assert!(!enters_settings_area(&home, &home.join("Documents/a.md")));
+        assert!(!enters_settings_area(
+            &home.join("Library/Application Support/x"),
+            &lib
+        ));
+        assert!(!enters_settings_area(
+            &home,
+            &home.join("Library/Mobile Documents/com~apple~CloudDocs/a.md")
+        ));
+        assert!(!enters_settings_area(
+            Path::new("/tmp/w"),
+            Path::new("/tmp/w/a.md")
+        ));
+    }
 
     #[test]
     fn chunker_handles_edge_cases() {

@@ -1627,7 +1627,7 @@ export async function runAgentLoop(
         let risk: Risk = "normal";
         let needsConfirm = false;
         if (DANGEROUS_TOOLS.has(fnName) || isMcp) {
-          risk = await classifyToolRisk(fnName, args);
+          risk = await classifyToolRisk(fnName, args, { workspaceRoot });
 
           // Policy wins over every approval: it can deny outright, or (a
           // user-level policy, normal risk only) approve.

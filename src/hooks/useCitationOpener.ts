@@ -7,26 +7,31 @@ import {
 import { api } from "../lib/tauri-api";
 
 interface CitationConfirm {
+  /** The file that will really open, after links are followed. */
   resolved: string;
+  /** The path the citation named, when it is a link to `resolved`. */
+  linkedFrom?: string;
   line?: number;
 }
 
 export interface CitationOpener {
   /** Event-delegated chat-window click handler for `.citation-chip` anchors. */
   onCitationClick: (e: ReactMouseEvent<HTMLDivElement>) => void;
-  /** Pending confirmation (resolved absolute path) or null. */
+  /** Pending confirmation (the real file to open) or null. */
   citationConfirm: CitationConfirm | null;
   /** Dismiss the confirmation modal. */
   dismissConfirm: () => void;
-  /** Confirm + open; marks the session trusted so later opens skip the prompt. */
+  /** Confirm + open; later citations of the same file open without asking. */
   confirmOpen: () => void;
 }
 
 /**
  * File-citation opener. Citation chips carry model-authored, therefore
  * untrusted, `data-path` text — this hook confines the path to the workspace
- * root, refuses traversal/absolute escapes, and requires explicit user confirm
- * of the resolved absolute path before the first open of a session.
+ * root, refuses traversal/absolute escapes, asks the backend which file the
+ * path really is (links followed), and has the user confirm that file before it
+ * first opens. Opening is by that real path, so a link changed after the
+ * confirmation is refused rather than followed.
  *
  * `onError` surfaces refusals to the host; `onOpened` reports the editor that
  * handled a successful open.
@@ -38,8 +43,8 @@ export function useCitationOpener(
 ): CitationOpener {
   const [citationConfirm, setCitationConfirm] =
     useState<CitationConfirm | null>(null);
-  // Once the user confirms a citation open in a session we don't re-prompt.
-  const citationTrustRef = useRef(false);
+  // Real files the user already agreed to open in this session.
+  const trustedRef = useRef<Set<string>>(new Set());
 
   // Perform the actual editor-open IPC call. Only reached with a path that has
   // already passed confinement checks and (first time) user confirm.
@@ -53,7 +58,7 @@ export function useCitationOpener(
               ? "VS Code"
               : prog === "cursor"
                 ? "Cursor"
-                : "default app";
+                : "text editor";
           onOpened(label);
         })
         .catch((err2) => onError(`Open failed: ${err2}`));
@@ -97,18 +102,27 @@ export function useCitationOpener(
           ? "\\"
           : "/";
       const root = workspaceRoot.replace(/[\\/]+$/, "");
-      const resolved = `${root}${sep}${path.replace(/^[\\/]+/, "")}`;
+      const joined = `${root}${sep}${path.replace(/^[\\/]+/, "")}`;
       // Guard the join: the resolved path must remain under the root prefix.
-      if (resolved !== root && !resolved.startsWith(root + sep)) {
+      if (joined !== root && !joined.startsWith(root + sep)) {
         onError("Refused to open citation: path escapes the workspace.");
         return;
       }
 
-      if (citationTrustRef.current) {
-        doOpenCitation(resolved, line);
-      } else {
-        setCitationConfirm({ resolved, line });
-      }
+      api
+        .agentResolveOpenTarget(joined)
+        .then((real) => {
+          if (trustedRef.current.has(real.path)) {
+            doOpenCitation(real.path, line);
+            return;
+          }
+          setCitationConfirm({
+            resolved: real.path,
+            linkedFrom: real.redirected ? joined : undefined,
+            line,
+          });
+        })
+        .catch((err2) => onError(`Refused to open citation: ${err2}`));
     },
     [workspaceRoot, doOpenCitation, onError],
   );
@@ -117,7 +131,7 @@ export function useCitationOpener(
 
   const confirmOpen = useCallback(() => {
     if (!citationConfirm) return;
-    citationTrustRef.current = true;
+    trustedRef.current.add(citationConfirm.resolved);
     doOpenCitation(citationConfirm.resolved, citationConfirm.line);
     setCitationConfirm(null);
   }, [citationConfirm, doOpenCitation]);

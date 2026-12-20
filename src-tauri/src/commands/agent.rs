@@ -47,6 +47,9 @@ pub struct ApprovalPayload {
     pub method: Option<String>,
     pub headers: Option<std::collections::HashMap<String, String>>,
     pub query: Option<std::collections::HashMap<String, String>>,
+    /// Shell, code and AppleScript: the person approved running this call
+    /// without the shell sandbox.
+    pub unsandboxed: Option<bool>,
 }
 
 /// Mint a single-use approval token bound to `tool`. Wired from the frontend's
@@ -105,16 +108,19 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // minted token can't be swapped to a different environment after the
         // user approves. `cwd` today is re-validated against the read gate at
         // exec time (shell.rs), so a swap can't escape confinement.
-        "agent_run_shell" | "task_create" => Some(sha256_hex(&kv(&[(
-            "command",
-            p.command.as_deref().unwrap_or(""),
-        )]))),
+        "agent_run_shell" | "task_create" => Some(code_binding(
+            &[("command", p.command.as_deref().unwrap_or(""))],
+            p,
+        )),
         // Code sandbox binds to BOTH language + code so neither can be swapped
         // after approval. Mirrors agent_run_shell's command binding.
-        "agent_run_code" => Some(sha256_hex(&kv(&[
-            ("language", p.text.as_deref().unwrap_or("")),
-            ("code", p.command.as_deref().unwrap_or("")),
-        ]))),
+        "agent_run_code" => Some(code_binding(
+            &[
+                ("language", p.text.as_deref().unwrap_or("")),
+                ("code", p.command.as_deref().unwrap_or("")),
+            ],
+            p,
+        )),
         // Path-family: write / edit / multi_edit / make_dir / delete /
         // open_in_editor / format_code all bind to a single path.
         "agent_write_file"
@@ -181,10 +187,10 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // is strictly more powerful than agent_run_shell (it can issue
         // `do shell script` plus drive any scriptable app), so it
         // absolutely needs payload binding.
-        "agent_applescript_run" => Some(sha256_hex(&kv(&[(
-            "script",
-            p.script.as_deref().unwrap_or(""),
-        )]))),
+        "agent_applescript_run" => Some(code_binding(
+            &[("script", p.script.as_deref().unwrap_or(""))],
+            p,
+        )),
         // git commit — bound to message + optional path so an approved commit
         // can't be replayed for a different one within the token TTL. Brings it
         // in line with every other mutating tool's approval model.
@@ -326,6 +332,17 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
 /// canonical form is independent of caller-side argument order. A future
 /// contributor reordering arms in `binding_for` would otherwise silently
 /// break mint/verify symmetry with no compile-time signal.
+/// Binding for a tool that runs code: its fields, plus the choice to run
+/// without the shell sandbox when that was approved, so a token for a caged
+/// run can't start an uncaged one.
+fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
+    let mut pairs = fields.to_vec();
+    if p.unsandboxed == Some(true) {
+        pairs.push(("unsandboxed", "1"));
+    }
+    sha256_hex(&kv(&pairs))
+}
+
 fn kv(pairs: &[(&str, &str)]) -> String {
     let mut sorted: Vec<&(&str, &str)> = pairs.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -405,6 +422,7 @@ pub async fn agent_run_shell(
         &approval,
         ApprovalPayload {
             command: Some(command.clone()),
+            unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
             ..Default::default()
         },
     )?;
@@ -416,6 +434,12 @@ pub fn agent_cancel_shell(op_id: String) {
     agent::cancel_shell(op_id);
 }
 
+/// Whether the shell sandbox is in force, and why not when it is off.
+#[tauri::command]
+pub fn agent_sandbox_status() -> agent::shell::SandboxStatus {
+    agent::shell::sandbox_status()
+}
+
 #[tauri::command]
 pub async fn agent_run_code(
     language: String,
@@ -423,6 +447,7 @@ pub async fn agent_run_code(
     timeout_secs: Option<u64>,
     op_id: Option<String>,
     approval: String,
+    allow_unsandboxed: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
     // Bound to the exact language + code so a token approved for one snippet
     // can't be reused to run a different one within the TTL. Same containment
@@ -433,10 +458,18 @@ pub async fn agent_run_code(
         ApprovalPayload {
             command: Some(code.clone()),
             text: Some(language.clone()),
+            unsandboxed: allow_unsandboxed,
             ..Default::default()
         },
     )?;
-    agent::run_code(language, code, timeout_secs, op_id).await
+    agent::run_code(
+        language,
+        code,
+        timeout_secs,
+        op_id,
+        allow_unsandboxed == Some(true),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -942,6 +975,13 @@ pub async fn agent_show_notification(
     agent::show_notification(title, body).await
 }
 
+/// Resolve a citation to the file it would open. Opens nothing; the chat view
+/// shows the result to the user before calling `agent_open_path_in_editor`.
+#[tauri::command]
+pub async fn agent_resolve_open_target(path: String) -> Result<agent::OpenTarget, String> {
+    agent::resolve_open_target(&path)
+}
+
 #[tauri::command]
 pub async fn agent_open_path_in_editor(
     path: String,
@@ -966,6 +1006,7 @@ pub async fn agent_open_path_in_editor(
 pub async fn agent_applescript_run(
     script: String,
     approval: String,
+    allow_unsandboxed: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
     // Sec re-review H-1: applescript_run is strictly more powerful than
     // run_shell (it can `do shell script` AND drive any scriptable app),
@@ -976,10 +1017,11 @@ pub async fn agent_applescript_run(
         &approval,
         ApprovalPayload {
             script: Some(script.clone()),
+            unsandboxed: allow_unsandboxed,
             ..Default::default()
         },
     )?;
-    agent::applescript_run(script).await
+    agent::applescript_run(script, allow_unsandboxed == Some(true)).await
 }
 
 #[tauri::command]
@@ -1756,6 +1798,7 @@ mod binding_tests {
             method: Some("GET".into()),
             headers: None,
             query: None,
+            unsandboxed: None,
         };
         for t in [
             "agent_run_shell",
@@ -1906,6 +1949,50 @@ mod binding_tests {
         let a = binding_for("agent_write_file", &p).unwrap();
         let b = binding_for("agent_write_file", &p).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// A token for a caged run can't start an uncaged one, and the ordinary
+    /// binding is unchanged.
+    #[test]
+    fn running_without_the_sandbox_is_part_of_the_binding() {
+        for tool in ["agent_run_shell", "agent_run_code", "agent_applescript_run"] {
+            let caged = ApprovalPayload {
+                command: Some("ls".into()),
+                text: Some("python".into()),
+                script: Some("return 1".into()),
+                ..Default::default()
+            };
+            let uncaged = ApprovalPayload {
+                unsandboxed: Some(true),
+                ..caged_clone(&caged)
+            };
+            let not_set = ApprovalPayload {
+                unsandboxed: Some(false),
+                ..caged_clone(&caged)
+            };
+            let a = binding_for(tool, &caged).unwrap();
+            assert_ne!(a, binding_for(tool, &uncaged).unwrap(), "{tool}");
+            assert_eq!(a, binding_for(tool, &not_set).unwrap(), "{tool}");
+        }
+        assert_eq!(
+            binding_for(
+                "agent_run_shell",
+                &ApprovalPayload {
+                    command: Some("ls".into()),
+                    ..Default::default()
+                }
+            ),
+            Some(sha256_hex(&kv(&[("command", "ls")])))
+        );
+    }
+
+    fn caged_clone(p: &ApprovalPayload) -> ApprovalPayload {
+        ApprovalPayload {
+            command: p.command.clone(),
+            text: p.text.clone(),
+            script: p.script.clone(),
+            ..Default::default()
+        }
     }
 
     /// Changing any bound field invalidates the previous binding.
