@@ -158,6 +158,30 @@
       { "path": "Library/Application Support/JetBrains", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Services", "read": false, "write": true, "sandboxDeny": false },
 
+      { "_note": "Run as code by REPLs, database clients, version control and the files dotfiles commonly source.",
+        "path": ".psqlrc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".sqliterc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".irbrc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".pryrc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".Rprofile", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".Renviron", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".julia/config", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".ghci", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".mongoshrc.js", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".hgrc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".config/hg", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".config/powershell", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".screenrc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".aliases", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".functions", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".exports", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".extra", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".zshrc.d", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".bashrc.d", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".zshrc.local", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".bashrc.local", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".zshenv.local", "read": false, "write": true, "sandboxDeny": false },
+
       { "_note": "Plaintext tokens and keys for git, cargo, Hugging Face, cloud and database tools, coding assistants, the updater signing key folder (.tauri) and password managers. Builds that need one of these (cargo publish, gated model downloads, git push with the store helper, signed release builds) run from the user's own terminal, not the agent shell.",
         "path": ".tauri", "read": true, "write": true, "sandboxDeny": true },
       { "path": ".git-credentials", "read": true, "write": true, "sandboxDeny": true },
@@ -264,6 +288,15 @@
     "prefixes": [".env", "credentials.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"],
     "suffixes": ["_history", ".p12", ".pfx", ".p8", ".kdbx", ".keychain", ".keychain-db"],
     "exact": ["credentials", "credentials.json", ".git-credentials", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token", ".my.cnf", ".mylogin.cnf", ".dockercfg"]
+  },
+
+  "startupCodeFolders": {
+    "_doc": "Folders relative to $HOME (a `*` matches within one name) where matching entries run as code every time a tool starts: .pth files and usercustomize/sitecustomize in the Python user site, Jupyter config files. A matching entry, and anything inside it, is refused by every write gate and write-denied in the shell cage; the folder and every folder above it may not be created, renamed or removed there, so pip install --user inside the agent shell works only when the user site already exists. Ordinary packages in the folder stay writable.",
+    "folders": [
+      { "path": "Library/Python/*/lib/python/site-packages", "names": ["*.pth", "usercustomize", "usercustomize.*", "sitecustomize", "sitecustomize.*"] },
+      { "path": ".local/lib/python*/site-packages", "names": ["*.pth", "usercustomize", "usercustomize.*", "sitecustomize", "sitecustomize.*"] },
+      { "path": ".jupyter", "names": ["*_config.py"] }
+    ]
   },
 
   "injectionRoleTokens": {

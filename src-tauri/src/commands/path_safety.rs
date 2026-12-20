@@ -160,15 +160,11 @@ fn is_denied(resolved: &std::path::Path) -> bool {
         );
         return true;
     }
-    // The agent write gate's rows (and where linked rows really are), compared
-    // with the same full Unicode fold, so `~/.SSH/authorized_keys`, `~/.ZSHRC`
-    // or `~/.zſhrc` can't slip past on a case-insensitive volume.
-    let rows = crate::security_manifest::protected_rows();
-    crate::security_manifest::manifest().in_write_protected_dir(resolved)
-        || rows
-            .write
-            .iter()
-            .any(|pre| crate::security_manifest::path_under(resolved, pre))
+    // The agent write gate itself (rows, where linked rows really are, the
+    // links on the way, startup-code entries, either spelling of the data
+    // volume), compared with the same full Unicode fold, so
+    // `~/.SSH/authorized_keys`, `~/.ZSHRC` or `~/.zſhrc` can't slip past.
+    crate::security_manifest::protected_rows().blocks_write(resolved)
 }
 
 /// Reject credential-style basenames so a stray click can't overwrite or

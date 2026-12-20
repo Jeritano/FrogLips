@@ -131,7 +131,16 @@ fn normalize_workspace_arg(path: Option<&str>) -> Result<Option<PathBuf>, String
             if !canon.is_dir() {
                 return Err("workspace root must be a directory".into());
             }
-            Ok(Some(canon))
+            // The data volume as a whole holds everything under `/`.
+            let data = Path::new("/System/Volumes/Data");
+            if crate::security_manifest::path_under(&canon, data)
+                && crate::security_manifest::path_under(data, &canon)
+            {
+                return Ok(Some(PathBuf::from("/")));
+            }
+            Ok(Some(crate::security_manifest::without_data_volume_prefix(
+                &canon,
+            )))
         }
     }
 }
@@ -178,7 +187,19 @@ pub(super) fn resolve_path(p: &str, must_exist: bool) -> Result<PathBuf> {
 /// there is no symlink to follow and re-running realpath + the protection checks
 /// is pure overhead. The parent-join (new-file) branch still needs the
 /// symlink-leaf guard, so the flag scopes the skip precisely.
+///
+/// The result never starts with `/System/Volumes/Data` when the shorter
+/// spelling is the same place, so the gates see one spelling of home.
 fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fully_canonical */)> {
+    resolve_path_spelled(p, must_exist).map(|(path, full)| {
+        (
+            crate::security_manifest::without_data_volume_prefix(&path),
+            full,
+        )
+    })
+}
+
+fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
     let raw = expand_home(p)?;
     // Reject explicit `..` traversal in the source string outright — prevents
     // write-side path tricks even if the parent canonicalizes elsewhere.
@@ -293,7 +314,8 @@ fn in_settings_area_of(p: &Path, home: &Path) -> bool {
 }
 
 pub(crate) fn in_home_settings_area(p: &Path) -> bool {
-    home_dirs().iter().any(|h| in_settings_area_of(p, h))
+    let p = crate::security_manifest::without_data_volume_prefix(p);
+    home_dirs().iter().any(|h| in_settings_area_of(&p, h))
 }
 
 /// True when `root` is the home folder or a folder above it, so it does not
@@ -308,6 +330,7 @@ fn is_home_wide(root: &Path) -> bool {
 /// chosen, or home or a folder above it chosen), the settings area of home is
 /// left out; choosing a folder there as the workspace makes it usable.
 pub(super) fn within_workspace(p: &Path) -> bool {
+    let p = &crate::security_manifest::without_data_volume_prefix(p);
     let root = workspace_root_clone().or_else(default_workspace_root);
     match root {
         None => false, // no home dir and no explicit root → refuse everything
@@ -511,9 +534,10 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
     let resolved = validate_for_write(p)?;
     let rows = crate::security_manifest::protected_rows();
-    let holds_protected = rows
-        .inside(&resolved)
-        .any(|row| std::fs::symlink_metadata(row).is_ok());
+    let holds_protected = rows.holds_startup_code(&resolved)
+        || rows
+            .inside(&resolved)
+            .any(|row| std::fs::symlink_metadata(row).is_ok());
     if holds_protected {
         return Err(ToolError::Protected {
             message: "this folder contains a protected location".into(),
@@ -529,6 +553,13 @@ pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
 pub(super) fn validate_for_placement(p: &str) -> Result<PathBuf, ToolError> {
     let resolved = validate_for_write(p)?;
     let rows = crate::security_manifest::protected_rows();
+    if rows.holds_startup_code(&resolved) {
+        return Err(ToolError::Protected {
+            message: "files in this folder run as code when a tool starts, so nothing is \
+                      moved here"
+                .into(),
+        });
+    }
     if let Some(row) = rows.inside(&resolved).next() {
         return Err(ToolError::Protected {
             message: format!(
@@ -2263,6 +2294,60 @@ mod tests {
         set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
         assert!(within_workspace(&root.join(".github/workflows/ci.yml")));
         assert!(!within_workspace(&home.join("Documents/notes.md")));
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn the_data_volume_spelling_of_home_gets_the_same_answers() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let data = Path::new("/System/Volumes/Data");
+        let long_home = data.join(home.strip_prefix("/").unwrap());
+        if !long_home.is_dir() {
+            return;
+        }
+        // The data volume as the workspace reads as `/`, which is home-wide.
+        set_workspace_root(Some(data.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(get_workspace_root().as_deref(), Some("/"));
+        // Path checks only; nothing in the real home is opened.
+        assert!(!within_workspace(&long_home.join(".config/sometool/token")));
+        assert!(!within_workspace(
+            &long_home.join("Library/Preferences/x.plist")
+        ));
+        assert!(within_workspace(&long_home.join("Documents/notes.md")));
+        assert!(is_protected_for_read(
+            &long_home.join(".local-llm-app/secrets.json")
+        ));
+        assert!(is_protected_for_read(
+            &long_home.join(".cache/huggingface/token")
+        ));
+        // A project picked through the long spelling works as usual.
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let long_root = data.join(root.strip_prefix("/").unwrap());
+        set_workspace_root(Some(long_root.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(
+            get_workspace_root(),
+            Some(root.to_string_lossy().into_owned())
+        );
+        let w = validate_for_write(&long_root.join("a.txt").to_string_lossy());
+        assert_eq!(w.ok(), Some(root.join("a.txt")));
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_move_may_not_put_code_where_python_runs_it_on_start() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let site = home.join("Library/Python");
+        if !site.is_dir() {
+            return;
+        }
+        // Path checks only; nothing is created or moved.
+        set_workspace_root(Some(site.to_string_lossy().into_owned())).unwrap();
+        let p = |sub: &str| site.join(sub).to_string_lossy().into_owned();
+        let err = validate_for_placement(&p("3.77")).unwrap_err().to_string();
+        assert!(err.contains("run as code"), "{err}");
         set_workspace_root(None).unwrap();
     }
 

@@ -84,8 +84,10 @@ pub fn is_lookalike_hidden_name(name: &str) -> bool {
 /// Where absolute path `p` really is: every symlink on the way followed (also
 /// dangling ones), as far as the links lead, with the rest of the path
 /// appended. A write through `~/.zshrc -> ~/dotfiles/zshrc` lands at the
-/// second path, so deny lists hold both.
-pub fn real_location(p: &Path) -> PathBuf {
+/// second path, so deny lists hold both. Also returns where each symlink
+/// followed on the way sits (spelled with its folder already resolved):
+/// replacing any one of them would send `p` somewhere else.
+pub fn link_chain(p: &Path) -> (PathBuf, Vec<PathBuf>) {
     enum Step {
         Name(OsString),
         Up,
@@ -100,11 +102,12 @@ pub fn real_location(p: &Path) -> PathBuf {
         }
     }
     if !p.is_absolute() {
-        return p.to_path_buf();
+        return (p.to_path_buf(), Vec::new());
     }
     let mut todo = Vec::new();
     push(&mut todo, p);
     let mut out = PathBuf::from("/");
+    let mut links = Vec::new();
     let mut hops = 0;
     while let Some(step) = todo.pop() {
         let name = match step {
@@ -119,6 +122,9 @@ pub fn real_location(p: &Path) -> PathBuf {
         match is_link.then(|| std::fs::read_link(&next).ok()).flatten() {
             Some(target) if hops < 40 => {
                 hops += 1;
+                if !links.contains(&next) {
+                    links.push(next);
+                }
                 if target.is_absolute() {
                     out = PathBuf::from("/");
                 }
@@ -127,7 +133,153 @@ pub fn real_location(p: &Path) -> PathBuf {
             _ => out = next,
         }
     }
-    out
+    (out, links)
+}
+
+/// The macOS data volume, where `/Users`, `/Library`, `/private` and the other
+/// firmlinked folders also appear.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// `p` spelled without a leading `/System/Volumes/Data` when the shorter path
+/// is the same place (a firmlink, such as `/Users`), so every gate compares
+/// one spelling. Other paths come back unchanged.
+pub fn without_data_volume_prefix(p: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let prefix = Path::new(DATA_VOLUME);
+    if !path_under(p, prefix) {
+        return p.to_path_buf();
+    }
+    let rest: PathBuf = p.components().skip(prefix.components().count()).collect();
+    if rest.as_os_str().is_empty() {
+        return p.to_path_buf();
+    }
+    let short = Path::new("/").join(&rest);
+    // Compare the deepest folder both spellings have.
+    let (mut long_dir, mut short_dir) = (p.to_path_buf(), short.clone());
+    loop {
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(&long_dir), std::fs::metadata(&short_dir)) {
+            let same = a.dev() == b.dev() && a.ino() == b.ino();
+            let at_root = short_dir == Path::new("/");
+            return if same && !at_root {
+                short
+            } else {
+                p.to_path_buf()
+            };
+        }
+        if !(long_dir.pop() && short_dir.pop()) {
+            return p.to_path_buf();
+        }
+    }
+}
+
+/// A home-relative folder whose matching entries tools load as code on start
+/// (`*.pth` in the Python user site). Components may hold `*`, matching any
+/// run of characters within one name.
+#[derive(Debug, Clone)]
+pub struct StartupCodeFolder {
+    /// Absolute folder pattern, one glob per component, as spelled.
+    pub raw: Vec<String>,
+    /// The same, folded, for matching.
+    folder: Vec<String>,
+    /// Name globs inside the folder, as spelled.
+    pub raw_names: Vec<String>,
+    names: Vec<String>,
+}
+
+/// Glob match of one folded name against a folded pattern with `*`.
+fn glob_name(pat: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == name;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if name.len() < first.len() + last.len() || !name.starts_with(first) || !name.ends_with(last) {
+        return false;
+    }
+    let mut rest = &name[first.len()..name.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+fn raw_components(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn folded_components(p: &Path) -> Vec<String> {
+    raw_components(p).iter().map(|c| fold_name(c)).collect()
+}
+
+impl StartupCodeFolder {
+    fn new(base: &Path, rel: &str, names: &[String]) -> Self {
+        let mut raw = raw_components(base);
+        raw.extend(raw_components(Path::new(rel)));
+        StartupCodeFolder {
+            folder: raw.iter().map(|c| fold_name(c)).collect(),
+            raw,
+            names: names.iter().map(|n| fold_name(n)).collect(),
+            raw_names: names.to_vec(),
+        }
+    }
+
+    /// True when `p` is a matching entry in the folder, or inside one.
+    pub fn covers(&self, p: &Path) -> bool {
+        let comps = folded_components(p);
+        comps.len() > self.folder.len()
+            && self.folder.iter().zip(&comps).all(|(g, c)| glob_name(g, c))
+            && self
+                .names
+                .iter()
+                .any(|g| glob_name(g, &comps[self.folder.len()]))
+    }
+
+    /// True when `p` is the folder or a folder above it: moving something
+    /// there could carry a matching entry in.
+    pub fn is_level(&self, p: &Path) -> bool {
+        let comps = folded_components(p);
+        !comps.is_empty()
+            && comps.len() <= self.folder.len()
+            && self.folder.iter().zip(&comps).all(|(g, c)| glob_name(g, c))
+    }
+
+    /// Existing folders on disk that match, for finding linked ones.
+    fn existing(&self) -> Vec<PathBuf> {
+        let mut found = vec![PathBuf::from("/")];
+        for (g, raw) in self.folder.iter().zip(&self.raw) {
+            let mut next = Vec::new();
+            for dir in &found {
+                if !g.contains('*') {
+                    let p = dir.join(raw);
+                    if std::fs::symlink_metadata(&p).is_ok() {
+                        next.push(p);
+                    }
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for e in rd.flatten().take(64) {
+                    if glob_name(g, &fold_name(&e.file_name().to_string_lossy())) {
+                        next.push(e.path());
+                    }
+                }
+            }
+            found = next;
+            if found.is_empty() {
+                break;
+            }
+        }
+        found
+    }
 }
 
 /// The protected rows as absolute paths for one home folder. Each list also
@@ -140,21 +292,32 @@ pub struct ProtectedRows {
     pub write: Vec<PathBuf>,
     /// Denied inside the shell cage.
     pub sandbox_deny: Vec<PathBuf>,
+    /// Symlinks on the way to any row. They may not be replaced, removed or
+    /// moved, which would point the row somewhere else.
+    pub links: Vec<PathBuf>,
+    /// Folders whose matching entries run as code; written by no gate.
+    pub startup_code: Vec<StartupCodeFolder>,
 }
 
 fn rows_and_real_locations<'a>(
     absolute: impl Iterator<Item = &'a str>,
     home_relative: impl Iterator<Item = &'a str>,
     home: Option<&Path>,
+    links: &mut Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = absolute.map(PathBuf::from).collect();
     if let Some(home) = home {
         out.extend(home_relative.map(|r| home.join(r)));
     }
     for i in 0..out.len() {
-        let real = real_location(&out[i]);
+        let (real, passed) = link_chain(&out[i]);
         if !out.contains(&real) {
             out.push(real);
+        }
+        for l in passed {
+            if !links.contains(&l) {
+                links.push(l);
+            }
         }
     }
     out
@@ -163,35 +326,75 @@ fn rows_and_real_locations<'a>(
 impl ProtectedRows {
     pub fn for_home(home: Option<&Path>) -> Self {
         let m = manifest();
+        let mut links = Vec::new();
+        let read = rows_and_real_locations(m.absolute_read(), m.home_read(), home, &mut links);
+        let write = rows_and_real_locations(m.absolute_write(), m.home_write(), home, &mut links);
+        let sandbox_deny = rows_and_real_locations(
+            m.absolute_sandbox_deny(),
+            m.home_sandbox_deny(),
+            home,
+            &mut links,
+        );
+        let mut startup_code = Vec::new();
+        if let Some(home) = home {
+            for f in &m.startup_code_folders.folders {
+                let pat = StartupCodeFolder::new(home, &f.path, &f.names);
+                for dir in pat.existing() {
+                    let (real, passed) = link_chain(&dir);
+                    if real != dir {
+                        startup_code.push(StartupCodeFolder::new(&real, "", &f.names));
+                        for l in passed {
+                            if !links.contains(&l) {
+                                links.push(l);
+                            }
+                        }
+                    }
+                }
+                startup_code.push(pat);
+            }
+        }
         ProtectedRows {
-            read: rows_and_real_locations(m.absolute_read(), m.home_read(), home),
-            write: rows_and_real_locations(m.absolute_write(), m.home_write(), home),
-            sandbox_deny: rows_and_real_locations(
-                m.absolute_sandbox_deny(),
-                m.home_sandbox_deny(),
-                home,
-            ),
+            read,
+            write,
+            sandbox_deny,
+            links,
+            startup_code,
         }
     }
 
     /// Read gate: a protected row or a credential file name.
     pub fn blocks_read(&self, p: &Path) -> bool {
+        let p = &without_data_volume_prefix(p);
         self.read.iter().any(|r| path_under(p, r)) || manifest().is_credential_basename(p)
     }
 
-    /// Write gate: everything the read gate blocks, `.git` folders and every
-    /// write row.
+    /// Write gate: everything the read gate blocks, `.git` folders, every
+    /// write row, the links on the way to a row and startup-code entries.
     pub fn blocks_write(&self, p: &Path) -> bool {
+        let p = &without_data_volume_prefix(p);
         self.blocks_read(p)
             || manifest().in_write_protected_dir(p)
             || self.write.iter().any(|r| path_under(p, r))
+            || self
+                .links
+                .iter()
+                .any(|l| path_under(p, l) && path_under(l, p))
+            || self.startup_code.iter().any(|f| f.covers(p))
     }
 
-    /// Write rows that lie strictly inside `dir`.
+    /// Write rows and links on the way to them that lie strictly inside `dir`.
     pub fn inside<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a PathBuf> + 'a {
         self.write
             .iter()
+            .chain(&self.links)
             .filter(move |r| path_under(r, dir) && !path_under(dir, r))
+    }
+
+    /// True when `dir` is a startup-code folder or a folder above one inside
+    /// home, so moving a folder there could bring code that runs on start.
+    pub fn holds_startup_code(&self, dir: &Path) -> bool {
+        let dir = &without_data_volume_prefix(dir);
+        self.startup_code.iter().any(|f| f.is_level(dir))
     }
 }
 
@@ -258,6 +461,20 @@ pub struct CredentialBasenames {
     pub exact: Vec<String>,
 }
 
+/// Home-relative folders whose matching entries run as code on start.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartupCodeFolders {
+    pub folders: Vec<StartupCodeFolderRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartupCodeFolderRow {
+    /// Relative to `$HOME`; `*` matches within one name.
+    pub path: String,
+    /// Entry names (with `*`) that are protected, with everything inside.
+    pub names: Vec<String>,
+}
+
 /// One injection role-framing token shared by the Rust scanner and the TS
 /// fence. `token` is the literal sequence; `name` is the human-readable label
 /// the scanner surfaces in its warning header. Consumed by
@@ -285,6 +502,8 @@ pub struct SecurityManifest {
     pub credential_basenames: CredentialBasenames,
     #[serde(rename = "injectionRoleTokens")]
     pub injection_role_tokens: InjectionRoleTokens,
+    #[serde(rename = "startupCodeFolders")]
+    pub startup_code_folders: StartupCodeFolders,
 }
 
 /// Raw manifest text, baked into the binary at compile time.
@@ -517,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn real_location_follows_links_on_the_way_even_dangling_ones() {
+    fn link_chain_follows_links_on_the_way_even_dangling_ones() {
         use std::os::unix::fs::symlink;
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
@@ -526,25 +745,124 @@ mod tests {
         symlink("dotfiles/zshrc", root.join(".zshrc")).unwrap();
         symlink("../elsewhere/x", root.join("dotfiles/up")).unwrap();
         symlink(root.join("loop"), root.join("loop")).unwrap();
+        let real = |p: &str| link_chain(&root.join(p)).0;
         assert_eq!(
-            real_location(&root.join(".config/git/config")),
+            real(".config/git/config"),
             root.join("dotfiles/config/git/config")
         );
         // The target does not exist yet; a write would create it there.
+        assert_eq!(real(".zshrc"), root.join("dotfiles/zshrc"));
+        assert_eq!(real("dotfiles/up/y"), root.join("elsewhere/x/y"));
         assert_eq!(
-            real_location(&root.join(".zshrc")),
-            root.join("dotfiles/zshrc")
-        );
-        assert_eq!(
-            real_location(&root.join("dotfiles/up/y")),
-            root.join("elsewhere/x/y")
-        );
-        assert_eq!(
-            real_location(&root.join("plain/file")),
-            root.join("plain/file")
+            link_chain(&root.join("plain/file")),
+            (root.join("plain/file"), vec![])
         );
         // A link loop ends instead of spinning.
-        let _ = real_location(&root.join("loop/x"));
+        let _ = link_chain(&root.join("loop/x"));
+    }
+
+    #[test]
+    fn link_chain_lists_every_link_it_passes_through() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(h.join("store/dotfiles")).unwrap();
+        symlink("dotfiles/zshrc", h.join(".zshrc")).unwrap();
+        symlink(h.join("store/dotfiles"), h.join("dotfiles")).unwrap();
+        let (real, links) = link_chain(&h.join(".zshrc"));
+        assert_eq!(real, h.join("store/dotfiles/zshrc"));
+        assert_eq!(links, vec![h.join(".zshrc"), h.join("dotfiles")]);
+    }
+
+    #[test]
+    fn links_in_the_middle_of_a_row_chain_are_protected_but_what_they_hold_is_not() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(h.join("store/dotfiles")).unwrap();
+        std::fs::write(h.join("store/dotfiles/zshrc"), "").unwrap();
+        symlink("dotfiles/zshrc", h.join(".zshrc")).unwrap();
+        symlink(h.join("store/dotfiles"), h.join("dotfiles")).unwrap();
+        let rows = ProtectedRows::for_home(Some(&h));
+        assert!(rows.links.contains(&h.join("dotfiles")));
+        assert!(rows.blocks_write(&h.join("dotfiles")));
+        assert!(rows.blocks_write(&h.join("DOTFILES")));
+        assert!(rows.blocks_write(&h.join("store/dotfiles/zshrc")));
+        assert!(rows.inside(&h).any(|r| r == &h.join("dotfiles")));
+        // Other files reached through the link stay ordinary.
+        assert!(!rows.blocks_write(&h.join("dotfiles/README.md")));
+        assert!(!rows.blocks_write(&h.join("store/dotfiles/README.md")));
+    }
+
+    #[test]
+    fn python_startup_files_are_protected_and_packages_are_not() {
+        let rows = ProtectedRows::for_home(Some(Path::new("/Users/u")));
+        let w = |p: &str| rows.blocks_write(Path::new(p));
+        for p in [
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/evil.pth",
+            "/Users/u/Library/Python/3.12/lib/python/site-packages/EVIL.PTH",
+            "/Users/u/library/python/3.12/lib/python/site-packages/usercustomize.py",
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/usercustomize/__init__.py",
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/sitecustomize.cpython-39-darwin.so",
+            "/Users/u/.local/lib/python3.12/site-packages/x.pth",
+            "/Users/u/.jupyter/jupyter_server_config.py",
+            "/Users/u/.psqlrc",
+            "/Users/u/.julia/config/startup.jl",
+            "/Users/u/.config/powershell/Microsoft.PowerShell_profile.ps1",
+            "/Users/u/.zshrc.d/10-path.zsh",
+        ] {
+            assert!(w(p), "{p}");
+        }
+        for p in [
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/__init__.py",
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests-2.0.dist-info/RECORD",
+            "/Users/u/Library/Python/3.9/bin/flask",
+            "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
+            "/Users/u/.jupyter/lab/user-settings/x.json",
+            "/Users/u/project/site-packages/x.pth",
+        ] {
+            assert!(!w(p), "{p}");
+        }
+        let lvl = |p: &str| rows.holds_startup_code(Path::new(p));
+        assert!(lvl("/Users/u/Library/Python/3.9/lib/python/site-packages"));
+        assert!(lvl("/Users/u/Library/Python"));
+        assert!(lvl("/Users/u/.local/lib"));
+        assert!(!lvl(
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests"
+        ));
+        assert!(!lvl("/Users/u/projects"));
+    }
+
+    #[test]
+    fn data_volume_spelling_is_folded_onto_the_firmlinked_one() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        let long = Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
+        if !long.exists() {
+            return;
+        }
+        assert_eq!(
+            without_data_volume_prefix(&long.join("x/y")),
+            home.join("x/y")
+        );
+        assert_eq!(
+            without_data_volume_prefix(Path::new("/SYSTEM/Volumes/data/private/etc/hosts")),
+            PathBuf::from("/private/etc/hosts")
+        );
+        // Not firmlinked, or not that volume: unchanged.
+        for p in [
+            "/System/Volumes/Data",
+            "/System/Volumes/Preboot/x",
+            "/Users/u/f",
+        ] {
+            assert_eq!(without_data_volume_prefix(Path::new(p)), PathBuf::from(p));
+        }
+        let rows = ProtectedRows::for_home(Some(&home));
+        assert!(rows.blocks_read(&long.join(".local-llm-app/secrets.json")));
+        assert!(rows.blocks_write(&long.join(".zshrc")));
+        assert!(rows.blocks_read(Path::new("/System/Volumes/Data/private/etc/hosts")));
+        assert!(!rows.blocks_write(&long.join("Documents/notes.txt")));
     }
 
     #[test]

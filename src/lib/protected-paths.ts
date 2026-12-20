@@ -22,9 +22,15 @@ export function foldName(name: string): string {
   return out.normalize("NFD");
 }
 
-/** Fold every component of a slash-separated path. */
+/** Folders the macOS data volume also shows under `/System/Volumes/Data`. */
+const DATA_VOLUME_RE =
+  /^\/system\/volumes\/data(?=\/(?:users|library|applications|private|opt|usr\/local|volumes)(?:\/|$))/;
+
+/** Fold every component of a slash-separated path, and spell the data
+ *  volume's firmlinked folders (`/System/Volumes/Data/Users/...`) the short
+ *  way, as the Rust gates do. */
 export function foldPath(path: string): string {
-  return path.split("/").map(foldName).join("/");
+  return path.split("/").map(foldName).join("/").replace(DATA_VOLUME_RE, "");
 }
 
 /** A hidden name spelled with non-ASCII characters that fold to plain ASCII. */
@@ -69,19 +75,51 @@ const ABSOLUTE_ANCESTORS: ReadonlySet<string> = new Set(
   ),
 );
 
+/** One folded name glob as a regex body: `*` matches within one name. */
+const globRe = (g: string) => g.split("*").map(escapeRe).join("[^/]*");
+
+type StartupFolder = { path: string; names: string[] };
+const STARTUP_FOLDERS: readonly StartupFolder[] =
+  securityManifest.startupCodeFolders.folders;
+
+/** Entries in startup-code folders (`*.pth` in the Python user site). */
+const STARTUP_ENTRY_RES: readonly RegExp[] = STARTUP_FOLDERS.map(
+  (f) =>
+    new RegExp(
+      `^${HOME_ROOT}/${foldPath(f.path).split("/").map(globRe).join("/")}/(?:${f.names
+        .map((n) => globRe(foldName(n)))
+        .join("|")})(?:/|$)`,
+    ),
+);
+
+/** A startup-code folder or a folder between home and it. */
+const STARTUP_LEVEL_RES: readonly RegExp[] = STARTUP_FOLDERS.flatMap((f) => {
+  const parts = foldPath(f.path).split("/").map(globRe);
+  return parts.map(
+    (_, i) => new RegExp(`^${HOME_ROOT}/${parts.slice(0, i + 1).join("/")}$`),
+  );
+});
+
 /** True when a folded path is, or is inside, a manifest protected entry. */
 export function matchesProtectedPath(folded: string): boolean {
   for (const tok of ABSOLUTE_TOKENS) {
     if (folded === tok || folded.startsWith(`${tok}/`)) return true;
   }
-  return HOME_TOKEN_RES.some((re) => re.test(folded));
+  return (
+    HOME_TOKEN_RES.some((re) => re.test(folded)) ||
+    STARTUP_ENTRY_RES.some((re) => re.test(folded))
+  );
 }
 
 /** True when a folded path is home, or a folder above a protected entry, so
  *  moving or removing it would carry protected files to an unprotected path. */
 export function holdsProtectedPath(folded: string): boolean {
   const p = folded.replace(/\/+$/, "") || "/";
-  return HOME_ANCESTOR_RE.test(p) || ABSOLUTE_ANCESTORS.has(p);
+  return (
+    HOME_ANCESTOR_RE.test(p) ||
+    ABSOLUTE_ANCESTORS.has(p) ||
+    STARTUP_LEVEL_RES.some((re) => re.test(p))
+  );
 }
 
 /** True when the file name of a folded path matches a credential name rule. */

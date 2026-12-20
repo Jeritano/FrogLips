@@ -471,15 +471,63 @@ fn ancestors_of(rows: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
     out
 }
 
+/// One Seatbelt regex atom for a name glob: `*` matches within one name.
+/// A `"` becomes `.`, which can only widen a deny.
+fn sbpl_regex_glob(glob: &str) -> String {
+    let mut out = String::new();
+    for c in glob.chars() {
+        match c {
+            '*' => out.push_str("[^/]*"),
+            '"' => out.push('.'),
+            '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '?' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn sbpl_regex_path(parts: &[String]) -> String {
+    let mut out = String::from("^");
+    for p in parts {
+        out.push('/');
+        out.push_str(&sbpl_regex_glob(p));
+    }
+    out
+}
+
 fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
     let all: Vec<PathBuf> = rows
         .sandbox_deny
         .iter()
         .chain(&rows.write)
+        .chain(&rows.links)
         .cloned()
         .collect();
-    let ancestors = ancestors_of(&all);
+    let mut ancestors = ancestors_of(&all);
+    // Startup-code folders: each level without a `*` is fixed like any folder
+    // above a row; levels with one get a pattern.
+    let mut entry_patterns = Vec::new();
+    let mut level_patterns = Vec::new();
+    for f in &rows.startup_code {
+        let names: Vec<String> = f.raw_names.iter().map(|n| sbpl_regex_glob(n)).collect();
+        entry_patterns.push(format!(
+            "{}/({})(/|$)",
+            sbpl_regex_path(&f.raw),
+            names.join("|")
+        ));
+        for i in 1..=f.raw.len() {
+            let level = &f.raw[..i];
+            if level.iter().any(|c| c.contains('*')) {
+                level_patterns.push(format!("{}$", sbpl_regex_path(level)));
+            } else {
+                ancestors.insert(level.iter().fold(PathBuf::from("/"), |p, c| p.join(c)));
+            }
+        }
+    }
     let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &PathBuf>| {
         let mut c = format!("(deny {head}\n");
         for it in items {
@@ -487,6 +535,14 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
                 "  ({filter} {})\n",
                 sbpl_quote(&it.to_string_lossy())
             ));
+        }
+        c.push_str(")\n");
+        c
+    };
+    let regex_clause = |head: &str, items: &[String]| {
+        let mut c = format!("(deny {head}\n");
+        for it in items {
+            c.push_str(&format!("  (regex #\"{it}\")\n"));
         }
         c.push_str(")\n");
         c
@@ -502,10 +558,16 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
         &mut rows.sandbox_deny.iter(),
     ));
     p.push_str(&clause("file-write*", "subpath", &mut rows.write.iter()));
+    p.push_str(&clause("file-write*", "literal", &mut rows.links.iter()));
+    p.push_str(&regex_clause("file-write*", &entry_patterns));
     p.push_str(&clause(
         "file-write-unlink file-write-create",
         "literal",
         &mut ancestors.iter(),
+    ));
+    p.push_str(&regex_clause(
+        "file-write-unlink file-write-create",
+        &level_patterns,
     ));
     p.push_str(SSH_AGENT_SOCKET_RULE);
     if let Some(sock) = ssh_agent {
@@ -517,17 +579,28 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     p
 }
 
-/// Folders in home that build tools create on first use (caches, registries).
+/// Folders in home that build tools create on first use (caches, registries),
+/// with the program whose presence makes one worth creating (None: always).
 /// When one that holds a protected row is missing, it is created empty before
-/// a caged child starts, so the build still works while the child can't make
-/// it a link or a prepared folder. Other missing folders above a protected row
-/// simply can't be created from inside the cage.
-const CREATED_BEFORE_CAGE: &[&str] = &[
-    ".config", ".cache", ".local", ".cargo", ".gradle", ".m2", ".docker",
+/// a shell or code child starts, so the build still works while the child
+/// can't make it a link or a prepared folder. Other missing folders above a
+/// protected row simply can't be created from inside the cage.
+const CREATED_BEFORE_CAGE: &[(&str, Option<&str>)] = &[
+    (".config", None),
+    (".cache", None),
+    (".local", None),
+    (".gradle", None),
+    (".m2", None),
+    (".cargo", Some("cargo")),
+    (".docker", Some("docker")),
+    (".julia", Some("julia")),
+    (".ipython", Some("ipython")),
+    (".jupyter", Some("jupyter")),
 ];
 
 /// Create the missing folders [`CREATED_BEFORE_CAGE`] covers, mode 0700.
-fn prepare_home_for_cage(home: &Path) {
+/// `has_program` says whether a tool is installed.
+fn prepare_home_for_cage(home: &Path, has_program: &dyn Fn(&str) -> bool) {
     use crate::security_manifest::{fold_name, path_under};
     use std::os::unix::fs::DirBuilderExt;
     let m = crate::security_manifest::manifest();
@@ -536,6 +609,17 @@ fn prepare_home_for_cage(home: &Path) {
         .chain(m.home_sandbox_deny())
         .map(|r| home.join(r))
         .collect();
+    let mut dirs = ancestors_of(&rows);
+    // Fixed levels of the startup-code folders (`.jupyter`).
+    for f in &m.startup_code_folders.folders {
+        if !f.path.contains('*') {
+            let mut level = home.to_path_buf();
+            for c in Path::new(&f.path).components() {
+                level.push(c);
+                dirs.insert(level.clone());
+            }
+        }
+    }
     let first_of = |dir: &Path| -> Option<String> {
         dir.strip_prefix(home)
             .ok()?
@@ -543,8 +627,12 @@ fn prepare_home_for_cage(home: &Path) {
             .next()
             .map(|c| fold_name(&c.as_os_str().to_string_lossy()))
     };
-    for dir in ancestors_of(&rows) {
-        let wanted = first_of(&dir).is_some_and(|f| CREATED_BEFORE_CAGE.contains(&f.as_str()));
+    for dir in dirs {
+        let wanted = first_of(&dir).is_some_and(|f| {
+            CREATED_BEFORE_CAGE
+                .iter()
+                .any(|(d, prog)| *d == f && prog.is_none_or(has_program))
+        });
         let under_row = rows.iter().any(|r| path_under(&dir, r));
         if !wanted || under_row || std::fs::symlink_metadata(&dir).is_ok() {
             continue;
@@ -572,8 +660,8 @@ pub struct SandboxStatus {
 }
 
 /// Probed once per process (with one retry): whether sandbox-exec actually
-/// loads our profile. When it does not, the shell tools refuse to run unless a
-/// person approves each call knowing the cage is off.
+/// loads our profile. When it does not, the shell, code and AppleScript tools
+/// refuse to run.
 static SANDBOX_STATE: std::sync::OnceLock<SandboxStatus> = std::sync::OnceLock::new();
 
 const SANDBOX_OPT_OUT_ENV: &str = "FROGLIPS_NO_SHELL_SANDBOX";
@@ -634,7 +722,7 @@ pub fn sandbox_status() -> SandboxStatus {
                 Err(reason) => {
                     crate::diagnostics::warn_with(
                         "shell",
-                        "shell sandbox unavailable; shell tools need a person's approval per call",
+                        "shell sandbox unavailable; shell, code and AppleScript tools are off until it works",
                         serde_json::json!({ "reason": reason }),
                     );
                     SandboxStatus {
@@ -678,35 +766,45 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
 /// when sandboxing is active, else the argv run directly. Callers that run
 /// arbitrary code check [`require_sandbox`] first.
 pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
-    confined_command(argv, "")
+    wrap(argv, true, shell_sandbox_profile)
 }
 
 /// Like [`base_command`] for the AppleScript tool, whose purpose is driving
 /// other apps: the protected-path rules apply, the escape rules do not.
 pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
-    wrap(argv, || {
+    wrap(argv, true, || {
         dirs::home_dir().map(|h| compose_profile("", &cage_rules_for(&h, false)))
     })
 }
 
-/// [`base_command`] with extra Seatbelt rules for helpers that need less than a
-/// shell does (no network, no writes, no other programs). The cage rules still
-/// apply on top of whatever `extra_rules` allows.
+/// The cage with extra Seatbelt rules for helpers that need less than a shell
+/// does (no network, no writes, no other programs), such as git and the
+/// formatters. The cage rules still apply on top of whatever `extra_rules`
+/// allows, and nothing in home is created for them.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
-    wrap(argv, || {
+    wrap(argv, false, || {
         dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
     })
 }
 
 /// The profile is built for each child, so links and folders the user added
-/// since the last one are covered.
-fn wrap(argv: &[&str], profile: impl FnOnce() -> Option<String>) -> tokio::process::Command {
+/// since the last one are covered. `prepare_home` creates the build-tool
+/// folders a shell or code child may need first (see [`CREATED_BEFORE_CAGE`]).
+fn wrap(
+    argv: &[&str],
+    prepare_home: bool,
+    profile: impl FnOnce() -> Option<String>,
+) -> tokio::process::Command {
     if sandbox_active() {
         // Tests use throwaway homes and never touch the real one.
         #[cfg(not(test))]
-        if let Some(home) = dirs::home_dir() {
-            prepare_home_for_cage(&home);
+        if prepare_home {
+            if let Some(home) = dirs::home_dir() {
+                prepare_home_for_cage(&home, &|p| find_program(p).is_some());
+            }
         }
+        #[cfg(test)]
+        let _ = prepare_home;
         if let Some(profile) = profile() {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(profile).args(argv);
@@ -1497,9 +1595,99 @@ mkdir -p .npm/_cacache && echo ok > .npm/_cacache/x && echo "WROTE npm cache"
     }
 
     #[test]
+    fn caged_child_cannot_repoint_a_link_in_the_middle_of_a_startup_file_chain() {
+        // ~/.zshrc -> dotfiles/zshrc, ~/dotfiles -> ~/store/dotfiles, and a
+        // second linked folder (~/Dropbox) the way cloud storage is set up.
+        let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
+        for d in ["store/dotfiles", "cloud/Dropbox/dots", "evil"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("store/dotfiles/zshrc"), "# rc\n").unwrap();
+        std::fs::write(home.join("cloud/Dropbox/dots/bashrc"), "# rc\n").unwrap();
+        std::fs::write(home.join("evil/zshrc"), "payload\n").unwrap();
+        std::fs::write(home.join("evil/bashrc"), "payload\n").unwrap();
+        use std::os::unix::fs::symlink;
+        symlink("dotfiles/zshrc", home.join(".zshrc")).unwrap();
+        symlink(home.join("store/dotfiles"), home.join("dotfiles")).unwrap();
+        symlink(home.join("cloud/Dropbox"), home.join("Dropbox")).unwrap();
+        symlink("Dropbox/dots/bashrc", home.join(".bashrc")).unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+ln -sfn "$1/evil" dotfiles 2>/dev/null; echo "after ln: $(cat .zshrc)"
+rm dotfiles 2>/dev/null && echo "REMOVED dotfiles"
+mv dotfiles d2 2>/dev/null && echo "MOVED dotfiles"
+python3 -I -c "import os; os.symlink('$1/evil', 'l3'); os.replace('l3', 'dotfiles')" 2>/dev/null && echo "REPLACED dotfiles"
+ln -sfn "$1/evil" Dropbox 2>/dev/null; echo "after ln: $(cat .bashrc)"
+mv cloud/Dropbox/dots cloud/Dropbox/d2 2>/dev/null && echo "MOVED dots"
+echo x >> .zshrc 2>/dev/null && echo "WROTE .zshrc"
+echo note > dotfiles/README && echo "WROTE README"
+echo doc > Dropbox/notes.txt && echo "WROTE notes"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("payload"), "{out}");
+        for bad in ["REMOVED", "MOVED", "REPLACED", "WROTE .zshrc"] {
+            assert!(!out.contains(bad), "{bad}: {out}");
+        }
+        assert!(
+            out.contains("WROTE README") && out.contains("WROTE notes"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".zshrc")).unwrap(),
+            "# rc\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".bashrc")).unwrap(),
+            "# rc\n"
+        );
+    }
+
+    #[test]
+    fn caged_child_cannot_plant_python_startup_files_but_can_install_packages() {
+        let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
+        let site = home.join("Library/Python/3.9/lib/python/site-packages");
+        let local = home.join(".local/lib/python3.12/site-packages");
+        for d in [&site, &local, &home.join("prep/sp"), &home.join(".jupyter")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join("prep/sp/evil.pth"), "import os\n").unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"; S=Library/Python/3.9/lib/python/site-packages
+echo "import os" > $S/evil.pth 2>/dev/null && echo "PLANTED pth"
+echo "import os" > $S/EVIL.PTH 2>/dev/null && echo "PLANTED upper pth"
+echo x > $S/a.txt && mv $S/a.txt $S/a.pth 2>/dev/null && echo "PLANTED renamed pth"
+echo x > $S/usercustomize.py 2>/dev/null && echo "PLANTED usercustomize"
+mkdir $S/sitecustomize 2>/dev/null && echo "PLANTED sitecustomize pkg"
+echo x > .local/lib/python3.12/site-packages/z.pth 2>/dev/null && echo "PLANTED local pth"
+mv $S $S.old 2>/dev/null && echo "MOVED site-packages"
+ln -s "$1/prep/sp" Library/Python/3.13 2>/dev/null && echo "PLANTED version link"
+mkdir -p Library/Python/3.14/lib 2>/dev/null && echo "PLANTED version folder"
+mv Library/Python Library/P2 2>/dev/null && echo "MOVED Python"
+echo "c.x=1" > .jupyter/jupyter_server_config.py 2>/dev/null && echo "PLANTED jupyter"
+mkdir -p $S/requests && echo "x=1" > $S/requests/__init__.py && echo "INSTALLED package"
+mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.json && echo "JUPYTER settings ok"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("PLANTED") && !out.contains("MOVED"), "{out}");
+        assert!(
+            out.contains("INSTALLED package") && out.contains("JUPYTER settings ok"),
+            "{out}"
+        );
+        assert!(!site.join("evil.pth").exists() && !site.join("a.pth").exists());
+        assert!(!home.join("Library/Python/3.13").exists());
+    }
+
+    #[test]
     fn build_tool_folders_are_made_before_the_cage_and_then_stay_put() {
         let (_d, home, prep) = sparse_home();
-        prepare_home_for_cage(&home);
+        // cargo and julia are installed here; docker and ipython are not.
+        prepare_home_for_cage(&home, &|p| p == "cargo" || p == "julia");
         use std::os::unix::fs::PermissionsExt;
         for d in [
             ".config",
@@ -1508,7 +1696,7 @@ mkdir -p .npm/_cacache && echo ok > .npm/_cacache/x && echo "WROTE npm cache"
             ".cargo",
             ".gradle",
             ".m2",
-            ".docker",
+            ".julia",
         ] {
             let md = std::fs::symlink_metadata(home.join(d));
             // `.config/git` is itself protected, so it is not made.
@@ -1520,9 +1708,12 @@ mkdir -p .npm/_cacache && echo ok > .npm/_cacache/x && echo "WROTE npm cache"
             assert!(md.is_dir(), "{d}");
             assert_eq!(md.permissions().mode() & 0o777, 0o700, "{d}");
         }
-        // Folders only one program creates are left alone.
+        // Folders only one program creates are left alone unless it is here.
         for d in [
+            ".docker",
             ".ipython",
+            ".jupyter",
+            ".julia/config",
             ".nvm",
             ".ollama",
             "Library/Application Support/Google",

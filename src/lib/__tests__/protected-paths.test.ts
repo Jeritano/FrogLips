@@ -45,6 +45,59 @@ describe("protected-paths", () => {
     }
   });
 
+  it("protects code-on-start entries in startup folders, not packages", () => {
+    for (const p of [
+      "/Users/u/Library/Python/3.9/lib/python/site-packages/evil.pth",
+      "/Users/u/Library/Python/3.12/lib/python/site-packages/usercustomize.py",
+      "~/Library/Python/3.9/lib/python/site-packages/sitecustomize/__init__.py",
+      "/Users/u/.local/lib/python3.12/site-packages/x.PTH",
+      "/Users/u/.jupyter/jupyter_server_config.py",
+      "/Users/u/.psqlrc",
+      "/Users/u/.zshrc.d/path.zsh",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/api.py",
+      "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
+      "/Users/u/.jupyter/lab/user-settings/x.json",
+      "/Users/u/project/site-packages/x.pth",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
+    expect(
+      holdsProtectedPath(
+        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages"),
+      ),
+    ).toBe(true);
+    expect(holdsProtectedPath(foldPath("/Users/u/.local/lib"))).toBe(true);
+    expect(
+      holdsProtectedPath(
+        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages/requests"),
+      ),
+    ).toBe(false);
+  });
+
+  it("reads the data volume's spelling of home as home", () => {
+    expect(
+      matchesProtectedPath(
+        foldPath("/System/Volumes/Data/Users/u/.local-llm-app/secrets.json"),
+      ),
+    ).toBe(true);
+    expect(
+      matchesProtectedPath(foldPath("/System/Volumes/Data/private/etc/hosts")),
+    ).toBe(true);
+    expect(
+      isHomeConfigLocation(foldPath("/System/Volumes/Data/Users/u/.myrc")),
+    ).toBe(true);
+    expect(
+      matchesProtectedPath(
+        foldPath("/System/Volumes/Data/Users/u/Documents/a.md"),
+      ),
+    ).toBe(false);
+    expect(foldPath("/System/Volumes/Data/x")).toBe("/system/volumes/data/x");
+  });
+
   it("applies credential name rules with prefixes, suffixes and exact names", () => {
     for (const n of [
       "a/.env.local",
