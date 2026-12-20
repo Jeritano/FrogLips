@@ -166,3 +166,12 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Host-only artifacts (proc macros, build scripts) must NOT be stripped. With
+# Xcode 27's tools, stripping can leave a proc-macro dylib with a "mis-aligned
+# LINKEDIT string pool"; dyld then refuses to load it and rustc reports the
+# misleading `E0463: can't find crate for tauri_macros`. It depends on file
+# layout, so it only hit `tauri build` (deployment target 13.0), not a plain
+# `cargo build --release`. These never ship, so there is no size cost.
+[profile.release.build-override]
+strip = false

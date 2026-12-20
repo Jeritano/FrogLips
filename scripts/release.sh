@@ -123,6 +123,17 @@ build_attempt() {
   fi
 }
 
+# Stale-artifact guard (2026-12, v0.14.36): the fallback below accepts an .app
+# when DMG bundling flakes — but an .app left over from an EARLIER release also
+# satisfied `-d`, so a failed compile once re-signed + installed the previous
+# version under the new version number. Remove any prior bundle up front and
+# stamp the build start so only an .app produced by THIS run can be accepted.
+rm -rf src-tauri/target/release/bundle/macos/Froglips.app \
+       src-tauri/target/release/bundle/macos/Froglips.app.tar.gz \
+       src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig \
+       "src-tauri/target/release/bundle/dmg/Froglips_${VERSION}_aarch64.dmg"
+BUILD_MARKER=$(mktemp -t froglips-build)
+
 if ! build_attempt; then
   echo "▶ First build attempt failed, cleaning state + retrying…"
   hdiutil info 2>/dev/null | awk '/^\/dev\/disk/{print $1}' | \
@@ -131,10 +142,12 @@ if ! build_attempt; then
   sleep 2
   if ! build_attempt; then
     echo "▶ Second attempt also failed."
-    if [[ -d src-tauri/target/release/bundle/macos/Froglips.app ]]; then
-      echo "  → .app was produced; continuing with install + skipping DMG."
+    BUILT_APP=src-tauri/target/release/bundle/macos/Froglips.app
+    BUILT_VER=$(defaults read "$PWD/$BUILT_APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)
+    if [[ -d "$BUILT_APP" && "$BUILT_APP" -nt "$BUILD_MARKER" && "$BUILT_VER" == "$VERSION" ]]; then
+      echo "  → .app v$BUILT_VER was produced by this run; continuing with install + skipping DMG."
     else
-      echo "  → no .app produced; aborting." >&2
+      echo "  → no fresh v$VERSION .app from this run (found: '${BUILT_VER:-none}'); aborting." >&2
       exit 1
     fi
   fi

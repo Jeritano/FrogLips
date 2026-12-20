@@ -4,7 +4,7 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 ## [Unreleased]
 
-## [0.14.36] — 2026-12-16
+## [0.14.36] — 2026-12-20
 
 Dependency security refresh. No feature changes. Six months of upstream
 advisories had built up since v0.14.35; this clears them so CI and the release
@@ -40,6 +40,11 @@ preflight (both gated on `cargo audit` / `npm audit`) are green again.
 - Tauri JS packages aligned with the Rust crates (`@tauri-apps/api` 2.13,
   plugin-dialog 2.9, plugin-process 2.4, plugin-updater 2.14, CLI 2.13.1) —
   the build refuses mismatched major.minor pairs.
+- Release build: proc macros are no longer stripped (Xcode 27 could leave them
+  unloadable, failing the build with "can't find crate for `tauri_macros`").
+- `scripts/release.sh` only accepts an app bundle built by the current run with
+  the matching version; a failed build could previously fall back to a stale
+  bundle from an earlier release.
 - `toktrie_hf_tokenizers` pinned to `=1.7.6` (native build): newer 1.x pulls
   tokenizers 0.23 without a regex backend and no longer compiles under
   mistralrs-core 0.8.1.
