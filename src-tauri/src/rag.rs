@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use crate::history::{get_db, now_unix};
+use crate::parse_helper::{self, Job, ParseError};
 
 /* ───────────────────────────────────────────────────────────────────────────
 Memoized `vec_rag_chunks` declared dimension. Mirrors `memory::VEC_MEM_DIM_MEMO`.
@@ -1103,6 +1104,9 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
 
     let mut pending: Vec<PendingFile> = Vec::new();
     let mut pending_chunk_count: usize = 0;
+    // Files that cannot contribute anything until they change. Their
+    // fingerprints are kept too, so they are not processed again every time.
+    let mut barren: Vec<(String, i64, i64)> = Vec::new();
 
     // Batch insert per file to keep transactions small.
     let mut conn = get_db()?;
@@ -1187,8 +1191,9 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                     total_bytes += size as u64;
                     continue;
                 }
-                // No prior rows to copy (all chunks were skipped last time,
-                // or the cap cut this file) — fall through to the full path.
+                // Known to yield nothing, and still the same file.
+                barren.push((rel, mtime_ms, size));
+                continue;
             }
         }
 
@@ -1197,14 +1202,14 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let text = if is_pdf {
-            // pdf-extract is already a dependency (the read_pdf agent tool).
-            // It is known to panic on exotic PDFs — contain that to a skip.
-            let path = file.clone();
-            match std::panic::catch_unwind(move || pdf_extract::extract_text(&path)) {
-                Ok(Ok(t)) => {
+            let parsed = std::fs::read(file)
+                .map_err(|e| ParseError::Unavailable(e.to_string()))
+                .and_then(|bytes| parse_helper::parse_blocking(Job::PdfText, bytes));
+            match parsed {
+                Ok(p) => {
                     // Cap extracted text at the same budget as source files so
                     // one giant PDF can't dominate the chunk cap.
-                    let mut t = t;
+                    let mut t = p.into_text();
                     if t.len() > MAX_FILE_BYTES as usize {
                         let mut cut = MAX_FILE_BYTES as usize;
                         while !t.is_char_boundary(cut) {
@@ -1214,19 +1219,14 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                     }
                     t
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     crate::diagnostics::info(
                         "rag-ingest",
                         &format!("skipping unreadable pdf {} ({})", file.display(), e),
                     );
-                    continue;
-                }
-                Err(_) => {
-                    crate::diagnostics::warn_with(
-                        "rag-ingest",
-                        "pdf extractor panicked — file skipped",
-                        serde_json::json!({ "path": file.display().to_string() }),
-                    );
+                    if !matches!(e, ParseError::Unavailable(_)) {
+                        barren.push((rel, mtime_ms, size));
+                    }
                     continue;
                 }
             }
@@ -1238,6 +1238,9 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                         "rag-ingest",
                         &format!("skipping non-utf8/unreadable {} ({})", file.display(), e),
                     );
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        barren.push((rel, mtime_ms, size));
+                    }
                     continue;
                 }
             }
@@ -1245,6 +1248,7 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
         total_bytes += text.len() as u64;
         let chunks = chunk_text(&text);
         if chunks.is_empty() {
+            barren.push((rel, mtime_ms, size));
             continue;
         }
         // Defense-in-depth filter FIRST (chunks with prompt-injection markers
@@ -1262,6 +1266,10 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                 continue;
             }
             kept.push(c);
+        }
+        if kept.is_empty() {
+            barren.push((rel, mtime_ms, size));
+            continue;
         }
         let room = MAX_CHUNKS_PER_INGEST.saturating_sub(chunks_created + pending_chunk_count);
         if kept.len() > room {
@@ -1331,6 +1339,13 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
              )",
             params![corpus_id],
         )?;
+        for (path, mtime_ms, size) in barren.iter().filter(|b| b.1 > 0) {
+            tx.execute(
+                "INSERT OR REPLACE INTO rag_files (corpus_id, path, mtime_ms, size)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![corpus_id, path, mtime_ms, size],
+            )?;
+        }
         // On an embedder switch the vec0 table was dropped + lazily rebuilt at
         // the new dim by this generation's writes. Re-backfill ALL chunks whose
         // BLOB matches the (now new) table dim so other corpora already in the
@@ -2271,6 +2286,38 @@ mod tests {
             hits.iter().any(|h| h.snippet.contains("gammaunique")),
             "carried-forward chunks must remain searchable, got: {hits:?}"
         );
+
+        let _ = delete_corpus(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that yields nothing is remembered until it changes, so it is not
+    /// parsed on every refresh and does not keep the corpus stale.
+    #[test]
+    fn unreadable_files_are_remembered_until_they_change() {
+        let tag = format!("{}_barren", std::process::id());
+        let name = format!("__test_barren_{tag}");
+        let dir = std::env::temp_dir().join(format!("rag_barren_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.txt"), "barrencheck readable content here").unwrap();
+        let bad = dir.join("loop.pdf");
+        std::fs::write(&bad, crate::parse_helper::tests::self_drawing_pdf()).unwrap();
+        let opts = || IngestOpts {
+            name: name.clone(),
+            root: dir.to_string_lossy().into_owned(),
+            glob: None,
+        };
+        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 1);
+        assert!(!corpus_stale(&name).unwrap());
+        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 1);
+        assert!(!corpus_stale(&name).unwrap());
+
+        // Once it changes it is tried again.
+        std::fs::write(&bad, crate::parse_helper::tests::text_pdf("barrenfixed")).unwrap();
+        assert!(corpus_stale(&name).unwrap());
+        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 2);
+        assert!(search(&name, "barrenfixed", 5).unwrap().len() == 1);
 
         let _ = delete_corpus(&name);
         let _ = std::fs::remove_dir_all(&dir);

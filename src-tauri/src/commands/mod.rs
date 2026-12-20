@@ -10,6 +10,7 @@ pub mod agent;
 pub mod claude_skills;
 pub mod data;
 pub mod history;
+pub mod huggingface;
 pub mod llmpm;
 pub mod maintenance;
 pub mod mcp;
@@ -21,6 +22,7 @@ pub mod modelscope;
 pub mod path_safety;
 pub mod roundtable;
 pub mod server;
+pub mod updater;
 pub mod workflow_skills;
 pub mod workflows;
 

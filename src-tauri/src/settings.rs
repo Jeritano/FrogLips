@@ -126,14 +126,17 @@ pub struct Settings {
     /// real key, not into the forward-compat bag.
     #[serde(default)]
     pub messaging: MessagingConfig,
-    /// Anonymizing egress proxy (2026-06-23): when set, ALL outbound HTTP (web
-    /// tools, cloud model APIs, HuggingFace, MCP, updater) routes through this
-    /// proxy URL — typically Tor (`socks5h://127.0.0.1:9050`). Loopback is never
-    /// proxied, so local Ollama/MLX backends keep working. `None`/empty = direct.
-    /// Applied to the `net` factory on load + save. See `net.rs` for the (honest)
-    /// scope + limits.
+    /// Outbound proxy URL, typically Tor (`socks5h://127.0.0.1:9050`). Every
+    /// client from `net.rs` uses it: web tools, cloud model APIs, model catalogs
+    /// and the updater. Loopback is never proxied, so local Ollama/MLX backends
+    /// keep working. `None`/empty = direct. Applied on load and save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_proxy: Option<String>,
+    /// The proxy URL the user confirmed cannot reach their local network. Web
+    /// tools need it for a proxy that resolves names and is not Tor. It counts
+    /// only while it equals `web_proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_proxy_confirmed: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -357,6 +360,14 @@ pub struct CustomBackend {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Whether this server may be on this Mac or the local network. Unset means
+    /// yes only when the address itself says so, such as `192.168.1.5` or
+    /// `nas.local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lan: Option<bool>,
+    /// The user agreed to send the key over plain http, readable on the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_http_key: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -499,7 +510,7 @@ fn write_secrets(map: &std::collections::BTreeMap<String, String>) -> bool {
 
 /// Masked marker returned to the webview in place of a real API key — the
 /// frontend never needs the plaintext, only whether a key is set.
-const REDACTED_MARKER: &str = "__keychain__";
+pub const REDACTED_MARKER: &str = "__keychain__";
 
 /// Whether to keep API keys in a 0600 file instead of the macOS Keychain.
 /// L16: this used to key off `FROGLIPS_SETTINGS_DIR`, so relocating the config
@@ -834,9 +845,9 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
 /// Persist settings. API keys are written to the macOS Keychain and replaced
 /// with an empty placeholder in settings.json so no secret is stored cleartext.
 pub fn save(s: &Settings) -> std::io::Result<()> {
-    // Apply the anonymizing proxy immediately so new HTTP clients pick it up
-    // without a restart (long-lived Lazy clients still need one — see net.rs).
+    // Applies to the next request; cached clients are tied to their proxy.
     crate::net::set_proxy(s.web_proxy.clone());
+    crate::net::set_confirmed_proxy(s.web_proxy_confirmed.clone());
     let Some(p) = settings_path() else {
         return Ok(());
     };
@@ -1116,6 +1127,7 @@ mod tests {
                     base_url: "https://example.com".into(),
                     model: "m".into(),
                     api_key: Some("sk-secret-value".into()),
+                    ..Default::default()
                 }]),
                 ..Default::default()
             };
@@ -1211,6 +1223,7 @@ mod tests {
                     base_url: "https://example.com".into(),
                     model: "m".into(),
                     api_key: Some("sk-secret-value".into()),
+                    ..Default::default()
                 }]),
                 ..Default::default()
             };

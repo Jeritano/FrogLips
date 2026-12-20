@@ -5,9 +5,8 @@
 //! Alpine.js `x-test-*` attributes as stable test hooks, which we target as
 //! CSS selectors via the `scraper` crate.
 //!
-//! SSRF defense: we route the request through the same `is_safe_public_host`
-//! and `resolve_to_safe_addrs` helpers that guard `agent::web::web_fetch`;
-//! ollama.com resolves to a public IP, so those checks pass on every call.
+//! The request goes through the shared checks and clients in `net`, and the
+//! page is parsed in a child process (`parse_helper`).
 //!
 //! Caching: results are kept in-memory for 10 minutes. The library page
 //! changes a few times a week at most, so a short TTL is plenty and keeps us
@@ -16,16 +15,17 @@
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use scraper::{ElementRef, Html, Selector};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-use crate::agent::web::{is_safe_public_host, resolve_to_safe_addrs};
+use crate::net::{self, Reach};
+use crate::parse_helper::{self, Job};
 
 /// Single row in the scraped library catalogue.
 ///
 /// Field order mirrors what the card UI consumes top-to-bottom: name, body
 /// text, capability/size chips, then the metadata footer.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct OllamaLibraryEntry {
     /// Model slug, e.g. `nemotron3`. This is what gets fed to `ollama pull`.
     pub name: String,
@@ -62,8 +62,8 @@ const MAX_ENTRIES: usize = 500;
 const DESC_CAP: usize = 500;
 /// In-memory cache TTL.
 const CACHE_TTL: Duration = Duration::from_secs(600);
-/// User-Agent string — Ollama's CDN gates abusive bots by UA.
-const USER_AGENT: &str = "Froglips/0.10 (+https://github.com/Jeritano/FrogLips)";
+/// The listing is about 300 KiB.
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Cache entry: (fetched_at, parsed entries). Stored behind a Mutex so
 /// concurrent ModelBrowser opens don't race on the network fetch.
@@ -112,15 +112,12 @@ pub async fn fetch() -> Result<Vec<OllamaLibraryEntry>, String> {
         return Ok(cached);
     }
 
-    // Fetch both pages. Either may fail independently; we only give up if
-    // both yield nothing.
-    let library = match fetch_html(LIBRARY_URL).await {
-        Ok(html) => parse_library(&html),
-        Err(_) => Vec::new(),
-    };
-    let cloud = match fetch_html(CLOUD_URL).await {
-        Ok(html) => parse_library(&html),
-        Err(_) => Vec::new(),
+    // Either page may fail on its own; give up only if both yield nothing.
+    let library = fetch_models(LIBRARY_URL).await;
+    let cloud = fetch_models(CLOUD_URL).await;
+    let (cloud, library) = match (cloud, library) {
+        (Err(e), Err(_)) => return Err(e),
+        (cloud, library) => (cloud.unwrap_or_default(), library.unwrap_or_default()),
     };
 
     let merged = merge_catalogues(cloud, library);
@@ -166,32 +163,28 @@ fn merge_catalogues(
     out
 }
 
-/// Network fetch with the same SSRF guards as `agent::web::web_fetch`.
-async fn fetch_html(target: &str) -> Result<String, String> {
+/// Fetch one listing page and parse it in a parser child.
+async fn fetch_models(target: &str) -> Result<Vec<OllamaLibraryEntry>, String> {
+    let html = fetch_html(target).await?;
+    let parsed = parse_helper::parse(Job::OllamaLibrary, html)
+        .await
+        .map_err(|e| format!("ollama.com page: {e}"))?;
+    let mut models: Vec<OllamaLibraryEntry> =
+        serde_json::from_slice(&parsed.bytes).map_err(|e| format!("ollama.com page: {e}"))?;
+    models.truncate(4 * MAX_ENTRIES);
+    Ok(models)
+}
+
+async fn fetch_html(target: &str) -> Result<Vec<u8>, String> {
     let url = url::Url::parse(target).map_err(|e| format!("bad ollama url: {e}"))?;
     let host = url.host_str().unwrap_or("").to_string();
-    if !is_safe_public_host(&host) {
-        return Err(format!("host '{host}' rejected by SSRF guard"));
-    }
     let port = url.port_or_known_default().unwrap_or(443);
-    let safe_addrs = resolve_to_safe_addrs(&host, port).await?;
-
-    let mut builder = crate::net::client_builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(USER_AGENT)
-        // No redirects: the SSRF guard above (resolve_to_safe_addrs + the
-        // resolve_to_addrs pinning on the client below) only protect the
-        // INITIAL request. A 30x to a different host would bypass both —
-        // reqwest by default resolves the redirect target via the system
-        // resolver, ignoring our pinned addresses. ollama.com/library and
-        // /search?c=cloud don't redirect, so denying redirects outright is
-        // strictly tighter than the previous `limited(3)`.
-        .redirect(reqwest::redirect::Policy::none());
-    for a in &safe_addrs {
-        builder = builder.resolve_to_addrs(&host, &[*a]);
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
-
+    let route = net::route_to(&host, port, Reach::Public)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Follows no redirects; neither page has any.
+    let client =
+        net::pinned_client(&host, &route, Duration::from_secs(15)).map_err(|e| e.to_string())?;
     let resp = client
         .get(url)
         .send()
@@ -201,16 +194,9 @@ async fn fetch_html(target: &str) -> Result<String, String> {
     if !status.is_success() {
         return Err(format!("ollama.com returned HTTP {}", status.as_u16()));
     }
-    // 2 MiB is plenty — the library HTML is ~300 KiB. Cap defends against a
-    // misbehaving CDN handing us a runaway response.
-    let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err(format!(
-            "ollama.com response too large: {} bytes",
-            bytes.len()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    net::read_limited(resp, MAX_PAGE_BYTES)
+        .await
+        .map_err(|e| format!("ollama.com: {e}"))
 }
 
 /// Parse the library HTML. Returns an empty Vec on selector failure rather

@@ -797,6 +797,13 @@ fn validate_settings_patch(
                 if !(base.starts_with("http://") || base.starts_with("https://")) {
                     return Err(format!("custom_backends[{i}] base_url must be http(s)"));
                 }
+                // Only when a key is being entered, so a list with an older
+                // entry can still be saved. Every request checks it again.
+                let new_key = o.get("api_key").and_then(|v| v.as_str());
+                if new_key.is_some_and(|k| !k.is_empty() && k != settings::REDACTED_MARKER) {
+                    let allow = o.get("allow_http_key").and_then(|v| v.as_bool());
+                    crate::custom_backend::check_key_transport(base, allow)?;
+                }
             }
         }
     }
@@ -971,16 +978,10 @@ pub fn setup_complete_set(value: bool) -> Result<(), String> {
     settings::save(&s).map_err(|e| e.to_string())
 }
 
-/// Egress-proxy status for the header indicator: whether an anonymizing proxy is
-/// configured and, if so, whether its host:port answers right now. `reachable`
-/// is null when no proxy is set.
+/// Proxy status for the Privacy panel.
 #[tauri::command]
-pub async fn web_proxy_status() -> serde_json::Value {
-    serde_json::json!({
-        "enabled": crate::net::proxy_enabled(),
-        "url": crate::net::proxy_url(),
-        "reachable": crate::net::proxy_reachable().await,
-    })
+pub async fn web_proxy_status() -> crate::net::ProxyStatus {
+    crate::net::proxy_status().await
 }
 
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */
@@ -1216,6 +1217,20 @@ mod settings_validation_tests {
                 "real settings key wrongly rejected: {patch}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_backend_key_over_plain_http_needs_the_users_choice() {
+        let patch = |key: &str, extra: &str| {
+            obj(&format!(
+                r#"{{"custom_backends":[{{"id":"b","name":"B","base_url":"http://192.168.1.5:8000","model":"m","api_key":"{key}"{extra}}}]}}"#
+            ))
+        };
+        assert!(validate_settings_patch(&patch("sk-1", "")).is_err());
+        assert!(validate_settings_patch(&patch("sk-1", r#","allow_http_key":true"#)).is_ok());
+        // Without a new key the list still saves.
+        assert!(validate_settings_patch(&patch("", "")).is_ok());
+        assert!(validate_settings_patch(&patch("__keychain__", "")).is_ok());
     }
 
     #[test]

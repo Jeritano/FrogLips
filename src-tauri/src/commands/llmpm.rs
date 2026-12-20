@@ -182,37 +182,20 @@ pub async fn llmpm_install(
     cmd.env("NO_COLOR", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Downloads go through the configured proxy, never around it.
+    for (k, v) in crate::net::proxy_env() {
+        cmd.env(k, v);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn llmpm install: {e}"))?;
 
     // Drain both pipes, emitting trimmed lines as progress.
-    use tokio::io::{AsyncBufReadExt, BufReader};
     if let Some(out) = child.stdout.take() {
-        let app = app.clone();
-        let repo = repo.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app.emit(
-                    "llmpm-install-progress",
-                    serde_json::json!({ "repo": repo, "line": clean_progress_line(&line) }),
-                );
-            }
-        });
+        tokio::spawn(forward_progress(out, app.clone(), repo.clone()));
     }
     if let Some(err) = child.stderr.take() {
-        let app = app.clone();
-        let repo = repo.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app.emit(
-                    "llmpm-install-progress",
-                    serde_json::json!({ "repo": repo, "line": clean_progress_line(&line) }),
-                );
-            }
-        });
+        tokio::spawn(forward_progress(err, app.clone(), repo.clone()));
     }
 
     let status = child
@@ -256,6 +239,10 @@ pub async fn llmpm_serve(
         // Reap the child when its handle drops (stop / app-exit teardown).
         // `kill_on_drop` is cross-platform in tokio — no cfg gate.
         .kill_on_drop(true);
+    // A model fetched on first serve goes through the proxy too.
+    for (k, v) in crate::net::proxy_env() {
+        cmd.env(k, v);
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn llmpm serve: {e}"))?;
@@ -272,7 +259,9 @@ pub async fn llmpm_serve(
     // Readiness probe — model load can take tens of seconds.
     let base_url = format!("http://{LLMPM_HOST}:{port}/v1");
     let probe = format!("{base_url}/models");
-    let client = reqwest::Client::new();
+    let client = crate::net::loopback_client_builder()
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut ready = false;
     for _ in 0..60 {
         if client
@@ -387,9 +376,55 @@ fn validate_quant(q: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Strip ANSI + cap length for a streamed progress line, so a chatty/buggy
-/// `llmpm` emitting a megabyte line with no newline can't balloon memory or
-/// flood the event channel (mirrors the MLX drainer's per-line cap).
+async fn forward_progress(
+    out: impl tokio::io::AsyncRead + Unpin,
+    app: tauri::AppHandle,
+    repo: String,
+) {
+    each_progress_line(out, |line| {
+        let _ = app.emit(
+            "llmpm-install-progress",
+            serde_json::json!({ "repo": repo, "line": line }),
+        );
+    })
+    .await;
+}
+
+/// Call `emit` for every non-empty line, including progress bars redrawn with a
+/// carriage return. Only the start of a line is ever kept, and reading goes on
+/// to the end so the child never blocks on a full pipe.
+async fn each_progress_line(
+    mut out: impl tokio::io::AsyncRead + Unpin,
+    mut emit: impl FnMut(String),
+) {
+    use tokio::io::AsyncReadExt;
+    const KEEP: usize = 4096;
+    let mut line: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut finish = |line: &mut Vec<u8>| {
+        let text = clean_progress_line(&String::from_utf8_lossy(line));
+        if !text.trim().is_empty() {
+            emit(text);
+        }
+        line.clear();
+    };
+    loop {
+        let n = out.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' || b == b'\r' {
+                finish(&mut line);
+            } else if line.len() < KEEP {
+                line.push(b);
+            }
+        }
+    }
+    finish(&mut line);
+}
+
+/// Strip ANSI and cap the length of one progress line for the UI.
 fn clean_progress_line(s: &str) -> String {
     strip_ansi(s).chars().take(512).collect()
 }
@@ -417,6 +452,19 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_lines_are_bounded_and_split() {
+        let mut out = b"start\n10%\r20%\r\n\n".to_vec();
+        out.extend(std::iter::repeat_n(b'x', 1_000_000));
+        out.extend_from_slice(b"\xff\nend");
+        let mut got = Vec::new();
+        each_progress_line(out.as_slice(), |l| got.push(l)).await;
+        assert_eq!(got.len(), 5);
+        assert_eq!(&got[..3], ["start", "10%", "20%"]);
+        assert_eq!(got[3].len(), 512);
+        assert_eq!(got[4], "end");
+    }
 
     #[test]
     fn validate_repo_accepts_hf_ids_rejects_metachars() {

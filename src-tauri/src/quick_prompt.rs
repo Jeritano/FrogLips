@@ -19,9 +19,9 @@ use crate::settings;
 // `reqwest::Client` (TLS handshake + new connection pool). Hoisted to a
 // process-static client — same timeout (180s) + redirect policy as before.
 // One client for both MLX and Ollama backends; both are loopback so the
-// connection pool is small and shared safely.
+// connection pool is small and shared safely, and no proxy is involved.
 static QUICK_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    crate::net::client_builder()
+    crate::net::loopback_client_builder()
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -258,7 +258,7 @@ async fn stream_mlx(
         .context("POST chat completions")?;
     if !resp.status().is_success() {
         let st = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = crate::net::read_text_capped(resp, crate::net::ERROR_BODY_BYTES).await;
         return Err(anyhow!("mlx server {st}: {txt}"));
     }
     let mut acc = String::new();
@@ -358,7 +358,7 @@ async fn stream_ollama(
         .context("POST ollama chat")?;
     if !resp.status().is_success() {
         let st = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = crate::net::read_text_capped(resp, crate::net::ERROR_BODY_BYTES).await;
         return Err(anyhow!("ollama {st}: {txt}"));
     }
     // NDJSON: pull bytes, split on '\n', JSON-decode each non-empty frame.

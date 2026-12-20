@@ -26,6 +26,8 @@ tauri-build = { version = "2", features = [] }
 # refactor needed; this comment is the documentation requested by the audit.
 tauri = { version = "2", features = ["tray-icon", "test"] }
 tempfile = "3"
+# Builds compressed test documents; already in the tree via `zip`.
+flate2 = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -88,6 +90,10 @@ regex = "1"
 # previously satisfied transitively; a dependency-resolution drift dropped it,
 # so it is declared explicitly here (version-independent, fail-closed).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream", "json", "blocking", "socks"] }
+# The updater plugin talks HTTP through its own reqwest 0.13. Naming that version
+# here turns on its SOCKS support (no extra crates) and lets updates.rs hand the
+# plugin a client that uses the configured proxy.
+reqwest013 = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 futures = "0.3"
 base64 = "0.22"
 getrandom = "0.2"

@@ -25,6 +25,7 @@ mod models;
 mod native_inference;
 mod net;
 mod ollama_library;
+mod parse_helper;
 mod policy;
 mod quick_prompt;
 mod rag;
@@ -107,6 +108,9 @@ fn ensure_path_for_gui() {
 }
 
 pub fn run() {
+    // A parser child does its one job and exits here, before any app state.
+    parse_helper::run_if_child();
+
     // Install the process-global panic hook before anything else so panics
     // during startup are captured. Covers all threads, including Tokio workers.
     crash_log::install();
@@ -126,9 +130,10 @@ pub fn run() {
     // Surface it loudly instead — name the path AND the error so the user can
     // see why their workspace didn't take.
     let persisted = settings::load();
-    // Apply the anonymizing egress proxy (if configured) BEFORE any HTTP client
-    // is built, so every outbound request from this launch routes through it.
+    // Apply the outbound proxy (if configured) before any HTTP client is built,
+    // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());
+    net::set_confirmed_proxy(persisted.web_proxy_confirmed.clone());
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::set_workspace_root(Some(ws.clone())) {
             Ok(resolved) => {
@@ -626,6 +631,11 @@ pub fn run() {
             commands::llmpm::llmpm_stop,
             commands::llmpm::llmpm_serve_status,
             commands::modelscope::modelscope_search,
+            commands::modelscope::modelscope_image,
+            commands::huggingface::hf_list_models,
+            commands::huggingface::hf_repo_files,
+            commands::updater::app_update_check,
+            commands::updater::app_update_install,
             commands::models::list_all_models,
             commands::models::model_metadata,
             commands::models::pull_ollama_model,
