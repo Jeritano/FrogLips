@@ -145,4 +145,45 @@ describe("secret-redact", () => {
     expect(hasCredentialShape("Bearer abcdefghijklmnop0123")).toBe(true);
     expect(hasCredentialShape("Basic dXNlcjpwYXNz")).toBe(true);
   });
+
+  it("masks names with digits or run-together words", () => {
+    for (const n of [
+      "password1",
+      "pwd2",
+      "newPassword2",
+      "x-api-key2",
+      "passwordconfirm",
+      "tokenvalue",
+      "apikeyvalue",
+      "privatekeypem",
+    ]) {
+      expect(nameIsSecret(n), n).toBe(true);
+    }
+    for (const n of ["keywords", "authors", "keyboard2", "tokenizers"]) {
+      expect(nameIsSecret(n), n).toBe(false);
+    }
+    const out = JSON.stringify(
+      redactSecretValue({ password1: "hunter2", passwordconfirm: "hunter2" }),
+    );
+    expect(out).not.toContain("hunter2");
+  });
+
+  it("does not flag CamelCase words after an auth-scheme word", () => {
+    for (const prose of [
+      "User prefers basic JavaScript explanations",
+      "digest McDonalds menu",
+      "basic PowerShell scripting",
+    ]) {
+      expect(hasCredentialShape(prose)).toBe(false);
+      expect(looksLikeSecret(prose)).toBe(false);
+      expect(redactSecretText(prose)).toBe(prose);
+    }
+    expect(hasCredentialShape("Basic QWxhZGRpbjpvcGVuU2VzYW1l")).toBe(true);
+    expect(
+      redactSecretText("authorization: required for all users"),
+    ).toContain("for all users");
+    expect(redactSecretText("Authorization: Custom opaquevalue")).toBe(
+      "Authorization: <redacted>",
+    );
+  });
 });

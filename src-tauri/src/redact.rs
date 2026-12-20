@@ -61,7 +61,7 @@ static PATTERNS: Lazy<Patterns> = Lazy::new(|| {
             r"(?i)\b(?P<scheme>bearer|basic|digest)(?P<ws>\s+)(?P<val>[A-Za-z0-9._~+/=\-]{8,})",
         ),
         auth_header: re(
-            r#"(?i)(?P<name>\b(?:proxy-)?authorization)(?P<sep>[ \t]*:[ \t]*)(?P<val>(?:[A-Za-z]{2,20}[ \t]+)?[^\s"',;]+)"#,
+            r#"(?i)(?P<name>\b(?:proxy-)?authorization)(?P<sep>[ \t]*:[ \t]*)(?:(?P<scheme>[A-Za-z][A-Za-z\-]{1,19})[ \t]+)?(?P<val>[^\s"',;]+)"#,
         ),
         flag_value: re(&format!(
             r#"(?i)(?P<flag>(?:^|\s)--?[a-z0-9_\-]*(?:{word_alt})[a-z0-9_\-]*)(?P<ws>\s+)(?P<val>"[^"]*"|'[^']*'|[^\s"'\-][^\s"']*)"#
@@ -121,34 +121,79 @@ fn name_words(name: &str) -> Vec<String> {
     out
 }
 
-/// One name word is secret when, after an optional `s`/`id`/`orization`
-/// tail, it is or ends with a listed word (`apikey`, `cookies`, `sessionid`).
+/// One name word is secret when it contains a listed word (`apikey`,
+/// `password1`, `passwordconfirm`, `tokenvalue`), unless the word, without
+/// trailing digits or a plural `s`, is one of the exempt ordinary words.
 fn word_is_secret(p: &Patterns, word: &str) -> bool {
-    if p.exempt_words.iter().any(|e| e == word) {
+    let base = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    let exempt = |w: &str| p.exempt_words.iter().any(|e| e == w);
+    if base.is_empty() || exempt(base) || base.strip_suffix('s').is_some_and(exempt) {
         return false;
     }
-    ["", "s", "id", "orization"].iter().any(|tail| {
-        word.strip_suffix(tail).is_some_and(|base| {
-            !base.is_empty()
-                && !p.exempt_words.iter().any(|e| e == base)
-                && p.words.iter().any(|w| base.ends_with(w.as_str()))
-        })
+    p.words.iter().any(|w| base.contains(w.as_str()))
+}
+
+/// Whether `val` reads as an ordinary word rather than encoded data: letters
+/// only, either all capitals or capitalised word parts (`JavaScript`,
+/// `McDonalds`, `iPhone`).
+fn is_word_shaped(val: &str) -> bool {
+    if !val.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if val.chars().all(|c| c.is_ascii_uppercase()) {
+        return true;
+    }
+    let b = val.as_bytes();
+    b.iter().enumerate().skip(1).all(|(i, c)| {
+        !c.is_ascii_uppercase() || b.get(i + 1).is_some_and(|n| n.is_ascii_lowercase())
     })
 }
 
 /// Whether the value after an auth scheme is a credential rather than the
-/// next word of prose: an encoded-looking value (a digit, `=`, `+`, `/`, or an
-/// uppercase letter after the first), or after `Bearer` also a long or
-/// punctuated token.
+/// next word of prose: encoded-looking data (a digit, `=`, `+`, `/`, or mixed
+/// case that is not word-shaped), or after `Bearer` also a long or punctuated
+/// token.
 fn auth_value_is_secret(scheme: &str, val: &str) -> bool {
     let encoded = val
         .chars()
         .any(|ch| ch.is_ascii_digit() || matches!(ch, '=' | '+' | '/'))
-        || val.chars().skip(1).any(|ch| ch.is_ascii_uppercase());
+        || (val.chars().any(|ch| ch.is_ascii_uppercase()) && !is_word_shaped(val));
     if !scheme.eq_ignore_ascii_case("bearer") {
         return encoded;
     }
     encoded || val.len() >= 16 || val.chars().any(|ch| matches!(ch, '.' | '_' | '-' | '~'))
+}
+
+/// Schemes an `Authorization:` header value commonly starts with; after one
+/// of these the value is masked whatever it looks like.
+const AUTH_SCHEMES: &[&str] = &[
+    "bearer",
+    "basic",
+    "digest",
+    "token",
+    "bot",
+    "negotiate",
+    "ntlm",
+    "hoba",
+    "mutual",
+    "apikey",
+    "key",
+    "sso-key",
+];
+
+/// Whether an `Authorization:` header value is a credential. A lone value
+/// always is. With a first word (`scheme`) it is when the scheme is a known
+/// one or capitalised like a header (`Custom x`), or the rest looks like a
+/// token; lower-case prose such as "required for all users" is left to the
+/// name-value rule.
+fn auth_header_value_is_secret(scheme: Option<&str>, val: &str) -> bool {
+    let Some(scheme) = scheme else {
+        return true;
+    };
+    AUTH_SCHEMES.iter().any(|k| scheme.eq_ignore_ascii_case(k))
+        || scheme.starts_with(|c: char| c.is_ascii_uppercase())
+        || auth_value_is_secret("bearer", val)
+        || val.chars().any(|ch| matches!(ch, ':' | '%'))
 }
 
 fn has_auth_secret(s: &str) -> bool {
@@ -277,10 +322,15 @@ pub fn redact_text(s: &str) -> String {
             c[0].to_string()
         }
     });
-    // An `Authorization:` header value (scheme and credential) is secret
-    // whatever the scheme.
+    // An `Authorization:` header value (scheme and credential) is masked
+    // whole when it carries a known scheme or looks like a credential.
     let out = p.auth_header.replace_all(&out, |c: &Captures| {
-        format!("{}{}{MASK}", &c["name"], &c["sep"])
+        let scheme = c.name("scheme").map(|m| m.as_str());
+        if auth_header_value_is_secret(scheme, &c["val"]) {
+            format!("{}{}{MASK}", &c["name"], &c["sep"])
+        } else {
+            c[0].to_string()
+        }
     });
     let out = p.flag_value.replace_all(&out, |c: &Captures| {
         if name_is_secret(&c["flag"]) {
@@ -580,6 +630,48 @@ mod tests {
         }
         assert!(looks_secret("Bearer abcdefghijklmnop0123"));
         assert!(looks_secret("Basic dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn names_with_digits_or_run_together_words_are_secret() {
+        for secret in [
+            "password1",
+            "pwd2",
+            "newPassword2",
+            "x-api-key2",
+            "passwordconfirm",
+            "tokenvalue",
+            "apikeyvalue",
+            "privatekeypem",
+        ] {
+            assert!(name_is_secret(secret), "{secret} should be secret");
+        }
+        for plain in ["keywords", "authors", "keyboard2", "tokenizers"] {
+            assert!(!name_is_secret(plain), "{plain} should not be secret");
+        }
+        let mut v = serde_json::json!({ "password1": "hunter2", "passwordconfirm": "hunter2" });
+        redact_json(&mut v);
+        assert!(!v.to_string().contains("hunter2"), "{v}");
+        let line = "--password1 hunter2 passwordconfirm=hunter2";
+        assert!(!redact_text(line).contains("hunter2"));
+    }
+
+    #[test]
+    fn camel_case_words_after_auth_scheme_are_prose() {
+        for prose in [
+            "User prefers basic JavaScript explanations",
+            "digest McDonalds menu",
+            "basic PowerShell scripting",
+        ] {
+            assert!(!looks_secret(prose), "{prose}");
+            assert_eq!(redact_text(prose), prose);
+        }
+        assert!(looks_secret("Basic QWxhZGRpbjpvcGVuU2VzYW1l"));
+        assert!(redact_text("authorization: required for all users").contains("for all users"));
+        assert_eq!(
+            redact_text("Authorization: Custom opaquevalue"),
+            "Authorization: <redacted>"
+        );
     }
 
     #[test]

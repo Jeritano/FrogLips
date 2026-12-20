@@ -31,7 +31,7 @@ const SHAPES = sp.tokenShapes.map((s) => new RegExp(s, "g"));
 const URL_RE = /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'<>`]+/gi;
 const AUTH_SCHEME = /\b(bearer|basic|digest)(\s+)([A-Za-z0-9._~+/=-]{8,})/gi;
 const AUTH_HEADER =
-  /(\b(?:proxy-)?authorization)([ \t]*:[ \t]*)((?:[A-Za-z]{2,20}[ \t]+)?[^\s"',;]+)/gi;
+  /(\b(?:proxy-)?authorization)([ \t]*:[ \t]*)(?:([A-Za-z][A-Za-z-]{1,19})[ \t]+)?([^\s"',;]+)/gi;
 const FLAG_VALUE = new RegExp(
   `((?:^|\\s)--?[a-z0-9_-]*(?:${WORD_ALT})[a-z0-9_-]*)(\\s+)("[^"]*"|'[^']*'|[^\\s"'-][^\\s"']*)`,
   "gi",
@@ -65,19 +65,14 @@ function nameWords(name: string): string[] {
   return out;
 }
 
-/** One name word is secret when, after an optional s/id/orization tail, it
- *  is or ends with a listed word (apikey, cookies, sessionid). */
+/** One name word is secret when it contains a listed word (apikey,
+ *  password1, passwordconfirm, tokenvalue), unless the word, without trailing
+ *  digits or a plural s, is one of the exempt ordinary words. */
 function wordIsSecret(word: string): boolean {
-  if (EXEMPT_WORDS.has(word)) return false;
-  return ["", "s", "id", "orization"].some((tail) => {
-    if (!word.endsWith(tail)) return false;
-    const base = word.slice(0, word.length - tail.length);
-    return (
-      base.length > 0 &&
-      !EXEMPT_WORDS.has(base) &&
-      WORDS.some((w) => base.endsWith(w))
-    );
-  });
+  const base = word.replace(/[0-9]+$/, "");
+  if (!base || EXEMPT_WORDS.has(base)) return false;
+  if (base.endsWith("s") && EXEMPT_WORDS.has(base.slice(0, -1))) return false;
+  return WORDS.some((w) => base.includes(w));
 }
 
 /** Whether a key, header, flag or query name marks its value as secret.
@@ -90,12 +85,56 @@ export function nameIsSecret(name: string): boolean {
   return nameWords(trimmed).some(wordIsSecret);
 }
 
+/** Whether `val` reads as an ordinary word rather than encoded data: letters
+ *  only, either all capitals or capitalised word parts (JavaScript, iPhone). */
+function isWordShaped(val: string): boolean {
+  if (!/^[A-Za-z]+$/.test(val)) return false;
+  if (/^[A-Z]+$/.test(val)) return true;
+  for (let i = 1; i < val.length; i++) {
+    if (/[A-Z]/.test(val[i]) && !/[a-z]/.test(val[i + 1] ?? "")) return false;
+  }
+  return true;
+}
+
 /** Whether the value after an auth scheme is a credential rather than the
  *  next word of prose (same rule as the Rust redactor). */
 function authValueIsSecret(scheme: string, val: string): boolean {
-  const encoded = /[0-9=+/]/.test(val) || /[A-Z]/.test(val.slice(1));
+  const encoded =
+    /[0-9=+/]/.test(val) || (/[A-Z]/.test(val) && !isWordShaped(val));
   if (scheme.toLowerCase() !== "bearer") return encoded;
   return encoded || val.length >= 16 || /[._~-]/.test(val);
+}
+
+/** Schemes after which an Authorization header value is always masked. */
+const AUTH_SCHEMES = new Set([
+  "bearer",
+  "basic",
+  "digest",
+  "token",
+  "bot",
+  "negotiate",
+  "ntlm",
+  "hoba",
+  "mutual",
+  "apikey",
+  "key",
+  "sso-key",
+]);
+
+/** Whether an Authorization header value is a credential (same rule as the
+ *  Rust redactor): a lone value always is; after a first word, when that word
+ *  is a known or capitalised scheme or the rest looks like a token. */
+function authHeaderValueIsSecret(
+  scheme: string | undefined,
+  val: string,
+): boolean {
+  if (scheme === undefined) return true;
+  return (
+    AUTH_SCHEMES.has(scheme.toLowerCase()) ||
+    /^[A-Z]/.test(scheme) ||
+    authValueIsSecret("bearer", val) ||
+    /[:%]/.test(val)
+  );
 }
 
 function hasAuthSecret(s: string): boolean {
@@ -180,10 +219,12 @@ export function redactSecretText(s: string): string {
     (m, scheme: string, ws: string, val: string) =>
       authValueIsSecret(scheme, val) ? `${scheme}${ws}${MASK}` : m,
   );
-  // An Authorization header value is secret whatever the scheme.
+  // An Authorization header value is masked whole when it carries a known
+  // scheme or looks like a credential.
   out = out.replace(
     AUTH_HEADER,
-    (_m, name: string, sep: string) => `${name}${sep}${MASK}`,
+    (m, name: string, sep: string, scheme: string | undefined, val: string) =>
+      authHeaderValueIsSecret(scheme, val) ? `${name}${sep}${MASK}` : m,
   );
   out = out.replace(FLAG_VALUE, (m, flag: string, ws: string, val: string) =>
     nameIsSecret(flag) ? `${flag}${ws}${maskQuoted(val)}` : m,
