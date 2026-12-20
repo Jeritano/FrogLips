@@ -162,6 +162,17 @@ describe("isSensitivePath", () => {
     "%s is ordinary",
     (p) => expect(isSensitivePath(p)).toBe(false),
   );
+
+  it("uses the manifest's name rules and the chosen workspace", () => {
+    expect(isSensitivePath("/Users/me/.config/app/x.json")).toBe(true);
+    expect(isSensitivePath("/Users/me/proj/.NPMRC")).toBe(true);
+    expect(
+      isSensitivePath("/Users/me/.dotfiles/vimrc", "/Users/me/.dotfiles"),
+    ).toBe(false);
+    expect(isSensitivePath("/Users/me/.dotfiles/vimrc", "/Users/me")).toBe(
+      true,
+    );
+  });
 });
 
 describe("classifyToolRisk", () => {

@@ -3151,7 +3151,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Create a directory and any missing parents. Idempotent — returns created=false if it already existed. ALWAYS requires user approval.",
+        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. ALWAYS requires user approval.",
       parameters: {
         type: "object",
         properties: {
