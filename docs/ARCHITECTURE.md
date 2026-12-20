@@ -301,8 +301,8 @@ ModelBrowser.pull()
 | Path traversal (`../../etc/passwd`) | `resolve_path` rejects `..` explicitly + canonicalizes via `fs::canonicalize` |
 | Symlink escape (`/tmp/link → /etc/passwd`) | Canonical path checked against protected list and workspace root, then opened with `O_NOFOLLOW_ANY` (`agent/safe_io.rs`) so a link swapped in later is refused |
 | Repository-named programs (hooks, filters, diff/textconv, signing, fsmonitor) | Git tools override them by config, refuse discovered bare repos, and run git under a Seatbelt profile allowing no other program; `.git` contents write-blocked for file tools |
-| Reading credentials | `is_protected_for_read` blocks `.env*`, `credentials*`, `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, Cookies, sudoers, TCC |
-| Writing to system paths | `is_protected_for_write` adds `/System`, `/etc`, `/private/etc`, `/Applications/Froglips.app` |
+| Reading credentials | `is_protected_for_read` blocks `.env*`, `credentials*`, key and token file names, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.tauri`, Keychains, Cookies, token stores, password managers, histories, browser profiles, sudoers, TCC; names are folded the way macOS compares them |
+| Writing to system paths | `is_protected_for_write` adds `/System`, `/etc`, `/private/etc`, LaunchAgents/Daemons, cron/`at` tables, shell/editor/tool startup files, `/Applications/Froglips.app`; folders above a protected entry can't be moved or removed |
 | Destructive shell | `classify_shell_risk` flags `rm -rf /`, `mkfs`, `dd of=/dev/`, `:(){:|:&};:`, fork-bombs, `sudo`, `curl … | sh` — UI shows red banner |
 | Prompt injection from file content | `<` HTML-escaped in `formatRecallBlock` so a `<memory>` tag in user data can't close ours |
 | Tampered update binary | Minisign signature verified against embedded public key before install |
@@ -311,7 +311,7 @@ ModelBrowser.pull()
 | MCP remote SSRF / DNS-rebinding | `validate_remote_url` + `resolve_pinned_addrs`: resolve host, reject blocked IPs (link-local incl. `169.254.169.254`, unspecified, multicast, Alibaba `100.100.100.200`), pin the client to the validated addresses |
 | MCP remote response flooding | Chunk-bounded body read against `MAX_RESULT_BYTES`; 256-tool-per-server cap; tool name/description/schema sanitized for prompt injection |
 | Cloud API keys (custom backends, MCP remotes) | macOS Keychain by default (account → key, e.g. `mcp:<name>`; ACL bound to the notarized signature), `0600` `secrets.json` fallback w/ auto-migration; read server-side per request, redacted from settings + logs |
-| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile denying `~/.ssh`/`~/.gnupg`/Keychains/cookies/Mail/Messages/app-stores; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core (`FROGLIPS_NO_SHELL_SANDBOX=1` opts out) |
+| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest: no read/write/connect in credential rows, no write to startup files and system paths, no rename of their parent folders, no SSH agent, no `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox, commands run only when a person approves each one in chat |
 | Subprocess leaks | All children use `kill_on_drop(true)` + timeouts + a killed process group |
 
 ## Configuration

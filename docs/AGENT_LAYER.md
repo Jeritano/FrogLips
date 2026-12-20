@@ -363,9 +363,13 @@ Three complementary layers:
 
 ### Protected paths (always blocked)
 
-Read-blocked: `/Library/Keychains`, `/private/var/db/sudo`, `/var/db/sudo`, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Application Support/com.apple.TCC`, files named `.env*` / `credentials` / `credentials.json`. The read-protected list also covers extra credential files and browser profile directories: `.netrc`, `.npmrc`, the `gh` and `gcloud` config dirs, Chrome / Firefox / Safari profiles, and Froglips' own `settings.json`.
+The list lives in `src-tauri/security-manifest.json`; the Rust gates and the renderer's risk badge both read it, so they cannot drift. File names are compared the way macOS compares them: case-insensitive, Unicode-normalized, with the characters HFS+ ignores removed, so every spelling the disk treats as the same name matches. A new hidden file whose name uses non-ASCII characters that read as a plain name is refused.
 
-Write-blocked: anything inside a `.git` folder at any depth (its config, attributes and hooks name programs git runs; change them through git), plus all of the above plus `/System`, `/private/etc`, `/etc`, `/private/var/db/sudo`, `/var/db/sudo`, `/Library/Keychains`, `/Library/Application Support/com.apple.TCC`, `/Applications/Froglips.app`, `~/.aws`, `~/.config/gh`, `~/Library/Mail`, `~/Library/Messages`.
+Read-blocked: `/Library/Keychains`, sudo state, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, TCC, Mail, Messages, `~/.tauri` signing keys, Froglips' own store and its WebKit storage, plaintext token stores (git, cargo, Hugging Face, Terraform, Azure, OCI, doctl, fly, wrangler, Vercel, Firebase, Vault, Postgres/MySQL, rclone, `gh`/`glab`/`hub`, gcloud, Claude/Codex CLIs), password-manager data (1Password, pass, LastPass, Bitwarden, Secretive), shell and REPL histories, and the profiles of every common browser (Chrome and its channels, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Yandex, Orion, Firefox and its forks, Thunderbird, Safari) and the Claude desktop app. File names blocked in any folder: `.env*`, `credentials*`, SSH private-key names (`id_rsa*`, `id_ed25519*`, …), `*_history`, `*.p12`/`*.pfx`/`*.p8`, `*.kdbx`, `*.keychain[-db]`, `.git-credentials`, `.netrc`, `.npmrc`, `.pgpass`, `.pypirc`, `.vault-token`, `.my.cnf`, `.mylogin.cnf`, `.dockercfg`.
+
+Write-blocked: anything inside a `.git` folder at any depth (its config, attributes and hooks name programs git runs; change them through git), plus all of the above plus `/System`, `/etc`, LaunchAgents/LaunchDaemons, cron and `at` tables, `/Applications/Froglips.app`, `~/.aws`, `~/.config/gh`, and every file that runs code when a shell, editor or tool starts: zsh/bash/sh startup and logout files, fish, git config, vim/neovim, tmux, `~/.cargo/config*`, Gradle init scripts, Claude/Codex/Cursor settings, iTerm2 AutoLaunch scripts, and the Login Items store.
+
+Folders above a protected entry (for example `~/.config`, `~/Library/Application Support`, home itself) cannot be moved or removed by the file tools, so protected files can't be carried to an unprotected path.
 
 ### Workspace root (opt-in sandbox)
 
@@ -375,9 +379,19 @@ When unset, the agent has full filesystem access (still subject to protected lis
 
 ### OS sandbox on shell/code (Seatbelt, default-on)
 
-The protected-path list above is enforced by the *filesystem tools* — it does nothing for a `run_shell`/`run_code` command that `cat`s a credential file directly. So those two tools additionally run their child under a macOS Seatbelt profile via `/usr/bin/sandbox-exec` (`agent/shell.rs` `base_command`). The profile is `(allow default)` with a `(deny file-read* file-write* …)` over the credential set no build legitimately reads: `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Mail`, `~/Library/Messages`, `~/.local-llm-app`, and `~/Library/Application Support/Froglips`. Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project files) are deliberately **left allowed** so git/npm/aws builds don't break.
+The protected-path list above is enforced by the *filesystem tools* — it does nothing for a `run_shell`/`run_code` command that `cat`s a credential file directly. So those two tools additionally run their child under a macOS Seatbelt profile via `/usr/bin/sandbox-exec` (`agent/shell.rs` `base_command`). The profile is `(allow default)` with, generated from the same manifest:
 
-A one-time probe (`sandbox-exec -p <profile> /usr/bin/true`, cached in a `OnceLock`) gates the wrapper: if `sandbox-exec` is missing or the profile fails to load, the child runs unsandboxed rather than failing — a bad profile can never brick the shell tool. Set `FROGLIPS_NO_SHELL_SANDBOX=1` to disable. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
+- no read, write or socket connection inside every row marked `sandboxDeny` (keys, keychains, token stores, password managers, histories, browser profiles, Froglips' own data);
+- no write to any write-protected row (startup files, LaunchAgents, tool configs, system paths);
+- no rename or removal of any folder above those rows, so a protected folder can't be moved aside and replaced;
+- no connection to the SSH agent socket, and `SSH_AUTH_SOCK`, `*_DSN`, `DATABASE_URL` and URL-embedded passwords are removed from the environment;
+- no launching apps or URLs through LaunchServices (`open`), and no running `osascript`, `automator`, `shortcuts`, `crontab`, `at` or `batch`. launchd already refuses job submission from sandboxed processes.
+
+Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project files) stay **allowed** so git/npm/cargo/python builds keep working. The file-name rules (`.env*`, …) apply to the file tools only, not inside the shell, so projects that read their own `.env` still build.
+
+If the sandbox can't be applied (`sandbox-exec` missing or the profile rejected), the reason is written to diagnostics and `agent_sandbox_status` reports it; `run_shell`, `run_code` and `applescript_run` then refuse to run unless a person approves that one call in chat knowing it runs without the sandbox. Background, scheduled, unattended and remote runs never run commands without it. `FROGLIPS_NO_SHELL_SANDBOX=1` turns the sandbox off with the same rules. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
+
+`applescript_run` runs under the same file rules but must reach other apps, which Seatbelt can't limit, so every call is classed above normal risk and always asks.
 
 The git tools and `format_code` use the same wrapper with stricter rules on top (no programs but the tool itself for git, no network, writes confined as described in their sections).
 
