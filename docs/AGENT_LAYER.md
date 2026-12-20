@@ -54,18 +54,27 @@ LOOP (max 20 iterations):
   ↓
   FOR each tool_call:
     parse args (JSON or object)
-    allowlist gate
-    IF dangerous (run_shell, write_file, edit_file):
-       compute risk (classify_shell_risk if shell)
-       IF session-approved (all-shell-normal | all-writes | prefix-match) → skip confirm
-       ELSE → await requestConfirmation(name, args, risk)
-              modal shows in UI, returns { approve, remember }
-              if remember + shell + normal-risk: add firstWord to approvedShellPrefixes
+    permission check (permissions.ts): allowlist (absent = all, [] = none),
+       tools / MCP servers switched off, Computer Use switch
+       → refused: tool_not_allowed | tool_disabled | computer_use_disabled
+    IF dangerous or MCP:
+       risk = classifyToolRisk (risk.ts; rule declared per tool, none → asks)
+       project policy (approvals.ts): deny rules on every path the call
+          writes or removes (tool-targets.ts) → policy_denied
+       IF advance approval covers it (routine command | all writes | run trust,
+          normal risk only) → skip confirm
+    IF it sends a request (egress.ts) after local/private/untrusted content,
+       to a site the user did not name → must ask (or egress_blocked when
+       nobody can answer)
+    IF asking → await requestConfirmation(name, args, risk, { egress? })
+              modal returns { approve, reason, remember, trustRun, allowHost }
+              remember + routine command → remember that command form
     IF approved:
-       executeTool(name, args) → calls Tauri command
+       executeTool(name, args, { permissions, egress }) — applies the same
+          permission check and request rule again, then calls the Tauri command
        result wrapped as JSON string
     IF denied:
-       push tool message with { ok: false, kind: "user_denied" }
+       push tool message with { ok: false, kind: "permission_denied" }
   ↓
   continue loop
 ```
@@ -216,6 +225,8 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
 
+Once a run holds local, private or untrusted content (files, search results, the clipboard, memories, documents, screenshots, MCP or web results), a request from `web_fetch`, `web_search`, `http_request`, `call_api` or browser navigation to a site the user did not name asks first and shows the full address (`egress.ts`). The user can allow that site for the rest of the run. Only text the user typed names a site; fenced tool output, dropped files, code blocks and quotes do not. With nobody to answer (Flow cards, remote messages) the request is refused with `kind: "egress_blocked"`, unless the run's `egressPolicy` is `allow` or lists the host. Subagents share the parent's record. `web_fetch`, `web_search`, `http_request` and `call_api` each require a payload-bound approval token on the native side.
+
 #### `web_fetch(url)`
 GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`/`<body`/`<!DOCTYPE` and run through `html2text` for the agent's benefit. Returns `{url, status, content, bytes, truncated}`.
 
@@ -223,7 +234,7 @@ GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`
 DuckDuckGo HTML endpoint scrape — no API key. Default `n=5`, max 20. Returns `{query, hits: [{title, url, snippet}]}`.
 
 #### `http_request(method, url, headers?, body?, timeout_secs?)`
-Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`. Body capped at 1 MiB. `timeout_secs` capped at 60. Same SSRF guard. **Requires user approval** (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Any `http_request` carrying a body is treated as **elevated risk**, so it always needs explicit confirmation even when session approvals are active. Returns `{status, headers, body, bytes, truncated}`.
+Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other method is refused. Body capped at 1 MiB. `timeout_secs` capped at 60. Same SSRF guard. **Requires user approval** (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Any `http_request` carrying a body is treated as **elevated risk**, and `PUT`/`PATCH`/`DELETE` as destructive, so they always need explicit confirmation even when session approvals are active. `call_api` follows the same rule with the saved key always counted as authorization. Returns `{status, headers, body, bytes, truncated}`.
 
 ### macOS automation (v0.8+)
 
@@ -231,7 +242,7 @@ Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`. Body capped a
 `screencapture -x -t png`. Defaults to `$TMPDIR/froglips-screenshot-<ms>.png`. Returns `{path, bytes}`.
 
 #### `clipboard_get()` / `clipboard_set(text)`
-`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Set is dangerous (clipboard often holds secrets).
+`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get never returns content a password manager marked as concealed or transient.
 
 #### `open_app(name)`
 `open -a <name>`. Name validated against `^[A-Za-z0-9 ._-]+$`. Dangerous — model could spawn arbitrary apps.
@@ -312,12 +323,14 @@ Inherits parent's:
 - `requestConfirmation`
 - `signal`
 
+Also inherits the parent's limits: `disabledTools`, `mcpServerConfigs`, `projectPolicy`, `egressPolicy` and the shared request record (`egressState`). Computer Use is not passed down.
+
 Does **not** inherit the parent's blanket approvals — `approveAllShell` / `approveAllWrite` / `approvedShellPrefixes` are deliberately not passed down, so a subagent's shell and write calls each require their own confirmation regardless of what the user approved for the parent run.
 
 Replaces parent's:
 - `messages` → `[{role: "user", content: prompt}]`
 - `systemPromptOverride` ← chosen preset's prompt (if `preset` matches)
-- `toolAllowlist` ← chosen preset's `allowedTools` (if non-empty)
+- `toolAllowlist` ← tools both the parent and the chosen preset allow (a preset with an empty list keeps the parent's). No tool in common → the child is not started (`kind: "no_tools_in_common"`).
 - `onUpdate` / `onStatusChange` / `onMetrics` → no-op (sub steps don't pollute parent UI)
 
 Returns `{ok, depth, preset, answer}` JSON.
@@ -384,7 +397,7 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Computer Use is quadruple-gated and OFF by default.** The `cu_*` desktop-
   control tools are advertised + permitted only when `settings.computer_use_enabled`
   is true. When off they are dropped from the system prompt AND hard-blocked at
-  dispatch (`runner.ts` → `kind: "computer_use_disabled"`), so a hallucinated
+  dispatch and in `executeTool` (`kind: "computer_use_disabled"`), so a hallucinated
   call can never reach the desktop. When on, each call still passes the
   confirmation modal, a payload-bound Rust approval token (`verify_bound`), and
   macOS Accessibility (`AXIsProcessTrusted`, checked driver-side, fails closed).
@@ -398,14 +411,26 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   approvals or a project policy. Identified via `isMcpToolName(...)` (names
   are minted at runtime as `mcp__<server>__<tool>`; static deny lists alone
   could never enumerate them).
-- **Path-aware risk escalation for writes.** `classifyToolRisk` inspects
-  the `path` / `from` / `to` arguments of `write_file` / `edit_file` /
-  `multi_edit` / `make_dir` / `move_path` / `copy_path` and escalates the
-  call to `destructive` when the target lands in a sensitive location —
-  `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`,
-  `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, or any `*.app` /
+- **One permission check.** `permissions.ts` decides from the allowlist
+  (absent = all tools, `[]` = none), the tools and MCP servers switched off
+  in Skills & Tools, and the Computer Use switch. The same check filters the
+  advertised tools, gates each call in the loop, runs again inside
+  `executeTool`, and applies to every step of a replayed skill.
+- **Every dangerous tool declares its risk rule** (`risk` in the registry:
+  fixed, or decided from its files, command, code, script or request). A
+  dangerous tool with no rule asks every time; a failed classifier counts as
+  destructive.
+- **Path-aware risk escalation for writes.** `tool-targets.ts` lists every
+  path a call writes or removes (`write_file`, `write_files`, `edit_file`,
+  `multi_edit`, `apply_patch` headers including renames, `format_code`,
+  `make_dir`, `move_path`, `copy_path`, `delete_path`), and the same list
+  feeds project deny rules, this check and the confirmation summary. A call
+  is escalated to `destructive` when any target lands in a sensitive
+  location — `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell startup files
+  (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`,
+  `.git/hooks/`, `.gitattributes`, `.gitmodules`, or any `*.app` /
   `*.command` / `*.terminal` / `*.workflow` / `*.tool` bundle (root or
-  internal writes). Lexical `..`-collapse runs before the prefix check so
+  internal writes), or when its files cannot be determined. Lexical `..`-collapse runs before the prefix check so
   `~/foo/../../etc/hosts` doesn't slip through as "normal". The session
   blanket `approveAllWrite` cannot waive a `destructive` risk — the
   confirmation modal still fires.
@@ -425,13 +450,23 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   apply the curated never-auto deny list — `run_shell`, `applescript_run`,
   `delete_path`, `kill_process`, `agent_undo`, `http_request`,
   `spawn_subagent`, MCP-routed tools — refused with no UI prompt at all.
-- **Replayed workflow skills are gated identically.** A saved workflow *skill*
-  (`workflow_invoke_skill`) replays its steps by calling `executeTool`
-  directly, which bypasses the loop's confirmation gate. To prevent unattended
-  execution of dangerous steps, the replay path fails closed: any step whose
-  tool is in `DANGEROUS_TOOLS`, is MCP-routed, or is a recursion/subagent tool
-  is refused at replay (`kind: "forbidden_step_tool"`) rather than run. Only
-  read-only / safe steps replay without a prompt.
+- **Replayed workflow skills obey the card's limits.** A saved workflow
+  *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
+  with the run's permissions, so a step the card could not call directly
+  (outside its tools, switched off) is refused. Replay has no confirmation
+  gate, so it also fails closed: any step whose tool is in `DANGEROUS_TOOLS`,
+  is MCP-routed, or is a recursion/subagent tool is refused
+  (`kind: "forbidden_step_tool"`). The same rules apply when the skill is
+  saved, and every replayed or refused step leaves its own audit row.
+- **Advance approvals cover routine commands only.** "Approve all shell",
+  "also approve this command" and a user policy's `allowed_shell_prefixes`
+  match a short list of routine commands (`shell-approvals.ts`: `git status`,
+  `git log`, `cargo test`, `npm run <script>`, `ls`, …) written without shell
+  syntax, environment prefixes, option forms that run other programs, or
+  paths outside the workspace. Remembering stores the command form
+  (`git log`), never the first word alone. "Allow remaining routine actions
+  for this task" never covers code, project scripts, irreversible tools or
+  requests to sites the user did not name.
 - **Research-budget nudge.** After 10 successful external research calls
   (`web_search` / `web_fetch` / `read_pdf` only — local fs reads excluded
   so codebase exploration isn't punished) without any write, the agent loop

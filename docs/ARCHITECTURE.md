@@ -163,7 +163,7 @@ Remote endpoints are **SSRF-guarded and DNS-pinned**: `validate_remote_url` does
 Incidental concerns remain in focused hooks under `src/hooks/`:
 
 - `useChatSend` — the send pipeline (above).
-- `useAgentSettings` — agent preset, allowlist, approval flags, shell-prefix approvals.
+- `useAgentSettings` — agent preset, allowlist, approval flags, commands approved for the session.
 - `useCitationOpener` — workspace-confined citation-chip file opens.
 - `useAskUserModal` — the `ask_user` modal state.
 - `useQuickPromptToast` — quick-prompt completion toast.
@@ -193,8 +193,8 @@ Per iteration:
 2. Read `prompt_eval_count` + `eval_count` → accumulate token metrics
 3. If response has `tool_calls`:
    - Dedupe: if all calls repeat the last 3 turns, inject `duplicate_call` hint and continue
-   - For each call: parse args, allowlist gate, dangerous-tool confirmation (or session approve-all or prefix-match)
-   - Execute via `executeTool` which calls the Tauri command
+   - For each call: parse args, permission check (`permissions.ts`: allowlist, tools/MCP servers switched off, Computer Use), dangerous-tool confirmation (or session approve-all / remembered routine command, `approvals.ts`), and a confirmation for requests to sites the user did not name once the run holds local or untrusted content (`egress.ts`)
+   - Execute via `executeTool`, which applies the permission check and request rule again, then calls the Tauri command
    - Append the result as a `role: "tool"` message
 4. If no `tool_calls`: that's the final answer — return.
 
