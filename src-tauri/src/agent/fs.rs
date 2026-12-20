@@ -206,25 +206,6 @@ fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fu
     }
 }
 
-/// Absolute + `$HOME`-relative prefixes blocked for WRITE, sourced from the
-/// single security manifest (`security_manifest.json`) so the denylist lives in
-/// exactly ONE place. The write gate is a superset of the read gate (every
-/// `read:true` entry is also `write:true` — invariant pinned by a manifest
-/// test), so this returns every `write:true` row.
-///
-/// Sec review H2: the write set covers macOS persistence (LaunchAgents),
-/// shell-init rc files, credential/config files, and Froglips' own data dir, so
-/// a prompt-injected agent can't plant persistence or rewrite our DB even when
-/// WORKSPACE_ROOT is unset on a fresh install.
-fn protected_prefixes() -> Vec<PathBuf> {
-    let m = crate::security_manifest::manifest();
-    let mut v: Vec<PathBuf> = m.absolute_write().map(PathBuf::from).collect();
-    if let Some(home) = dirs::home_dir() {
-        v.extend(m.home_write().map(|sub| home.join(sub)));
-    }
-    v
-}
-
 /// Component-wise `Path::starts_with` that ignores ASCII case, for ALLOW
 /// checks (is this path inside the workspace?).
 ///
@@ -254,53 +235,78 @@ pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
     true
 }
 
+/// Read gate: the manifest's read rows (and where linked rows really are),
+/// compared with full Unicode folding, plus credential file names anywhere.
 pub(super) fn is_protected_for_read(p: &Path) -> bool {
-    // Read denylist is sourced from the single security manifest
-    // (`security_manifest.json`). Component-wise with full Unicode folding (see
-    // `security_manifest::path_under`) so `/ETC/sudoers`, `~/.SSH` and
-    // `~/.ſſh` can't slip past, while `/etc/sudoersfoo` still does NOT match.
-    //
-    // Sec audit (2026-06): the READ gate must never be a strict subset of the
-    // WRITE gate for credential dirs — a path write-protected because it holds
-    // secrets would otherwise stay readable + exfiltratable. The manifest's
-    // `read:true` rows are the reconciled set (Keychains, /etc, sudo state,
-    // ~/.ssh/~/.aws/~/.gnupg, ~/.gitconfig/~/.npmrc/~/.pypirc, gh/gcloud,
-    // browser profiles, Mail/Messages, and Froglips' own 0600 store / DB).
-    use crate::security_manifest::path_under;
-    let m = crate::security_manifest::manifest();
-    if m.absolute_read().any(|r| path_under(p, Path::new(r))) {
-        return true;
-    }
-    if let Some(home) = dirs::home_dir() {
-        if m.home_read().any(|sub| path_under(p, &home.join(sub))) {
-            return true;
-        }
-    }
-    // Credential file names anywhere (`.env*`, `credentials.*`, key files,
-    // histories), from the manifest's `credentialBasenames`.
-    m.is_credential_basename(p)
+    crate::security_manifest::protected_rows().blocks_read(p)
 }
 
+/// Write gate: the read gate, `.git` folders and every write row (startup
+/// files, LaunchAgents, tool configs, system paths, this app's data).
 fn is_protected_for_write(p: &Path) -> bool {
-    if is_protected_for_read(p) || crate::security_manifest::manifest().in_write_protected_dir(p) {
-        return true;
-    }
-    let prefixes = protected_prefixes();
-    prefixes
-        .iter()
-        .any(|pre| crate::security_manifest::path_under(p, pre))
+    crate::security_manifest::protected_rows().blocks_write(p)
 }
 
-/// Default workspace root used when no project has been explicitly set.
-/// Sec review H2: `within_workspace` previously returned `true` when no
-/// root was configured, letting the agent read/write anywhere not on the
-/// denylist on a fresh install. Now we fall back to the user's home dir
-/// (still blocked from the protected prefixes above) so the agent is at
-/// least scoped to their account by default.
+/// Default workspace root used when no project has been explicitly set: the
+/// home folder, minus its settings area (see [`in_home_settings_area`]).
 fn default_workspace_root() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+fn home_dirs() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut v = vec![home.clone()];
+    if let Ok(real) = std::fs::canonicalize(&home) {
+        if real != home {
+            v.push(real);
+        }
+    }
+    v
+}
+
+/// A hidden entry directly in `home` (and anything inside it) or `~/Library`,
+/// apart from iCloud Drive and cloud-storage folders. Tools keep settings,
+/// tokens and startup code there.
+fn in_settings_area_of(p: &Path, home: &Path) -> bool {
+    use crate::security_manifest::{fold_name, path_under};
+    use std::path::Component;
+    if !path_under(p, home) {
+        return false;
+    }
+    let mut parts = p
+        .components()
+        .skip(home.components().count())
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(fold_name(&n.to_string_lossy())),
+            _ => None,
+        });
+    match parts.next() {
+        Some(first) if first.starts_with('.') => true,
+        Some(first) if first == "library" => !matches!(
+            parts.next().as_deref(),
+            Some("mobile documents" | "cloudstorage")
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn in_home_settings_area(p: &Path) -> bool {
+    home_dirs().iter().any(|h| in_settings_area_of(p, h))
+}
+
+/// True when `root` is the home folder or a folder above it, so it does not
+/// name a project.
+fn is_home_wide(root: &Path) -> bool {
+    home_dirs()
+        .iter()
+        .any(|h| crate::security_manifest::path_under(h, root))
+}
+
+/// Inside the workspace. When the workspace is the whole home folder (none
+/// chosen, or home or a folder above it chosen), the settings area of home is
+/// left out; choosing a folder there as the workspace makes it usable.
 pub(super) fn within_workspace(p: &Path) -> bool {
     let root = workspace_root_clone().or_else(default_workspace_root);
     match root {
@@ -310,7 +316,33 @@ pub(super) fn within_workspace(p: &Path) -> bool {
         // preserves the caller's case in non-symlink components, so a plain
         // `starts_with` could disagree with the denylist about path identity —
         // the kind of drift that has produced bypasses before (sec review 2026-06).
-        Some(root) => path_starts_with_ci(p, &root),
+        Some(root) => {
+            path_starts_with_ci(p, &root) && !(is_home_wide(&root) && in_home_settings_area(p))
+        }
+    }
+}
+
+/// The error for a path [`within_workspace`] refuses.
+fn outside_workspace(p: &Path) -> ToolError {
+    let home_wide = workspace_root_clone()
+        .or_else(default_workspace_root)
+        .is_some_and(|root| is_home_wide(&root));
+    if home_wide && in_home_settings_area(p) {
+        return ToolError::OutsideWorkspace {
+            message: "hidden folders in the home folder and ~/Library hold settings, sign-ins \
+                      and startup code, so the file tools do not use them while the workspace \
+                      is the whole home folder. To work there, choose that folder as the \
+                      workspace."
+                .into(),
+        };
+    }
+    ToolError::OutsideWorkspace {
+        message: format!(
+            "path is outside workspace root ({})",
+            workspace_root_clone()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
     }
 }
 
@@ -324,7 +356,7 @@ pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
     let canon =
         std::fs::canonicalize(root).map_err(|e| format!("ingest root not accessible: {e}"))?;
     if !within_workspace(&canon) {
-        return Err("ingest root is outside the workspace".into());
+        return Err(format!("ingest root: {}", outside_workspace(&canon)));
     }
     if is_protected_for_read(&canon) {
         return Err("ingest root is a protected directory".into());
@@ -402,14 +434,7 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
         });
     }
     if !within_workspace(&resolved) {
-        return Err(ToolError::OutsideWorkspace {
-            message: format!(
-                "path is outside workspace root ({})",
-                workspace_root_clone()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-        });
+        return Err(outside_workspace(&resolved));
     }
     Ok(resolved)
 }
@@ -430,9 +455,7 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
         });
     }
     if !within_workspace(&resolved) {
-        return Err(ToolError::OutsideWorkspace {
-            message: "path is outside workspace root".into(),
-        });
+        return Err(outside_workspace(&resolved));
     }
     // Opt: when `resolve_path_status` fully canonicalized the path (the existing
     // non-`..` target), the leaf already followed any symlink to its real target,
@@ -473,9 +496,7 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
                     });
                 }
                 if !within_workspace(&canon) {
-                    return Err(ToolError::OutsideWorkspace {
-                        message: "path is outside workspace root".into(),
-                    });
+                    return Err(outside_workspace(&canon));
                 }
             }
         }
@@ -489,13 +510,31 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
 /// path the gates do not cover.
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
     let resolved = validate_for_write(p)?;
-    let holds_protected = protected_prefixes().iter().any(|pre| {
-        crate::security_manifest::path_under(pre, &resolved)
-            && std::fs::symlink_metadata(pre).is_ok()
-    });
+    let rows = crate::security_manifest::protected_rows();
+    let holds_protected = rows
+        .inside(&resolved)
+        .any(|row| std::fs::symlink_metadata(row).is_ok());
     if holds_protected {
         return Err(ToolError::Protected {
             message: "this folder contains a protected location".into(),
+        });
+    }
+    Ok(resolved)
+}
+
+/// Like [`validate_for_write`], for the place a move puts a file or folder.
+/// Also refuses a destination that a protected location would sit inside
+/// (`~/.cargo` while it does not exist yet), since the moved folder's contents
+/// would land there.
+pub(super) fn validate_for_placement(p: &str) -> Result<PathBuf, ToolError> {
+    let resolved = validate_for_write(p)?;
+    let rows = crate::security_manifest::protected_rows();
+    if let Some(row) = rows.inside(&resolved).next() {
+        return Err(ToolError::Protected {
+            message: format!(
+                "a protected location ({}) would end up inside what is moved here",
+                row.display()
+            ),
         });
     }
     Ok(resolved)
@@ -2171,6 +2210,81 @@ mod tests {
             );
         }
         assert!(is_protected_for_write(Path::new("/private/var/at/tabs/u")));
+    }
+
+    #[test]
+    fn the_settings_area_is_hidden_entries_in_home_and_library_minus_document_stores() {
+        let home = Path::new("/Users/u");
+        let yes = |p: &str| in_settings_area_of(Path::new(p), home);
+        for p in [
+            "/Users/u/.config/sometool/token",
+            "/Users/u/.p10k.zsh",
+            "/Users/u/.cargo",
+            "/Users/u/.Trash/x",
+            "/Users/u/Library/Preferences/x.plist",
+            "/Users/u/LIBRARY/Application Support/x",
+            "/Users/u/\u{200C}.hidden",
+        ] {
+            assert!(yes(p), "{p}");
+        }
+        for p in [
+            "/Users/u",
+            "/Users/u/Documents/.env.example",
+            "/Users/u/projects/app/.github/workflows/ci.yml",
+            "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/a.md",
+            "/Users/u/Library/CloudStorage/Dropbox/a.md",
+            "/Users/other/.config/x",
+            "/tmp/.x",
+        ] {
+            assert!(!yes(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn with_a_home_wide_workspace_the_settings_area_is_left_out() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        set_workspace_root(None).unwrap();
+        // Path checks only; nothing in the real home is opened.
+        assert!(!within_workspace(&home.join(".config/sometool/token")));
+        assert!(!within_workspace(&home.join("Library/Preferences/x.plist")));
+        assert!(within_workspace(&home.join("Documents/notes.md")));
+        assert!(within_workspace(
+            &home.join("Library/Mobile Documents/com~apple~CloudDocs/a.md")
+        ));
+        let err = outside_workspace(&home.join(".config/sometool/token")).to_string();
+        assert!(err.contains("choose that folder as the workspace"), "{err}");
+        assert!(is_home_wide(&home));
+        assert!(is_home_wide(Path::new("/")));
+        assert!(!is_home_wide(&home.join("projects/app")));
+        // A project workspace is unaffected, hidden folders inside it included.
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        assert!(within_workspace(&root.join(".github/workflows/ci.yml")));
+        assert!(!within_workspace(&home.join("Documents/notes.md")));
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_move_may_not_put_a_folder_where_protected_entries_would_sit_inside() {
+        let _g = WS_TEST_LOCK.lock();
+        let Some(home) = dirs::home_dir() else { return };
+        let support = home.join("Library/Application Support");
+        if !support.is_dir() {
+            return;
+        }
+        // An explicit workspace there, so only the placement rule decides.
+        // Path checks only; nothing is created or moved.
+        set_workspace_root(Some(support.to_string_lossy().into_owned())).unwrap();
+        let p = |sub: &str| support.join(sub).to_string_lossy().into_owned();
+        let err = validate_for_placement(&p("Google"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("protected location"), "{err}");
+        assert!(validate_for_placement(&p("iTerm2")).is_err());
+        assert!(validate_for_placement(&p("froglips-test-new-folder")).is_ok());
+        set_workspace_root(None).unwrap();
     }
 
     #[test]

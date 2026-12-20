@@ -10,7 +10,9 @@
 //! sees the same JSON shape (`{ok:false, kind:"...", message:"..."}`) it
 //! already handles.
 
-use crate::agent::fs::{validate_for_read, validate_for_removal, validate_for_write};
+use crate::agent::fs::{
+    validate_for_placement, validate_for_read, validate_for_removal, validate_for_write,
+};
 use crate::agent::safe_io::{self, Entry, Kind};
 use crate::agent::shell::capped_output;
 
@@ -58,7 +60,7 @@ pub struct FileOpResult {
 /// destination unless `overwrite=true`.
 pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<FileOpResult, String> {
     let src = validate_for_removal(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
-    let dst = validate_for_write(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
+    let dst = validate_for_placement(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     if !src.exists() {
         return Err(ok_err("not_found", format!("source not found: {from}")));
     }

@@ -147,12 +147,7 @@ pub fn validate_read_src(src: &str) -> Result<PathBuf, String> {
 /// behind the agent gate and let a renderer-supplied dest target a LaunchAgent
 /// plist, shell rc, or Froglips' own DB.
 fn is_denied(resolved: &std::path::Path) -> bool {
-    let m = crate::security_manifest::manifest();
-    if m.in_write_protected_dir(resolved) {
-        return true;
-    }
-    let mut deny: Vec<PathBuf> = m.absolute_write().map(PathBuf::from).collect();
-    let Some(home) = dirs::home_dir() else {
+    if dirs::home_dir().is_none() {
         // Sec re-review M-2: when $HOME is unset, the entire per-user
         // denylist disappears and any path under /Users or /home becomes
         // writable. Fail closed — refuse the IPC entirely instead of
@@ -164,13 +159,16 @@ fn is_denied(resolved: &std::path::Path) -> bool {
             serde_json::json!({}),
         );
         return true;
-    };
-    deny.extend(m.home_write().map(|sub| home.join(sub)));
-    // Component-wise containment with the same full Unicode fold the agent fs
-    // gate uses, so `~/.SSH/authorized_keys`, `~/.ZSHRC` or `~/.zſhrc` can't
-    // slip past this write denylist on a case-insensitive volume.
-    deny.iter()
-        .any(|pre| crate::security_manifest::path_under(resolved, pre))
+    }
+    // The agent write gate's rows (and where linked rows really are), compared
+    // with the same full Unicode fold, so `~/.SSH/authorized_keys`, `~/.ZSHRC`
+    // or `~/.zſhrc` can't slip past on a case-insensitive volume.
+    let rows = crate::security_manifest::protected_rows();
+    crate::security_manifest::manifest().in_write_protected_dir(resolved)
+        || rows
+            .write
+            .iter()
+            .any(|pre| crate::security_manifest::path_under(resolved, pre))
 }
 
 /// Reject credential-style basenames so a stray click can't overwrite or

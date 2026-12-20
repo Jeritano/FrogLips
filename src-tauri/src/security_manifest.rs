@@ -17,9 +17,10 @@
 //! the additive injection-token tests).
 
 use serde::Deserialize;
-use std::ffi::OsStr;
-use std::path::{Component, Path};
-use std::sync::OnceLock;
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 /// Format characters HFS+ leaves out of name comparisons.
@@ -78,6 +79,141 @@ pub fn is_lookalike_hidden_name(name: &str) -> bool {
     }
     let folded = fold_name(name);
     folded.is_ascii() && folded.starts_with('.')
+}
+
+/// Where absolute path `p` really is: every symlink on the way followed (also
+/// dangling ones), as far as the links lead, with the rest of the path
+/// appended. A write through `~/.zshrc -> ~/dotfiles/zshrc` lands at the
+/// second path, so deny lists hold both.
+pub fn real_location(p: &Path) -> PathBuf {
+    enum Step {
+        Name(OsString),
+        Up,
+    }
+    fn push(todo: &mut Vec<Step>, path: &Path) {
+        for c in path.components().rev() {
+            match c {
+                Component::Normal(n) => todo.push(Step::Name(n.to_owned())),
+                Component::ParentDir => todo.push(Step::Up),
+                _ => {}
+            }
+        }
+    }
+    if !p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let mut todo = Vec::new();
+    push(&mut todo, p);
+    let mut out = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(step) = todo.pop() {
+        let name = match step {
+            Step::Up => {
+                out.pop();
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let next = out.join(&name);
+        let is_link = std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink());
+        match is_link.then(|| std::fs::read_link(&next).ok()).flatten() {
+            Some(target) if hops < 40 => {
+                hops += 1;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                push(&mut todo, &target);
+            }
+            _ => out = next,
+        }
+    }
+    out
+}
+
+/// The protected rows as absolute paths for one home folder. Each list also
+/// holds the real location of any row reached through a symlink.
+#[derive(Debug, Default)]
+pub struct ProtectedRows {
+    /// Blocked from the agent read gate.
+    pub read: Vec<PathBuf>,
+    /// Blocked from every write gate (holds every `read` row too).
+    pub write: Vec<PathBuf>,
+    /// Denied inside the shell cage.
+    pub sandbox_deny: Vec<PathBuf>,
+}
+
+fn rows_and_real_locations<'a>(
+    absolute: impl Iterator<Item = &'a str>,
+    home_relative: impl Iterator<Item = &'a str>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = absolute.map(PathBuf::from).collect();
+    if let Some(home) = home {
+        out.extend(home_relative.map(|r| home.join(r)));
+    }
+    for i in 0..out.len() {
+        let real = real_location(&out[i]);
+        if !out.contains(&real) {
+            out.push(real);
+        }
+    }
+    out
+}
+
+impl ProtectedRows {
+    pub fn for_home(home: Option<&Path>) -> Self {
+        let m = manifest();
+        ProtectedRows {
+            read: rows_and_real_locations(m.absolute_read(), m.home_read(), home),
+            write: rows_and_real_locations(m.absolute_write(), m.home_write(), home),
+            sandbox_deny: rows_and_real_locations(
+                m.absolute_sandbox_deny(),
+                m.home_sandbox_deny(),
+                home,
+            ),
+        }
+    }
+
+    /// Read gate: a protected row or a credential file name.
+    pub fn blocks_read(&self, p: &Path) -> bool {
+        self.read.iter().any(|r| path_under(p, r)) || manifest().is_credential_basename(p)
+    }
+
+    /// Write gate: everything the read gate blocks, `.git` folders and every
+    /// write row.
+    pub fn blocks_write(&self, p: &Path) -> bool {
+        self.blocks_read(p)
+            || manifest().in_write_protected_dir(p)
+            || self.write.iter().any(|r| path_under(p, r))
+    }
+
+    /// Write rows that lie strictly inside `dir`.
+    pub fn inside<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a PathBuf> + 'a {
+        self.write
+            .iter()
+            .filter(move |r| path_under(r, dir) && !path_under(dir, r))
+    }
+}
+
+/// How long [`protected_rows`] reuses its answer before looking at the disk
+/// again for links the user added.
+const ROWS_REFRESH: Duration = Duration::from_secs(2);
+
+type CachedRows = (Instant, Option<PathBuf>, Arc<ProtectedRows>);
+static ROWS: parking_lot::Mutex<Option<CachedRows>> = parking_lot::Mutex::new(None);
+
+/// [`ProtectedRows`] for the current home folder.
+pub fn protected_rows() -> Arc<ProtectedRows> {
+    let home = dirs::home_dir();
+    let mut cached = ROWS.lock();
+    if let Some((at, h, rows)) = cached.as_ref() {
+        if at.elapsed() < ROWS_REFRESH && *h == home {
+            return rows.clone();
+        }
+    }
+    let rows = Arc::new(ProtectedRows::for_home(home.as_deref()));
+    *cached = Some((Instant::now(), home, rows.clone()));
+    rows
 }
 
 /// One protected-path entry. `path` is either a literal absolute path
@@ -378,6 +514,70 @@ mod tests {
         ] {
             assert!(!hit(n), "{n}");
         }
+    }
+
+    #[test]
+    fn real_location_follows_links_on_the_way_even_dangling_ones() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("dotfiles/config")).unwrap();
+        symlink(root.join("dotfiles/config"), root.join(".config")).unwrap();
+        symlink("dotfiles/zshrc", root.join(".zshrc")).unwrap();
+        symlink("../elsewhere/x", root.join("dotfiles/up")).unwrap();
+        symlink(root.join("loop"), root.join("loop")).unwrap();
+        assert_eq!(
+            real_location(&root.join(".config/git/config")),
+            root.join("dotfiles/config/git/config")
+        );
+        // The target does not exist yet; a write would create it there.
+        assert_eq!(
+            real_location(&root.join(".zshrc")),
+            root.join("dotfiles/zshrc")
+        );
+        assert_eq!(
+            real_location(&root.join("dotfiles/up/y")),
+            root.join("elsewhere/x/y")
+        );
+        assert_eq!(
+            real_location(&root.join("plain/file")),
+            root.join("plain/file")
+        );
+        // A link loop ends instead of spinning.
+        let _ = real_location(&root.join("loop/x"));
+    }
+
+    #[test]
+    fn rows_reached_through_a_link_are_protected_where_they_really_are() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::write(home.join("dotfiles/zshrc"), "").unwrap();
+        symlink(home.join("dotfiles/zshrc"), home.join(".zshrc")).unwrap();
+        symlink(home.join("dotfiles/ssh"), home.join(".ssh")).unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        assert!(rows.blocks_write(&home.join("dotfiles/zshrc")));
+        assert!(rows.blocks_read(&home.join("dotfiles/ssh/config")));
+        assert!(rows.sandbox_deny.contains(&home.join("dotfiles/ssh")));
+        // Neighbours of the linked file stay ordinary.
+        assert!(!rows.blocks_write(&home.join("dotfiles/README.md")));
+        assert!(!rows.blocks_write(&home.join("notes.txt")));
+    }
+
+    #[test]
+    fn rows_inside_a_folder_are_listed_for_move_checks() {
+        let home = Path::new("/Users/u");
+        let rows = ProtectedRows::for_home(Some(home));
+        let inside = |d: &str| rows.inside(Path::new(d)).count();
+        assert!(inside("/Users/u/.cargo") > 0);
+        assert!(inside("/Users/u/.CARGO") > 0);
+        assert!(inside("/Users/u/Library/Application Support/Google") > 0);
+        assert!(inside("/Users/u") > 0);
+        // A protected row itself holds nothing further down that counts.
+        assert_eq!(inside("/Users/u/.zshrc"), 0);
+        assert_eq!(inside("/Users/u/projects/app"), 0);
+        assert_eq!(inside("/Users/u/.cargo-tools"), 0);
     }
 
     #[test]

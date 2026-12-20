@@ -821,6 +821,12 @@ pub(crate) fn is_text_ext(path: &Path) -> bool {
 
 /* ─────────────────────────── Folder walk ────────────────────────────── */
 
+/// A walk that starts outside the home settings area (hidden home folders,
+/// ~/Library) does not take files from inside it.
+fn enters_settings_area(root: &Path, file: &Path) -> bool {
+    crate::agent::fs::in_home_settings_area(file) && !crate::agent::fs::in_home_settings_area(root)
+}
+
 fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mut Vec<PathBuf>) {
     // Iterative DFS — avoids unbounded recursion on pathological symlinks.
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -1113,7 +1119,7 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
         // SEC-MED F2 (2026-05-30): a workspace rooted at $HOME still contains
         // ~/.ssh, ~/.aws, .env files, etc. Skip protected paths so credentials
         // never enter the corpus (and can't be exfiltrated via rag_search).
-        if crate::agent::is_protected_read_path(file) {
+        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -1826,7 +1832,7 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
 
     let mut seen = 0usize;
     for file in &files {
-        if crate::agent::is_protected_read_path(file) {
+        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -1948,6 +1954,26 @@ pub fn delete_corpus(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_from_home_skips_library_but_one_started_there_does_not() {
+        let Some(home) = dirs::home_dir() else { return };
+        let lib = home.join("Library/Application Support/x/notes.txt");
+        assert!(enters_settings_area(&home, &lib));
+        assert!(!enters_settings_area(&home, &home.join("Documents/a.md")));
+        assert!(!enters_settings_area(
+            &home.join("Library/Application Support/x"),
+            &lib
+        ));
+        assert!(!enters_settings_area(
+            &home,
+            &home.join("Library/Mobile Documents/com~apple~CloudDocs/a.md")
+        ));
+        assert!(!enters_settings_area(
+            Path::new("/tmp/w"),
+            Path::new("/tmp/w/a.md")
+        ));
+    }
 
     #[test]
     fn chunker_handles_edge_cases() {
