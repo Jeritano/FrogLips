@@ -26,7 +26,38 @@ const BOOT: &str = "import sys\n\
 sys.path[:] = [p for p in sys.path if p]\n\
 import json\n\
 _boot = json.loads(sys.stdin.buffer.readline())\n\
-exec(compile(_boot['source'], '<froglips-mlx>', 'exec'), {'__name__': '__main__', '_boot': _boot})";
+exec(compile(_boot['source'], '<froglips-guard>', 'exec'), {'__name__': '__main__', '_boot': _boot})";
+
+/// `python` set up to run a guard handed over by [`spawn_guarded`].
+pub(crate) fn guarded_command(python: &Path) -> Command {
+    let mut cmd = server_command(python);
+    cmd.args(["-E", "-u", "-c", BOOT]);
+    cmd
+}
+
+/// Spawn a [`guarded_command`] and hand it `boot` (which carries the guard's
+/// `source`) on stdin. Stdin stays open for as long as the child should live:
+/// the guard exits when it closes, also when the app is killed outright.
+pub(crate) async fn spawn_guarded(mut cmd: Command, boot: &serde_json::Value) -> Result<Child> {
+    let mut line = serde_json::to_vec(boot)?;
+    line.push(b'\n');
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin for the server")?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        stdin.write_all(&line).await?;
+        stdin.flush().await
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r.map_err(anyhow::Error::from))
+    .context("the server did not read its start settings")?;
+    child.stdin = Some(stdin);
+    Ok(child)
+}
 
 /// Exit code the guard uses after it has reported why it cannot serve.
 pub const EXIT_REFUSED: i32 = 3;
@@ -104,7 +135,7 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex() -> Result<String> {
+pub(crate) fn random_hex() -> Result<String> {
     let mut raw = [0u8; 32];
     getrandom::getrandom(&mut raw).map_err(|e| anyhow!("no randomness available: {e}"))?;
     Ok(to_hex(&raw))
@@ -238,7 +269,7 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 /// The Python that a pip-installed console script runs under.
-fn python_for(script: &Path) -> Result<PathBuf> {
+pub(crate) fn python_for(script: &Path) -> Result<PathBuf> {
     let is_python = |p: &Path| {
         p.file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with("python"))
@@ -298,10 +329,10 @@ fn interpreter_in(head: &str) -> Option<PathBuf> {
 
 /* ── Child process ────────────────────────────────────────────────────── */
 
-/// Everything the server child may see. Built from nothing, so no key, token or
-/// loader setting of the app's own environment reaches it. Models are already on
-/// disk, so it never needs the network or a Hugging Face login.
-fn child_env(hub: &Path) -> Vec<(OsString, OsString)> {
+/// Everything a model server child may see. Built from nothing, so no key, token
+/// or loader setting of the app's own environment reaches it. Models are already
+/// on disk, so it never needs the network or a Hugging Face login.
+fn child_env() -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = [
         "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
     ]
@@ -318,7 +349,6 @@ fn child_env(hub: &Path) -> Vec<(OsString, OsString)> {
     ] {
         env.push((k.into(), v.into()));
     }
-    env.push(("HF_HUB_CACHE".into(), hub.into()));
     env
 }
 
@@ -346,7 +376,7 @@ fn sandbox_profile(home: &Path) -> String {
 
 /// The profile, if `sandbox-exec` accepts it on this Mac. Probed once; a Mac
 /// where it does not work still gets a model server, and a visible warning.
-fn active_sandbox() -> Option<&'static str> {
+pub(crate) fn active_sandbox() -> Option<&'static str> {
     static PROFILE: OnceLock<Option<String>> = OnceLock::new();
     PROFILE
         .get_or_init(|| {
@@ -361,7 +391,7 @@ fn active_sandbox() -> Option<&'static str> {
             if !works {
                 crate::diagnostics::warn_with(
                     "backend",
-                    "the macOS sandbox is not available; the MLX server runs without it",
+                    "the macOS sandbox is not available; model servers run without it",
                     serde_json::Value::Null,
                 );
             }
@@ -370,20 +400,28 @@ fn active_sandbox() -> Option<&'static str> {
         .as_deref()
 }
 
-fn python_command(python: &Path, hub: &Path) -> Command {
+/// A model server child: the minimal offline environment above, an empty
+/// working directory, the credential sandbox when it works, stopped with the app.
+pub(crate) fn server_command(program: &Path) -> Command {
     let mut cmd = match active_sandbox() {
         Some(profile) => {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(profile).arg(python);
+            c.arg("-p").arg(profile).arg(program);
             c
         }
-        None => Command::new(python),
+        None => Command::new(program),
     };
     // An empty working directory, so a model id can never name a local folder.
     cmd.env_clear()
-        .envs(child_env(hub))
+        .envs(child_env())
         .current_dir("/var/empty")
         .kill_on_drop(true);
+    cmd
+}
+
+fn python_command(python: &Path, hub: &Path) -> Command {
+    let mut cmd = server_command(python);
+    cmd.env("HF_HUB_CACHE", hub);
     cmd
 }
 
@@ -494,37 +532,21 @@ impl Launch {
     /// [`MlxEndpoint::is_ours`].
     pub async fn spawn(&self) -> Result<(Child, String)> {
         let token = random_hex()?;
-        let mut boot = serde_json::to_vec(&serde_json::json!({
+        let boot = serde_json::json!({
             "source": GUARD,
             "token": &token,
             "origins": app_origins(),
             "model": &self.model,
             "draft_model": &self.draft,
             "blocked_dirs": [&self.hub],
-        }))?;
-        boot.push(b'\n');
-
-        let mut child = python_command(&self.python, &self.hub)
-            .args(["-E", "-u", "-c", BOOT])
+        });
+        let mut cmd = guarded_command(&self.python);
+        cmd.env("HF_HUB_CACHE", &self.hub)
             .args(["--model", &self.model, "--host", MLX_HOST, "--port", "0"])
-            .args(&self.flags)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .args(&self.flags);
+        let child = spawn_guarded(cmd, &boot)
+            .await
             .with_context(|| format!("failed to start {}", self.python.display()))?;
-        // Stdin stays open for as long as the child should live: the guard
-        // exits when it closes, also when the app is killed outright.
-        let mut stdin = child.stdin.take().context("no stdin for the MLX server")?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            stdin.write_all(&boot).await?;
-            stdin.flush().await
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r.map_err(anyhow::Error::from))
-        .with_context(|| format!("{} did not start", self.python.display()))?;
-        child.stdin = Some(stdin);
         Ok((child, token))
     }
 }
@@ -659,6 +681,7 @@ def load_config(path):
     pub(crate) struct Fixture {
         dir: tempfile::TempDir,
         python: PathBuf,
+        package: PathBuf,
     }
 
     impl Fixture {
@@ -682,6 +705,7 @@ def load_config(path):
             std::fs::write(package.join("utils.py"), UTILS).unwrap();
             let f = Self {
                 python: venv.join("bin/python3"),
+                package,
                 dir,
             };
             f.add_model("test/plain", "{}", &[]);
@@ -689,6 +713,11 @@ def load_config(path):
             f.add_model("test/own-code", r#"{"model_file": "net.py"}"#, &[]);
             f.add_model("test/hidden-code", "{}", &[("extra.py", "x = 1")]);
             Some(f)
+        }
+
+        /// Change the stand-in server's source: `edit` gets the default one.
+        pub(crate) fn edit_server(&self, edit: impl FnOnce(&str) -> String) {
+            std::fs::write(self.package.join("server.py"), edit(SERVER)).unwrap();
         }
 
         pub(crate) fn hub(&self) -> PathBuf {
@@ -903,6 +932,31 @@ mod tests {
             let reason = refusal(launch).await;
             assert!(reason.contains("its own Python code"), "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_would_bypass_the_guard_is_refused() {
+        let Some(f) = Fixture::new() else { return };
+        let handler = "class APIHandler(BaseHTTPRequestHandler):\n";
+        for (edit, hook) in [
+            (
+                format!("{handler}    def parse_request(self):\n        return True\n\n"),
+                "parse_request",
+            ),
+            (
+                format!("{handler}    def end_headers(self):\n        BaseHTTPRequestHandler.end_headers(self)\n\n"),
+                "end_headers",
+            ),
+        ] {
+            f.edit_server(|s| s.replace(handler, &edit));
+            let reason = refusal(f.launch("test/plain", None)).await;
+            assert!(reason.contains("not supported") && reason.contains(hook), "{reason}");
+        }
+        f.edit_server(|s| {
+            format!("{s}\nclass Server(ThreadingHTTPServer):\n    def server_activate(self):\n        pass\n")
+        });
+        let reason = refusal(f.launch("test/plain", None)).await;
+        assert!(reason.contains("server_activate"), "{reason}");
     }
 
     #[tokio::test]
