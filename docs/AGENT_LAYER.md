@@ -242,9 +242,9 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 ### Web tools (v0.8+)
 
-All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. Once the run holds content, `web_fetch`, `http_request` and `call_api` pass `stay_on_host`: a redirect to another host is not followed, and the result carries `redirect_to` so a request to that address goes through the egress check like any other. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
 
-Once a run holds local, private or untrusted content (files, search results, the clipboard, memories, documents, screenshots, MCP or web results), a request from `web_fetch`, `web_search`, `http_request`, `call_api` or browser navigation to a site the user did not name asks first and shows the full address (`egress.ts`). The user can allow that site for the rest of the run. Only text the user typed names a site; fenced tool output, dropped files, code blocks and quotes do not. With nobody to answer (Flow cards, remote messages) the request is refused with `kind: "egress_blocked"`, unless the run's `egressPolicy` is `allow` or lists the host. Subagents share the parent's record. `web_fetch`, `web_search`, `http_request` and `call_api` each require a payload-bound approval token on the native side.
+Once a run holds local, private or untrusted content (files, search results, the clipboard, memories, documents, screenshots, MCP or web results), a request from `web_fetch`, `web_search`, `http_request`, `call_api` or browser navigation to a site the user did not name asks first and shows the full address (`egress.ts`); a `data:` or other non-web address counts as an unknown site. The user can allow that site for the rest of the run. Content in the prompt counts from the start: pasted text (`pasted-text.ts` records pastes in each window for the app session), dropped files, fenced data, imported skill text, MCP tool definitions, recalled memories and the profile block. Only text the user typed names a site, and only in the latest user message or in an earlier run of the same conversation this app session; fenced tool output, dropped files, pasted text (except a single link pasted on its own), code blocks and quotes do not. With nobody to answer (Flow cards, remote messages) the request is refused with `kind: "egress_blocked"`, unless the run's `egressPolicy` is `allow` or lists the host. Subagents share the parent's record. `web_fetch`, `web_search`, `http_request` and `call_api` reach the native side with a token bound to the exact request; the tool layer mints it just before sending, so it ties what is sent to what was checked but is not an approval of its own.
 
 #### `web_fetch(url)`
 GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`/`<body`/`<!DOCTYPE` and run through `html2text` for the agent's benefit. Returns `{url, status, content, bytes, truncated}`.
@@ -438,7 +438,10 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   (absent = all tools, `[]` = none), the tools and MCP servers switched off
   in Skills & Tools, and the Computer Use switch. The same check filters the
   advertised tools, gates each call in the loop, runs again inside
-  `executeTool`, and applies to every step of a replayed skill.
+  `executeTool`, and applies to every step of a replayed skill. The runner
+  reads the saved switches at the start of every run and adds them to what
+  the caller passed, so Flow cards and remote runs obey them too; an
+  unattended run that cannot read them does not start.
 - **Every dangerous tool declares its risk rule** (`risk` in the registry:
   fixed, or decided from its files, command, code, script or request). A
   dangerous tool with no rule asks every time; a failed classifier counts as
@@ -486,7 +489,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   match a short list of routine commands (`shell-approvals.ts`: `git status`,
   `git log`, `cargo test`, `npm run <script>`, `ls`, …) written without shell
   syntax, environment prefixes, option forms that run other programs, or
-  paths outside the workspace. Remembering stores the command form
+  paths outside the workspace, with no working folder outside it. Reading
+  git commands run by `run_shell` get the same protection as the git tools
+  (`git.rs`): the repository's own fsmonitor, pager, hooks, filter, text
+  conversion and signature settings are overridden, external diff and text
+  conversion are switched off, and the system config is ignored. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, irreversible tools or
   requests to sites the user did not name.
