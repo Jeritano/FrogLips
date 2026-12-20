@@ -24,6 +24,57 @@ if [[ "$VERSION" != "$TAURI_VERSION" || "$VERSION" != "$CARGO_VERSION" ]]; then
 fi
 echo "✓ Version lockstep OK (package.json = tauri.conf.json = Cargo.toml = $VERSION)"
 
+# ── Source preflight ────────────────────────────────────────────────────────
+# A release is built from a committed tree, so the shipped bundle is exactly a
+# commit that can be tagged and reviewed. Order: commit → npm run release → tag.
+# FROGLIPS_LOCAL_BUILD=1 allows a dirty tree for a local-only install; such a
+# build gets no updater signature and no notarization, so it cannot be shipped.
+LOCAL_BUILD=0
+if [[ "${FROGLIPS_LOCAL_BUILD:-}" == "1" ]]; then
+  LOCAL_BUILD=1
+  unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+        APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
+        APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
+        APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+  echo "▶ FROGLIPS_LOCAL_BUILD=1 — local-only build (unsigned updater, not notarized, not publishable)."
+else
+  if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "✗ Not a git checkout — a release must be built from a committed tree." >&2
+    exit 1
+  fi
+  if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    echo "✗ Working tree is not clean — commit (or stash) every change before releasing:" >&2
+    git status --short >&2
+    echo "  For a local-only test install of uncommitted work: FROGLIPS_LOCAL_BUILD=1 npm run release" >&2
+    exit 1
+  fi
+  HEAD_SHA=$(git rev-parse HEAD)
+  if [[ -n "${FROGLIPS_RELEASE_COMMIT:-}" ]]; then
+    WANT_SHA=$(git rev-parse --verify -q "${FROGLIPS_RELEASE_COMMIT}^{commit}" || true)
+    if [[ "$WANT_SHA" != "$HEAD_SHA" ]]; then
+      echo "✗ HEAD ($HEAD_SHA) is not FROGLIPS_RELEASE_COMMIT (${FROGLIPS_RELEASE_COMMIT}) — refusing to build." >&2
+      exit 1
+    fi
+  fi
+  TAG_SHA=$(git rev-parse --verify -q "refs/tags/v${VERSION}^{commit}" || true)
+  if [[ -n "$TAG_SHA" && "$TAG_SHA" != "$HEAD_SHA" ]]; then
+    echo "✗ Tag v${VERSION} already points at $TAG_SHA, not HEAD ($HEAD_SHA) — refusing to build a second v${VERSION}." >&2
+    exit 1
+  fi
+  echo "✓ Clean tree at $HEAD_SHA"
+fi
+
+# ── Dependencies from the lockfiles ─────────────────────────────────────────
+# The frontend is bundled from node_modules, so reinstall it from
+# package-lock.json; cargo builds with --locked (build_attempt) so Cargo.lock
+# cannot drift during the build.
+echo "▶ Installing frontend dependencies from package-lock.json (npm ci)…"
+if ! npm ci; then
+  echo "✗ npm ci failed — package-lock.json and package.json must agree." >&2
+  exit 1
+fi
+echo "✓ node_modules matches package-lock.json"
+
 # ── Lint + advisory preflight ────────────────────────────────────────────────
 # Mirror the CI gates that the build itself does NOT run, so a local release can
 # no longer push a commit that turns CI red after the fact (which is exactly how
@@ -37,17 +88,24 @@ fi
 echo "✓ cargo fmt clean"
 
 echo "▶ Dependency advisory scan (cargo audit)…"
-if command -v cargo-audit >/dev/null 2>&1; then
-  # cargo audit exits non-zero on VULNERABILITIES; unmaintained/yanked are
-  # warnings and do not fail it — same posture as the CI gate.
-  if ! ( cd src-tauri && cargo audit ); then
-    echo "✗ cargo audit found a vulnerability — resolve it (e.g. 'cargo update -p <crate>') before releasing." >&2
-    exit 1
-  fi
-  echo "✓ cargo audit clean"
-else
-  echo "⚠ cargo-audit not installed — skipping advisory scan (install: 'cargo install cargo-audit'). CI still enforces it." >&2
+if ! command -v cargo-audit >/dev/null 2>&1; then
+  echo "✗ cargo-audit is not installed — the release cannot be checked for advisories (install: 'cargo install cargo-audit --locked')." >&2
+  exit 1
 fi
+# cargo audit exits non-zero on VULNERABILITIES; unmaintained/yanked are
+# warnings and do not fail it — same posture as the CI gate.
+if ! ( cd src-tauri && cargo audit ); then
+  echo "✗ cargo audit found a vulnerability (or could not fetch the advisory database) — resolve it before releasing." >&2
+  exit 1
+fi
+echo "✓ cargo audit clean"
+
+echo "▶ Frontend advisory scan (npm audit, production, high+)…"
+if ! npm audit --omit=dev --audit-level=high; then
+  echo "✗ npm audit found a high/critical advisory in a production dependency (or could not reach the registry) — resolve it before releasing." >&2
+  exit 1
+fi
+echo "✓ npm audit clean"
 
 # Kill any running instance so DMG bundling + app bundle replace work.
 # NOTE: matches Contents/MacOS specifically — avoids killing bundle_dmg.sh,
@@ -68,7 +126,7 @@ hdiutil info 2>/dev/null | awk '/^\/dev\/disk/{print $1}' | \
   xargs -I{} hdiutil detach {} -force >/dev/null 2>&1 || true
 
 # Updater signing key path (out-of-tree). Skip signing if absent.
-if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" && -f "$HOME/.tauri/froglips.key" ]]; then
+if [[ "$LOCAL_BUILD" -ne 1 && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" && -f "$HOME/.tauri/froglips.key" ]]; then
   export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/froglips.key"
   export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 fi
@@ -96,8 +154,8 @@ fi
 # bottom is then redundant but harmless for the local copy.
 # Auto-source local notarization creds when present (developer machine).
 # The file lives OUTSIDE the repo (~/.tauri, chmod 600) and is never
-# committed; CI provides the same vars via GitHub Actions secrets instead.
-if [[ -z "${APPLE_SIGNING_IDENTITY:-}" && -f "$HOME/.tauri/froglips-notary.env" ]]; then
+# committed, and the same values are never stored as repository secrets.
+if [[ "$LOCAL_BUILD" -ne 1 && -z "${APPLE_SIGNING_IDENTITY:-}" && -f "$HOME/.tauri/froglips-notary.env" ]]; then
   # shellcheck source=/dev/null
   source "$HOME/.tauri/froglips-notary.env"
 fi
@@ -115,12 +173,28 @@ fi
 # Phase 2 split the umbrella `native-inference` feature into per-backend
 # flags. On macos-aarch64 we still ship mistralrs; the cross-platform
 # llama.cpp backend (`native-llamacpp`) lives behind its own feature.
+# Arguments after the second `--` go to cargo: --locked keeps Cargo.lock as committed.
 build_attempt() {
-  if [[ "${FROGLIPS_SKIP_NATIVE:-}" == "1" ]]; then
-    npm run tauri build
-  else
-    npm run tauri build -- --features native-mistralrs
+  local tauri_args=()
+  [[ "${FROGLIPS_SKIP_NATIVE:-}" == "1" ]] || tauri_args+=(--features native-mistralrs)
+  # No signing key → no updater archive (otherwise tauri build fails at signing).
+  [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || tauri_args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+  npm run tauri build -- ${tauri_args[@]+"${tauri_args[@]}"} -- --locked
+}
+
+# The updater only installs an archive whose signature names its version
+# (plugins.updater.requireSignedVersion), so check the trusted comment.
+require_signed_version() {
+  local sig="$1"
+  if [[ ! -s "$sig" ]]; then
+    echo "⚠ No updater signature at $sig (DMG/updater bundling did not finish) — this build cannot be published." >&2
+    return 0
   fi
+  if ! base64 --decode < "$sig" | grep '^trusted comment:' | tr '\t' '\n' | grep -qx "version:${VERSION}"; then
+    echo "✗ Updater signature $sig is not bound to version ${VERSION} — the updater would reject it." >&2
+    exit 1
+  fi
+  echo "✓ Updater signature carries version ${VERSION}"
 }
 
 # Stale-artifact guard (2026-12, v0.14.36): the fallback below accepts an .app
@@ -209,9 +283,10 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -d "$NOTARIZE_APP" ]]; then
       # env var holds a PATH, so clear both vars for this one call and pass
       # the path explicitly.
       env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
-        npx @tauri-apps/cli signer sign \
+        npx --no-install tauri signer sign \
         --private-key-path "$TAURI_SIGNING_PRIVATE_KEY" \
-        --password "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" "$REPAIR_TAR"
+        --password "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+        --app-version "$VERSION" "$REPAIR_TAR"
     fi
   fi
   # Hard gate: never ship a build Gatekeeper rejects. spctl's ONLINE assessment
@@ -231,6 +306,13 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -d "$NOTARIZE_APP" ]]; then
     exit 1
   fi
   echo "✓ Notarization verified (Notarized Developer ID, stapled)"
+fi
+
+# ── Updater signature gate ──────────────────────────────────────────────────
+if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  require_signed_version "src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig"
+else
+  echo "⚠ No updater signing key — this build has no updater archive and cannot be published." >&2
 fi
 
 # ── Smoke test ───────────────────────────────────────────────────────────

@@ -13,12 +13,13 @@ name: Release builds
 
 on:
   # Releases are cut LOCALLY via `scripts/release.sh` (build + Developer-ID sign
-  # + Apple notarize + `gh release` upload) — that is the supported path. This
-  # CI workflow needs the Apple Developer ID cert + notary credentials as repo
-  # secrets to produce a signed mac-arm64 artifact; those are NOT configured, so
-  # a tag-triggered run always failed ("missing signed mac-arm64 artifact") and
-  # emailed a red build on every release. It is therefore manual-only — run it
-  # from the Actions tab IF/when those signing secrets are ever added.
+  # + Apple notarize + `gh release` upload) — that is the supported path, and
+  # signing keys belong on the maintainer's machine, not in repository secrets.
+  # This workflow is manual-only. Its jobs run in the `release` environment;
+  # signing material for them belongs only in that environment's secrets,
+  # protected by a required reviewer and limited to v* tags, never in
+  # repository secrets. Without a signing key the build yields no signed
+  # archive and publish stops with "missing signed mac-arm64 artifact".
   workflow_dispatch: {}
 
 # Two simultaneous tag pushes (e.g. an accidental re-push, or a fast retag)
@@ -39,25 +40,24 @@ jobs:
     # compromised step in this job cannot push to the repo.
     permissions:
       contents: read
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           targets: aarch64-apple-darwin
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          key: aarch64-apple-darwin-native-mistralrs
+      # No build or npm cache in this job: it holds signing material, and a
+      # cache written by another run must not feed the signed build.
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: npm
 
       - name: npm ci
         run: npm ci
@@ -77,7 +77,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          npm run tauri build -- --features native-mistralrs --target aarch64-apple-darwin
+          npm run tauri build -- --features native-mistralrs --target aarch64-apple-darwin -- --locked
 
       # The bundler has a deterministic defect (observed on every notarized
       # build so far, 2026-06-09/10): it notarizes + staples the .app, then a
@@ -99,7 +99,11 @@ jobs:
           BASE="src-tauri/target/aarch64-apple-darwin/release/bundle"
           [ -d "$BASE" ] || BASE="src-tauri/target/release/bundle"
           APP="$BASE/macos/Froglips.app"
-          VERSION="${GITHUB_REF##*/v}"
+          VERSION=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF##*/v}" != "$VERSION" ]]; then
+            echo "::error::tag ${GITHUB_REF##*/} does not match package.json version $VERSION"
+            exit 1
+          fi
 
           sig_ok=1
           codesign -dvv "$APP" 2>&1 | grep -q "Authority=Developer ID Application" || sig_ok=0
@@ -128,8 +132,15 @@ jobs:
             rm -f "$TARBALL" "$TARBALL.sig"
             tar -czf "$TARBALL" -C "$BASE/macos" Froglips.app
             # Signer CLI: env var carries key CONTENT; do not mix with
-            # --private-key-path (see scripts/release.sh).
-            npx @tauri-apps/cli signer sign "$TARBALL"
+            # --private-key-path (see scripts/release.sh). --app-version binds
+            # the version into the signed trusted comment.
+            npx --no-install tauri signer sign --app-version "$VERSION" "$TARBALL"
+          fi
+          # The updater refuses a signature that does not name this version.
+          SIG="$BASE/macos/Froglips.app.tar.gz.sig"
+          if ! base64 --decode < "$SIG" | grep '^trusted comment:' | tr '\t' '\n' | grep -qx "version:${VERSION}"; then
+            echo "::error::updater signature is not bound to version ${VERSION}"
+            exit 1
           fi
           spctl -a -vv "$APP" 2>&1 | grep -q "Notarized Developer ID" || {
             echo "::error::Gatekeeper does not accept the build as Notarized Developer ID"
@@ -154,7 +165,7 @@ jobs:
           ls -la "$DEST"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: froglips-aarch64-apple-darwin
           path: dist-artifacts/
@@ -165,13 +176,16 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: all-artifacts
 
@@ -230,12 +244,13 @@ jobs:
           find_one() {
             find release-assets -maxdepth 1 -type f -name "$1" | head -n1
           }
-          MAC_ARM=$(find_one '*aarch64*.app.tar.gz')
-          MAC_ARM_SIG=$(find_one '*aarch64*.app.tar.gz.sig')
+          # The bundler names the updater archive Froglips.app.tar.gz.
+          MAC_ARM=$(find_one '*.app.tar.gz')
+          MAC_ARM_SIG=$(find_one '*.app.tar.gz.sig')
 
           # Fail loudly instead of publishing a manifest with an empty
-          # `platforms` map. A missing signature here almost always means the
-          # build job ran without TAURI_SIGNING_PRIVATE_KEY — shipping the
+          # `platforms` map. A missing signature here means the build job ran
+          # without the release environment's signing key — shipping the
           # resulting latest.json would silently break the in-app updater for
           # everyone on the previous version.
           if [ -z "$MAC_ARM" ] || [ ! -s "$MAC_ARM" ] || [ -z "$MAC_ARM_SIG" ] || [ ! -s "$MAC_ARM_SIG" ]; then
@@ -293,10 +308,11 @@ jobs:
           cat SHA256SUMS
 
       # Sign the integrity manifest with the same minisign key Tauri uses for
-      # updater signatures. Without this, an attacker with repo-write access
-      # could swap a DMG and rewrite SHA256SUMS undetected — the hash file is
-      # only as trustworthy as its source. The .minisig file ships alongside
-      # SHA256SUMS so downloaders can verify with the published pubkey.
+      # updater signatures, so a swapped DMG with a rewritten SHA256SUMS is
+      # detected. That holds only while the key is out of reach of repository
+      # writers (protected environment, never a plain repository secret). The
+      # .minisig file ships alongside SHA256SUMS so downloaders can verify
+      # with the published pubkey.
       #
       # minisign reads the secret key from a file, not stdin, so we write it
       # to a tempfile under $RUNNER_TEMP, sign, then shred+delete. The key

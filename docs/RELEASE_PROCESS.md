@@ -46,20 +46,29 @@ roster.
 
 ## Build
 
+Commit first, then build, then tag. The script refuses to build from a
+working tree with uncommitted or untracked changes, so the shipped bundle is
+exactly the commit you tag.
+
 ```bash
+git add -A && git commit -m "v${VERSION}: <summary>"
 npm run release
 ```
 
 This script (`scripts/release.sh`):
 
-1. Kills any running `Froglips.app` (so DMG bundling can mount cleanly)
-2. Exports `TAURI_SIGNING_PRIVATE_KEY=~/.tauri/froglips.key` if present
-3. Runs `npm run tauri build -- --features native-mistralrs` (set `FROGLIPS_SKIP_NATIVE=1` to build a lean ~14 MB binary without mistralrs / candle / Metal kernels — useful for fast iteration when you only need Ollama / MLX). The umbrella `native-inference` flag was retired in Phase 2 — use `native-mistralrs` directly.
-4. **Smoke-tests the built app before installing** — launches the bundle and confirms it starts cleanly, so a broken build never replaces a working install. (The probe reads `CFBundleExecutable` from the bundle `Info.plist`; the executable inside the bundle is the Cargo bin name `local-llm-app`, not `Froglips`.)
-5. Replaces `/Applications/Froglips.app`
-6. Strips Gatekeeper quarantine
-7. Ad-hoc codesigns (`codesign --sign - --deep --force`)
-8. Refreshes the `~/Desktop/Froglips` alias
+1. Checks the three version files agree
+2. **Refuses a dirty working tree**, and refuses to build if tag `v<version>` already exists on a different commit. Set `FROGLIPS_RELEASE_COMMIT=<sha>` to also require HEAD to be that commit. `FROGLIPS_LOCAL_BUILD=1 npm run release` builds uncommitted work for a local install only: it skips the updater signature and notarization, so the result cannot be published.
+3. Reinstalls frontend dependencies from `package-lock.json` (`npm ci`)
+4. Fails on `cargo fmt --check`, on a `cargo audit` vulnerability (a missing `cargo-audit` is fatal too), and on `npm audit --omit=dev --audit-level=high`. These need network access to the advisory databases; an unreachable database also stops the release.
+5. Kills any running `Froglips.app` (so DMG bundling can mount cleanly)
+6. Exports `TAURI_SIGNING_PRIVATE_KEY=~/.tauri/froglips.key` if present
+7. Runs `npm run tauri build -- --features native-mistralrs -- --locked`, so cargo builds exactly the committed `Cargo.lock` (set `FROGLIPS_SKIP_NATIVE=1` to build a lean ~14 MB binary without mistralrs / candle / Metal kernels — useful for fast iteration when you only need Ollama / MLX). The umbrella `native-inference` flag was retired in Phase 2 — use `native-mistralrs` directly.
+8. **Checks the updater signature names this version.** `Froglips.app.tar.gz.sig` must carry `version:<version>` in its signed trusted comment (`tauri build` adds it; the notarization repair path re-signs with `--app-version`). The updater refuses archives whose signature lacks it, so the release stops here instead of shipping an archive no client will install.
+9. **Smoke-tests the built app before installing** — launches the bundle and confirms it starts cleanly, so a broken build never replaces a working install. (The probe reads `CFBundleExecutable` from the bundle `Info.plist`; the executable inside the bundle is the Cargo bin name `local-llm-app`, not `Froglips`.)
+10. Replaces `/Applications/Froglips.app`
+11. For a build without a Developer ID: strips Gatekeeper quarantine and ad-hoc codesigns (`codesign --sign - --deep --force`)
+12. Refreshes the `~/Desktop/Froglips` alias
 
 Build artifacts land in:
 
@@ -74,7 +83,7 @@ src-tauri/target/release/bundle/dmg/
 
 ## Publish to GitHub
 
-After a successful build:
+After a successful build of the committed tree:
 
 ```bash
 VERSION=$(node -p "require('./package.json').version")
@@ -95,9 +104,8 @@ cat > /tmp/latest.json <<EOF
 }
 EOF
 
-# 2. Commit + tag
-git add -A
-git commit -m "v${VERSION}: <summary>"
+# 2. Tag the commit that was built (committed before `npm run release`)
+git status --porcelain   # must print nothing
 git tag -a v${VERSION} -m "v${VERSION} — <summary>"
 git push origin main v${VERSION}
 
@@ -182,9 +190,31 @@ out an old version — which is why it is intentionally **not** wired up for a
 sole-maintainer cadence. Until that mirror exists, do not add a second
 endpoint to `tauri.conf.json`.
 
-### Downgrade prevention (known limitation)
+### Downgrade prevention
 
-The Tauri updater compares `latest.json`'s `version` to the running binary's `tauri.conf.json` version with a semver-greater check, so the in-app **Agent settings → Check now** flow will refuse to install an older version. **The same protection does not exist for a manual install:** a user who downloads an older DMG from a prior release page and replaces `/Applications/Froglips.app` will end up on the older binary regardless of the auto-updater. If a release ever needs to be redacted (e.g. a security regression), the only authoritative remediation is to **delete the affected release** on GitHub — `latest.json` updates automatically because we publish a fresh one with every release, but the older DMG asset will stay reachable until the release itself is removed.
+`latest.json` itself is not signed; the minisign signature covers only the
+archive. The updater's semver-greater check compares the running version with
+the `version` that `latest.json` announces, so on its own it cannot stop a
+crafted manifest from pairing a high version number with the genuine archive
+and signature of an older release.
+
+Two things close that:
+
+1. Every updater signature records the version in its signed trusted comment
+   (`version:<version>`). `tauri build` adds it, the repair path signs with
+   `--app-version`, and `scripts/release.sh` / `release.yml` stop if it is
+   missing. When a signature carries a version, the updater rejects any
+   manifest whose `version` differs from it.
+2. `tauri.conf.json` sets `plugins.updater.requireSignedVersion: true`, so the
+   updater also rejects signatures that carry no version at all — which is
+   every release signed before this change.
+
+Limits: protection starts only once a user runs a build with the flag on.
+Older clients still accept an old unversioned signature paired with a higher
+announced version. Every future release must be signed with its version, or
+clients with the flag will refuse it (the release script enforces this).
+
+**The updater cannot protect a manual install:** a user who downloads an older DMG from a prior release page and replaces `/Applications/Froglips.app` will end up on the older binary regardless of the auto-updater. If a release ever needs to be redacted (e.g. a security regression), the only authoritative remediation is to **delete the affected release** on GitHub — `latest.json` updates automatically because we publish a fresh one with every release, but the older DMG asset will stay reachable until the release itself is removed.
 
 This is documented behaviour, not a bug. The minisign signature on every DMG protects against a *tampered* binary; it cannot retroactively expire a *legitimate older* binary.
 
@@ -264,8 +294,11 @@ verify and auto-update onto the new key:
    ```
 2. **Two consecutive releases** are signed with **both** keys:
    - Build once normally (signed with the old key, as today).
-   - Re-run `minisign -S -s ~/.tauri/froglips-NEW.key -m <each .tar.gz>` and
-     `... -m SHA256SUMS` to produce `*.sig.new` / `SHA256SUMS.minisig.new`.
+   - Sign each `.tar.gz` again with the new key using
+     `npx tauri signer sign --private-key-path ~/.tauri/froglips-NEW.key --app-version <version> <file>`
+     (the updater requires the version in the signature), rename the output
+     to `*.sig.new`, and run `minisign -S -s ~/.tauri/froglips-NEW.key -m SHA256SUMS`
+     for `SHA256SUMS.minisig.new`.
    - Upload both `*.sig` (old) and `*.sig.new` (new) to the release.
    - `latest.json` still references the **old** signature so existing
      installs can update; new installs (which ship the new pubkey in their
@@ -311,9 +344,19 @@ copy reports a Notarized Developer ID before swapping it into `/Applications`.
 With no signing identity present the build falls back to an ad-hoc signature for
 local-only use (Gatekeeper will warn — fine for a dev machine, not for release).
 
-CI does **not** notarize (no secrets on the runner); notarization happens on the
-maintainer's machine during `npm run release`. The minisign updater signature
-independently carries integrity for in-place updates.
+Notarization and updater signing happen on the maintainer's machine during
+`npm run release`. The minisign updater signature independently carries
+integrity for in-place updates.
+
+### CI secrets
+
+The updater key and the Apple credentials must **not** be stored as repository
+secrets: anyone who can push a workflow file could read them, which defeats the
+point of signing. `.github/workflows/release.yml` is manual-only and runs its
+jobs in the `release` environment. If CI signing is ever wanted, put the
+secrets in that environment only, with a required reviewer and a deployment
+rule limited to `v*` tags. The workflow pins every action to a full commit SHA
+and uses no build cache in the job that holds signing material.
 
 ## Troubleshooting builds
 
@@ -338,6 +381,13 @@ release build, ad-hoc when no signing identity is configured).
 - Confirm the version in `latest.json` is *higher* than the running app's version.
 - Confirm the `url` field points to a working asset (paste in browser).
 
+### Updater rejects a release that verifies
+
+If the signature checks out with `minisign -V` but clients refuse the update,
+the archive was signed without its version. Re-sign it with
+`npx tauri signer sign --app-version <version> …` and re-upload the `.sig`
+and `latest.json`.
+
 ### "Tampered" / "signature failure" from updater
 
 Mismatch between the private key used at build time and the public key in `tauri.conf.json`. Most likely scenario: someone rebuilt without `TAURI_SIGNING_PRIVATE_KEY` set, producing an unsigned tarball that the app rejects. The release script handles this automatically; check that `~/.tauri/froglips.key` exists.
@@ -348,8 +398,9 @@ Mismatch between the private key used at build time and the public key in `tauri
 - [ ] `CHANGELOG` entry added (if you maintain one)
 - [ ] User-facing changes documented in `docs/USER_GUIDE.md`
 - [ ] Engineering changes documented in `docs/ARCHITECTURE.md` or `docs/AGENT_LAYER.md`
-- [ ] `npm run release` completes cleanly
+- [ ] Everything committed (`git status --porcelain` prints nothing)
+- [ ] `npm run release` completes cleanly (including "Updater signature carries version")
 - [ ] App launches and version shows correctly in `About Froglips`
-- [ ] Git tag pushed
+- [ ] Git tag created on the built commit and pushed
 - [ ] GitHub release created with all four assets
 - [ ] In-app "Check for updates" finds and installs the release from the previous version

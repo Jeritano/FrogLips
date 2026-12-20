@@ -25,7 +25,9 @@ jobs:
   version-sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Verify package.json / tauri.conf.json / Cargo.toml versions agree
         run: |
           set -euo pipefail
@@ -43,15 +45,17 @@ jobs:
   rust:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: clippy, rustfmt
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
 
@@ -76,16 +80,18 @@ jobs:
     # 'macos-14-arm64-us-default' is not supported" → job cancelled).
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
         with:
           components: clippy
           targets: aarch64-apple-darwin
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
           key: native-mistralrs
@@ -125,28 +131,32 @@ jobs:
   #     and `npm audit` lived under required jobs with `continue-on-error`,
   #     which made the "4 of 4 required status checks" gate a paper tiger
   #     — supply-chain findings shipped green.
-  # (b) findings still run on every PR and publish to the run summary,
-  #     so reviewers see them even though the job is not branch-protected.
-  # Promote any of these to required by removing from this job and putting
-  # back under `rust-native` / `frontend` without `continue-on-error`.
+  # (b) findings still run on every PR and publish to the run summary.
+  # The production checks below fail this job. Branch protection decides
+  # whether a failed job blocks a merge: until `supply-chain-advisory` is
+  # added as a required status check on main, a red job is a signal, not a
+  # gate. The release script runs cargo audit and the production npm audit
+  # locally and stops on them.
   supply-chain-advisory:
     # macos-14 image retired by GitHub (2026-12: "configuration
     # 'macos-14-arm64-us-default' is not supported" → job cancelled).
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
           key: supply-chain
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -162,11 +172,9 @@ jobs:
       # mistralrs-core / candle-core / indexmap / either / serde_yaml, none
       # of which the lean no-default-features build sees) is what actually
       # protects releases.
-      # Audit A16: BLOCKING (was continue-on-error). A production-dependency
-      # advisory must FAIL this job — the reqwest "blocking"-feature drift +
-      # esbuild advisories shipped green while these were non-blocking. Mark
-      # `supply-chain-advisory` as a REQUIRED status check in branch protection
-      # so a prod-dep finding actually blocks merge.
+      # Audit A16: a production-dependency advisory FAILS this job (was
+      # continue-on-error). It blocks a merge only once this job is a
+      # required status check in branch protection.
       - name: cargo audit (production)
         working-directory: src-tauri
         run: cargo audit
@@ -176,14 +184,13 @@ jobs:
 
       - name: cargo deny check (bans + licenses + sources)
         working-directory: src-tauri
-        continue-on-error: true
         run: cargo deny check
 
       # Production deps only — bare `--omit=dev` masks devtime supply chain
       # risk (vite plugins, vitest). This step covers prod; the next covers
       # the full tree.
-      # A16: BLOCKING for PRODUCTION deps (--omit=dev excludes the vite/esbuild
-      # dev-only advisories, so those don't block here).
+      # A16: fails the job for PRODUCTION deps (--omit=dev excludes the
+      # vite/esbuild dev-only advisories, so those don't fail it here).
       - name: npm audit (production, high+)
         run: npm audit --omit=dev --audit-level=high
 
@@ -198,10 +205,12 @@ jobs:
     # browsers on ("does not support chromium on ubuntu26.04-x64").
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -283,7 +292,7 @@ jobs:
 
       - name: Upload Playwright artifacts on failure
         if: failure() && hashFiles('playwright.config.ts') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-failures
           path: |

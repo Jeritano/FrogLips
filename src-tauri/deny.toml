@@ -8,9 +8,7 @@
 #                 so a typo'd Cargo.toml can't silently grab from the
 #                 wrong place
 #
-# Wired up in .github/workflows/ci.yml. Soft-gate (continue-on-error) at
-# first so we can baseline the current dep tree before promoting to
-# blocking.
+# Wired up in .github/workflows/ci.yml as a blocking step.
 
 [advisories]
 db-path = "~/.cargo/advisory-db"
@@ -48,6 +46,8 @@ allow = [
   "0BSD",
   "CC0-1.0",
   "MPL-2.0",
+  # Mozilla CA root data in webpki-roots / webpki-root-certs (via rustls).
+  "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 
@@ -64,8 +64,8 @@ skip = []
 skip-tree = []
 
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Allowed git sources — list known direct git deps if any (none today).
 allow-git = []
