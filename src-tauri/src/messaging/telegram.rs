@@ -1,40 +1,39 @@
 //! Telegram connector — Bot API long-poll (getUpdates), no public endpoint.
+//!
+//! The bot token is part of every request URL, so every error goes through
+//! `net_err` (URL dropped) and the status scrubber before it is shown.
 
-use super::{accept, chunk, emit, set_error, GwCtx};
-use once_cell::sync::Lazy;
+use super::{accept, chunk, emit, mentions_handle, net_err, room_allowed, set_error, GwCtx};
 use serde_json::Value;
 
 const MAX_CHARS: usize = 3800;
 
-/// Shared HTTP client, built once and reused across all calls.
-static CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(40))
-        .build()
-        .expect("telegram reqwest client build")
-});
+/// Identity of the bot behind a token.
+struct Me {
+    username: String,
+}
 
-pub async fn validate(token: &str) -> Result<String, String> {
+async fn get_me(token: &str) -> Result<Me, String> {
     if token.trim().is_empty() {
         return Err("no token stored".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = super::transport::http_client(15)?;
     let v: Value = client
         .get(format!("https://api.telegram.org/bot{token}/getMe"))
         .send()
         .await
-        .map_err(|e| format!("getMe failed: {e}"))?
+        .map_err(|e| net_err("getMe failed", e))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| net_err("getMe decode failed", e))?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-        Ok(v.pointer("/result/username")
-            .and_then(|s| s.as_str())
-            .unwrap_or("bot")
-            .to_string())
+        Ok(Me {
+            username: v
+                .pointer("/result/username")
+                .and_then(|s| s.as_str())
+                .unwrap_or("bot")
+                .to_string(),
+        })
     } else {
         Err(v
             .get("description")
@@ -44,11 +43,69 @@ pub async fn validate(token: &str) -> Result<String, String> {
     }
 }
 
-pub async fn run(ctx: GwCtx) {
-    if let Ok(name) = validate(&ctx.token).await {
-        super::set_username("telegram", Some(name));
+pub async fn validate(token: &str) -> Result<String, String> {
+    get_me(token).await.map(|m| m.username)
+}
+
+/// What to do with one `message` update.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Incoming {
+    pub chat: String,
+    pub sender: String,
+    pub name: String,
+    pub text: String,
+    pub is_direct: bool,
+    pub mentions_bot: bool,
+}
+
+/// Read a message update, skipping bot, channel and inline-bot posts.
+pub(crate) fn read_message(msg: &Value, bot_username: Option<&str>) -> Option<Incoming> {
+    let text = msg.get("text").and_then(|s| s.as_str())?;
+    if msg.pointer("/from/is_bot").and_then(Value::as_bool) == Some(true)
+        || msg.get("sender_chat").is_some()
+        || msg.get("via_bot").is_some()
+    {
+        return None;
     }
-    let client = &*CLIENT;
+    let sender = msg
+        .pointer("/from/id")
+        .and_then(|n| n.as_i64())?
+        .to_string();
+    let chat = msg
+        .pointer("/chat/id")
+        .and_then(|n| n.as_i64())?
+        .to_string();
+    let is_direct = msg.pointer("/chat/type").and_then(|s| s.as_str()) == Some("private");
+    let mentions_bot = bot_username.is_some_and(|u| mentions_handle(text, u));
+    let name = msg
+        .pointer("/from/first_name")
+        .and_then(|s| s.as_str())
+        .or_else(|| msg.pointer("/from/username").and_then(|s| s.as_str()))
+        .unwrap_or("user")
+        .to_string();
+    Some(Incoming {
+        chat,
+        sender,
+        name,
+        text: text.to_string(),
+        is_direct,
+        mentions_bot,
+    })
+}
+
+pub async fn run(ctx: GwCtx) {
+    let me = get_me(&ctx.token).await.ok();
+    if let Some(m) = &me {
+        super::set_username("telegram", Some(m.username.clone()));
+    }
+    let bot_username = me.map(|m| m.username);
+    let client = match super::transport::http_client(40) {
+        Ok(c) => c,
+        Err(e) => {
+            set_error("telegram", Some(e));
+            return;
+        }
+    };
     let token = ctx.token.clone();
     let mut backoff = super::Backoff::new();
     let mut offset: i64 = super::load_cursor("telegram")
@@ -62,13 +119,13 @@ pub async fn run(ctx: GwCtx) {
             Ok(r) => match r.json().await {
                 Ok(v) => v,
                 Err(e) => {
-                    set_error("telegram", Some(format!("decode error: {e}")));
+                    set_error("telegram", Some(net_err("decode error", e)));
                     backoff.sleep().await;
                     continue;
                 }
             },
             Err(e) => {
-                set_error("telegram", Some(format!("poll error: {e}")));
+                set_error("telegram", Some(net_err("poll error", e)));
                 backoff.sleep().await;
                 continue;
             }
@@ -99,28 +156,16 @@ pub async fn run(ctx: GwCtx) {
             let Some(msg) = upd.get("message") else {
                 continue;
             };
-            let Some(text) = msg.get("text").and_then(|s| s.as_str()) else {
+            let Some(m) = read_message(msg, bot_username.as_deref()) else {
                 continue;
             };
-            let sender = msg
-                .pointer("/from/id")
-                .and_then(|n| n.as_i64())
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            let chat = msg
-                .pointer("/chat/id")
-                .and_then(|n| n.as_i64())
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            if !accept(&ctx, &sender) {
+            if !room_allowed(&ctx, m.is_direct, m.mentions_bot) {
                 continue;
             }
-            let name = msg
-                .pointer("/from/first_name")
-                .and_then(|s| s.as_str())
-                .or_else(|| msg.pointer("/from/username").and_then(|s| s.as_str()))
-                .unwrap_or("user");
-            emit(&ctx, &chat, &sender, name, text);
+            if !accept(&ctx, &m.sender) {
+                continue;
+            }
+            emit(&ctx, &m.chat, &m.sender, &m.name, &m.text);
         }
         if offset != offset_before {
             super::save_cursor("telegram", &offset.to_string());
@@ -128,24 +173,87 @@ pub async fn run(ctx: GwCtx) {
     }
 }
 
+/// sendMessage body with link previews switched off.
+pub(crate) fn send_payload(chat_id: i64, part: &str) -> Value {
+    serde_json::json!({
+        "chat_id": chat_id,
+        "text": part,
+        "link_preview_options": { "is_disabled": true },
+    })
+}
+
 pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Result<(), String> {
     let chat_id: i64 = target.parse().map_err(|_| "bad chat id".to_string())?;
-    let client = &*CLIENT;
+    let client = super::transport::http_client(40)?;
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
     for part in chunk(text, MAX_CHARS) {
         let resp = client
             .post(&url)
-            .json(&serde_json::json!({ "chat_id": chat_id, "text": part }))
+            .json(&send_payload(chat_id, &part))
             .send()
             .await
-            .map_err(|e| format!("sendMessage failed: {e}"))?;
+            .map_err(|e| net_err("sendMessage failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            return Err(format!(
-                "sendMessage {code}: {}",
-                resp.text().await.unwrap_or_default()
-            ));
+            let body: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect();
+            return Err(format!("sendMessage {code}: {body}"));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn payload_disables_link_previews() {
+        let p = send_payload(42, "hi");
+        assert_eq!(
+            p.pointer("/link_preview_options/is_disabled"),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn private_chat_is_direct_and_groups_need_a_mention() {
+        let dm = json!({ "text": "hello", "from": { "id": 7, "first_name": "A" }, "chat": { "id": 7, "type": "private" } });
+        let m = read_message(&dm, Some("frogbot")).unwrap();
+        assert!(m.is_direct);
+        let grp = json!({ "text": "hello all", "from": { "id": 7 }, "chat": { "id": -100, "type": "supergroup" } });
+        let g = read_message(&grp, Some("frogbot")).unwrap();
+        assert!(!g.is_direct && !g.mentions_bot);
+        let grp2 = json!({ "text": "@frogbot hi", "from": { "id": 7 }, "chat": { "id": -100, "type": "group" } });
+        assert!(read_message(&grp2, Some("frogbot")).unwrap().mentions_bot);
+        // Unknown bot name: a mention can't be confirmed.
+        assert!(!read_message(&grp2, None).unwrap().mentions_bot);
+    }
+
+    #[test]
+    fn bot_channel_and_inline_posts_are_ignored() {
+        let bot = json!({ "text": "x", "from": { "id": 1, "is_bot": true }, "chat": { "id": 1, "type": "private" } });
+        assert!(read_message(&bot, None).is_none());
+        let chan = json!({ "text": "x", "from": { "id": 1 }, "sender_chat": { "id": -5 }, "chat": { "id": -5, "type": "supergroup" } });
+        assert!(read_message(&chan, None).is_none());
+        let via = json!({ "text": "x", "from": { "id": 1 }, "via_bot": { "id": 9 }, "chat": { "id": 1, "type": "private" } });
+        assert!(read_message(&via, None).is_none());
+    }
+
+    #[test]
+    fn network_errors_never_carry_the_token() {
+        // reqwest appends "for url (...)"; the scrubber removes it, and the
+        // token shape is masked even if a URL slipped through elsewhere.
+        let s = super::super::scrub(
+            "sendMessage failed: error sending request for url (https://api.telegram.org/bot123456:AAEabcdefghijklmnop/sendMessage)",
+            &[],
+        );
+        assert!(!s.contains("AAEabcdefghijklmnop"), "{s}");
+    }
 }

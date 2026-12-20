@@ -177,6 +177,9 @@ pub struct MessagingConfig {
 pub struct TelegramChannel {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
+    /// Answer in group rooms too (only when the bot is mentioned). Off by
+    /// default: direct messages only.
+    pub allow_groups: bool,
 }
 
 /// Matrix: `homeserver` base URL (e.g. https://matrix.org); access token in
@@ -186,6 +189,9 @@ pub struct TelegramChannel {
 pub struct MatrixChannel {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
+    /// Answer in group rooms too (only when the bot is mentioned). Off by
+    /// default: direct messages only.
+    pub allow_groups: bool,
     pub homeserver: String,
     pub bot_user_id: String,
 }
@@ -196,6 +202,9 @@ pub struct MatrixChannel {
 pub struct DiscordChannel {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
+    /// Answer in group rooms too (only when the bot is mentioned). Off by
+    /// default: direct messages only.
+    pub allow_groups: bool,
 }
 
 /// Slack: Socket Mode needs two secrets — store as `app_token|bot_token` in the
@@ -205,6 +214,9 @@ pub struct DiscordChannel {
 pub struct SlackChannel {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
+    /// Answer in group rooms too (only when the bot is mentioned). Off by
+    /// default: direct messages only.
+    pub allow_groups: bool,
 }
 
 /// Mattermost: `server_url` (https://your.server); bot token in Keychain.
@@ -213,11 +225,14 @@ pub struct SlackChannel {
 pub struct MattermostChannel {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
+    /// Answer in group rooms too (only when the bot is mentioned). Off by
+    /// default: direct messages only.
+    pub allow_groups: bool,
     pub server_url: String,
 }
 
 /// Email: IMAP receive + SMTP send. Password in Keychain. Allowlist = sender
-/// addresses.
+/// addresses, trusted only with a sender-authentication pass (`auth_serv_id`).
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct EmailChannel {
@@ -228,6 +243,11 @@ pub struct EmailChannel {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub username: String,
+    /// authserv-id(s) of the user's receiving mail server (e.g. mx.google.com).
+    /// Mail is accepted only when that server's Authentication-Results header
+    /// shows DMARC or aligned DKIM pass for the From domain. Empty = no mail
+    /// is accepted.
+    pub auth_serv_id: String,
 }
 
 /// DB/storage maintenance policy (WS4). All fields carry conservative
