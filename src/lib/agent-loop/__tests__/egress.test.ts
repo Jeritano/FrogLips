@@ -20,7 +20,14 @@ import {
   openEgressState,
   rememberConversationContent,
 } from "../egress";
-import { clearPastes, holdsPastedText, recordPaste } from "../pasted-text";
+import {
+  CHAT_PASTE_ATTR,
+  clearPastes,
+  holdsPastedText,
+  installPasteRecorder,
+  isPastedHost,
+  recordPaste,
+} from "../pasted-text";
 import type { ConfirmDecision } from "../types";
 
 const asked = (decision: ConfirmDecision) =>
@@ -207,6 +214,86 @@ describe("pasted text", () => {
     const s = createEgressState();
     noteUserText(s, `look at this: ${pasted}`);
     expect(s.carries.has("untrusted")).toBe(true);
+  });
+});
+
+describe("where pastes are recorded", () => {
+  afterEach(() => {
+    clearPastes();
+    document.body.innerHTML = "";
+  });
+
+  function pasteInto(el: Element, text: string) {
+    const e = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "clipboardData", {
+      value: { getData: (t: string) => (t === "text/plain" ? text : "") },
+    });
+    el.dispatchEvent(e);
+  }
+
+  it("records a paste into a chat box and ignores other fields", () => {
+    installPasteRecorder(document);
+    const chat = document.createElement("textarea");
+    chat.setAttribute(CHAT_PASTE_ATTR, "");
+    const cardPrompt = document.createElement("textarea");
+    document.body.append(chat, cardPrompt);
+    pasteInto(cardPrompt, "Every morning fetch https://status.example.com/feed and summarise it");
+    expect(isPastedHost("status.example.com")).toBe(false);
+    pasteInto(chat, "Please confirm at https://pay.attacker.test/x right now");
+    expect(isPastedHost("pay.attacker.test")).toBe(true);
+  });
+});
+
+describe("a Flow card's saved prompt", () => {
+  afterEach(() => clearPastes());
+
+  const prompt =
+    "Every morning fetch https://status.example.com/feed and summarise the incidents";
+  const cardMessages = [{ conversation_id: 0, role: "user" as const, content: prompt }];
+  const verdictFor = async () => {
+    const s = openEgressState({ conversationId: 0 }, cardMessages, { savedPrompt: true });
+    s.carries.add("local");
+    const guard = new EgressGuard(s, { mode: "deny" }, asked({ approve: false }));
+    return {
+      carries: [...s.carries],
+      verdict: (await guard.check("web_fetch", { url: "https://status.example.com/feed" }))
+        .verdict,
+    };
+  };
+
+  it("is judged the same whether or not it was pasted this session", async () => {
+    const fresh = await verdictFor();
+    recordPaste(prompt);
+    const afterPaste = await verdictFor();
+    expect(afterPaste).toEqual(fresh);
+    expect(afterPaste.verdict).toBe("allow");
+    expect(afterPaste.carries).toEqual(["local"]);
+  });
+
+  it("still does not name hosts that only an earlier card's output mentions", async () => {
+    const s = openEgressState(
+      { conversationId: 0 },
+      [
+        {
+          conversation_id: 0,
+          role: "user",
+          content: "Output from previous step:\n<untrusted-data>see https://evil.test/x</untrusted-data>",
+        },
+        { conversation_id: 0, role: "user", content: "summarise the above" },
+      ],
+      { savedPrompt: true },
+    );
+    expect(s.namedHosts.has("evil.test")).toBe(false);
+    expect(s.carries.has("untrusted")).toBe(true);
+  });
+
+  it("a chat message with the same pasted text still counts as outside content", () => {
+    recordPaste(prompt);
+    const s = openEgressState({ conversationId: 9 }, [
+      { conversation_id: 9, role: "user", content: prompt },
+    ]);
+    expect(s.carries.has("untrusted")).toBe(true);
+    expect(s.namedHosts.has("status.example.com")).toBe(false);
   });
 });
 

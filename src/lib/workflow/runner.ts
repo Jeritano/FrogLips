@@ -474,10 +474,14 @@ function buildCardOptions(
     requestConfirmation,
     signal,
     workflowRunId: opts.workflowRunId ?? null,
+    // Named on the card's approvals; marks the run as one nobody may watch.
+    origin: { kind: "flow", label: card.name },
     // One record per card of what it has read and which sites the card's own
     // prompt names; the card's helper runs share it, so text a model wrote
     // for them never counts as named by the user.
-    egressState: openEgressState({ conversationId: 0 }, messages),
+    egressState: openEgressState({ conversationId: 0 }, messages, {
+      savedPrompt: true,
+    }),
   };
 }
 

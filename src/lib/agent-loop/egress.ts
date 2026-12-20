@@ -86,8 +86,9 @@ function userWrittenText(text: string): string {
  * Hosts the user wrote in `text`, either in a link or on their own. Hosts that
  * appeared inside text pasted this session do not count.
  */
-export function hostsNamedIn(text: string): string[] {
-  return hostsIn(userWrittenText(text)).filter((h) => !isPastedHost(h));
+export function hostsNamedIn(text: string, savedPrompt = false): string[] {
+  const hosts = hostsIn(userWrittenText(text));
+  return savedPrompt ? hosts : hosts.filter((h) => !isPastedHost(h));
 }
 
 /* ── State ── */
@@ -97,10 +98,15 @@ export function createEgressState(): EgressState {
 }
 
 /** Record a message the user sent. Only this can name a host; pasted text in
- *  it counts as outside content. */
-export function noteUserText(state: EgressState, text: string): void {
-  for (const h of hostsNamedIn(text)) state.namedHosts.add(h);
-  if (holdsPastedText(text)) state.carries.add("untrusted");
+ *  it counts as outside content. A `savedPrompt` (a Flow card's own prompt,
+ *  reviewed when the card is armed) is judged the same in every app session. */
+export function noteUserText(
+  state: EgressState,
+  text: string,
+  savedPrompt = false,
+): void {
+  for (const h of hostsNamedIn(text, savedPrompt)) state.namedHosts.add(h);
+  if (!savedPrompt && holdsPastedText(text)) state.carries.add("untrusted");
 }
 
 export function noteContent(state: EgressState, origin: ContentOrigin): void {
@@ -142,10 +148,13 @@ function countAnswers(messages: readonly Message[]): number {
  * session has no record of. Hosts count as named when they are in the latest
  * user message or were named in an earlier run of this conversation this app
  * session; older history cannot show what was typed and what was pasted.
+ * With `savedPrompt`, the latest user message is a saved prompt and the paste
+ * record does not apply to it.
  */
 export function openEgressState(
   opts: Pick<AgentRunOptions, "egressState" | "conversationId">,
   messages: readonly Message[],
+  { savedPrompt = false }: { savedPrompt?: boolean } = {},
 ): EgressState {
   const state = opts.egressState ?? createEgressState();
   const fresh = !opts.egressState;
@@ -174,10 +183,10 @@ export function openEgressState(
     if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
       state.carries.add("answer");
     }
-    if (m.role === "user" && holdsPastedText(text)) {
+    if (m.role === "user" && !savedPrompt && holdsPastedText(text)) {
       state.carries.add("untrusted");
     }
-    if (fresh && i === latestUser) noteUserText(state, text);
+    if (fresh && i === latestUser) noteUserText(state, text, savedPrompt);
   });
   if (known) for (const h of known.namedHosts) state.namedHosts.add(h);
   const answers = countAnswers(messages);

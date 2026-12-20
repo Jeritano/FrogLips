@@ -42,7 +42,7 @@ import {
 import {
   checkToolPermission,
   isToolPermitted,
-  isUnattendedOrigin,
+  isUnattendedRun,
   loadSavedSwitches,
   narrowPermissions,
   resolvePermissions,
@@ -233,7 +233,8 @@ const CLAUDE_SKILLS_STUB_HEADER =
  *
  * Layout produced (top → bottom):
  *   [0] main system prompt   (already unshifted by caller)
- *   [1] stub catalog        (when non-pinned enabled skills exist)
+ *   [1] stub catalog        (when non-pinned enabled skills exist and the
+ *                            run may call load_claude_skill)
  *   [2..] pinned-body system messages, one per pinned skill, in enabled-
  *         list order
  *   [next] pre-existing user/assistant history
@@ -256,6 +257,7 @@ const SKILL_DESCRIPTION_MAX = 300;
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
+  { catalog }: { catalog: boolean },
 ): Promise<boolean> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
@@ -273,7 +275,8 @@ async function injectClaudeSkillsContext(
   if (!enabled || enabled.length === 0) return false;
 
   const pinned = enabled.filter((s) => s.pinned);
-  const nonPinned = enabled.filter((s) => !s.pinned);
+  // The list of other skills only helps a run that may load them.
+  const nonPinned = catalog ? enabled.filter((s) => !s.pinned) : [];
 
   // Insert position: directly after the main system prompt that the
   // caller just unshifted. Using `splice` instead of `unshift` keeps the
@@ -655,7 +658,7 @@ export async function runAgentLoop(
   // with declared tools narrows the permissions for the rest of the run. The
   // saved Skills & Tools switches apply whatever the caller passed.
   const savedSwitches = await loadSavedSwitches();
-  if (!savedSwitches && isUnattendedOrigin(opts.origin)) {
+  if (!savedSwitches && isUnattendedRun(opts)) {
     const notice =
       "[Not started: the tool switches in Skills & Tools could not be read, " +
       "so this run cannot tell which tools are turned off. Try again once " +
@@ -966,7 +969,11 @@ export async function runAgentLoop(
   // chat start logs a diag and the loop runs without skills.
   // Imported skill text was written by whoever made the skill: the run holds
   // outside content from its first request on.
-  if (await injectClaudeSkillsContext(msgs, opts.conversationId)) {
+  if (
+    await injectClaudeSkillsContext(msgs, opts.conversationId, {
+      catalog: isToolPermitted(permissions, "load_claude_skill"),
+    })
+  ) {
     noteContent(egressState, "untrusted");
   }
 

@@ -61,6 +61,7 @@ import { useChatSend } from "../hooks/useChatSend";
 import { useMessageActions } from "../hooks/useMessageActions";
 import type { RouteDecision } from "../lib/chat-router";
 import { RoutesSettings } from "./RoutesSettings";
+import { chatComposerProps } from "../lib/agent-loop/pasted-text";
 import { useEvent } from "../hooks/useEvent";
 
 // Side-by-side multi-model compare (W5B-COMPARE). Lazy-loaded so its selector +
@@ -1431,6 +1432,7 @@ export function ChatWindow({
         >
           <textarea
             className="ask-user-input"
+            {...chatComposerProps}
             value={editState.text}
             onChange={(e) =>
               setEditState((s) => (s ? { ...s, text: e.target.value } : s))

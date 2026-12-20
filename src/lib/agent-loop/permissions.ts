@@ -101,6 +101,21 @@ export function isUnattendedOrigin(origin: RunOrigin | undefined): boolean {
   return o?.kind === "flow" || o?.kind === "remote";
 }
 
+/**
+ * True when nobody may be watching the run: a Flow card or remote run, or a
+ * run whose origin does not say otherwise and that belongs to no chat
+ * (conversation 0) or to a recorded Flow run. Subagents count as their root.
+ */
+export function isUnattendedRun(
+  opts: { origin?: RunOrigin; conversationId: number; workflowRunId?: number | null },
+): boolean {
+  if (isUnattendedOrigin(opts.origin)) return true;
+  let root = opts.origin;
+  while (root?.parent) root = root.parent;
+  if (root && root.kind !== "subagent") return false;
+  return opts.conversationId === 0 || opts.workflowRunId != null;
+}
+
 /** Permissions for a call made outside any run: no lists, no desktop control. */
 export const DEFAULT_PERMISSIONS: ToolPermissions = resolvePermissions({});
 

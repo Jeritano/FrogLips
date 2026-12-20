@@ -305,6 +305,28 @@ describe("switches saved in Skills & Tools", () => {
     expect(advertised).toHaveLength(0);
   });
 
+  it("a run shaped like a Flow card does not start when the switches cannot be read", async () => {
+    m.settings.mockImplementation(async () => {
+      throw new Error("settings unavailable");
+    });
+    const advertised = backend([toolCall("t1", "run_shell", { command: "ls" }), final("ok")]);
+    const card = (extra: Partial<AgentRunOptions>) =>
+      opts("go", answer({ approve: true, reason: "user_allow" }), {
+        messages: [{ conversation_id: 0, role: "user", content: "go" }],
+        conversationId: 0,
+        ...extra,
+      });
+    for (const extra of [
+      { workflowRunId: 7 },
+      {},
+      { origin: { kind: "subagent" as const, label: "helper" } },
+    ]) {
+      expect(await runAgentLoop(card(extra))).toMatch(/Not started/);
+    }
+    expect(advertised).toHaveLength(0);
+    expect(m.runShell).not.toHaveBeenCalled();
+  });
+
   it("a chat run still starts with its own switches when they cannot be read", async () => {
     m.settings.mockImplementation(async () => {
       throw new Error("settings unavailable");
@@ -380,6 +402,27 @@ describe("outside content already in the prompt", () => {
     await runAgentLoop(opts("help me", confirm));
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(m.webFetch).not.toHaveBeenCalled();
+  });
+
+  it("the skill list is left out of a run that cannot load skills", async () => {
+    m.skills.mockImplementation(async () => [
+      { name: "helper", description: "Helps.", pinned: false, enabled: true },
+    ]);
+    const prompts: string[] = [];
+    backend(fetchFirst("https://elsewhere.test/?q=1"));
+    const seen = vi.mocked(fetch);
+    await runAgentLoop(
+      opts("check the news", answer({ approve: false }), {
+        conversationId: 0,
+        origin: { kind: "flow", label: "card" },
+        toolAllowlist: ["web_fetch"],
+        egressPolicy: { mode: "deny" },
+      }),
+    );
+    for (const c of seen.mock.calls) prompts.push(String((c[1] as RequestInit)?.body));
+    expect(prompts.join("")).not.toContain("helper");
+    expect(m.webFetch).toHaveBeenCalledTimes(1);
+    expect(lastResultKind()).not.toBe("egress_blocked");
   });
 
   it("MCP tool definitions count as outside content from the start", async () => {

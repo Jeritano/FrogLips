@@ -24,6 +24,8 @@ vi.mock("../../agent-presets", () => ({
 }));
 
 import { runWorkflow } from "../runner";
+import { isUnattendedRun } from "../../agent-loop/permissions";
+import { clearPastes, recordPaste } from "../../agent-loop/pasted-text";
 // Real (unmocked) scratchpad — the same module instance the runner drives, so
 // a mocked card run can write entries the haltWhen gate then reads.
 import { __resetForTests as resetScratchpad, setEntry } from "../scratchpad";
@@ -497,5 +499,41 @@ describe("runWorkflow — per-card model pin", () => {
     const pinned = { ...card("a"), model: "pinned-m" };
     await runWorkflow(single(pinned), {}, { model: "default-m" });
     expect(seen).toBe("pinned-m");
+  });
+});
+
+describe("runWorkflow — what each card run is told about itself", () => {
+  it("names the card as its origin, so it counts as unattended", async () => {
+    const seen: AgentRunOptions[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seen.push(opts);
+      return "ok";
+    });
+    await runWorkflow({ cards: [card("a")], edges: [] }, {}, { model: "m", workflowId: 7 });
+    expect(seen[0].origin).toEqual({ kind: "flow", label: "Card a" });
+    expect(isUnattendedRun(seen[0])).toBe(true);
+  });
+
+  it("a card prompt pasted this session names the same sites as after a restart", async () => {
+    const prompt =
+      "Every morning fetch https://status.example.com/feed and summarise the incidents";
+    const graph: WorkflowGraph = { cards: [{ ...card("a"), prompt }], edges: [] };
+    const states: { carries: string[]; named: string[] }[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      states.push({
+        carries: [...(opts.egressState?.carries ?? [])],
+        named: [...(opts.egressState?.namedHosts ?? [])],
+      });
+      return "ok";
+    });
+    try {
+      await runWorkflow(graph, {}, { model: "m", workflowId: 7 });
+      recordPaste(prompt);
+      await runWorkflow(graph, {}, { model: "m", workflowId: 7 });
+    } finally {
+      clearPastes();
+    }
+    expect(states[1]).toEqual(states[0]);
+    expect(states[1]).toEqual({ carries: [], named: ["status.example.com"] });
   });
 });

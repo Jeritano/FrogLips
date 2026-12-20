@@ -1,7 +1,8 @@
-/* Text pasted into this window during the app session, kept in memory only.
+/* Text pasted into a chat box during the app session, kept in memory only.
  * A host that appears inside pasted text does not count as named by the user,
  * and a message that holds pasted text counts as outside content. Pasting a
- * single link or host on its own is the same as typing it. */
+ * single link or host on its own is the same as typing it. Saved settings such
+ * as Flow card prompts are not chat messages and are not recorded. */
 
 import { hostsIn } from "./hosts";
 
@@ -71,7 +72,19 @@ export function holdsPastedText(text: string): boolean {
 
 const installed = new WeakSet<Document>();
 
-/** Listen for pastes anywhere in this window. Safe to call more than once. */
+/** Attribute that marks a box whose text is sent to the model as a chat message. */
+export const CHAT_PASTE_ATTR = "data-chat-composer";
+
+/** Props for a chat message box, so pastes into it are recorded. */
+export const chatComposerProps = { [CHAT_PASTE_ATTR]: "" } as const;
+
+/** True when a paste landed in a chat message box. */
+export function isChatComposerTarget(target: EventTarget | null): boolean {
+  const el = target as Element | null;
+  return !!el && typeof el.closest === "function" && !!el.closest(`[${CHAT_PASTE_ATTR}]`);
+}
+
+/** Listen for pastes into chat message boxes. Safe to call more than once. */
 export function installPasteRecorder(
   doc: Document | undefined = typeof document === "undefined" ? undefined : document,
 ): void {
@@ -80,8 +93,7 @@ export function installPasteRecorder(
   doc.addEventListener(
     "paste",
     (e) => {
-      const el = e.target as HTMLInputElement | null;
-      if (el && el.tagName === "INPUT" && el.type === "password") return;
+      if (!isChatComposerTarget(e.target)) return;
       const text = e.clipboardData?.getData("text/plain");
       if (text) recordPaste(text);
     },
