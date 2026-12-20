@@ -9,6 +9,15 @@ import {
   type CompareTarget,
 } from "../hooks/useCompare";
 import type { AllModels, Message, ServerStatus } from "../types";
+import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+
+/** Earlier chat turns Compare may include: typed and replied text only (no
+ *  tool results), so file contents an agent read are never sent along. */
+export function compareContext(history: Message[]): Message[] {
+  return history.filter(
+    (m) => m.role === "user" || m.role === "assistant" || m.role === "system",
+  );
+}
 
 /** Max models the user can line up side-by-side. Three columns is the practical
  *  ceiling on a laptop width and keeps a local compare from queueing too deep. */
@@ -58,6 +67,8 @@ export function CompareView({ status, history, params, onClose }: Props) {
   const customBackends = useSettingsField((s) => s?.custom_backends ?? []);
   const [picked, setPicked] = useState<string[]>([]);
   const [prompt, setPrompt] = useState("");
+  // Only the typed prompt is sent unless the user opts in to the conversation.
+  const [includeChat, setIncludeChat] = useState(false);
   const { columns, running, run, abort } = useCompare();
 
   useEffect(() => {
@@ -85,7 +96,8 @@ export function CompareView({ status, history, params, onClose }: Props) {
         value: `ollama:${m.id}`,
         backend: "ollama",
         model: m.id,
-        label: m.id,
+        label:
+          m.remote === true || isCloudModel("ollama", m.id) ? `☁ ${m.id}` : m.id,
       });
     for (const m of models.mlx)
       out.push({
@@ -99,7 +111,7 @@ export function CompareView({ status, history, params, onClose }: Props) {
         value: `__custom__:${b.id}`,
         backend: "custom",
         model: b.id,
-        label: `☁ ${b.name}`,
+        label: isCloudModel("custom", b.id) ? `☁ ${b.name}` : b.name,
       });
     // The active OpenRouter model has no local row; offer it explicitly.
     if (status?.backend === "openrouter" && status.model)
@@ -148,9 +160,21 @@ export function CompareView({ status, history, params, onClose }: Props) {
     targets.length >= MIN_TARGETS &&
     prompt.trim().length > 0;
 
+  const context = useMemo(() => compareContext(history), [history]);
+  const cloudProviders = useMemo(
+    () => [
+      ...new Set(
+        targets
+          .filter((t) => isCloudModel(t.backend, t.model))
+          .map((t) => cloudProviderLabel(t.backend, t.model)),
+      ),
+    ],
+    [targets],
+  );
+
   const onRun = () => {
     if (!canRun || !status) return;
-    void run(prompt, targets, history, params, status);
+    void run(prompt, targets, includeChat ? context : [], params, status);
   };
 
   return (
@@ -161,7 +185,8 @@ export function CompareView({ status, history, params, onClose }: Props) {
         </span>
         <span className="compare-sub">
           Run one prompt across {MIN_TARGETS}–{MAX_TARGETS} models side by side.
-          Nothing here is saved to your chat.
+          Only the prompt is sent unless you include this conversation. Nothing
+          here is saved to your chat.
         </span>
         <button
           type="button"
@@ -207,6 +232,25 @@ export function CompareView({ status, history, params, onClose }: Props) {
           })
         )}
       </div>
+
+      {context.length > 0 && (
+        <label className="compare-sub" data-testid="compare-include-chat">
+          <input
+            type="checkbox"
+            checked={includeChat}
+            disabled={running}
+            onChange={(e) => setIncludeChat(e.target.checked)}
+          />{" "}
+          Include this conversation ({context.length} earlier message
+          {context.length === 1 ? "" : "s"}, without tool results)
+          {includeChat && cloudProviders.length > 0 && (
+            <strong data-testid="compare-cloud-warning">
+              {" "}
+              · sent to {cloudProviders.join(", ")}
+            </strong>
+          )}
+        </label>
+      )}
 
       <div className="compare-composer">
         <textarea

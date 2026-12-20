@@ -728,6 +728,20 @@ function texPlaceholder(tex: string, display: boolean): string {
 // slowest stage of the pipeline) from re-typesetting them each chunk. FIFO
 // eviction bounds it, mirroring markdownCache.
 const KATEX_CACHE_MAX = 300;
+const MAX_TEX_CHARS = 10_000;
+const MAX_TEX_BRACE_DEPTH = 100;
+function maxBraceDepth(s: string): number {
+  let d = 0;
+  let max = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 123 /* { */) {
+      d++;
+      if (d > max) max = d;
+    } else if (c === 125 /* } */ && d > 0) d--;
+  }
+  return max;
+}
 const katexCache = new Map<string, string>();
 function renderTex(tex: string, display: boolean): string {
   const key = (display ? "D:" : "I:") + tex;
@@ -742,10 +756,24 @@ function renderTex(tex: string, display: boolean): string {
   }
   // Access `.renderToString` at call time (not a captured reference) so a test
   // spy on `katex.renderToString` still intercepts our calls.
-  const html = katexMod.renderToString(tex, {
-    displayMode: display,
-    throwOnError: false,
-  });
+  let html: string;
+  if (tex.length > MAX_TEX_CHARS || maxBraceDepth(tex) > MAX_TEX_BRACE_DEPTH) {
+    html = texPlaceholder(tex, display);
+  } else {
+    try {
+      html = katexMod.renderToString(tex, {
+        displayMode: display,
+        throwOnError: false,
+        // Bound sizes and macro expansion so one formula cannot draw huge
+        // boxes or expand without limit.
+        maxSize: 20,
+        maxExpand: 500,
+      });
+    } catch {
+      // Non-parse failures (e.g. stack exhaustion) fall back to raw TeX.
+      html = texPlaceholder(tex, display);
+    }
+  }
   if (katexCache.size >= KATEX_CACHE_MAX) {
     const firstKey = katexCache.keys().next().value;
     if (firstKey !== undefined) katexCache.delete(firstKey);
@@ -912,8 +940,53 @@ export function renderMathPlaceholders(
   }
 }
 
+/** Inputs past these limits render as escaped plain text instead of markdown. */
+export const MAX_MARKDOWN_CHARS = 200_000;
+const MAX_QUOTE_DEPTH = 50;
+const MAX_LIST_INDENT = 200;
+const MAX_EMPHASIS_MARKS = 4_000;
+
+/** True when the text is too large or too deeply nested to parse safely. */
+function tooComplexForMarkdown(md: string): boolean {
+  if (md.length > MAX_MARKDOWN_CHARS) return true;
+  let emphasis = 0;
+  for (const line of md.split("\n")) {
+    let quotes = 0;
+    let i = 0;
+    while (i < line.length && (line[i] === ">" || line[i] === " " || line[i] === "\t")) {
+      if (line[i] === ">") quotes++;
+      i++;
+    }
+    if (quotes > MAX_QUOTE_DEPTH || i > MAX_LIST_INDENT) return true;
+  }
+  for (let i = 0; i < md.length; i++) {
+    const c = md[i];
+    if ((c === "*" || c === "_") && ++emphasis > MAX_EMPHASIS_MARKS) return true;
+  }
+  return false;
+}
+
+/** Escaped plain-text rendering used when markdown cannot be rendered. */
+function plainTextHtml(md: string): string {
+  return `<pre class="md-plain-fallback">${escapeHtml(md)}</pre>`;
+}
+
+/**
+ * Render model markdown to sanitized HTML. Never throws: input that is too
+ * large, too deeply nested, or that makes the parser fail is shown as
+ * escaped plain text.
+ */
 export function renderMarkdown(md: string): string {
   if (!md) return "";
+  if (tooComplexForMarkdown(md)) return plainTextHtml(md);
+  try {
+    return renderMarkdownUnchecked(md);
+  } catch {
+    return plainTextHtml(md);
+  }
+}
+
+function renderMarkdownUnchecked(md: string): string {
   // SSR/test-environment guard: without a document the DOM post-passes
   // can't run, so skip math extraction too (placeholders would leak into
   // the output as raw sentinel chars).

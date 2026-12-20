@@ -57,6 +57,7 @@ import { formatUserProfile } from "../lib/user-profile";
 import {
   loadRoutes,
   routeChatMessage,
+  typedTextOnly,
   type RouteDecision,
 } from "../lib/chat-router";
 import { loadAllPresets } from "../lib/agent-presets";
@@ -1497,11 +1498,14 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
 
         if (mode === "queue" || mode === "direct") {
+          // Facts from a turn that carried attached files or document
+          // excerpts wait for approval even in Auto mode.
+          const external = ragBlock != null || typedTextOnly(text) !== text;
           void extractAndSaveFacts(
             text,
             acc,
             conv.id,
-            mode,
+            external ? "queue" : mode,
             "chat",
             () => onMemoriesChanged?.(),
             ctrl.signal,

@@ -54,7 +54,7 @@ const MODE_OPTIONS: { value: MemoryMode; label: string; desc: string }[] = [
     label: "Review",
     desc: "Auto-extracts into a queue you approve.",
   },
-  { value: "direct", label: "Auto", desc: "Auto-extracts and auto-approves." },
+  { value: "direct", label: "Auto", desc: "Auto-extracts and auto-approves, except facts from turns that read tools, files or documents, which wait for your approval." },
 ];
 
 /** Promote chain: conversation → project → global. */

@@ -287,6 +287,9 @@ export function AgentSettingsPanel({
             Off by default. Needs macOS Accessibility (System Settings → Privacy
             &amp; Security → Accessibility). Every cu_* action still asks for
             confirmation — use “Allow all this task” to run a multi-step flow.
+            Screenshots go to the model you are using: with a cloud model
+            (Ollama Cloud, OpenRouter, a remote custom backend) each one is
+            sent to that provider.
           </span>
         </div>
       )}

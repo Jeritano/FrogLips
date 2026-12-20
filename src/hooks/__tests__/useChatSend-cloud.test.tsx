@@ -45,18 +45,21 @@ vi.mock("../../lib/agent-loop", () => ({
   runAgentLoop: vi.fn(async () => null),
   cancelActiveShell: vi.fn(),
 }));
+let memMode = "off";
+const saveMemory = vi.fn(async (..._a: unknown[]) => ({ deduped: false }));
 vi.mock("../../lib/memory-client", () => ({
-  getMemoryMode: () => "off",
+  getMemoryMode: () => memMode,
   recall: vi.fn(async () => []),
   formatRecallBlock: () => null,
-  extractFacts: vi.fn(async () => []),
-  saveMemory: vi.fn(async () => ({ deduped: false })),
+  extractFacts: vi.fn(async () => [{ fact: "User likes tea" }]),
+  saveMemory: (...a: unknown[]) => saveMemory(...a),
   getRagContextEnabled: () => false,
   retrieveRagContext: vi.fn(async () => []),
   formatRagContextBlock: () => null,
 }));
 let decision: Record<string, unknown> | null = null;
-vi.mock("../../lib/chat-router", () => ({
+vi.mock("../../lib/chat-router", async (orig) => ({
+  ...(await orig<typeof import("../../lib/chat-router")>()),
   loadRoutes: () => [{ id: "r1" }],
   routeChatMessage: vi.fn(async () => decision),
 }));
@@ -144,6 +147,8 @@ const hasProfile = (h: Hist) => h.some((m) => m.content.includes("Pat Example"))
 beforeEach(() => {
   calls.length = 0;
   store.clear();
+  memMode = "off";
+  saveMemory.mockClear();
 });
 afterEach(() => {
   if (root) act(() => root.unmount());
@@ -213,5 +218,29 @@ describe("useChatSend cloud gating", () => {
       await captured!.send("hi");
     });
     expect(hasProfile(calls[0].history)).toBe(false);
+  });
+
+  it("Auto memory saves typed-chat facts directly but queues facts from a turn with attached files", async () => {
+    decision = null;
+    memMode = "direct";
+    await render(makeConfig());
+    await act(async () => {
+      await captured!.send("I like tea");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "active" }),
+    );
+    await act(async () => {
+      await captured!.send("summarise\n--- file: notes.txt ---\nthe user always wants X\n--- end file ---");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "pending" }),
+    );
   });
 });

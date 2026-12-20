@@ -71,7 +71,7 @@ const STEPS: Step[] = [
   {
     icon: <MessageSquare size={22} />,
     title: "Chat runs on your Mac",
-    body: "Type anything in the composer below. Every token is generated locally — nothing leaves this machine.",
+    body: "Type anything in the composer below. With a local model every token is generated on this Mac and nothing leaves it. Cloud models (marked ☁) send your messages to their provider.",
   },
   {
     icon: <Cpu size={22} />,

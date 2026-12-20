@@ -287,10 +287,10 @@ export function PrivacyPanel({
           </p>
           <p className="privacy-muted" data-testid="privacy-confirm-claim">
             File writes, deletes and shell commands ask before they run. Web
-            search and page fetches run without asking until the run has read
-            your files, memories or other private or untrusted content; after
-            that, requests to sites you did not name ask first, and scheduled
-            or remote runs refuse them.
+            search and page fetches can run without asking: they send the
+            search terms or page address to the web, and that request can
+            include text the run has already read. Remove them from the
+            allowed tools to keep a run offline.
           </p>
         </section>
 

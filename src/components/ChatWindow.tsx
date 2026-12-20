@@ -1,4 +1,4 @@
-import { isCloudModel } from "../lib/model-locality";
+import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
 import { loadRunSettings } from "../lib/run-settings";
 import {
   lazy,
@@ -1455,6 +1455,7 @@ export function ChatWindow({
           status={status}
           conversation={conversation}
           onContinued={(newId) => onForked?.(newId)}
+          isWorking={isWorking}
         />
 
         {/* Item 4: backend auto-restart inline progress. The watcher cycles the
@@ -1836,6 +1837,17 @@ export function ChatWindow({
               </label>
             </>
           )}
+          {confirmState.toolName === "cu_screenshot" &&
+            isCloudModel(status?.backend, status?.model) && (
+              <div
+                className="agent-risk-warning"
+                data-testid="cu-cloud-warning"
+              >
+                This screenshot will be sent to{" "}
+                {cloudProviderLabel(status?.backend, status?.model)} with the
+                next request. Hide anything private on screen first.
+              </div>
+            )}
           {/* UX re-review H-3: surface a "Long-running" chip when the
               model requested a non-default timeout_secs so the user
               isn't surprised by a 5-min hang from a JSON arg buried in

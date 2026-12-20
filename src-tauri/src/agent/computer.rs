@@ -118,14 +118,38 @@ pub struct CuScreenshotResult {
     pub mime: String,
 }
 
+/// Owner-only temp directory for one capture; removed (with its contents) on
+/// drop.
+struct PrivateShotDir(std::path::PathBuf);
+
+impl PrivateShotDir {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("froglips-cu-{}-{stamp}", std::process::id()));
+        // `create` (not `create_all`) fails if the path already exists, so a
+        // pre-planted directory or link is never reused.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateShotDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Capture the main display, downscale, and return base64 PNG + the geometry
 /// needed to map click coordinates back to display points.
 pub async fn screenshot() -> Result<Value, String> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let target = std::env::temp_dir().join(format!("froglips-cu-{stamp}.png"));
+    // The capture lives in an owner-only (0700) directory that is removed on
+    // every return path, so no copy of the screen is left on disk.
+    let shot_dir = PrivateShotDir::create().map_err(|e| format!("screenshot dir failed: {e}"))?;
+    let target = shot_dir.0.join("screen.png");
     let path_str = target.to_string_lossy().into_owned();
 
     // Capture: -x silent, -t png. Main display only (consistent coordinate
@@ -158,6 +182,7 @@ pub async fn screenshot() -> Result<Value, String> {
     let bytes = tokio::fs::read(&target)
         .await
         .map_err(|e| format!("read screenshot failed: {e}"))?;
+    drop(shot_dir);
     let (img_w, img_h) = png_dimensions(&bytes).ok_or("unreadable PNG header")?;
 
     // Display geometry in points (CGEvent coordinate space). Done on a blocking
@@ -181,7 +206,8 @@ pub async fn screenshot() -> Result<Value, String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let res = CuScreenshotResult {
         ok: true,
-        path: path_str,
+        // Kept for result-shape compatibility; the file is already removed.
+        path: String::new(),
         bytes: bytes.len() as u64,
         img_w,
         img_h,
@@ -554,6 +580,18 @@ pub fn cursor_position() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_dir_is_owner_only_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = PrivateShotDir::create().unwrap();
+        let path = d.0.clone();
+        std::fs::write(path.join("screen.png"), b"x").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(d);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn png_dimensions_reads_ihdr() {
