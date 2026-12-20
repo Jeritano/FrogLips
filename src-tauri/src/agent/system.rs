@@ -230,26 +230,31 @@ pub async fn show_notification(title: String, body: String) -> Result<(), String
 
 /* ── Open path in editor ─────────────────────────────────────────────────── */
 
-/// Open `path` (optionally jumping to `line`) in the user's editor.
+/// File types a citation may open. The same list the chat view turns into
+/// citation chips (`CITATION_EXTS` in src/lib/markdown.ts, pinned by a test).
+const CITATION_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "py", "md", "json", "toml", "yml", "yaml", "sh", "html", "css",
+];
+
+/// A file a citation points at, after links are resolved.
+#[derive(Serialize, Debug)]
+pub struct OpenTarget {
+    /// The file that would really be opened.
+    pub path: String,
+    /// True when that is not the path that was asked for.
+    pub redirected: bool,
+}
+
+/// Find and check the file behind `path` without opening it, so the user can be
+/// shown the real one first.
 ///
-/// Detection ladder:
-///   1. `code --goto <path>:<line>` (VS Code on PATH)
-///   2. `cursor --goto <path>:<line>` (Cursor on PATH)
-///   3. `open <path>` (macOS default app)
-///
-/// Returns the program that actually ran (`"code"`, `"cursor"`, or `"open"`).
-///
-/// Safety:
-///   * `path` must be absolute or `~/...` — relative paths are rejected so
-///     citation clicks can never be coerced into resolving against the app's
-///     cwd (which could differ from where the user thinks the file lives).
-///   * The path must canonicalize to an existing file or directory.
-///   * The canonical path must stay under the user's home dir, or under a
-///     few well-known shared roots (`/tmp`, `/private/tmp`, `/Volumes`).
-///     Defends against a malicious model surfacing `/etc/passwd:1` and the
-///     user clicking it open in their editor — VS Code itself is harmless,
-///     but the behavior is still better confined to writable locations.
-pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<String, String> {
+/// * `path` must be absolute or `~/...` — relative paths are rejected so a
+///   citation can never resolve against the app's cwd.
+/// * The real file must be a regular file (not a folder or app bundle) of a
+///   type on [`CITATION_EXTS`], whatever the name of a link to it.
+/// * It must stay under the workspace, or under a few well-known shared roots
+///   (`/tmp`, `/private/tmp`, `/Volumes`), and never in a protected location.
+pub fn resolve_open_target(path: &str) -> Result<OpenTarget, String> {
     if path.is_empty() || path.len() > super::fs::MAX_PATH_LEN {
         return Err(err_string(ToolError::invalid("path length invalid")));
     }
@@ -260,20 +265,62 @@ pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<Stri
     }
     // Resolve + canonicalize. `resolve_path(_, true)` rejects `..` and
     // surfaces NotFound errors for nonexistent targets.
-    let resolved = super::fs::resolve_path(&path, true)
+    let resolved = super::fs::resolve_path(path, true)
         .map_err(|e| err_string(ToolError::invalid(e.to_string())))?;
     if !is_open_target_allowed(&resolved) {
         return Err(err_string(ToolError::Protected {
             message: "path is outside user-writable areas".into(),
         }));
     }
-    let path_str = resolved.to_string_lossy().into_owned();
+    let known_type = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| CITATION_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+    let regular = std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_file());
+    if !known_type || !regular {
+        return Err(err_string(ToolError::Protected {
+            message: format!(
+                "{} is not a text or source file, so it was not opened",
+                resolved.display()
+            ),
+        }));
+    }
+    let asked = super::fs::expand_home(path).ok();
+    Ok(OpenTarget {
+        redirected: asked.as_deref() != Some(resolved.as_path()),
+        path: resolved.to_string_lossy().into_owned(),
+    })
+}
+
+/// Open `path` (optionally jumping to `line`) in the user's editor.
+///
+/// `path` must be what [`resolve_open_target`] returned: a path that resolves
+/// somewhere else by now is refused, so the file that opens is the one the user
+/// was shown.
+///
+/// Detection ladder:
+///   1. `code --goto <path>:<line>` (VS Code on PATH)
+///   2. `cursor --goto <path>:<line>` (Cursor on PATH)
+///   3. the default text editor
+///
+/// Returns the program that actually ran (`"code"`, `"cursor"`, or `"open"`).
+pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<String, String> {
+    let target = resolve_open_target(&path)?;
+    if target.redirected {
+        return Err(err_string(ToolError::Protected {
+            message: format!(
+                "this path is a link to {}, so it was not opened",
+                target.path
+            ),
+        }));
+    }
+    let path_str = target.path;
     let goto_arg = match line {
         Some(n) if n > 0 => format!("{path_str}:{n}"),
         _ => path_str.clone(),
     };
 
-    // Try VS Code, then Cursor, then fall back to `open`. We probe by
+    // Try VS Code, then Cursor, then fall back to the text editor. We probe by
     // attempting to run the editor with `--goto` directly; if the binary
     // isn't on PATH the spawn errors with NotFound and we move on. This
     // avoids a separate `which` round-trip and keeps the happy path one
@@ -301,9 +348,31 @@ pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<Stri
             }
         }
     }
-    // Fallback: hand off to the OS default app via `open` (macOS).
-    let status = tokio::process::Command::new("open")
-        .arg(&path_str)
+    show_document(std::path::Path::new(&path_str)).await?;
+    Ok("open".to_string())
+}
+
+/// `open` arguments that show a document and never run it: the app is named, so
+/// macOS does not pick one by the file's type, permissions or attributes.
+fn show_document_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let is_pdf = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let mut args: Vec<std::ffi::OsString> = if is_pdf {
+        vec!["-b".into(), "com.apple.Preview".into()]
+    } else {
+        // The default text editor.
+        vec!["-t".into()]
+    };
+    args.push(path.into());
+    args
+}
+
+/// Show a checked file: PDFs in Preview, everything else in the default text
+/// editor.
+pub(crate) async fn show_document(path: &std::path::Path) -> Result<(), String> {
+    let status = tokio::process::Command::new("/usr/bin/open")
+        .args(show_document_args(path))
         .kill_on_drop(true)
         .status()
         .await
@@ -311,7 +380,7 @@ pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<Stri
     if !status.success() {
         return Err(err_string(ToolError::io(format!("open exited {status}"))));
     }
-    Ok("open".to_string())
+    Ok(())
 }
 
 /// Whitelist of roots an editor-open is allowed to target. Anything outside
@@ -379,28 +448,28 @@ async fn gc_old_screenshots(dir: &std::path::Path) {
 }
 
 pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, String> {
-    // Default destination: app temp dir under the workspace, or /tmp.
-    let target = match out_path {
-        Some(p) => validate_for_write(&p).map_err(err_string)?,
-        None => {
-            let dir = std::env::temp_dir();
-            // GC stale screenshots before writing a fresh one.
-            gc_old_screenshots(&dir).await;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            dir.join(format!("froglips-screenshot-{stamp}.png"))
-        }
+    let io = |e: std::io::Error| err_string(super::fs::classify_io(&e));
+    // `screencapture` opens its output path itself, following links. Let it
+    // write into the private temp dir and copy the image to a chosen path.
+    let dest = match out_path {
+        Some(p) => Some(validate_for_write(&p).map_err(err_string)?),
+        None => None,
     };
+    let dir = std::env::temp_dir();
+    // GC stale screenshots before writing a fresh one.
+    gc_old_screenshots(&dir).await;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let shot = dir.join(format!("froglips-screenshot-{stamp}.png"));
 
     // screencapture: -x silent, -t png. No -i (interactive) so it can't hang.
-    let path_str = target.to_string_lossy().into_owned();
     let status = tokio::process::Command::new("screencapture")
         .arg("-x")
         .arg("-t")
         .arg("png")
-        .arg(&path_str)
+        .arg(&shot)
         .kill_on_drop(true)
         .status()
         .await
@@ -410,12 +479,29 @@ pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, St
             "screencapture exited {status}"
         ))));
     }
-    let bytes = tokio::fs::metadata(&target)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let (path, bytes) = match dest {
+        None => {
+            let len = tokio::fs::metadata(&shot).await.map(|m| m.len());
+            (shot, len.unwrap_or(0))
+        }
+        Some(dest) => {
+            let target = dest.clone();
+            let copied = tokio::task::spawn_blocking(move || {
+                let image = std::fs::read(&shot);
+                let _ = std::fs::remove_file(&shot);
+                let image = image?;
+                super::snapshot::capture(&target, "screenshot");
+                super::safe_io::write(&target, &image, false, 0o666)?;
+                Ok(image.len() as u64)
+            })
+            .await
+            .map_err(|e| err_string(ToolError::io(e.to_string())))?
+            .map_err(io)?;
+            (dest, copied)
+        }
+    };
     Ok(ScreenshotResult {
-        path: path_str,
+        path: path.to_string_lossy().into_owned(),
         bytes,
     })
 }
@@ -483,6 +569,94 @@ mod tests {
             err.contains("outside") || err.contains("restricted"),
             "got: {err}"
         );
+    }
+
+    /// A folder under /private/tmp, which citations may open from.
+    fn open_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("froglips-open-")
+            .tempdir_in("/private/tmp")
+            .unwrap()
+    }
+
+    #[test]
+    fn citation_types_match_the_chat_view() {
+        let ts = include_str!("../../../src/lib/markdown.ts");
+        let line = ts
+            .lines()
+            .find(|l| l.starts_with("const CITATION_EXTS = "))
+            .unwrap();
+        let list = line.split('"').nth(1).unwrap();
+        assert_eq!(list.split('|').collect::<Vec<_>>(), CITATION_EXTS);
+    }
+
+    #[test]
+    fn a_plain_source_file_resolves_to_itself() {
+        let dir = open_dir();
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+        let t = resolve_open_target(&file.to_string_lossy()).unwrap();
+        assert_eq!(t.path, file.to_string_lossy());
+        assert!(!t.redirected);
+    }
+
+    #[test]
+    fn a_link_shows_the_file_it_points_to() {
+        let dir = open_dir();
+        let real = dir.path().join("notes.md");
+        std::fs::write(&real, "# notes").unwrap();
+        let link = dir.path().join("README.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let t = resolve_open_target(&link.to_string_lossy()).unwrap();
+        assert_eq!(t.path, real.to_string_lossy());
+        assert!(t.redirected);
+    }
+
+    #[tokio::test]
+    async fn only_text_files_open_whatever_a_link_is_called() {
+        let dir = open_dir();
+        let app = dir.path().join("Tool.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let script = dir.path().join("run.command");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let folder = dir.path().join("folder.md");
+        std::fs::create_dir(&folder).unwrap();
+        for (name, target) in [("a.md", &app), ("b.rs", &script), ("c.md", &folder)] {
+            let link = dir.path().join(name);
+            if link != *target {
+                std::os::unix::fs::symlink(target, &link).unwrap();
+            }
+            let err = resolve_open_target(&link.to_string_lossy())
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be refused"));
+            assert!(err.contains("not a text or source file"), "{name}: {err}");
+            let err = open_path_in_editor(link.to_string_lossy().into(), None)
+                .await
+                .unwrap_err();
+            assert!(err.contains("not a text or source file"), "{name}: {err}");
+        }
+        let err = resolve_open_target(&folder.to_string_lossy()).unwrap_err();
+        assert!(err.contains("not a text or source file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn opening_refuses_a_path_that_became_a_link() {
+        let dir = open_dir();
+        let real = dir.path().join("other.ts");
+        std::fs::write(&real, "x").unwrap();
+        let link = dir.path().join("shown.ts");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = open_path_in_editor(link.to_string_lossy().into(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("link"), "{err}");
+    }
+
+    #[test]
+    fn documents_open_in_a_named_app() {
+        let args = |p: &str| show_document_args(std::path::Path::new(p));
+        assert_eq!(args("/w/a.md"), ["-t", "/w/a.md"]);
+        assert_eq!(args("/w/a.PDF"), ["-b", "com.apple.Preview", "/w/a.PDF"]);
     }
 
     #[test]

@@ -812,7 +812,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_text_ext(path: &Path) -> bool {
+pub(crate) fn is_text_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -1199,8 +1199,17 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
         let text = if is_pdf {
             // pdf-extract is already a dependency (the read_pdf agent tool).
             // It is known to panic on exotic PDFs — contain that to a skip.
-            let path = file.clone();
-            match std::panic::catch_unwind(move || pdf_extract::extract_text(&path)) {
+            let bytes = match crate::agent::safe_io::read(file, MAX_FILE_BYTES as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    crate::diagnostics::info(
+                        "rag-ingest",
+                        &format!("skipping unreadable pdf {} ({})", file.display(), e),
+                    );
+                    continue;
+                }
+            };
+            match std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem(&bytes)) {
                 Ok(Ok(t)) => {
                     // Cap extracted text at the same budget as source files so
                     // one giant PDF can't dominate the chunk cap.
@@ -1231,7 +1240,11 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
                 }
             }
         } else {
-            match std::fs::read_to_string(file) {
+            // `file` is below the canonical root, so a link swapped in since the
+            // walk is refused instead of followed.
+            let text = crate::agent::safe_io::read(file, MAX_FILE_BYTES as usize)
+                .and_then(|b| String::from_utf8(b).map_err(std::io::Error::other));
+            match text {
                 Ok(t) => t,
                 Err(e) => {
                     crate::diagnostics::info(

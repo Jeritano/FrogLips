@@ -129,6 +129,9 @@ pub fn validate_read_src(src: &str) -> Result<PathBuf, String> {
 /// plist, shell rc, or Froglips' own DB.
 fn is_denied(resolved: &std::path::Path) -> bool {
     let m = crate::security_manifest::manifest();
+    if m.in_write_protected_dir(resolved) {
+        return true;
+    }
     let mut deny: Vec<PathBuf> = m.absolute_write().map(PathBuf::from).collect();
     let Some(home) = dirs::home_dir() else {
         // Sec re-review M-2: when $HOME is unset, the entire per-user

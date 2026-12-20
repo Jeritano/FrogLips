@@ -9,24 +9,6 @@ use tokio::task::AbortHandle;
 
 use super::fs::{err_string, validate_for_read, workspace_root_clone, ToolError, MAX_SHELL_OUTPUT};
 
-/// `O_NOFOLLOW` open flag (mirrors `fs.rs`, which keeps its copy module-private
-/// to avoid pulling in `libc` as a direct dependency). Used to refuse a
-/// pre-planted symlink leaf when atomically create-new'ing the run_code temp
-/// file at mode 0600. Values match the platforms' `<fcntl.h>`:
-///   - macOS / BSDs: 0x0100
-///   - Linux: 0o400000 (0x20000)
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0o400000;
-
 /// Default per-command wall-clock budget when the caller doesn't specify one.
 /// Tuned for read-only inspection commands (`ls`, `git status`, `cargo
 /// check --message-format=short`) that almost always finish under a few
@@ -156,9 +138,8 @@ pub async fn run_code(
     let seq = CODE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The snippet can embed secrets, so don't drop it world-readable in the
     // shared temp dir, and don't let a pre-planted symlink redirect the write.
-    // Private per-process dir (0700) + O_NOFOLLOW|O_EXCL create at mode 0600 +
-    // O_NOFOLLOW write (via write_nofollow_sync).
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    // Private per-process dir (0700) + a new file at mode 0600 (`safe_io`).
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let mut dir = std::env::temp_dir();
     dir.push(format!("froglips-code-{}", std::process::id()));
     std::fs::DirBuilder::new()
@@ -187,23 +168,13 @@ pub async fn run_code(
             }));
         }
     }
-    let mut path = dir.clone();
+    // The temp dir sits behind a symlink on macOS (`/var`); resolve it once.
+    let mut path =
+        std::fs::canonicalize(&dir).map_err(|e| err_string(ToolError::io(e.to_string())))?;
     path.push(format!("code_{nanos}_{seq}.{ext}"));
-    // Security (defense-in-depth): create the file at mode 0600 ATOMICALLY at
-    // open time rather than chmod-ing after the bytes land — a separate
-    // set_permissions after the write left a window where the secret-bearing
-    // snippet file was momentarily ~0644. create_new (O_EXCL) + O_NOFOLLOW also
-    // refuses a pre-planted file/symlink leaf, preserving the must-be-new
-    // guarantee. The subsequent write_nofollow_sync (must_be_new=false) re-opens
-    // the now-existing 0600 file with O_NOFOLLOW to write + fsync the snippet.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-    super::fs::write_nofollow_sync(&path, code.as_bytes(), false)
+    // Created new at mode 0600, so the secret-bearing snippet is never readable
+    // by others and a pre-planted file or symlink is refused.
+    super::safe_io::write(&path, code.as_bytes(), true, 0o600)
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
 
     let run_path = path.clone();
@@ -428,27 +399,42 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// don't break — the approval click is the boundary for those). Returns None
 /// when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
+    Some(compose_profile("", &credential_deny_rules()?))
+}
+
+/// Quote a path for a Seatbelt string literal.
+pub(super) fn sbpl_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Join the base policy, optional extra rules and the credential denies. The
+/// last matching Seatbelt rule wins, so the credential denies come last and no
+/// extra rule can re-open a protected path.
+fn compose_profile(extra: &str, credential_denies: &str) -> String {
+    format!("(version 1)\n(allow default)\n{extra}{credential_denies}")
+}
+
+fn credential_deny_rules() -> Option<String> {
     let home = dirs::home_dir()?;
     let h = home.to_string_lossy();
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let he = esc(&h);
     // Deny-set is sourced from the SINGLE security manifest
     // (`security_manifest.json`): every `$HOME`-relative entry flagged
     // `sandboxDeny:true`. The carve-out (`~/.gitconfig`, `~/.npmrc`,
     // `~/.aws/config`) is encoded by those rows being `sandboxDeny:false`, so
     // git/npm/aws builds still read them while the credential-bearing siblings
     // (`~/.aws/credentials`, `~/.aws/sso`, …) stay denied.
-    let mut p = String::from("(version 1)\n(allow default)\n(deny file-read* file-write*\n");
+    let mut p = String::from("(deny file-read* file-write*\n");
     for sub in crate::security_manifest::manifest().home_sandbox_deny() {
-        let sp = esc(sub);
-        p.push_str(&format!("  (subpath \"{he}/{sp}\")\n"));
+        p.push_str(&format!(
+            "  (subpath {})\n",
+            sbpl_quote(&format!("{h}/{sub}"))
+        ));
     }
     // Absolute root credential stores (system Keychain, sudo state). Home-relative
     // creds were already denied above; this closes the absolute gap (sec review
     // 2026-06 MED) without denying /etc (builds need it).
     for abs in crate::security_manifest::manifest().absolute_sandbox_deny() {
-        let sp = esc(abs);
-        p.push_str(&format!("  (subpath \"{sp}\")\n"));
+        p.push_str(&format!("  (subpath {})\n", sbpl_quote(abs)));
     }
     p.push_str(")\n");
     Some(p)
@@ -472,7 +458,7 @@ fn cached_sandbox_profile() -> Option<&'static str> {
 /// shell tool — we only sandbox when a trivial probe command runs clean.
 static SANDBOX_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-fn sandbox_active() -> bool {
+pub(super) fn sandbox_active() -> bool {
     // Escape hatch: FROGLIPS_NO_SHELL_SANDBOX=1 disables the cage entirely.
     if std::env::var("FROGLIPS_NO_SHELL_SANDBOX").is_ok() {
         return false;
@@ -497,21 +483,41 @@ fn sandbox_active() -> bool {
 /// profile) when sandboxing is active, else the argv run directly. The probe in
 /// `sandbox_active` guarantees the wrap can't brick shell on a bad profile.
 pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
+    confined_command(argv, "")
+}
+
+/// [`base_command`] with extra Seatbelt rules for helpers that need less than a
+/// shell does (no network, no writes, no other programs). The credential denies
+/// still apply on top of whatever `extra_rules` allows.
+pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
     if sandbox_active() {
-        if let Some(profile) = cached_sandbox_profile() {
+        let profile = if extra_rules.is_empty() {
+            cached_sandbox_profile().map(str::to_string)
+        } else {
+            credential_deny_rules().map(|denies| compose_profile(extra_rules, &denies))
+        };
+        if let Some(profile) = profile {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(profile);
-            for a in argv {
-                c.arg(a);
-            }
+            c.arg("-p").arg(profile).args(argv);
             return c;
         }
     }
     let mut c = tokio::process::Command::new(argv[0]);
-    for a in &argv[1..] {
-        c.arg(a);
-    }
+    c.args(&argv[1..]);
     c
+}
+
+/// Absolute path of a program on the app's `PATH`. Relative `PATH` entries are
+/// skipped, so a program is never picked up from the current directory.
+pub(super) fn find_program(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Strip secret-/hijack-prone keys from a spawned child's environment (audit
@@ -601,9 +607,9 @@ impl Drop for KillGroupGuard {
 /// byte cap. Returns `(stdout, stderr, exit_code)`. When `harden` is set (the
 /// agent RCE tools run_shell/run_code), the child is started in its own
 /// session/process-group with `setsid` + bounded with `RLIMIT_FSIZE`/no core
-/// dumps, and on timeout/cancel the ENTIRE group is killed (audit A06). Trusted
-/// internal subprocesses (ps, git, prettier) pass `harden=false` so their
-/// resource use is never artificially capped.
+/// dumps, and on timeout/cancel the ENTIRE group is killed (audit A06). git and
+/// the formatters pass it too; trusted internal subprocesses (ps, kill, pbpaste)
+/// pass `harden=false`.
 pub(super) async fn capped_output(
     mut cmd: tokio::process::Command,
     cap: usize,

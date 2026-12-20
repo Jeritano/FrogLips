@@ -891,6 +891,13 @@ pub async fn agent_show_notification(
     agent::show_notification(title, body).await
 }
 
+/// Resolve a citation to the file it would open. Opens nothing; the chat view
+/// shows the result to the user before calling `agent_open_path_in_editor`.
+#[tauri::command]
+pub async fn agent_resolve_open_target(path: String) -> Result<agent::OpenTarget, String> {
+    agent::resolve_open_target(&path)
+}
+
 #[tauri::command]
 pub async fn agent_open_path_in_editor(
     path: String,

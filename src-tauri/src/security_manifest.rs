@@ -46,6 +46,11 @@ pub struct ProtectedPaths {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct WriteProtectedDirNames {
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CredentialBasenames {
     /// Case-folded `starts_with` matches (e.g. `.env` catches `.env.local`).
     pub prefixes: Vec<String>,
@@ -72,6 +77,10 @@ pub struct InjectionRoleTokens {
 pub struct SecurityManifest {
     #[serde(rename = "protectedPaths")]
     pub protected_paths: ProtectedPaths,
+    /// Folder names whose contents the write gates refuse, wherever the folder
+    /// is. Lowercase.
+    #[serde(rename = "writeProtectedDirNames")]
+    pub write_protected_dir_names: WriteProtectedDirNames,
     #[serde(rename = "credentialBasenames")]
     pub credential_basenames: CredentialBasenames,
     #[serde(rename = "injectionRoleTokens")]
@@ -129,6 +138,27 @@ impl SecurityManifest {
             .map(|e| e.path.as_str())
     }
 
+    /// True when `p` is, or is inside, a folder whose name is write-protected
+    /// (`.git`). Compared the way macOS file systems do: without case, and
+    /// without the invisible characters HFS+ ignores in names.
+    pub fn in_write_protected_dir(&self, p: &std::path::Path) -> bool {
+        p.components().any(|c| {
+            let std::path::Component::Normal(name) = c else {
+                return false;
+            };
+            let folded: String = name
+                .to_string_lossy()
+                .chars()
+                .filter(|c| {
+                    !matches!(*c as u32,
+                        0x200C..=0x200F | 0x202A..=0x202E | 0x206A..=0x206F | 0xFEFF)
+                })
+                .collect::<String>()
+                .to_ascii_lowercase();
+            self.write_protected_dir_names.names.contains(&folded)
+        })
+    }
+
     /// `$HOME`-relative subpaths the Seatbelt cage denies for shell children.
     pub fn home_sandbox_deny(&self) -> impl Iterator<Item = &str> {
         self.protected_paths
@@ -162,6 +192,29 @@ mod tests {
         assert!(!m.protected_paths.home_relative.is_empty());
         assert!(!m.injection_role_tokens.tokens.is_empty());
         assert!(!m.credential_basenames.prefixes.is_empty());
+    }
+
+    #[test]
+    fn git_folders_are_write_protected_at_any_depth() {
+        let m = manifest();
+        let hit = |p: &str| m.in_write_protected_dir(std::path::Path::new(p));
+        for p in [
+            "/w/repo/.git",
+            "/w/repo/.git/config",
+            "/w/a/b/.GIT/hooks/pre-commit",
+            "/w/repo/.g\u{200c}it/info/attributes",
+        ] {
+            assert!(hit(p), "{p}");
+        }
+        for p in [
+            "/w/repo/.gitignore",
+            "/w/repo/.gitattributes",
+            "/w/repo/.github/workflows/ci.yml",
+            "/w/my.git/README",
+            "/w/git/config",
+        ] {
+            assert!(!hit(p), "{p}");
+        }
     }
 
     #[test]

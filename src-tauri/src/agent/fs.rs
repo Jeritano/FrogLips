@@ -8,22 +8,6 @@ use std::path::{Path, PathBuf};
 // parking_lot recovers cleanly.
 use parking_lot::RwLock;
 
-/// `O_NOFOLLOW` open flag. Defined per-target to avoid pulling in `libc` as a
-/// direct dependency. The values match the platforms' `<fcntl.h>`:
-///   - macOS / BSDs: 0x0100
-///   - Linux: 0o400000 (0x20000)
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0o400000;
-
 pub(super) const MAX_READ_BYTES: usize = 65_536;
 pub(super) const MAX_SHELL_OUTPUT: usize = 32_768;
 pub(super) const MAX_PATH_LEN: usize = 4096;
@@ -316,7 +300,7 @@ pub(super) fn is_protected_for_read(p: &Path) -> bool {
 }
 
 fn is_protected_for_write(p: &Path) -> bool {
-    if is_protected_for_read(p) {
+    if is_protected_for_read(p) || crate::security_manifest::manifest().in_write_protected_dir(p) {
         return true;
     }
     let prefixes = protected_prefixes();
@@ -449,6 +433,13 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
 pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     let (resolved, fully_canonical) =
         resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+    if crate::security_manifest::manifest().in_write_protected_dir(&resolved) {
+        return Err(ToolError::Protected {
+            message: "files inside .git can name programs that git runs, so the file tools do \
+                      not change them; use git itself (for example run_shell with git config)"
+                .into(),
+        });
+    }
     if is_protected_for_write(&resolved) {
         return Err(ToolError::Protected {
             message: "path is restricted for writes".into(),
@@ -463,9 +454,9 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     // non-`..` target), the leaf already followed any symlink to its real target,
     // so the symlink_metadata + second canonicalize below would just re-confirm
     // checks we ran on the already-canonical `resolved`. Skip them — the actual
-    // write uses O_NOFOLLOW for the leaf-swap TOCTOU defense regardless. Only the
-    // parent-join (not-yet-existing) case has an un-canonicalized leaf, so it
-    // still runs the symlink-leaf guard.
+    // write goes through `safe_io`, which refuses a symlink anywhere in the path.
+    // Only the parent-join (not-yet-existing) case has an un-canonicalized leaf,
+    // so it still runs the symlink-leaf guard.
     if !fully_canonical {
         // resolve_path canonicalizes only the parent for write targets, so an
         // existing symlink leaf would let a write escape via the link target.
@@ -489,6 +480,23 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
                 }
             }
         }
+    }
+    Ok(resolved)
+}
+
+/// Like [`validate_for_write`], for an operation that removes `p` from where it
+/// is (delete, or the source of a move). Also refuses a folder that contains a
+/// protected location, which would otherwise be deleted or carried along to a
+/// path the gates do not cover.
+pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
+    let resolved = validate_for_write(p)?;
+    let holds_protected = protected_prefixes()
+        .iter()
+        .any(|pre| path_starts_with_ci(pre, &resolved) && std::fs::symlink_metadata(pre).is_ok());
+    if holds_protected {
+        return Err(ToolError::Protected {
+            message: "this folder contains a protected location".into(),
+        });
     }
     Ok(resolved)
 }
@@ -620,7 +628,7 @@ pub async fn read_file(
     let (buf, head): (Vec<u8>, Option<Vec<u8>>) =
         tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
             use std::io::{Read, Seek, SeekFrom};
-            let mut f = std::fs::File::open(&resolved2)?;
+            let mut f = super::safe_io::open_read(&resolved2)?;
             // Read the head only when the requested window does not already start
             // at offset 0 (the window itself covers the head in that case). Fill
             // up to 8 KiB (or EOF) so the binary scan sees the same head bytes the
@@ -803,38 +811,10 @@ pub async fn read_files(paths: Vec<String>) -> Result<serde_json::Value, String>
 
 pub async fn list_dir(path: String) -> Result<DirListing, String> {
     let resolved = validate_for_read(&path).map_err(err_string)?;
-    let mut entries: Vec<DirEntry> = Vec::new();
-    let mut rd = tokio::fs::read_dir(&resolved)
+    let (mut entries, truncated) = tokio::task::spawn_blocking(move || list_entries(&resolved))
         .await
+        .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(classify_io(&e)))?;
-    let mut truncated = false;
-    while let Some(e) = rd
-        .next_entry()
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?
-    {
-        if entries.len() >= MAX_LIST_ENTRIES {
-            truncated = true;
-            break;
-        }
-        let ft = match e.file_type().await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let meta = e.metadata().await.ok();
-        entries.push(DirEntry {
-            name: e.file_name().to_string_lossy().into_owned(),
-            kind: if ft.is_dir() {
-                "dir"
-            } else if ft.is_symlink() {
-                "symlink"
-            } else {
-                "file"
-            }
-            .to_string(),
-            size: meta.filter(|m| m.is_file()).map(|m| m.len()),
-        });
-    }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let injection_warning = dir_names_injection_warning(&entries);
     Ok(DirListing {
@@ -842,6 +822,33 @@ pub async fn list_dir(path: String) -> Result<DirListing, String> {
         truncated,
         injection_warning,
     })
+}
+
+/// Up to `MAX_LIST_ENTRIES` entries of a checked directory, and whether there
+/// were more.
+fn list_entries(dir: &Path) -> std::io::Result<(Vec<DirEntry>, bool)> {
+    use super::safe_io::{Dir, Kind};
+    let dir = Dir::open(dir)?;
+    let mut names = dir.names(MAX_LIST_ENTRIES + 1)?;
+    let truncated = names.len() > MAX_LIST_ENTRIES;
+    names.truncate(MAX_LIST_ENTRIES);
+    let entries = names
+        .into_iter()
+        .filter_map(|name| {
+            let meta = dir.meta(&name).ok()?;
+            Some(DirEntry {
+                name: name.to_string_lossy().into_owned(),
+                kind: match meta.kind {
+                    Kind::Dir => "dir",
+                    Kind::Symlink => "symlink",
+                    Kind::File | Kind::Other => "file",
+                }
+                .to_string(),
+                size: (meta.kind == Kind::File).then_some(meta.size),
+            })
+        })
+        .collect();
+    Ok((entries, truncated))
 }
 
 /// DATA-only warning if any entry NAME contains a prompt-injection pattern (a
@@ -870,91 +877,8 @@ fn dir_names_injection_warning(entries: &[DirEntry]) -> Option<String> {
 
 /* ── Write file ──────────────────────────────────────────────────────────── */
 
-/// Open `resolved` for writing with O_NOFOLLOW set, then write `bytes`.
-///
-/// Closes the TOCTOU at the leaf: `validate_for_write` checks the path, then
-/// previously a separate `tokio::fs::write` would re-open it — if an attacker
-/// races a symlink into place between the two operations, the write follows
-/// the symlink to an arbitrary target. With `O_NOFOLLOW` the kernel refuses
-/// to open a symlink at the final path component, so the race is closed.
-///
-/// `must_be_new` controls O_CREAT vs O_CREAT|O_EXCL semantics:
-///   - `true` → fail if any file exists at `resolved` (used when callers
-///     want true create-only behavior; we don't currently rely on it).
-///   - `false` → truncate-or-create existing regular files. Combined with
-///     `O_NOFOLLOW` this still rejects symlink leaves.
-pub(crate) fn write_nofollow_sync(
-    resolved: &Path,
-    bytes: &[u8],
-    must_be_new: bool,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(!must_be_new)
-        .custom_flags(O_NOFOLLOW);
-    if must_be_new {
-        opts.create_new(true);
-    }
-    let mut f = opts.open(resolved)?;
-    f.write_all(bytes)?;
-    // Audit H-R2 (2026-05-27): previously this was `sync_data().ok()` —
-    // silently dropping fsync failures meant callers (write_file,
-    // edit_file, multi_edit, undo restore, image_save_to indirectly)
-    // saw `Ok(())` on a failing disk. The bytes might be in-page-cache
-    // but not durable; an immediate crash or power loss would discard
-    // them. Propagate the error so classify_io can map it.
-    //
-    // Audit re-review LOW (2026-05-28): upgraded from sync_data to
-    // sync_all so metadata (mtime / size) is also durably committed.
-    // The image-gen write path already uses sync_all; matching here
-    // keeps the durability story consistent across all writers.
-    f.sync_all()?;
-    Ok(())
-}
-
-/// Re-confirm a write target's parent immediately before an O_NOFOLLOW write.
-/// `write_nofollow_sync` only guards the LEAF component; a concurrent same-uid
-/// attacker could swap an intermediate parent dir for a symlink in the
-/// validate→open window, redirecting the write outside the workspace or into a
-/// protected path. Re-canonicalize the parent and re-check BOTH `within_workspace`
-/// and `is_protected_for_write` on the re-resolved leaf (mirrors
-/// `validate_for_write`'s post-canonicalize branch). Called at EVERY write site
-/// (`write_one_validated`, `edit_file`, `multi_edit`) via this one helper so the
-/// guard can never drift per-path again (review L1/L2 — the v0.14.33 fix had
-/// landed only on `write_one_validated`).
-async fn reconfirm_parent_before_write(resolved: &Path) -> Result<(), String> {
-    let Some(parent) = resolved.parent() else {
-        return Ok(());
-    };
-    match tokio::fs::canonicalize(parent).await {
-        Ok(cp) => {
-            let target = match resolved.file_name() {
-                Some(name) => cp.join(name),
-                None => cp.clone(),
-            };
-            if !within_workspace(&target) || is_protected_for_write(&target) {
-                return Err(err_string(ToolError::Protected {
-                    message:
-                        "parent resolved outside the workspace or into a protected path before write (symlink race)"
-                            .into(),
-                }));
-            }
-        }
-        Err(_) => {
-            return Err(err_string(ToolError::Protected {
-                message: "parent directory could not be re-resolved before write (symlink race)"
-                    .into(),
-            }));
-        }
-    }
-    Ok(())
-}
-
-/// Write one file through the confined path: validate → size cap → parent
-/// `create_dir_all` → per-file undo snapshot → no-follow write. Shared by
+/// Write one file through the confined path: validate → size cap →
+/// per-file undo snapshot → symlink-refusing write. Shared by
 /// `write_file` (single) and `write_files` (multi) so both go through the
 /// identical confinement + snapshot discipline. `snapshot_label` tags the undo
 /// entry ("write_file" vs "write_files") for the undo UI.
@@ -972,8 +896,10 @@ async fn write_one_confined(
 /// gate (caller validated) so `apply_patch` can validate every target up front
 /// in its dry pass and then commit the EXACT canonical paths — no re-resolve,
 /// no read/write-gate divergence, no TOCTOU between validation and write
-/// (audit A35). Does the size cap → parent create → undo snapshot → no-follow
-/// write that `write_one_confined` does after its own validation.
+/// (audit A35). Does the size cap → undo snapshot → write that
+/// `write_one_confined` does after its own validation. Every tool that replaces
+/// a file's text (`write_*`, `edit_file`, `multi_edit`, `apply_patch`,
+/// `format_code`) ends here.
 ///
 /// `prior_bytes`: the file's CURRENT contents if the caller already has them in
 /// memory (e.g. `apply_patch`'s dry pass read each target to compute the patch).
@@ -982,7 +908,7 @@ async fn write_one_confined(
 /// low) — mirroring what `edit_file`/`multi_edit` already do. `None` (created
 /// files, or callers without the bytes) falls back to `capture`, which reads the
 /// file itself.
-async fn write_one_validated(
+pub(super) async fn write_one_validated(
     resolved: std::path::PathBuf,
     content: String,
     prior_bytes: Option<Vec<u8>>,
@@ -993,27 +919,29 @@ async fn write_one_validated(
             message: format!("content exceeds {MAX_WRITE_BYTES} bytes"),
         }));
     }
-    if let Some(parent) = resolved.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| err_string(classify_io(&e)))?;
-    }
-    // L5/L2/L1: re-confirm the parent right before the O_NOFOLLOW write (shared
-    // helper — called at EVERY write site so the guard can't drift per-path).
-    reconfirm_parent_before_write(&resolved).await?;
-    let snap_path = resolved.clone();
-    let _ = tokio::task::spawn_blocking(move || match prior_bytes {
-        Some(b) => super::snapshot::capture_with_bytes(&snap_path, b, snapshot_label),
-        None => super::snapshot::capture(&snap_path, snapshot_label),
+    tokio::task::spawn_blocking(move || {
+        match prior_bytes {
+            Some(b) => super::snapshot::capture_with_bytes(&resolved, b, snapshot_label),
+            None => super::snapshot::capture(&resolved, snapshot_label),
+        }
+        super::safe_io::write(&resolved, content.as_bytes(), false, 0o666)
     })
-    .await;
-    let bytes = content.into_bytes();
-    let target = resolved.clone();
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
+    .await
+    .map_err(|e| err_string(ToolError::io(e.to_string())))?
+    .map_err(|e| err_string(classify_io(&e)))
+}
+
+/// Read a file an edit is about to change: capped at `MAX_WRITE_BYTES`.
+pub(super) async fn read_for_edit(resolved: &Path) -> Result<Vec<u8>, String> {
+    let bytes = super::safe_io::read_async(resolved, MAX_WRITE_BYTES)
         .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(classify_io(&e)))?;
-    Ok(())
+    if bytes.len() > MAX_WRITE_BYTES {
+        return Err(err_string(ToolError::TooLarge {
+            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
+        }));
+    }
+    Ok(bytes)
 }
 
 pub async fn write_file(path: String, content: String) -> Result<(), String> {
@@ -1124,14 +1052,7 @@ pub async fn edit_file(
             "old_string must not be empty",
         )));
     }
-    let bytes = tokio::fs::read(&resolved)
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?;
-    if bytes.len() > MAX_WRITE_BYTES {
-        return Err(err_string(ToolError::TooLarge {
-            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
-        }));
-    }
+    let bytes = read_for_edit(&resolved).await?;
     let original = String::from_utf8(bytes)
         .map_err(|_| err_string(ToolError::invalid("file is not valid UTF-8 — cannot edit")))?;
     let replace_all = replace_all.unwrap_or(false);
@@ -1167,25 +1088,8 @@ pub async fn edit_file(
             message: format!("edited content exceeds {MAX_WRITE_BYTES} bytes"),
         }));
     }
-    let bytes = updated.into_bytes();
-    let target = resolved.clone();
-    // Capture for agent_undo before clobbering. Uses the original bytes we
-    // already have in memory so there's no extra disk read.
-    {
-        let snap_path = resolved.clone();
-        let original_bytes = original.into_bytes();
-        let _ = tokio::task::spawn_blocking(move || {
-            // Push a synthetic snapshot using the bytes we already loaded.
-            super::snapshot::capture_with_bytes(&snap_path, original_bytes, "edit_file");
-        })
-        .await;
-    }
-    // L1: same parent re-confirm as the write_file path before the leaf write.
-    reconfirm_parent_before_write(&target).await?;
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
-        .map_err(|e| err_string(classify_io(&e)))?;
+    // The undo snapshot reuses the original bytes already in memory.
+    write_one_validated(resolved, updated, Some(original.into_bytes()), "edit_file").await?;
     Ok(EditResult {
         replacements,
         new_size,
@@ -1365,11 +1269,10 @@ fn walk_search(
             if entry.metadata().is_ok_and(|md| md.len() > 2 * 1024 * 1024) {
                 continue; // skip files > 2 MiB without reading them
             }
-            let Ok(bytes) = std::fs::read(&p) else {
+            // The file may have grown since the stat above, so cap the read too.
+            let Ok(bytes) = super::safe_io::read(&p, 2 * 1024 * 1024) else {
                 continue;
             };
-            // Defensive fallback: the file may have grown between the stat above
-            // and this read (or metadata() failed), so still cap on actual size.
             if bytes.len() > 2 * 1024 * 1024 {
                 continue; // skip files > 2 MiB
             }
@@ -1524,24 +1427,8 @@ pub async fn multi_edit(path: String, edits: Vec<EditOp>) -> Result<MultiEditRes
         return Err(err_string(ToolError::invalid("at most 100 edits per call")));
     }
     let resolved = validate_for_write(&path).map_err(err_string)?;
-    let bytes = tokio::fs::read(&resolved)
-        .await
-        .map_err(|e| err_string(classify_io(&e)))?;
-    if bytes.len() > MAX_WRITE_BYTES {
-        return Err(err_string(ToolError::TooLarge {
-            message: format!("file exceeds {MAX_WRITE_BYTES} bytes"),
-        }));
-    }
-    // Capture for agent_undo using bytes we already loaded. Pre-edit copy
-    // so a botched multi-step diff is recoverable as one undo.
-    {
-        let snap_path = resolved.clone();
-        let prior_bytes = bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            super::snapshot::capture_with_bytes(&snap_path, prior_bytes, "multi_edit");
-        })
-        .await;
-    }
+    let bytes = read_for_edit(&resolved).await?;
+    let prior_bytes = bytes.clone();
     let mut content = String::from_utf8(bytes)
         .map_err(|_| err_string(ToolError::invalid("file is not valid UTF-8 — cannot edit")))?;
 
@@ -1587,14 +1474,8 @@ pub async fn multi_edit(path: String, edits: Vec<EditOp>) -> Result<MultiEditRes
         }));
     }
     let new_size = content.len() as u64;
-    let bytes = content.into_bytes();
-    let target = resolved.clone();
-    // L1: same parent re-confirm as the write_file path before the leaf write.
-    reconfirm_parent_before_write(&target).await?;
-    tokio::task::spawn_blocking(move || write_nofollow_sync(&target, &bytes, false))
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
-        .map_err(|e| err_string(classify_io(&e)))?;
+    // Pre-edit copy, so a botched multi-step diff is recoverable as one undo.
+    write_one_validated(resolved, content, Some(prior_bytes), "multi_edit").await?;
     Ok(MultiEditResult {
         edits_applied: edits.len() as u32,
         total_replacements,
@@ -1918,14 +1799,9 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         let (orig_lines, orig_bytes): (Vec<String>, Option<Vec<u8>>) = if created {
             (split_lines(""), None)
         } else {
-            let bytes = tokio::fs::read(&resolved)
+            let bytes = read_for_edit(&resolved)
                 .await
-                .map_err(|e| format!("{}: {}", fp.new_path, err_string(classify_io(&e))))?;
-            if bytes.len() > MAX_WRITE_BYTES {
-                return Err(err_string(ToolError::TooLarge {
-                    message: format!("{} exceeds {MAX_WRITE_BYTES} bytes", fp.new_path),
-                }));
-            }
+                .map_err(|e| format!("{}: {e}", fp.new_path))?;
             let lines = {
                 let text = std::str::from_utf8(&bytes).map_err(|_| {
                     err_string(ToolError::invalid(format!(
@@ -2657,6 +2533,52 @@ mod tests {
             write_block: false,
         },
     ];
+
+    #[test]
+    fn writes_into_git_folders_are_refused_with_a_reason() {
+        let _g = WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("r/.git/info")).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into())).unwrap();
+        for p in ["r/.git/config", "r/.git/info/attributes", "r/.GIT/hooks"] {
+            let err = validate_for_write(&root.join(p).to_string_lossy()).unwrap_err();
+            assert!(err.to_string().contains(".git"), "{p}: {err}");
+            assert!(validate_for_read(&root.join("r/.git/info").to_string_lossy()).is_ok());
+        }
+        for p in ["r/.gitignore", "r/.gitattributes", "r/src.git"] {
+            assert!(
+                validate_for_write(&root.join(p).to_string_lossy()).is_ok(),
+                "{p}"
+            );
+        }
+        set_workspace_root(None).unwrap();
+    }
+
+    #[test]
+    fn a_write_after_the_check_does_not_follow_a_swapped_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let (checked, elsewhere) = (root.join("checked"), root.join("elsewhere"));
+        std::fs::create_dir(&checked).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let target = checked.join("f.txt");
+        // The folder is swapped for a link after the path was checked.
+        std::fs::remove_dir(&checked).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &checked).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(write_one_validated(target, "x".into(), None, "write_file"))
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!elsewhere.join("f.txt").exists());
+        let err = rt
+            .block_on(read_for_edit(&checked.join("f.txt")))
+            .unwrap_err();
+        assert!(err.contains("symlink") || err.contains("not"), "{err}");
+    }
 
     #[test]
     fn behavior_snapshot_read_write_battery() {

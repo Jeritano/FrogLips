@@ -59,6 +59,11 @@
     ]
   },
 
+  "writeProtectedDirNames": {
+    "_doc": "Folder names (lowercase, matched without case) whose contents the agent write gate AND the renderer IPC write gate refuse at any depth. `.git` holds config, attributes and hooks that name programs git runs; changes there go through git itself. Reads are not affected, and neither are .gitignore / .gitattributes / .github.",
+    "names": [".git"]
+  },
+
   "credentialBasenames": {
     "_doc": "Filename-only matches anywhere under home (case-folded). prefixes = startsWith; exact = full case-folded equality. Blocks both read and write.",
     "prefixes": [".env"],

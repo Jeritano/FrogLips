@@ -53,7 +53,7 @@ pub async fn roundtable_save_file(dest_path: String, content: String) -> Result<
     }
     let dest = validate_write_dest(&dest_path)?;
     blocking(move || {
-        std::fs::write(&dest, content.as_bytes())
+        crate::agent::safe_io::write(&dest, content.as_bytes(), false, 0o666)
             .map_err(|e| anyhow::anyhow!("write {}: {e}", dest.display()))
     })
     .await

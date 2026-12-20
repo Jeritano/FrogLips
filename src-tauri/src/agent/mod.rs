@@ -16,10 +16,12 @@ pub mod code;
 #[cfg(target_os = "macos")]
 pub mod computer;
 pub mod extras;
+pub mod format;
 pub mod fs;
 pub mod fs_watcher;
 pub mod git;
 pub mod injection_scan;
+pub(crate) mod safe_io;
 pub mod shell;
 pub mod snapshot;
 pub mod system;
@@ -47,10 +49,12 @@ pub use git::{git_branches, git_commit, git_diff, git_log, git_show, git_status,
 
 pub use system::{
     applescript_run, classify_applescript_risk, clipboard_get, clipboard_set, open_app,
-    open_path_in_editor, screenshot, show_notification, ScreenshotResult,
+    open_path_in_editor, resolve_open_target, screenshot, show_notification, OpenTarget,
+    ScreenshotResult,
 };
 
-pub use code::{find_definition, find_references, format_code, read_pdf, FormatResult, PdfResult};
+pub use code::{find_definition, find_references, read_pdf, PdfResult};
+pub use format::{format_code, FormatResult};
 
 pub use browser::{
     BrowserNavigateResult, BrowserOkResult, BrowserScreenshotResult, BrowserTextResult,

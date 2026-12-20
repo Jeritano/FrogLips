@@ -133,9 +133,8 @@ pub fn reveal_log_dir(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(map_err)
 }
 
-/// Open a RAG search hit's source file in the user's default app via the
-/// opener plugin's LaunchServices path (no shell) — same trust boundary as
-/// `open_external` / `reveal_log_dir`.
+/// Show a RAG search hit's source file in the default text editor (Preview for
+/// a PDF). The app is named explicitly, so the file is displayed, never run.
 ///
 /// The webview supplies only the corpus *name* and the *relative* path RAG
 /// itself stored (`RagHit.path`, which is `file.strip_prefix(root)` at ingest
@@ -148,19 +147,15 @@ pub fn reveal_log_dir(app: tauri::AppHandle) -> Result<(), String> {
 ///   * a path that canonicalizes into a protected/credential location
 ///     (`~/.ssh`, the Keychain dir, …) is refused via `is_protected_read_path`,
 ///     matching the ingest-time confinement so an indexed-then-moved symlink
-///     can't be reopened into a protected file.
+///     can't be reopened into a protected file; and
+///   * the real file must be a regular file of a type RAG ingests.
 ///
-/// Byte-range jump (`RagHit.start_byte`) is NOT honored: LaunchServices opens
-/// with the file's default handler, which has no portable "goto offset" — so
-/// this opens the file, not the exact chunk. (The agent's
+/// Byte-range jump (`RagHit.start_byte`) is NOT honored: there is no portable
+/// "goto offset", so this opens the file, not the exact chunk. (The agent's
 /// `open_path_in_editor` does line-jumping, but it takes an absolute path and a
 /// separate gate; reusing it here would widen the input surface.)
 #[tauri::command]
-pub async fn rag_open_hit(
-    corpus_name: String,
-    rel_path: String,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
+pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), String> {
     if corpus_name.trim().is_empty() || corpus_name.len() > 256 {
         return Err("invalid corpus name".into());
     }
@@ -196,13 +191,15 @@ pub async fn rag_open_hit(
         if crate::agent::is_protected_read_path(&target) {
             anyhow::bail!("path is in a protected location");
         }
+        let regular = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file());
+        if !regular || !crate::rag::is_text_ext(&target) {
+            anyhow::bail!("not a document this app indexes");
+        }
         Ok(target)
     })
     .await?;
 
-    app.opener()
-        .open_path(resolved.to_string_lossy(), None::<&str>)
-        .map_err(map_err)
+    crate::agent::system::show_document(&resolved).await
 }
 
 /// Append a diagnostic line to `~/.local-llm-app/diag.log`. Best-effort —

@@ -510,6 +510,8 @@ mod tests {
     }
 
     #[tokio::test]
+    // The lock only keeps other tests from changing the workspace meanwhile.
+    #[allow(clippy::await_holding_lock)]
     async fn watcher_detects_file_create() {
         // watch_path enforces within_workspace against the process-global
         // WORKSPACE_ROOT. Serialize against fs.rs's workspace-mutating tests via

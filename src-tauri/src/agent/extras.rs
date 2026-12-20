@@ -10,8 +10,9 @@
 //! sees the same JSON shape (`{ok:false, kind:"...", message:"..."}`) it
 //! already handles.
 
-use crate::agent::fs::{validate_for_read, validate_for_write};
-use crate::agent::shell::{capped_output, SHELL_TIMEOUT_DEFAULT_SECS};
+use crate::agent::fs::{validate_for_read, validate_for_removal, validate_for_write};
+use crate::agent::safe_io::{self, Entry, Kind};
+use crate::agent::shell::capped_output;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -28,6 +29,22 @@ fn ok_err(kind: &str, msg: impl Into<String>) -> String {
 
 // ── (1) file_op suite ──────────────────────────────────────────────────────
 
+/// Run a filesystem operation on the blocking pool and map its error.
+async fn blocking_io<T: Send + 'static>(
+    op: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|e| ok_err("io", e.to_string()))?
+        .map_err(|e| {
+            let kind = match e.kind() {
+                std::io::ErrorKind::NotFound => "not_found",
+                _ => "io",
+            };
+            ok_err(kind, e.to_string())
+        })
+}
+
 const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap on copy size
 
 #[derive(Serialize)]
@@ -40,7 +57,7 @@ pub struct FileOpResult {
 /// destination are workspace-confined; refuses to clobber an existing
 /// destination unless `overwrite=true`.
 pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<FileOpResult, String> {
-    let src = validate_for_read(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
+    let src = validate_for_removal(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let dst = validate_for_write(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     if !src.exists() {
         return Err(ok_err("not_found", format!("source not found: {from}")));
@@ -51,21 +68,17 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
             "destination exists; pass overwrite=true to replace it",
         ));
     }
-    if let Some(parent) = dst.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| ok_err("io", e.to_string()))?;
-    }
-    // Code re-review H-2: capture source contents BEFORE the rename so
-    // agent_undo can put the file back at its old path. We can't restore
-    // the directory shape of a moved tree, but we can at least save the
-    // single-file move (the common case).
-    let src_snap = src.clone();
-    let _ =
-        tokio::task::spawn_blocking(move || super::snapshot::capture(&src_snap, "move_path")).await;
-    tokio::fs::rename(&src, &dst)
-        .await
-        .map_err(|e| ok_err("io", e.to_string()))?;
+    let (src2, dst2) = (src.clone(), dst.clone());
+    blocking_io(move || {
+        let (from, to) = (Entry::open(&src2)?, Entry::open(&dst2)?);
+        // Code re-review H-2: capture source contents BEFORE the rename so
+        // agent_undo can put the file back at its old path. We can't restore
+        // the directory shape of a moved tree, but we can at least save the
+        // single-file move (the common case).
+        super::snapshot::capture(&src2, "move_path");
+        from.rename_to(&to, overwrite)
+    })
+    .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
@@ -99,39 +112,20 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
             "destination exists; pass overwrite=true to replace it",
         ));
     }
-    if let Some(parent) = dst.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| ok_err("io", e.to_string()))?;
-    }
-    // Code re-review H-2: capture the destination (if it existed) so
-    // agent_undo can put the original back. Source is unchanged by copy
-    // and doesn't need a snapshot.
-    let dst_snap = dst.clone();
-    let _ =
-        tokio::task::spawn_blocking(move || super::snapshot::capture(&dst_snap, "copy_path")).await;
-    // Audit A22: tokio::fs::copy FOLLOWS a dst symlink (open create+truncate),
-    // so a pre-planted symlink at dst lets the write escape the workspace
-    // (validate_for_write only rejected the symlink leaf at check time — a
-    // TOCTOU window remained). Open dst with O_NOFOLLOW so a symlink leaf fails
-    // ELOOP, then stream the copy (no in-memory buffering of large files).
-    let src2 = src.clone();
-    let dst2 = dst.clone();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut srcf = std::fs::File::open(&src2)?;
-        let mut dstf = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&dst2)?;
-        std::io::copy(&mut srcf, &mut dstf)?;
+    let (src2, dst2) = (src.clone(), dst.clone());
+    blocking_io(move || {
+        // The source is opened before the destination is touched, and its size
+        // is bounded again while copying in case it grew.
+        let mut reader = std::io::Read::take(safe_io::open_read(&src2)?, MAX_COPY_BYTES);
+        // Code re-review H-2: capture the destination (if it existed) so
+        // agent_undo can put the original back. Source is unchanged by copy
+        // and doesn't need a snapshot.
+        super::snapshot::capture(&dst2, "copy_path");
+        let mut writer = safe_io::open_write(&dst2, !overwrite, 0o666)?;
+        std::io::copy(&mut reader, &mut writer)?;
         Ok(())
     })
-    .await
-    .map_err(|e| ok_err("io", e.to_string()))?
-    .map_err(|e| ok_err("io", e.to_string()))?;
+    .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
@@ -149,23 +143,22 @@ pub struct DeleteResult {
 /// radius — past that the model should be using a shell with approval).
 pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, String> {
     let resolved =
-        validate_for_write(&path).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
-    let meta = tokio::fs::symlink_metadata(&resolved)
-        .await
-        .map_err(|e| ok_err("not_found", e.to_string()))?;
-    let was_dir = meta.file_type().is_dir();
+        validate_for_removal(&path).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
+    // Everything below acts on this entry, not on the path again.
+    let target = resolved.clone();
+    let entry = std::sync::Arc::new(blocking_io(move || Entry::open(&target)).await?);
+    let probe = entry.clone();
+    let was_dir = blocking_io(move || probe.meta()).await?.kind == Kind::Dir;
     if was_dir {
         if !recursive {
             // Try non-recursive first — succeeds only for empty dirs.
-            tokio::fs::remove_dir(&resolved)
-                .await
-                .map_err(|e| ok_err("io", e.to_string()))?;
+            blocking_io(move || entry.remove_empty_dir()).await?;
         } else {
             // Code re-review H-3: the previous shallow walk (top-level
             // + one nested level) was depth-2-bypassable. A tree shaped
             // root/a/b/<1M files> passed the cap because root had 1 dir
             // and a had 1 dir. Now we walk the FULL tree counting every
-            // descendant before invoking remove_dir_all.
+            // descendant before deleting anything.
             // Code re-review M-NEW-2: walk the tree once, capturing each
             // regular file's contents into the snapshot stack along the
             // way. recursive delete now has the same undo coverage as
@@ -207,32 +200,28 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
                     "recursive delete refused: more than 1000 entries; use shell with approval",
                 ));
             }
-            // Capture each file's contents before remove_dir_all clobbers
+            // Capture each file's contents before the delete clobbers
             // them. Snapshot stack itself is capped at MAX_ENTRIES (50)
             // with FIFO eviction — anything beyond that limit loses undo
             // coverage but the destructive op still proceeds.
-            let _ = tokio::task::spawn_blocking(move || {
+            blocking_io(move || {
                 for path in files_to_snapshot {
                     super::snapshot::capture(&path, "delete_path");
                 }
+                entry.remove_tree()
             })
-            .await;
-            tokio::fs::remove_dir_all(&resolved)
-                .await
-                .map_err(|e| ok_err("io", e.to_string()))?;
+            .await?;
         }
     } else {
         // Code re-review H-2: capture the file bytes before delete so
         // agent_undo can restore. Best-effort; large files (>MAX_PER_ENTRY
         // _BYTES) silently skip the snapshot and lose undo coverage.
         let snap_path = resolved.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            super::snapshot::capture(&snap_path, "delete_path")
+        blocking_io(move || {
+            super::snapshot::capture(&snap_path, "delete_path");
+            entry.remove_file()
         })
-        .await;
-        tokio::fs::remove_file(&resolved)
-            .await
-            .map_err(|e| ok_err("io", e.to_string()))?;
+        .await?;
     }
     Ok(DeleteResult {
         path: resolved.to_string_lossy().into_owned(),
@@ -246,18 +235,16 @@ pub struct MakeDirResult {
     pub created: bool,
 }
 
-/// Create a directory and any missing parents. Idempotent — returns
+/// Create a directory. The parent must exist. Idempotent — returns
 /// `created=false` if the directory already existed.
 pub async fn make_dir(path: String) -> Result<MakeDirResult, String> {
     let resolved =
         validate_for_write(&path).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
-    let existed = resolved.exists();
-    tokio::fs::create_dir_all(&resolved)
-        .await
-        .map_err(|e| ok_err("io", e.to_string()))?;
+    let target = resolved.clone();
+    let created = blocking_io(move || Entry::open(&target)?.make_dir()).await?;
     Ok(MakeDirResult {
         path: resolved.to_string_lossy().into_owned(),
-        created: !existed,
+        created,
     })
 }
 
@@ -302,7 +289,7 @@ pub async fn hash_file(path: String, algorithm: String) -> Result<HashResult, St
     let path_for_io = resolved.clone();
     let hex = tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
         use std::io::Read;
-        let mut f = std::fs::File::open(&path_for_io)?;
+        let mut f = safe_io::open_read(&path_for_io)?;
         let mut buf = [0u8; 65_536];
         if algo == "sha256" {
             let mut h = Sha256::new();
@@ -347,8 +334,8 @@ pub struct DiffResult {
 const MAX_DIFF_INPUT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per side
 
 /// Unified diff between two arbitrary files. Uses `git diff --no-index`
-/// which works outside repos and produces standard unified output. Each
-/// side is capped at 4 MiB.
+/// which works outside repos and produces standard unified output, started by
+/// the same launcher as the git tools. Each side is capped at 4 MiB.
 pub async fn diff_files(left: String, right: String) -> Result<DiffResult, String> {
     let lp = validate_for_read(&left).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let rp = validate_for_read(&right).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
@@ -363,23 +350,7 @@ pub async fn diff_files(left: String, right: String) -> Result<DiffResult, Strin
             ));
         }
     }
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("diff")
-        .arg("--no-index")
-        .arg("--no-color")
-        .arg("--")
-        .arg(&lp)
-        .arg(&rp)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let timeout = Duration::from_secs(SHELL_TIMEOUT_DEFAULT_SECS);
-    let fut = capped_output(cmd, 2 * 1024 * 1024, false);
-    let (out, err, exit) = match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => return Err(ok_err("io", e.to_string())),
-        Err(_) => return Err(ok_err("timeout", "git diff timed out after 30s")),
-    };
+    let (out, err, exit) = super::git::diff_no_index(&lp, &rp, 2 * 1024 * 1024).await?;
     // git diff --no-index exits 0 (identical) or 1 (differ); anything else
     // is a real error.
     if exit != 0 && exit != 1 {
@@ -564,11 +535,111 @@ pub async fn kill_process(req: KillRequest) -> Result<KillResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[tokio::test]
     async fn hash_file_refuses_bad_algorithm() {
         let r = hash_file("/tmp/x".into(), "blake3".into()).await;
         assert!(r.is_err(), "expected algorithm validation failure");
+    }
+
+    /// A symlink-free workspace for one test; the tools use the global root.
+    fn workspace(f: impl FnOnce(&Path)) {
+        let _g = crate::agent::fs::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        crate::agent::fs::set_workspace_root(Some(root.to_string_lossy().into())).unwrap();
+        f(&root);
+        crate::agent::fs::set_workspace_root(None).unwrap();
+    }
+
+    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn file_operations_work_in_a_normal_folder() {
+        workspace(|root| {
+            let (a, b, c) = (root.join("a.txt"), root.join("b.txt"), root.join("c.txt"));
+            std::fs::write(&a, "one").unwrap();
+            block_on(copy_path(s(&a), s(&b), false)).unwrap();
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "one");
+            assert!(block_on(copy_path(s(&a), s(&b), false)).is_err());
+            std::fs::write(&a, "two").unwrap();
+            block_on(copy_path(s(&a), s(&b), true)).unwrap();
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+            block_on(move_path(s(&b), s(&c), false)).unwrap();
+            assert!(!b.exists() && c.exists());
+            assert!(block_on(move_path(s(&a), s(&c), false)).is_err());
+            let dir = root.join("d");
+            assert!(block_on(make_dir(s(&dir))).unwrap().created);
+            assert!(!block_on(make_dir(s(&dir))).unwrap().created);
+            std::fs::write(dir.join("x"), "x").unwrap();
+            assert!(block_on(delete_path(s(&dir), false)).is_err());
+            assert!(block_on(delete_path(s(&dir), true)).unwrap().was_dir);
+            assert!(!dir.exists());
+            assert!(!block_on(delete_path(s(&c), false)).unwrap().was_dir);
+        });
+    }
+
+    #[test]
+    fn git_folders_cannot_be_changed_with_file_tools() {
+        workspace(|root| {
+            let git = root.join("repo/.git");
+            std::fs::create_dir_all(git.join("hooks")).unwrap();
+            std::fs::write(git.join("config"), "[core]\n").unwrap();
+            let src = root.join("hook.sh");
+            std::fs::write(&src, "#!/bin/sh\n").unwrap();
+            let hook = s(&git.join("hooks/pre-commit"));
+            for (op, r) in [
+                (
+                    "copy",
+                    block_on(copy_path(s(&src), hook.clone(), false)).err(),
+                ),
+                (
+                    "move",
+                    block_on(move_path(s(&src), hook.clone(), false)).err(),
+                ),
+                ("mkdir", block_on(make_dir(s(&git.join("info")))).err()),
+                (
+                    "delete",
+                    block_on(delete_path(s(&git.join("config")), false)).err(),
+                ),
+                (
+                    "move out",
+                    block_on(move_path(s(&git), s(&root.join("g")), false)).err(),
+                ),
+            ] {
+                let e = r.unwrap_or_else(|| panic!("{op} must be refused"));
+                assert!(e.contains(".git"), "{op}: {e}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(git.join("config")).unwrap(),
+                "[core]\n"
+            );
+            // Files named like git's, outside a .git folder, are ordinary files.
+            let ignore = root.join("repo/.gitignore");
+            block_on(copy_path(s(&src), s(&ignore), false)).unwrap();
+            assert!(ignore.exists());
+        });
+    }
+
+    #[test]
+    fn a_folder_holding_a_protected_location_is_not_removed() {
+        let _g = crate::agent::fs::WS_TEST_LOCK.lock();
+        crate::agent::fs::set_workspace_root(None).unwrap();
+        let Some(home) = dirs::home_dir() else { return };
+        // Only validated: the gate must refuse before anything is touched.
+        let err = crate::agent::fs::validate_for_removal(&s(&home)).unwrap_err();
+        assert!(err.to_string().contains("protected"), "{err}");
     }
 
     #[tokio::test]
