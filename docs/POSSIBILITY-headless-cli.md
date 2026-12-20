@@ -68,7 +68,7 @@ structure so the loop logic is never forked.
 - **Single clean seam.** All ~198 tool calls funnel through one file
   (`src/lib/tauri-api.ts`) → swap that facade, the loop is unaware.
 - **Backends:** Ollama = pure HTTP to `127.0.0.1:11434` (trivially headless).
-  MLX = pure HTTP to `:8080` (headless + spawn `mlx_lm.server`). Native
+  MLX = pure HTTP to a per-launch loopback port with a bearer token (headless + spawn `mlx_lm.server` through the guard). Native
   `mistralrs` = in-process + Metal, streams via **Tauri events** today (needs a
   refactor before it's headless-clean) — defer.
 
