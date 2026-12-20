@@ -120,7 +120,7 @@ const CHANNELS: ChannelSpec[] = [
         key: "auth_serv_id",
         label: "Trusted mail server",
         placeholder: "mx.google.com",
-        hint: "The server name your provider writes first in the Authentication-Results header of mail you receive (Gmail: mx.google.com). The From line of an email can be forged, so mail is accepted only when this server confirms the sender (DMARC or aligned DKIM pass). Required: without it all incoming mail is ignored.",
+        hint: "The server name your provider writes first in the Authentication-Results header of mail you receive (Gmail: mx.google.com). The From line of an email can be forged, so mail is accepted only when this server confirms the sender's domain (DMARC or aligned DKIM pass); anyone who can send as that domain passes. Microsoft 365 and Outlook.com write no server name there and are not supported yet. Required: without it all incoming mail is ignored.",
       },
     ],
     creds: "Use your provider's IMAP/SMTP hosts. For Gmail, create an App Password (2FA required).",
@@ -471,7 +471,8 @@ export function MessagingView() {
                 Remote (chat) runs are locked to <strong>read-only tools</strong> —
                 no shell, file writes, web access, or desktop control. Links in
                 replies are defanged and link previews are switched off, and a
-                reply goes only to the allowed sender who asked. The gateway runs
+                reply goes only to the conversation the allowed sender opened (the
+                whole room when group chats are on). The gateway runs
                 only while Froglips is open.
               </div>
 

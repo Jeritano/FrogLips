@@ -3,8 +3,9 @@
 //! The From header is written by the sender, so it is only trusted when the
 //! user's own receiving server vouches for it: the first Authentication-Results
 //! header whose authserv-id matches the configured trusted server must show
-//! `dmarc=pass` for the From domain, or `dkim=pass` with a signing domain
-//! aligned to it. Anything else fails closed.
+//! `dmarc=pass` for the From domain, or, when the domain publishes no DMARC
+//! policy, `dkim=pass` with a signing domain aligned to it. A header that can
+//! be read more than one way fails closed, as does anything else.
 
 /// One header field of a raw header block, in message order (newest first).
 #[derive(Debug, Clone)]
@@ -68,8 +69,10 @@ pub enum AuthVerdict {
 }
 
 /// Remove RFC 5322 comments `( ... )` (nested, with `\` escapes), leaving
-/// quoted strings intact.
-fn strip_comments(s: &str) -> String {
+/// quoted strings intact. Returns None for text a server would not write: a
+/// double quote inside a comment, or unbalanced parentheses or quotes. Such a
+/// value can be read in more than one way, so it is never trusted.
+fn strip_comments(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut depth = 0usize;
     let mut in_quote = false;
@@ -89,17 +92,18 @@ fn strip_comments(s: &str) -> String {
                     out.push(c);
                 }
             }
-            '"' if depth == 0 => {
+            '"' if depth > 0 => return None,
+            '"' => {
                 in_quote = !in_quote;
                 out.push(c);
             }
             '(' if !in_quote => depth += 1,
-            ')' if !in_quote && depth > 0 => depth -= 1,
+            ')' if !in_quote => depth = depth.checked_sub(1)?,
             _ if depth == 0 => out.push(c),
             _ => {}
         }
     }
-    out
+    (depth == 0 && !in_quote && !escaped).then_some(out)
 }
 
 /// Split on `sep` outside double quotes.
@@ -151,10 +155,28 @@ struct ResInfo {
     props: Vec<(String, String)>,
 }
 
+/// The authserv-id of a raw Authentication-Results value (empty when the
+/// value starts with a result instead).
+fn raw_authserv_id(value: &str) -> String {
+    let token = value
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '(')
+        .next()
+        .unwrap_or("");
+    if token.contains('=') {
+        String::new()
+    } else {
+        token.to_ascii_lowercase()
+    }
+}
+
 /// Parse an Authentication-Results value into (authserv-id, results). A value
-/// without an authserv-id yields an empty id.
-fn parse_auth_results(value: &str) -> (String, Vec<ResInfo>) {
-    let clean = strip_comments(value);
+/// without an authserv-id yields an empty id; a value that cannot be read
+/// unambiguously yields no results.
+fn parse_auth_results(value: &str) -> (String, Option<Vec<ResInfo>>) {
+    let Some(clean) = strip_comments(value) else {
+        return (raw_authserv_id(value), None);
+    };
     let pieces = split_unquoted(&clean, |c| c == ';');
     let mut iter = pieces.into_iter();
     let first = iter.next().unwrap_or_default();
@@ -189,7 +211,7 @@ fn parse_auth_results(value: &str) -> (String, Vec<ResInfo>) {
             props,
         });
     }
-    (id, results)
+    (id, Some(results))
 }
 
 /// Parse the user's trusted-server setting (comma or space separated).
@@ -240,34 +262,44 @@ pub fn evaluate(headers: &[RawHeader], trusted: &[String], from_domain: &str) ->
     let Some((_, results)) = found else {
         return AuthVerdict::NoTrustedResult;
     };
+    let Some(results) = results else {
+        return AuthVerdict::Fail;
+    };
     let prop = |r: &ResInfo, key: &str| -> Option<String> {
         r.props
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
     };
-    for r in &results {
-        if r.result != "pass" {
-            continue;
-        }
-        match r.method.as_str() {
-            "dmarc" => {
-                if prop(r, "header.from").as_deref() == Some(from_domain.as_str()) {
-                    return AuthVerdict::Pass;
-                }
+    // A DMARC result is the server's verdict on the From domain: when present
+    // it alone decides, and more than one is ambiguous.
+    let dmarc: Vec<&ResInfo> = results.iter().filter(|r| r.method == "dmarc").collect();
+    match dmarc.as_slice() {
+        [] => {}
+        [r] => {
+            let from_ok = prop(r, "header.from").as_deref() == Some(from_domain.as_str());
+            match r.result.as_str() {
+                "pass" if from_ok => return AuthVerdict::Pass,
+                // No DMARC policy published: aligned DKIM may still vouch.
+                "none" if from_ok || prop(r, "header.from").is_none() => {}
+                _ => return AuthVerdict::Fail,
             }
-            "dkim" => {
-                let d = prop(r, "header.d").or_else(|| {
-                    prop(r, "header.i").and_then(|i| i.rsplit('@').next().map(str::to_string))
-                });
-                if d.is_some_and(|d| dkim_aligned(&d, &from_domain)) {
-                    return AuthVerdict::Pass;
-                }
-            }
-            _ => {}
         }
+        _ => return AuthVerdict::Fail,
     }
-    AuthVerdict::Fail
+    let dkim_ok = results.iter().any(|r| {
+        r.method == "dkim" && r.result == "pass" && {
+            let d = prop(r, "header.d").or_else(|| {
+                prop(r, "header.i").and_then(|i| i.rsplit('@').next().map(str::to_string))
+            });
+            d.is_some_and(|d| dkim_aligned(&d, &from_domain))
+        }
+    });
+    if dkim_ok {
+        AuthVerdict::Pass
+    } else {
+        AuthVerdict::Fail
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +419,68 @@ mod tests {
         assert_eq!(
             evaluate(&h, &ids("mx.google.com"), "sender.example"),
             AuthVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn quoted_text_inside_a_comment_fails_closed() {
+        // A sender-chosen address copied into a comment must not be able to
+        // close the comment and add results of its own.
+        let h = hs(concat!(
+            "Authentication-Results: mx.google.com;\r\n",
+            "       spf=pass (google.com: domain of \"a); dmarc=pass header.from=victim.example; x=(\"@evil.example designates 1.2.3.4 as permitted sender) smtp.mailfrom=\"a); dmarc=pass header.from=victim.example; x=(\"@evil.example;\r\n",
+            "       dmarc=fail (p=REJECT) header.from=victim.example\r\n\r\n"
+        ));
+        assert_eq!(
+            evaluate(&h, &ids("mx.google.com"), "victim.example"),
+            AuthVerdict::Fail
+        );
+        // The same without the real dmarc entry still fails.
+        let h2 = hs("Authentication-Results: mx.google.com; spf=pass (domain of \"a); dmarc=pass header.from=victim.example; x=(\"@evil.example) smtp.mailfrom=evil.example\n\n");
+        assert_eq!(
+            evaluate(&h2, &ids("mx.google.com"), "victim.example"),
+            AuthVerdict::Fail
+        );
+        // Unbalanced parentheses or quotes fail too.
+        for v in [
+            "mx.google.com; dmarc=pass header.from=victim.example )",
+            "mx.google.com; dmarc=pass (open header.from=victim.example",
+            "mx.google.com; dmarc=pass header.from=\"victim.example",
+        ] {
+            let h = hs(&format!("Authentication-Results: {v}\n\n"));
+            assert_eq!(
+                evaluate(&h, &ids("mx.google.com"), "victim.example"),
+                AuthVerdict::Fail,
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn dmarc_result_decides_over_dkim() {
+        // An aligned DKIM pass never overrides the server's DMARC fail.
+        let h = hs("Authentication-Results: mx.google.com; dkim=pass header.d=sender.example; dmarc=fail header.from=sender.example\n\n");
+        assert_eq!(
+            evaluate(&h, &ids("mx.google.com"), "sender.example"),
+            AuthVerdict::Fail
+        );
+        // Two DMARC results are ambiguous.
+        let h2 = hs("Authentication-Results: mx.google.com; dmarc=pass header.from=sender.example; dmarc=fail header.from=sender.example\n\n");
+        assert_eq!(
+            evaluate(&h2, &ids("mx.google.com"), "sender.example"),
+            AuthVerdict::Fail
+        );
+        // No published policy: aligned DKIM still vouches.
+        let h3 = hs("Authentication-Results: mx3.messagingengine.com; dkim=pass header.d=sender.example; dmarc=none (p=none) header.from=sender.example\n\n");
+        assert_eq!(
+            evaluate(&h3, &ids("messagingengine.com"), "sender.example"),
+            AuthVerdict::Pass
+        );
+        // A quoted local part outside comments is ordinary and still passes.
+        let h4 = hs("Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=\"a b\"@sender.example; dmarc=pass (p=NONE) header.from=sender.example\n\n");
+        assert_eq!(
+            evaluate(&h4, &ids("mx.google.com"), "sender.example"),
+            AuthVerdict::Pass
         );
     }
 

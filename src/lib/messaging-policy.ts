@@ -54,11 +54,12 @@ export const SAFE_REMOTE_TOOLS: readonly string[] = [
 // read a local secret and exfiltrate it to an attacker URL with no human to
 // veto it (sec audit 2026-06 HIGH). Remote runs may read local context and reply
 // to the (allowlisted) requester over the chat channel. The reply itself is the
-// one outbound path, so it is constrained in Rust (messaging::send): links in
-// the reply are defanged and platform link previews/unfurls are switched off,
-// so posting a reply never makes a server fetch a URL the model wrote; and a
-// reply goes only to a conversation an allowed sender opened on a channel that
-// is still enabled. Runs also carry egressPolicy "deny". Re-enabling web tools
+// one outbound path, so it is constrained in Rust (messaging::send): schemes,
+// hosts (named, punycode or numeric) and protocol-relative prefixes in the
+// reply are defanged, markdown link and image syntax is broken, and platform
+// link previews/unfurls are switched off, so posting a reply does not make a
+// server or client fetch a URL the model wrote; and a reply goes only to a
+// conversation an allowed sender opened on a channel that is still enabled. Runs also carry egressPolicy "deny". Re-enabling web tools
 // for a remote channel must be a deliberate, separately-gated decision — never
 // the default.
 

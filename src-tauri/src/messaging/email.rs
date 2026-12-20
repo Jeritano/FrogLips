@@ -1,8 +1,9 @@
 //! Email connector — IMAP (receive) + SMTP (send) over TLS, all pure-Rust rustls.
 //!
 //! Receive: every ~20s INBOX is checked for messages newer than a persisted
-//! UID cursor (the first start only records the cursor, so old mail is never
-//! treated as new instructions). For each message only the size and headers
+//! UID cursor tied to the account and mailbox generation (a first start, or a
+//! different account, only records the cursor, so old mail is never treated
+//! as new instructions). For each message only the size and headers
 //! are fetched first. The body is downloaded only for a message with exactly
 //! one From address that is allowlisted, whose domain the trusted receiving
 //! server authenticated (DMARC or aligned DKIM pass), and that is under the
@@ -59,9 +60,18 @@ const PARSE_BUDGET: Duration = Duration::from_secs(30);
 /// Parse threads allowed to run at once (a timed-out parse keeps its thread).
 const MAX_PARSES_IN_FLIGHT: usize = 2;
 
-const SETUP_HINT: &str = "set “Trusted mail server” in the Email channel to the server name your provider writes first in the Authentication-Results header (Gmail: mx.google.com)";
+const SETUP_HINT: &str = "set “Trusted mail server” in the Email channel to the server name your provider writes first in the Authentication-Results header (Gmail: mx.google.com; Microsoft 365 and Outlook.com write no server name there and are not supported yet)";
 
 static PARSES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+const PARSER_BUSY: &str = "the mail parser is still busy with an earlier message";
+
+/// Tries for one message whose download or parse fails for a passing reason,
+/// before it is skipped with a notice.
+const MAX_TRIES: u32 = 3;
+
+/// The message currently being retried: (cursor prefix, UID, failed tries).
+static RETRY: Lazy<Mutex<Option<(String, u32, u32)>>> = Lazy::new(|| Mutex::new(None));
 
 /// Reply threading data per sender address (lowercase): (Message-ID, Subject).
 type ReplyCtx = HashMap<String, (Option<String>, String)>;
@@ -321,7 +331,7 @@ pub(crate) fn screen_message(
             "Mail from {addr} was ignored: {SETUP_HINT}."
         ))),
         AuthVerdict::NoTrustedResult => Screen::Block(Some(format!(
-            "Mail from {addr} was ignored: it carries no Authentication-Results header from your trusted mail server. Check the “Trusted mail server” setting."
+            "Mail from {addr} was ignored: it carries no Authentication-Results header from your trusted mail server. Check the “Trusted mail server” setting (Microsoft 365 and Outlook.com write no server name there and are not supported yet)."
         ))),
         AuthVerdict::Fail => Screen::Block(Some(format!(
             "Mail from {addr} was ignored: your mail server could not confirm it came from {domain} (no DMARC or aligned DKIM pass)."
@@ -358,7 +368,7 @@ async fn parse_body(raw: Vec<u8>) -> Result<String, String> {
     }
     if PARSES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_PARSES_IN_FLIGHT {
         PARSES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        return Err("the mail parser is still busy with an earlier message".into());
+        return Err(PARSER_BUSY.into());
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<String>, ()>>();
     let spawned = std::thread::Builder::new()
@@ -430,9 +440,49 @@ where
     }
 }
 
-fn parse_cursor(s: &str) -> Option<(u32, u32)> {
-    let (v, u) = s.split_once(':')?;
-    Some((v.trim().parse().ok()?, u.trim().parse().ok()?))
+/// Short stable id of the mailbox a cursor belongs to.
+fn account_key(host: &str, port: u16, username: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!(
+        "{}\n{port}\n{}",
+        host.trim().to_ascii_lowercase(),
+        username.trim().to_lowercase()
+    ));
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cursor text `account:uidvalidity:last-uid`.
+fn format_cursor(account: &str, validity: u32, last: u32) -> String {
+    format!("{account}:{validity}:{last}")
+}
+
+/// The last handled UID, if the cursor belongs to this account and mailbox
+/// generation. Anything else counts as a first start.
+fn cursor_last(saved: &str, account: &str, validity: u32) -> Option<u32> {
+    let mut it = saved.trim().splitn(3, ':');
+    let (a, v, u) = (it.next()?, it.next()?, it.next()?);
+    (a == account && v.parse::<u32>().ok()? == validity).then_some(u.parse().ok()?)
+}
+
+/// Record a passing failure for `uid`; true once it has failed `MAX_TRIES`
+/// times, when the caller skips it.
+fn retry_exhausted(prefix: &str, uid: u32) -> bool {
+    let mut r = RETRY.lock();
+    let tries = match r.as_ref() {
+        Some((p, u, n)) if p == prefix && *u == uid => n + 1,
+        _ => 1,
+    };
+    if tries >= MAX_TRIES {
+        *r = None;
+        true
+    } else {
+        *r = Some((prefix.to_string(), uid, tries));
+        false
+    }
+}
+
+fn clear_retry() {
+    *RETRY.lock() = None;
 }
 
 fn remember_reply(from_lc: &str, message_id: Option<String>, subject: &str) {
@@ -449,6 +499,7 @@ struct Account {
     username: String,
     own_lc: String,
     trusted: Vec<String>,
+    key: String,
 }
 
 #[derive(Default)]
@@ -487,6 +538,7 @@ pub async fn run(mut ctx: GwCtx) {
 
     set_username("email", Some(username.clone()));
     let acct = Account {
+        key: account_key(&host, port, &username),
         host,
         port,
         own_lc: username.to_lowercase(),
@@ -526,30 +578,27 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         .map_err(|_| "select INBOX timed out".to_string())?
         .map_err(|e| format!("select INBOX failed: {e}"))?;
     let validity = mailbox.uid_validity.unwrap_or(0);
+    let prefix = format!("{}:{validity}", acct.key);
+    let advance = |uid: u32| super::save_cursor("email", &format_cursor(&acct.key, validity, uid));
 
-    let last = match super::load_cursor("email")
-        .as_deref()
-        .and_then(parse_cursor)
-    {
-        Some((v, last)) if v == validity => last,
-        _ => {
-            // First start, or the mailbox was rebuilt: begin after the newest
-            // message so existing mail is never run as new instructions.
-            let newest = match mailbox.uid_next {
-                Some(n) => n.saturating_sub(1),
-                None => {
-                    let all =
-                        tokio::time::timeout(Duration::from_secs(30), session.uid_search("ALL"))
-                            .await
-                            .map_err(|_| "search timed out".to_string())?
-                            .map_err(|e| format!("search failed: {e}"))?;
-                    all.into_iter().max().unwrap_or(0)
-                }
-            };
-            super::save_cursor("email", &format!("{validity}:{newest}"));
-            let _ = session.logout().await;
-            return Ok(PollOutcome::default());
-        }
+    let saved = super::load_cursor("email").unwrap_or_default();
+    let Some(last) = cursor_last(&saved, &acct.key, validity) else {
+        // First start, another account, or the mailbox was rebuilt: begin
+        // after the newest message so existing mail is never run as new
+        // instructions.
+        let newest = match mailbox.uid_next {
+            Some(n) => n.saturating_sub(1),
+            None => {
+                let all = tokio::time::timeout(Duration::from_secs(30), session.uid_search("ALL"))
+                    .await
+                    .map_err(|_| "search timed out".to_string())?
+                    .map_err(|e| format!("search failed: {e}"))?;
+                all.into_iter().max().unwrap_or(0)
+            }
+        };
+        advance(newest);
+        let _ = session.logout().await;
+        return Ok(PollOutcome::default());
     };
 
     // UIDs are stable identifiers, unlike sequence numbers (review M6).
@@ -564,26 +613,46 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
     uids.sort_unstable();
     uids.truncate(MAX_PER_POLL);
 
+    // The cursor moves past a message only once it is screened out or about
+    // to be run, so a passing failure retries it on the next poll (at most
+    // MAX_TRIES times) and a run never repeats.
+    let skip_note = |from: &str| {
+        format!("A message from {from} could not be read after {MAX_TRIES} tries and was skipped.")
+    };
     let mut out = PollOutcome::default();
     for uid in uids {
-        // Advance first: a message is handled at most once, even if the
-        // handling below fails or the app stops mid-way.
-        super::save_cursor("email", &format!("{validity}:{uid}"));
-
-        let head = fetch_uid(
+        let head = match fetch_uid(
             &mut session,
             uid,
             &format!("(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"),
         )
-        .await?;
-        let Some(f) = head.first() else { continue };
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                if retry_exhausted(&prefix, uid) {
+                    advance(uid);
+                    return Err(format!("{e}; {}", skip_note("an unknown sender")));
+                }
+                return Err(e);
+            }
+        };
+        let Some(f) = head.first() else {
+            // Gone from the mailbox.
+            advance(uid);
+            continue;
+        };
         let header = f.header().map(<[u8]>::to_vec).unwrap_or_default();
         let screen = screen_message(&header, f.size, &acct.own_lc, &acct.trusted, |a| {
             ctx.allowed.contains(a)
         });
         let msg = match screen {
-            Screen::Drop => continue,
+            Screen::Drop => {
+                advance(uid);
+                continue;
+            }
             Screen::Block(note) => {
+                advance(uid);
                 bump_blocked("email");
                 if note.is_some() {
                     out.notice = note;
@@ -594,13 +663,29 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         };
         // Rate limit (also re-checks the allowlist).
         if !accept(ctx, &msg.from_lc) {
+            out.notice = Some(format!(
+                "A message from {} was not run: too many messages from this sender in the last minute.",
+                msg.from
+            ));
+            advance(uid);
             continue;
         }
-        let body = fetch_uid(&mut session, uid, "BODY.PEEK[]").await?;
+        let body = match fetch_uid(&mut session, uid, "BODY.PEEK[]").await {
+            Ok(b) => b,
+            Err(e) => {
+                if retry_exhausted(&prefix, uid) {
+                    advance(uid);
+                    return Err(format!("{e}; {}", skip_note(&msg.from)));
+                }
+                return Err(e);
+            }
+        };
         let Some(raw) = body.first().and_then(|f| f.body()).map(<[u8]>::to_vec) else {
+            advance(uid);
             continue;
         };
         if raw.len() > MAX_MESSAGE_BYTES as usize {
+            advance(uid);
             out.notice = Some(format!(
                 "A message from {} was ignored: it is larger than 2 MB.",
                 msg.from
@@ -609,11 +694,24 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         }
         let text = match parse_body(raw).await {
             Ok(t) => t,
+            Err(why) if why == PARSER_BUSY => {
+                if retry_exhausted(&prefix, uid) {
+                    advance(uid);
+                    out.notice = Some(skip_note(&msg.from));
+                    continue;
+                }
+                // Try again next poll; later messages wait behind it.
+                out.notice = Some(format!("A message from {} is waiting: {why}.", msg.from));
+                break;
+            }
             Err(why) => {
+                advance(uid);
                 out.notice = Some(format!("A message from {} was skipped: {why}.", msg.from));
                 continue;
             }
         };
+        advance(uid);
+        clear_retry();
         mark_seen(&mut session, uid).await;
         remember_reply(&msg.from_lc, msg.message_id.clone(), &msg.subject);
         let subject = if msg.subject.is_empty() {
@@ -1051,8 +1149,41 @@ mod tests {
 
     #[test]
     fn cursor_round_trip() {
-        assert_eq!(parse_cursor("12:345"), Some((12, 345)));
-        assert_eq!(parse_cursor("junk"), None);
+        let a = account_key("imap.example.com", 993, "me@example.com");
+        assert_eq!(cursor_last(&format_cursor(&a, 12, 345), &a, 12), Some(345));
+        // Host and username case do not change the account.
+        assert_eq!(a, account_key("IMAP.example.com", 993, "Me@example.com"));
+        assert_eq!(cursor_last("junk", &a, 12), None);
+        // A rebuilt mailbox starts over.
+        assert_eq!(cursor_last(&format_cursor(&a, 12, 345), &a, 13), None);
+    }
+
+    #[test]
+    fn cursor_from_another_account_starts_over() {
+        let old = account_key("imap.example.com", 993, "me@example.com");
+        let saved = format_cursor(&old, 1, 900);
+        for new in [
+            account_key("imap.other.example", 993, "me@example.com"),
+            account_key("imap.example.com", 143, "me@example.com"),
+            account_key("imap.example.com", 993, "you@example.com"),
+        ] {
+            // Same UIDVALIDITY, different mailbox: never reuse the old cursor.
+            assert_eq!(cursor_last(&saved, &new, 1), None);
+        }
+        // The two-part form used before accounts were recorded starts over.
+        assert_eq!(cursor_last("1:900", &old, 1), None);
+    }
+
+    #[test]
+    fn passing_failures_retry_then_skip() {
+        assert!(!retry_exhausted("k:1", 7));
+        assert!(!retry_exhausted("k:1", 7));
+        assert!(retry_exhausted("k:1", 7));
+        // Another message starts its own count.
+        assert!(!retry_exhausted("k:1", 8));
+        clear_retry();
+        assert!(!retry_exhausted("k:1", 8));
+        clear_retry();
     }
 
     #[test]

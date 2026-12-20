@@ -16,6 +16,7 @@
 //! tokens / passwords) live in the Keychain (`messaging:<channel>`), never in
 //! events or settings, and are scrubbed from every status and error string.
 
+mod defang;
 mod discord;
 mod email;
 mod mail_auth;
@@ -24,6 +25,8 @@ mod mattermost;
 mod slack;
 mod telegram;
 mod transport;
+
+pub use defang::defang_reply;
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -227,127 +230,6 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-// ── Reply sanitising ────────────────────────────────────────────────────────
-
-fn is_dot(c: char) -> bool {
-    matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
-}
-
-fn is_host_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '-' || c == '_' || is_dot(c)
-}
-
-/// File extensions that are not top-level domains, so names like
-/// `vite.config.ts` are left readable.
-const NOT_TLDS: &[&str] = &[
-    "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "toml", "yaml", "yml", "lock", "txt", "log",
-    "cfg", "conf", "ini", "env", "gz", "tgz", "bz2", "xz", "html", "htm", "css", "scss", "map",
-    "svg", "png", "jpg", "jpeg", "gif", "webp", "pdf", "csv", "tsv", "xml", "hpp", "cpp", "java",
-    "kt", "swift", "rb", "php", "lua", "sql", "wasm", "bin", "exe", "dll", "dylib", "plist", "bak",
-    "tmp", "orig", "patch", "diff", "mdx", "rst", "go", "vue", "svelte", "proto", "gradle",
-];
-
-fn is_ipv4_labels(labels: &[&str]) -> bool {
-    labels.len() == 4
-        && labels
-            .iter()
-            .all(|l| !l.is_empty() && l.len() <= 3 && l.parse::<u16>().is_ok_and(|n| n <= 255))
-}
-
-/// Whether a run of host characters would be turned into a live link that a
-/// platform or mail scanner could fetch while carrying data.
-fn should_defang(
-    run: &str,
-    after_scheme: bool,
-    prev: Option<char>,
-    next: Option<char>,
-    next2: Option<char>,
-) -> bool {
-    let trimmed = run.trim_matches(|c: char| is_dot(c) || c == '-' || c == '_');
-    if !trimmed.chars().any(is_dot) {
-        return false;
-    }
-    let labels: Vec<&str> = trimmed.split(is_dot).collect();
-    if labels.iter().any(|l| l.is_empty()) {
-        return false;
-    }
-    let last = labels[labels.len() - 1];
-    let tld_like = last.chars().count() >= 2
-        && last.chars().all(char::is_alphabetic)
-        && !NOT_TLDS.contains(&last.to_lowercase().as_str());
-    if !(tld_like || is_ipv4_labels(&labels)) {
-        return false;
-    }
-    let has_path = matches!(next, Some('/' | '?' | '#' | '\\'))
-        || (next == Some(':') && next2.is_some_and(|c| c.is_ascii_digit()));
-    if after_scheme || has_path {
-        return true;
-    }
-    if prev == Some('@') {
-        // The domain of an e-mail address: rendered as mailto, never fetched.
-        return false;
-    }
-    labels.len() >= 3 || labels[0].eq_ignore_ascii_case("www")
-}
-
-/// Neutralise links in a remote reply so neither the chat platform nor a mail
-/// scanner can fetch a URL the model wrote: `://` becomes `[:]//` and the dots
-/// of any host that carries a path, subdomain or scheme become `[.]`. Invisible
-/// characters that could hide a link from this pass are removed. The text stays
-/// readable for a person.
-pub fn defang_reply(text: &str) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
-            )
-        })
-        .collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut i = 0;
-    while i < n {
-        let c = chars[i];
-        if c == ':' && i + 2 < n && chars[i + 1] == '/' && chars[i + 2] == '/' {
-            out.push_str("[:]//");
-            i += 3;
-            continue;
-        }
-        if is_host_char(c) {
-            let start = i;
-            while i < n && is_host_char(chars[i]) {
-                i += 1;
-            }
-            let run: String = chars[start..i].iter().collect();
-            let after_scheme = start >= 3 && chars[start - 3..start] == [':', '/', '/'];
-            let prev = start.checked_sub(1).map(|p| chars[p]);
-            if should_defang(
-                &run,
-                after_scheme,
-                prev,
-                chars.get(i).copied(),
-                chars.get(i + 1).copied(),
-            ) {
-                for ch in run.chars() {
-                    if is_dot(ch) {
-                        out.push_str("[.]");
-                    } else {
-                        out.push(ch);
-                    }
-                }
-            } else {
-                out.push_str(&run);
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
 }
 
 // ── Secret scrubbing ────────────────────────────────────────────────────────
@@ -886,43 +768,6 @@ mod tests {
         let parts = chunk(&s, 8);
         assert!(parts.iter().all(|p| p.chars().count() <= 8));
         assert_eq!(parts.concat(), s);
-    }
-
-    #[test]
-    fn defang_breaks_links_that_carry_data() {
-        let d = defang_reply("status: https://evil.example/s?d=c2VjcmV0 done");
-        assert!(!d.contains("://"), "{d}");
-        assert!(!d.contains("evil.example"), "{d}");
-        assert!(d.contains("evil[.]example/s?d=c2VjcmV0"), "{d}");
-        // Markdown image and link forms.
-        let img = defang_reply("![x](https://img.evil.example/p.png?q=1)");
-        assert!(!img.contains("://") && !img.contains("img.evil"), "{img}");
-        // Bare host with a path, a port, or a data-bearing subdomain.
-        assert!(defang_reply("see evil.example/x?d=1").contains("evil[.]example/x"));
-        assert!(defang_reply("evil.example:8080/x").contains("evil[.]example:8080"));
-        assert!(defang_reply("c2VjcmV0.evil.example").contains("c2VjcmV0[.]evil[.]example"));
-        assert!(defang_reply("www.evil.example").contains("www[.]evil[.]example"));
-        // A host hidden in a query string is caught as well.
-        let q = defang_reply("hxxp evil.example/a?next=data.evil.example");
-        assert!(!q.contains("data.evil"), "{q}");
-        // Invisible characters cannot hide a link from the pass.
-        let z = defang_reply("https:\u{200B}//evil.example/x");
-        assert!(!z.contains("://") && !z.contains("evil.example"), "{z}");
-        // IPv4 with a path.
-        assert!(defang_reply("10.1.2.3/x").contains("10[.]1[.]2[.]3/x"));
-    }
-
-    #[test]
-    fn defang_leaves_ordinary_text_readable() {
-        for s in [
-            "Edit src/main.rs and README.md, then run vite.config.ts.",
-            "Version 1.2.3 is out, e.g. today.",
-            "Mail bob@mail.example.com or see example.com.",
-            "tsconfig.node.json and foo.test.tsx",
-            "Plain words only.",
-        ] {
-            assert_eq!(defang_reply(s), s);
-        }
     }
 
     #[test]
