@@ -108,8 +108,8 @@ After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fall
 
 Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
 
-In **Auto** mode, facts from a turn whose context held attached files, document
-excerpts or tool output (in this turn or earlier in the chat) go to the
+In **Auto** mode, facts from a turn whose context held attached files, images,
+document excerpts or tool output (in this turn or earlier in the chat) go to the
 **pending** queue instead, so you approve them first.
 
 ### Memories panel

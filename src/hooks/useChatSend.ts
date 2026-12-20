@@ -1122,11 +1122,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             }
 
             if (mode === "queue" || mode === "direct") {
-              // Facts drawn from a turn whose context held tool output or
-              // attached files wait for the user's approval even in Auto mode.
+              // Facts drawn from a turn whose context held tool output,
+              // attached files or images wait for approval even in Auto mode.
               const external = turnHasExternalContent({
                 text,
                 history: baseHistory,
+                images,
                 toolOutputSeen,
               });
               void extractAndSaveFacts(
@@ -1507,11 +1508,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
 
         if (mode === "queue" || mode === "direct") {
-          // Facts from a turn that carried attached files, document excerpts
-          // or tool output wait for approval even in Auto mode.
+          // Facts from a turn that carried attached files, images, document
+          // excerpts or tool output wait for approval even in Auto mode.
           const external = turnHasExternalContent({
             text,
             history: baseHistory,
+            images,
             ragUsed: ragBlock != null,
           });
           void extractAndSaveFacts(
