@@ -178,11 +178,12 @@ pub fn undo_last() -> Result<UndoResult, String> {
     }
 
     // Also re-validate against the current workspace root if one is set.
-    // `set_workspace_root` calls `clear()` on change so under normal flow
+    // `agent_set_workspace` calls `clear()` on change so under normal flow
     // every entry's path is already inside the current root, but a malicious
     // mutation of STACK from a renderer-side IPC would bypass that gate. The
     // assertion here is a defense-in-depth backstop.
-    if let Some(ws) = crate::agent::fs::workspace_root_clone() {
+    // An unavailable workspace refuses the undo rather than skipping the check.
+    if let Some(ws) = crate::agent::workspace::chosen_root()? {
         if !path.starts_with(&ws) {
             return Err("undo refused: target is outside current workspace".into());
         }

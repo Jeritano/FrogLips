@@ -14,7 +14,8 @@
 
 import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api } from "../lib/tauri-api";
+import { workspaceUnavailableReason } from "../lib/run-lease";
+import { api, type WorkspaceStatus } from "../lib/tauri-api";
 import { useSettingsField } from "../contexts/SettingsContext";
 import { SAFE_REMOTE_TOOLS, REMOTE_RUN_SYSTEM_NOTE } from "../lib/messaging-policy";
 import { fenceUntrustedData } from "../lib/agent-loop/untrusted-fence";
@@ -62,14 +63,6 @@ export function useMessagingGateway(status: ServerStatus | null) {
   const messaging = useSettingsField<MessagingConfig | null | undefined>(
     (s) => s?.messaging,
   );
-  // Confine remote (unattended) runs to the configured agent workspace when one
-  // is set, so a remote read can't range across all of $HOME (sec audit 2026-06).
-  // Egress is already removed from SAFE_REMOTE_TOOLS, so this is defense-in-depth.
-  const workspaceRoot = useSettingsField<string | null | undefined>(
-    (s) => s?.workspace_root,
-  );
-  const workspaceRef = useRef<string | null>(workspaceRoot ?? null);
-  workspaceRef.current = workspaceRoot ?? null;
   const statusRef = useRef<ServerStatus | null>(status);
   statusRef.current = status;
   const histRef = useRef<Map<string, Message[]>>(new Map());
@@ -135,6 +128,29 @@ export function useMessagingGateway(status: ServerStatus | null) {
           .catch(() => undefined);
         return;
       }
+      // Remote runs are unattended: they use the folder that is in force now, and
+      // do not run at all while the chosen one is unavailable.
+      let workspace: WorkspaceStatus;
+      try {
+        workspace = await api.agentWorkspaceStatus();
+        const unavailable = workspaceUnavailableReason(workspace);
+        if (unavailable) throw new Error(unavailable);
+      } catch (e) {
+        logDiag({
+          level: "warn",
+          source: "messaging",
+          message: "remote run refused: the workspace is not available",
+          detail: String(e),
+        });
+        await api
+          .messagingSend(
+            m.channel,
+            m.target,
+            "The workspace folder for this bot is not available right now, so it can't answer. Reconnect or choose the folder in Froglips on the Mac, then try again.",
+          )
+          .catch(() => undefined);
+        return;
+      }
       const history = histRef.current.get(key) ?? [];
       const convId = convIdFor(key);
       const userMsg: Message = {
@@ -150,7 +166,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
           model: st.model,
           messages: msgs,
           conversationId: convId,
-          workspaceRoot: workspaceRef.current,
+          workspaceRoot: workspace.workspace_root,
           backend: resolveBackend(st.backend),
           serverStatus: st,
           toolAllowlist: [...SAFE_REMOTE_TOOLS],

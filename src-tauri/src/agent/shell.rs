@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::time::Instant;
 use tokio::task::AbortHandle;
 
-use super::fs::{err_string, validate_for_read, workspace_root_clone, ToolError, MAX_SHELL_OUTPUT};
+use super::fs::{chosen_root, err_string, validate_for_read, ToolError, MAX_SHELL_OUTPUT};
 
 /// `O_NOFOLLOW` open flag (mirrors `fs.rs`, which keeps its copy module-private
 /// to avoid pulling in `libc` as a direct dependency). Used to refuse a
@@ -148,6 +148,8 @@ pub async fn run_code(
     let timeout_secs = timeout_secs
         .map(|t| t.clamp(1, SHELL_TIMEOUT_MAX_SECS))
         .unwrap_or(SHELL_TIMEOUT_DEFAULT_SECS);
+    // Resolved before the snippet is written so a refusal leaves nothing behind.
+    let cwd = shell_default_cwd()?;
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -207,7 +209,6 @@ pub async fn run_code(
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
 
     let run_path = path.clone();
-    let cwd = workspace_root_clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
@@ -273,6 +274,12 @@ pub async fn run_code(
     }
 }
 
+/// Working directory when the caller names none. A configured but unavailable
+/// workspace refuses instead of running the command somewhere else.
+fn shell_default_cwd() -> Result<Option<PathBuf>, String> {
+    chosen_root().map_err(|e| err_string(ToolError::invalid(e)))
+}
+
 pub async fn run_shell(
     command: String,
     opts: Option<ShellOpts>,
@@ -297,7 +304,7 @@ pub async fn run_shell(
     // contained to the workspace and can touch any path the user could.
     let cwd_path: Option<PathBuf> = match opts.cwd.as_ref() {
         Some(c) => Some(validate_for_read(c).map_err(err_string)?),
-        None => workspace_root_clone(),
+        None => shell_default_cwd()?,
     };
     if let Some(env) = &opts.env {
         for (k, v) in env {

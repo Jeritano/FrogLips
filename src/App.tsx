@@ -66,7 +66,9 @@ import { MemoryPanel } from "./components/MemoryPanel";
 import { EmptyState } from "./components/EmptyState";
 import { Toast } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { AskUserHost } from "./components/AskUserHost";
 import { ErrorBar } from "./components/ErrorBar";
+import { useWorkspaceRoot } from "./hooks/useWorkspaceRoot";
 import { LiveRegion } from "./components/LiveRegion";
 import {
   WorkflowRunProvider,
@@ -315,7 +317,8 @@ function App() {
   // injected into `useConversations` rather than living inside it.
   const [current, setCurrent] = useState<Conversation | null>(null);
   const [memoryTick, setMemoryTick] = useState(0);
-  const [panelWorkspace, setPanelWorkspace] = useState<string | null>(null);
+  // Lets MemoryPanel bind new project-scoped memories to the open folder.
+  const panelWorkspace = useWorkspaceRoot() ?? null;
   const [err, setErr] = useState<string | null>(null);
   // Conversation-list subsystem: list load/search/filter/forest, inline
   // rename + tag editing, pin toggle, and the soft-delete-with-undo machinery.
@@ -692,41 +695,13 @@ function App() {
     };
   }, []);
 
-  // Recovery hook (review 2026-06): drain a leaked active-run counter from a
-  // previous page lifetime (a renderer reload / crash that skipped agent_run_end
-  // would otherwise pin ACTIVE_RUN_ROOT and reject every divergent
-  // agent_set_workspace until restart). Main window only — calling it from the
-  // quick/detached windows could drain a run still in flight here.
+  // A reload or crash of this page leaves its runs registered, which would keep
+  // the workspace locked until restart. Only this window's runs are dropped.
   useEffect(() => {
     void api.agentRunReset().catch(() => {
-      /* best-effort; the guard degrades gracefully if absent */
+      /* best-effort */
     });
   }, []);
-
-  // Track the agent workspace root so MemoryPanel can bind newly-created
-  // project-scoped memories without re-asking the user. Refetched on every
-  // memoryTick (covers workspace changes from inside ChatWindow) and on
-  // conversation switch (cheap; just reads in-memory state on the Rust side).
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .agentGetWorkspace()
-      .then((p) => {
-        if (!cancelled) setPanelWorkspace(p ?? null);
-      })
-      .catch((err) =>
-        logDiag({
-          level: "warn",
-          source: "app",
-          message:
-            "agentGetWorkspace failed — MemoryPanel will fall back to global scope",
-          detail: err,
-        }),
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, [memoryTick, current?.id]);
 
   // Global keyboard shortcuts: Cmd+N new chat, Cmd+L library, Cmd+K model picker focus
   useEffect(() => {
@@ -1047,6 +1022,7 @@ function App() {
           listener used to live in WorkflowsPage and unmounted off-view). Renders
           nothing. Still requires the app to be open + awake — no headless run. */}
       <ScheduledWorkflowRunner status={status} />
+      <AskUserHost onError={setErr} />
       {/* Window drag strip — sits at the very top of the window, behind
           everything else (low z-index, pointer-events transparent except
           on this element). titleBarStyle: Overlay strips the OS drag bar

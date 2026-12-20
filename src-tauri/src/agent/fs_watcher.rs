@@ -509,15 +509,18 @@ mod tests {
         sleep(Duration::from_millis(400)).await;
     }
 
+    // Single-threaded test runtime; the lock only orders this test against the
+    // synchronous tests that change the workspace.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn watcher_detects_file_create() {
         // watch_path enforces within_workspace against the process-global
-        // WORKSPACE_ROOT. Serialize against fs.rs's workspace-mutating tests via
+        // workspace root. Serialize against the workspace-mutating tests via
         // the shared lock and pin the root to None (→ default $HOME, which
         // contains tempdir_in_target) so a parallel test can't make this dir fall
         // "outside the workspace" mid-run.
-        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
-        let _ = crate::agent::fs::set_workspace_root(None);
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let _ = crate::agent::workspace::change_workspace_root(None);
         let tmp = tempdir_in_target("fs_watcher_create");
         let handle = watch_path(tmp.to_string_lossy().into_owned(), None, None)
             .await
@@ -697,7 +700,7 @@ mod tests {
         // watch_path now confines to the workspace (default root = $HOME), so
         // create the test dir under $HOME rather than $TMPDIR — otherwise the
         // sandbox guard (correctly) rejects a path outside the workspace. No
-        // global WORKSPACE_ROOT mutation → no cross-test races under parallelism.
+        // global workspace mutation → no cross-test races under parallelism.
         let mut p = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
         p.push(".froglips-test-tmp");
         let nanos = SystemTime::now()

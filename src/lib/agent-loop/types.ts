@@ -270,6 +270,15 @@ export interface AgentRunOptions {
    * cu_* tools are dropped from the advertised list AND hard-blocked at dispatch.
    */
   computerUseEnabled?: boolean;
+  /**
+   * What to do with a request to a host the user did not name once local,
+   * private or untrusted content is in the run. Missing means "ask" when a
+   * person can answer, otherwise "deny".
+   */
+  egressPolicy?: {
+    mode: "ask" | "deny" | "allow";
+    allowedHosts?: string[];
+  };
 }
 
 /**

@@ -2,8 +2,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 
 use super::fs::{
-    err_string, validate_for_read, validate_for_write, workspace_root_clone, ToolError,
-    MAX_SHELL_OUTPUT,
+    chosen_root, err_string, validate_for_read, validate_for_write, ToolError, MAX_SHELL_OUTPUT,
 };
 
 #[derive(Serialize)]
@@ -66,11 +65,13 @@ fn resolve_git_cwd(path: Option<String>, for_write: bool) -> Result<PathBuf, Str
                 validate_for_read(&p).map_err(err_string)
             }
         }
-        None => workspace_root_clone().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no path given and no workspace root set",
-            ))
-        }),
+        None => chosen_root()
+            .map_err(|e| err_string(ToolError::invalid(e)))?
+            .ok_or_else(|| {
+                err_string(ToolError::invalid(
+                    "no path given and no workspace root set",
+                ))
+            }),
     }
 }
 

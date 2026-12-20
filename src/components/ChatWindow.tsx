@@ -56,7 +56,7 @@ import {
 import { logDiag } from "../lib/diagnostics";
 import { useAgentSettings } from "../hooks/useAgentSettings";
 import { useCitationOpener } from "../hooks/useCitationOpener";
-import { useAskUserModal } from "../hooks/useAskUserModal";
+import { useWorkspaceRoot } from "../hooks/useWorkspaceRoot";
 import { useQuickPromptToast } from "../hooks/useQuickPromptToast";
 import { useChatSend } from "../hooks/useChatSend";
 import { useMessageActions } from "../hooks/useMessageActions";
@@ -440,7 +440,7 @@ export function ChatWindow({
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [showAgentSettings, setShowAgentSettings] = useState(false);
-  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const workspaceRoot = useWorkspaceRoot() ?? null;
   const [workspaceErr, setWorkspaceErr] = useState<string | null>(null);
   const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
   const [rememberPrefix, setRememberPrefix] = useState(false);
@@ -470,7 +470,6 @@ export function ChatWindow({
   const [resumeBusy, setResumeBusy] = useState(false);
 
   const agent = useAgentSettings();
-  const askUser = useAskUserModal(setErr);
   const { quickToast, dismissToast } = useQuickPromptToast();
 
   const onCitationOpened = useCallback((label: string) => {
@@ -485,20 +484,6 @@ export function ChatWindow({
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
   const convRef = useRef<Conversation | null>(null);
   const confirmResolveRef = useRef<((v: ConfirmDecision) => void) | null>(null);
-
-  useEffect(() => {
-    api
-      .agentGetWorkspace()
-      .then(setWorkspaceRoot)
-      .catch((err) =>
-        logDiag({
-          level: "warn",
-          source: "chat-window",
-          message: "agentGetWorkspace failed on mount",
-          detail: err,
-        }),
-      );
-  }, []);
 
   // Refresh the active project policy whenever the workspace changes.
   // Missing / malformed `.froglips/policy.json` → null (silent).
@@ -673,9 +658,16 @@ export function ChatWindow({
       // `agent_set_workspace` directly via DiagnosticsPanel.
       return;
     }
+    // Closing the picker keeps the current folder.
+    if (picked) await setWorkspace(picked);
+  }
+
+  /** null = no folder: the agent is limited to the home folder. The new root
+   *  comes back through the workspace-changed event, like in every window. */
+  async function setWorkspace(path: string | null) {
+    setWorkspaceErr(null);
     try {
-      const set = await api.agentSetWorkspace(picked);
-      setWorkspaceRoot(set);
+      await api.agentSetWorkspace(path);
     } catch (e) {
       setWorkspaceErr(String(e));
     }
@@ -807,7 +799,6 @@ export function ChatWindow({
     agentMode,
     agentAvailable,
     workspaceRoot,
-    projectPolicy,
     convParams,
     agent,
     messages,
@@ -1408,6 +1399,7 @@ export function ChatWindow({
             onDismissWorkspaceErr={() => setWorkspaceErr(null)}
             updateMsg={updateMsg}
             onChooseWorkspace={chooseWorkspace}
+            onClearWorkspace={() => void setWorkspace(null)}
             onCheckUpdates={checkUpdates}
           />
         )}
@@ -1525,75 +1517,6 @@ export function ChatWindow({
           messages={messages}
           onClose={() => setShowToolHistory(false)}
         />
-      )}
-
-      {askUser.askUserReq && (
-        <ConfirmDialog
-          ariaLabel="Agent question"
-          onDismiss={askUser.cancelAskUser}
-          title="Agent asks:"
-          actions={
-            <>
-              <button
-                className="agent-confirm-deny"
-                onClick={askUser.cancelAskUser}
-              >
-                Cancel
-              </button>
-              <button
-                className="agent-confirm-allow"
-                onClick={askUser.submitAskUser}
-                disabled={!askUser.askUserAnswer.trim()}
-              >
-                Send
-              </button>
-            </>
-          }
-        >
-          <div style={{ padding: "8px 0", fontSize: 13 }}>
-            {askUser.askUserReq.question}
-          </div>
-          {askUser.askUserReq.hint && (
-            <div
-              style={{
-                padding: "0 0 8px 0",
-                fontSize: 11,
-                color: "var(--text-muted)",
-              }}
-            >
-              {askUser.askUserReq.hint}
-            </div>
-          )}
-          <textarea
-            className="ask-user-input"
-            value={askUser.askUserAnswer}
-            onChange={(e) => askUser.setAskUserAnswer(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                askUser.submitAskUser();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                askUser.cancelAskUser();
-              }
-            }}
-            placeholder="Your answer (Cmd+Enter to send, Esc to cancel)…"
-            autoFocus
-            rows={3}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              background: "var(--surface)",
-              color: "var(--text)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-              padding: 8,
-              fontSize: 13,
-              fontFamily: "inherit",
-              resize: "vertical",
-            }}
-          />
-        </ConfirmDialog>
       )}
 
       {/* Edit-and-retry modal */}

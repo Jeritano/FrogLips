@@ -5,6 +5,7 @@ import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
 import { ChatWindow } from "./ChatWindow";
+import { AskUserHost } from "./AskUserHost";
 import { ErrorBar } from "./ErrorBar";
 
 /**
@@ -24,8 +25,15 @@ export function DetachedChatView({ conversationId }: Props) {
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
   // Bumped to re-run the initial fetch (e.g. after a transient load failure).
   const [retryTick, setRetryTick] = useState(0);
+
+  // A reload or crash of this window leaves its runs registered, which would
+  // keep the workspace locked. Drop only this window's.
+  useEffect(() => {
+    void api.agentRunReset().catch(() => undefined);
+  }, []);
 
   // Initial fetch: pull the conversation row + memory client config + status.
   // Failure here is fatal for this window (we can't show a chat we can't load).
@@ -175,6 +183,8 @@ export function DetachedChatView({ conversationId }: Props) {
           onConversationCreated={(c) => setConversation(c)}
         />
       </main>
+      <ErrorBar message={askError} onDismiss={() => setAskError(null)} />
+      <AskUserHost onError={setAskError} />
     </div>
   );
 }

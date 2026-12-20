@@ -114,7 +114,7 @@ export function buildSystemPrompt(
     );
   const ws = workspaceRoot
     ? `Workspace root: ${workspaceRoot} — all file access is confined to this directory.`
-    : "No workspace root set — you have full filesystem access (within OS permissions).";
+    : "No workspace root set — file access is limited to the user's home folder, minus protected locations.";
   const mcpBlock = mcp.length ? `\nMCP tools: ${mcp.join("; ")}` : "";
   // Inject the real wall-clock so the model doesn't fabricate dates from
   // its training-data cutoff. Without this an agent asked to write a

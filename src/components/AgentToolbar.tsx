@@ -324,7 +324,7 @@ export function AgentToolbar(props: Props) {
 
   // Default scope when no workspace is set is the user's HOME folder (minus the
   // protected credential/system denylist) — NOT the full filesystem. The Rust
-  // gate (`agent/fs.rs::default_workspace_root`) confines reads/writes to $HOME
+  // gate (`agent/workspace.rs`) confines reads/writes to $HOME
   // on a fresh install, so the chip must say so rather than implying the agent
   // can roam the whole disk. Setting a workspace narrows it further.
   const workspaceLabel = workspaceRoot

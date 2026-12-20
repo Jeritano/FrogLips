@@ -44,6 +44,7 @@ import {
 } from "./runner-helpers";
 import { api, type CheckpointTurn } from "../tauri-api";
 import { logDiag } from "../diagnostics";
+import { withRunLease } from "../run-lease";
 
 /**
  * Map the runner's in-memory message array to durable checkpoint turns (item
@@ -782,7 +783,50 @@ function abortableToolResult(
   });
 }
 
+/**
+ * Fit a run to the workspace its lease names. The native side confines file
+ * access to that folder, so the prompt and the project policy must describe the
+ * same one. A chat follows a folder the user just changed; a subagent was
+ * briefed for its parent's folder, so it stops instead. Exported for tests.
+ */
+export function inLeasedWorkspace(
+  opts: AgentRunOptions,
+  root: string | null,
+): AgentRunOptions {
+  if ((opts.workspaceRoot ?? null) === root) return opts;
+  if ((opts._subagentDepth ?? 0) > 0) {
+    throw new Error(
+      "The workspace folder changed before this subagent could start, so it was stopped.",
+    );
+  }
+  return { ...opts, workspaceRoot: root, projectPolicy: undefined };
+}
+
+/** Run one agent turn. The workspace cannot change until it returns. */
 export async function runAgentLoop(
+  opts: AgentRunOptions,
+): Promise<string | null> {
+  let leased = false;
+  try {
+    return await withRunLease((lease) => {
+      leased = true;
+      return runLeasedAgentLoop(inLeasedWorkspace(opts, lease.workspace_root));
+    });
+  } catch (e) {
+    if (leased) throw e;
+    // The bridge itself failed. The run is still confined natively; only the
+    // "folder cannot change meanwhile" guarantee is missing.
+    logDiag({
+      level: "warn",
+      source: "agent-loop",
+      message: "could not register this run; the workspace is not held for it",
+      detail: e,
+    });
+    return runLeasedAgentLoop(opts);
+  }
+}
+
+async function runLeasedAgentLoop(
   opts: AgentRunOptions,
 ): Promise<string | null> {
   const {

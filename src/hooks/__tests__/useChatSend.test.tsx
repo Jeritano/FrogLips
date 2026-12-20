@@ -75,7 +75,6 @@ function makeConfig(over: Partial<ChatSendConfig> = {}): ChatSendConfig {
     agentMode: false,
     agentAvailable: true,
     workspaceRoot: null,
-    projectPolicy: null,
     convParams: {
       temperature: null,
       top_p: null,

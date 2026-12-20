@@ -32,7 +32,6 @@ import type {
   ConversationParams,
   Memory,
   Message,
-  ProjectPolicy,
   RagHit,
   ServerStatus,
 } from "../types";
@@ -186,7 +185,6 @@ export interface ChatSendConfig {
   agentMode: boolean;
   agentAvailable: boolean;
   workspaceRoot: string | null;
-  projectPolicy: ProjectPolicy | null;
   convParams: ConversationParams;
   agent: AgentSettings;
   messages: Message[];
@@ -291,7 +289,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         agentMode,
         agentAvailable,
         workspaceRoot,
-        projectPolicy,
         convParams,
         agent,
         messages,
@@ -697,22 +694,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           if (ctrl.signal.aborted) return;
           if (isStreamConvActive()) setStreaming(agentAcc);
         };
-        // Item 3: bracket this interactive run so a divergent workspace change
-        // mid-run is rejected (WORKSPACE_ROOT is process-global). Best-effort —
-        // a begin failure must not block the run; we just skip the end too.
-        let runBracketed = false;
-        try {
-          await api.agentRunBegin();
-          runBracketed = true;
-        } catch (err) {
-          logDiag({
-            level: "warn",
-            source: "agent-loop",
-            message:
-              "agentRunBegin failed — workspace divergence guard inactive for this run",
-            detail: err,
-          });
-        }
         try {
           setAgentMetrics(null);
           // Preset's allowedTools wins when non-empty; otherwise fall back to manual allowlist
@@ -799,7 +780,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             serverStatus: status,
             contextTokens: sendCtx,
             keepAlive,
-            projectPolicy,
             params: chatParams,
             systemPromptOverride: agent.activePreset?.systemPromptOverride,
             toolAllowlist: effectiveAllowlist,
@@ -1026,19 +1006,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           if (abortRef.current === ctrl) {
             agentRunActiveRef.current = false;
             steeringQueueRef.current = [];
-          }
-          // Item 3: end the run bracket on every exit path so the active-run
-          // count + pinned root are released. Best-effort + idempotent-guarded.
-          if (runBracketed) {
-            runBracketed = false;
-            void api.agentRunEnd().catch((err) =>
-              logDiag({
-                level: "warn",
-                source: "agent-loop",
-                message: "agentRunEnd failed — active-run count may be stale",
-                detail: err,
-              }),
-            );
           }
           // Tear down the in-flight bubble on every exit path (done / error /
           // abort) — same gating as the plain-stream path's cleanup.
