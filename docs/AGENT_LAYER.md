@@ -196,7 +196,7 @@ If `op_id` is provided, the frontend can call `agent_cancel_shell(op_id)` to abo
 
 ### `read_pdf(path, limit?)`
 
-Text-extract a PDF via `pdf-extract` on a blocking thread. Default output cap = `MAX_READ_BYTES` (64 KiB). Returns `{content, bytes_read, total_bytes, truncated}`.
+Text-extract a PDF via `pdf-extract` in a short-lived child process of the app with limits on memory, CPU time, wall-clock time (30 s) and output, so a malformed or decompression-bomb PDF ends as a tool error instead of taking the app down. Files over 32 MiB are refused. Default output cap = `MAX_READ_BYTES` (64 KiB). Returns `{content, bytes_read, total_bytes, truncated}`.
 
 ### Git extras (v0.8+)
 
@@ -214,10 +214,12 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 ### Web tools (v0.8+)
 
-All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+All share one address check (`net::host_allowed` / `net::ip_allowed`, also used for MCP servers and custom backends): loopback, RFC1918 private, carrier-grade NAT, link-local (incl. `169.254.169.254` metadata), reserved ranges, single-label names and local suffixes such as `.local` / `.internal` / `.lan` are rejected, including IPv4 addresses carried in IPv6 forms (mapped, compatible, NAT64, 6to4). Redirects are followed manually; each hop is checked again and the connection is **pinned to that hop's validated IP set**, closing the DNS-rebinding TOCTOU. Headers and body supplied by the model are only sent again to the same origin (scheme, host and port; http to https on the same host also counts). The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+
+With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
 
 #### `web_fetch(url)`
-GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`/`<body`/`<!DOCTYPE` and run through `html2text` for the agent's benefit. Returns `{url, status, content, bytes, truncated}`.
+GET only. 15 s timeout, 1 MiB response cap. HTML (by Content-Type) is converted to text by `html2text` in a short-lived child process with memory, CPU and time limits; a page it cannot handle comes back with its tags stripped instead. Returns `{url, status, content, bytes, truncated}`.
 
 #### `web_search(query, n?)`
 DuckDuckGo HTML endpoint scrape — no API key. Default `n=5`, max 20. Returns `{query, hits: [{title, url, snippet}]}`.

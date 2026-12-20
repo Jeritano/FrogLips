@@ -33,7 +33,9 @@ The only outbound network traffic this app makes is:
    tools
 4. Updater fetch of `latest.json` from
    `github.com/Jeritano/FrogLips/releases/latest/download/`
-5. HuggingFace / ModelScope search in the Model Browser
+5. HuggingFace / ModelScope search in the Model Browser (made by the app's
+   Rust side, which also loads the ModelScope card images; the webview itself
+   only talks to this Mac)
 
 No background pings. No analytics SDK.
 

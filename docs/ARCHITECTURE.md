@@ -68,6 +68,16 @@ The Tauri command layer — every `#[tauri::command]` wrapper that JS reaches vi
 - `commands/data.rs` — data backup, JSON export, and additive import.
 - `commands/workflows.rs` — workflow CRUD, scheduler control, and run history (backs the Workflows canvas).
 - `commands/misc.rs` — settings, diagnostics, crash-log read, the diagnostics bundle, and the remaining odds and ends.
+- `commands/huggingface.rs` / `commands/modelscope.rs` — model-catalog requests for the Model Browser (and ModelScope card images), made here so they use the proxy and the webview's CSP can stay local-only.
+- `commands/updater.rs` — update check and install through the updater plugin with the configured proxy; the webview has no updater permission of its own.
+
+### `net.rs`
+
+All outbound HTTP: the client factory with the optional proxy from the Privacy panel (no direct fallback, loopback exempt), the shared address check for web tools, MCP servers and custom backends (`Reach::Public` / `Reach::Lan`), name routing that looks nothing up locally when the proxy resolves names, address-pinned clients, and streaming body readers with byte caps. A test fails if code elsewhere opens its own connections.
+
+### `parse_helper.rs`
+
+Runs the HTML and PDF parsers (web pages, `read_pdf`, RAG ingest, the Ollama library page) in a short-lived child copy of the app binary with memory, CPU-time, wall-clock and output limits and a deny-all sandbox, so a hostile document ends as an error instead of a crash.
 
 ### `util.rs`
 
