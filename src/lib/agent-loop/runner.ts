@@ -786,8 +786,9 @@ function abortableToolResult(
 /**
  * Fit a run to the workspace its lease names. The native side confines file
  * access to that folder, so the prompt and the project policy must describe the
- * same one. A chat follows a folder the user just changed; a subagent was
- * briefed for its parent's folder, so it stops instead. Exported for tests.
+ * same one. A chat follows a folder the user just changed; a subagent or a run
+ * whose caller pinned its folder was prepared for that folder, so it stops
+ * instead. Exported for tests.
  */
 export function inLeasedWorkspace(
   opts: AgentRunOptions,
@@ -797,6 +798,11 @@ export function inLeasedWorkspace(
   if ((opts._subagentDepth ?? 0) > 0) {
     throw new Error(
       "The workspace folder changed before this subagent could start, so it was stopped.",
+    );
+  }
+  if (opts.workspacePinned) {
+    throw new Error(
+      "The workspace folder changed while this run was in progress, so it was stopped.",
     );
   }
   return { ...opts, workspaceRoot: root, projectPolicy: undefined };

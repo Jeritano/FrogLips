@@ -37,8 +37,9 @@ pub use fs::{
 };
 
 pub use workspace::{
-    change_workspace_root, get_workspace_root, release_window_runs, restore_workspace_root,
-    run_begin, run_end, workspace_status, RunLease, WorkspaceStatus,
+    change_workspace_root, get_workspace_root, on_restore as on_workspace_restore,
+    release_earlier_page_runs, release_window_runs, restore_workspace_root, run_begin, run_end,
+    workspace_status, RunLease, WorkspaceStatus,
 };
 
 pub use shell::{cancel_shell, classify_shell_risk, run_code, run_shell, ShellOpts, ShellResult};

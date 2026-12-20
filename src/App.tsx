@@ -44,6 +44,7 @@ import {
 } from "./components/CommandPalette";
 import { FirstRunTour, startFirstRunTour } from "./components/FirstRunTour";
 import { api } from "./lib/tauri-api";
+import { releaseEarlierPageRuns } from "./lib/run-lease";
 import { applyAllAppearance } from "./lib/appearance";
 import { applyBubbleColor } from "./lib/bubble-color";
 import { configureMemory } from "./lib/memory-client";
@@ -696,12 +697,9 @@ function App() {
   }, []);
 
   // A reload or crash of this page leaves its runs registered, which would keep
-  // the workspace locked until restart. Only this window's runs are dropped.
-  useEffect(() => {
-    void api.agentRunReset().catch(() => {
-      /* best-effort */
-    });
-  }, []);
+  // the workspace locked until restart. Only earlier loads of this window lose
+  // theirs; runs this page started survive a remount.
+  useEffect(releaseEarlierPageRuns, []);
 
   // Global keyboard shortcuts: Cmd+N new chat, Cmd+L library, Cmd+K model picker focus
   useEffect(() => {

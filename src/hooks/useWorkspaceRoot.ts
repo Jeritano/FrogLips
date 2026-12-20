@@ -5,25 +5,25 @@ import { api, type WorkspaceStatus } from "../lib/tauri-api";
 import { useTauriEvent } from "./useTauriEvent";
 
 /**
- * The agent workspace, kept in step with every window: a change made anywhere
- * shows up here at once. null = no folder chosen; undefined = not known yet.
- * For display only. A run reads the folder from its lease.
+ * The agent workspace, kept in step with every window: a change made anywhere,
+ * or a folder that comes back on its own, shows up here at once. undefined =
+ * not known yet. For display only. A run reads the folder from its lease.
  */
-export function useWorkspaceRoot(): string | null | undefined {
-  const [root, setRoot] = useState<string | null | undefined>(undefined);
+export function useWorkspaceStatus(): WorkspaceStatus | undefined {
+  const [status, setStatus] = useState<WorkspaceStatus | undefined>(undefined);
 
   useTauriEvent<WorkspaceStatus>(
     WORKSPACE_CHANGED_EVENT,
-    useCallback((e) => setRoot(e.payload.workspace_root), []),
+    useCallback((e) => setStatus(e.payload), []),
   );
 
   useEffect(() => {
     let alive = true;
-    api
-      .agentGetWorkspace()
-      .then((p) => {
+    Promise.resolve()
+      .then(() => api.agentWorkspaceStatus())
+      .then((st) => {
         // A change event that arrived first is newer than this answer.
-        if (alive) setRoot((cur) => (cur === undefined ? (p ?? null) : cur));
+        if (alive) setStatus((cur) => cur ?? st);
       })
       .catch((err) =>
         logDiag({
@@ -38,5 +38,13 @@ export function useWorkspaceRoot(): string | null | undefined {
     };
   }, []);
 
-  return root;
+  return status;
+}
+
+/**
+ * The folder in force. null = no folder chosen, or the chosen one is not
+ * available; use {@link useWorkspaceStatus} where the two must be told apart.
+ */
+export function useWorkspaceRoot(): string | null | undefined {
+  return useWorkspaceStatus()?.workspace_root;
 }

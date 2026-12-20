@@ -321,6 +321,15 @@ pub fn run() {
                 // `app-diagnostics` events without threading a handle
                 // through every call site.
                 diagnostics::set_app_handle(app.handle().clone());
+                // A workspace folder that comes back on its own is announced
+                // like any other change, so no window keeps showing it as gone.
+                {
+                    use tauri::Emitter;
+                    let handle = app.handle().clone();
+                    agent::on_workspace_restore(move |status| {
+                        let _ = handle.emit(commands::agent::WORKSPACE_CHANGED_EVENT, status);
+                    });
+                }
 
                 // App-lifetime workflow scheduler: scans workflows every ~30s
                 // and emits `workflow-trigger` for due agent cards. Subscribes

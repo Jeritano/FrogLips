@@ -1361,12 +1361,12 @@ pub fn agent_workspace_status() -> agent::WorkspaceStatus {
     agent::workspace_status()
 }
 
-/// Mark an agent run as started in the calling window. Until `agent_run_end`
-/// gets the returned token, the workspace root cannot change. The lease carries
-/// the root the run must use.
+/// Mark an agent run as started by page load `page` of the calling window.
+/// Until `agent_run_end` gets the returned token, the workspace root cannot
+/// change. The lease carries the root the run must use.
 #[tauri::command]
-pub fn agent_run_begin(window: tauri::WebviewWindow) -> agent::RunLease {
-    agent::run_begin(window.label())
+pub fn agent_run_begin(window: tauri::WebviewWindow, page: String) -> agent::RunLease {
+    agent::run_begin(window.label(), &page)
 }
 
 /// End one run. `false` means the token was not (or no longer) active.
@@ -1375,12 +1375,13 @@ pub fn agent_run_end(token: String) -> bool {
     agent::run_end(&token)
 }
 
-/// Drop the runs a previous page of the calling window left behind (reload or
-/// webview crash). Runs in other windows keep their hold on the workspace.
-/// Returns how many were cleared.
+/// Drop the runs that earlier page loads of the calling window left behind
+/// (reload or webview crash). Runs of `page`, the caller's own page load, and
+/// runs in other windows keep their hold on the workspace. Returns how many
+/// were cleared.
 #[tauri::command]
-pub fn agent_run_reset(window: tauri::WebviewWindow) -> usize {
-    agent::release_window_runs(window.label())
+pub fn agent_run_reset(window: tauri::WebviewWindow, page: String) -> usize {
+    agent::release_earlier_page_runs(window.label(), &page)
 }
 
 /* ── RAG (project knowledge) ────────────────────────────────────────── */

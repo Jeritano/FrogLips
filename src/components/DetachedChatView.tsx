@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/tauri-api";
+import { releaseEarlierPageRuns } from "../lib/run-lease";
 import { configureMemory } from "../lib/memory-client";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { Conversation, ServerStatus } from "../types";
@@ -30,10 +31,8 @@ export function DetachedChatView({ conversationId }: Props) {
   const [retryTick, setRetryTick] = useState(0);
 
   // A reload or crash of this window leaves its runs registered, which would
-  // keep the workspace locked. Drop only this window's.
-  useEffect(() => {
-    void api.agentRunReset().catch(() => undefined);
-  }, []);
+  // keep the workspace locked. Drop only those of earlier loads of this window.
+  useEffect(releaseEarlierPageRuns, []);
 
   // Initial fetch: pull the conversation row + memory client config + status.
   // Failure here is fatal for this window (we can't show a chat we can't load).

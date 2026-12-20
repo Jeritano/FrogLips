@@ -1088,13 +1088,15 @@ export const api = {
    *  chosen folder is unavailable". */
   agentWorkspaceStatus: () =>
     invoke<WorkspaceStatus>("agent_workspace_status"),
-  /** Register an agent run. The workspace cannot change until the returned
-   *  token is passed to `agentRunEnd`. Use `withRunLease` (run-lease.ts). */
-  agentRunBegin: () => invoke<RunLease>("agent_run_begin"),
+  /** Register an agent run for page load `page`. The workspace cannot change
+   *  until the returned token is passed to `agentRunEnd`. Use `withRunLease`
+   *  (run-lease.ts). */
+  agentRunBegin: (page: string) =>
+    invoke<RunLease>("agent_run_begin", { page }),
   agentRunEnd: (token: string) => invoke<boolean>("agent_run_end", { token }),
-  /** Drop runs a previous page of THIS window left behind (reload / crash).
-   *  Returns the number cleared. */
-  agentRunReset: () => invoke<number>("agent_run_reset"),
+  /** Drop runs that earlier page loads of THIS window left behind (reload /
+   *  crash); runs of `page` are kept. Returns the number cleared. */
+  agentRunReset: (page: string) => invoke<number>("agent_run_reset", { page }),
 
   // Multi-window: detached per-conversation windows
   openConversationWindow: (conversationId: number, title?: string | null) =>

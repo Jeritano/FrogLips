@@ -8,7 +8,10 @@ import type { WorkflowCard, WorkflowGraph } from "../../../types";
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 const h = vi.hoisted(() => ({
-  runWorkflow: vi.fn(async () => ({ status: "ok", cards: [] })),
+  runWorkflow: vi.fn(async (..._args: unknown[]) => ({
+    status: "ok",
+    cards: [] as unknown[],
+  })),
   status: vi.fn(async () => ({
     workspace_root: "/proj" as string | null,
     unavailable: null as string | null,
@@ -133,6 +136,29 @@ describe("WorkflowRunProvider.start", () => {
       askToContinue?: unknown;
     };
     expect(typeof opts.askToContinue).toBe("function");
+  });
+});
+
+describe("WorkflowRunProvider unmount", () => {
+  it("stops a running flow when the provider goes away", async () => {
+    let signal: AbortSignal | undefined;
+    h.runWorkflow.mockImplementationOnce(async (...args: unknown[]) => {
+      const o = args[2] as { signal: AbortSignal };
+      signal = o.signal;
+      await new Promise<void>((r) =>
+        o.signal.addEventListener("abort", () => r(), { once: true }),
+      );
+      return { status: "failed", cards: [] };
+    });
+    act(() => {
+      ctl.start({ workflowId: 9, graph: graphOf(card()), opts: { model: "m" } });
+    });
+    await flush();
+    expect(signal?.aborted).toBe(false);
+    act(() => root.unmount());
+    expect(signal?.aborted).toBe(true);
+    // afterEach unmounts again; give it a fresh tree.
+    root = createRoot(container);
   });
 });
 

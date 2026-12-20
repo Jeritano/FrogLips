@@ -62,10 +62,16 @@ pub struct RunLease {
     pub unavailable: Option<String>,
 }
 
+/// Where a run was started: the window, and the page load inside it.
+struct Owner {
+    window: String,
+    page: String,
+}
+
 struct State {
     root: Root,
-    /// Run token → label of the window that started it.
-    runs: Option<HashMap<String, String>>,
+    /// Run token → the page that started it.
+    runs: Option<HashMap<String, Owner>>,
     next_run: u64,
 }
 
@@ -81,17 +87,20 @@ impl State {
     }
 
     /// Re-open an unavailable folder once it is reachable again. Skipped while
-    /// a run is active, so the root never changes under one.
-    fn retry_restore(&mut self) {
+    /// a run is active, so the root never changes under one. Returns whether
+    /// the folder came back.
+    fn retry_restore(&mut self) -> bool {
         if self.run_count() > 0 {
-            return;
+            return false;
         }
         if let Root::Unavailable { configured, .. } = &self.root {
             if let Ok(Some(p)) = normalize_workspace_arg(Some(configured)) {
                 self.root = Root::Set(p);
                 crate::health::clear("workspace");
+                return true;
             }
         }
+        false
     }
 
     fn status(&self) -> WorkspaceStatus {
@@ -104,13 +113,16 @@ impl State {
         }
     }
 
-    fn begin(&mut self, window: &str) -> RunLease {
-        self.retry_restore();
+    fn begin(&mut self, window: &str, page: &str) -> RunLease {
         let token = format!("run-{}", self.next_run);
         self.next_run += 1;
-        self.runs
-            .get_or_insert_with(HashMap::new)
-            .insert(token.clone(), window.to_string());
+        self.runs.get_or_insert_with(HashMap::new).insert(
+            token.clone(),
+            Owner {
+                window: window.to_string(),
+                page: page.to_string(),
+            },
+        );
         let WorkspaceStatus {
             workspace_root,
             unavailable,
@@ -128,10 +140,11 @@ impl State {
             .is_some_and(|r| r.remove(token).is_some())
     }
 
-    fn release_window(&mut self, window: &str) -> usize {
+    /// Drop the runs of `window`, except those started by page `keep`.
+    fn release_window(&mut self, window: &str, keep: Option<&str>) -> usize {
         let before = self.run_count();
         if let Some(runs) = self.runs.as_mut() {
-            runs.retain(|_, w| w != window);
+            runs.retain(|_, o| o.window != window || keep == Some(o.page.as_str()));
         }
         before - self.run_count()
     }
@@ -174,10 +187,34 @@ fn normalize_workspace_arg(path: Option<&str>) -> Result<Option<PathBuf>, String
     }
 }
 
-/// Mark an agent run as started in `window`. The root in the returned lease
-/// stays in force until [`run_end`] is called with its token.
-pub fn run_begin(window: &str) -> RunLease {
-    STATE.lock().begin(window)
+/// Called with the new status whenever an unavailable folder comes back on
+/// its own, so every window can show it.
+static ON_RESTORE: std::sync::OnceLock<Box<dyn Fn(WorkspaceStatus) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Register the listener for [`ON_RESTORE`]. Only the first call takes effect.
+pub fn on_restore(f: impl Fn(WorkspaceStatus) + Send + Sync + 'static) {
+    let _ = ON_RESTORE.set(Box::new(f));
+}
+
+/// Retry an unavailable folder, then read `f` under the same lock. The
+/// listener runs after the lock is released.
+fn with_restored<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let (out, restored) = {
+        let mut st = STATE.lock();
+        let restored = st.retry_restore();
+        (f(&mut st), restored.then(|| st.status()))
+    };
+    if let (Some(status), Some(notify)) = (restored, ON_RESTORE.get()) {
+        notify(status);
+    }
+    out
+}
+
+/// Mark an agent run as started by page `page` of `window`. The root in the
+/// returned lease stays in force until [`run_end`] is called with its token.
+pub fn run_begin(window: &str, page: &str) -> RunLease {
+    with_restored(|st| st.begin(window, page))
 }
 
 /// End one run. Returns `false` for an unknown token, so an unbalanced call can
@@ -186,10 +223,16 @@ pub fn run_end(token: &str) -> bool {
     STATE.lock().end(token)
 }
 
-/// Drop every run started by `window` (page reloaded or window closed). Runs in
-/// other windows keep their hold on the workspace.
+/// Drop every run started by `window` (window closed). Runs in other windows
+/// keep their hold on the workspace.
 pub fn release_window_runs(window: &str) -> usize {
-    STATE.lock().release_window(window)
+    STATE.lock().release_window(window, None)
+}
+
+/// Drop the runs that earlier page loads of `window` left behind (reload or
+/// webview crash). Runs started by `page`, the live one, are kept.
+pub fn release_earlier_page_runs(window: &str, page: &str) -> usize {
+    STATE.lock().release_window(window, Some(page))
 }
 
 pub struct WorkspaceChange {
@@ -226,9 +269,7 @@ pub fn restore_workspace_root(saved: &str) -> Result<Option<String>, String> {
 }
 
 pub fn workspace_status() -> WorkspaceStatus {
-    let mut st = STATE.lock();
-    st.retry_restore();
-    st.status()
+    with_restored(|st| st.status())
 }
 
 pub fn get_workspace_root() -> Option<String> {
@@ -309,7 +350,7 @@ mod tests {
         let (_b, b) = dir();
         change_workspace_root(Some(&a)).unwrap();
 
-        let lease = run_begin("main");
+        let lease = run_begin("main", "page-1");
         assert_eq!(lease.workspace_root.as_deref(), Some(a.as_str()));
 
         // Re-selecting the same folder is fine, another one is not.
@@ -330,8 +371,8 @@ mod tests {
         let _c = Clean;
         reset_for_tests();
         let (_b, b) = dir();
-        let first = run_begin("main");
-        let second = run_begin("main");
+        let first = run_begin("main", "page-1");
+        let second = run_begin("main", "page-1");
         assert!(run_end(&first.token));
         // Ending the same run twice, or an unknown one, releases nothing.
         assert!(!run_end(&first.token));
@@ -347,12 +388,34 @@ mod tests {
         let _c = Clean;
         reset_for_tests();
         let (_b, b) = dir();
-        let _leaked = run_begin("main");
-        let detached = run_begin("conv-7");
+        let _leaked = run_begin("main", "page-1");
+        let detached = run_begin("conv-7", "page-1");
         assert_eq!(release_window_runs("main"), 1);
         assert!(change_workspace_root(Some(&b)).is_err());
         assert!(run_end(&detached.token));
         assert_eq!(release_window_runs("main"), 0);
+        assert!(change_workspace_root(Some(&b)).is_ok());
+    }
+
+    #[test]
+    fn a_page_keeps_its_own_runs_and_drops_those_of_earlier_loads() {
+        let _g = WS_TEST_LOCK.lock();
+        let _c = Clean;
+        reset_for_tests();
+        let (_b, b) = dir();
+        let stale = run_begin("main", "page-1");
+        let live = run_begin("main", "page-2");
+        let other = run_begin("conv-7", "page-1");
+
+        // The live page resetting itself (a remount, not a reload) keeps its run.
+        assert_eq!(release_earlier_page_runs("main", "page-2"), 1);
+        assert_eq!(release_earlier_page_runs("main", "page-2"), 0);
+        assert!(!run_end(&stale.token));
+        assert!(change_workspace_root(Some(&b)).is_err());
+
+        assert!(run_end(&live.token));
+        assert!(change_workspace_root(Some(&b)).is_err());
+        assert!(run_end(&other.token));
         assert!(change_workspace_root(Some(&b)).is_ok());
     }
 
@@ -373,7 +436,7 @@ mod tests {
         assert_eq!(st.unavailable.as_deref(), Some(project.as_str()));
 
         // A run that began without the folder never gains it half-way.
-        let lease = run_begin("main");
+        let lease = run_begin("main", "page-1");
         assert_eq!(lease.unavailable.as_deref(), Some(project.as_str()));
         std::fs::create_dir(parent.path().join("project")).unwrap();
         assert!(workspace_status().unavailable.is_some());
@@ -382,6 +445,31 @@ mod tests {
         assert_eq!(get_workspace_root().as_deref(), Some(project.as_str()));
         assert!(within_workspace(&PathBuf::from(format!("{project}/a.txt"))));
         assert!(!within_workspace(&home));
+    }
+
+    #[test]
+    fn a_folder_that_comes_back_is_announced() {
+        let _g = WS_TEST_LOCK.lock();
+        let _c = Clean;
+        reset_for_tests();
+        static SEEN: Mutex<Vec<WorkspaceStatus>> = Mutex::new(Vec::new());
+        on_restore(|st| SEEN.lock().push(st));
+        SEEN.lock().clear();
+
+        let (parent, base) = dir();
+        let project = format!("{base}/project");
+        assert!(restore_workspace_root(&project).is_err());
+        assert!(workspace_status().unavailable.is_some());
+        assert!(SEEN.lock().is_empty());
+
+        std::fs::create_dir(parent.path().join("project")).unwrap();
+        let lease = run_begin("main", "page-1");
+        assert_eq!(lease.workspace_root.as_deref(), Some(project.as_str()));
+        assert!(run_end(&lease.token));
+        let seen = SEEN.lock().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].workspace_root.as_deref(), Some(project.as_str()));
+        assert_eq!(seen[0].unavailable, None);
     }
 
     #[test]

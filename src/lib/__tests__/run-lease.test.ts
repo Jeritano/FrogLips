@@ -7,12 +7,13 @@ const h = vi.hoisted(() => ({
     unavailable: null,
   })),
   end: vi.fn(async () => true),
+  reset: vi.fn(async () => 0),
 }));
 vi.mock("../tauri-api", () => ({
-  api: { agentRunBegin: h.begin, agentRunEnd: h.end },
+  api: { agentRunBegin: h.begin, agentRunEnd: h.end, agentRunReset: h.reset },
 }));
 
-import { withRunLease } from "../run-lease";
+import { releaseEarlierPageRuns, withRunLease } from "../run-lease";
 import { inLeasedWorkspace } from "../agent-loop/runner";
 import type { AgentRunOptions } from "../agent-loop/types";
 
@@ -32,6 +33,16 @@ describe("withRunLease", () => {
     ).rejects.toThrow("boom");
     expect(h.end).toHaveBeenCalledWith("run-1");
   });
+
+  it("names this page load, so a remount never releases its own runs", async () => {
+    await withRunLease(async () => undefined);
+    releaseEarlierPageRuns();
+    releaseEarlierPageRuns();
+    const page = (h.begin.mock.calls[0] as unknown[])[0];
+    expect(typeof page).toBe("string");
+    expect((page as string).length).toBeGreaterThan(8);
+    expect(h.reset.mock.calls).toEqual([[page], [page]]);
+  });
 });
 
 describe("inLeasedWorkspace", () => {
@@ -44,6 +55,14 @@ describe("inLeasedWorkspace", () => {
     const moved = inLeasedWorkspace(opts(), "/now");
     expect(moved.workspaceRoot).toBe("/now");
     expect(moved.projectPolicy).toBeUndefined();
+  });
+
+  it("stops a run whose caller pinned its folder", () => {
+    expect(() =>
+      inLeasedWorkspace(opts({ workspacePinned: true }), "/now"),
+    ).toThrow(/workspace folder changed/);
+    const kept = opts({ workspacePinned: true, workspaceRoot: "/now" });
+    expect(inLeasedWorkspace(kept, "/now")).toBe(kept);
   });
 
   it("stops a subagent briefed for another folder", () => {

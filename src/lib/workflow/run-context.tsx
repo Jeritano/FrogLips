@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -171,6 +172,10 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
   );
 
   const clearSummary = useCallback(() => setLastSummary(null), []);
+
+  // Unmounting (Retry after a crash remounts the app without a reload) stops
+  // the run, so no flow keeps going where no Stop button reaches it.
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const stop = useCallback(() => {
     abortRef.current?.abort();

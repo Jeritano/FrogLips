@@ -279,6 +279,12 @@ export interface AgentRunOptions {
     mode: "ask" | "deny" | "allow";
     allowedHosts?: string[];
   };
+  /**
+   * The caller prepared this run for `workspaceRoot` and holds that folder for
+   * it (Flow cards). If another folder is in force when the run starts, it
+   * stops instead of following the change.
+   */
+  workspacePinned?: boolean;
 }
 
 /**
