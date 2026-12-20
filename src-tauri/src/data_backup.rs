@@ -349,6 +349,60 @@ fn is_hidden_run_row(m: &ExportMessage) -> bool {
     )
 }
 
+/// Older exports carry an agent run's hidden rows inline: copies of the
+/// conversation's earlier assistant replies and a copy of the run's final
+/// reply next to the reply itself. Those copies only occur in a turn (the
+/// messages after one user message) with several assistant messages, so a
+/// turn with a single reply is always kept, even when it repeats an earlier
+/// one. In a multi-reply turn, a reply already kept earlier, or repeated
+/// later in the same turn, is dropped (the later copy keeps either model
+/// name). Returns the kept messages with their model and the count dropped.
+fn drop_run_copies<'a>(
+    msgs: &[&'a ExportMessage],
+) -> (Vec<(&'a ExportMessage, Option<&'a str>)>, usize) {
+    let mut kept: Vec<(&ExportMessage, Option<&str>)> = Vec::with_capacity(msgs.len());
+    let mut earlier: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut skipped = 0usize;
+    let mut start = 0usize;
+    while start < msgs.len() {
+        // One turn: an optional user message, then everything up to the next.
+        let mut end = start + 1;
+        while end < msgs.len() && msgs[end].role != "user" {
+            end += 1;
+        }
+        let turn = &msgs[start..end];
+        let replies = turn.iter().filter(|m| m.role == "assistant").count();
+        let first_kept = kept.len();
+        let mut carried: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (i, &m) in turn.iter().enumerate() {
+            if m.role != "assistant" || replies < 2 {
+                kept.push((m, m.model.as_deref()));
+                continue;
+            }
+            let content = m.content.as_str();
+            let repeated_later = turn[i + 1..]
+                .iter()
+                .any(|n| n.role == "assistant" && n.content == m.content);
+            if repeated_later || earlier.contains(content) {
+                if let (true, Some(model)) = (repeated_later, m.model.as_deref()) {
+                    carried.insert(content, model);
+                }
+                skipped += 1;
+                continue;
+            }
+            let model = m.model.as_deref().or_else(|| carried.get(content).copied());
+            kept.push((m, model));
+        }
+        for &(m, _) in &kept[first_kept..] {
+            if m.role == "assistant" {
+                earlier.insert(m.content.as_str());
+            }
+        }
+        start = end;
+    }
+    (kept, skipped)
+}
+
 /// Params as stored for an imported conversation: validated like a live
 /// update, with any system prompt moved under [`HELD_SYSTEM_PROMPT_KEY`] (plus
 /// `held_system`, the conversation's system-role messages). Returns the params
@@ -373,8 +427,10 @@ fn hold_system_prompt(
             }
         }
     }
+    // A system message already carried by the prompt (an auto-continue
+    // summary is stored both ways) is held once.
     for m in held_system {
-        if !m.trim().is_empty() && !parts.iter().any(|p| p == m) {
+        if !m.trim().is_empty() && !parts.iter().any(|p| p.contains(m.trim())) {
             parts.push((*m).to_string());
         }
     }
@@ -424,11 +480,8 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         if conv.title.chars().count() > crate::commands::MAX_TITLE_LEN {
             bail!("import rejected: conversation title too long");
         }
-        // Hidden agent-run rows never reach the transcript. Older exports
-        // also hold run copies of assistant replies already shown: within a
-        // conversation, a repeated identical assistant reply is kept once.
-        let mut seen_assistant: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut kept: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
+        // Hidden agent-run rows never reach the transcript.
+        let mut cands: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
         let mut held_system: Vec<&str> = Vec::new();
         for m in &conv.messages {
             if !doc.visible_only && is_hidden_run_row(m) {
@@ -446,15 +499,15 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
                 held_system.push(m.content.as_str());
                 continue;
             }
-            if !doc.visible_only
-                && m.role == "assistant"
-                && !seen_assistant.insert(m.content.as_str())
-            {
-                sum.hidden_rows_skipped += 1;
-                continue;
-            }
-            kept.push(m);
+            cands.push(m);
         }
+        let kept = if doc.visible_only {
+            cands.into_iter().map(|m| (m, m.model.as_deref())).collect()
+        } else {
+            let (kept, skipped) = drop_run_copies(&cands);
+            sum.hidden_rows_skipped += skipped;
+            kept
+        };
         let (params, held) = hold_system_prompt(conv.params.as_deref(), &held_system)?;
         if held {
             sum.system_prompts_held += 1;
@@ -467,11 +520,11 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         let new_id = tx.last_insert_rowid();
         id_map.insert(conv.id, new_id);
         sum.conversations += 1;
-        for m in kept {
+        for (m, model) in kept {
             tx.execute(
                 "INSERT INTO messages (conversation_id, role, content, created_at, model, images)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![new_id, m.role, m.content, m.created_at, m.model, m.images],
+                params![new_id, m.role, m.content, m.created_at, model, m.images],
             )?;
             sum.messages += 1;
         }
@@ -910,6 +963,84 @@ mod tests {
             vec!["hi", "earlier answer", "read it", "final answer"]
         );
         assert_eq!(sum.hidden_rows_skipped, 4);
+    }
+
+    fn rows_of(dst: &Connection) -> Vec<(String, String, Option<String>)> {
+        let mut st = dst
+            .prepare("SELECT role, content, model FROM messages ORDER BY id")
+            .unwrap();
+        let r = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        r
+    }
+
+    /// Short replies that legitimately repeat across turns survive a legacy
+    /// restore, and a run copy of a reply gives way to the reply, keeping a
+    /// model name from either.
+    #[test]
+    fn legacy_import_keeps_repeated_replies_of_separate_turns() {
+        let mut dst = seed_db();
+        let mut c = conv(
+            6,
+            None,
+            &[
+                ("user", "save it"),
+                ("assistant", "Done."),
+                ("user", "save the other one"),
+                ("assistant", "Done."),
+                ("user", "check"),
+                ("assistant", "all good"),
+                ("assistant", "all good"),
+            ],
+        );
+        c.messages[5].model = Some("qwen3".into());
+        let sum = apply_import(&mut dst, &doc(vec![c], vec![], false)).unwrap();
+        let rows = rows_of(&dst);
+        let contents: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "save it",
+                "Done.",
+                "save the other one",
+                "Done.",
+                "check",
+                "all good"
+            ]
+        );
+        assert_eq!(rows[5].2.as_deref(), Some("qwen3"));
+        assert_eq!(sum.hidden_rows_skipped, 1);
+    }
+
+    /// An auto-continue conversation stores its summary both as a system
+    /// message and in the prompt; the held prompt carries it once.
+    #[test]
+    fn continuation_summary_is_held_once() {
+        let mut dst = seed_db();
+        let summary = "We planned the garden layout and picked tomatoes.";
+        let params = serde_json::json!({
+            "system_prompt": format!("Earlier conversation summary:\n{summary}")
+        })
+        .to_string();
+        let d = doc(
+            vec![conv(
+                3,
+                Some(&params),
+                &[("system", summary), ("user", "next?")],
+            )],
+            vec![],
+            true,
+        );
+        apply_import(&mut dst, &d).unwrap();
+        let p: String = dst
+            .query_row("SELECT params FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&p).unwrap();
+        let held = v[HELD_SYSTEM_PROMPT_KEY].as_str().unwrap();
+        assert_eq!(held.matches(summary).count(), 1, "{held}");
     }
 
     /// Imported memories wait for review, and imported system prompts and

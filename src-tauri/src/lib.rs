@@ -205,7 +205,18 @@ pub fn run() {
                         // Remote (streamable-HTTP) server: token comes from the
                         // Keychain (account mcp:<name>), never settings.json.
                         let start_res = if let Some(url) = cfg.url.clone() {
-                            let token = crate::settings::keychain_get(&format!("mcp:{}", cfg.name));
+                            // Released only to the origin it was stored for.
+                            let token = match crate::settings::mcp_token_for(&cfg.name, &url) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    crate::diagnostics::warn_with(
+                                        "mcp",
+                                        &e,
+                                        serde_json::Value::Null,
+                                    );
+                                    None
+                                }
+                            };
                             tokio::time::timeout(
                                 Duration::from_secs(15),
                                 mcp::start_remote_server(cfg.name, url, token),

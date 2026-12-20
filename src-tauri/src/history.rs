@@ -543,9 +543,7 @@ pub fn db_unavailable_notice() -> Option<String> {
 }
 
 pub(crate) fn db_path() -> Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
-    let base = home.join(".local-llm-app");
+    let base = crate::util::app_state_dir()?;
     std::fs::create_dir_all(&base).context("failed to create ~/.local-llm-app")?;
     Ok(base.join("db.sqlite"))
 }
@@ -611,6 +609,19 @@ fn quarantine_corrupt_db(path: &Path) -> Result<()> {
             let mut dst = corrupt.as_os_str().to_owned();
             dst.push(suffix);
             let _ = std::fs::rename(&sib, PathBuf::from(dst));
+        }
+    }
+    // The archive holds this database's old messages under its ids; it goes
+    // with it, so the fresh database starts with no archive of its own.
+    let archive = path.with_file_name("db.archive.sqlite");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut src = archive.as_os_str().to_owned();
+        src.push(suffix);
+        let src = PathBuf::from(src);
+        if src.exists() {
+            let mut dst = corrupt.as_os_str().to_owned();
+            dst.push(format!(".archive.sqlite{suffix}"));
+            let _ = std::fs::rename(&src, PathBuf::from(dst));
         }
     }
     let notice = corrupt.display().to_string();
@@ -2617,12 +2628,18 @@ pub fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
     })
 }
 
+/// How long an unfinished run stays resumable. After this its checkpoint is
+/// closed and blanked by [`cleanup_finished_runs`].
+pub const RUN_RESUME_WINDOW_SECS: i64 = 7 * 86_400;
+
 /// How many finished checkpoint sets to keep before trimming, globally. A
 /// closed set is dead weight (only kept for forensics), so we bound the count so
 /// a heavy agent user's `messages` table can't accumulate them without limit.
 const FINISHED_RUNS_KEEP: i64 = 200;
 
-/// Bounded cleanup of FINISHED checkpoint shadow rows. Deletes the rows of the
+/// Bounded cleanup of FINISHED checkpoint shadow rows. First closes (and
+/// blanks) runs left unfinished for longer than [`RUN_RESUME_WINDOW_SECS`].
+/// Then deletes the rows of the
 /// OLDEST finished runs beyond the most-recent `FINISHED_RUNS_KEEP`, run-by-run,
 /// so the delete is bounded and never touches an open (resumable) run or any
 /// visible message (`run_id IS NULL`). Best-effort + idempotent; safe to call on
@@ -2632,6 +2649,19 @@ const FINISHED_RUNS_KEEP: i64 = 200;
 /// in-flight or NULL-flagged (pre-v30) run is never deleted.
 pub fn cleanup_finished_runs() -> Result<usize> {
     with_write(|tx| {
+        // An open run nobody resumed within the window is closed like a
+        // finished one: its tool output and typed answers are blanked.
+        tx.execute(
+            "UPDATE messages SET run_done = 1, content = '', images = NULL
+             WHERE run_id IS NOT NULL AND (run_done IS NULL OR run_done = 0)
+               AND (conversation_id, run_id) IN (
+                 SELECT conversation_id, run_id FROM messages
+                 WHERE run_id IS NOT NULL
+                 GROUP BY conversation_id, run_id
+                 HAVING MAX(run_done) IS NOT 1 AND MAX(created_at) < ?1
+               )",
+            params![now_unix() - RUN_RESUME_WINDOW_SECS],
+        )?;
         // Distinct finished runs, newest first by their last row id; everything
         // past the keep-window is eligible for deletion.
         let stale: Vec<(i64, String)> = {
@@ -3456,10 +3486,15 @@ mod tests {
         // a connection it opened during the integrity check.
         std::fs::write(dir.join("db.sqlite-wal"), b"junk-wal").unwrap();
         std::fs::write(dir.join("db.sqlite-shm"), b"junk-shm").unwrap();
+        std::fs::write(dir.join("db.archive.sqlite"), b"old archive").unwrap();
 
         // Quarantine renames the file aside.
         quarantine_corrupt_db(&db).expect("quarantine should succeed");
         assert!(!db.exists(), "corrupt file must be moved off the live path");
+        assert!(
+            !dir.join("db.archive.sqlite").exists(),
+            "the archive must leave with the database it belongs to"
+        );
         let quarantined: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -3468,6 +3503,12 @@ mod tests {
         assert!(
             quarantined.iter().any(|n| n.contains("db.sqlite.corrupt-")),
             "expected a quarantined db file, got {quarantined:?}"
+        );
+        assert!(
+            quarantined
+                .iter()
+                .any(|n| n.contains("db.sqlite.corrupt-") && n.ends_with(".archive.sqlite")),
+            "archive should sit next to the quarantined db, got {quarantined:?}"
         );
         assert!(
             quarantined.iter().any(|n| n.ends_with("-wal")),
@@ -4131,6 +4172,52 @@ mod tests {
     /// turns, ordered by turn_index, with started/updated timestamps; `close_run`
     /// flips the set to finished so it is never re-offered; and the newest open
     /// run wins when more than one exists.
+    /// An unfinished run left past the resume window is closed and blanked by
+    /// the cleanup pass; a recent one stays resumable with its content.
+    #[test]
+    fn stale_unfinished_runs_are_closed_and_blanked() {
+        let conv =
+            create_conversation(&format!("__test_stale_run_{}", std::process::id()), None).unwrap();
+        let turn = |c: &str| CheckpointTurn {
+            turn_index: 0,
+            role: "tool".into(),
+            content: c.into(),
+            tool_call_id: Some("c1".into()),
+            tool_name: Some("ask_user".into()),
+            model: None,
+        };
+        let old = format!("run:stale:{}", std::process::id());
+        let recent = format!("run:recent:{}", std::process::id());
+        checkpoint_run(&old, conv, &[turn("typed answer 4417")]).unwrap();
+        checkpoint_run(&recent, conv, &[turn("fresh answer")]).unwrap();
+        get_db()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - ?1
+                 WHERE conversation_id = ?2 AND run_id = ?3",
+                params![RUN_RESUME_WINDOW_SECS + 60, conv, old],
+            )
+            .unwrap();
+        cleanup_finished_runs().unwrap();
+        let state = |run: &str| -> (i64, String) {
+            get_db()
+                .unwrap()
+                .query_row(
+                    "SELECT run_done, content FROM messages
+                     WHERE conversation_id = ?1 AND run_id = ?2",
+                    params![conv, run],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(&old), (1, String::new()));
+        assert_eq!(state(&recent), (0, "fresh answer".to_string()));
+        assert_eq!(
+            latest_unfinished_run(conv).unwrap().map(|r| r.run_id),
+            Some(recent)
+        );
+    }
+
     #[test]
     fn latest_unfinished_run_reads_and_close_run_finishes() {
         let conv =

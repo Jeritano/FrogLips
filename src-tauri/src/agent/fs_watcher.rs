@@ -509,6 +509,9 @@ mod tests {
         sleep(Duration::from_millis(400)).await;
     }
 
+    // The guard must span the whole test to serialize it with fs.rs tests;
+    // the single-threaded test runtime has no other task that could block on it.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn watcher_detects_file_create() {
         // watch_path enforces within_workspace against the process-global

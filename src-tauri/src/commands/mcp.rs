@@ -99,9 +99,9 @@ pub async fn mcp_server_stderr(name: String) -> Option<String> {
 /// `mcp_start_server` binding with the endpoint URL standing in for the
 /// command — connecting an MCP server and handing it a token still warrants
 /// explicit approval, even though no local process is spawned. The bearer
-/// token (if supplied) is stored in the Keychain (account `mcp:<name>`) and
-/// never persisted in settings.json; a re-start with `token: None` reads the
-/// stored one.
+/// token (if supplied) is stored in the Keychain (account `mcp:<name>`), bound
+/// to the URL's origin, and never persisted in settings.json; a re-start with
+/// `token: None` reads the stored one only for that same origin.
 #[tauri::command]
 pub async fn mcp_start_remote_server(
     name: String,
@@ -122,14 +122,17 @@ pub async fn mcp_start_remote_server(
         return Err("tool approval required or expired".into());
     }
 
-    let kc = format!("mcp:{name}");
     let provided = token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
     if let Some(t) = &provided {
-        crate::settings::keychain_set_account(&kc, t);
+        crate::settings::mcp_token_store(&name, &url, t);
     }
-    let effective = provided.or_else(|| crate::settings::keychain_get(&kc));
+    // A stored token is released only to the address it was entered for.
+    let effective = match provided {
+        Some(t) => Some(t),
+        None => crate::settings::mcp_token_for(&name, &url)?,
+    };
 
     mcp::start_remote_server(name, url, effective)
         .await
@@ -145,8 +148,7 @@ pub fn mcp_remote_has_token(name: String) -> bool {
 /// Drop a remote MCP server's stored token + any OAuth creds (call on remove).
 #[tauri::command]
 pub fn mcp_delete_remote_token(name: String) {
-    crate::settings::keychain_delete_account(&format!("mcp:{name}"));
-    crate::settings::keychain_delete_account(&format!("mcp_oauth:{name}"));
+    crate::settings::mcp_token_delete(&name);
 }
 
 /// One-click OAuth connect for a remote MCP server: run the browser auth flow
@@ -176,7 +178,7 @@ pub async fn mcp_oauth_connect(
     let creds = mcp::oauth::connect(&app, &url)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    crate::settings::keychain_set_account(&format!("mcp:{name}"), &creds.access_token);
+    crate::settings::mcp_token_store(&name, &url, &creds.access_token);
     if let Ok(json) = serde_json::to_string(&creds) {
         crate::settings::keychain_set_account(&format!("mcp_oauth:{name}"), &json);
     }

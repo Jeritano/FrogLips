@@ -205,15 +205,20 @@ pub const MAX_ARGS_JSON_BYTES: usize = 32 * 1024;
 
 /// The `(result_hash, result_size, args_json)` actually stored for `entry`.
 /// Args are redacted here so no caller can skip it, then capped. A typed
-/// answer (`ask_user`) gets no digest: an unsalted hash of a short code could
-/// be reversed offline.
+/// answer (`ask_user`) gets no digest and no size: an unsalted hash of a
+/// short code could be reversed offline, and its length narrows a guess.
 fn storable_fields(entry: &AuditEntry) -> (String, i64, String) {
-    let hash = if entry.tool_name == "ask_user" {
+    let typed = entry.tool_name == "ask_user";
+    let hash = if typed {
         String::new()
     } else {
         hash_result(&entry.result_body)
     };
-    let size = entry.result_body.len() as i64;
+    let size = if typed {
+        0
+    } else {
+        entry.result_body.len() as i64
+    };
     let args = crate::redact::redact_json_text(&entry.args_json);
     let args_capped = if args.len() > MAX_ARGS_JSON_BYTES {
         // Walk back to a UTF-8 char boundary so the trailing marker stays
@@ -872,8 +877,9 @@ mod tests {
             error_kind: None,
             workflow_run_id: None,
         };
-        let (hash, _size, args) = storable_fields(&e);
+        let (hash, size, args) = storable_fields(&e);
         assert!(hash.is_empty());
+        assert_eq!(size, 0, "the answer's length is not recorded");
         assert!(args.contains("code?"));
     }
 

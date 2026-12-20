@@ -17,7 +17,7 @@ static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 
 /// Directory holding `app.log` (and siblings). Same base as the DB / crash log.
 fn log_dir() -> Option<PathBuf> {
-    let base = dirs::home_dir()?.join(".local-llm-app");
+    let base = crate::util::app_state_dir().ok()?;
     std::fs::create_dir_all(&base).ok()?;
     // Restrict the runtime dir to 0700 so the rolling app.<date>.log / diag.log
     // (created with default perms) and the DB aren't readable by other local

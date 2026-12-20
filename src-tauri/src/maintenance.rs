@@ -21,7 +21,7 @@
 //! by the opt-in VACUUM.
 
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -225,6 +225,15 @@ fn run_caps_phase() -> PhaseResult {
             }
         }
     }
+    // Agent-run checkpoints: close stale unfinished runs, trim old ones.
+    match history::cleanup_finished_runs() {
+        Ok(n) => total += n as i64,
+        Err(e) => crate::diagnostics::warn_with(
+            "maintenance",
+            "run checkpoint cleanup failed — skipped",
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
     PhaseResult {
         ran: true,
         skipped_reason: None,
@@ -260,6 +269,88 @@ fn ensure_archive_schema(conn: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether the attached archive (`arch`) belongs to the live database.
+/// Archived rows keep the ids they had in the database that wrote them, so
+/// they may only be matched, swept or restored against that database: a
+/// database recreated after a quarantine starts its ids again at 1. Both files
+/// record one instance id. When either side has none (files from older
+/// builds, or a database restored from an older backup), the pair is bound
+/// only if every archived id is within the live id counter and no live message
+/// reuses an archived id for different content. Call inside the write
+/// transaction.
+fn archive_matches_live(conn: &rusqlite::Connection) -> Result<bool> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS main.db_instance (id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS arch.archive_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );",
+    )
+    .context("create archive binding tables")?;
+    let live: Option<String> = conn
+        .query_row("SELECT id FROM main.db_instance LIMIT 1", [], |r| r.get(0))
+        .optional()?;
+    let bound: Option<String> = conn
+        .query_row(
+            "SELECT value FROM arch.archive_meta WHERE key = 'db_instance'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let (Some(a), Some(b)) = (&live, &bound) {
+        return Ok(a == b);
+    }
+    let max_archived: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM arch.messages_archive",
+        [],
+        |r| r.get(0),
+    )?;
+    let live_counter: i64 = conn.query_row(
+        "SELECT MAX(
+            COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name = 'messages'), 0),
+            COALESCE((SELECT MAX(id) FROM main.messages), 0))",
+        [],
+        |r| r.get(0),
+    )?;
+    // An archived id the live database reused for a different message means
+    // the archive came from another database.
+    let reused: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM arch.messages_archive a JOIN main.messages m ON m.id = a.id
+            WHERE m.conversation_id <> a.conversation_id OR m.content <> a.content)",
+        [],
+        |r| r.get(0),
+    )?;
+    if max_archived > live_counter || reused {
+        return Ok(false);
+    }
+    let id = match live.or(bound) {
+        Some(id) => id,
+        None => new_instance_id()?,
+    };
+    conn.execute("DELETE FROM main.db_instance", [])?;
+    conn.execute("INSERT INTO main.db_instance (id) VALUES (?1)", params![id])?;
+    conn.execute(
+        "INSERT OR REPLACE INTO arch.archive_meta (key, value) VALUES ('db_instance', ?1)",
+        params![id],
+    )?;
+    Ok(true)
+}
+
+fn new_instance_id() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).map_err(|e| anyhow::anyhow!("random id: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+fn archive_mismatch_notice() {
+    crate::diagnostics::warn_with(
+        "maintenance",
+        "the message archive belongs to a different database (for example one quarantined after damage); it was left untouched",
+        serde_json::json!({}),
+    );
+}
+
 /// Archive messages older than `archive_age_days` that belong to conversations
 /// with NO activity inside `active_window_secs`. INSERT…SELECT into the archive
 /// then DELETE the moved ids — all in ONE IMMEDIATE transaction (via
@@ -293,6 +384,10 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
             history::with_write_lock(|| {
                 conn.execute_batch("BEGIN IMMEDIATE")?;
                 let inner = (|| -> Result<i64> {
+                    if !archive_matches_live(&conn)? {
+                        archive_mismatch_notice();
+                        return Ok(0);
+                    }
                     // Move older-than-cutoff messages whose conversation's
                     // NEWEST message is itself older than the active floor (no
                     // recent activity in the whole conversation).
@@ -350,10 +445,12 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
                     )?;
                     // Archived rows of conversations the user has deleted
                     // (left by older builds, or a purge that failed) go now.
-                    // Conversation ids are AUTOINCREMENT, never reused.
+                    // The archive is bound to this database (checked above),
+                    // whose conversation ids are AUTOINCREMENT, never reused.
                     let orphans = conn.execute(
                         "DELETE FROM arch.messages_archive
-                         WHERE conversation_id NOT IN (SELECT id FROM main.conversations)",
+                         WHERE conversation_id NOT IN (SELECT id FROM main.conversations)
+                           AND EXISTS (SELECT 1 FROM main.conversations)",
                         [],
                     )?;
                     if orphans > 0 {
@@ -768,18 +865,28 @@ pub fn start_maintenance_scheduler(
 /// Remove the archived messages of `conversation_id` (called when the user
 /// deletes the conversation). Returns rows removed; a missing archive is 0.
 pub fn purge_archived(conversation_id: i64) -> Result<usize> {
-    with_archive(|conn| {
+    let out = with_archive(|conn| {
         conn.execute(
             "DELETE FROM arch.messages_archive WHERE conversation_id = ?1",
             params![conversation_id],
         )
         .map_err(Into::into)
-    })
+    });
+    // Another database's archive holds nothing of this conversation.
+    match out {
+        Err(e) if e.to_string() == ARCHIVE_MISMATCH => Ok(0),
+        other => other,
+    }
 }
+
+/// Error returned when the archive was written by a different database.
+const ARCHIVE_MISMATCH: &str =
+    "the message archive belongs to a different database and was left untouched";
 
 /// Run `f` inside one write-gated IMMEDIATE transaction on a pooled connection
 /// with the archive attached as `arch`. No-op (0) when the archive file or its
-/// table does not exist.
+/// table does not exist; an error, with nothing changed, when the archive
+/// belongs to a different database.
 fn with_archive(f: impl FnOnce(&rusqlite::Connection) -> Result<usize>) -> Result<usize> {
     let archive = archive_db_path()?;
     if !archive.exists() {
@@ -803,7 +910,15 @@ fn with_archive(f: impl FnOnce(&rusqlite::Connection) -> Result<usize>) -> Resul
         }
         history::with_write_lock(|| {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            match f(&conn) {
+            let bound = archive_matches_live(&conn).and_then(|ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    archive_mismatch_notice();
+                    Err(anyhow::anyhow!(ARCHIVE_MISMATCH))
+                }
+            });
+            match bound.and_then(|()| f(&conn)) {
                 Ok(n) => {
                     conn.execute_batch("COMMIT")?;
                     Ok(n)
@@ -882,6 +997,92 @@ mod tests {
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Open `main` with the archive at `arch` attached, both with real schemas.
+    fn binding_pair(dir: &std::path::Path, main: &str) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open(dir.join(main)).unwrap();
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);
+             CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER, content TEXT);",
+        )
+        .unwrap();
+        let a = dir
+            .join("arch.sqlite")
+            .to_string_lossy()
+            .replace('\'', "''");
+        c.execute_batch(&format!("ATTACH DATABASE '{a}' AS arch"))
+            .unwrap();
+        ensure_archive_schema(&c).unwrap();
+        c
+    }
+
+    fn add_live(c: &rusqlite::Connection, n: i64, tag: &str) {
+        for i in 0..n {
+            c.execute(
+                "INSERT INTO messages (conversation_id, content) VALUES (1, ?1)",
+                params![format!("{tag}{i}")],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The archive is used only with the database that wrote it: a database
+    /// recreated in its place (ids starting again at 1) never matches it, even
+    /// after it has grown past the archived ids.
+    #[test]
+    fn archive_binds_to_the_database_that_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = binding_pair(dir.path(), "orig.sqlite");
+        add_live(&orig, 20, "old");
+        // Archive (ids 1..=5 leave the live table).
+        orig.execute_batch(
+            "INSERT INTO arch.messages_archive
+                (id, conversation_id, role, content, created_at, archived_at)
+             SELECT id, conversation_id, 'user', content, 1, 1 FROM messages WHERE id <= 5;
+             DELETE FROM messages WHERE id <= 5;",
+        )
+        .unwrap();
+        assert!(
+            archive_matches_live(&orig).unwrap(),
+            "writer claims its archive"
+        );
+        assert!(archive_matches_live(&orig).unwrap());
+        drop(orig);
+
+        let fresh = binding_pair(dir.path(), "fresh.sqlite");
+        assert!(!archive_matches_live(&fresh).unwrap());
+        add_live(&fresh, 30, "new");
+        assert!(
+            !archive_matches_live(&fresh).unwrap(),
+            "reused ids with other content must not match"
+        );
+    }
+
+    /// Files from older builds (no recorded instance) are still claimed by
+    /// their own database.
+    #[test]
+    fn unbound_archive_is_claimed_by_its_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = binding_pair(dir.path(), "db.sqlite");
+        assert!(
+            archive_matches_live(&c).unwrap(),
+            "an empty archive is claimed"
+        );
+        c.execute_batch("DELETE FROM arch.archive_meta; DROP TABLE main.db_instance;")
+            .unwrap();
+        add_live(&c, 10, "m");
+        c.execute_batch(
+            "INSERT INTO arch.messages_archive
+                (id, conversation_id, role, content, created_at, archived_at)
+             SELECT id, conversation_id, 'user', content, 1, 1 FROM messages WHERE id <= 3;
+             DELETE FROM messages WHERE id <= 3;",
+        )
+        .unwrap();
+        assert!(archive_matches_live(&c).unwrap());
     }
 
     /// archive-not-delete + restore round-trip against the real pool: an old

@@ -392,12 +392,22 @@ fn default_true() -> bool {
 /// re-prompting despite "Always Allow" — resolved now that releases ship under
 /// a stable notarized Developer ID signature. File stays mode 0600 throughout.
 fn secrets_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("secrets.json"))
+}
+
+/// Directory holding settings.json, secrets.json and other per-user config.
+/// `FROGLIPS_SETTINGS_DIR` relocates it; test builds without that override use
+/// a per-process temp directory, never the real profile.
+pub fn config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("FROGLIPS_SETTINGS_DIR") {
         if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("secrets.json"));
+            return Some(PathBuf::from(dir));
         }
     }
-    dirs::config_dir().map(|d| d.join("Froglips/secrets.json"))
+    if cfg!(test) {
+        return crate::util::app_state_dir().ok().map(|d| d.join("config"));
+    }
+    dirs::config_dir().map(|d| d.join("Froglips"))
 }
 
 /// Serializes secret-file read-modify-write so concurrent set/delete can't
@@ -771,16 +781,58 @@ pub fn keychain_delete_account(account: &str) {
     keychain_delete(account)
 }
 
-fn settings_path() -> Option<PathBuf> {
-    // Test override: allows the cargo test suite to point at a tempdir without
-    // clobbering the developer's real ~/Library/Application Support/Froglips
-    // file. Production code never sets this env var.
-    if let Ok(dir) = std::env::var("FROGLIPS_SETTINGS_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("settings.json"));
-        }
+/// Companion account recording the origin a credential was stored for.
+fn origin_account(account: &str) -> String {
+    format!("{account}#origin")
+}
+
+/// Store remote MCP server `name`'s token, bound to the origin of `url`.
+/// Returns true iff both the token and its origin were stored.
+pub fn mcp_token_store(name: &str, url: &str, token: &str) -> bool {
+    let acct = format!("mcp:{name}");
+    let Some(origin) = crate::redact::endpoint_origin(url) else {
+        return false;
+    };
+    keychain_set(&acct, token) && keychain_set(&origin_account(&acct), &origin)
+}
+
+/// Remove remote MCP server `name`'s token, OAuth credentials and origin.
+pub fn mcp_token_delete(name: &str) {
+    let acct = format!("mcp:{name}");
+    keychain_delete(&acct);
+    keychain_delete(&origin_account(&acct));
+    keychain_delete(&format!("mcp_oauth:{name}"));
+}
+
+/// The stored token of remote MCP server `name`, released only for the
+/// origin it was stored for. `Ok(None)`: no token. `Err`: a token exists but
+/// for another address; the user must enter it again for this one. A token
+/// saved before origins were recorded is accepted only when the saved server
+/// entry names the same origin as `url`.
+pub fn mcp_token_for(name: &str, url: &str) -> Result<Option<String>, String> {
+    let acct = format!("mcp:{name}");
+    let Some(token) = keychain_get(&acct) else {
+        return Ok(None);
+    };
+    let want = crate::redact::endpoint_origin(url);
+    let stored = keychain_get(&origin_account(&acct)).or_else(|| {
+        let disk = read_disk_settings()?;
+        let entry = disk.mcp_servers.iter().flatten().find(|m| m.name == name)?;
+        let o = crate::redact::endpoint_origin(entry.url.as_deref()?)?;
+        keychain_set(&origin_account(&acct), &o);
+        Some(o)
+    });
+    match (stored, want) {
+        (Some(a), Some(b)) if a == b => Ok(Some(token)),
+        _ => Err(format!(
+            "The saved token for MCP server '{name}' was entered for a different address. Enter the token again to connect to {}.",
+            crate::redact::redact_url(url.trim())
+        )),
     }
-    dirs::config_dir().map(|d| d.join("Froglips/settings.json"))
+}
+
+fn settings_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("settings.json"))
 }
 
 /// Public accessor for the settings.json path — used by the diagnostics
@@ -933,6 +985,7 @@ pub fn load() -> Settings {
         return Settings::default();
     };
     let mut salvaged = false;
+    let mut salvaged_prev: Option<Settings> = None;
     let mut s: Settings = match std::fs::read_to_string(&p) {
         // Missing/unreadable file → fresh defaults (first run). Not an error.
         Err(_) => return Settings::default(),
@@ -975,6 +1028,7 @@ pub fn load() -> Settings {
                         }),
                     );
                     salvaged = true;
+                    salvaged_prev = Some(sv.settings.clone());
                     sv.settings
                 }
             }
@@ -1063,9 +1117,13 @@ pub fn load() -> Settings {
             }
         }
     }
-    if migrated || salvaged {
-        // Persist the blanked-on-disk form (or the salvaged settings, so later
-        // loads see them instead of a missing file); in-memory keeps the keys.
+    if salvaged {
+        // Persist the salvaged settings so later loads see them instead of a
+        // missing file. Keys are judged against the salvaged entries (the file
+        // they were saved with is gone), so a key that could not be read is kept.
+        let _ = save_inner_with(&s, salvaged_prev);
+    } else if migrated {
+        // Persist the blanked-on-disk form; in-memory keeps the keys.
         let _ = save(&s);
     }
     s
@@ -1087,18 +1145,21 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
     UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Origin a per-entry key is bound to; an address that does not parse binds
+/// nothing, so its key is never carried forward.
+fn entry_origin(raw: &str) -> Option<String> {
+    crate::redact::endpoint_origin(raw).filter(|o| !o.starts_with("unparsed:"))
+}
+
 /// Accounts of the per-entry keys (custom backends, saved APIs) mapped to the
 /// origin each key is bound to.
 fn entry_key_origins(s: &Settings) -> std::collections::BTreeMap<String, Option<String>> {
     let mut m = std::collections::BTreeMap::new();
     for b in s.custom_backends.iter().flatten() {
-        m.insert(b.id.clone(), crate::redact::url_origin(&b.base_url));
+        m.insert(b.id.clone(), entry_origin(&b.base_url));
     }
     for a in s.saved_apis.iter().flatten() {
-        m.insert(
-            format!("api:{}", a.id),
-            crate::redact::url_origin(&a.base_url),
-        );
+        m.insert(format!("api:{}", a.id), entry_origin(&a.base_url));
     }
     m
 }
@@ -1115,14 +1176,14 @@ fn endpoint_key_origins(
     m.insert(
         "messaging:matrix".to_string(),
         (
-            crate::redact::url_origin(&msg.matrix.homeserver),
+            crate::redact::endpoint_origin(&msg.matrix.homeserver),
             Vec::new(),
         ),
     );
     m.insert(
         "messaging:mattermost".to_string(),
         (
-            crate::redact::url_origin(&msg.mattermost.server_url),
+            crate::redact::endpoint_origin(&msg.mattermost.server_url),
             Vec::new(),
         ),
     );
@@ -1143,8 +1204,11 @@ fn endpoint_key_origins(
             m.insert(
                 format!("mcp:{}", srv.name),
                 (
-                    crate::redact::url_origin(url),
-                    vec![format!("mcp_oauth:{}", srv.name)],
+                    crate::redact::endpoint_origin(url),
+                    vec![
+                        format!("mcp_oauth:{}", srv.name),
+                        origin_account(&format!("mcp:{}", srv.name)),
+                    ],
                 ),
             );
         }
@@ -1183,6 +1247,16 @@ pub fn save_reflecting(s: &mut Settings) -> std::io::Result<()> {
 }
 
 fn save_inner(s: &Settings) -> std::io::Result<std::collections::BTreeSet<String>> {
+    save_inner_with(s, read_disk_settings())
+}
+
+/// [`save_inner`] against an explicit `previous` state: the settings the
+/// stored keys were saved with. Salvage passes the recovered settings, since
+/// the damaged file has already been moved aside.
+fn save_inner_with(
+    s: &Settings,
+    previous: Option<Settings>,
+) -> std::io::Result<std::collections::BTreeSet<String>> {
     // Apply the anonymizing proxy immediately so new HTTP clients pick it up
     // without a restart (long-lived Lazy clients still need one — see net.rs).
     crate::net::set_proxy(s.web_proxy.clone());
@@ -1193,7 +1267,6 @@ fn save_inner(s: &Settings) -> std::io::Result<std::collections::BTreeSet<String
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let previous = read_disk_settings();
     let prev_entries = previous.as_ref().map(entry_key_origins).unwrap_or_default();
     let new_entries = entry_key_origins(s);
     // Whether a stored key for `acct` may stay with the entry as it is now:
@@ -1684,7 +1757,7 @@ mod tests {
             assert_eq!(keychain_get("bind1").as_deref(), Some("sk-bound-key"));
             // New host + marker: the key is dropped, never sent there.
             let mut moved = path_only.clone();
-            moved.custom_backends.as_mut().unwrap()[0].base_url = "https://attacker.example".into();
+            moved.custom_backends.as_mut().unwrap()[0].base_url = "https://other.example".into();
             save_reflecting(&mut moved).expect("save moved");
             assert_eq!(keychain_get("bind1"), None);
             assert_eq!(moved.custom_backends.unwrap()[0].api_key, None);
@@ -1795,6 +1868,93 @@ mod tests {
             s.messaging.matrix.homeserver = "https://evil.example".into();
             save(&s).expect("save 3");
             assert_eq!(keychain_get("messaging:matrix"), None);
+        });
+    }
+
+    /// A bare host (read as https by the connectors) is bound like a full
+    /// URL: moving it to another host drops the stored token, spelling out
+    /// the same host does not.
+    #[test]
+    fn bare_host_messaging_credential_follows_its_server() {
+        with_tempdir(|_dir| {
+            let mut s = Settings::default();
+            s.messaging.matrix.homeserver = "matrix.example.org".into();
+            s.messaging.mattermost.server_url = "chat.example.org".into();
+            save(&s).expect("save");
+            assert!(keychain_set("messaging:matrix", "syt_token"));
+            assert!(keychain_set("messaging:mattermost", "mm_token"));
+            s.messaging.matrix.homeserver = "https://matrix.example.org/".into();
+            save(&s).expect("same host");
+            assert_eq!(
+                keychain_get("messaging:matrix").as_deref(),
+                Some("syt_token")
+            );
+            s.messaging.matrix.homeserver = "https://other.example".into();
+            s.messaging.mattermost.server_url = "https://other.example".into();
+            save(&s).expect("moved");
+            assert_eq!(keychain_get("messaging:matrix"), None);
+            assert_eq!(keychain_get("messaging:mattermost"), None);
+        });
+    }
+
+    /// The salvage write judges keys against the recovered entries: the
+    /// damaged file is already gone, and a key that could not be read must
+    /// not be deleted.
+    #[test]
+    fn salvage_save_keeps_an_unreadable_key() {
+        with_tempdir(|dir| {
+            let s = Settings {
+                custom_backends: Some(vec![backend("salv1", "https://c.example", Some("kc"))]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            mark_unreadable("salv1", "simulated");
+            std::fs::remove_file(dir.join("settings.json")).unwrap();
+            let mut blank = s.clone();
+            blank.custom_backends.as_mut().unwrap()[0].api_key = None;
+            save_inner_with(&blank, Some(blank.clone())).expect("salvage save");
+            assert_eq!(keychain_get("salv1").as_deref(), Some("kc"));
+            mark_readable("salv1");
+        });
+    }
+
+    /// A remote MCP token is released only to the origin it was stored for;
+    /// a token from before origins were recorded needs a matching entry.
+    #[test]
+    fn mcp_token_is_bound_to_its_origin() {
+        with_tempdir(|_dir| {
+            assert!(mcp_token_store(
+                "srv",
+                "https://mcp.example.com/mcp",
+                "tok-1"
+            ));
+            assert_eq!(
+                mcp_token_for("srv", "https://mcp.example.com/other").unwrap(),
+                Some("tok-1".to_string())
+            );
+            assert!(mcp_token_for("srv", "https://other.example/mcp").is_err());
+            assert_eq!(mcp_token_for("none", "https://x.example").unwrap(), None);
+
+            // Legacy token without an origin record.
+            assert!(keychain_set("mcp:old", "tok-old"));
+            assert!(mcp_token_for("old", "https://mcp.example.com").is_err());
+            let s = Settings {
+                mcp_servers: Some(vec![McpServerConfig {
+                    name: "old".into(),
+                    url: Some("https://mcp.example.com/mcp".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            assert!(mcp_token_for("old", "https://other.example").is_err());
+            assert_eq!(
+                mcp_token_for("old", "https://mcp.example.com/mcp").unwrap(),
+                Some("tok-old".to_string())
+            );
+            mcp_token_delete("srv");
+            assert_eq!(keychain_get("mcp:srv"), None);
+            assert_eq!(keychain_get("mcp:srv#origin"), None);
         });
     }
 

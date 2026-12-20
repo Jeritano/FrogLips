@@ -28,6 +28,25 @@ pub fn expand_home(p: &str) -> Result<PathBuf> {
     }
 }
 
+/// Directory holding Froglips runtime state (`~/.local-llm-app`: database,
+/// archive, logs). Test builds use a per-process temp directory instead, so
+/// the test suite can never read, migrate or clean up a real profile.
+pub fn app_state_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        static DIR: once_cell::sync::Lazy<PathBuf> = once_cell::sync::Lazy::new(|| {
+            std::env::temp_dir().join(format!("froglips-test-state-{}", std::process::id()))
+        });
+        Ok(DIR.clone())
+    }
+    #[cfg(not(test))]
+    {
+        Ok(dirs::home_dir()
+            .ok_or_else(|| anyhow!("cannot determine home directory"))?
+            .join(".local-llm-app"))
+    }
+}
+
 /// Serialize an `f32` slice to a little-endian byte blob (4 bytes/element).
 /// Inverse of [`blob_to_vec`].
 pub fn vec_to_blob(v: &[f32]) -> Vec<u8> {
@@ -69,6 +88,26 @@ pub fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_builds_never_use_the_real_state_or_config_dirs() {
+        let home = dirs::home_dir().unwrap();
+        let state = app_state_dir().unwrap();
+        assert!(state.starts_with(std::env::temp_dir()));
+        assert!(!state.starts_with(home.join(".local-llm-app")));
+        let db = crate::history::db_path().unwrap();
+        assert!(
+            db.starts_with(&state),
+            "db path escaped the test dir: {db:?}"
+        );
+        let archive = crate::maintenance::archive_db_path().unwrap();
+        assert!(archive.starts_with(&state));
+        assert!(crate::logging::log_path().unwrap().starts_with(&state));
+        if std::env::var("FROGLIPS_SETTINGS_DIR").map_or(true, |v| v.is_empty()) {
+            let cfg = crate::settings::config_dir().unwrap();
+            assert!(cfg.starts_with(&state));
+        }
+    }
 
     #[test]
     fn expand_home_rejects_invalid() {

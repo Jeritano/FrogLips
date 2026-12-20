@@ -1012,7 +1012,7 @@ impl ServerState {
 /// it as "model server crashed repeatedly". The breadcrumb lets a fresh launch
 /// reap that orphan precisely (by PID), even across the unclean exit.
 fn mlx_pid_file() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".local-llm-app").join("mlx.pid"))
+    crate::util::app_state_dir().ok().map(|d| d.join("mlx.pid"))
 }
 
 fn write_mlx_pid(pid: u32) {

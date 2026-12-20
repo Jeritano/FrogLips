@@ -231,10 +231,7 @@ pub async fn append_diag_log(line: String) -> Result<(), String> {
         // by being driven from a single panic hook, so there's no lock to mirror.)
         static DIAG_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(home) = dirs::home_dir() else {
-            anyhow::bail!("no home dir");
-        };
-        let dir = home.join(".local-llm-app");
+        let dir = crate::util::app_state_dir()?;
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("diag.log");
         // Cap individual line length so a single 50MB body doesn't fill disk.
@@ -261,13 +258,17 @@ pub async fn append_diag_log(line: String) -> Result<(), String> {
         } else {
             &line[..]
         };
-        let ts = crate::crash_log::now_rfc3339();
-        let record = format!("[{ts}] {safe}\n");
+        let record = diag_record(&crate::crash_log::now_rfc3339(), safe);
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         f.write_all(record.as_bytes())?;
         Ok(())
     })
     .await
+}
+
+/// One `diag.log` record: timestamped, with credentials masked.
+fn diag_record(ts: &str, line: &str) -> String {
+    format!("[{ts}] {}\n", crate::redact::redact_text(line))
 }
 
 /// Snapshot of the subsystem health/degradation registry. Observational only —
@@ -1354,6 +1355,18 @@ mod multi_window_tests {
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn diag_log_records_mask_credentials_and_keep_ordinary_text() {
+        let rec = diag_record(
+            "T",
+            "[ollama-400] body={\"x\":1} Authorization: Bearer abcdefghijklmnop0123",
+        );
+        assert!(!rec.contains("abcdefghijklmnop0123"), "{rec}");
+        assert!(rec.starts_with("[T] [ollama-400]"), "{rec}");
+        let plain = diag_record("T", "model qwen2 failed to load: out of memory");
+        assert_eq!(plain, "[T] model qwen2 failed to load: out of memory\n");
+    }
 
     #[test]
     fn diagnostics_bundle_settings_are_allowlisted() {

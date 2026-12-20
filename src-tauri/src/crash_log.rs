@@ -16,7 +16,7 @@ const MAX_LOG_BYTES: u64 = 256 * 1024;
 const READ_TAIL_BYTES: usize = 64 * 1024;
 
 fn crash_log_path() -> Option<PathBuf> {
-    let base = dirs::home_dir()?.join(".local-llm-app");
+    let base = crate::util::app_state_dir().ok()?;
     fs::create_dir_all(&base).ok()?;
     Some(base.join("crash.log"))
 }

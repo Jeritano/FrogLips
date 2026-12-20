@@ -355,7 +355,11 @@ secrets: anyone who can push a workflow file could read them, which defeats the
 point of signing. `.github/workflows/release.yml` is manual-only and runs its
 jobs in the `release` environment. If CI signing is ever wanted, put the
 secrets in that environment only, with a required reviewer and a deployment
-rule limited to `v*` tags. The workflow pins every action to a full commit SHA
+rule limited to `v*` tags. Naming the environment in the workflow protects
+nothing by itself: GitHub creates a missing environment on first use with no
+reviewers or branch rules, and repository-level secrets stay visible to it, so
+the protected environment has to be created in the repository settings first.
+The workflow pins every action to a full commit SHA
 and uses no build cache in the job that holds signing material.
 
 ## Troubleshooting builds
