@@ -208,6 +208,7 @@ describe("routine commands", () => {
   it.each([
     ["git status", "git status"],
     ["git log --oneline -5", "git log"],
+    ["git diff --stat", "git diff"],
     ["cargo test --locked", "cargo test"],
     ["npm run build", "npm run build"],
     ["ls -la src", "ls"],
@@ -232,6 +233,10 @@ describe("routine commands", () => {
     "cargo test --config build.rustc-wrapper=sh",
     "rg --pre sh pattern",
     "tail -f log.txt",
+    "git status --ignore-submodules=none",
+    "git diff --submodule=diff",
+    "git diff --sub=diff",
+    "git log -p --recurse-submodules",
   ])("%s is not routine", (cmd) => expect(routineCommand(cmd, WS)).toBeNull());
 
   it("a remembered program covers its routine forms only", () => {

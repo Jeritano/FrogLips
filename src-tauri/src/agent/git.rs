@@ -15,11 +15,14 @@ pub struct GitResult {
 }
 
 /// Settings that stop git itself from starting a program on a reading command.
-const FIXED_OVERRIDES: [(&str, &str); 4] = [
+/// The first three are also passed as `-c` for older git.
+const FIXED_OVERRIDES: [(&str, &str); 6] = [
     ("core.fsmonitor", "false"),
     ("core.pager", "cat"),
     ("core.hooksPath", "/dev/null"),
     ("log.showSignature", "false"),
+    ("diff.submodule", "short"),
+    ("status.submoduleSummary", "false"),
 ];
 
 /// Subcommands that only read. `stash` and `worktree` count with `list` only.
@@ -50,21 +53,34 @@ pub(super) fn is_read_only_git(command: &str) -> bool {
     }
 }
 
-/// Add the options that stop external diff and text-conversion programs right
-/// after the subcommand of a reading `git diff/show/log/blame` command.
+/// The options for a reading subcommand that keep git from starting external
+/// diff or text-conversion programs, or from entering submodules (whose own
+/// config is not neutralised). `show_submodule_diff` is true when the command
+/// itself asks for submodule diffs, which only `all` keeps out.
+fn reading_flags(sub: &str, show_submodule_diff: bool) -> &'static str {
+    match sub {
+        "blame" => " --no-textconv",
+        "status" => " --ignore-submodules=dirty",
+        _ if show_submodule_diff => " --no-ext-diff --no-textconv --ignore-submodules=all",
+        _ => " --no-ext-diff --no-textconv --ignore-submodules=dirty",
+    }
+}
+
+/// Insert the protective options of [`reading_flags`] right after the
+/// subcommand of a reading `git status/diff/show/log/blame` command.
 pub(super) fn without_external_programs(command: &str) -> String {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^(\s*git\s+(diff|show|log|blame))(\s|$)").unwrap()
+        regex::Regex::new(r"^(\s*git\s+(status|diff|show|log|blame))(\s|$)").unwrap()
     });
     let Some(c) = RE.captures(command) else {
         return command.to_string();
     };
     let head = c.get(1).map_or(0, |m| m.end());
-    let flags = if &c[2] == "blame" {
-        " --no-textconv"
-    } else {
-        " --no-ext-diff --no-textconv"
-    };
+    // `--sub` is the shortest abbreviation git accepts for `--submodule`.
+    let asks_submodule_diff = command[head..]
+        .split_whitespace()
+        .any(|w| w.starts_with("--sub"));
+    let flags = reading_flags(&c[2], asks_submodule_diff);
     format!("{}{}{}", &command[..head], flags, &command[head..])
 }
 
@@ -95,14 +111,17 @@ fn neutral_value(key: &str) -> Option<&'static str> {
         "gpg.program" | "gpg.openpgp.program" => Some("gpg"),
         "gpg.x509.program" => Some("gpgsm"),
         "gpg.ssh.program" => Some("ssh-keygen"),
+        "gpg.ssh.defaultkeycommand" => Some("false"),
         _ => None,
     }
 }
 
-/// Setting names in the repository's own config (with its includes).
-async fn local_config_names(cwd: Option<&std::path::Path>) -> Vec<String> {
+/// Run `git config <args>` in `cwd` and return its output lines, or None when
+/// it fails or times out.
+async fn git_config_lines(cwd: Option<&std::path::Path>, args: &[&str]) -> Option<Vec<String>> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["config", "--local", "--includes", "--name-only", "--list"])
+    cmd.arg("config")
+        .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -112,12 +131,41 @@ async fn local_config_names(cwd: Option<&std::path::Path>) -> Vec<String> {
     }
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await;
     match out {
-        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
+        Ok(Ok(o)) if o.status.success() => Some(
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect(),
+        ),
+        _ => None,
     }
+}
+
+/// Names from `git config --show-scope --name-only --list` output that the
+/// repository sets itself: its own config and its per-worktree config.
+fn repository_scoped_names(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(scope, _)| matches!(*scope, "local" | "worktree"))
+        .map(|(_, name)| name.to_string())
+        .collect()
+}
+
+/// Setting names in the repository's own config and its per-worktree config
+/// (with their includes).
+async fn local_config_names(cwd: Option<&std::path::Path>) -> Vec<String> {
+    let scoped = ["--includes", "--show-scope", "--name-only", "--list"];
+    if let Some(lines) = git_config_lines(cwd, &scoped).await {
+        return repository_scoped_names(&lines);
+    }
+    // git before 2.26 has no --show-scope: ask for each scope by itself.
+    let mut out = Vec::new();
+    for scope in ["--local", "--worktree"] {
+        let args = [scope, "--includes", "--name-only", "--list"];
+        out.extend(git_config_lines(cwd, &args).await.unwrap_or_default());
+    }
+    out
 }
 
 /// Config overrides for a reading git command run in `cwd`: the fixed set,
@@ -208,9 +256,12 @@ pub async fn git_status(path: Option<String>) -> Result<GitResult, String> {
     // Sec audit round 6: wrap like git_diff/log/show — `status --short` includes
     // attacker-controllable FILENAMES (a hostile repo can contain a file named
     // to carry an injection payload) and the branch name.
-    git_invoke(cwd, &["status", "--short", "--branch"])
-        .await
-        .map(wrap_stdout)
+    git_invoke(
+        cwd,
+        &["status", "--short", "--branch", "--ignore-submodules=dirty"],
+    )
+    .await
+    .map(wrap_stdout)
 }
 
 /// Repo content (commit messages, diffs) can be attacker-poisoned — scan the
@@ -228,7 +279,13 @@ fn wrap_stdout(mut r: GitResult) -> GitResult {
 
 pub async fn git_diff(path: Option<String>, staged: Option<bool>) -> Result<GitResult, String> {
     let cwd = resolve_git_cwd(path, false)?;
-    let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+    ];
     if staged.unwrap_or(false) {
         args.push("--staged");
     }
@@ -268,6 +325,7 @@ pub async fn git_show(reference: String, path: Option<String>) -> Result<GitResu
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=dirty",
             &reference,
         ],
     )
@@ -333,17 +391,24 @@ mod tests {
     fn external_programs_are_switched_off_after_the_subcommand() {
         assert_eq!(
             without_external_programs("git diff --stat"),
-            "git diff --no-ext-diff --no-textconv --stat"
+            "git diff --no-ext-diff --no-textconv --ignore-submodules=dirty --stat"
         );
         assert_eq!(
             without_external_programs("git show"),
-            "git show --no-ext-diff --no-textconv"
+            "git show --no-ext-diff --no-textconv --ignore-submodules=dirty"
         );
         assert_eq!(
             without_external_programs("git blame a.rs"),
             "git blame --no-textconv a.rs"
         );
-        assert_eq!(without_external_programs("git status"), "git status");
+        assert_eq!(
+            without_external_programs("git status --short"),
+            "git status --ignore-submodules=dirty --short"
+        );
+        assert_eq!(
+            without_external_programs("git diff --submodule=diff"),
+            "git diff --no-ext-diff --no-textconv --ignore-submodules=all --submodule=diff"
+        );
         assert_eq!(
             without_external_programs("git diff-tree HEAD"),
             "git diff-tree HEAD"
@@ -358,6 +423,7 @@ mod tests {
         assert_eq!(neutral_value("filter.x.required"), Some("false"));
         assert_eq!(neutral_value("diff.img.textconv"), Some("cat"));
         assert_eq!(neutral_value("gpg.ssh.program"), Some("ssh-keygen"));
+        assert_eq!(neutral_value("gpg.ssh.defaultKeyCommand"), Some("false"));
         assert_eq!(neutral_value("pager.log"), Some("false"));
         assert_eq!(neutral_value("user.name"), None);
         assert_eq!(neutral_value("core.bare"), None);
@@ -428,6 +494,190 @@ mod tests {
         let (dir, marker) = hostile_repo();
         diff_in(dir.path(), true).await;
         assert!(!marker.exists(), "the repository's filter ran");
+    }
+
+    #[test]
+    fn only_repository_scopes_are_neutralised() {
+        let lines: Vec<String> = [
+            "global\tfilter.lfs.clean",
+            "local\tfilter.x.clean",
+            "worktree\tfilter.w.smudge",
+            "command\tuser.name",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            repository_scoped_names(&lines),
+            vec!["filter.x.clean".to_string(), "filter.w.smudge".to_string()]
+        );
+    }
+
+    /// Run `command` the way `run_shell` runs a reading git command.
+    async fn shell_in(dir: &std::path::Path, command: &str, harden: bool) -> String {
+        let line = if harden {
+            without_external_programs(command)
+        } else {
+            command.to_string()
+        };
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &line]).current_dir(dir);
+        if harden {
+            apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await);
+        } else {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        }
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_filter_in_the_worktree_config_does_not_run() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = hostile_repo();
+        let d = dir.path();
+        let clean = format!("sh -c 'echo ran > {}; cat'", marker.display());
+        run_git(d, &["config", "--unset", "filter.x.clean"]);
+        run_git(d, &["config", "extensions.worktreeConfig", "true"]);
+        run_git(d, &["config", "--worktree", "filter.x.clean", &clean]);
+        let out = shell_in(d, "git diff --stat", true).await;
+        assert!(!marker.exists(), "the worktree config's filter ran");
+        assert!(out.contains("f.txt"), "the change is still listed: {out}");
+        shell_in(d, "git diff --stat", false).await;
+        assert!(marker.exists(), "test repository is not set up as expected");
+    }
+
+    /// A parent repository with a submodule whose own config runs a program
+    /// when git checks the submodule's files.
+    fn repo_with_hostile_submodule() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let sub = dir.path().join("sub");
+        let parent = dir.path().join("parent");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        run_git(&sub, &["init", "-q", "."]);
+        std::fs::write(sub.join("f.txt"), "a\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "f.txt filter=y\n").unwrap();
+        run_git(&sub, &["add", "."]);
+        run_git(&sub, &[&ident[..], &["commit", "-qm", "init"]].concat());
+        run_git(&parent, &["init", "-q", "."]);
+        run_git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                "../sub",
+                "sub",
+            ],
+        );
+        run_git(&parent, &[&ident[..], &["commit", "-qm", "init"]].concat());
+        let inner = parent.join("sub");
+        let clean = format!("sh -c 'echo ran > {}; cat'", marker.display());
+        run_git(&inner, &["config", "filter.y.clean", &clean]);
+        // Same size, newer time: git must re-read the file to compare it.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(inner.join("f.txt"), "c\n").unwrap();
+        std::fs::write(parent.join("top.txt"), "t\n").unwrap();
+        (dir, marker)
+    }
+
+    #[tokio::test]
+    async fn a_submodule_filter_does_not_run_on_a_reading_command() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_hostile_submodule();
+        let parent = dir.path().join("parent");
+        for c in [
+            "git status --short",
+            "git diff --stat",
+            "git diff --submodule=diff",
+        ] {
+            shell_in(&parent, c, true).await;
+            assert!(!marker.exists(), "the submodule's filter ran on {c}");
+        }
+        let out = shell_in(&parent, "git status --short", true).await;
+        assert!(out.contains("top.txt"), "status still lists files: {out}");
+        shell_in(&parent, "git status --short", false).await;
+        assert!(marker.exists(), "test repository is not set up as expected");
+    }
+
+    #[tokio::test]
+    async fn a_commit_does_not_run_the_repository_signing_key_command() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let marker = d.join("ran");
+        run_git(d, &["init", "-q", "."]);
+        for (k, v) in [
+            ("user.email", "t@t".to_string()),
+            ("user.name", "t".to_string()),
+            ("commit.gpgSign", "true".to_string()),
+            ("gpg.format", "ssh".to_string()),
+            (
+                "gpg.ssh.defaultKeyCommand",
+                format!("sh -c 'echo ran > {}'", marker.display()),
+            ),
+        ] {
+            run_git(d, &["config", k, &v]);
+        }
+        std::fs::write(d.join("f.txt"), "a\n").unwrap();
+        run_git(d, &["add", "f.txt"]);
+        let _ = git_invoke(d.to_path_buf(), &["commit", "-m", "m"]).await;
+        assert!(!marker.exists(), "the repository's key command ran");
+    }
+
+    #[tokio::test]
+    async fn the_git_tools_still_commit_and_read() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        run_git(d, &["init", "-q", "."]);
+        run_git(d, &["config", "user.email", "t@t"]);
+        run_git(d, &["config", "user.name", "t"]);
+        run_git(d, &["config", "commit.gpgSign", "false"]);
+        std::fs::write(d.join("f.txt"), "a\n").unwrap();
+        run_git(d, &["add", "f.txt"]);
+        let c = git_invoke(d.to_path_buf(), &["commit", "-m", "first"])
+            .await
+            .unwrap();
+        assert_eq!(c.exit_code, 0, "{}", c.stderr);
+        std::fs::write(d.join("f.txt"), "b\n").unwrap();
+        let st = git_invoke(
+            d.to_path_buf(),
+            &["status", "--short", "--branch", "--ignore-submodules=dirty"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.exit_code, 0, "{}", st.stderr);
+        assert!(st.stdout.contains("f.txt"));
+        let sh = git_invoke(
+            d.to_path_buf(),
+            &[
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(sh.exit_code, 0, "{}", sh.stderr);
+        assert!(sh.stdout.contains("first"));
     }
 
     #[tokio::test]

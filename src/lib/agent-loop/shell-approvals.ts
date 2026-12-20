@@ -101,7 +101,15 @@ interface Rule {
   runsProjectCode?: boolean;
 }
 
-const GIT_OUTPUT = ["--output", "--ext-diff", "--textconv", "--no-index"];
+/** Git options that enter submodules, whose own config may start programs. */
+const GIT_SUBMODULES = ["--ignore-submodules", "--submodule", "--recurse-submodules"];
+const GIT_OUTPUT = [
+  "--output",
+  "--ext-diff",
+  "--textconv",
+  "--no-index",
+  ...GIT_SUBMODULES,
+];
 
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
@@ -134,7 +142,7 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
       "-f",
     ],
   },
-  "git status": {},
+  "git status": { deny: GIT_SUBMODULES },
   "git log": { deny: GIT_OUTPUT },
   "git diff": { deny: GIT_OUTPUT },
   "git show": { deny: GIT_OUTPUT },

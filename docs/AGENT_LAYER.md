@@ -491,9 +491,13 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   syntax, environment prefixes, option forms that run other programs, or
   paths outside the workspace, with no working folder outside it. Reading
   git commands run by `run_shell` get the same protection as the git tools
-  (`git.rs`): the repository's own fsmonitor, pager, hooks, filter, text
-  conversion and signature settings are overridden, external diff and text
-  conversion are switched off, and the system config is ignored. Remembering stores the command form
+  (`git.rs`): the fsmonitor, pager, hooks, filter, text conversion and
+  signing settings of the repository's own and per-worktree config are
+  overridden, external diff and text conversion are switched off, git does
+  not look inside submodules' working files (their config is not
+  overridden), and the system config is ignored. Options that enter
+  submodules make a command non-routine. `git_commit` runs under the same
+  overrides. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, irreversible tools or
   requests to sites the user did not name.
