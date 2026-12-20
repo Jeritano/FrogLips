@@ -129,11 +129,25 @@ pub fn run() {
     // (e.g. the directory was deleted/renamed/moved while the app was closed).
     // Surface it loudly instead — name the path AND the error so the user can
     // see why their workspace didn't take.
+    // Read before load(), which moves a file it cannot parse aside.
+    let saved = settings::settings_path_for_diagnostics()
+        .filter(|p| p.exists())
+        .map(std::fs::read_to_string);
     let persisted = settings::load();
     // Apply the outbound proxy (if configured) before any HTTP client is built,
     // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());
     net::set_confirmed_proxy(persisted.web_proxy_confirmed.clone());
+    // A proxy choice that may have been lost stops outbound traffic until the
+    // user saves one, instead of silently going direct.
+    if net::proxy_choice_lost(saved, persisted.web_proxy.as_deref()) {
+        net::hold_outbound(net::LOST_PROXY_CHOICE);
+        health::set(
+            "network",
+            health::HealthState::Failed,
+            net::LOST_PROXY_CHOICE,
+        );
+    }
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::set_workspace_root(Some(ws.clone())) {
             Ok(resolved) => {
@@ -764,6 +778,7 @@ pub fn run() {
             commands::misc::settings_get,
             commands::misc::settings_set,
             commands::misc::web_proxy_status,
+            commands::misc::web_proxy_resume,
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,

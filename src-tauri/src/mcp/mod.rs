@@ -1125,29 +1125,15 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
 /// SSRF defense is [`resolve_pinned_addrs`], which resolves the hostname and
 /// rechecks every resolved IP (and pins the connection to them).
 pub(crate) fn validate_remote_url(raw: &str) -> Result<()> {
-    use std::net::IpAddr;
     let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
     match url.scheme() {
         "http" | "https" => {}
         s => bail!("unsupported url scheme '{s}' (http/https only)"),
     }
     let host = url.host_str().ok_or_else(|| anyhow!("url has no host"))?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            bail!("host {host} is not an allowed address");
-        }
-    } else {
-        let h = host.trim_end_matches('.').to_ascii_lowercase();
-        const METADATA_HOSTS: &[&str] = &[
-            "metadata",
-            "metadata.google.internal",
-            "instance-data",
-            "instance-data.ec2.internal",
-        ];
-        if METADATA_HOSTS.contains(&h.as_str()) {
-            bail!("host {host} is not allowed");
-        }
+    // The address and metadata-name rules shared with custom backends.
+    if !crate::net::host_allowed(host, crate::net::Reach::Lan) {
+        bail!("host {host} is not an allowed address");
     }
     Ok(())
 }
@@ -1565,6 +1551,28 @@ mod tests {
         assert!(validate_remote_url("not a url").is_err());
         // Alibaba metadata IP (CGNAT range, not link-local) is blocked too.
         assert!(validate_remote_url("https://100.100.100.200/").is_err());
+    }
+
+    #[test]
+    fn remote_hosts_follow_the_shared_check() {
+        for host in [
+            "metadata",
+            "metadata.goog",
+            "METADATA.google.internal.",
+            "instance-data.ec2.internal",
+            "169.254.169.254",
+            "[fe80::1]",
+            "localhost",
+            "nas.local",
+            "192.168.1.5",
+            "mcp.example.com",
+        ] {
+            let ours = validate_remote_url(&format!("https://{host}/mcp")).is_ok();
+            let shared = crate::net::host_allowed(host, crate::net::Reach::Lan);
+            assert_eq!(ours, shared, "{host}");
+        }
+        assert!(validate_remote_url("https://metadata.goog/").is_err());
+        assert!(validate_remote_url("http://nas.local:8000/mcp").is_ok());
     }
 
     #[test]

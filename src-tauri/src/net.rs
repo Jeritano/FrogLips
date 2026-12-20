@@ -1,12 +1,19 @@
 //! Outbound network access: the HTTP client factory, the optional proxy, and
 //! the checks on where a request may go.
 //!
-//! Every client that leaves this Mac is built through [`client_builder`], so
-//! one `web_proxy` setting routes web tools, cloud model APIs, model catalogs
-//! and the updater through a proxy, typically Tor's SOCKS port
+//! Clients that leave this Mac are built here ([`client_builder`],
+//! [`SharedClient`], [`pinned_client`]), raw connections come from
+//! [`connect_tcp`], and programs that cannot check their own connections go
+//! through a [`Relay`]. One `web_proxy` setting then routes web tools, the
+//! browser tool, cloud model APIs and custom backends, model catalogs and the
+//! updater through a proxy, typically Tor's SOCKS port
 //! (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
-//! [`loopback_client_builder`]. A test at the bottom of this file fails if a
-//! client is built anywhere else.
+//! [`loopback_client_builder`]. A test at the bottom of this file fails if
+//! code elsewhere opens connections of its own, except the files it lists.
+//!
+//! Not covered yet: [`NOT_PROXIED`] names what still connects directly. The
+//! Privacy panel shows that list. Child programs get the proxy through
+//! [`proxy_env`] when they start, and keep what they started with.
 //!
 //! What a proxy does and does not give: it hides the IP address. Cloud APIs
 //! still see the account and the content, and timing or browser fingerprints
@@ -18,10 +25,13 @@
 //!     proxy resolves names. Plain `socks5` resolves names on this Mac.
 //!   * **Loopback stays direct**, so Ollama, MLX and llama.cpp keep working.
 //!
+//! When the proxy setting is unknown, because the settings file could not be
+//! read, [`hold_outbound`] stops everything but loopback until the user saves
+//! a choice in the Privacy panel.
+//!
 //! Clients read the proxy when they are built. Cached ones are tied to the
 //! proxy they were built with ([`SharedClient`], [`pinned_client`]), so a
-//! changed setting applies to the next request. Child processes get it from
-//! [`proxy_env`].
+//! changed setting applies to the next request.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -33,12 +43,24 @@ use once_cell::sync::Lazy;
 mod addr;
 mod confine;
 mod read;
+mod relay;
 #[cfg(test)]
 pub mod test_support;
 
 pub use addr::*;
 pub use confine::*;
 pub use read::*;
+#[cfg_attr(not(feature = "browser-automation"), allow(unused_imports))]
+pub use relay::*;
+
+/// Outbound paths that do not use the proxy yet, in the words the Privacy
+/// panel shows. An entry goes when its feature moves onto this module.
+pub const NOT_PROXIED: &[&str] = &[
+    "remote MCP servers and their sign-in",
+    "MCP servers that run as programs on this Mac",
+    "chat connectors (Telegram, Discord, Slack, Matrix, Mattermost, email)",
+    "model downloads by the built-in engine",
+];
 
 /// Generic, non-identifying User-Agent. Replaces the old "Froglips/0.x" strings
 /// on the egress paths so a request doesn't advertise the app (a fingerprint).
@@ -52,6 +74,8 @@ struct ProxyState {
     url: Option<String>,
     /// The proxy URL the user confirmed cannot reach their local network.
     confirmed: Option<String>,
+    /// Why nothing but loopback may connect until the user chooses a proxy.
+    held: Option<String>,
 }
 
 #[cfg(not(test))]
@@ -116,12 +140,66 @@ pub fn set_confirmed_proxy(url: Option<String>) {
     with_proxy_state(|p| p.confirmed = url);
 }
 
-/// The active proxy URL, if any.
+/// Stop every connection that leaves this Mac until [`resume_outbound`]: used
+/// when the proxy setting could not be read. Loopback keeps working.
+pub fn hold_outbound(reason: &str) {
+    with_proxy_state(|p| p.held = Some(reason.to_string()));
+}
+
+/// End a [`hold_outbound`], after the user saved their proxy choice.
+pub fn resume_outbound() {
+    with_proxy_state(|p| p.held = None);
+}
+
+/// Why outbound connections are stopped, if they are.
+pub fn outbound_hold() -> Option<String> {
+    with_proxy_state(|p| p.held.clone())
+}
+
+/// Why outbound connections wait after the settings file could not be read.
+pub const LOST_PROXY_CHOICE: &str = "Froglips could not read its settings file at startup, so \
+    it does not know whether you use a proxy. Nothing leaves this Mac until you save your proxy \
+    choice in the Privacy panel";
+
+/// Whether the proxy choice may have been lost at startup. `file` is the
+/// settings file as read before loading (`None` when there is none), `loaded`
+/// the proxy the loaded settings carry. Lost when the file could not be read
+/// as settings and does not plainly show the same proxy, or none.
+pub fn proxy_choice_lost(file: Option<std::io::Result<String>>, loaded: Option<&str>) -> bool {
+    let text = match file {
+        None => return false,
+        Some(Err(_)) => return loaded.is_none(),
+        Some(Ok(text)) => text,
+    };
+    if serde_json::from_str::<crate::settings::Settings>(&text).is_ok() {
+        return false;
+    }
+    let raw = serde_json::from_str::<serde_json::Value>(&text).ok();
+    match raw.as_ref().map(|v| v.get("web_proxy")) {
+        Some(None | Some(serde_json::Value::Null)) => false,
+        Some(Some(serde_json::Value::String(url))) => {
+            let url = url.trim();
+            !url.is_empty() && loaded != Some(url)
+        }
+        _ => loaded.is_none(),
+    }
+}
+
+/// The proxy every outbound connection must use, if any. While outbound is
+/// held this is a proxy nothing listens on, so everything but loopback fails.
 pub fn proxy_url() -> Option<String> {
+    with_proxy_state(|p| match p.held {
+        Some(_) => Some(DEAD_PROXY.to_string()),
+        None => p.url.clone(),
+    })
+}
+
+/// The proxy URL saved in settings, whether or not outbound is held.
+fn configured_proxy() -> Option<String> {
     with_proxy_state(|p| p.url.clone())
 }
 
-/// True when a proxy is configured.
+/// True when outbound connections must go through a proxy.
 pub fn proxy_enabled() -> bool {
     proxy_url().is_some()
 }
@@ -244,17 +322,6 @@ pub struct Route {
     addrs: Vec<SocketAddr>,
 }
 
-impl Route {
-    pub fn addrs(&self) -> &[SocketAddr] {
-        &self.addrs
-    }
-
-    #[cfg_attr(not(feature = "browser-automation"), allow(dead_code))]
-    pub fn proxy(&self) -> Option<&str> {
-        self.proxy.as_deref()
-    }
-}
-
 /// Check that `host` is within `reach` and decide how to connect to it.
 pub async fn route_to(host: &str, port: u16, reach: Reach) -> Result<Route, RouteError> {
     route_with(host, port, reach, |h, p| async move {
@@ -280,8 +347,11 @@ where
             "host '{host}' is a private, loopback or reserved address"
         )));
     }
-    let proxy = proxy_url();
     let bare = bare_host(host);
+    if let Some(reason) = outbound_hold().filter(|_| !is_loopback_host(&bare)) {
+        return Err(RouteError::Blocked(reason));
+    }
+    let proxy = proxy_url();
     if let Ok(ip) = bare.parse::<IpAddr>() {
         let addrs = vec![SocketAddr::new(ip, port)];
         return Ok(Route { proxy, addrs });
@@ -315,6 +385,16 @@ where
     Ok(Route { proxy, addrs })
 }
 
+/// [`route_to`] for destinations the agent picked: public addresses only, and
+/// a proxy that looks names up must be one that stays off the local network.
+pub async fn route_public(host: &str, port: u16) -> Result<Route, RouteError> {
+    let route = route_to(host, port, Reach::Public).await?;
+    if route.addrs.is_empty() {
+        ensure_proxy_confined().await.map_err(RouteError::Blocked)?;
+    }
+    Ok(route)
+}
+
 type PinnedClients = HashMap<String, (Instant, reqwest::Client)>;
 static PINNED: Lazy<Mutex<PinnedClients>> = Lazy::new(Default::default);
 /// How long a pinned client and its connection pool are reused.
@@ -336,15 +416,22 @@ pub fn pinned_client(
     if let Some((_, client)) = cache.get(&key) {
         return Ok(client.clone());
     }
-    let mut b = client_builder_via(route.proxy.as_deref())
+    let client = pinned_client_builder(host, route)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    if !route.addrs.is_empty() {
-        b = b.resolve_to_addrs(host, &route.addrs);
-    }
-    let client = b.build()?;
+        .build()?;
     cache.insert(key, (Instant::now(), client.clone()));
     Ok(client)
+}
+
+/// Builder for a client that follows no redirects and connects `host` only the
+/// way `route` allows, for callers that set their own timeouts. Not cached.
+pub fn pinned_client_builder(host: &str, route: &Route) -> reqwest::ClientBuilder {
+    let b = client_builder_via(route.proxy.as_deref()).redirect(reqwest::redirect::Policy::none());
+    if route.addrs.is_empty() {
+        b
+    } else {
+        b.resolve_to_addrs(host, &route.addrs)
+    }
 }
 
 /// Same scheme, host and port.
@@ -445,7 +532,7 @@ mod tests {
                 let route = route_with(host, 443, Reach::Public, no_lookup)
                     .await
                     .unwrap();
-                assert!(route.addrs().is_empty(), "{url} {host}");
+                assert!(route.addrs.is_empty(), "{url} {host}");
             }
             // Literals and local names are still refused before the proxy sees them.
             for host in ["192.168.1.1", "[::1]", "nas.local", "169.254.169.254"] {
@@ -462,7 +549,7 @@ mod tests {
             let ok = route_with("example.com", 443, Reach::Public, |_, _| async {
                 found("93.184.216.34")
             });
-            assert_eq!(ok.await.unwrap().addrs().len(), 1);
+            assert_eq!(ok.await.unwrap().addrs.len(), 1);
             let bad = route_with("rebind.example.com", 443, Reach::Public, |_, _| async {
                 found("10.0.0.1")
             });
@@ -479,7 +566,7 @@ mod tests {
         let ok = route_with("localhost", 1234, Reach::Lan, |_, _| async {
             found("127.0.0.1")
         });
-        assert_eq!(ok.await.unwrap().addrs().len(), 1);
+        assert_eq!(ok.await.unwrap().addrs.len(), 1);
         let bad = route_with("app.localhost", 1234, Reach::Lan, |_, _| async {
             found("192.168.1.9")
         });
@@ -549,6 +636,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hold_stops_everything_but_loopback_until_resumed() {
+        use test_support::{response, FakeServer};
+        let local = FakeServer::start(|_| response("200 OK", b"local")).await;
+        hold_outbound("the settings file could not be read");
+        assert!(proxy_enabled());
+        let blocked = route_with("example.com", 443, Reach::Public, no_lookup).await;
+        assert_eq!(
+            blocked,
+            Err(RouteError::Blocked(
+                "the settings file could not be read".into()
+            ))
+        );
+        assert!(proxy_env()
+            .iter()
+            .any(|(k, v)| *k == "ALL_PROXY" && v == DEAD_PROXY));
+        let client = client_builder().build().unwrap();
+        assert!(client.get("http://example.invalid/").send().await.is_err());
+        let url = format!("http://127.0.0.1:{}/", local.port);
+        assert!(client.get(url).send().await.is_ok());
+        // Saving settings does not end it; only the user's choice does.
+        set_proxy(None);
+        assert!(proxy_enabled());
+        resume_outbound();
+        assert!(!proxy_enabled());
+        let ok = route_with("example.com", 443, Reach::Public, |_, _| async {
+            found("93.184.216.34")
+        });
+        assert!(ok.await.is_ok());
+    }
+
+    #[test]
+    fn a_proxy_choice_is_lost_only_when_the_settings_cannot_show_it() {
+        let file = |t: &str| Some(Ok(t.to_string()));
+        let tor = Some("socks5h://127.0.0.1:9050");
+        // Readable settings, or none at all: nothing lost.
+        assert!(!proxy_choice_lost(None, None));
+        assert!(!proxy_choice_lost(file("{}"), None));
+        // A wrong type elsewhere: the proxy can still be read from the file.
+        let typed = r#"{"setup_complete":"yes","web_proxy":"socks5h://127.0.0.1:9050"}"#;
+        assert!(proxy_choice_lost(file(typed), None));
+        assert!(!proxy_choice_lost(file(typed), tor));
+        assert!(!proxy_choice_lost(
+            file(r#"{"setup_complete":"yes"}"#),
+            None
+        ));
+        // Cut short or unreadable: unknown unless the loaded settings name one.
+        let cut = r#"{"theme":"dark","messaging":{"#;
+        assert!(proxy_choice_lost(file(cut), None));
+        assert!(!proxy_choice_lost(file(cut), tor));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(proxy_choice_lost(Some(Err(denied)), None));
+    }
+
+    #[tokio::test]
     async fn readers_stop_at_their_limit() {
         use test_support::{response, FakeServer};
         let server = FakeServer::start(|_| response("200 OK", b"[1,2,3,4,5]")).await;
@@ -584,49 +725,146 @@ mod tests {
         assert!(!same("https://a.example", "http://a.example"));
         assert!(!same("https://a.example", "https://b.example"));
     }
-    /// Files that may still open connections of their own, and why. Everything
-    /// else goes through this module.
-    const OWN_CONNECTIONS: &[(&str, &str)] = &[
-        ("src/backend_process.rs", "probes of local model servers"),
-        // Still to be moved onto this module.
-        ("src/mcp/mod.rs", "remote MCP servers"),
-        ("src/messaging/", "chat platform connectors"),
+    /// Code outside this module that may still open connections of its own:
+    /// (file or folder, the call allowed there or "" for any, why). An entry
+    /// for any call is a path the Privacy panel lists as not covered.
+    const OWN_CONNECTIONS: &[(&str, &str, &str)] = &[
+        (
+            "src/backend_process.rs",
+            "TcpStream::connect(&addr)",
+            "probes of the local Ollama and MLX servers",
+        ),
+        (
+            "src/backend_process.rs",
+            "TcpStream::connect((MLX_HOST, port))",
+            "probe of the local MLX server",
+        ),
+        ("src/mcp/mod.rs", "", NOT_PROXIED[0]),
+        ("src/messaging/", "", NOT_PROXIED[2]),
     ];
+
+    /// The lines of `text` that are not inside a `#[cfg(test)] mod … { … }`
+    /// block, with their line numbers. Relies on rustfmt layout.
+    fn non_test_lines(text: &str) -> Vec<(usize, &str)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let opens_test_block = lines[i].trim() == "#[cfg(test)]"
+                && lines.get(i + 1).is_some_and(|l| {
+                    let l = l.trim_start();
+                    (l.starts_with("mod ") || l.starts_with("pub mod ")) && l.ends_with('{')
+                });
+            if opens_test_block {
+                let indent = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+                let close = format!("{indent}}}");
+                i += 2;
+                while i < lines.len() && lines[i] != close {
+                    i += 1;
+                }
+            } else {
+                out.push((i + 1, lines[i]));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Files declared with `#[cfg(test)] mod name;`, as paths under `src/`.
+    fn test_only_files(rel: &str, text: &str) -> Vec<String> {
+        let dir = match rel.rsplit_once('/') {
+            Some((d, f)) if f == "mod.rs" || f == "lib.rs" || f == "main.rs" => d.to_string(),
+            Some((d, f)) => format!("{d}/{}", f.trim_end_matches(".rs")),
+            None => String::new(),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        for pair in lines.windows(2) {
+            let decl = pair[1].trim();
+            if pair[0].trim() == "#[cfg(test)]" && decl.starts_with("mod ") && decl.ends_with(';') {
+                let name = decl.trim_start_matches("mod ").trim_end_matches(';');
+                out.push(format!("{dir}/{name}.rs"));
+                out.push(format!("{dir}/{name}/mod.rs"));
+            }
+        }
+        out
+    }
+
+    fn direct_connection_pattern() -> regex::Regex {
+        regex::Regex::new(concat!(
+            r"\b(Client::(builder|new|default)|ClientBuilder::new|",
+            r"reqwest(013)?::(blocking::)?get|connect_async\w*|TcpStream::connect\w*|",
+            r"TcpSocket|UdpSocket::bind|lookup_host|to_socket_addrs|(Async)?SmtpTransport|",
+            r"async_imap::connect|ureq::|isahc::|attohttpc::)",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_connection_check_sees_the_usual_ways_to_connect() {
+        let direct = direct_connection_pattern();
+        for line in [
+            "let c = reqwest::Client::builder().build();",
+            "let c = reqwest::Client::default();",
+            "std::net::TcpStream::connect_timeout(&a, t)",
+            "tokio_tungstenite::connect_async_tls_with_config(url, None, false, None)",
+            "let s = tokio::net::TcpSocket::new_v4()?;",
+            "AsyncSmtpTransport::<Tokio1Executor>::relay(&host)",
+            "let r = ureq::get(url).call();",
+        ] {
+            assert!(direct.is_match(line), "{line}");
+        }
+        let text = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { x }\n}\nfn b() { y }\n";
+        let kept: Vec<&str> = non_test_lines(text).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(kept, ["fn a() {}", "fn b() { y }"]);
+        assert_eq!(
+            test_only_files("src/lib.rs", "#[cfg(test)]\nmod window_tests;\n")[0],
+            "src/window_tests.rs"
+        );
+    }
 
     #[test]
     fn every_outbound_connection_goes_through_this_module() {
-        let direct = regex::Regex::new(
-            r"\b(Client::(builder|new)|ClientBuilder::new|reqwest(013)?::(blocking::)?get|connect_async|TcpStream::connect|UdpSocket::bind|lookup_host|to_socket_addrs)\b",
-        )
-        .unwrap();
+        let direct = direct_connection_pattern();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
         let mut stack = vec![root.join("src")];
-        let mut found = Vec::new();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    files.push((rel, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let test_files: Vec<String> = files
+            .iter()
+            .flat_map(|(rel, text)| test_only_files(rel, text))
+            .collect();
+        let mut used = vec![false; OWN_CONNECTIONS.len()];
+        let mut found = Vec::new();
+        for (rel, text) in &files {
+            let own = rel == "src/net.rs" || rel.starts_with("src/net/");
+            if own || test_files.contains(rel) {
+                continue;
+            }
+            for (n, line) in non_test_lines(text) {
+                if !direct.is_match(line) || line.trim_start().starts_with("//") {
                     continue;
                 }
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                let exempt = rel == "src/net.rs"
-                    || rel.starts_with("src/net/")
-                    || OWN_CONNECTIONS.iter().any(|(p, _)| rel.starts_with(p));
-                if exempt || path.extension().is_none_or(|e| e != "rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                // Test code may talk to its own test servers.
-                let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-                for (n, line) in code.lines().enumerate() {
-                    if direct.is_match(line) && !line.trim_start().starts_with("//") {
-                        found.push(format!("{rel}:{}: {}", n + 1, line.trim()));
-                    }
+                let allowed = OWN_CONNECTIONS
+                    .iter()
+                    .position(|(p, call, _)| rel.starts_with(p) && line.contains(call));
+                match allowed {
+                    Some(i) => used[i] = true,
+                    None => found.push(format!("{rel}:{n}: {}", line.trim())),
                 }
             }
         }
@@ -635,6 +873,16 @@ mod tests {
             "use crate::net instead:\n{}",
             found.join("\n")
         );
+        for ((path, call, why), used) in OWN_CONNECTIONS.iter().zip(used) {
+            assert!(
+                used,
+                "{path} no longer needs the exemption for {call:?}; remove it, and its line \
+                 in NOT_PROXIED, the Privacy panel docs and SECURITY.md if it has one"
+            );
+            if call.is_empty() {
+                assert!(NOT_PROXIED.contains(why), "{path}: list it in NOT_PROXIED");
+            }
+        }
     }
 
     #[test]

@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::{proxy_label, proxy_resolves_names, proxy_url, with_proxy_state};
+use super::{
+    configured_proxy, outbound_hold, proxy_label, proxy_resolves_names, proxy_url,
+    with_proxy_state, NOT_PROXIED,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a detected Tor proxy is trusted before it is probed again.
@@ -36,22 +39,27 @@ pub struct ProxyStatus {
     /// The user has to confirm the proxy cannot reach their local network
     /// before web tools may use it.
     pub needs_confirmation: bool,
+    /// Why nothing but loopback may connect until the proxy choice is saved.
+    pub held: Option<String>,
+    /// Outbound paths that do not use the proxy yet.
+    pub not_covered: Vec<String>,
 }
 
 pub async fn proxy_status() -> ProxyStatus {
-    let url = proxy_url();
+    let url = configured_proxy();
     let kind = match &url {
         Some(u) => Some(probe(u).await),
         None => None,
     };
+    let remote_dns = url.as_deref().is_some_and(super::resolves_names);
     ProxyStatus {
         enabled: url.is_some(),
         reachable: kind.map(|k| k != ProxyKind::Down),
-        remote_dns: proxy_resolves_names(),
-        needs_confirmation: proxy_resolves_names()
-            && kind == Some(ProxyKind::Other)
-            && !confirmed(),
+        remote_dns,
+        needs_confirmation: remote_dns && kind == Some(ProxyKind::Other) && !confirmed(),
         url,
+        held: outbound_hold(),
+        not_covered: NOT_PROXIED.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -190,6 +198,18 @@ mod tests {
         assert_eq!(ensure_proxy_confined().await, Ok(()));
         set_proxy(Some("socks5://127.0.0.1:1".into()));
         assert_eq!(ensure_proxy_confined().await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_hold_is_reported_with_the_saved_proxy() {
+        set_proxy(Some("socks5h://127.0.0.1:1".into()));
+        super::super::hold_outbound("settings could not be read");
+        let st = proxy_status().await;
+        assert_eq!(st.url.as_deref(), Some("socks5h://127.0.0.1:1"));
+        assert_eq!(st.held.as_deref(), Some("settings could not be read"));
+        assert!(!st.not_covered.is_empty());
+        super::super::resume_outbound();
+        assert_eq!(proxy_status().await.held, None);
     }
 
     #[tokio::test]

@@ -31,8 +31,7 @@ pub fn is_safe_public_host(host: &str) -> bool {
 }
 
 /// Check where `url` leads and how to connect to it: http(s), an allowed port,
-/// and a public address. When the proxy looks names up, nothing is looked up
-/// here, and the proxy must be one that stays out of the local network.
+/// and a public address. See [`net::route_public`].
 pub(crate) async fn route_public(
     url: &url::Url,
     port_allowed: &(dyn Fn(u16) -> bool + Sync),
@@ -46,16 +45,10 @@ pub(crate) async fn route_public(
     if !port_allowed(port) {
         return Err(protected(format!("destination port {port} is not allowed")));
     }
-    let route = net::route_to(host, port, Reach::Public)
-        .await
-        .map_err(|e| match e {
-            RouteError::Blocked(m) => protected(m),
-            RouteError::Unresolved(m) => err_string(ToolError::invalid(m)),
-        })?;
-    if route.addrs().is_empty() {
-        net::ensure_proxy_confined().await.map_err(protected)?;
-    }
-    Ok(route)
+    net::route_public(host, port).await.map_err(|e| match e {
+        RouteError::Blocked(m) => protected(m),
+        RouteError::Unresolved(m) => err_string(ToolError::invalid(m)),
+    })
 }
 
 /// Max redirect hops we follow manually. Matches the old `Policy::limited(5)`.

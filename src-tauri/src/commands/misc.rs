@@ -984,6 +984,14 @@ pub async fn web_proxy_status() -> crate::net::ProxyStatus {
     crate::net::proxy_status().await
 }
 
+/// Let connections leave this Mac again after the user saved their proxy
+/// choice in the Privacy panel, ending a hold from an unreadable settings file.
+#[tauri::command]
+pub fn web_proxy_resume() {
+    crate::net::resume_outbound();
+    crate::health::clear("network");
+}
+
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */
 
 #[tauri::command]
