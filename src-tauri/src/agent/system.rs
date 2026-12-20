@@ -115,12 +115,84 @@ pub fn classify_applescript_risk(script: &str) -> &'static str {
     if lc.contains("with administrator privileges") {
         return "privileged";
     }
+    // Other ways to run a command or more script text, including a command
+    // name put together from pieces.
+    if [
+        "do shell",
+        "do script",
+        "run script",
+        "load script",
+        "write text",
+    ]
+    .iter()
+    .any(|p| lc.contains(p))
+    {
+        return "privileged";
+    }
     "normal"
 }
 
 /* ── Clipboard ───────────────────────────────────────────────────────────── */
 
+/// Markers password managers and similar apps put on a copied secret
+/// (nspasteboard.org): not to be shown, or only there for a moment.
+const PRIVATE_CLIPBOARD_TYPES: &[&str] = &[
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+    "com.agilebits.onepassword",
+];
+
+/// True when the app that filled the clipboard marked its content as private.
+#[cfg(target_os = "macos")]
+fn clipboard_is_private() -> bool {
+    pasteboard_is_private(None)
+}
+
+/// `named` = look at that pasteboard instead of the system clipboard.
+#[cfg(target_os = "macos")]
+fn pasteboard_is_private(named: Option<&str>) -> bool {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSArray, NSString};
+    autoreleasepool(|_| {
+        // SAFETY: documented NSPasteboard class and instance methods with
+        // their documented argument and return types; each result is retained
+        // and may be nil.
+        let board: Option<Retained<AnyObject>> = unsafe {
+            match named {
+                Some(n) => {
+                    let n = NSString::from_str(n);
+                    msg_send![class!(NSPasteboard), pasteboardWithName: &*n]
+                }
+                None => msg_send![class!(NSPasteboard), generalPasteboard],
+            }
+        };
+        let Some(board) = board else { return false };
+        let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*board, types] };
+        types.is_some_and(|t| {
+            t.iter()
+                .any(|s| PRIVATE_CLIPBOARD_TYPES.contains(&s.to_string().as_str()))
+        })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clipboard_is_private() -> bool {
+    false
+}
+
 pub async fn clipboard_get() -> Result<String, String> {
+    let private = || {
+        err_string(ToolError::Protected {
+            message: "the app that filled the clipboard marked it as private (for example a \
+                      password manager) — it was not read"
+                .into(),
+        })
+    };
+    if clipboard_is_private() {
+        return Err(private());
+    }
     let mut cmd = tokio::process::Command::new("pbpaste");
     cmd.kill_on_drop(true);
     // capped_output bounds stdout buffering — clipboard contents are unbounded.
@@ -129,6 +201,10 @@ pub async fn clipboard_get() -> Result<String, String> {
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
     if code != 0 {
         return Err(err_string(ToolError::io("pbpaste failed")));
+    }
+    // The content may have changed between the check and the read.
+    if clipboard_is_private() {
+        return Err(private());
     }
     // Clipboard contents are attacker-controllable — scan for prompt-injection
     // patterns and wrap with a DATA-only marker before the agent ingests them.
@@ -425,6 +501,46 @@ pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret a password manager marked as private is refused, an ordinary
+    /// copy is not. Uses a private pasteboard, never the user's clipboard.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_clipboard_content_is_recognised() {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        use objc2_foundation::{NSArray, NSString};
+        let fill = |name: &str, types: &[&str]| unsafe {
+            let n = NSString::from_str(name);
+            let board: Retained<AnyObject> =
+                msg_send![class!(NSPasteboard), pasteboardWithName: &*n];
+            let list: Vec<Retained<NSString>> =
+                types.iter().map(|t| NSString::from_str(t)).collect();
+            let list = NSArray::from_retained_slice(&list);
+            let _: isize = msg_send![&*board, clearContents];
+            let nil: *const AnyObject = std::ptr::null();
+            let _: isize = msg_send![&*board, declareTypes: &*list, owner: nil];
+            let text = NSString::from_str("value");
+            let utf8 = NSString::from_str("public.utf8-plain-text");
+            let _: Bool = msg_send![&*board, setString: &*text, forType: &*utf8];
+            board
+        };
+        let id = std::process::id();
+        let secret = format!("froglips-test-private-{id}");
+        let plain = format!("froglips-test-plain-{id}");
+        let a = fill(
+            &secret,
+            &["public.utf8-plain-text", "org.nspasteboard.ConcealedType"],
+        );
+        let b = fill(&plain, &["public.utf8-plain-text"]);
+        assert!(pasteboard_is_private(Some(&secret)));
+        assert!(!pasteboard_is_private(Some(&plain)));
+        unsafe {
+            let _: () = msg_send![&*a, releaseGlobally];
+            let _: () = msg_send![&*b, releaseGlobally];
+        }
+    }
 
     #[test]
     fn applescript_risk_handles_lowercase_byte_length_change() {

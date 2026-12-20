@@ -59,6 +59,7 @@ import type { AgentSettings } from "./useAgentSettings";
 import { useEvent } from "./useEvent";
 import type { AppSettings } from "../types";
 import { listen } from "@tauri-apps/api/event";
+import { allowlistFromSelection } from "../lib/agent-loop/allowlist";
 
 function tmpKey(): string {
   return `tmp:${crypto.randomUUID()}`;
@@ -715,11 +716,13 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
         try {
           setAgentMetrics(null);
-          // Preset's allowedTools wins when non-empty; otherwise fall back to manual allowlist
-          const effectiveAllowlist =
+          // Preset's allowedTools wins when non-empty; otherwise fall back to
+          // the manual allowlist. An empty selection in either means all tools.
+          const effectiveAllowlist = allowlistFromSelection(
             agent.activePreset && agent.activePreset.allowedTools.length > 0
               ? agent.activePreset.allowedTools
-              : agent.allowlist;
+              : agent.allowlist,
+          );
           // rAF-coalesce structural onUpdate snapshots (tool results can land
           // in bursts). Latest snapshot wins; the final state is never dropped
           // because the runner emits onUpdate after the loop settles.
@@ -775,6 +778,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             model: status.model,
             messages: historyForApi,
             conversationId: conv.id,
+            // Named on this run's approvals and questions.
+            origin: { kind: "chat", label: conv.title },
             // RESUME: hand the runner the interrupted run's rehydrated agent
             // turns so it continues from where it left off (past tool calls are
             // reconstructed as history only, never re-executed). Absent for a
@@ -789,6 +794,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             disabledTools: cfg?.disabled_tools ?? [],
             mcpServerConfigs: cfg?.mcp_servers ?? [],
             computerUseEnabled: cfg?.computer_use_enabled ?? false,
+            savedApiNames: (cfg?.saved_apis ?? []).map((a) => a.name),
             // Resolved agent backend. Routing is disabled in agent mode, so the
             // active `status.backend` is the target. mlx/native/custom/openrouter
             // pass through; anything else (incl. plain ollama + `:cloud`) is the

@@ -53,19 +53,37 @@ LOOP (max 20 iterations):
   Push assistant message with tool_calls
   ↓
   FOR each tool_call:
-    parse args (JSON or object)
-    allowlist gate
-    IF dangerous (run_shell, write_file, edit_file):
-       compute risk (classify_shell_risk if shell)
-       IF session-approved (all-shell-normal | all-writes | prefix-match) → skip confirm
-       ELSE → await requestConfirmation(name, args, risk)
-              modal shows in UI, returns { approve, remember }
-              if remember + shell + normal-risk: add firstWord to approvedShellPrefixes
+    parse args (JSON or object); a built-in tool keeps only the keys its
+       schema declares (dispatch.ts normalizeToolArgs), so nothing else can
+       reach the approval, the risk check or the handler
+    permission check (permissions.ts): allowlist (absent = all, [] = none),
+       tools / MCP servers switched off, Computer Use switch
+       → refused: tool_not_allowed | tool_disabled | computer_use_disabled
+    IF dangerous or MCP:
+       risk = classifyToolRisk (risk.ts; rule declared per tool, none → asks)
+       project policy (approvals.ts): deny rules on every path the call
+          writes or removes (tool-targets.ts) → policy_denied
+       IF advance approval covers it (routine command | all writes | run trust,
+          normal risk only) → skip confirm
+    IF it sends a request (egress.ts) after local/private/untrusted content,
+       to a site the user did not name → must ask (or egress_blocked when
+       nobody can answer)
+    IF asking → await requestConfirmation(name, args, risk,
+                 { egress?, origin, signal })
+              approvals queue one at a time and are answered by id; a
+              stopped run withdraws its own (resolves "aborted")
+              the window lists every argument in full (approval-view.ts),
+              names hidden/bidi/control characters, says which run asked,
+              and keeps Allow inactive briefly and until a long body has
+              been scrolled to the end
+              modal returns { approve, reason, remember, trustRun, allowHost }
+              remember + routine command → remember that command form
     IF approved:
-       executeTool(name, args) → calls Tauri command
+       executeTool(name, args, { permissions, egress }) — applies the same
+          permission check and request rule again, then calls the Tauri command
        result wrapped as JSON string
     IF denied:
-       push tool message with { ok: false, kind: "user_denied" }
+       push tool message with { ok: false, kind: "permission_denied" }
   ↓
   continue loop
 ```
@@ -80,7 +98,9 @@ budgeted against the active model's context size:
 - **Oversized tool results are truncated** in the sent copy of the
   conversation (the stored transcript is untouched).
 - The **oldest turns collapse into a synthetic summary message** once the
-  budget is exceeded.
+  budget is exceeded. The summary keeps what the user typed (before any
+  fenced or dropped-in content) and records only the tool name and size of
+  each tool result and the length of each model reply, never their text.
 
 This stops long agent runs from silently overflowing small-context models and
 evicting their own tool definitions.
@@ -94,11 +114,19 @@ path. A successful tool call resets the counter.
 
 ## Tools
 
-> **Untrusted-content scanning.** Tool output that originates from outside the
-> model — `read_file`, `read_pdf`, `clipboard_get`, the browser get-text tool,
-> and the git read tools — is routed through an injection-scan wrapper before
-> it reaches the model, so file, clipboard, and repo content can't smuggle
-> instructions in unwrapped.
+> **Tool output is data.** Every result of a tool that brings in local,
+> private or untrusted content reaches the model inside
+> `<untrusted-data id="…" source="tool:<name>">…</untrusted-data id="…">`, with
+> a random id per result that stays the same for the rest of the run
+> (`wire-messages.ts`). Chat-template role tokens of every supported model
+> family are made inert in all tool results and messages (a zero-width breaker
+> after the first character; the stored transcript keeps the original text,
+> and file text the model copies back into an edit is restored before it is
+> written). The environment block of the system prompt, which survives preset
+> overrides, tells the model that such blocks and screenshots are never
+> instructions. The native injection scan still flags known phrases inside the
+> body. All of this is advice to the model, not an enforced boundary: the
+> approval and request rules are what stop an action.
 
 ### `read_file(path, offset?, limit?)`
 
@@ -214,7 +242,9 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 ### Web tools (v0.8+)
 
-All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+All share an SSRF guard that rejects hosts resolving to loopback, RFC1918 private, link-local (incl. `169.254.169.254` metadata), `.local`, and `.internal`. IPv4-mapped/compatible IPv6 literals and NAT64 ranges are also rejected. Redirects are followed manually with the connection **pinned to each hop's validated IP set**, closing the DNS-rebinding TOCTOU where a redirect host could resolve safe for the check and to loopback for the connection. Once the run holds content, `web_fetch`, `http_request` and `call_api` pass `stay_on_host`: a redirect to another host is not followed, and the result carries `redirect_to` so a request to that address goes through the egress check like any other. `browser_navigate`, `browser_click` and `browser_fill` pass the same flag: the browser session pauses every document load (CDP `Fetch`) and fails a main-frame load to another site before it is sent, whether it comes from a redirect, a refresh, a script or a click, and reports the address as `redirect_to`. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+
+Once a run holds local, private or untrusted content (files, search results, the clipboard, memories, documents, screenshots, MCP or web results), a request from `web_fetch`, `web_search`, `http_request`, `call_api` or browser navigation to a site the user did not name asks first and shows the full address (`egress.ts`); a `data:` or other non-web address counts as an unknown site. The user can allow that site for the rest of the run. Content in the prompt counts from the start: pasted text (`pasted-text.ts` records pastes into chat message boxes, marked `data-chat-composer`, for the app session; a Flow card's saved prompt is judged without that record), dropped files, fenced data, imported skill text (the list of loadable skills only when the run may call `load_claude_skill`), MCP tool definitions, recalled memories and the profile block. Only text the user typed names a site, and only in the latest user message or in an earlier run of the same conversation this app session; fenced tool output, dropped files, pasted text (except a single link pasted on its own), code blocks and quotes do not. With nobody to answer (Flow cards, remote messages) the request is refused with `kind: "egress_blocked"`, unless the run's `egressPolicy` is `allow` or lists the host. Subagents share the parent's record. `web_fetch`, `web_search`, `http_request` and `call_api` reach the native side with a token bound to the exact request; the tool layer mints it just before sending, so it ties what is sent to what was checked but is not an approval of its own.
 
 #### `web_fetch(url)`
 GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`/`<body`/`<!DOCTYPE` and run through `html2text` for the agent's benefit. Returns `{url, status, content, bytes, truncated}`.
@@ -223,7 +253,7 @@ GET only. 15 s timeout, 1 MiB response cap. HTML detected by presence of `<html`
 DuckDuckGo HTML endpoint scrape — no API key. Default `n=5`, max 20. Returns `{query, hits: [{title, url, snippet}]}`.
 
 #### `http_request(method, url, headers?, body?, timeout_secs?)`
-Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`. Body capped at 1 MiB. `timeout_secs` capped at 60. Same SSRF guard. **Requires user approval** (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Any `http_request` carrying a body is treated as **elevated risk**, so it always needs explicit confirmation even when session approvals are active. Returns `{status, headers, body, bytes, truncated}`.
+Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other method is refused. Body capped at 1 MiB. `timeout_secs` capped at 60. Same SSRF guard. **Requires user approval** (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Any `http_request` carrying a body is treated as **elevated risk**, and `PUT`/`PATCH`/`DELETE` as destructive, so they always need explicit confirmation even when session approvals are active. `call_api` follows the same rule with the saved key always counted as authorization. Returns `{status, headers, body, bytes, truncated}`.
 
 ### macOS automation (v0.8+)
 
@@ -231,7 +261,7 @@ Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`. Body capped a
 `screencapture -x -t png`. Defaults to `$TMPDIR/froglips-screenshot-<ms>.png`. Returns `{path, bytes}`.
 
 #### `clipboard_get()` / `clipboard_set(text)`
-`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Set is dangerous (clipboard often holds secrets).
+`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get never returns content a password manager marked as concealed or transient.
 
 #### `open_app(name)`
 `open -a <name>`. Name validated against `^[A-Za-z0-9 ._-]+$`. Dangerous — model could spawn arbitrary apps.
@@ -299,9 +329,11 @@ Drops finished tasks older than threshold. Default 1 h.
 ### Control flow (v0.9+)
 
 #### `ask_user(question, hint?)`
-Pauses the agent and pops a Tauri-event-driven modal in `ChatWindow` with a textarea. User submits via Cmd+Enter, cancels via Esc or backdrop click. 10 min hard timeout server-side. Returns `{ok: true, answer: "<user text>"}`.
+Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once).
 
-Implementation: `ask_user::prepare()` registers a oneshot sender in a `Mutex<HashMap<id, Sender>>`, the command layer emits `ask-user` event, then awaits the receiver. Frontend modal calls `agent_ask_user_reply(id, answer)` to resolve.
+Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named.
+
+Implementation: the frontend picks the id (`ask-` + 16 hex), `ask_user::prepare(id, …)` registers a oneshot sender, and `agent_ask_user` awaits it. `agent_ask_user_reply(id, answer)` answers, `agent_ask_user_cancel(id)` declines; either errors once the question is no longer waiting.
 
 #### `spawn_subagent(prompt, preset?)`
 Recursive `runAgentLoop` in an isolated context. Caps at `MAX_SUBAGENT_DEPTH = 3` to prevent runaway recursion. **Classified as a confirmation-gated tool** (in `DANGEROUS_TOOLS`) — spawning a subagent itself needs explicit user approval.
@@ -312,12 +344,14 @@ Inherits parent's:
 - `requestConfirmation`
 - `signal`
 
+Also inherits the parent's limits: `disabledTools`, `mcpServerConfigs`, `projectPolicy`, `egressPolicy` and the shared request record (`egressState`). Computer Use is not passed down.
+
 Does **not** inherit the parent's blanket approvals — `approveAllShell` / `approveAllWrite` / `approvedShellPrefixes` are deliberately not passed down, so a subagent's shell and write calls each require their own confirmation regardless of what the user approved for the parent run.
 
 Replaces parent's:
 - `messages` → `[{role: "user", content: prompt}]`
 - `systemPromptOverride` ← chosen preset's prompt (if `preset` matches)
-- `toolAllowlist` ← chosen preset's `allowedTools` (if non-empty)
+- `toolAllowlist` ← tools both the parent and the chosen preset allow (a preset with an empty list keeps the parent's). No tool in common → the child is not started (`kind: "no_tools_in_common"`).
 - `onUpdate` / `onStatusChange` / `onMetrics` → no-op (sub steps don't pollute parent UI)
 
 Returns `{ok, depth, preset, answer}` JSON.
@@ -384,28 +418,47 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Computer Use is quadruple-gated and OFF by default.** The `cu_*` desktop-
   control tools are advertised + permitted only when `settings.computer_use_enabled`
   is true. When off they are dropped from the system prompt AND hard-blocked at
-  dispatch (`runner.ts` → `kind: "computer_use_disabled"`), so a hallucinated
+  dispatch and in `executeTool` (`kind: "computer_use_disabled"`), so a hallucinated
   call can never reach the desktop. When on, each call still passes the
   confirmation modal, a payload-bound Rust approval token (`verify_bound`), and
   macOS Accessibility (`AXIsProcessTrusted`, checked driver-side, fails closed).
-- **MCP tool descriptions are sanitized** before they enter the system prompt,
-  so a malicious MCP server can't inject instructions through its tool
-  metadata. The tool audit log redacts secrets, and raw MCP protocol lines are
-  no longer logged.
+- **MCP tool descriptions stay out of the system prompt.** The prompt lists
+  MCP tools by name only; each description travels in the tool definition as
+  one plain line with role tokens made inert, and schema descriptions get the
+  same treatment. A tool whose schema hides role tokens, fence tags or
+  invisible characters in names, enum values or defaults is skipped. The tool
+  audit log redacts secrets, and raw MCP protocol lines are no longer logged.
 - **MCP tools are risk-classified and always require confirmation.** An MCP
   server's tools are treated as untrusted: every MCP tool call is
   confirmation-gated and can never be auto-approved, even under session
   approvals or a project policy. Identified via `isMcpToolName(...)` (names
   are minted at runtime as `mcp__<server>__<tool>`; static deny lists alone
   could never enumerate them).
-- **Path-aware risk escalation for writes.** `classifyToolRisk` inspects
-  the `path` / `from` / `to` arguments of `write_file` / `edit_file` /
-  `multi_edit` / `make_dir` / `move_path` / `copy_path` and escalates the
-  call to `destructive` when the target lands in a sensitive location —
-  `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`,
-  `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, or any `*.app` /
+- **One permission check.** `permissions.ts` decides from the allowlist
+  (absent = all tools, `[]` = none), the tools and MCP servers switched off
+  in Skills & Tools, and the Computer Use switch. The same check filters the
+  advertised tools, gates each call in the loop, runs again inside
+  `executeTool`, and applies to every step of a replayed skill. The runner
+  reads the saved switches at the start of every run and adds them to what
+  the caller passed, so Flow cards and remote runs obey them too; an
+  unattended run that cannot read them does not start (`isUnattendedRun`:
+  a Flow or remote origin, or no chat origin and conversation 0 or a Flow
+  run id, subagents counted as their root).
+- **Every dangerous tool declares its risk rule** (`risk` in the registry:
+  fixed, or decided from its files, command, code, script or request). A
+  dangerous tool with no rule asks every time; a failed classifier counts as
+  destructive.
+- **Path-aware risk escalation for writes.** `tool-targets.ts` lists every
+  path a call writes or removes (`write_file`, `write_files`, `edit_file`,
+  `multi_edit`, `apply_patch` headers including renames, `format_code`,
+  `make_dir`, `move_path`, `copy_path`, `delete_path`), and the same list
+  feeds project deny rules, this check and the confirmation summary. A call
+  is escalated to `destructive` when any target lands in a sensitive
+  location — `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell startup files
+  (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`,
+  `.git/hooks/`, `.gitattributes`, `.gitmodules`, or any `*.app` /
   `*.command` / `*.terminal` / `*.workflow` / `*.tool` bundle (root or
-  internal writes). Lexical `..`-collapse runs before the prefix check so
+  internal writes), or when its files cannot be determined. Lexical `..`-collapse runs before the prefix check so
   `~/foo/../../etc/hosts` doesn't slip through as "normal". The session
   blanket `approveAllWrite` cannot waive a `destructive` risk — the
   confirmation modal still fires.
@@ -425,13 +478,31 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   apply the curated never-auto deny list — `run_shell`, `applescript_run`,
   `delete_path`, `kill_process`, `agent_undo`, `http_request`,
   `spawn_subagent`, MCP-routed tools — refused with no UI prompt at all.
-- **Replayed workflow skills are gated identically.** A saved workflow *skill*
-  (`workflow_invoke_skill`) replays its steps by calling `executeTool`
-  directly, which bypasses the loop's confirmation gate. To prevent unattended
-  execution of dangerous steps, the replay path fails closed: any step whose
-  tool is in `DANGEROUS_TOOLS`, is MCP-routed, or is a recursion/subagent tool
-  is refused at replay (`kind: "forbidden_step_tool"`) rather than run. Only
-  read-only / safe steps replay without a prompt.
+- **Replayed workflow skills obey the card's limits.** A saved workflow
+  *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
+  with the run's permissions, so a step the card could not call directly
+  (outside its tools, switched off) is refused. Replay has no confirmation
+  gate, so it also fails closed: any step whose tool is in `DANGEROUS_TOOLS`,
+  is MCP-routed, or is a recursion/subagent tool is refused
+  (`kind: "forbidden_step_tool"`). The same rules apply when the skill is
+  saved, and every replayed or refused step leaves its own audit row.
+- **Advance approvals cover routine commands only.** "Approve all shell",
+  "also approve this command" and a user policy's `allowed_shell_prefixes`
+  match a short list of routine commands (`shell-approvals.ts`: `git status`,
+  `git log`, `cargo test`, `npm run <script>`, `ls`, …) written without shell
+  syntax, environment prefixes, option forms that run other programs, or
+  paths outside the workspace, with no working folder outside it. Reading
+  git commands run by `run_shell` get the same protection as the git tools
+  (`git.rs`): the fsmonitor, pager, hooks, filter, text conversion and
+  signing settings of the repository's own and per-worktree config are
+  overridden, external diff and text conversion are switched off, git does
+  not look inside submodules' working files (their config is not
+  overridden), and the system config is ignored. Options that enter
+  submodules make a command non-routine. `git_commit` runs under the same
+  overrides. Remembering stores the command form
+  (`git log`), never the first word alone. "Allow remaining routine actions
+  for this task" never covers code, project scripts, irreversible tools or
+  requests to sites the user did not name.
 - **Research-budget nudge.** After 10 successful external research calls
   (`web_search` / `web_fetch` / `read_pdf` only — local fs reads excluded
   so codebase exploration isn't punished) without any write, the agent loop

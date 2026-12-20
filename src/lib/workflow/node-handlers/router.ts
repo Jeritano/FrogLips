@@ -15,6 +15,10 @@ import {
   taskText,
 } from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
+import {
+  allowlistFromSelection,
+  intersectAllowlists,
+} from "../../agent-loop/allowlist";
 
 /** Compile-time structural view of the config fields this handler reads. */
 export type RouterConfig = Pick<
@@ -46,7 +50,11 @@ export async function runRouter(ctx: NodeRunContext): Promise<string> {
     model: chosen.model,
     backend: coerceBackend(chosen.backend),
     systemPromptOverride: preset?.systemPromptOverride,
-    toolAllowlist: preset?.allowedTools,
+    // The route's preset narrows the card's tools; it never widens them.
+    toolAllowlist: intersectAllowlists(
+      ctx.base.toolAllowlist,
+      allowlistFromSelection(preset?.allowedTools),
+    ),
     stream: true,
   });
 }

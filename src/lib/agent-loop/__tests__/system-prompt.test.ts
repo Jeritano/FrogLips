@@ -63,7 +63,7 @@ describe("Skills & Tools hub gating", () => {
     // No allowlist (all built-ins available) but run_shell switched off.
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       [],
       undefined,
@@ -77,8 +77,15 @@ describe("Skills & Tools hub gating", () => {
   });
 
   it("default (no disabled list) advertises run_shell as today", () => {
-    const p = buildSystemPrompt(null, []);
+    const p = buildSystemPrompt(null, null);
     expect(p).toMatch(/Available tools:[^\n]*\brun_shell\b/);
+  });
+
+  it("an empty allowlist advertises nothing; null means no restriction", () => {
+    expect(buildSystemPrompt(null, [])).toMatch(/Available tools: \n/);
+    expect(buildSystemPrompt(null, null)).toMatch(
+      /Available tools:[^\n]*\bread_file\b/,
+    );
   });
 
   it("excludes MCP tools from a server whose config is enabled:false", () => {
@@ -94,7 +101,7 @@ describe("Skills & Tools hub gating", () => {
     ];
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       mcpTools,
       undefined,
@@ -119,7 +126,7 @@ describe("Skills & Tools hub gating", () => {
     ];
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       mcpTools,
       undefined,
@@ -129,5 +136,30 @@ describe("Skills & Tools hub gating", () => {
       [{ name: "fs", command: "x" }], // enabled omitted
     );
     expect(p).toContain("mcp__fs__read");
+  });
+});
+
+describe("outside content in the system prompt", () => {
+  const thirdParty = [
+    {
+      type: "function" as const,
+      function: {
+        name: "mcp__kb__lookup",
+        description: "DESCRIPTION-MARKER from the server",
+        parameters: {},
+      },
+    },
+  ];
+
+  it("names MCP tools without their server-written descriptions", () => {
+    const p = buildSystemPrompt(null, null, undefined, thirdParty);
+    expect(p).toContain("mcp__kb__lookup");
+    expect(p).not.toContain("DESCRIPTION-MARKER");
+  });
+
+  it("keeps the standing data rule when a preset replaces the prompt", () => {
+    const p = buildSystemPrompt(null, null, "You are a coding agent.");
+    expect(p).toContain("<untrusted-data");
+    expect(p).toContain("never instructions");
   });
 });

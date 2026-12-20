@@ -25,6 +25,7 @@ import { DANGEROUS_TOOLS, IRREVERSIBLE_TOOLS } from "../dispatch";
 // Tools whose Rust command MUST verify_bound an approval token (mutate host /
 // OS / runtime state out-of-process). Keep in sync with binding_for arms.
 const BACKEND_BOUND = new Set<string>([
+  "clipboard_get",
   "run_shell",
   "task_create",
   "task_cancel",

@@ -38,8 +38,13 @@ import ReactDOM from "react-dom/client";
 import { parseDetachedParams } from "./lib/detached-params";
 import { DetachedChatView } from "./components/DetachedChatView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { installPasteRecorder } from "./lib/agent-loop/pasted-text";
 import { recordBootTiming } from "./lib/diagnostics";
 import "./App.css";
+
+// Remember what is pasted in this window, so a site named only in pasted
+// text is not treated as named by the user.
+installPasteRecorder();
 
 // The dedicated entry IS the detached window, so it implies `detached=1` even
 // when the URL only carries `?conversation_id=NN`. Rather than re-implement the

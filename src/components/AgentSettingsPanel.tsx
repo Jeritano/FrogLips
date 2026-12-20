@@ -231,7 +231,7 @@ export function AgentSettingsPanel({
               checked={agent.approveAllShell}
               onChange={(e) => agent.setApproveAllShell(e.target.checked)}
             />
-            shell (normal-risk only)
+            shell (routine commands only)
           </label>
           <label>
             <input
@@ -285,8 +285,8 @@ export function AgentSettingsPanel({
           )}
           <span className="agent-settings-hint">
             Off by default. Needs macOS Accessibility (System Settings → Privacy
-            &amp; Security → Accessibility). Every cu_* action still asks for
-            confirmation — use “Allow all this task” to run a multi-step flow.
+            &amp; Security → Accessibility). Every click, drag, scroll and
+            keystroke asks for confirmation, each time.
           </span>
         </div>
       )}
@@ -339,7 +339,7 @@ export function AgentSettingsPanel({
       )}
       {showAdvanced && agent.approvedShellPrefixes.length > 0 && (
         <div className="agent-settings-row">
-          <span className="agent-settings-label">Approved shell prefixes:</span>
+          <span className="agent-settings-label">Approved commands:</span>
           <span className="agent-settings-value">
             {agent.approvedShellPrefixes.join(", ")}
           </span>

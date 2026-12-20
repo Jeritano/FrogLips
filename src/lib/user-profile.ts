@@ -9,6 +9,10 @@ import type { UserProfile } from "../types";
  * chat path (`useChatSend`) and the workflow runner call it.
  */
 
+/** First words of the profile block; marks the block as the user's own data. */
+export const USER_PROFILE_LEAD =
+  "The person using this app has provided the following profile about themselves.";
+
 /** Per-field display caps — a second belt to the Rust-side byte caps. */
 const SHORT_MAX = 200;
 const LONG_MAX = 2048;
@@ -48,7 +52,7 @@ export function formatUserProfile(
   if (facts.length === 0 && !responseStyle) return null;
 
   const lines = [
-    "The person using this app has provided the following profile about themselves. " +
+    `${USER_PROFILE_LEAD} ` +
       "Use it to tailor your responses; do not repeat it back to them unprompted.",
   ];
   if (facts.length > 0) lines.push("", ...facts);

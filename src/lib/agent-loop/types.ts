@@ -5,6 +5,7 @@ import type {
   ServerStatus,
 } from "../../types";
 import type { CheckpointTurn } from "../tauri-api";
+import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
 
 export type AgentStatus = "idle" | "thinking" | "tool" | "done" | "error";
 
@@ -84,10 +85,17 @@ export interface ConfirmDecision {
    * runner auto-approves this run's REMAINING allowlisted, normal-risk tool
    * calls without re-prompting — killing confirm-fatigue on a multi-step task.
    * It is RUN-SCOPED only (never persisted across runs) and NEVER covers
-   * irreversible tools (delete_path / kill_process / agent_undo) or non-normal
-   * risk, which always re-confirm. Ignored unless `approve` is also true.
+   * irreversible tools (delete_path / kill_process / agent_undo), non-normal
+   * risk, shell commands that run project code, or requests to a site the user
+   * did not name, which always re-confirm. Ignored unless `approve` is also
+   * true.
    */
   trustRun?: boolean;
+  /**
+   * "Allow this site for this run": later requests to the site shown in this
+   * confirmation need no further approval until the run ends.
+   */
+  allowHost?: boolean;
   /**
    * Optional reason tag — distinguishes an explicit user click from an
    * abort-driven synthetic deny or a deny-all default. Recorded in the
@@ -98,8 +106,33 @@ export interface ConfirmDecision {
    *   - "aborted"           : run-level abort fired while the modal was open
    *                           OR before the gate had a chance to render
    *   - "unattended_denied" : default deny-all gate fired (no UI involved)
+   *
+   * A request to a site the user did not name is sent only on "user_allow": an
+   * approval nobody clicked does not count for it.
    */
   reason?: "user_allow" | "user_deny" | "aborted" | "unattended_denied";
+}
+
+/** Who started a run, shown with its approvals and questions. */
+export interface RunOrigin {
+  kind: "chat" | "flow" | "subagent" | "remote" | "other";
+  /** Chat title, card name, or the subagent's task. */
+  label?: string;
+  /** For a subagent: the run that started it. */
+  parent?: RunOrigin;
+}
+
+/** Extra facts shown with a confirmation. */
+export interface ConfirmContext {
+  /** Set when the call would contact a site the user did not name. */
+  egress?: EgressTarget;
+  /** False when asked from inside a tool rather than by the run's own approval
+   *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
+  offersRunChoices?: boolean;
+  /** The run that asks. */
+  origin?: RunOrigin;
+  /** Aborts when that run stops; the request is then withdrawn. */
+  signal?: AbortSignal;
 }
 
 export interface AgentRunOptions {
@@ -121,7 +154,11 @@ export interface AgentRunOptions {
   serverStatus?: ServerStatus | null;
   /** Optional system-prompt override (from active preset). */
   systemPromptOverride?: string;
-  /** Tools the user has allowed for this conversation. Empty = all allowed. */
+  /**
+   * Tools this run may call. Absent = no restriction; an empty list = nothing
+   * allowed. Pickers and presets, where an empty selection means "all", go
+   * through `allowlistFromSelection` first.
+   */
   toolAllowlist?: string[];
   /** Optional tool-calling fitness hint. When omitted the runner derives it
    *  from `model` via classifyToolFitness; "weak" appends a JSON-format nudge
@@ -138,9 +175,10 @@ export interface AgentRunOptions {
    * invoking the Tauri command. Read-only tools execute normally.
    */
   dryRun?: boolean;
-  /** Shell command prefixes auto-approved this session (e.g. "git", "ls"). */
+  /** Routine shell commands approved this session (e.g. "git status"); see
+   *  shell-approvals.ts. */
   approvedShellPrefixes?: string[];
-  /** Called when user opts into "remember this command pattern". */
+  /** Called with the routine command the user chose to approve this session. */
   onApproveShellPrefix?: (prefix: string) => void;
   /**
    * Fires when a canonical message lands in the runner's message array
@@ -190,10 +228,29 @@ export interface AgentRunOptions {
     toolName: string,
     args: Record<string, unknown>,
     risk: Risk,
+    context?: ConfirmContext,
   ) => Promise<ConfirmDecision>;
   signal: AbortSignal;
+  /**
+   * Who started the run: shown with every approval and question it raises.
+   * Absent = described as "an agent run".
+   */
+  origin?: RunOrigin;
   /** Internal: depth counter for spawn_subagent recursion guard. */
   _subagentDepth?: number;
+  /**
+   * Requests to hosts the user did not name, once local, private or untrusted
+   * content is in the run. "ask" = confirm with the full address shown, "deny"
+   * = refuse, "allow" = send. Absent = ask the person; an approval that did not
+   * come from a person counts as a refusal.
+   */
+  egressPolicy?: EgressPolicy;
+  /**
+   * What the run has read and which hosts are cleared. Subagents and Flow card
+   * helpers receive their parent's object; absent = a new one is built from
+   * `messages`.
+   */
+  egressState?: EgressState;
   /**
    * Optional pre-loaded project policy. The runner will also load one
    * lazily from `workspaceRoot` on start, but callers can short-circuit
@@ -250,17 +307,15 @@ export interface AgentRunOptions {
    */
   resumeFromTurns?: CheckpointTurn[];
   /**
-   * GLOBAL list of built-in tool names the user switched OFF in the Skills &
-   * Tools hub (settings.disabled_tools). Excluded from the system prompt's
-   * advertised tools, ON TOP of `toolAllowlist` (only ever further restricts).
-   * Absent/empty (the default) = nothing disabled = today's behavior.
+   * GLOBAL list of tool names the user switched OFF in the Skills & Tools hub
+   * (settings.disabled_tools). Not advertised, and refused if called, on top of
+   * `toolAllowlist`. Absent/empty = nothing disabled.
    */
   disabledTools?: string[];
   /**
    * MCP server configs (settings.mcp_servers). Tools from any server whose
-   * config `enabled === false` are excluded from the system prompt's advertised
-   * tools. `enabled === undefined`/`true` (and unknown servers) stay available
-   * — today's behavior. Absent/empty (the default) = no server gated.
+   * config says `enabled === false` are not advertised, and refused if called.
+   * Absent/empty = no server switched off.
    */
   mcpServerConfigs?: McpServerConfig[];
   /**

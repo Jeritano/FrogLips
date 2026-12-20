@@ -18,6 +18,7 @@
  */
 
 import type { Message } from "../../types";
+import { stripRoleFraming } from "./untrusted-fence";
 
 /** Conservative default context window when the model is unknown. */
 export const DEFAULT_CONTEXT_TOKENS = 8192;
@@ -182,18 +183,36 @@ function truncateToolBody(body: string, headBytes: number): string {
  * It is a heuristic textual digest only — flagged as such so a reader (human
  * or model) knows it is lossy and not an actual assistant statement.
  */
+/** Where a user message stops being the user's own words: fenced data or a
+ *  dropped file. */
+const NOT_USER_WRITTEN = /<\s*untrusted-data\b|^--- file: /im;
+
+/**
+ * One line of the digest. The digest is a system message, so it holds only
+ * what the user wrote and which tools ran; tool output and model text, which
+ * may repeat outside content, are left out.
+ */
 function digestLine(m: Message): string | null {
-  const role =
-    m.role === "user" ? "User" : m.role === "assistant" ? "Assistant" : m.role;
-  const text = (m.content ?? "").replace(/\s+/g, " ").trim();
-  const snippet = text.length > 200 ? text.slice(0, 200) + "…" : text;
-  if (m.role === "assistant" && m.tool_calls?.length) {
-    const names = m.tool_calls.map((t) => t.function?.name ?? "?").join(", ");
-    return `${role}: (called tools: ${names})${snippet ? ` ${snippet}` : ""}`;
+  const raw = m.content ?? "";
+  if (m.role === "tool") {
+    return `Tool result (${m.tool_name || "tool"}, ${raw.length} characters, content omitted)`;
   }
-  if (m.role === "tool") return `Tool result: ${snippet}`;
-  if (snippet) return `${role}: ${snippet}`;
-  return null;
+  if (m.role === "assistant") {
+    if (m.tool_calls?.length) {
+      const names = m.tool_calls.map((t) => t.function?.name ?? "?").join(", ");
+      return `Assistant: (called tools: ${names})`;
+    }
+    return raw.trim()
+      ? `Assistant: (replied, ${raw.length} characters, content omitted)`
+      : null;
+  }
+  if (m.role !== "user") return null;
+  const cut = raw.search(NOT_USER_WRITTEN);
+  const own = stripRoleFraming(cut >= 0 ? raw.slice(0, cut) : raw)
+    .replace(/\s+/g, " ")
+    .trim();
+  const snippet = own.length > 200 ? own.slice(0, 200) + "…" : own;
+  return snippet ? `User: ${snippet}` : null;
 }
 
 function summaryHeader(count: number): string {

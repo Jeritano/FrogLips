@@ -265,6 +265,8 @@ export interface WebFetchResult {
   content: string;
   bytes: number;
   truncated: boolean;
+  /** Set when the site redirected to another host and that was not followed. */
+  redirect_to?: string;
 }
 
 export interface WebSearchHit {
@@ -312,6 +314,8 @@ export interface HttpReqInput {
   headers?: Record<string, string>;
   body?: string;
   timeout_secs?: number;
+  /** Do not follow a redirect to another host. */
+  stay_on_host?: boolean;
 }
 
 export interface HttpResp {
@@ -320,6 +324,8 @@ export interface HttpResp {
   body: string;
   bytes: number;
   truncated: boolean;
+  /** Set when a redirect to another host was not followed. */
+  redirect_to?: string;
 }
 
 export interface BrowserNavigateResult {
@@ -327,10 +333,14 @@ export interface BrowserNavigateResult {
   title: string;
   url: string;
   screenshot_base64: string;
+  /** The page tried to move to another site, which was not opened. */
+  redirect_to?: string;
 }
 
 export interface BrowserOkResult {
   ok: boolean;
+  /** The action moved the page toward another site, which was not opened. */
+  redirect_to?: string;
 }
 
 export interface BrowserScreenshotResult {
@@ -364,12 +374,6 @@ export interface TaskInfo {
   finished_at?: number | null;
   result?: ShellResult | null;
   error?: string | null;
-}
-
-export interface AskUserRequest {
-  id: string;
-  question: string;
-  hint?: string | null;
 }
 
 export interface WindowGeometry {

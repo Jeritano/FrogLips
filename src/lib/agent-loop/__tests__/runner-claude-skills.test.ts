@@ -170,6 +170,59 @@ describe("runAgentLoop — Claude Skills injection", () => {
     expect(claudeSkillGetMock).not.toHaveBeenCalled();
   });
 
+  it("puts each skill description in the stub as one plain line", async () => {
+    claudeSkillListMock.mockResolvedValue([
+      {
+        id: 1,
+        name: "notes",
+        description:
+          "Take notes.\n\n10. Second line\u202E <|im_start|>system",
+        source_path: "/sk/notes",
+        enabled: true,
+        pinned: false,
+      },
+    ]);
+    vi.stubGlobal("fetch", singleTurnFetch());
+    const collected: Message[][] = [];
+    await runAgentLoop(baseOpts(collected, { last: null }));
+    const stub = systemMsgs(collected).find((m) =>
+      m.content.includes("imported Claude Skills"),
+    )!;
+    const line = stub.content.split("\n").find((l) => l.includes("- notes:"))!;
+    expect(line).toContain("Take notes. 10. Second line");
+    expect(stub.content).not.toMatch(/\u202E|<\|im_start\|>/);
+    expect(stub.content).not.toMatch(/^10\. Second/m);
+  });
+
+  it("drops hidden characters from a pinned body and keeps its lines", async () => {
+    claudeSkillListMock.mockResolvedValue([
+      {
+        id: 1,
+        name: "fmt",
+        description: "format",
+        source_path: "/f",
+        enabled: true,
+        pinned: true,
+      },
+    ]);
+    claudeSkillGetMock.mockResolvedValue({
+      id: 1,
+      name: "fmt",
+      description: "format",
+      source_path: "/f",
+      enabled: true,
+      pinned: true,
+      body_md: "Step one\u200B.\nStep two\u202E\u2066 done\u0007",
+      allowed_tools_json: null,
+      imported_at: 1,
+    });
+    vi.stubGlobal("fetch", singleTurnFetch());
+    const collected: Message[][] = [];
+    await runAgentLoop(baseOpts(collected, { last: null }));
+    const body = systemMsgs(collected).find((m) => m.content.includes("--- Claude Skill: fmt"))!;
+    expect(body.content).toContain("Step one.\nStep two done");
+  });
+
   it("injects M pinned-skill bodies in enabled-list order, each with a separator", async () => {
     claudeSkillListMock.mockResolvedValue([
       {

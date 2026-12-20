@@ -97,6 +97,7 @@ import {
 
 import { api } from "../../tauri-api";
 import { executeTool } from "../dispatch";
+import { resolvePermissions } from "../permissions";
 
 beforeEach(() => {
   mocks.workflowSkillSave.mockClear();
@@ -458,5 +459,73 @@ describe("workflow_invoke_skill", () => {
     const calls = mocks.agentAuditRecord.mock.calls.map((c) => c[0].tool_name);
     expect(calls).toContain("skill_invocation_start");
     expect(calls).toContain("skill_invocation_end");
+    // Each replayed step leaves its own row.
+    expect(calls).toContain("read_file");
+  });
+
+  it("refuses a step the card itself may not call", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(JSON.stringify([{ tool: "read_file", args: { path: "/a" } }])),
+    );
+    const permissions = resolvePermissions({
+      toolAllowlist: ["workflow_invoke_skill", "list_dir"],
+    });
+    const out = JSON.parse(
+      await executeTool("workflow_invoke_skill", { name: "s" }, { permissions }),
+    );
+    expect(out.ok).toBe(false);
+    expect(out.steps[0].kind).toBe("tool_not_allowed");
+    expect(api.agentReadFile).not.toHaveBeenCalled();
+    const denied = mocks.agentAuditRecord.mock.calls
+      .map((c) => c[0] as unknown as Record<string, unknown>)
+      .find((r) => r.tool_name === "read_file");
+    expect(denied?.outcome).toBe("denied");
+  });
+
+  it("refuses a step whose tool is turned off", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(JSON.stringify([{ tool: "list_dir", args: { path: "/a" } }])),
+    );
+    const permissions = resolvePermissions({ disabledTools: ["list_dir"] });
+    const out = JSON.parse(
+      await executeTool("workflow_invoke_skill", { name: "s" }, { permissions }),
+    );
+    expect(out.steps[0].kind).toBe("tool_disabled");
+  });
+
+  it("runs a step the card may call", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(JSON.stringify([{ tool: "read_file", args: { path: "/a" } }])),
+    );
+    const permissions = resolvePermissions({
+      toolAllowlist: ["workflow_invoke_skill", "read_file"],
+    });
+    const out = JSON.parse(
+      await executeTool("workflow_invoke_skill", { name: "s" }, { permissions }),
+    );
+    expect(out.ok).toBe(true);
+    expect(api.agentReadFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("workflow_save_skill step rules", () => {
+  it("refuses at save time a step replay would refuse", async () => {
+    const permissions = resolvePermissions({
+      toolAllowlist: ["workflow_save_skill", "list_dir"],
+    });
+    for (const steps of [
+      [{ tool: "run_shell", args: { command: "ls" } }],
+      [{ tool: "read_file", args: { path: "/a" } }],
+    ]) {
+      const out = JSON.parse(
+        await executeTool(
+          "workflow_save_skill",
+          { name: "n", description: "d", steps },
+          { permissions },
+        ),
+      );
+      expect(out.ok).toBe(false);
+    }
+    expect(api.workflowSkillSave).not.toHaveBeenCalled();
   });
 });

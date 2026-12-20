@@ -1,3 +1,4 @@
+import { chatComposerProps } from "../lib/agent-loop/pasted-text";
 import {
   lazy,
   memo,
@@ -802,6 +803,7 @@ function ChatInputImpl({
         <textarea
           ref={taRef}
           data-testid="chat-input"
+          {...chatComposerProps}
           value={text}
           onChange={(e) =>
             onTextChange(e.target.value, e.target.selectionStart)

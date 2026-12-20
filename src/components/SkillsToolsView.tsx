@@ -45,10 +45,9 @@ import "../styles/skills-tools.css";
  *   • Built-in tools  — TOOL_REGISTRY, gated by settings.disabled_tools
  *   • MCP servers     — settings.mcp_servers[].enabled + live status
  *
- * This component is UI only. Gating is already enforced in the chat agent loop
- * once these settings are written. The per-preset allowlist + the per-tool
- * confirmation gate remain the hard security boundary; toggling a built-in
- * tool here only changes what is ADVERTISED to the model, never the gate.
+ * This component is UI only. The agent loop enforces these settings: a tool
+ * or MCP server switched off here is neither offered to the model nor run if
+ * the model calls it anyway. Per-tool confirmation still applies to the rest.
  *
  * The MCP registry browse + add/install flow is NOT re-implemented: the
  * "Browse / add servers" affordance opens the existing <McpView/> in an overlay
@@ -824,10 +823,9 @@ function ToolsetsTab({
 
       <div className="st-body" data-testid="st-toolsets-body">
         <div className="st-note">
-          Turning a built-in tool off here only removes it from what the agent
-          is offered. The per-preset allowlist and per-tool confirmation prompts
-          remain the security gate — a dangerous tool still requires your
-          approval each time it runs.
+          A tool turned off here is not offered to the agent and is refused if
+          the agent calls it anyway. Tools left on still ask for your approval
+          where they normally would.
         </div>
 
         {toolSections.map(({ cat, tools }) => {

@@ -243,3 +243,44 @@ describe("collapse preserves tool-call/result pairing (HIGH 2026-05-30)", () => 
     assertNoOrphanToolResults(r.messages);
   });
 });
+
+describe("collapsed-turn digest", () => {
+  function collapse(...turns: Message[]): string {
+    const r = applyContextBudget([sys("rules"), ...turns, user("latest")], {
+      contextTokens: 1024,
+    });
+    expect(r.turnsCollapsed).toBeGreaterThan(0);
+    return r.messages[1].content;
+  }
+  const call: Message = {
+    conversation_id: CONV,
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id: "t1", type: "function", function: { name: "read_file", arguments: "{}" } },
+    ],
+  };
+
+  it("leaves tool output and model text out of the system digest", () => {
+    const digest = collapse(
+      user("summarise the page " + "x".repeat(1500)),
+      call,
+      tool("TOOL-TEXT-MARKER " + "y".repeat(3000)),
+      asst("MODEL-TEXT-MARKER " + "z".repeat(1500)),
+    );
+    expect(digest).toContain("User: summarise the page");
+    expect(digest).toContain("Tool result (read_file,");
+    expect(digest).toContain("(called tools: read_file)");
+    expect(digest).not.toContain("TOOL-TEXT-MARKER");
+    expect(digest).not.toContain("MODEL-TEXT-MARKER");
+  });
+
+  it("keeps only what the user wrote, not files they dropped in", () => {
+    const digest = collapse(
+      user("please review\n--- file: a.md\nFILE-TEXT-MARKER " + "q".repeat(3000)),
+      asst("done " + "r".repeat(1500)),
+    );
+    expect(digest).toContain("User: please review");
+    expect(digest).not.toContain("FILE-TEXT-MARKER");
+  });
+});

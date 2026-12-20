@@ -203,7 +203,7 @@ The agent has direct access via these tools. Grouped:
 | `open_app` | Launch an app by name via `open -a` (approval) |
 | `show_notification` | Native notification |
 | `screenshot` | `screencapture -x -t png` |
-| `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (set requires approval) |
+| `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; content a password manager marks as concealed is never read) |
 
 **Git**
 | Tool | What it does |
@@ -218,7 +218,7 @@ The agent has direct access via these tools. Grouped:
 **Web**
 | Tool | What it does |
 |---|---|
-| `web_fetch` | GET + auto-HTML-strip. SSRF-blocked on loopback/private/link-local |
+| `web_fetch` | GET + auto-HTML-strip. SSRF-blocked on loopback/private/link-local. Asks first for a site you did not name once the task has read files or other content (see *Safety*) |
 | `web_search` | DuckDuckGo search (no API key) |
 | `http_request` | Generic HTTP w/ headers + body (approval) |
 
@@ -234,7 +234,7 @@ The agent has direct access via these tools. Grouped:
 |---|---|
 | `task_create` | Start a background `run_shell` task; returns task_id |
 | `task_status` / `task_list` / `task_cancel` | Inspect / cancel background tasks |
-| `ask_user` | Pause agent + pop a modal; agent receives user's typed answer |
+| `ask_user` | Pause agent and ask you a question in its own window; agent receives your typed answer, or that you chose not to answer |
 | `spawn_subagent` | Recursive agent run, depth-capped at 3 |
 
 ### Agent presets
@@ -254,8 +254,11 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 
 - Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call requires explicit user approval. An `http_request` carrying a request body always asks for confirmation too, even when you've approved a session.
 - The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`).
-- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow all remaining actions for this task** before clicking **Allow**. For the rest of *that single agent run* every normal-risk tool call auto-approves so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive-risk calls, shell, or MCP tools — those always re-confirm. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
-- **Path-aware risk escalation** — writes targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
+- The confirm dialog lists everything the call runs with, in full: the whole command, code or script with its line breaks and working folder, a request's method, headers and body, every argument of an MCP tool, and every file a multi-file write or patch touches. Hidden, text-direction and control characters appear as labels such as ⟦ZWSP⟧ or ⟦RLO⟧, with a warning. The dialog says which chat, Flow card or subagent asked, and how many more requests are waiting; requests are shown one at a time and each answer goes to the request on screen. **Allow** stays inactive for a moment after a request appears, and on a long request until you have scrolled to its end. Pressing Stop answers every waiting request with a refusal.
+- **Questions from the agent** (`ask_user`) open in their own dialog, marked as written by the AI model, in the window whose chat or Flow asked. Do not type passwords, API keys or codes there: an answer that looks like one needs a second click. Choose **Don't answer** to refuse; the agent is told you declined. After you answer a question, every request to a website in that run asks first, even to a site you named.
+- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, commands that run project scripts such as `npm test`), MCP tools, or requests to sites you did not name — those always re-confirm. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
+- **Sites you did not name** — once a task has read your files, the clipboard, memories, search results or any web or tool output, a request to a site you did not mention yourself (a fetch, search, API call or browser visit) asks first and shows the full address, because the address, and any headers or body, reach the site. Text you paste into a chat message, dropped files, imported skills (when the task may load them), MCP servers, recalled memories and your About You profile count as such content from the start. A Flow card's own prompt is your saved setting, so pasting it into the card editor changes nothing. Tick **Allow <site> for this run** to stop being asked about that site until the run ends. A site counts as named when you type it in your message; a site that only appears in a page, file or pasted text does not (pasting just a link on its own does count). After the app restarts, sites from earlier messages in a chat no longer count, so you may be asked once more. If a site redirects to another site, the agent is told the new address instead of being taken there, and a request to it asks like any other; in the browser, a page that tries to move to another site (by redirect, refresh or script, also after a click) is stopped before that site is contacted. Unattended Flow cards and remote messages refuse such requests unless you allowed it for that card. Because imported skills and MCP servers count as outside content, an unattended card with web tools on a Mac that has them may need its sites listed or allowed when you arm it.
+- **Path-aware risk escalation** — writes (including multi-file writes, patches, moves and copies) targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`, `.git/hooks/`, `.gitattributes`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
 - Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
@@ -269,9 +272,9 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 The cog button next to the Agent toggle opens a panel:
 
 - **Workspace** — sets the sandbox root. Persisted across app restarts.
-- **Approve all this session** — chat-mode only. Two checkboxes (shell normal-risk only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — per-card `Unattended` checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
-- **Allowed tools** — restrict tools per conversation (overridden by preset when preset has its own allowlist).
-- **Approved shell prefixes** — appears once you've checked "Also approve all `<cmd> *`" on a confirm dialog.
+- **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands ignore programs a repository's own settings would start. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — per-card `Unattended` checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
+- **Allowed tools** — restrict tools per conversation (overridden by preset when preset has its own allowlist). Tools switched off in Skills & Tools are never offered or run, whatever this list says — in chat, Flow cards and remote messages alike.
+- **Approved commands** — appears once you've checked "Also approve `<command>` this session" on a confirm dialog. It remembers that command form only (for example `git log`), never every command that starts with the same word, and is cleared when you switch chats.
 - **Updates** — check for and install a new version.
 - **Computer Use** — opt-in toggle for desktop control (see below). Off by default.
 
@@ -289,7 +292,7 @@ Lets the agent **see your screen and drive the mouse + keyboard** to do things n
 **Safety — four gates, all required:**
 
 - **Opt-in** — the `cu_*` tools don't exist for the model until you enable the toggle. When off they're hidden from the agent AND blocked even if it tries to call one.
-- **Per-action confirmation** — every click/type/scroll asks first. For a multi-step task, tick **Allow all remaining actions for this task** on the first prompt to let the flow run without clicking through each step.
+- **Per-action confirmation** — every click, drag, scroll, typed text and key press asks first, each time. Screenshots and pointer moves can be covered by **Allow remaining routine actions for this task**.
 - **Bound approval token** — each action is cryptographically bound to its exact coordinates/text, so what you approve is what runs.
 - **macOS Accessibility** — the OS gates input control behind a permission only you can grant.
 
