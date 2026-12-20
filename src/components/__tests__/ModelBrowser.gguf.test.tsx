@@ -17,7 +17,8 @@
  *     tree via `/api/models/{repo}/tree/main` and lists the `.gguf` leaves.
  *
  * The Tauri IPC bridge is fully mocked — we never call into the real
- * backend here. The point is the React surface and the HF fetch shape.
+ * backend here. The point is the React surface and the HF request shape;
+ * the catalog is fetched through the app (`hfApiGet`), never by the webview.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
@@ -31,8 +32,11 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }));
 
+const hfApiGet = vi.hoisted(() => vi.fn());
+
 vi.mock("../../lib/tauri-api", () => ({
   api: {
+    hfApiGet,
     listAllModels: vi.fn(async () => ({
       ollama: [],
       mlx: [],
@@ -78,32 +82,24 @@ const SAMPLE_TREE = [
   { type: "directory", path: "subdir", size: 0 },
 ];
 
+/** Answers the app's HF catalog command; `calls` holds the full URLs. */
 function mockFetch() {
   const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
+  const fn = hfApiGet.mockImplementation(async (path: string) => {
+    const url = `https://huggingface.co${path}`;
     calls.push(url);
     if (url.includes("/api/models?")) {
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ "x-total-count": "1" }),
-        json: async () => [SAMPLE_REPO],
-      } as unknown as Response;
+      return { status: 200, total_count: 1, body: [SAMPLE_REPO] };
     }
     if (url.includes("/tree/main")) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => SAMPLE_TREE,
-      } as unknown as Response;
+      return { status: 200, total_count: null, body: SAMPLE_TREE };
     }
-    return {
-      ok: false,
-      status: 404,
-      json: async () => ({}),
-    } as unknown as Response;
+    return { status: 404, total_count: null, body: null };
   });
-  globalThis.fetch = fn as unknown as typeof fetch;
+  // The webview itself never talks to huggingface.co.
+  globalThis.fetch = vi.fn(async () => {
+    throw new Error("the webview must not fetch HF directly");
+  }) as unknown as typeof fetch;
   return { fn, calls };
 }
 
@@ -188,6 +184,7 @@ describe("ModelBrowser — HF GGUF tab", () => {
       expect(u).not.toContain("author=mlx-community");
     }
     expect(fetchSpy).toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
 
     await act(async () => {
       root.unmount();

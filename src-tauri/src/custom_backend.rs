@@ -9,10 +9,10 @@
 //! ## Why this routes through Rust, not the webview
 //!
 //! Two reasons the chat request is made from Rust (`reqwest`) instead of a
-//! frontend `fetch()` like the HF browse tab:
+//! frontend `fetch()`:
 //!
-//!   1. **CSP.** The Tauri webview's `connect-src` whitelists only the hosts
-//!      we ship (huggingface.co, modelscope.cn, loopback). Arbitrary
+//!   1. **CSP.** The Tauri webview's `connect-src` allows only loopback and
+//!      the app's IPC. Arbitrary
 //!      user-entered cloud hosts would be blocked, and we can't statically
 //!      whitelist an open-ended set.
 //!   2. **Secret hygiene.** The API key stays in the Keychain → Rust →

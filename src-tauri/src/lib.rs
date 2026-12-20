@@ -647,6 +647,7 @@ pub fn run() {
             commands::models::model_metadata,
             commands::models::pull_ollama_model,
             commands::models::pull_hf_model,
+            commands::models::hf_api_get,
             commands::models::model_download_active,
             commands::models::ollama_library_fetch,
             commands::models::delete_ollama_model,

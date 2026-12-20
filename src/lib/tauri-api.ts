@@ -323,6 +323,13 @@ export const api = {
   pullOllamaModel: (name: string) =>
     invoke<string>("pull_ollama_model", { name }),
   pullHfModel: (repoId: string) => invoke<string>("pull_hf_model", { repoId }),
+  /** GET a Hugging Face model-catalog route (`/api/models...`) through the
+   *  app, so the proxy setting applies. `body` is null on an error status. */
+  hfApiGet: (path: string) =>
+    invoke<{ status: number; total_count: number | null; body: unknown }>(
+      "hf_api_get",
+      { path },
+    ),
   // True while a HuggingFace pull is in flight for this repo. Used to refuse
   // auto-starting a model that is still downloading (which would spawn a second
   // racing downloader and corrupt the pull).

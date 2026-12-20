@@ -15,6 +15,8 @@
  *    so we apply those as client-side post-filters over `tags`.
  */
 
+import { hfGet } from "../../lib/hf-api";
+
 export interface HfModel {
   id: string;
   downloads: number;
@@ -52,7 +54,7 @@ export interface LoadResult {
   totalCount: number | null;
 }
 
-const HF_API = "https://huggingface.co/api/models";
+const HF_API = "/api/models";
 const MAX_CONCURRENT = 10;
 
 /** Build the query string for ONE HF call. Tasks come in as a single value
@@ -89,11 +91,7 @@ async function fetchOne(
   models: HfModel[];
   totalCount: number | null;
 }> {
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(`HF API ${res.status}`);
-  const totalHeader = res.headers.get("x-total-count");
-  const totalCount = totalHeader ? Number.parseInt(totalHeader, 10) : null;
-  const data = (await res.json()) as HfModel[];
+  const { data, totalCount } = await hfGet<HfModel[]>(url, signal);
   return {
     models: Array.isArray(data) ? data : [],
     totalCount: Number.isFinite(totalCount as number)
