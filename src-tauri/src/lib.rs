@@ -683,6 +683,7 @@ pub fn run() {
             commands::agent::agent_list_dir,
             commands::agent::mint_tool_approval,
             commands::agent::agent_run_shell,
+            commands::agent::agent_sandbox_status,
             commands::agent::agent_run_code,
             commands::agent::agent_write_file,
             commands::agent::agent_write_files,

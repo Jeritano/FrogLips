@@ -144,10 +144,12 @@ pub fn create(command: String, cwd: Option<String>) -> Result<TaskInfo, String> 
         // Flip to Running
         entry_for_task.lock().info.status = TaskStatus::Running;
 
+        // Background tasks have no one to ask, so they never run unsandboxed.
         let opts = ShellOpts {
             cwd: cwd_for_task,
             env: None,
             timeout_secs: None,
+            allow_unsandboxed: None,
         };
         let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
         tokio::select! {

@@ -389,6 +389,13 @@ pub fn agent_cancel_shell(op_id: String) {
     agent::cancel_shell(op_id);
 }
 
+/// Whether the shell sandbox is in force, and why not when it is off. The UI
+/// shows this on the approval prompt and in the privacy panel.
+#[tauri::command]
+pub fn agent_sandbox_status() -> agent::shell::SandboxStatus {
+    agent::shell::sandbox_status()
+}
+
 #[tauri::command]
 pub async fn agent_run_code(
     language: String,
@@ -396,6 +403,7 @@ pub async fn agent_run_code(
     timeout_secs: Option<u64>,
     op_id: Option<String>,
     approval: String,
+    allow_unsandboxed: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
     // Bound to the exact language + code so a token approved for one snippet
     // can't be reused to run a different one within the TTL. Same containment
@@ -409,7 +417,14 @@ pub async fn agent_run_code(
             ..Default::default()
         },
     )?;
-    agent::run_code(language, code, timeout_secs, op_id).await
+    agent::run_code(
+        language,
+        code,
+        timeout_secs,
+        op_id,
+        allow_unsandboxed == Some(true),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -922,6 +937,7 @@ pub async fn agent_open_path_in_editor(
 pub async fn agent_applescript_run(
     script: String,
     approval: String,
+    allow_unsandboxed: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
     // Sec re-review H-1: applescript_run is strictly more powerful than
     // run_shell (it can `do shell script` AND drive any scriptable app),
@@ -935,7 +951,7 @@ pub async fn agent_applescript_run(
             ..Default::default()
         },
     )?;
-    agent::applescript_run(script).await
+    agent::applescript_run(script, allow_unsandboxed == Some(true)).await
 }
 
 #[tauri::command]

@@ -2,7 +2,7 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::task::AbortHandle;
@@ -49,6 +49,8 @@ pub struct ShellResult {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub timed_out: bool,
+    /// Whether the child ran inside the Seatbelt cage.
+    pub sandboxed: bool,
 }
 
 /// Injection-scan + DATA-fence untrusted command output before it re-enters the
@@ -73,6 +75,10 @@ pub struct ShellOpts {
     /// `[1, SHELL_TIMEOUT_MAX_SECS]`; `None` falls back to
     /// `SHELL_TIMEOUT_DEFAULT_SECS`.
     pub timeout_secs: Option<u64>,
+    /// Set only when a person approved this exact call knowing the sandbox is
+    /// off. Without it, nothing runs while the sandbox is unavailable.
+    #[serde(default)]
+    pub allow_unsandboxed: Option<bool>,
 }
 
 static SHELL_HANDLES: Lazy<Mutex<HashMap<String, AbortHandle>>> =
@@ -121,10 +127,12 @@ pub async fn run_code(
     code: String,
     timeout_secs: Option<u64>,
     op_id: Option<String>,
+    allow_unsandboxed: bool,
 ) -> Result<ShellResult, String> {
     if code.is_empty() || code.len() > CODE_MAX_BYTES {
         return Err(err_string(ToolError::invalid("code length invalid")));
     }
+    let sandboxed = require_sandbox(allow_unsandboxed)?;
     let (interp, ext) = code_runner(&language)
         .ok_or_else(|| err_string(ToolError::invalid("unsupported language")))?;
     let timeout_secs = timeout_secs
@@ -209,6 +217,7 @@ pub async fn run_code(
                         exit_code: -1,
                         duration_ms: started.elapsed().as_millis() as u64,
                         timed_out: true,
+                        sandboxed,
                     });
                 }
             };
@@ -218,6 +227,7 @@ pub async fn run_code(
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: false,
+            sandboxed,
         })
     });
 
@@ -239,6 +249,7 @@ pub async fn run_code(
             exit_code: -1,
             duration_ms: 0,
             timed_out: false,
+            sandboxed,
         }),
         Err(e) => Err(err_string(ToolError::io(e.to_string()))),
     }
@@ -256,7 +267,9 @@ pub async fn run_shell(
         cwd: None,
         env: None,
         timeout_secs: None,
+        allow_unsandboxed: None,
     });
+    let sandboxed = require_sandbox(opts.allow_unsandboxed == Some(true))?;
     // Resolve the timeout up front so the value baked into both the future and
     // the diagnostic message agree.
     let timeout_secs = opts
@@ -327,6 +340,7 @@ pub async fn run_shell(
                         exit_code: -1,
                         duration_ms: started.elapsed().as_millis() as u64,
                         timed_out: true,
+                        sandboxed,
                     });
                 }
             };
@@ -336,6 +350,7 @@ pub async fn run_shell(
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: false,
+            sandboxed,
         })
     });
 
@@ -356,6 +371,7 @@ pub async fn run_shell(
             exit_code: -1,
             duration_ms: 0,
             timed_out: false,
+            sandboxed,
         }),
         Err(e) => Err(err_string(ToolError::io(e.to_string()))),
     }
@@ -392,14 +408,14 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Build the Seatbelt (sandbox-exec) profile for agent shell/code children
-/// (audit A01/A10). DENY-only on the credential set NO build tool legitimately
-/// reads — SSH keys, GPG, Keychains, browser cookies, Mail/Messages, and the
-/// app's own stores. `(allow default)` keeps network + everything else working
-/// (`~/.gitconfig`, `~/.npmrc`, `~/.aws` stay READABLE so git/npm/aws builds
-/// don't break — the approval click is the boundary for those). Returns None
-/// when there is no home dir to anchor the paths.
+/// (audit A01/A10). `(allow default)` keeps builds, compilers and the network
+/// working; on top of it come the protected-path rules (see
+/// [`protected_rules_for`]) and the rules that stop a child from starting work
+/// outside the cage (see [`ESCAPE_RULES`]). Returns None when there is no home
+/// dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
-    Some(compose_profile("", &credential_deny_rules()?))
+    let home = dirs::home_dir()?;
+    Some(compose_profile("", &cage_rules_for(&home, true)))
 }
 
 /// Quote a path for a Seatbelt string literal.
@@ -407,44 +423,100 @@ pub(super) fn sbpl_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Join the base policy, optional extra rules and the credential denies. The
-/// last matching Seatbelt rule wins, so the credential denies come last and no
-/// extra rule can re-open a protected path.
-fn compose_profile(extra: &str, credential_denies: &str) -> String {
-    format!("(version 1)\n(allow default)\n{extra}{credential_denies}")
+/// Join the base policy, optional extra rules and the cage rules. The last
+/// matching Seatbelt rule wins, so the cage rules come last and no extra rule
+/// can re-open a protected path.
+fn compose_profile(extra: &str, cage_rules: &str) -> String {
+    format!("(version 1)\n(allow default)\n{extra}{cage_rules}")
 }
 
-fn credential_deny_rules() -> Option<String> {
-    let home = dirs::home_dir()?;
+/// Starting work outside the cage: LaunchServices (`open`, NSWorkspace), the
+/// programs that hand a script to another app or to a scheduler, and job
+/// tables. launchd itself refuses job submission and environment changes from
+/// sandboxed callers. Apple Events cannot be denied from an `(allow default)`
+/// profile, so the AppleScript tool always asks and the shell may not start
+/// osascript.
+const ESCAPE_RULES: &str = "(deny lsopen)\n\
+(deny process-exec*\n  (literal \"/usr/bin/osascript\")\n  (literal \"/usr/bin/automator\")\n  \
+(literal \"/usr/bin/shortcuts\")\n  (literal \"/usr/bin/crontab\")\n  (literal \"/usr/bin/at\")\n  \
+(literal \"/usr/bin/batch\"))\n";
+
+/// The ssh-agent socket launchd creates for the session.
+const SSH_AGENT_SOCKET_RULE: &str = "(deny network-outbound (regex #\"^/private/(var/run|tmp)/com\\.apple\\.launchd\\.[^/]+/Listeners$\"))\n";
+
+/// Protected-path rules for a child whose home is `home`, from the security
+/// manifest:
+/// - `sandboxDeny` rows: no read, no write, no connecting to a socket inside;
+/// - every `write` row: no write (startup files, LaunchAgents, tool configs);
+/// - every folder above any of those rows: may not be renamed or removed, so a
+///   protected entry can't be moved to a path these rules don't name;
+/// - the user's ssh-agent: unreachable, so keys can't be used without the files.
+pub(super) fn protected_rules_for(home: &Path) -> String {
+    let sock = std::env::var_os("SSH_AUTH_SOCK").and_then(|s| std::fs::canonicalize(s).ok());
+    protected_rules_with_agent(home, sock.as_deref())
+}
+
+fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
+    let m = crate::security_manifest::manifest();
     let h = home.to_string_lossy();
-    // Deny-set is sourced from the SINGLE security manifest
-    // (`security_manifest.json`): every `$HOME`-relative entry flagged
-    // `sandboxDeny:true`. The carve-out (`~/.gitconfig`, `~/.npmrc`,
-    // `~/.aws/config`) is encoded by those rows being `sandboxDeny:false`, so
-    // git/npm/aws builds still read them while the credential-bearing siblings
-    // (`~/.aws/credentials`, `~/.aws/sso`, …) stay denied.
-    let mut p = String::from("(deny file-read* file-write*\n");
-    for sub in crate::security_manifest::manifest().home_sandbox_deny() {
+    let at_home = |sub: &str| format!("{h}/{sub}");
+    let denied: Vec<String> = m
+        .home_sandbox_deny()
+        .map(at_home)
+        .chain(m.absolute_sandbox_deny().map(str::to_string))
+        .collect();
+    let unwritable: Vec<String> = m
+        .home_write()
+        .map(at_home)
+        .chain(m.absolute_write().map(str::to_string))
+        .collect();
+    let mut ancestors = std::collections::BTreeSet::new();
+    for row in denied.iter().chain(&unwritable) {
+        let mut up = Path::new(row).parent();
+        while let Some(dir) = up.filter(|d| d.parent().is_some()) {
+            ancestors.insert(dir.to_string_lossy().into_owned());
+            up = dir.parent();
+        }
+    }
+    let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &String>| {
+        let mut c = format!("(deny {head}\n");
+        for it in items {
+            c.push_str(&format!("  ({filter} {})\n", sbpl_quote(it)));
+        }
+        c.push_str(")\n");
+        c
+    };
+    let mut p = clause("file-read* file-write*", "subpath", &mut denied.iter());
+    p.push_str(&clause("network-outbound", "subpath", &mut denied.iter()));
+    p.push_str(&clause("file-write*", "subpath", &mut unwritable.iter()));
+    p.push_str(&clause(
+        "file-write-unlink",
+        "literal",
+        &mut ancestors.iter(),
+    ));
+    p.push_str(SSH_AGENT_SOCKET_RULE);
+    if let Some(sock) = ssh_agent {
         p.push_str(&format!(
-            "  (subpath {})\n",
-            sbpl_quote(&format!("{h}/{sub}"))
+            "(deny network-outbound (literal {}))\n",
+            sbpl_quote(&sock.to_string_lossy())
         ));
     }
-    // Absolute root credential stores (system Keychain, sudo state). Home-relative
-    // creds were already denied above; this closes the absolute gap (sec review
-    // 2026-06 MED) without denying /etc (builds need it).
-    for abs in crate::security_manifest::manifest().absolute_sandbox_deny() {
-        p.push_str(&format!("  (subpath {})\n", sbpl_quote(abs)));
+    p
+}
+
+/// Protected-path rules, plus the escape rules when `block_escape`.
+fn cage_rules_for(home: &Path, block_escape: bool) -> String {
+    let mut r = protected_rules_for(home);
+    if block_escape {
+        r.push_str(ESCAPE_RULES);
     }
-    p.push_str(")\n");
-    Some(p)
+    r
 }
 
 /// Memoized sandbox profile (perf cleanup): the profile is deterministic for the
 /// process lifetime (home dir doesn't change), so build it ONCE rather than on
-/// every run_shell/run_code spawn. `sandbox_active`'s probe and `base_command`'s
-/// wrap both read from this cache instead of re-running the home_dir() syscall +
-/// ~8 format! allocations per tool call.
+/// every run_shell/run_code spawn. `sandbox_status`'s probe and `base_command`'s
+/// wrap both read from this cache.
 static SANDBOX_PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn cached_sandbox_profile() -> Option<&'static str> {
@@ -453,50 +525,148 @@ fn cached_sandbox_profile() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Probed once: whether sandbox-exec actually works with our profile. A
-/// malformed profile or a missing/deprecated sandbox-exec must NEVER brick the
-/// shell tool — we only sandbox when a trivial probe command runs clean.
-static SANDBOX_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-pub(super) fn sandbox_active() -> bool {
-    // Escape hatch: FROGLIPS_NO_SHELL_SANDBOX=1 disables the cage entirely.
-    if std::env::var("FROGLIPS_NO_SHELL_SANDBOX").is_ok() {
-        return false;
-    }
-    *SANDBOX_OK.get_or_init(|| {
-        let Some(profile) = cached_sandbox_profile() else {
-            return false;
-        };
-        std::process::Command::new("/usr/bin/sandbox-exec")
-            .arg("-p")
-            .arg(profile)
-            .arg("/usr/bin/true")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+/// Whether the Seatbelt cage is in force, and why not when it is off.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SandboxStatus {
+    pub active: bool,
+    pub reason: Option<String>,
 }
 
-/// Base Command for an inner argv, wrapped in sandbox-exec (credential-deny
-/// profile) when sandboxing is active, else the argv run directly. The probe in
-/// `sandbox_active` guarantees the wrap can't brick shell on a bad profile.
+/// Probed once per process (with one retry): whether sandbox-exec actually
+/// loads our profile. When it does not, the shell tools refuse to run unless a
+/// person approves each call knowing the cage is off.
+static SANDBOX_STATE: std::sync::OnceLock<SandboxStatus> = std::sync::OnceLock::new();
+
+const SANDBOX_OPT_OUT_ENV: &str = "FROGLIPS_NO_SHELL_SANDBOX";
+
+fn probe_sandbox() -> Result<(), String> {
+    let profile = cached_sandbox_profile().ok_or("no home folder to build the profile for")?;
+    let out = std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(profile)
+        .arg("/usr/bin/true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("sandbox-exec could not start: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let detail = detail.lines().next().unwrap_or("").trim();
+    Err(format!(
+        "sandbox-exec refused the profile (exit {}){}{}",
+        out.status.code().unwrap_or(-1),
+        if detail.is_empty() { "" } else { ": " },
+        detail
+    ))
+}
+
+pub fn sandbox_status() -> SandboxStatus {
+    if std::env::var_os(SANDBOX_OPT_OUT_ENV).is_some() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            crate::diagnostics::warn_with(
+                "shell",
+                "shell sandbox turned off by FROGLIPS_NO_SHELL_SANDBOX",
+                serde_json::json!({}),
+            );
+        });
+        return SandboxStatus {
+            active: false,
+            reason: Some(format!("turned off by {SANDBOX_OPT_OUT_ENV}")),
+        };
+    }
+    SANDBOX_STATE
+        .get_or_init(|| {
+            let first = probe_sandbox();
+            let result = match first {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    probe_sandbox()
+                }
+            };
+            match result {
+                Ok(()) => SandboxStatus {
+                    active: true,
+                    reason: None,
+                },
+                Err(reason) => {
+                    crate::diagnostics::warn_with(
+                        "shell",
+                        "shell sandbox unavailable; shell tools need a person's approval per call",
+                        serde_json::json!({ "reason": reason }),
+                    );
+                    SandboxStatus {
+                        active: false,
+                        reason: Some(reason),
+                    }
+                }
+            }
+        })
+        .clone()
+}
+
+pub(super) fn sandbox_active() -> bool {
+    sandbox_status().active
+}
+
+/// Ok(true) when the cage is on. Ok(false) when it is off and a person
+/// approved this call knowing that. Otherwise refuses with a message saying so.
+pub(super) fn require_sandbox(allow_unsandboxed: bool) -> Result<bool, String> {
+    sandbox_gate(sandbox_status(), allow_unsandboxed)
+}
+
+fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, String> {
+    if st.active {
+        return Ok(true);
+    }
+    if allow_unsandboxed {
+        return Ok(false);
+    }
+    Err(err_string(ToolError::PermissionDenied {
+        message: format!(
+            "the shell sandbox is not working on this Mac ({}), so this was not run. In chat, \
+             a person can approve commands one at a time knowing they run without it; \
+             unattended, scheduled, background and remote runs cannot run commands until it \
+             works again.",
+            st.reason.unwrap_or_else(|| "unknown reason".into())
+        ),
+    }))
+}
+
+/// Base Command for an inner argv, wrapped in sandbox-exec (the shell profile)
+/// when sandboxing is active, else the argv run directly. Callers that run
+/// arbitrary code check [`require_sandbox`] first.
 pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
     confined_command(argv, "")
 }
 
+/// Like [`base_command`] for the AppleScript tool, whose purpose is driving
+/// other apps: the protected-path rules apply, the escape rules do not.
+pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
+    wrap(argv, || {
+        dirs::home_dir().map(|h| compose_profile("", &cage_rules_for(&h, false)))
+    })
+}
+
 /// [`base_command`] with extra Seatbelt rules for helpers that need less than a
-/// shell does (no network, no writes, no other programs). The credential denies
-/// still apply on top of whatever `extra_rules` allows.
+/// shell does (no network, no writes, no other programs). The cage rules still
+/// apply on top of whatever `extra_rules` allows.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
-    if sandbox_active() {
-        let profile = if extra_rules.is_empty() {
+    wrap(argv, || {
+        if extra_rules.is_empty() {
             cached_sandbox_profile().map(str::to_string)
         } else {
-            credential_deny_rules().map(|denies| compose_profile(extra_rules, &denies))
-        };
-        if let Some(profile) = profile {
+            dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
+        }
+    })
+}
+
+fn wrap(argv: &[&str], profile: impl FnOnce() -> Option<String>) -> tokio::process::Command {
+    if sandbox_active() {
+        if let Some(profile) = profile() {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(profile).args(argv);
             return c;
@@ -535,10 +705,29 @@ pub(super) fn find_program(name: &str) -> Option<PathBuf> {
 /// spawn. `env_remove` only needs the stable key names.
 static SENSITIVE_ENV_KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// A value like `postgres://user:secret@host/db`: a URL carrying a password.
+fn has_url_password(v: &str) -> bool {
+    let Some((scheme, rest)) = v.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+}
+
 fn sensitive_env_keys() -> &'static [String] {
     SENSITIVE_ENV_KEYS.get_or_init(|| {
-        std::env::vars()
-            .filter_map(|(k, _)| {
+        std::env::vars_os()
+            .filter_map(|(k, v)| {
+                let k = k.into_string().ok()?;
                 let up = k.to_ascii_uppercase();
                 let sensitive = is_dynlinker_env_key(&k)
                     || up.contains("SECRET")
@@ -565,7 +754,14 @@ fn sensitive_env_keys() -> &'static [String] {
                     || up == "DOCKER_AUTH_CONFIG"
                     || up.starts_with("CLOUDSDK_")
                     || up.starts_with("AZURE_")
-                    || up.starts_with("GCP_");
+                    || up.starts_with("GCP_")
+                    // The user's ssh-agent: a child could sign with every
+                    // loaded key without reading ~/.ssh. Also denied in the
+                    // profile, since the socket path can be guessed.
+                    || up == "SSH_AUTH_SOCK"
+                    || up.ends_with("_DSN")
+                    || up == "DATABASE_URL"
+                    || v.to_str().is_some_and(has_url_password);
                 sensitive.then_some(k)
             })
             .collect()
@@ -830,11 +1026,14 @@ mod tests {
         }
     }
 
-    /// Extract the `(subpath "…")` entries from a generated Seatbelt profile,
-    /// stripping the `$HOME` prefix so the assertion is host-independent.
+    /// Extract the `(subpath "…")` entries of the profile's read+write deny
+    /// clause, stripping the `$HOME` prefix so the assertion is host-independent.
     fn profile_deny_homerel(profile: &str, home: &str) -> Vec<String> {
         profile
             .lines()
+            .skip_while(|l| *l != "(deny file-read* file-write*")
+            .skip(1)
+            .take_while(|l| *l != ")")
             .filter_map(|l| l.trim().strip_prefix("(subpath \""))
             .filter_map(|l| l.strip_suffix("\")"))
             // HOME-relative entries only: absolute root denies (e.g.
@@ -887,11 +1086,104 @@ mod tests {
             "Library/Application Support/com.apple.Safari".to_string(),
             "Library/Safari".to_string(),
         ];
+        // Plaintext token stores, password managers, histories, other browser
+        // profiles and this app's web view storage.
+        expected.extend(
+            [
+                ".tauri",
+                ".git-credentials",
+                ".config/git/credentials",
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
+                ".cache/huggingface/token",
+                ".cache/huggingface/stored_tokens",
+                ".huggingface",
+                ".terraform.d/credentials.tfrc.json",
+                ".azure",
+                ".oci",
+                ".config/doctl",
+                ".fly",
+                ".wrangler",
+                "Library/Preferences/.wrangler",
+                "Library/Application Support/com.vercel.cli",
+                ".config/configstore/firebase-tools.json",
+                ".vault-token",
+                ".pgpass",
+                ".my.cnf",
+                ".mylogin.cnf",
+                ".config/rclone/rclone.conf",
+                ".ollama/id_ed25519",
+                ".codex/auth.json",
+                ".claude/.credentials.json",
+                ".claude.json",
+                ".config/hub",
+                ".config/glab-cli",
+                ".m2/settings-security.xml",
+                ".config/op",
+                ".password-store",
+                ".lpass",
+                ".config/lpass",
+                ".local/share/lpass",
+                "Library/Group Containers/2BUA8C4S2C.com.1password",
+                "Library/Application Support/1Password",
+                "Library/Application Support/Bitwarden",
+                "Library/Application Support/Bitwarden CLI",
+                "Library/Containers/com.maxgoedjen.Secretive.SecretAgent",
+                ".zsh_history",
+                ".zsh_sessions",
+                ".bash_history",
+                ".bash_sessions",
+                ".sh_history",
+                ".python_history",
+                ".node_repl_history",
+                ".psql_history",
+                ".mysql_history",
+                ".sqlite_history",
+                ".irb_history",
+                ".rediscli_history",
+                ".lesshst",
+                ".local/share/fish/fish_history",
+                "Library/Application Support/Google/Chrome Beta",
+                "Library/Application Support/Google/Chrome Canary",
+                "Library/Application Support/Google/Chrome Dev",
+                "Library/Application Support/Chromium",
+                "Library/Application Support/BraveSoftware",
+                "Library/Application Support/Microsoft Edge",
+                "Library/Application Support/Microsoft Edge Beta",
+                "Library/Application Support/Microsoft Edge Dev",
+                "Library/Application Support/Microsoft Edge Canary",
+                "Library/Application Support/Arc",
+                "Library/Application Support/Vivaldi",
+                "Library/Application Support/com.operasoftware.Opera",
+                "Library/Application Support/com.operasoftware.OperaGX",
+                "Library/Application Support/Yandex",
+                "Library/Application Support/Orion",
+                "Library/Application Support/zen",
+                "Library/Application Support/Waterfox",
+                "Library/Application Support/librewolf",
+                "Library/Thunderbird",
+                "Library/Application Support/Claude",
+                "Library/WebKit/com.joseph.froglips",
+                "Library/Caches/com.joseph.froglips",
+                "Library/HTTPStorages/com.joseph.froglips",
+                "Library/HTTPStorages/com.joseph.froglips.binarycookies",
+            ]
+            .map(String::from),
+        );
         expected.sort();
         assert_eq!(got, expected, "Seatbelt deny-set drifted from the manifest");
-        // The carve-out — these MUST stay readable so git/npm/aws builds work.
-        // (.aws/config readable; only .aws/credentials + .aws/sso are denied.)
-        for keep in [".gitconfig", ".npmrc", ".aws/config", ".aws"] {
+        // The carve-out — these MUST stay readable so git/npm/aws/maven/gradle/
+        // yarn builds work. (.aws/config readable; only .aws/credentials +
+        // .aws/sso are denied.)
+        for keep in [
+            ".gitconfig",
+            ".npmrc",
+            ".aws/config",
+            ".aws",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties",
+            ".yarnrc.yml",
+        ] {
             assert!(
                 !got.iter().any(|d| d == keep),
                 "{keep} must remain shell-readable (carve-out)"
@@ -905,9 +1197,17 @@ mod tests {
     /// `.aws` is "covered" by denying its credential-bearing subpaths
     /// (`.aws/credentials`, `.aws/sso`) rather than the whole dir.
     fn is_carved_out(home_rel: &str) -> bool {
-        // The exactly-three entries that stay shell-READABLE (sandboxDeny=false)
-        // even though they are read-blocked from the agent fs gate.
-        matches!(home_rel, ".gitconfig" | ".npmrc" | ".aws")
+        // The entries that stay shell-READABLE (sandboxDeny=false) even though
+        // they are read-blocked from the agent fs gate: build tools read them.
+        matches!(
+            home_rel,
+            ".gitconfig"
+                | ".npmrc"
+                | ".aws"
+                | ".m2/settings.xml"
+                | ".gradle/gradle.properties"
+                | ".yarnrc.yml"
+        )
     }
 
     #[test]
@@ -968,5 +1268,316 @@ mod tests {
         // And the generated profile actually contains the absolute subpath rule.
         let profile = shell_sandbox_profile().expect("profile builds");
         assert!(profile.contains("(subpath \"/Library/Keychains\")"));
+    }
+    /* ── Real sandbox-exec runs ──────────────────────────────────────────── */
+
+    /// Runs `script` with /bin/sh under `profile`; `$1` is `arg`. None when
+    /// sandbox-exec is unavailable on this machine.
+    fn run_caged(profile: &str, script: &str, arg: &Path) -> Option<String> {
+        if !Path::new("/usr/bin/sandbox-exec").exists() {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .args(["/bin/sh", "-c", script, "sh"])
+            .arg(arg)
+            .output()
+            .ok()?;
+        Some(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    /// A throwaway home shaped like a real one, with dummy secrets.
+    fn dummy_home() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
+        for d in [
+            ".aws",
+            ".config/gh",
+            ".config/git",
+            ".docker",
+            ".gnupg",
+            "Library/LaunchAgents",
+            "Library/Application Support/Google/Chrome",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        for (f, body) in [
+            (".aws/credentials", "aws-secret"),
+            (".aws/config", "aws-config"),
+            (".config/gh/hosts.yml", "gh-secret"),
+            (".docker/config.json", "docker-secret"),
+            (
+                "Library/Application Support/Google/Chrome/Cookies",
+                "cookie-secret",
+            ),
+            (".zshrc", "# rc\n"),
+        ] {
+            std::fs::write(home.join(f), body).unwrap();
+        }
+        (dir, home)
+    }
+
+    fn dummy_profile(home: &Path, ssh_agent: Option<&Path>, block_escape: bool) -> String {
+        let mut rules = protected_rules_with_agent(home, ssh_agent);
+        if block_escape {
+            rules.push_str(ESCAPE_RULES);
+        }
+        compose_profile("", &rules)
+    }
+
+    #[test]
+    fn caged_child_cannot_move_a_folder_that_holds_protected_files() {
+        let (_d, home) = dummy_home();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for d in .aws .config .docker "Library/Application Support/Google" "Library/Application Support" Library; do
+  mv "$d" "$d.x" 2>/dev/null && echo "MOVED $d"
+done
+python3 -I -c "import os; os.rename('.config', 'c2')" 2>/dev/null && echo "MOVED by rename(2)"
+cat .aws/credentials .config/gh/hosts.yml .docker/config.json 2>/dev/null
+cat .aws/config; echo
+echo new > .config/other && cat .config/other
+mkdir .config/sub && rmdir .config/sub && echo "SUBDIR ok"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("MOVED"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+        // Ordinary work inside those folders still works.
+        assert!(out.contains("aws-config") && out.contains("new"), "{out}");
+        assert!(out.contains("SUBDIR ok"), "{out}");
+        assert!(home.join(".aws/credentials").exists());
+    }
+
+    #[test]
+    fn caged_child_cannot_write_startup_files_or_launch_agents() {
+        let (_d, home) = dummy_home();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+echo x >> .zshrc 2>/dev/null && echo "WROTE .zshrc"
+echo x > .zlogin 2>/dev/null && echo "WROTE .zlogin"
+echo x > Library/LaunchAgents/a.plist 2>/dev/null && echo "WROTE agent"
+echo x > .config/git/config 2>/dev/null && echo "WROTE git config"
+mkdir -p .config/fish 2>/dev/null && echo "WROTE fish"
+ln .zshrc linked 2>/dev/null && echo "WROTE link"
+cat .zshrc >/dev/null && echo "READ .zshrc"
+echo fine > notes.txt && echo "WROTE notes"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE ."), "{out}");
+        assert!(!out.contains("WROTE agent"), "{out}");
+        assert!(
+            !out.contains("WROTE git") && !out.contains("WROTE fish"),
+            "{out}"
+        );
+        assert!(!out.contains("WROTE link"), "{out}");
+        assert!(
+            out.contains("READ .zshrc") && out.contains("WROTE notes"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".zshrc")).unwrap(),
+            "# rc\n"
+        );
+        assert!(!home.join(".zlogin").exists());
+    }
+
+    #[test]
+    fn caged_child_cannot_reach_sockets_in_protected_folders_or_the_ssh_agent() {
+        use std::os::unix::net::UnixListener;
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let paths = [home.join(".gnupg/S"), base.join("agent"), base.join("open")];
+        let mut listeners = Vec::new();
+        for p in &paths {
+            let Ok(l) = UnixListener::bind(p) else { return };
+            listeners.push(l);
+        }
+        for l in listeners {
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let _ = std::io::Write::write_all(&mut &c, b"hello");
+                }
+            });
+        }
+        let profile = dummy_profile(&home, Some(&paths[1]), true);
+        let probe =
+            |p: &Path| run_caged(&profile, r#"/usr/bin/nc -U "$1" </dev/null 2>/dev/null"#, p);
+        let Some(open) = probe(&paths[2]) else { return };
+        // The probe itself works: an ordinary socket is reachable.
+        assert!(open.contains("hello"), "{open}");
+        assert!(
+            !probe(&paths[0]).unwrap().contains("hello"),
+            "socket in .gnupg"
+        );
+        assert!(
+            !probe(&paths[1]).unwrap().contains("hello"),
+            "ssh-agent socket"
+        );
+        drop(d);
+    }
+
+    #[test]
+    fn shell_profile_blocks_launching_apps_and_scripting_programs() {
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let app = base.join("Probe.app/Contents");
+        std::fs::create_dir_all(app.join("MacOS")).unwrap();
+        std::fs::write(
+            app.join("Info.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+             <key>CFBundleExecutable</key><string>probe</string>\
+             <key>CFBundleIdentifier</key><string>dev.froglips.test.sandbox-probe</string>\
+             <key>LSUIElement</key><true/></dict></plist>",
+        )
+        .unwrap();
+        let exe = app.join("MacOS/probe");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\ntouch \"$(dirname \"$0\")/../../../launched\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = r#"cd "$1"
+/usr/bin/open -g -j Probe.app 2>/dev/null && echo "OPENED"
+/usr/bin/osascript -e 'return 41 + 1' 2>/dev/null
+/usr/bin/crontab -l >/dev/null 2>&1; echo "crontab $?"
+/usr/bin/at -l >/dev/null 2>&1; echo "at $?"
+"#;
+        let Some(out) = run_caged(&dummy_profile(&home, None, true), script, &base) else {
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(
+            !out.contains("OPENED") && !base.join("launched").exists(),
+            "{out}"
+        );
+        assert!(!out.contains("42"), "{out}");
+        assert!(
+            out.contains("crontab 126") && out.contains("at 126"),
+            "{out}"
+        );
+        // The AppleScript tool's profile keeps osascript working.
+        let app_profile = dummy_profile(&home, None, false);
+        let out = run_caged(&app_profile, "/usr/bin/osascript -e 'return 41 + 1'", &base).unwrap();
+        assert!(out.contains("42"), "{out}");
+        drop(d);
+    }
+
+    #[test]
+    fn normal_work_runs_inside_the_real_shell_profile() {
+        if !sandbox_active() {
+            return;
+        }
+        let profile = cached_sandbox_profile().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let w = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(w.join("README.md"), "project readme\n").unwrap();
+        std::fs::write(
+            w.join("hello.c"),
+            "#include <stdio.h>\nint main(void){puts(\"c ok\");return 0;}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(w.join("crate/src")).unwrap();
+        std::fs::write(
+            w.join("crate/Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            w.join("crate/src/main.rs"),
+            "fn main(){println!(\"rust ok\");}\n",
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut c, &mut buf);
+                let _ = std::io::Write::write_all(
+                    &mut c,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnet ok\n",
+                );
+            }
+        });
+        let script = format!(
+            r#"cd "$1"
+has() {{ command -v "$1" >/dev/null 2>&1; }}
+cat README.md
+git init -q repo && cd repo && echo x > f && git add f \
+  && git -c user.email=t@example.com -c user.name=t commit -qm init && git log --oneline | grep -q init && echo "git ok"; cd "$1"
+if has node; then node -e 'console.log("node ok")'; else echo "node ok (not installed)"; fi
+if has npm; then (cd repo && npm init -y >/dev/null && echo "npm ok"); else echo "npm ok (not installed)"; fi
+if has python3; then python3 -c 'import json, ssl, sqlite3; print("python ok")'; else echo "python ok (not installed)"; fi
+cc hello.c -o hello && ./hello
+if has swiftc; then echo 'print("swift ok")' > s.swift && swiftc -o s s.swift 2>&1 && ./s; else echo "swift ok (not installed)"; fi
+if has cargo; then (cd crate && CARGO_TARGET_DIR="$1/target" cargo run -q --offline); else echo "rust ok (not installed)"; fi
+curl -s http://127.0.0.1:{port}/
+"#
+        );
+        let out = run_caged(profile, &script, &w).unwrap();
+        for want in [
+            "project readme",
+            "git ok",
+            "node ok",
+            "npm ok",
+            "python ok",
+            "c ok",
+            "swift ok",
+            "rust ok",
+            "net ok",
+        ] {
+            assert!(out.contains(want), "missing {want}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn without_the_sandbox_nothing_runs_unless_a_person_approved_it() {
+        let off = SandboxStatus {
+            active: false,
+            reason: Some("sandbox-exec refused the profile (exit 65)".into()),
+        };
+        let err = sandbox_gate(off.clone(), false).unwrap_err();
+        assert!(
+            err.contains("not working") && err.contains("exit 65"),
+            "{err}"
+        );
+        assert_eq!(sandbox_gate(off, true), Ok(false));
+        let on = SandboxStatus {
+            active: true,
+            reason: None,
+        };
+        assert_eq!(sandbox_gate(on.clone(), false), Ok(true));
+        assert_eq!(sandbox_gate(on, true), Ok(true));
+    }
+
+    #[test]
+    fn url_passwords_are_recognised_in_env_values() {
+        for v in [
+            "postgres://app:s3cret@db.local/app",
+            "redis://:pw@127.0.0.1:6379",
+            "https://user:token@example.com/x",
+        ] {
+            assert!(has_url_password(v), "{v}");
+        }
+        for v in [
+            "postgres://localhost/app",
+            "https://example.com/a:b@c",
+            "user@example.com",
+            "/usr/local/bin:/usr/bin",
+        ] {
+            assert!(!has_url_password(v), "{v}");
+        }
     }
 }

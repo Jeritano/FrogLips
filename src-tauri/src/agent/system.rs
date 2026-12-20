@@ -12,18 +12,21 @@ use super::shell::{classify_shell_risk, ShellResult};
 const APPLESCRIPT_TIMEOUT_SECS: u64 = 30;
 const APPLESCRIPT_MAX_SCRIPT_BYTES: usize = 16_384;
 
-pub async fn applescript_run(script: String) -> Result<ShellResult, String> {
+pub async fn applescript_run(
+    script: String,
+    allow_unsandboxed: bool,
+) -> Result<ShellResult, String> {
     if script.is_empty() || script.len() > APPLESCRIPT_MAX_SCRIPT_BYTES {
         return Err(err_string(ToolError::invalid("script length invalid")));
     }
+    let sandboxed = super::shell::require_sandbox(allow_unsandboxed)?;
     let started = Instant::now();
-    // Cage osascript exactly like run_shell (sec review 2026-06 HIGH): wrap it in
-    // the same Seatbelt credential-deny profile via `base_command` so an embedded
-    // `do shell script` INHERITS the cage (can't read ~/.ssh, Keychains, cookies)
-    // instead of escaping it, and strip secrets from the child env via
-    // `harden_env`. Previously osascript ran completely uncaged — a strictly more
-    // powerful exec primitive than the sandboxed run_shell.
-    let mut cmd = super::shell::base_command(&["osascript", "-e", script.as_str()]);
+    // osascript and any `do shell script` child run under the protected-path
+    // rules (no reading ~/.ssh, Keychains, cookies; no writing startup files),
+    // with secrets stripped from the env. The apps a script drives are NOT
+    // caged: that is the tool's purpose, so it always asks first
+    // (`classify_applescript_risk` never returns "normal").
+    let mut cmd = super::shell::app_scripting_command(&["osascript", "-e", script.as_str()]);
     super::shell::harden_env(&mut cmd, None);
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,6 +51,7 @@ pub async fn applescript_run(script: String) -> Result<ShellResult, String> {
                 exit_code: -1,
                 duration_ms: started.elapsed().as_millis() as u64,
                 timed_out: true,
+                sandboxed,
             })
         }
     };
@@ -64,10 +68,14 @@ pub async fn applescript_run(script: String) -> Result<ShellResult, String> {
         exit_code,
         duration_ms: started.elapsed().as_millis() as u64,
         timed_out: false,
+        sandboxed,
     })
 }
 
-/// Risk heuristic for AppleScript payloads. Mirrors `classify_shell_risk`.
+/// Risk heuristic for AppleScript payloads. Never "normal": a script that
+/// drives another app (Terminal `do script`, Finder opening a file, System
+/// Events) acts outside the shell cage, so every call needs its own approval
+/// and no blanket or per-task trust covers it.
 pub fn classify_applescript_risk(script: &str) -> &'static str {
     let lc = script.to_lowercase();
     // Shell escape inside AppleScript ⇒ apply the same shell heuristic.
@@ -115,7 +123,7 @@ pub fn classify_applescript_risk(script: &str) -> &'static str {
     if lc.contains("with administrator privileges") {
         return "privileged";
     }
-    "normal"
+    "privileged"
 }
 
 /* ── Clipboard ───────────────────────────────────────────────────────────── */
@@ -524,6 +532,24 @@ mod tests {
         let _ = classify_applescript_risk("İ\ndo shell script \"echo hi\"");
     }
 
+    #[test]
+    fn applescript_that_drives_other_apps_is_never_normal_risk() {
+        for script in [
+            "tell application \"Terminal\" to do script \"echo hi\"",
+            "tell application \"iTerm\" to create window with default profile",
+            "tell application \"Finder\" to open file \"x.command\"",
+            "display notification \"done\"",
+        ] {
+            assert_ne!(classify_applescript_risk(script), "normal", "{script}");
+        }
+        // The louder labels are kept where they applied before.
+        assert_eq!(classify_applescript_risk("empty trash"), "destructive");
+        assert_eq!(
+            classify_applescript_risk("do shell script \"rm -rf ~\""),
+            "destructive"
+        );
+    }
+
     #[tokio::test]
     async fn open_path_rejects_relative() {
         let err = open_path_in_editor("relative/file.rs".into(), None)
@@ -661,6 +687,7 @@ mod tests {
 
     #[test]
     fn is_open_target_allowed_home_and_tmp() {
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         let home = dirs::home_dir().unwrap();
         let in_home = home.join("Documents");
         if in_home.exists() {

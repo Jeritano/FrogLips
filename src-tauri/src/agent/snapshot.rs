@@ -241,6 +241,7 @@ mod tests {
     #[test]
     fn undo_restores_prior_bytes() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
         let p = std::fs::canonicalize(dir.path()).unwrap().join("a.txt");
@@ -255,6 +256,7 @@ mod tests {
     #[test]
     fn undo_deletes_created_file() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
         let p = std::fs::canonicalize(dir.path()).unwrap().join("new.txt");
@@ -268,6 +270,7 @@ mod tests {
     #[test]
     fn stack_caps_at_max_entries() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
         for i in 0..(MAX_ENTRIES + 10) {
@@ -284,6 +287,7 @@ mod tests {
     #[test]
     fn undo_empty_errors() {
         let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::fs::WS_TEST_LOCK.lock();
         clear();
         let r = undo_last();
         assert!(r.is_err());
