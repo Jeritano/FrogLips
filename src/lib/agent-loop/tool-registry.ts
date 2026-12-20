@@ -55,7 +55,21 @@ import type { RiskRule } from "./risk";
 import { sanitizePromptLine } from "./untrusted-fence";
 import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
 
+/** A redirect to another host comes back unfollowed; say how to open it, so
+ *  the next request goes through the same checks as any other. */
+function withRedirectNote<T extends { redirect_to?: string }>(
+  r: T,
+  tool: "web_fetch" | "http_request",
+): T | (T & { note: string }) {
+  if (!r?.redirect_to) return r;
+  return {
+    ...r,
+    note: `The site redirected to another address, which was not opened. To open it, call ${tool} with the address in redirect_to.`,
+  };
+}
+
 /** Per-tool function-call schema (OpenAI function format payload). */
+
 export interface ToolSchema {
   description: string;
   parameters: unknown;
@@ -1379,9 +1393,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentWebFetch(String(args.url ?? ""));
-        return JSON.stringify(r);
+      run: async (args, options) => {
+        const r = await api.agentWebFetch(
+          String(args.url ?? ""),
+          options.egress?.staysOnHost() ?? false,
+        );
+        return JSON.stringify(withRedirectNote(r, "web_fetch"));
       },
     },
   },
@@ -2014,7 +2031,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
         const method = String(args.method ?? "GET").toUpperCase() as
           | "GET"
           | "POST"
@@ -2035,8 +2052,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             typeof args.timeout_secs === "number"
               ? args.timeout_secs
               : undefined,
+          stay_on_host: options.egress?.staysOnHost() ?? false,
         });
-        return JSON.stringify(r);
+        return JSON.stringify(withRedirectNote(r, "http_request"));
       },
     },
   },
@@ -2092,7 +2110,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
         const headers =
           args.headers && typeof args.headers === "object"
             ? (args.headers as Record<string, string>)
@@ -2112,8 +2130,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             typeof args.timeout_secs === "number"
               ? args.timeout_secs
               : undefined,
+          stay_on_host: options.egress?.staysOnHost() ?? false,
         });
-        return JSON.stringify(r);
+        return JSON.stringify(withRedirectNote(r, "http_request"));
       },
     },
   },
@@ -4007,7 +4026,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: false,
-    contentOrigin: "none",
+    // The result carries every step's output.
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,

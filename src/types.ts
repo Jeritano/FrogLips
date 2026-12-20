@@ -265,6 +265,8 @@ export interface WebFetchResult {
   content: string;
   bytes: number;
   truncated: boolean;
+  /** Set when the site redirected to another host and that was not followed. */
+  redirect_to?: string;
 }
 
 export interface WebSearchHit {
@@ -312,6 +314,8 @@ export interface HttpReqInput {
   headers?: Record<string, string>;
   body?: string;
   timeout_secs?: number;
+  /** Do not follow a redirect to another host. */
+  stay_on_host?: boolean;
 }
 
 export interface HttpResp {
@@ -320,6 +324,8 @@ export interface HttpResp {
   body: string;
   bytes: number;
   truncated: boolean;
+  /** Set when a redirect to another host was not followed. */
+  redirect_to?: string;
 }
 
 export interface BrowserNavigateResult {

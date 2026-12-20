@@ -803,9 +803,10 @@ export const api = {
       path: path ?? null,
       approval: await mintApproval("agent_git_commit", { text: message, path }),
     }),
-  agentWebFetch: async (url: string) =>
+  agentWebFetch: async (url: string, stayOnHost = false) =>
     invoke<WebFetchResult>("agent_web_fetch", {
       url,
+      stayOnHost,
       approval: await mintApproval("agent_web_fetch", { url }),
     }),
   agentWebSearch: async (query: string, n?: number) =>
@@ -962,6 +963,7 @@ export const api = {
     headers?: Record<string, string>;
     body?: string;
     timeout_secs?: number;
+    stay_on_host?: boolean;
   }) =>
     invoke<HttpResp>("agent_call_api", {
       input,

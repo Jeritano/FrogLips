@@ -10,6 +10,10 @@ pub struct WebFetchResult {
     pub content: String,
     pub bytes: u64,
     pub truncated: bool,
+    /// Set when the site redirected to another host and the redirect was not
+    /// followed (see `send_with_redirects`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
 }
 
 const WEB_FETCH_MAX_BYTES: usize = 1_048_576; // 1 MiB
@@ -322,7 +326,7 @@ fn api_port_allowed(p: u16) -> bool {
 /// `port_allowed` gates the destination port on every hop (a redirect can move
 /// the port). Returns the final non-redirect response.
 async fn send_following_redirects<F>(
-    mut url: url::Url,
+    url: url::Url,
     timeout: std::time::Duration,
     port_allowed: &(dyn Fn(u16) -> bool + Sync),
     build_req: F,
@@ -330,6 +334,47 @@ async fn send_following_redirects<F>(
 where
     F: Fn(&reqwest::Client, &url::Url) -> reqwest::RequestBuilder,
 {
+    send_with_redirects(url, timeout, port_allowed, false, build_req).await
+}
+
+/// Host names equal for redirect purposes: case, a trailing dot and a leading
+/// `www.` aside.
+fn same_site_host(a: &str, b: &str) -> bool {
+    fn canon(h: &str) -> String {
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
+        h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
+    }
+    canon(a) == canon(b)
+}
+
+/// The address a redirect response points to, when `send_with_redirects`
+/// stopped at it.
+fn stopped_redirect(resp: &reqwest::Response) -> Option<String> {
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let loc = resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    resp.url().join(loc).ok().map(|u| u.to_string())
+}
+
+/// As `send_following_redirects`. With `stay_on_host`, a redirect to another
+/// host is not followed: the redirect response itself is returned, so the
+/// caller can report the new address and any request to it is checked anew.
+async fn send_with_redirects<F>(
+    mut url: url::Url,
+    timeout: std::time::Duration,
+    port_allowed: &(dyn Fn(u16) -> bool + Sync),
+    stay_on_host: bool,
+    build_req: F,
+) -> Result<reqwest::Response, String>
+where
+    F: Fn(&reqwest::Client, &url::Url) -> reqwest::RequestBuilder,
+{
+    let origin_host = url.host_str().unwrap_or("").to_string();
     for _hop in 0..=MAX_REDIRECT_HOPS {
         if url.scheme() != "https" && url.scheme() != "http" {
             return Err(err_string(ToolError::invalid(
@@ -366,9 +411,13 @@ where
             .ok_or_else(|| {
                 err_string(ToolError::io("redirect response without Location header"))
             })?;
-        url = url
+        let next = url
             .join(loc)
             .map_err(|e| err_string(ToolError::invalid(format!("bad redirect Location: {e}"))))?;
+        if stay_on_host && !same_site_host(&origin_host, next.host_str().unwrap_or("")) {
+            return Ok(resp);
+        }
+        url = next;
     }
     Err(err_string(ToolError::invalid("too many redirects")))
 }
@@ -397,7 +446,7 @@ async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>, u6
     Ok((out, total, truncated))
 }
 
-pub async fn web_fetch(url_str: String) -> Result<WebFetchResult, String> {
+pub async fn web_fetch(url_str: String, stay_on_host: bool) -> Result<WebFetchResult, String> {
     let url = url::Url::parse(&url_str)
         .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
     if url.scheme() != "https" && url.scheme() != "http" {
@@ -415,11 +464,25 @@ pub async fn web_fetch(url_str: String) -> Result<WebFetchResult, String> {
     // connection pinned to that hop's validated IP set, so a rebinding DNS
     // cannot point the real connection at a loopback/metadata address.
     let timeout = std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS);
-    let resp = send_following_redirects(url.clone(), timeout, &web_port_allowed, |client, u| {
-        client.get(u.clone())
-    })
+    let resp = send_with_redirects(
+        url.clone(),
+        timeout,
+        &web_port_allowed,
+        stay_on_host,
+        |client, u| client.get(u.clone()),
+    )
     .await?;
     let status = resp.status().as_u16();
+    if let Some(target) = stopped_redirect(&resp) {
+        return Ok(WebFetchResult {
+            url: url_str,
+            status,
+            content: String::new(),
+            bytes: 0,
+            truncated: false,
+            redirect_to: Some(target),
+        });
+    }
     // Trust the server's Content-Type for HTML detection rather than peeking
     // at the body. Substring sniffing tripped on any page that merely
     // mentioned `<html>` in a code block, fed legitimate HTML through unchanged
@@ -456,6 +519,7 @@ pub async fn web_fetch(url_str: String) -> Result<WebFetchResult, String> {
         content,
         bytes: total,
         truncated,
+        redirect_to: None,
     })
 }
 
@@ -635,6 +699,9 @@ pub struct HttpReqInput {
     pub headers: Option<std::collections::HashMap<String, String>>,
     pub body: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// Do not follow a redirect to another host (see `send_with_redirects`).
+    #[serde(default)]
+    pub stay_on_host: bool,
 }
 
 #[derive(Serialize)]
@@ -644,6 +711,9 @@ pub struct HttpResp {
     pub body: String,
     pub bytes: u64,
     pub truncated: bool,
+    /// Set when a redirect to another host was not followed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
 }
 
 /// The methods `http_request` and `call_api` may send. Anything else is refused
@@ -696,25 +766,32 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
     // etc. — NOT in DENY_HEADERS) or the request body.
     let origin_host = url.host_str().map(|h| h.to_ascii_lowercase());
     let origin_scheme = url.scheme().to_string();
-    let resp = send_following_redirects(url.clone(), timeout, &api_port_allowed, |client, u| {
-        let mut req = client.request(method_obj.clone(), u.clone());
-        let same_origin = u
-            .host_str()
-            .map(|h| Some(h.to_ascii_lowercase()) == origin_host)
-            .unwrap_or(false)
-            && !(origin_scheme == "https" && u.scheme() == "http");
-        if same_origin {
-            for (k, v) in &headers {
-                req = req.header(k, v);
+    let resp = send_with_redirects(
+        url.clone(),
+        timeout,
+        &api_port_allowed,
+        input.stay_on_host,
+        |client, u| {
+            let mut req = client.request(method_obj.clone(), u.clone());
+            let same_origin = u
+                .host_str()
+                .map(|h| Some(h.to_ascii_lowercase()) == origin_host)
+                .unwrap_or(false)
+                && !(origin_scheme == "https" && u.scheme() == "http");
+            if same_origin {
+                for (k, v) in &headers {
+                    req = req.header(k, v);
+                }
+                if let Some(b) = &body {
+                    req = req.body(b.clone());
+                }
             }
-            if let Some(b) = &body {
-                req = req.body(b.clone());
-            }
-        }
-        req
-    })
+            req
+        },
+    )
     .await?;
     let status = resp.status().as_u16();
+    let redirect_to = stopped_redirect(&resp);
     let mut hdrs = std::collections::HashMap::new();
     for (k, v) in resp.headers() {
         if let Ok(s) = v.to_str() {
@@ -762,6 +839,7 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
         body,
         bytes: total,
         truncated,
+        redirect_to,
     })
 }
 
@@ -779,6 +857,9 @@ pub struct CallApiInput {
     pub headers: Option<std::collections::HashMap<String, String>>,
     pub body: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// Do not follow a redirect to another host (see `send_with_redirects`).
+    #[serde(default)]
+    pub stay_on_host: bool,
 }
 
 /// Call a user-registered API by name. The stored key is injected into the
@@ -870,47 +951,54 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
         other => other,
     };
 
-    let resp = send_following_redirects(url.clone(), timeout, &api_port_allowed, |client, u| {
-        let mut req = client.request(method_obj.clone(), u.clone());
-        let same_host = u
-            .host_str()
-            .map(|h| h.eq_ignore_ascii_case(&registered_host))
-            .unwrap_or(false);
-        // L3: only replay model-supplied headers + body on a same-host hop, so a
-        // cross-host redirect can't receive custom headers (X-Api-Key etc.) or
-        // the body. (Auth header is gated even more tightly just below.)
-        if same_host {
-            for (k, v) in &model_headers {
-                req = req.header(k, v);
+    let resp = send_with_redirects(
+        url.clone(),
+        timeout,
+        &api_port_allowed,
+        input.stay_on_host,
+        |client, u| {
+            let mut req = client.request(method_obj.clone(), u.clone());
+            let same_host = u
+                .host_str()
+                .map(|h| h.eq_ignore_ascii_case(&registered_host))
+                .unwrap_or(false);
+            // L3: only replay model-supplied headers + body on a same-host hop, so a
+            // cross-host redirect can't receive custom headers (X-Api-Key etc.) or
+            // the body. (Auth header is gated even more tightly just below.)
+            if same_host {
+                for (k, v) in &model_headers {
+                    req = req.header(k, v);
+                }
+                if let Some(b) = &body {
+                    req = req.body(b.clone());
+                }
             }
-            if let Some(b) = &body {
-                req = req.body(b.clone());
+            // Audit A17: host-only was not enough — a same-host https→http
+            // downgrade redirect re-sent the bearer key in CLEARTEXT. Attach auth
+            // only on a same-host hop that is https, OR http to a loopback host
+            // (local APIs). Never attach the key to a plaintext http hop on a
+            // non-loopback host.
+            let host_is_loopback = u
+                .host_str()
+                .map(|h| {
+                    h.eq_ignore_ascii_case("localhost")
+                        || h == "127.0.0.1"
+                        || h == "::1"
+                        || h.eq_ignore_ascii_case("[::1]")
+                })
+                .unwrap_or(false);
+            let auth_safe_hop = u.scheme() == "https" || (u.scheme() == "http" && host_is_loopback);
+            if same_host && auth_safe_hop {
+                if let Some(av) = &auth_value {
+                    req = req.header(auth_header_name.as_str(), av);
+                }
             }
-        }
-        // Audit A17: host-only was not enough — a same-host https→http
-        // downgrade redirect re-sent the bearer key in CLEARTEXT. Attach auth
-        // only on a same-host hop that is https, OR http to a loopback host
-        // (local APIs). Never attach the key to a plaintext http hop on a
-        // non-loopback host.
-        let host_is_loopback = u
-            .host_str()
-            .map(|h| {
-                h.eq_ignore_ascii_case("localhost")
-                    || h == "127.0.0.1"
-                    || h == "::1"
-                    || h.eq_ignore_ascii_case("[::1]")
-            })
-            .unwrap_or(false);
-        let auth_safe_hop = u.scheme() == "https" || (u.scheme() == "http" && host_is_loopback);
-        if same_host && auth_safe_hop {
-            if let Some(av) = &auth_value {
-                req = req.header(auth_header_name.as_str(), av);
-            }
-        }
-        req
-    })
+            req
+        },
+    )
     .await?;
     let status = resp.status().as_u16();
+    let redirect_to = stopped_redirect(&resp);
     let mut hdrs = std::collections::HashMap::new();
     for (k, v) in resp.headers() {
         if let Ok(s) = v.to_str() {
@@ -959,6 +1047,7 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
         body,
         bytes: total,
         truncated,
+        redirect_to,
     })
 }
 
@@ -976,6 +1065,26 @@ pub fn classify_http_risk(method: &str, has_auth: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_hosts_compare_as_the_same_site() {
+        assert!(same_site_host("example.com", "www.example.com"));
+        assert!(same_site_host("Example.COM.", "example.com"));
+        assert!(!same_site_host("example.com", "attacker.test"));
+        assert!(!same_site_host("docs.example.com", "example.com"));
+        assert!(!same_site_host("example.com", ""));
+    }
+
+    #[test]
+    fn requests_follow_other_hosts_unless_asked_not_to() {
+        let input: HttpReqInput =
+            serde_json::from_str(r#"{"method":"GET","url":"https://a.test/"}"#).unwrap();
+        assert!(!input.stay_on_host);
+        let input: HttpReqInput =
+            serde_json::from_str(r#"{"method":"GET","url":"https://a.test/","stay_on_host":true}"#)
+                .unwrap();
+        assert!(input.stay_on_host);
+    }
 
     #[test]
     fn http_methods_are_limited_and_unknown_ones_are_destructive() {

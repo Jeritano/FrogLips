@@ -628,6 +628,7 @@ pub async fn agent_git_commit(
 pub async fn agent_web_fetch(
     url: String,
     approval: String,
+    stay_on_host: Option<bool>,
 ) -> Result<agent::WebFetchResult, String> {
     verify_bound(
         "agent_web_fetch",
@@ -637,7 +638,7 @@ pub async fn agent_web_fetch(
             ..Default::default()
         },
     )?;
-    agent::web_fetch(url).await
+    agent::web_fetch(url, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1869,7 +1870,7 @@ mod binding_tests {
     #[tokio::test]
     async fn web_and_clipboard_reads_need_their_own_approval() {
         assert!(
-            agent_web_fetch("https://example.com/a".into(), String::new())
+            agent_web_fetch("https://example.com/a".into(), String::new(), None)
                 .await
                 .is_err()
         );
@@ -1882,7 +1883,7 @@ mod binding_tests {
             }),
         )
         .unwrap();
-        assert!(agent_web_fetch("https://example.com/a".into(), other)
+        assert!(agent_web_fetch("https://example.com/a".into(), other, None)
             .await
             .is_err());
         assert!(agent_web_search("cats".into(), None, String::new())

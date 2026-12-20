@@ -242,7 +242,8 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'web_fetch' routes to api.agentWebFetch", async () => {
     await executeTool("web_fetch", { url: "https://example.com" });
-    expect(api.agentWebFetch).toHaveBeenCalledWith("https://example.com");
+    // Outside a run nothing has been read, so redirects are followed.
+    expect(api.agentWebFetch).toHaveBeenCalledWith("https://example.com", false);
   });
 
   it("'screenshot' routes to api.agentScreenshot", async () => {
