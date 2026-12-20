@@ -811,18 +811,53 @@ function codeRanges(md: string): Array<[number, number]> {
     pos += line.length + 1;
   }
   if (openStart >= 0) ranges.push([openStart, md.length]);
-  // Inline code spans (`…`) outside the fenced ranges.
-  const inFence = (i: number) => ranges.some(([s, e]) => i >= s && i < e);
+  // Inline code spans (`…`) outside the fenced ranges. Both lists are in
+  // source order, so one forward pointer answers "inside a fence?".
+  const fences = ranges.slice();
+  let f = 0;
+  const inFence = (i: number) => {
+    while (f < fences.length && fences[f][1] <= i) f++;
+    return f < fences.length && i >= fences[f][0];
+  };
   const spanRe = /(`+)([^`]+?)\1(?!`)/g;
   let m: RegExpExecArray | null;
   while ((m = spanRe.exec(md)) !== null) {
     if (!inFence(m.index)) ranges.push([m.index, m.index + m[0].length]);
   }
-  return ranges;
+  // Start-sorted and merged, so lookups can binary-search a disjoint list.
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const r of ranges) {
+    const top = merged[merged.length - 1];
+    if (top && r[0] < top[1]) top[1] = Math.max(top[1], r[1]);
+    else merged.push([r[0], r[1]]);
+  }
+  return merged;
+}
+
+/** True when [s, e) overlaps any range in a start-sorted, non-overlapping list. */
+function overlapsSorted(
+  ranges: ReadonlyArray<readonly [number, number]>,
+  s: number,
+  e: number,
+): boolean {
+  // Last range starting before `e`; only it can overlap, the list being disjoint.
+  let lo = 0;
+  let hi = ranges.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (ranges[mid][0] < e) {
+      idx = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return idx >= 0 && ranges[idx][1] > s;
 }
 
 // Replace math spans with placeholders, returning the rewritten source plus
-// the extracted segments (indexed by placeholder number).
+// the extracted segments (indexed by placeholder number). Runs in roughly
+// linear time so it can sit in front of the complexity check.
 function extractMath(md: string): { text: string; segments: MathSegment[] } {
   const segments: MathSegment[] = [];
   // Strip any pre-existing sentinel chars so model output can't forge or
@@ -832,8 +867,6 @@ function extractMath(md: string): { text: string; segments: MathSegment[] } {
   if (!/[$]|\\[([]/.test(src)) return { text: src, segments };
 
   const protectedRanges = codeRanges(src);
-  const overlapsCode = (s: number, e: number) =>
-    protectedRanges.some(([ps, pe]) => s < pe && e > ps);
 
   interface Hit {
     start: number;
@@ -841,34 +874,74 @@ function extractMath(md: string): { text: string; segments: MathSegment[] } {
     tex: string;
     display: boolean;
   }
-  const hits: Hit[] = [];
-  const collect = (re: RegExp, display: boolean) => {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(src)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (overlapsCode(start, end)) continue;
-      // Skip anything overlapping an earlier (higher-priority) hit — e.g.
-      // a `$…$` fragment inside an already-captured `$$…$$`.
-      if (hits.some((h) => start < h.end && end > h.start)) continue;
-      const tex = m[1].trim();
-      if (!tex) continue;
-      hits.push({ start, end, tex, display });
+  // Accepted hits, kept start-sorted and disjoint across passes.
+  let hits: Hit[] = [];
+  const asRanges = () => hits.map((h) => [h.start, h.end] as const);
+  const accept = (
+    pass: Hit[],
+    start: number,
+    end: number,
+    tex: string,
+    display: boolean,
+    prior: ReadonlyArray<readonly [number, number]>,
+  ) => {
+    if (overlapsSorted(protectedRanges, start, end)) return;
+    // Skip anything overlapping an earlier (higher-priority) hit — e.g.
+    // a `$…$` fragment inside an already-captured `$$…$$`.
+    if (overlapsSorted(prior, start, end)) return;
+    const trimmed = tex.trim();
+    if (!trimmed) return;
+    pass.push({ start, end, tex: trimmed, display });
+  };
+  const finishPass = (pass: Hit[]) => {
+    if (pass.length) hits = hits.concat(pass).sort((a, b) => a.start - b.start);
+  };
+  // Delimited forms: the nearest closer after an opener ends the span (as a
+  // lazy match would). An opener with no closer after it means no later
+  // opener has one either, so the pass stops there.
+  const collectDelimited = (open: string, close: string, display: boolean) => {
+    const prior = asRanges();
+    const pass: Hit[] = [];
+    let from = 0;
+    for (;;) {
+      const start = src.indexOf(open, from);
+      if (start < 0) break;
+      const closeAt = src.indexOf(close, start + open.length + 1);
+      if (closeAt < 0) break;
+      const end = closeAt + close.length;
+      accept(
+        pass,
+        start,
+        end,
+        src.slice(start + open.length, closeAt),
+        display,
+        prior,
+      );
+      from = end;
     }
+    finishPass(pass);
   };
   // Order matters: display forms first so `$$…$$` isn't half-eaten by the
   // single-dollar matcher.
-  collect(/\$\$([\s\S]+?)\$\$/g, true);
-  collect(/\\\[([\s\S]+?)\\\]/g, true);
-  collect(/\\\(([\s\S]+?)\\\)/g, false);
+  collectDelimited("$$", "$$", true);
+  collectDelimited("\\[", "\\]", true);
+  collectDelimited("\\(", "\\)", false);
   // Inline `$…$` — pandoc's conservative dollar heuristic: the opening $
   // must be followed by a non-space char and not be escaped or glued to a
   // word/another $; the closing $ must follow a non-space char and must NOT
   // be followed by a digit (keeps "$5 and $10" as currency, not math).
   // Single-line only.
-  collect(/(?<![\\$\w])\$(?!\s)([^$\n]*[^\s$])\$(?![\d$])/g, false);
+  {
+    const prior = asRanges();
+    const pass: Hit[] = [];
+    const re = /(?<![\\$\w])\$(?!\s)([^$\n]*[^\s$])\$(?![\d$])/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src)) !== null) {
+      accept(pass, m.index, m.index + m[0].length, m[1], false, prior);
+    }
+    finishPass(pass);
+  }
 
-  hits.sort((a, b) => a.start - b.start);
   let out = "";
   let last = 0;
   for (const h of hits) {
@@ -979,7 +1052,8 @@ function lineContainerDepth(line: string): { depth: number; indent: number } {
     }
     if (c >= "0" && c <= "9") {
       let j = i;
-      while (j < line.length && j - i < 9 && line[j] >= "0" && line[j] <= "9") j++;
+      while (j < line.length && j - i < 9 && line[j] >= "0" && line[j] <= "9")
+        j++;
       if ((line[j] === "." || line[j] === ")") && spaceAfter(j + 1)) {
         depth++;
         i = j + 1;
@@ -1013,9 +1087,13 @@ function inlineCost(text: string): InlineCost {
     // An underscore between two letters/digits (snake_case) can never open or
     // close emphasis, so it costs the parser nothing.
     else if (c === "_") {
-      if (!(isWordChar(text[i - 1]) && isWordChar(text[i + 1]))) acc.delimiters++;
+      if (!(isWordChar(text[i - 1]) && isWordChar(text[i + 1])))
+        acc.delimiters++;
     } else if (c === "!" || c === "\\" || c === "<" || c === "`" || c === "$") {
       acc.openers++;
+    } else if (c === MATH_OPEN) {
+      // An extracted math span costs what its two delimiters did.
+      acc.openers += 2;
     } else if (c === "w" && text.startsWith("www.", i)) acc.openers++;
     else if (c === ":" && text.startsWith("://", i)) acc.openers++;
   }
@@ -1058,7 +1136,8 @@ function inlineBudgetExceeded(tokens: Token[]): boolean {
           continue;
         case "list_item":
         case "blockquote":
-          if (visit((t as Tokens.ListItem | Tokens.Blockquote).tokens)) return true;
+          if (visit((t as Tokens.ListItem | Tokens.Blockquote).tokens))
+            return true;
           continue;
         default: {
           const text = (t as { text?: unknown }).text;
@@ -1071,18 +1150,17 @@ function inlineBudgetExceeded(tokens: Token[]): boolean {
   return visit(tokens);
 }
 
-/** True when the text is too large or too deeply nested to parse safely. */
-function tooComplexForMarkdown(md: string): boolean {
-  if (md.length > MAX_MARKDOWN_CHARS) return true;
+/** True when the prepared text is too deeply nested or costly to parse safely. */
+function tooComplexForMarkdown(text: string): boolean {
   // Cheap line checks first: deep nesting is what makes block parsing slow.
-  for (const line of md.split("\n")) {
+  for (const line of text.split("\n")) {
     const { depth, indent } = lineContainerDepth(line);
     if (depth > MAX_CONTAINER_DEPTH || indent > MAX_LIST_INDENT) return true;
   }
   // Block structure from the same parser, so fenced code is never counted.
   let blocks: Token[];
   try {
-    blocks = new marked.Lexer(marked.defaults).blockTokens(md, []);
+    blocks = new marked.Lexer(marked.defaults).blockTokens(text, []);
   } catch {
     return true;
   }
@@ -1094,6 +1172,26 @@ function plainTextHtml(md: string): string {
   return `<pre class="md-plain-fallback">${escapeHtml(md)}</pre>`;
 }
 
+interface PreparedMarkdown {
+  /** Exactly the string handed to marked: line endings normalized, math extracted. */
+  text: string;
+  segments: MathSegment[];
+}
+
+/**
+ * The one preprocessing step for rendering. The complexity check and the
+ * parser both consume its output, so they always see the same text.
+ */
+function prepareMarkdown(md: string): PreparedMarkdown {
+  const normalized = md.replace(/\r\n|\r/g, "\n");
+  // SSR/test-environment guard: without a document the DOM post-passes
+  // can't run, so math stays in place (placeholders would otherwise leak
+  // into the output as raw sentinel chars).
+  if (typeof document === "undefined")
+    return { text: normalized, segments: [] };
+  return extractMath(normalized);
+}
+
 /**
  * Render model markdown to sanitized HTML. Never throws: input that is too
  * large, too deeply nested, or that makes the parser fail is shown as
@@ -1101,25 +1199,20 @@ function plainTextHtml(md: string): string {
  */
 export function renderMarkdown(md: string): string {
   if (!md) return "";
-  if (tooComplexForMarkdown(md)) return plainTextHtml(md);
+  if (md.length > MAX_MARKDOWN_CHARS) return plainTextHtml(md);
   try {
-    return renderMarkdownUnchecked(md);
+    const prepared = prepareMarkdown(md);
+    if (tooComplexForMarkdown(prepared.text)) return plainTextHtml(md);
+    return renderPrepared(prepared);
   } catch {
     return plainTextHtml(md);
   }
 }
 
-function renderMarkdownUnchecked(md: string): string {
-  // SSR/test-environment guard: without a document the DOM post-passes
-  // can't run, so skip math extraction too (placeholders would leak into
-  // the output as raw sentinel chars).
-  if (typeof document === "undefined") {
-    const raw = marked.parse(md, { async: false }) as string;
-    return DOMPurify.sanitize(raw, PURIFY_CONFIG) as string;
-  }
-  const { text, segments } = extractMath(md);
+function renderPrepared({ text, segments }: PreparedMarkdown): string {
   const raw = marked.parse(text, { async: false }) as string;
   const sanitized = DOMPurify.sanitize(raw, PURIFY_CONFIG) as string;
+  if (typeof document === "undefined") return sanitized;
   // Post-sanitize: parse the trusted HTML into a detached container, run
   // chip-ification + code-block chrome + math substitution, return the
   // serialized output. Building DOM nodes via document.createElement (not

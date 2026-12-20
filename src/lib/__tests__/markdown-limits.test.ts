@@ -53,6 +53,40 @@ describe("renderMarkdown limits", () => {
     expect(Date.now() - t0).toBeLessThan(500);
   });
 
+  it.each([
+    ["display math around a list-item fence", "$$\n- ```\n  $$\n  " + "~a ".repeat(30000)],
+    ["inline math around a list-item fence", "\\(\n- ```\n  \\)\n  " + "~a ".repeat(30000)],
+    ["bare carriage return after an indented line", "    x\r" + "~a ".repeat(30000)],
+    ["carriage return and line feed after an indented line", "    x\r\n" + "~a ".repeat(30000)],
+  ])("the check sees the text the parser sees (%s)", (_name, md) => {
+    const t0 = Date.now();
+    const out = renderMarkdown(md);
+    expect(out).toContain("md-plain-fallback");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it.each([
+    ["many inline math spans", "$a$ ".repeat(45000)],
+    ["unclosed display openers", "\\[ ".repeat(60000)],
+    ["unclosed inline openers", "\\( ".repeat(60000)],
+    ["code spans mixed with math", "`a` $a$ ".repeat(24000)],
+  ])("math extraction stays fast on large input (%s)", (_name, md) => {
+    const t0 = Date.now();
+    const out = renderMarkdown(md);
+    expect(out).toContain("md-plain-fallback");
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it("carriage-return line endings still render as markdown", async () => {
+    await ensureKatexLoaded();
+    const out = renderMarkdown("# Title\r\n\r\n- one\r- two\r\n\r\n$x^2$ and `$y$`\r\n");
+    expect(out).not.toContain("md-plain-fallback");
+    expect(out).toContain("<h1");
+    expect(out).toContain("<li>two</li>");
+    expect(out).toContain('class="katex"');
+    expect(out).toContain("<code>$y$</code>");
+  });
+
   it("a long code reply with many underscores and stars still renders as markdown", () => {
     const body = Array.from(
       { length: 1100 },
