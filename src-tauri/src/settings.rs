@@ -836,7 +836,12 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
 pub fn save(s: &Settings) -> std::io::Result<()> {
     // Apply the anonymizing proxy immediately so new HTTP clients pick it up
     // without a restart (long-lived Lazy clients still need one — see net.rs).
+    let proxy_before = crate::net::proxy_url();
     crate::net::set_proxy(s.web_proxy.clone());
+    // Local MCP servers started under another proxy setting may go direct.
+    if crate::net::proxy_enabled() && crate::net::proxy_url() != proxy_before {
+        tauri::async_runtime::spawn(crate::mcp::stop_local_servers_off_proxy());
+    }
     let Some(p) = settings_path() else {
         return Ok(());
     };

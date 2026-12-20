@@ -358,9 +358,37 @@ pub(crate) fn value_looks_secret(s: &str) -> bool {
     false
 }
 
+/// A URL path segment that looks like a key: a known credential shape, a
+/// UUID, or a long run of mixed letters and digits.
+fn path_segment_looks_secret(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if value_looks_secret(seg) {
+        return true;
+    }
+    let uuid = seg.len() == 36
+        && seg.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if uuid {
+        return true;
+    }
+    seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
 /// Mask the secret-bearing parts of a URL token: userinfo (`user:pass@`),
-/// every query value (`?api_key=…` → `?api_key=<redacted>`) and the
-/// fragment. Scheme, host, path and query parameter names are kept.
+/// every query value (`?api_key=…` → `?api_key=<redacted>`), key-like path
+/// segments and the fragment. Scheme, host, other path segments and query
+/// parameter names are kept.
 pub(crate) fn mask_url_userinfo(tok: &str) -> String {
     let Some(i) = tok.find("://") else {
         return tok.to_string();
@@ -373,6 +401,17 @@ pub(crate) fn mask_url_userinfo(tok: &str) -> String {
         None => authority.to_string(),
     };
     let (path, after) = tail.split_at(tail.find(['?', '#']).unwrap_or(tail.len()));
+    let path: String = path
+        .split('/')
+        .map(|seg| {
+            if path_segment_looks_secret(seg) {
+                "<redacted>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     let query = after
         .strip_prefix('?')
         .map(|q| q.split('#').next().unwrap_or(""))
@@ -419,13 +458,7 @@ fn redact_log_text(s: &str) -> String {
         .collect()
 }
 
-/// Recursively mask secret-bearing values for the shareable diagnostics
-/// bundle. Redacts when (a) the KEY name looks secret-bearing, (b) the VALUE
-/// looks like a credential, or (c) we're inside an MCP-server `env` block —
-/// those hold arbitrary, often-credential values under names we can't predict
-/// (GH_PAT, DATABASE_URL, …), so every string value there is masked. Keeps the
-/// JSON shape readable; no plaintext key/token leaks. SEC-MED (2026-05-30).
-/// A URL string with its userinfo and query values masked (keys in a query
+/// A URL string with its userinfo, query values and key-like path segments masked (keys in a query
 /// string are as secret as a token); `None` when there is nothing to mask.
 fn mask_url_value(s: &str) -> Option<String> {
     if !s.contains("://") {
@@ -435,6 +468,12 @@ fn mask_url_value(s: &str) -> Option<String> {
     (masked != s).then_some(masked)
 }
 
+/// Recursively mask secret-bearing values for the shareable diagnostics
+/// bundle. Redacts when (a) the KEY name looks secret-bearing, (b) the VALUE
+/// looks like a credential, or (c) we're inside an MCP-server `env` block —
+/// those hold arbitrary, often-credential values under names we can't predict
+/// (GH_PAT, DATABASE_URL, …), so every string value there is masked. Keeps the
+/// JSON shape readable; no plaintext key/token leaks. SEC-MED (2026-05-30).
 fn redact_secrets(value: &mut serde_json::Value) {
     redact_secrets_inner(value, false);
 }
@@ -1477,6 +1516,33 @@ mod redaction_tests {
             redact_log_text("starting https://h.example/mcp?key=abc now"),
             "starting https://h.example/mcp?key=<redacted> now"
         );
+    }
+
+    #[test]
+    fn mask_url_userinfo_masks_keys_in_the_path() {
+        let key = concat!("a8F3kQ9z", "Lm2Xv7Pq4Rt6Wy1B");
+        let masked = mask_url_userinfo(&format!("https://mcp.example/s/{key}/sse"));
+        assert_eq!(masked, "https://mcp.example/s/<redacted>/sse");
+        assert_eq!(
+            mask_url_userinfo("https://mcp.example/mcp/sk-ak-abc/sse"),
+            "https://mcp.example/mcp/<redacted>/sse"
+        );
+        assert_eq!(
+            mask_url_userinfo(
+                "https://mcp.example/server/0f8fad5b-d9cb-469f-a165-70867728950e/mcp"
+            ),
+            "https://mcp.example/server/<redacted>/mcp"
+        );
+        let logged = redact_log_text(&format!("connect https://mcp.example/{key}/mcp ok"));
+        assert!(!logged.contains(key), "{logged}");
+        // Ordinary paths, model names and versions stay readable.
+        for url in [
+            "https://mcp.example/v1/mcp",
+            "https://huggingface.co/mlx-community/Qwen2.5-7B-Instruct-4bit",
+            "https://registry.example/v0/servers/io.github.user/server-filesystem",
+        ] {
+            assert_eq!(mask_url_userinfo(url), url);
+        }
     }
 
     #[test]

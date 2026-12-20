@@ -21,6 +21,7 @@ import {
   saveStartedConfig,
   normalizeServerName,
   isPlaceholder,
+  migrateLegacyMcpCache,
 } from "../mcp-servers";
 
 /*
@@ -246,6 +247,41 @@ describe("secrets stay out of webview storage", () => {
     });
     await expect(persistConfigs(configs, update)).rejects.toThrow();
     expect(localStorage.getItem(LS_KEY)).not.toBeNull();
+  });
+});
+
+describe("migrateLegacyMcpCache (app start)", () => {
+  const secretCfg: McpServerConfig = {
+    name: "gh",
+    command: "npx",
+    env: { GITHUB_TOKEN: "ghp_ENVSECRET" },
+    enabled: true,
+  };
+
+  it("drops the legacy cache when settings.json already lists servers", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    await migrateLegacyMcpCache({ mcp_servers: [secretCfg] }, update);
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("migrates the legacy cache disabled into settings.json, then drops it", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    await migrateLegacyMcpCache({}, update);
+    expect(update).toHaveBeenCalledTimes(1);
+    const saved = update.mock.calls[0][0].mcp_servers ?? [];
+    expect(saved.map((c) => [c.name, c.enabled])).toEqual([["gh", false]]);
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+  });
+
+  it("keeps everything when settings could not be read", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    await migrateLegacyMcpCache(null, update);
+    expect(localStorage.getItem(LS_KEY)).not.toBeNull();
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

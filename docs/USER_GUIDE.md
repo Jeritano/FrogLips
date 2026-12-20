@@ -420,14 +420,21 @@ On **Installed**, click **+ Add manually** and choose a type:
   token field.
 - **Connect with browser** (remote) — signs in with OAuth instead of a token.
   If the server sends you to sign in on a different site, Froglips first asks
-  you to confirm, showing both addresses. A public server can't direct the
-  sign-in to an address on your own machine or local network.
+  you to confirm, showing both addresses; **Cancel** is the default button, so
+  pressing Return does not continue. A public server can't direct the sign-in
+  to an address on your own machine or local network. A pasted token is used
+  as given: an earlier browser sign-in is never quietly used in its place.
 
 Server names use letters, digits, `-` and single `_` between them; other
 characters are replaced with `-`. With the anonymizing proxy on (Privacy
 settings), remote servers and sign-in go through the proxy; a server on your
 local network can't be reached that way, so Froglips says so instead of
-connecting directly.
+connecting directly. A local (stdio) server is a separate program: Froglips
+gives it the proxy settings, but it could ignore them. So with the proxy on,
+starting a local server first asks you to confirm (**Cancel** is the default),
+local servers are not started automatically at launch, and a local server that
+was started before you turned the proxy on (or changed it) is stopped — start
+it again to use it.
 
 ### Managing installed servers
 

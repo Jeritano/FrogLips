@@ -34,15 +34,16 @@ use std::time::Duration;
 use tauri_plugin_opener::OpenerExt as _;
 
 use super::credentials::{display_host, origin_of};
-use super::AddrScope;
+use super::{AddrScope, HostPin};
 
 const B64: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::URL_SAFE_NO_PAD;
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long one loopback connection may take to send its request line.
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// Loopback connections served at the same time during a sign-in.
-const CALLBACK_MAX_CONNS: usize = 16;
+/// Loopback connections served at the same time during a sign-in; past this
+/// the oldest is closed so the newest (the browser's redirect) is served.
+const CALLBACK_MAX_CONNS: usize = 32;
 
 /// OAuth endpoints carry credentials (the authorization code, the PKCE
 /// `code_verifier`, and the refresh token), so they MUST use TLS. Plaintext
@@ -90,6 +91,11 @@ pub struct OauthCreds {
     pub client_secret: Option<String>,
     /// The MCP server URL — used as the RFC 8707 `resource` indicator.
     pub resource: String,
+    /// Whether sign-in treated the server as local (so its token endpoint may
+    /// be a local address). Refresh keeps this decision; absent in grants
+    /// saved by older versions, which decide again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_network: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +129,8 @@ struct Discovery {
     issuer: String,
     /// How far URLs taken from the server's documents may reach.
     addr_scope: AddrScope,
+    /// Addresses of the server's own host, fixed when `addr_scope` was decided.
+    pin: Option<HostPin>,
 }
 
 /// Fill `buf` with CSPRNG bytes, base64url (no pad) encoded.
@@ -191,8 +199,12 @@ fn metadata_urls(issuer: &url::Url) -> Vec<String> {
 }
 
 /// GET a JSON document through the scoped, proxy-aware client.
-async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str, scope: AddrScope) -> Result<T> {
-    let client = super::build_client(url, scope).await?;
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<T> {
+    let client = super::build_client_pinned(url, scope, pin).await?;
     let r = client.get(url).send().await.map_err(|e| e.without_url())?;
     if !r.status().is_success() {
         bail!("HTTP {}", r.status());
@@ -203,16 +215,14 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str, scope: AddrScope)
 /// Discover the authorization-server endpoints for an MCP server URL.
 async fn discover(server_url: &str) -> Result<Discovery> {
     let origin = origin_of(server_url).context("server url has no origin")?;
-    let addr_scope = if super::url_is_local(server_url).await {
-        AddrScope::AllowLocal
-    } else {
-        AddrScope::PublicOnly
-    };
+    let reach = super::server_reach(server_url).await;
+    let (addr_scope, pin) = (reach.scope, reach.pin);
 
     // 1. Protected-resource metadata → authorization server + the scopes the
     //    resource advertises (best-effort; fall back to the server origin).
     let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
-    let prm: Option<ProtectedResourceMeta> = fetch_json(&prm_url, addr_scope).await.ok();
+    let prm: Option<ProtectedResourceMeta> =
+        fetch_json(&prm_url, addr_scope, pin.as_ref()).await.ok();
     // RFC 9728 §3.3: a document describing another resource must not be used.
     if let Some(r) = prm.as_ref().and_then(|m| m.resource.as_deref()) {
         if origin_of(r).as_deref() != Some(origin.as_str()) {
@@ -239,7 +249,8 @@ async fn discover(server_url: &str) -> Result<Discovery> {
     //    `issuer` differs from the server it was fetched for is not used.
     let mut mismatched: Option<String> = None;
     for meta_url in metadata_urls(&as_url) {
-        let Ok(meta) = fetch_json::<AuthServerMeta>(&meta_url, addr_scope).await else {
+        let Ok(meta) = fetch_json::<AuthServerMeta>(&meta_url, addr_scope, pin.as_ref()).await
+        else {
             continue;
         };
         let issuer = match meta.issuer.as_deref() {
@@ -255,6 +266,7 @@ async fn discover(server_url: &str) -> Result<Discovery> {
             scope,
             issuer,
             addr_scope,
+            pin,
         });
     }
     match mismatched {
@@ -303,22 +315,9 @@ fn consent_message(server: &str, authorize: &str, register: &str, token: &str) -
 }
 
 /// Ask the user, in a native dialog the webview cannot answer, whether to
-/// continue. Closing the dialog or any failure counts as Cancel.
+/// continue. Cancel is the default; closing the dialog counts as Cancel.
 async fn confirm_sign_in(app: &tauri::AppHandle, message: String) -> bool {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .message(message)
-        .title("Sign in with another service?")
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Continue".into(),
-            "Cancel".into(),
-        ))
-        .show(move |ok| {
-            let _ = tx.send(ok);
-        });
-    rx.await.unwrap_or(false)
+    super::confirm::ask(app, "Sign in with another service?", message, "Continue").await
 }
 
 /// Text taken from an error response, made safe to show: control characters
@@ -333,8 +332,9 @@ async fn register(
     redirect_uri: &str,
     scope: Option<&str>,
     addr_scope: AddrScope,
+    pin: Option<&HostPin>,
 ) -> Result<(String, Option<String>)> {
-    let client = super::build_client(reg_ep, addr_scope).await?;
+    let client = super::build_client_pinned(reg_ep, addr_scope, pin).await?;
     #[derive(Serialize)]
     struct Req<'a> {
         client_name: &'a str,
@@ -416,8 +416,14 @@ pub async fn connect(app: &tauri::AppHandle, server_url: &str) -> Result<OauthCr
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
-    let (client_id, client_secret) =
-        register(&reg_ep, &redirect_uri, d.scope.as_deref(), d.addr_scope).await?;
+    let (client_id, client_secret) = register(
+        &reg_ep,
+        &redirect_uri,
+        d.scope.as_deref(),
+        d.addr_scope,
+        d.pin.as_ref(),
+    )
+    .await?;
 
     let (verifier, challenge) = pkce()?;
     let state = random_b64(16)?;
@@ -462,7 +468,7 @@ pub async fn connect(app: &tauri::AppHandle, server_url: &str) -> Result<OauthCr
     if let Some(secret) = &client_secret {
         params.push(("client_secret", secret));
     }
-    let r = super::build_client(&d.meta.token_endpoint, d.addr_scope)
+    let r = super::build_client_pinned(&d.meta.token_endpoint, d.addr_scope, d.pin.as_ref())
         .await?
         .post(&d.meta.token_endpoint)
         .form(&params)
@@ -488,6 +494,7 @@ pub async fn connect(app: &tauri::AppHandle, server_url: &str) -> Result<OauthCr
         client_id,
         client_secret,
         resource: server_url.to_string(),
+        local_network: Some(d.addr_scope == AddrScope::AllowLocal),
     })
 }
 
@@ -508,12 +515,9 @@ pub async fn refresh(creds: &OauthCreds) -> Result<OauthCreds> {
         params.push(("client_secret", secret));
     }
     secure_endpoint(&creds.token_endpoint)?;
-    let addr_scope = if super::url_is_local(&creds.resource).await {
-        AddrScope::AllowLocal
-    } else {
-        AddrScope::PublicOnly
-    };
-    let r = super::build_client(&creds.token_endpoint, addr_scope)
+    let reach = super::server_reach(&creds.resource).await;
+    let addr_scope = refresh_scope(creds.local_network, reach.scope);
+    let r = super::build_client_pinned(&creds.token_endpoint, addr_scope, reach.pin.as_ref())
         .await?
         .post(&creds.token_endpoint)
         .form(&params)
@@ -535,6 +539,16 @@ pub async fn refresh(creds: &OauthCreds) -> Result<OauthCreds> {
     })
 }
 
+/// Scope for a refresh: the decision made at sign-in when it was recorded,
+/// otherwise the one made now.
+fn refresh_scope(at_sign_in: Option<bool>, now: AddrScope) -> AddrScope {
+    match at_sign_in {
+        Some(true) => AddrScope::AllowLocal,
+        Some(false) => AddrScope::PublicOnly,
+        None => now,
+    }
+}
+
 /// What a genuine redirect for this sign-in must carry.
 struct CallbackExpect {
     state: String,
@@ -552,39 +566,50 @@ enum CallbackOutcome {
 /// Serve loopback connections until one carries this sign-in's `state`, then
 /// return its authorization code (or the reason it failed). Requests for other
 /// paths or with any other state are answered and ignored, each connection is
-/// handled on its own task with a short read timeout, so a stray or silent
-/// client can neither end nor stall the sign-in.
+/// handled on its own task with a short read timeout, and a new connection is
+/// always served (the oldest is closed when too many are open), so stray or
+/// silent clients can neither end nor stall the sign-in.
 async fn accept_callback(
     listener: tokio::net::TcpListener,
     expect: CallbackExpect,
 ) -> Result<String> {
     let expect = Arc::new(expect);
-    let slots = Arc::new(tokio::sync::Semaphore::new(CALLBACK_MAX_CONNS));
+    let mut open: std::collections::VecDeque<tokio::task::AbortHandle> =
+        std::collections::VecDeque::new();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<CallbackOutcome>(1);
-    loop {
+    let result = loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (sock, _) = accepted.context("accept callback")?;
-                // Over the limit: drop the connection rather than queue it.
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    continue;
+                let sock = match accepted.context("accept callback") {
+                    Ok((sock, _)) => sock,
+                    Err(e) => break Err(e),
                 };
+                open.retain(|h| !h.is_finished());
+                while open.len() >= CALLBACK_MAX_CONNS {
+                    if let Some(oldest) = open.pop_front() {
+                        oldest.abort();
+                    }
+                }
                 let (tx, expect) = (tx.clone(), expect.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
+                let task = tokio::spawn(async move {
                     if let Some(outcome) = serve_callback_conn(sock, &expect).await {
                         let _ = tx.try_send(outcome);
                     }
                 });
+                open.push_back(task.abort_handle());
             }
             Some(outcome) = rx.recv() => {
-                return match outcome {
+                break match outcome {
                     CallbackOutcome::Code(code) => Ok(code),
                     CallbackOutcome::Failed(why) => Err(anyhow!(why)),
                 };
             }
         }
+    };
+    for h in open {
+        h.abort();
     }
+    result
 }
 
 /// Read the HTTP request line (it can split across TCP segments when the
@@ -891,6 +916,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(code, "the-code");
+    }
+
+    #[tokio::test]
+    async fn callback_is_served_while_many_idle_connections_are_open() {
+        let (l, port) = listener().await;
+        let task = tokio::spawn(accept_callback(l, expect(false)));
+        let mut idle = Vec::new();
+        for _ in 0..CALLBACK_MAX_CONNS + 4 {
+            idle.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let page = tokio::time::timeout(
+            Duration::from_secs(3),
+            get(port, "/callback?code=real&state=good-state"),
+        )
+        .await
+        .expect("the redirect must be answered while idle connections are open");
+        assert!(page.contains("Signed in"), "{page}");
+        let code = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, "real");
     }
 
     #[tokio::test]

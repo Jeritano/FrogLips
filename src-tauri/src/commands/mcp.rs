@@ -8,6 +8,7 @@ use crate::{
 
 #[tauri::command]
 pub async fn mcp_start_server(
+    app: tauri::AppHandle,
     name: String,
     command: String,
     args: Option<Vec<String>>,
@@ -40,6 +41,22 @@ pub async fn mcp_start_server(
     };
     if !approval::consume_with_binding("mcp_start_server", &approval, &expected) {
         return Err("tool approval required or expired".into());
+    }
+    // With the anonymizing proxy on, a local program may ignore it: ask once
+    // per server and proxy setting, in a dialog the webview cannot answer.
+    if let Some(proxy) = mcp::stdio_proxy_question(&name, &command) {
+        let msg = mcp::stdio_proxy_message(&name, &command);
+        if !mcp::confirm::ask(
+            &app,
+            "Start a local server with the proxy on?",
+            msg,
+            "Start",
+        )
+        .await
+        {
+            return Err(format!("'{name}' was not started."));
+        }
+        mcp::accept_stdio_proxy(&name, &command, &proxy);
     }
     mcp::start_server(name, command, args_vec, Some(env_map))
         .await

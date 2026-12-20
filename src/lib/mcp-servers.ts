@@ -153,6 +153,20 @@ export function reconcileConfigs(settings: AppSettings | null): {
   return { configs: [], migrated: false };
 }
 
+/**
+ * Run once at app start so the legacy plaintext cache never outlives the
+ * upgrade: dropped at once when settings.json holds the list, otherwise
+ * migrated (every server disabled) and dropped once that save succeeds.
+ */
+export async function migrateLegacyMcpCache(
+  settings: AppSettings | null,
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>,
+): Promise<void> {
+  if (!settings) return;
+  const { configs, migrated } = reconcileConfigs(settings);
+  if (migrated) await persistConfigs(configs, updateSettings);
+}
+
 /** Config fields that belong in settings.json (no UI-only markers). */
 function forSettings(c: McpServerConfig): McpServerConfig {
   const { placeholder: _p, transport: _t, ...rest } = c;

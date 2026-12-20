@@ -246,6 +246,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: None,
             resource: resource.into(),
+            local_network: None,
         }
     }
 

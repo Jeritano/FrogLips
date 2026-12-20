@@ -9,6 +9,7 @@
 //! with the app's full user privileges. Servers are NEVER auto-discovered or
 //! pulled from the network — the user must explicitly add a config.
 
+pub(crate) mod confirm;
 pub mod credentials;
 pub mod oauth;
 
@@ -167,6 +168,8 @@ struct StdioTransport {
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     waiters: Waiters,
+    /// Proxy setting the child was started with (its proxy variables).
+    proxy_at_start: Option<String>,
 }
 
 struct RemoteTransport {
@@ -426,13 +429,17 @@ impl ServerHandle {
     /// `initialize` is captured and echoed on subsequent requests.
     /// Refresh this server's OAuth access token, persist it, and update the
     /// live transport's bearer in place. Only a grant issued for this
-    /// transport's own origin is ever refreshed or attached. Returns true iff
-    /// a new token was obtained. Best-effort.
+    /// transport's own origin, whose access token is the bearer in use, is
+    /// ever refreshed, so a pasted or newly issued token is never silently
+    /// swapped for an older grant. Returns true iff a new token was obtained.
     async fn try_oauth_refresh(&self, t: &RemoteTransport) -> bool {
         let creds = match credentials::load_oauth(&self.name, &t.url) {
             credentials::Saved::Match(c) => c,
             _ => return false,
         };
+        if !grant_issued_bearer(t.auth.read().as_deref(), &creds) {
+            return false;
+        }
         match oauth::refresh(&creds).await {
             Ok(fresh) => {
                 credentials::store_oauth(&self.name, &fresh);
@@ -628,6 +635,65 @@ impl ServerHandle {
 static REGISTRY: Lazy<RwLock<HashMap<String, Arc<ServerHandle>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
+/// Local servers the user agreed, this session, to run under the current
+/// proxy. Keyed by name, command and proxy URL.
+static PROXY_ACKS: Lazy<RwLock<std::collections::HashSet<String>>> =
+    Lazy::new(|| RwLock::new(std::collections::HashSet::new()));
+
+fn proxy_ack_key(name: &str, command: &str, proxy: &str) -> String {
+    format!("{name}\u{0}{command}\u{0}{proxy}")
+}
+
+/// The proxy a local server would be started under, when the user has not yet
+/// agreed to run it that way; `None` when no question is needed.
+pub fn stdio_proxy_question(name: &str, command: &str) -> Option<String> {
+    let proxy = crate::net::proxy_url()?;
+    (!PROXY_ACKS
+        .read()
+        .contains(&proxy_ack_key(name, command, &proxy)))
+    .then_some(proxy)
+}
+
+/// Record that the user agreed to run this local server under `proxy`.
+pub fn accept_stdio_proxy(name: &str, command: &str, proxy: &str) {
+    PROXY_ACKS
+        .write()
+        .insert(proxy_ack_key(name, command, proxy));
+}
+
+/// What the user is told before a local server starts under the proxy.
+pub fn stdio_proxy_message(name: &str, command: &str) -> String {
+    format!(
+        "The anonymizing proxy is on.\n\n'{name}' is a local program ({command}). Froglips \
+         passes it the proxy settings, but a local program can ignore them and connect \
+         to the internet directly, revealing your real address.\n\n\
+         Only start it if you trust it to use the proxy, or if it never goes online."
+    )
+}
+
+/// A local server starts under the proxy only after the user agreed to it.
+fn stdio_proxy_gate(name: &str, proxy: Option<&str>, agreed: bool) -> Result<()> {
+    if proxy.is_some() && !agreed {
+        bail!(
+            "'{name}' was not started: the anonymizing proxy is on and a local server may \
+             connect directly. Start it from the Tools hub to confirm."
+        );
+    }
+    Ok(())
+}
+
+/// A local server started before the proxy was turned on (or changed) may be
+/// connecting directly, so it is not used until restarted.
+fn stdio_proxy_current(name: &str, at_start: Option<&str>, now: Option<&str>) -> Result<()> {
+    if now.is_some() && now != at_start {
+        bail!(
+            "the anonymizing proxy changed after '{name}' started, so it may be connecting \
+             directly. Restart it from the Tools hub to use it."
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 {
         bail!("server name length out of range (1..=64)");
@@ -641,6 +707,71 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Variables inherited from the app by a local server.
+const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "PWD",
+    "OLDPWD",
+    "DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
+fn is_proxy_env_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_uppercase().as_str(),
+        "ALL_PROXY" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+    )
+}
+
+/// The complete environment of a local server: the allowlisted app variables
+/// (`inherited` reads them), then the server's own `env` map (validated), then
+/// the proxy variables. With a proxy, the server's map can't change or unset
+/// the proxy.
+fn child_env(
+    user_env: Option<&HashMap<String, String>>,
+    proxy: &[(&'static str, String)],
+    inherited: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = SAFE_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|k| inherited(k).map(|v| (k.to_string(), v)))
+        .collect();
+    if let Some(env_map) = user_env {
+        for (k, v) in env_map {
+            // Dynamic-linker keys (LD_*, DYLD_*) would let a saved config
+            // inject code into the server at auto-start, before any prompt.
+            if crate::agent::shell::is_dynlinker_env_key(k) {
+                bail!("MCP env key '{k}' is not permitted (dynamic-linker family)");
+            }
+            // NUL would truncate the entry; '=' in a key would split it.
+            if k.contains('\0') || k.contains('=') {
+                bail!("MCP env key contains invalid byte (NUL or '=')");
+            }
+            if v.contains('\0') {
+                bail!("MCP env value for '{k}' contains NUL byte");
+            }
+            if !proxy.is_empty() && is_proxy_env_key(k) {
+                continue;
+            }
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out.extend(proxy.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    Ok(out)
+}
+
 pub async fn start_server(
     name: String,
     command: String,
@@ -651,6 +782,13 @@ pub async fn start_server(
     if command.trim().is_empty() {
         bail!("command must not be empty");
     }
+    let proxy_at_start = crate::net::proxy_url();
+    let agreed = proxy_at_start.as_deref().is_some_and(|p| {
+        PROXY_ACKS
+            .read()
+            .contains(&proxy_ack_key(&name, &command, p))
+    });
+    stdio_proxy_gate(&name, proxy_at_start.as_deref(), agreed)?;
 
     // Stop any existing server with the same name (idempotent restart).
     if let Some(existing) = REGISTRY.write().remove(&name) {
@@ -742,54 +880,14 @@ pub async fn start_server(
     // are then layered on top — MCP server configs declare what credentials
     // they actually need via the explicit `env` map.
     cmd.env_clear();
-    const SAFE_ENV_ALLOWLIST: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "TZ",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "TMPDIR",
-        "PWD",
-        "OLDPWD",
-        "DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-    ];
-    for var in SAFE_ENV_ALLOWLIST {
-        if let Ok(val) = std::env::var(var) {
-            cmd.env(var, val);
-        }
-    }
-
-    if let Some(env_map) = env.as_ref() {
-        for (k, v) in env_map {
-            // Reject dynamic-linker hijacking keys (LD_*, DYLD_*) — same family
-            // the shell tool already refuses. The MCP env path runs at app
-            // boot via auto-start (lib.rs:118-136) BEFORE the user sees any
-            // UI, so a malicious settings.json entry here would otherwise
-            // achieve code injection on every launch without any prompt.
-            if crate::agent::shell::is_dynlinker_env_key(k) {
-                bail!("MCP env key '{k}' is not permitted (dynamic-linker family)");
-            }
-            // NUL in keys or values would silently truncate the C string the
-            // kernel exposes to the child; reject so a value can't smuggle a
-            // hidden suffix past whatever validation ran upstream. Also
-            // reject '=' in the key — that would split the env entry.
-            if k.contains('\0') || k.contains('=') {
-                bail!("MCP env key contains invalid byte (NUL or '=')");
-            }
-            if v.contains('\0') {
-                bail!("MCP env value for '{k}' contains NUL byte");
-            }
-            cmd.env(k, v);
-        }
-    }
+    let proxy_pairs = if proxy_at_start.is_some() {
+        crate::net::proxy_env()
+    } else {
+        Vec::new()
+    };
+    cmd.envs(child_env(env.as_ref(), &proxy_pairs, |k| {
+        std::env::var(k).ok()
+    })?);
 
     let mut child = cmd
         .spawn()
@@ -821,6 +919,7 @@ pub async fn start_server(
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
             waiters: waiters.clone(),
+            proxy_at_start,
         })),
         tools: RwLock::new(Vec::new()),
         stderr_buf: stderr_buf.clone(),
@@ -1199,6 +1298,12 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// True when `bearer` is the access token of `grant`, i.e. the grant may
+/// renew it.
+fn grant_issued_bearer(bearer: Option<&str>, grant: &oauth::OauthCreds) -> bool {
+    bearer.is_some_and(|b| !b.is_empty() && b == grant.access_token)
+}
+
 /// Which address space a URL may point at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddrScope {
@@ -1283,35 +1388,90 @@ pub(crate) fn check_url_scope(raw: &str, scope: AddrScope) -> Result<()> {
     Ok(())
 }
 
-/// Whether `raw` points at this machine or the local network. Used to decide
-/// how far a server's own discovery documents may reach. Never resolves a
-/// name while the proxy is on (that would leak it to the local resolver).
-pub(crate) async fn url_is_local(raw: &str) -> bool {
+/// A host name and the addresses it resolved to, for pinning later requests
+/// to that same host without resolving it again.
+#[derive(Clone, Debug)]
+pub(crate) struct HostPin {
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+/// How far a server's own discovery documents may reach, decided once from
+/// the server URL, and the addresses its host resolved to when that decision
+/// was made.
+#[derive(Clone, Debug)]
+pub(crate) struct ServerReach {
+    pub(crate) scope: AddrScope,
+    /// Requests to the server's own host connect only to these addresses, so
+    /// the scope decision and the connection can't see different DNS answers.
+    pub(crate) pin: Option<HostPin>,
+}
+
+/// Classify a set of resolved addresses: local only when EVERY address is
+/// local. A mixed set is public, pinned to its public addresses.
+fn reach_from_addrs(host: String, addrs: Vec<std::net::SocketAddr>) -> ServerReach {
+    let addrs: Vec<_> = addrs
+        .into_iter()
+        .filter(|a| !is_blocked_ip(a.ip()))
+        .collect();
+    if !addrs.is_empty() && addrs.iter().all(|a| is_local_ip(a.ip())) {
+        return ServerReach {
+            scope: AddrScope::AllowLocal,
+            pin: Some(HostPin { host, addrs }),
+        };
+    }
+    let public: Vec<_> = addrs.into_iter().filter(|a| !is_local_ip(a.ip())).collect();
+    ServerReach {
+        scope: AddrScope::PublicOnly,
+        pin: (!public.is_empty()).then_some(HostPin {
+            host,
+            addrs: public,
+        }),
+    }
+}
+
+/// Decide whether `raw` is a server on this machine or the local network: a
+/// local IP literal, a local-only name, or a name whose addresses are ALL
+/// local. Resolves at most once; never while the proxy is on (that would leak
+/// the name to the local resolver).
+pub(crate) async fn server_reach(raw: &str) -> ServerReach {
+    let public = ServerReach {
+        scope: AddrScope::PublicOnly,
+        pin: None,
+    };
     let Ok(url) = reqwest::Url::parse(raw) else {
-        return false;
+        return public;
     };
     let Ok(bare) = bare_host(&url) else {
-        return false;
+        return public;
+    };
+    let local = ServerReach {
+        scope: AddrScope::AllowLocal,
+        pin: None,
     };
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return is_local_ip(ip);
+        return if is_local_ip(ip) { local } else { public };
     }
     if is_local_only_name(&bare) {
-        return true;
+        return local;
     }
     if crate::net::proxy_enabled() {
-        return false;
+        return public;
     }
+    let Some(host) = url.host_str().map(str::to_string) else {
+        return public;
+    };
     let port = url.port_or_known_default().unwrap_or(443);
-    tokio::task::spawn_blocking(move || {
+    let addrs = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
         (bare.as_str(), port)
             .to_socket_addrs()
-            .map(|mut it| it.any(|a| is_local_ip(a.ip())))
-            .unwrap_or(false)
+            .map(|it| it.collect::<Vec<_>>())
+            .unwrap_or_default()
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or_default();
+    reach_from_addrs(host, addrs)
 }
 
 /// How a request to host `bare` is made under the proxy setting `proxy`.
@@ -1363,6 +1523,16 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
 /// the proxy cannot reach, so traffic never silently goes direct. Redirects
 /// are never followed.
 pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest::Client> {
+    build_client_pinned(url, scope, None).await
+}
+
+/// [`build_client`], but a request to `pin`'s host connects only to the
+/// addresses already resolved for it (each still checked against `scope`).
+pub(crate) async fn build_client_pinned(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<reqwest::Client> {
     validate_remote_url(url)?;
     check_url_scope(url, scope)?;
     let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
@@ -1372,7 +1542,19 @@ pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest:
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
-    if plan.resolve_locally {
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let same_host_pin = pin.filter(|p| p.host.eq_ignore_ascii_case(&host));
+    if let (Some(p), false) = (same_host_pin, plan.proxied) {
+        for a in &p.addrs {
+            if is_blocked_ip(a.ip()) || (scope == AddrScope::PublicOnly && is_local_ip(a.ip())) {
+                bail!("host {host} resolves to an address outside what this request may reach");
+            }
+        }
+        if p.addrs.is_empty() {
+            bail!("host {host} did not resolve to any address");
+        }
+        builder = builder.resolve_to_addrs(&p.host, &p.addrs);
+    } else if plan.resolve_locally {
         let url_owned = url.to_string();
         let (pin_host, pin_addrs) =
             tokio::task::spawn_blocking(move || resolve_pinned_addrs(&url_owned, scope))
@@ -1499,8 +1681,8 @@ fn resolve_pinned_addrs(
 }
 
 /// Display copy of an endpoint URL that is safe to log: userinfo, query
-/// values and fragment are masked (hosted servers often put the key in the
-/// query string).
+/// values, key-like path segments and the fragment are masked (hosted servers
+/// often put the key in the query string or the path).
 fn redact_url_for_log(raw: &str) -> String {
     crate::commands::misc::mask_url_userinfo(raw)
 }
@@ -1842,6 +2024,13 @@ async fn call_tool_unfenced(server: &str, tool: &str, args_json: Value) -> Resul
         g.get(server).cloned()
     };
     let handle = handle.ok_or_else(|| anyhow!("no MCP server named '{}'", server))?;
+    if let Transport::Stdio(t) = &handle.transport {
+        stdio_proxy_current(
+            server,
+            t.proxy_at_start.as_deref(),
+            crate::net::proxy_url().as_deref(),
+        )?;
+    }
 
     let params = json!({
         "name": tool,
@@ -1939,6 +2128,42 @@ pub async fn shutdown_all() {
     }
 }
 
+/// Stop every local server started under a different proxy setting than the
+/// current one, when a proxy is on. Call after the proxy setting changes.
+/// Returns the names stopped.
+pub async fn stop_local_servers_off_proxy() -> Vec<String> {
+    let now = crate::net::proxy_url();
+    let stale: Vec<_> = {
+        let mut g = REGISTRY.write();
+        let names: Vec<String> = g
+            .iter()
+            .filter(|(_, h)| match &h.transport {
+                Transport::Stdio(t) => {
+                    stdio_proxy_current(&h.name, t.proxy_at_start.as_deref(), now.as_deref())
+                        .is_err()
+                }
+                Transport::Remote(_) => false,
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|n| g.remove(&n).map(|h| (n, h)))
+            .collect()
+    };
+    let mut stopped = Vec::with_capacity(stale.len());
+    for (name, h) in stale {
+        h.shutdown().await;
+        crate::diagnostics::warn_with(
+            "mcp",
+            &format!("stopped local server '{name}': the anonymizing proxy changed"),
+            json!({ "server": name }),
+        );
+        stopped.push(name);
+    }
+    stopped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2033,6 +2258,9 @@ mod tests {
             !logged.contains("SECRET") && !logged.contains("frag"),
             "{logged}"
         );
+        // A key carried in the path is masked too.
+        let logged = redact_url_for_log("https://host.example/k/Zq8vN3mLp6Rt2Wx9Yb4Hc7/mcp");
+        assert!(!logged.contains("Zq8vN3mLp6Rt2Wx9Yb4Hc7"), "{logged}");
         // No userinfo or query → unchanged.
         assert_eq!(
             redact_url_for_log("https://host.example/mcp"),
@@ -2254,6 +2482,150 @@ done
         .to_string();
         assert!(err.contains("tools/list failed"), "{err}");
         assert!(!list_servers().iter().any(|s| s.name == "stdio-test-2"));
+    }
+
+    fn sa(s: &str) -> std::net::SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn server_is_local_only_when_every_address_is_local() {
+        // A public name that also lists a loopback address stays public, and
+        // its own requests are pinned to the public address only.
+        let r = reach_from_addrs(
+            "mcp.example.com".into(),
+            vec![sa("[::1]:443"), sa("93.184.216.34:443")],
+        );
+        assert_eq!(r.scope, AddrScope::PublicOnly);
+        assert_eq!(r.pin.unwrap().addrs, vec![sa("93.184.216.34:443")]);
+        // Only local addresses: a server on this machine or network.
+        let r = reach_from_addrs(
+            "nas.example.com".into(),
+            vec![sa("192.168.1.20:443"), sa("[fd00::2]:443")],
+        );
+        assert_eq!(r.scope, AddrScope::AllowLocal);
+        assert_eq!(r.pin.unwrap().addrs.len(), 2);
+        // Nothing resolved: public, nothing to pin.
+        let r = reach_from_addrs("gone.example.com".into(), vec![]);
+        assert_eq!(r.scope, AddrScope::PublicOnly);
+        assert!(r.pin.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_reach_for_literal_hosts_needs_no_lookup() {
+        assert_eq!(
+            server_reach("http://127.0.0.1:9000/mcp").await.scope,
+            AddrScope::AllowLocal
+        );
+        assert_eq!(
+            server_reach("https://printer.local/mcp").await.scope,
+            AddrScope::AllowLocal
+        );
+        assert_eq!(
+            server_reach("https://8.8.8.8/mcp").await.scope,
+            AddrScope::PublicOnly
+        );
+        assert_eq!(server_reach("not a url").await.scope, AddrScope::PublicOnly);
+    }
+
+    #[tokio::test]
+    async fn pinned_requests_use_the_addresses_the_scope_was_decided_on() {
+        let local = HostPin {
+            host: "mcp.example.com".into(),
+            addrs: vec![sa("127.0.0.1:443")],
+        };
+        // A public-only request may not connect to a local pinned address.
+        assert!(build_client_pinned(
+            "https://mcp.example.com/.well-known/oauth-protected-resource",
+            AddrScope::PublicOnly,
+            Some(&local),
+        )
+        .await
+        .is_err());
+        let public = HostPin {
+            host: "mcp.example.com".into(),
+            addrs: vec![sa("93.184.216.34:443")],
+        };
+        assert!(build_client_pinned(
+            "https://MCP.example.com/.well-known/oauth-protected-resource",
+            AddrScope::PublicOnly,
+            Some(&public),
+        )
+        .await
+        .is_ok());
+    }
+
+    fn grant(access: &str) -> oauth::OauthCreds {
+        oauth::OauthCreds {
+            access_token: access.into(),
+            refresh_token: Some("rt".into()),
+            token_endpoint: "https://auth.example/token".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            resource: "https://mcp.example/mcp".into(),
+            local_network: None,
+        }
+    }
+
+    #[test]
+    fn only_the_grant_that_issued_the_bearer_may_renew_it() {
+        assert!(grant_issued_bearer(Some("at-1"), &grant("at-1")));
+        // A pasted or newly issued token is never swapped for an older grant.
+        assert!(!grant_issued_bearer(Some("pasted"), &grant("at-1")));
+        assert!(!grant_issued_bearer(None, &grant("at-1")));
+        assert!(!grant_issued_bearer(Some(""), &grant("")));
+    }
+
+    #[test]
+    fn local_servers_need_agreement_under_the_proxy() {
+        let p = Some("socks5h://127.0.0.1:9050");
+        let err = stdio_proxy_gate("fs", p, false).unwrap_err().to_string();
+        assert!(err.contains("anonymizing proxy"), "{err}");
+        assert!(stdio_proxy_gate("fs", p, true).is_ok());
+        assert!(stdio_proxy_gate("fs", None, false).is_ok());
+        // Started before the proxy was turned on or changed: not used.
+        assert!(stdio_proxy_current("fs", None, p).is_err());
+        assert!(stdio_proxy_current("fs", Some("socks5h://127.0.0.1:1"), p).is_err());
+        assert!(stdio_proxy_current("fs", p, p).is_ok());
+        // Turning the proxy off never blocks.
+        assert!(stdio_proxy_current("fs", p, None).is_ok());
+        assert!(stdio_proxy_current("fs", None, None).is_ok());
+    }
+
+    #[test]
+    fn local_server_env_carries_the_proxy_and_cannot_unset_it() {
+        let inherited = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let user: HashMap<String, String> = [
+            ("API_TOKEN".to_string(), "t".to_string()),
+            ("no_proxy".to_string(), "*".to_string()),
+            ("HTTPS_PROXY".to_string(), "".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let proxy = vec![
+            ("ALL_PROXY", "socks5h://127.0.0.1:9050".to_string()),
+            ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
+        ];
+        let env = child_env(Some(&user), &proxy, inherited).unwrap();
+        let get = |k: &str| {
+            env.iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get("PATH"), vec!["/usr/bin"]);
+        assert_eq!(get("API_TOKEN"), vec!["t"]);
+        assert_eq!(get("ALL_PROXY"), vec!["socks5h://127.0.0.1:9050"]);
+        assert!(get("no_proxy").is_empty() && get("HTTPS_PROXY").is_empty());
+        // Without a proxy the server's own map is passed as saved.
+        let env = child_env(Some(&user), &[], inherited).unwrap();
+        assert!(env.iter().any(|(k, v)| k == "no_proxy" && v == "*"));
+        assert!(!env.iter().any(|(k, _)| k == "ALL_PROXY"));
+        // Dynamic-linker keys are still refused.
+        let bad: HashMap<String, String> = [("DYLD_INSERT_LIBRARIES".to_string(), "x".to_string())]
+            .into_iter()
+            .collect();
+        assert!(child_env(Some(&bad), &[], inherited).is_err());
     }
 
     #[test]
