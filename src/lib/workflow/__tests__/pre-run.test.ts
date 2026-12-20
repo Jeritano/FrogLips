@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowCard } from "../../../types";
-import { applyRunAnswers, questionsBeforeRun } from "../pre-run";
+import { applyRunAnswers, nothingToAsk, questionsBeforeRun } from "../pre-run";
 import { FlowBlockedError } from "../review";
 
 const presets = [
@@ -59,5 +59,35 @@ describe("questions before a manual run", () => {
     expect(answered[0]).toBe(reader);
     expect(answered[1].armedWorkspace).toBe("/proj");
     expect(answered[2].egressAck).toBe(true);
+    expect(q.direct).toEqual([]);
+  });
+
+  it("asks before an auto-approved card with shell commands or MCP tools may reach any site", () => {
+    const shell = card("s", {
+      tools: ["run_shell", "web_fetch"],
+      unattended: true,
+      armedWorkspace: "/proj",
+      egressAck: false,
+    });
+    const mcp = card("m", {
+      tools: ["mcp__files__read"],
+      unattended: true,
+      armedWorkspace: "/proj",
+    });
+    const allowed = card("ok", {
+      tools: ["run_shell"],
+      unattended: true,
+      armedWorkspace: "/proj",
+      egressAck: true,
+    });
+    // Asking first, not refusing: approvals are not auto-approved here.
+    const asks = card("asks", { tools: ["run_shell"], armedWorkspace: "/proj" });
+    const q = questionsBeforeRun([shell, mcp, allowed, asks], here, presets);
+    expect(q.direct.map((c) => c.id)).toEqual(["s", "m"]);
+    // Its site choice is this question, not the web one.
+    expect(q.web).toEqual([]);
+    const answered = applyRunAnswers([shell, mcp, allowed, asks], q, false);
+    expect(answered.map((c) => c.egressAck)).toEqual([true, true, true, undefined]);
+    expect(nothingToAsk(questionsBeforeRun(answered, here, presets))).toBe(true);
   });
 });

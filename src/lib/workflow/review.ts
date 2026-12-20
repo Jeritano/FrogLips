@@ -13,7 +13,7 @@ import { resolveLinearOrder } from "./graph";
 
 /** A flow that was refused before anything ran. `message` is shown to the user. */
 export class FlowBlockedError extends Error {
-  readonly reason: "needs_review" | "workspace" | "not_confirmed";
+  readonly reason: "needs_review" | "workspace" | "not_confirmed" | "egress";
   constructor(reason: FlowBlockedError["reason"], message: string) {
     super(message);
     this.name = "FlowBlockedError";
@@ -162,5 +162,11 @@ export async function assertMayStart(
   opts: { scheduled: boolean },
 ): Promise<void> {
   assertCardsReviewed(cards);
+  // Loaded on demand: the tool catalogue is too heavy for the app shell.
+  const [{ assertAnySiteAllowed }, { loadAllPresets }] = await Promise.all([
+    import("./capabilities"),
+    import("../agent-presets"),
+  ]);
+  assertAnySiteAllowed(cards, loadAllPresets());
   assertWorkspaceApproved(cards, await api.agentWorkspaceStatus(), opts);
 }

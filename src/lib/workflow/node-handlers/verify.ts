@@ -39,7 +39,12 @@ async function refusal(
   const { base } = ctx;
   // Only text the user could read in full when approving it may run.
   const hidden = verifyCommandProblem(cmd);
-  if (hidden) return { kind: "hidden_characters", message: hidden };
+  if (hidden) {
+    return {
+      kind: "hidden_characters",
+      message: `${hidden} Open the card and edit it.`,
+    };
+  }
   if (base.disabledTools?.includes(SHELL_TOOL)) {
     return {
       kind: "tool_disabled",
@@ -66,9 +71,9 @@ async function refusal(
 }
 
 /**
- * Run `cmd` through the confined shell. A refusal or an execution failure folds
- * into the outcome instead of failing the card: the critic still gets a signal
- * to score against.
+ * Run `cmd` through the confined shell. A command that is refused or cannot
+ * start fails the card, so no score is reported without the check behind it.
+ * A dry run or a stopped run returns an outcome that says nothing ran.
  */
 export async function runVerifyCommand(
   ctx: NodeRunContext,
@@ -105,6 +110,9 @@ export async function runVerifyCommand(
   if (refused) {
     audit("denied", "denied", refused.message, refused.kind);
     ctx.emit(`Verification did not run: ${refused.message}\n`);
+    if (refused.kind !== "dry_run" && refused.kind !== "aborted") {
+      throw new Error(`The verify command did not run: ${refused.message}`);
+    }
     return {
       exitCode: null,
       tail: `[verification command did not run: ${refused.message}]`,
@@ -144,10 +152,7 @@ export async function runVerifyCommand(
   } catch (e) {
     audit("user_allowed", "error", errMsg(e), "verify_failed");
     ctx.emit(`Verification failed to run: ${errMsg(e)}\n`);
-    return {
-      exitCode: null,
-      tail: `[verification command failed to execute: ${errMsg(e)}]`,
-    };
+    throw new Error(`The verify command could not run: ${errMsg(e)}`);
   } finally {
     ctx.signal.removeEventListener("abort", onAbort);
   }

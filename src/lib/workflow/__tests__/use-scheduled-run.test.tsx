@@ -75,6 +75,8 @@ function card(over: Record<string, unknown> = {}) {
     needsReview: false,
     unattended: true,
     armedWorkspace: "/proj",
+    tools: ["run_shell"],
+    egressAck: true,
     ...over,
   };
 }
@@ -111,8 +113,12 @@ async function fireTrigger() {
     h.handlers["workflow-trigger"]?.({
       payload: { workflow_id: 1, card_id: "c1" },
     });
-    // let the handler's async IIFE settle: workflowGet → checks → start
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    // let the handler's async IIFE settle: workflowGet → checks → start. The
+    // start check loads the tool catalogue on demand.
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      await vi.dynamicImportSettled();
+    }
   });
 }
 
@@ -177,6 +183,15 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
     expect(h.startServer).not.toHaveBeenCalled();
     expect(h.notify).toHaveBeenCalledTimes(1);
     expect(String(h.notify.mock.calls[0])).toContain("/other");
+  });
+
+  it("refuses an auto-approved shell card that may not reach any site, and says why", async () => {
+    seed([card({ egressAck: undefined })]);
+    await mount();
+    await fireTrigger();
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.startServer).not.toHaveBeenCalled();
+    expect(String(h.notify.mock.calls[0])).toContain("any site");
   });
 
   it("refuses a card that was never approved for a folder", async () => {

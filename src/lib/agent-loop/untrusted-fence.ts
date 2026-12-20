@@ -30,6 +30,23 @@ import securityManifest from "../../../src-tauri/security-manifest.json";
 export const ROLE_FRAMING_TOKENS: readonly string[] =
   securityManifest.injectionRoleTokens.tokens.map((t) => t.token);
 
+/** An open or close fence tag, with or without attributes or its `>`. */
+const FENCE_TAG = /<\s*\/?\s*untrusted-data\b[^>\n]{0,256}>?/gi;
+
+/**
+ * Remove fence tags until none is left, so nested or split tags cannot form a
+ * live one; deep nesting ends in a marker without `<`.
+ */
+function stripFenceTags(text: string): string {
+  let out = text;
+  for (let pass = 0; pass < 32; pass++) {
+    const next = out.replace(FENCE_TAG, "");
+    if (next === out) return out;
+    out = next;
+  }
+  return out.replace(FENCE_TAG, "[stripped-fence-tag]");
+}
+
 /**
  * Strip stray `<untrusted-data>` fence tags (so adversarial text can't "close"
  * the fence early) and neuter tokenizer role-framing sequences (so they can't
@@ -37,9 +54,7 @@ export const ROLE_FRAMING_TOKENS: readonly string[] =
  * become a visible `[stripped-role-token]` marker rather than vanishing.
  */
 export function stripRoleFraming(text: string): string {
-  // Tolerates whitespace + attributes so `</ untrusted-data>` or
-  // `<untrusted-data foo="bar">` can't sneak through. Matches open + close.
-  let safe = text.replace(/<\s*\/?\s*untrusted-data\b[^>]*>/gi, "");
+  let safe = stripFenceTags(text);
   for (const tok of ROLE_FRAMING_TOKENS) {
     if (safe.includes(tok)) {
       safe = safe.split(tok).join("[stripped-role-token]");

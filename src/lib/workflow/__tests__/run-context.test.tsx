@@ -37,7 +37,11 @@ let container: HTMLDivElement;
 let root: Root;
 async function flush() {
   await act(async () => {
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    // The start check loads the tool catalogue on demand.
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      await vi.dynamicImportSettled();
+    }
   });
 }
 

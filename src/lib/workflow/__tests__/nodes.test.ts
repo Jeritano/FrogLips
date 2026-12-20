@@ -475,24 +475,27 @@ describe("Critic node — the verify command is gated like run_shell", () => {
   const firstCritique = () =>
     lastUser(calls.find((c) => lastUser(c).includes("Candidate answer"))!);
 
-  it("does not run without approval, and records the refusal", async () => {
+  // A refused command fails the card: no score is reported without the check.
+  it("does not run without approval, records the refusal and fails the card", async () => {
     const { api } = await import("../../tauri-api");
     const audit = vi.spyOn(api, "agentAuditRecord");
     const asked: string[] = [];
     responder = (o) =>
       lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
-    await runWorkflowNode(
-      ctx(critic, {
-        ...baseOpts(),
-        requestConfirmation: async (tool) => {
-          asked.push(tool);
-          return { approve: false, reason: "unattended_denied" };
-        },
-      }),
-    );
+    await expect(
+      runWorkflowNode(
+        ctx(critic, {
+          ...baseOpts(),
+          requestConfirmation: async (tool) => {
+            asked.push(tool);
+            return { approve: false, reason: "unattended_denied" };
+          },
+        }),
+      ),
+    ).rejects.toThrow(/verify command did not run: not approved/);
     expect(asked).toEqual(["run_shell"]);
     expect(shellCalls).toHaveLength(0);
-    expect(firstCritique()).toContain("did not run");
+    expect(calls.some((c) => lastUser(c).includes("Candidate answer"))).toBe(false);
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({ tool_name: "run_shell", outcome: "denied" }),
     );
@@ -501,17 +504,28 @@ describe("Critic node — the verify command is gated like run_shell", () => {
   it("is refused when run_shell is switched off in settings", async () => {
     responder = (o) =>
       lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
-    await runWorkflowNode(
-      ctx(critic, approving({ disabledTools: ["run_shell"] })),
-    );
+    await expect(
+      runWorkflowNode(ctx(critic, approving({ disabledTools: ["run_shell"] }))),
+    ).rejects.toThrow(/switched off/);
     expect(shellCalls).toHaveLength(0);
   });
 
-  it("executes nothing in a dry run", async () => {
+  it("fails the card when the command cannot start", async () => {
+    const { api } = await import("../../tauri-api");
+    vi.spyOn(api, "agentRunShell").mockRejectedValueOnce(new Error("spawn failed"));
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await expect(runWorkflowNode(ctx(critic, approving()))).rejects.toThrow(
+      /could not run: spawn failed/,
+    );
+  });
+
+  it("executes nothing in a dry run and still finishes", async () => {
     responder = (o) =>
       lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
     await runWorkflowNode(ctx(critic, approving({ dryRun: true })));
     expect(shellCalls).toHaveLength(0);
+    expect(firstCritique()).toContain("did not run");
   });
 
   it("never runs a command with hidden lines or characters, even when approved", async () => {
@@ -522,13 +536,15 @@ describe("Critic node — the verify command is gated like run_shell", () => {
     for (const verifyCmd of [
       `npm test --silent${"\n".repeat(40)}echo second`,
       "npm test \u202e tail",
+      `npm test --silent${"\u2800".repeat(300)}; echo second`,
     ]) {
-      await runWorkflowNode(
-        ctx({ ...critic, nodeConfig: { verifyCmd, maxIters: 2 } }, approving()),
-      );
+      await expect(
+        runWorkflowNode(
+          ctx({ ...critic, nodeConfig: { verifyCmd, maxIters: 2 } }, approving()),
+        ),
+      ).rejects.toThrow(/did not run: The verify command contains/);
     }
     expect(shellCalls).toHaveLength(0);
-    expect(firstCritique()).toContain("did not run");
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({
         tool_name: "run_shell",

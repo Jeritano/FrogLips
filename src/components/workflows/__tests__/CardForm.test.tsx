@@ -507,6 +507,115 @@ describe("CardForm — needsReview Arm control", () => {
     await ok.cleanup();
   });
 
+  it("an imported command that is not one line of visible text cannot be armed", async () => {
+    const h = await mount(
+      baseCard({
+        needsReview: true,
+        origin: "imported",
+        tools: ["read_file"],
+        nodeType: "critic",
+        nodeConfig: { verifyCmd: "npm\ttest" },
+      }),
+      { workspace: ws("/proj") },
+    );
+    const arm = h.container.querySelector<HTMLButtonElement>(".wf-review-arm")!;
+    expect(arm.disabled).toBe(true);
+    expect(arm.title).toMatch(/Edit the verify command/);
+    await click(arm);
+    expect(h.container.querySelector(".wf-review-banner")).not.toBeNull();
+    // Taking the offered one-line version makes it armable after the tick.
+    await click(
+      h.container.querySelector<HTMLButtonElement>("[data-testid=wf-verify-cmd-use]")!,
+    );
+    await click(
+      h.container.querySelector<HTMLInputElement>("[data-testid=wf-review-verify-ack]")!,
+    );
+    await click(h.container.querySelector<HTMLButtonElement>(".wf-review-arm")!);
+    const saved = await save(h);
+    expect(saved.needsReview).toBe(false);
+    expect(saved.nodeConfig?.verifyCmd).toBe("npm test");
+    await h.cleanup();
+  });
+
+  it("the verify command is one line: Enter adds nothing, pasted lines join only once accepted", async () => {
+    const h = await mount(baseCard({ nodeType: "critic", nodeConfig: {} }));
+    const field = h.container.querySelector<HTMLInputElement>(
+      "[data-testid=wf-verify-cmd]",
+    )!;
+    expect(field.tagName).toBe("INPUT");
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      field.dispatchEvent(enter);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { getData: () => "npm test\nnpm run lint\n" },
+    });
+    await act(async () => {
+      field.dispatchEvent(paste);
+    });
+    await flush();
+    expect(paste.defaultPrevented).toBe(true);
+    expect(field.value).toBe("");
+    const offer = h.container.querySelector("[data-testid=wf-verify-cmd-offer]")!;
+    expect(offer.textContent).toContain("npm test && npm run lint");
+    await click(
+      h.container.querySelector<HTMLButtonElement>("[data-testid=wf-verify-cmd-use]")!,
+    );
+    expect((await save(h)).nodeConfig?.verifyCmd).toBe("npm test && npm run lint");
+    await h.cleanup();
+  });
+
+  it("a saved command with line breaks stays read-only until replaced", async () => {
+    const h = await mount(
+      baseCard({
+        nodeType: "critic",
+        nodeConfig: { verifyCmd: "npm test\nnpm run lint" },
+      }),
+    );
+    const field = h.container.querySelector<HTMLInputElement>(
+      "[data-testid=wf-verify-cmd]",
+    )!;
+    expect(field.readOnly).toBe(true);
+    expect(
+      h.container.querySelector("[data-testid=wf-verify-cmd-offer]")!.textContent,
+    ).toContain("npm test && npm run lint");
+    await click(
+      h.container.querySelector<HTMLButtonElement>("[data-testid=wf-verify-cmd-clear]")!,
+    );
+    expect((await save(h)).nodeConfig?.verifyCmd ?? null).toBeNull();
+    await h.cleanup();
+  });
+
+  it("auto-approving shell commands asks to allow any site, and says the card waits for it", async () => {
+    const h = await mount(baseCard({ tools: ["run_shell"] }), {
+      workspace: ws("/proj"),
+    });
+    expect(h.container.querySelector("[data-testid=wf-egress-ack]")).toBeNull();
+    const auto = Array.from(
+      h.container.querySelectorAll<HTMLInputElement>("input[type=checkbox]"),
+    ).find((el) =>
+      el.parentElement?.textContent?.includes("Auto-approve this agent"),
+    )!;
+    await click(auto);
+    expect(
+      h.container.querySelector("[data-testid=wf-egress-hint]")!.textContent,
+    ).toMatch(/does not run/);
+    await click(
+      h.container.querySelector<HTMLInputElement>("[data-testid=wf-egress-ack]")!,
+    );
+    const saved = await save(h);
+    expect(saved.unattended).toBe(true);
+    expect(saved.egressAck).toBe(true);
+    await h.cleanup();
+  });
+
   it("records no approval while the folder is not available", async () => {
     const gone = ws(null, "/Volumes/Work/proj");
     const h = await mount(

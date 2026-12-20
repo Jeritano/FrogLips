@@ -11,6 +11,7 @@ import { lazyDerivedSet } from "../agent-loop/lazy-set";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { TOOL_REGISTRY } from "../agent-loop/tool-registry";
 import type { AgentRunOptions } from "../agent-loop/types";
+import { FlowBlockedError } from "./review";
 
 type Presets = ReturnType<typeof loadAllPresets>;
 
@@ -157,6 +158,43 @@ export function readsAndReachesWeb(
     canReachWeb(card, presets) &&
     [card, ...upstream].some((c) => canReadLocalData(c, presets))
   );
+}
+
+/**
+ * True when the card runs shell commands or MCP tools without asking. No site
+ * limit covers them, so it runs only once the user allows any site.
+ */
+export function needsAnySite(card: WorkflowCard, presets: Presets): boolean {
+  return card.unattended === true && reachesNetworkDirectly(card, presets);
+}
+
+/** True when the user decides whether the card may contact any site. */
+export function hasSiteChoice(card: WorkflowCard, presets: Presets): boolean {
+  return sendsWebRequests(card, presets) || needsAnySite(card, presets);
+}
+
+/** Why the card may not run until the user allows any site, or null. */
+export function anySiteProblem(
+  card: WorkflowCard,
+  presets: Presets,
+): string | null {
+  if (card.egressAck === true || !needsAnySite(card, presets)) return null;
+  return (
+    `Card "${card.name}" runs shell commands or MCP tools without asking. They ` +
+    `can read data from this Mac and send it to any site. Open the card and ` +
+    `tick "Let it send requests to any site", or turn off auto-approve.`
+  );
+}
+
+/** Throw unless every card that needs it may contact any site. */
+export function assertAnySiteAllowed(
+  cards: readonly WorkflowCard[],
+  presets: Presets,
+): void {
+  for (const card of cards) {
+    const problem = anySiteProblem(card, presets);
+    if (problem) throw new FlowBlockedError("egress", problem);
+  }
 }
 
 /** Hosts written as URLs in the card's own prompt. */

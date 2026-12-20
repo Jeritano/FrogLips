@@ -14,6 +14,7 @@ import { logDiag } from "../diagnostics";
 import { withRunLease } from "../run-lease";
 import { api, type RunLease } from "../tauri-api";
 import {
+  assertAnySiteAllowed,
   cardAllowlist,
   cardEgressPolicy,
   dangerousCapabilities,
@@ -560,6 +561,7 @@ export async function runWorkflow(
   );
   // Only cards this run would execute gate it.
   assertCardsReviewed(cards);
+  assertAnySiteAllowed(cards, loadAllPresets());
   // One lease for the whole chain, so the workspace cannot change between two
   // cards, during a verify command or while a retry waits.
   return withRunLease(async (lease) => {

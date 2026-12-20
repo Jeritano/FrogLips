@@ -948,6 +948,8 @@ describe("runner — buildCardOptions paths", () => {
       ...card("a"),
       tools: ["run_shell", "read_file"],
       unattended: true,
+      // Shell commands can reach any site; the user allowed that for this card.
+      egressAck: true,
     };
     await runWorkflow(
       { cards: [c], edges: [] },

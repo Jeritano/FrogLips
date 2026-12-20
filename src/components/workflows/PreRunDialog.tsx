@@ -5,7 +5,8 @@ import type { RunQuestions } from "../../lib/workflow/pre-run";
 import { ConfirmDialog } from "../ConfirmDialog";
 
 export interface PreRunCheck extends RunQuestions {
-  /** Record the answers and start. `anySite` is the user's choice for `web`. */
+  /** Record the answers and start. `anySite` is the user's choice for `web`;
+   *  the dialog cannot be approved until the `direct` cards are allowed. */
   approve: (anySite: boolean) => void;
 }
 
@@ -23,6 +24,8 @@ export function PreRunDialog({
   onCancel: () => void;
 }) {
   const [anySite, setAnySite] = useState(false);
+  const [allowDirect, setAllowDirect] = useState(false);
+  const mustAllow = check.direct.length > 0 && !allowDirect;
   const local = check.web.filter((w) => w.local).map((w) => w.card);
   const webOnly = check.web.filter((w) => !w.local).map((w) => w.card);
   const elsewhere = [
@@ -46,7 +49,11 @@ export function PreRunDialog({
           <button
             className="agent-confirm-allow"
             data-testid="wf-prerun-approve"
-            onClick={() => onApprove(anySite)}
+            disabled={mustAllow}
+            title={mustAllow ? "Tick the box first, or cancel." : undefined}
+            onClick={() => {
+              if (!mustAllow) onApprove(anySite);
+            }}
           >
             Approve and run
           </button>
@@ -60,6 +67,29 @@ export function PreRunDialog({
             <strong>{workspaceLabel(check.root)}</strong>.
             {elsewhere.length > 0 &&
               ` Until now this was approved for ${elsewhere.join(", ")}.`}
+          </div>
+        )}
+        {check.direct.length > 0 && (
+          <div>
+            {names(check.direct)} {check.direct.length === 1 ? "runs" : "run"}{" "}
+            shell commands or MCP tools without asking. Those can read data from
+            this Mac and send it to any site; no site limit applies to them.
+            <label
+              style={{ display: "flex", gap: 8, marginTop: 6 }}
+              className="wf-field-check"
+            >
+              <input
+                type="checkbox"
+                data-testid="wf-prerun-direct"
+                checked={allowDirect}
+                onChange={(e) => setAllowDirect(e.target.checked)}
+              />
+              <span>
+                Let {check.direct.length === 1 ? "it" : "them"} send requests
+                to any site. Without this the run cannot start; cancel and turn
+                off auto-approve to run without it.
+              </span>
+            </label>
           </div>
         )}
         {check.web.length > 0 && (

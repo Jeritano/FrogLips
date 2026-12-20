@@ -49,6 +49,7 @@ import {
 import { useWorkspaceStatus } from "../../hooks/useWorkspaceRoot";
 import {
   applyRunAnswers,
+  nothingToAsk,
   questionsBeforeRun,
 } from "../../lib/workflow/pre-run";
 import { PreRunDialog, type PreRunCheck } from "./PreRunDialog";
@@ -717,7 +718,7 @@ export function WorkflowsPage({ status }: Props) {
           await api.agentWorkspaceStatus(),
           loadAllPresets(),
         );
-        if (questions.folder.length === 0 && questions.web.length === 0) {
+        if (nothingToAsk(questions)) {
           launch(graph, scope);
           return;
         }

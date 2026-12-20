@@ -3,8 +3,9 @@
  * A portable, versioned document for exporting/importing a Flow as text (copy
  * to clipboard → paste anywhere → import on another machine). An imported Flow
  * goes through the same limits as a saved one, gets card ids of its own, and
- * arrives with nothing switched on. The Rust `validate_graph_json` (size cap +
- * shape) checks it again on save.
+ * arrives with nothing switched on. A verify command that is not one line of
+ * visible text arrives as it is, but cannot be armed or run until it is edited.
+ * The Rust `validate_graph_json` (size cap + shape) checks it again on save.
  */
 
 import {
@@ -12,7 +13,6 @@ import {
   type WorkflowCard,
   type WorkflowGraph,
 } from "../../types";
-import { verifyCommandProblem } from "./command-text";
 import { validateGraph } from "./graph";
 
 /** Bump when the doc shape changes incompatibly. */
@@ -115,17 +115,6 @@ export function flowFromDoc(text: string): FlowImport {
   if (!v.ok) {
     return { ok: false, error: `Invalid Flow graph: ${v.error}` };
   }
-  // A command is approved by reading it, so a shared one must be all visible.
-  for (const c of loaded.cards) {
-    const problem = verifyCommandProblem(c.nodeConfig?.verifyCmd?.trim());
-    if (problem) {
-      return {
-        ok: false,
-        error: `Not imported: card "${c.name}". ${problem}`,
-      };
-    }
-  }
-
   // Fresh ids: an imported card must never be mistaken for one the user, or a
   // bundled template, already has.
   const newId = new Map(

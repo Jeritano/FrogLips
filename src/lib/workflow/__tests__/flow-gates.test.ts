@@ -289,7 +289,7 @@ describe("tools", () => {
 describe("web requests from a card that sees local data", () => {
   it("holds them to the sites its prompt names until the user allows any site", async () => {
     const both = card("a", {
-      preset: "wide",
+      tools: ["read_file", "web_fetch"],
       unattended: true,
       prompt: "Check https://status.example.com/api and report.",
     });
@@ -325,6 +325,68 @@ describe("web requests from a card that sees local data", () => {
     await runWorkflow(chain({ ...fetcher, egressAck: true }), {}, { model: "m" });
     expect(h.runAgentLoop.mock.calls[0][0].egressPolicy).toEqual({
       mode: "allow",
+    });
+  });
+
+  it("runs an auto-approved card with shell commands only once any site is allowed", async () => {
+    const shell = card("a", {
+      preset: "wide",
+      unattended: true,
+      prompt: "Check https://status.example.com/api and report.",
+    });
+    for (const scheduled of [false, true]) {
+      await expect(
+        runWorkflow(chain(card("r"), shell), {}, { model: "m", scheduled }),
+      ).rejects.toMatchObject({
+        reason: "egress",
+        message: expect.stringContaining("any site"),
+      });
+    }
+    await expect(
+      runWorkflow(
+        chain({ ...shell, egressAck: false }),
+        {},
+        { model: "m", scheduled: true },
+      ),
+    ).rejects.toBeInstanceOf(FlowBlockedError);
+    expect(h.runAgentLoop).not.toHaveBeenCalled();
+
+    await runWorkflow(chain({ ...shell, egressAck: true }), {}, {
+      model: "m",
+      scheduled: true,
+    });
+    expect(h.runAgentLoop.mock.calls[0][0].egressPolicy).toEqual({
+      mode: "allow",
+    });
+  });
+
+  it("does not ask about sites for a card whose shell commands need approval", async () => {
+    // Without auto-approve its shell calls are refused, so only the web rule applies.
+    const asks = card("a", {
+      tools: ["read_file", "web_fetch", "run_shell"],
+      prompt: "Check https://status.example.com/api.",
+    });
+    await runWorkflow(chain(asks), {}, {
+      model: "m",
+      requestConfirmation: async () => ({ approve: false, reason: "user_deny" }),
+    });
+    expect(h.runAgentLoop.mock.calls[0][0].egressPolicy?.mode).toBe("deny");
+  });
+
+  it("a verify command that cannot run fails its card and the run", async () => {
+    h.runAgentLoop.mockResolvedValue("SCORE: 95");
+    const critic = card("v", {
+      tools: ["read_file"],
+      unattended: true,
+      egressAck: true,
+      nodeType: "critic",
+      nodeConfig: { verifyCmd: "npm\ttest", maxIters: 2 },
+    });
+    const result = await runWorkflow(chain(critic), {}, { model: "m" });
+    expect(result.status).toBe("failed");
+    expect(result.cards[0]).toMatchObject({
+      status: "error",
+      error: expect.stringContaining("verify command did not run"),
     });
   });
 

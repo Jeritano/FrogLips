@@ -3730,13 +3730,14 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       kind: "api",
       run: async () => {
         const { snapshot } = await import("../workflow/scratchpad");
+        const { skillForModel } = await import("../workflow/skill-text");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
         }
         try {
           const skills = await api.workflowSkillList(snap.workflowId);
-          return JSON.stringify({ ok: true, skills });
+          return JSON.stringify({ ok: true, skills: skills.map(skillForModel) });
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           return JSON.stringify({ ok: false, kind: "list_failed", message });
@@ -3773,6 +3774,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       kind: "api",
       run: async (args) => {
         const { snapshot } = await import("../workflow/scratchpad");
+        const { skillForModel } = await import("../workflow/skill-text");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
@@ -3794,7 +3796,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
               name: skillName,
             });
           }
-          return JSON.stringify({ ok: true, skill });
+          return JSON.stringify({ ok: true, skill: skillForModel(skill) });
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
           return JSON.stringify({ ok: false, kind: "get_failed", message });

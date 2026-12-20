@@ -16,7 +16,9 @@ import {
   cardModels,
   cardVerifyCommand,
   canReachWeb,
+  hasSiteChoice,
   hostsNamedIn,
+  needsAnySite,
   reachesNetworkDirectly,
   readsAndReachesWeb,
   routeGrants,
@@ -98,6 +100,7 @@ function WebAccess({
   const local = readsAndReachesWeb(card, presets, upstream);
   const tools = sendsWebRequests(card, presets);
   const direct = reachesNetworkDirectly(card, presets);
+  const mustAllow = needsAnySite(card, presets);
   const hosts = hostsNamedIn(card.prompt);
   return (
     <div data-testid="wf-egress">
@@ -112,7 +115,7 @@ function WebAccess({
           the site limit below does not cover them.
         </Line>
       )}
-      {tools && (
+      {(tools || mustAllow) && (
         <>
           <label className="wf-field wf-field-check">
             <input
@@ -123,10 +126,15 @@ function WebAccess({
             />
             <span>Let it send requests to any site.</span>
           </label>
-          <p className="wf-field-hint">
-            {hosts.length > 0
-              ? `Unticked: once it has read local data, a web page or another card's text, it only contacts sites named in its instructions (${hosts.join(", ")}).`
-              : "Unticked: once it has read local data, a web page or another card's text, its requests are refused, because its instructions name no site."}
+          <p
+            className={mustAllow ? "wf-field-hint wf-sched-warn" : "wf-field-hint"}
+            data-testid="wf-egress-hint"
+          >
+            {mustAllow
+              ? "Unticked, this card does not run: its shell commands and MCP tools run without asking, can read data from this Mac, and nothing keeps them to named sites. A manual run asks you first; a scheduled run is skipped."
+              : hosts.length > 0
+                ? `Unticked: once it has read local data, a web page or another card's text, it only contacts sites named in its instructions (${hosts.join(", ")}).`
+                : "Unticked: once it has read local data, a web page or another card's text, its requests are refused, because its instructions name no site."}
           </p>
         </>
       )}
@@ -204,11 +212,14 @@ export function ReviewBanner({
   const web = canReachWeb(card, presets);
   const role = presets.find((p) => p.id === card.preset)?.name ?? card.preset;
   const unavailable = workspace ? workspaceUnavailableReason(workspace) : null;
+  const verifyProblem = verify ? verifyCommandProblem(verify) : null;
   const blocked =
     unavailable ??
-    (verify && !verifyCommandProblem(verify) && !verifySeen
-      ? "Tick the box under the command first."
-      : null);
+    (verifyProblem
+      ? "Edit the verify command first."
+      : verify && !verifySeen
+        ? "Tick the box under the command first."
+        : null);
 
   function arm() {
     if (blocked) return;
@@ -216,7 +227,7 @@ export function ReviewBanner({
     onChange({
       needsReview: false,
       armedWorkspace: approved.armedWorkspace ?? null,
-      ...(sendsWebRequests(card, presets)
+      ...(hasSiteChoice(card, presets)
         ? { egressAck: card.egressAck === true }
         : {}),
     });

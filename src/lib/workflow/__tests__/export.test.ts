@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { verifyCommandProblem } from "../command-text";
 import { FLOW_SCHEMA_VERSION, flowFromDoc, flowToDoc } from "../export";
 import { FLOW_TEMPLATES, cloneTemplateGraph } from "../templates";
 
@@ -187,22 +188,23 @@ describe("an imported Flow arrives switched off", () => {
     expect(doc).not.toContain("egressAck");
   });
 
-  it("refuses a verify command that hides part of itself", () => {
+  it("imports a verify command that is not one line of visible text unchanged and switched off", () => {
+    // Older versions saved commands with line breaks or tabs; the flow still
+    // imports, the card waits for review, and the command shows its problem.
     for (const verifyCmd of [
       `npm test --silent${"\n".repeat(40)}echo second`,
       "npm test \u202e hs | x",
+      "npm\ttest",
     ]) {
       const r = flowFromDoc(shared({ nodeConfig: { verifyCmd } }));
-      expect(r.ok).toBe(false);
-      if (!r.ok) expect(r.error).toMatch(/Builder.*verify command/);
+      expect(r.ok).toBe(true);
+      if (!r.ok) continue;
+      const c = r.graph.cards.find((x) => x.name === "Builder")!;
+      expect(c.nodeConfig?.verifyCmd).toBe(verifyCmd);
+      expect(c.needsReview).toBe(true);
+      expect(c.unattended).toBe(false);
+      expect(verifyCommandProblem(c.nodeConfig?.verifyCmd)).not.toBeNull();
     }
-    // Hidden on a card that is not a critic yet still counts: switching the
-    // node type later would run it.
-    const r = flowFromDoc(
-      shared({ nodeType: "agent", nodeConfig: { verifyCmd: "a\nb" } }),
-    );
-    expect(r.ok).toBe(false);
-    // A trailing line break is not part of what runs.
     expect(flowFromDoc(shared({ nodeConfig: { verifyCmd: "make check\n" } })).ok).toBe(
       true,
     );

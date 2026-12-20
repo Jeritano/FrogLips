@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowCard } from "../../../types";
 import {
+  anySiteProblem,
+  assertAnySiteAllowed,
   canReachWeb,
   canReadLocalData,
   cardEgressPolicy,
@@ -8,8 +10,10 @@ import {
   cardVerifyCommand,
   dangerousCapabilities,
   fromRunAllowlist,
+  hasSiteChoice,
   hostsNamedIn,
   intersectAllowlists,
+  needsAnySite,
   reachesNetworkDirectly,
   readsAndReachesWeb,
   routeGrants,
@@ -156,6 +160,33 @@ describe("local data plus the web", () => {
     expect(canReadLocalData(card({ tools: ["workflow_keys"] }), presets)).toBe(
       false,
     );
+  });
+
+  it("an auto-approved card whose commands or MCP tools reach the network needs any site allowed", () => {
+    const shell = card({ preset: "wide", unattended: true });
+    const mcp = card({ tools: ["mcp__files__read"], unattended: true });
+    const every = card({ preset: "general", unattended: true });
+    const verify = card({
+      tools: ["read_file"],
+      unattended: true,
+      nodeType: "critic",
+      nodeConfig: { verifyCmd: "npm test" },
+    });
+    for (const c of [shell, mcp, every, verify]) {
+      expect(needsAnySite(c, presets)).toBe(true);
+      expect(hasSiteChoice(c, presets)).toBe(true);
+      expect(anySiteProblem(c, presets)).toMatch(/any site/);
+      expect(() => assertAnySiteAllowed([card(), c], presets)).toThrow(
+        /runs shell commands or MCP tools without asking/,
+      );
+      expect(anySiteProblem({ ...c, egressAck: true }, presets)).toBeNull();
+    }
+    // Refused calls cannot send anything; web tools have the site rule.
+    expect(needsAnySite({ ...shell, unattended: false }, presets)).toBe(false);
+    const webOnly = card({ tools: ["read_file", "web_fetch"], unattended: true });
+    expect(needsAnySite(webOnly, presets)).toBe(false);
+    expect(hasSiteChoice(webOnly, presets)).toBe(true);
+    expect(() => assertAnySiteAllowed([webOnly], presets)).not.toThrow();
   });
 
   it("reads hosts only from real URLs", () => {
