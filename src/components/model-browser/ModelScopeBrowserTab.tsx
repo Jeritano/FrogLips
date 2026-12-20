@@ -150,6 +150,7 @@ export function ModelScopeBrowserTab({
           base_url: MS_INFERENCE_BASE,
           model: repo,
           api_key: token.trim(),
+          allow_lan: false,
         };
         await updateSettings({
           custom_backends: [...existing.filter((b) => b.id !== cb.id), cb],

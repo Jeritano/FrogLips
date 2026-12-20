@@ -385,8 +385,9 @@ export interface CustomBackend {
   base_url: string;
   model: string;
   api_key?: string | null;
-  /** May be on this Mac or the local network. Unset: only when the address
-   *  itself says so (192.168.1.5, nas.local). */
+  /** May lead to this Mac or the local network. Unset: saved before this
+   *  choice existed, which keeps that. False: only an address that itself is
+   *  local (192.168.1.5, nas.local). */
   allow_lan?: boolean | null;
   /** Agreed to send the key over plain http, readable on the network. */
   allow_http_key?: boolean | null;

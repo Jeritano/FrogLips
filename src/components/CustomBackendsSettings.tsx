@@ -48,7 +48,7 @@ function keyWouldBeExposed(url: string): boolean {
 }
 
 const LAN_HINT =
-  "Allow this server to be on your Mac or local network. Addresses such as 192.168.1.5 or nas.local count as local without this.";
+  "Allow this server's name to lead to your Mac or local network, for example a Tailscale or router name. Addresses such as 192.168.1.5 or nas.local count as local without this.";
 const HTTP_KEY_HINT =
   "The address uses http://, so anyone on the network can read the key. Use https:// when the server supports it.";
 
@@ -154,16 +154,19 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       // and blanks the on-disk copy. Empty = no key (some local/self-hosted
       // endpoints need none).
       api_key: key.length > 0 ? key : null,
-      ...(draftLan ? { allow_lan: true } : {}),
+      allow_lan: draftLan,
       ...(key && draftHttpKey ? { allow_http_key: true } : {}),
     };
     void persist([...backends, cb]);
     resetDraft();
   }
 
+  // "Local network" is saved either way: unset means a backend saved before
+  // the choice existed, which keeps local reach.
   function setFlag(id: string, flag: "allow_lan" | "allow_http_key", on: boolean) {
+    const value = flag === "allow_lan" ? on : on || null;
     void persist(
-      backends.map((b) => (b.id === id ? { ...b, [flag]: on || null } : b)),
+      backends.map((b) => (b.id === id ? { ...b, [flag]: value } : b)),
     );
   }
 
@@ -243,7 +246,7 @@ export function CustomBackendsSettings({ onChanged }: Props) {
               <label className="agent-settings-hint" title={LAN_HINT}>
                 <input
                   type="checkbox"
-                  checked={b.allow_lan === true}
+                  checked={b.allow_lan !== false}
                   onChange={(e) => setFlag(b.id, "allow_lan", e.target.checked)}
                 />{" "}
                 Local network

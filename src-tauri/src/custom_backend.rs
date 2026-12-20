@@ -301,18 +301,21 @@ fn configured_backend(backend: settings::CustomBackend, key: Option<String>) -> 
         check_key_transport(&base, backend.allow_http_key)
             .map_err(|e| anyhow!("backend '{}': {e}", backend.name))?;
     }
-    // An address that plainly names a local machine is the user's choice
-    // already. A public-looking name must say so before it may lead to one.
     let host = base_host(&base)?;
-    let local = backend
-        .allow_lan
-        .unwrap_or_else(|| net::is_local_host(&host));
+    let local = lan_allowed(backend.allow_lan, &host);
     Ok(Backend {
         base,
         model: backend.model,
         key,
         reach: if local { Reach::Lan } else { Reach::Public },
     })
+}
+
+/// Whether a backend at `host` may lead to this Mac or the local network. Unset
+/// means saved before the choice existed, when that was always allowed. Off
+/// still allows an address that itself names a local machine.
+fn lan_allowed(allow_lan: Option<bool>, host: &str) -> bool {
+    allow_lan.unwrap_or(true) || net::is_local_host(host)
 }
 
 /// Refuse to send a key to `base` where others on the network could read it,
@@ -954,12 +957,29 @@ mod tests {
             "http://box:1",
             "http://localhost",
         ] {
-            assert_eq!(reach(backend(base)), Reach::Lan, "{base}");
+            let mut b = backend(base);
+            b.allow_lan = Some(false);
+            assert_eq!(reach(b), Reach::Lan, "{base}");
         }
         let mut b = backend("https://llm.example.com");
+        b.allow_lan = Some(false);
         assert_eq!(reach(b.clone()), Reach::Public);
         b.allow_lan = Some(true);
         assert_eq!(reach(b), Reach::Lan);
+    }
+
+    #[test]
+    fn backends_saved_before_the_choice_keep_reaching_the_local_network() {
+        // Tailscale and router names look public but lead to the user's network.
+        for base in ["http://gpu.tailnet.ts.net:8000", "http://nas.fritz.box"] {
+            let b = backend(base);
+            assert_eq!(b.allow_lan, None);
+            assert_eq!(
+                configured_backend(b, None).unwrap().reach,
+                Reach::Lan,
+                "{base}"
+            );
+        }
     }
 
     #[test]

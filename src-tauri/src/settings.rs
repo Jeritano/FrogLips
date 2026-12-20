@@ -361,8 +361,8 @@ pub struct CustomBackend {
     pub model: String,
     pub api_key: Option<String>,
     /// Whether this server may be on this Mac or the local network. Unset means
-    /// yes only when the address itself says so, such as `192.168.1.5` or
-    /// `nas.local`.
+    /// it was saved before this choice existed, and keeps the old yes. Off
+    /// still allows an address that itself is local, such as `192.168.1.5`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_lan: Option<bool>,
     /// The user agreed to send the key over plain http, readable on the network.

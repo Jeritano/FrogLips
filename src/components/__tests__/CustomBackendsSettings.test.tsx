@@ -9,7 +9,7 @@ import type { CustomBackend } from "../../types";
  */
 
 const settings = vi.hoisted(() => ({
-  get: async () => ({ custom_backends: [] }),
+  get: vi.fn(async () => ({ custom_backends: [] as CustomBackend[] })),
   update: vi.fn(async (_p: { custom_backends: CustomBackend[] }) => ({})),
 }));
 vi.mock("../../contexts/SettingsContext", () => ({
@@ -33,13 +33,17 @@ describe("CustomBackendsSettings", () => {
     vi.clearAllMocks();
   });
 
-  async function mount() {
+  async function render() {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root.render(<CustomBackendsSettings />);
     });
+  }
+
+  async function mount() {
+    await render();
     await act(async () => {
       buttonNamed("+ Add cloud backend").click();
     });
@@ -104,5 +108,33 @@ describe("CustomBackendsSettings", () => {
     const saved = settings.update.mock.calls[0][0].custom_backends[0];
     expect(saved.allow_lan).toBe(true);
     expect(saved.allow_http_key).toBeUndefined();
+  });
+
+  it("saves the local-network choice even when it is off", async () => {
+    await mount();
+    await fill("https://api.example.com", "sk-1");
+    await act(async () => buttonNamed("Add").click());
+    const saved = settings.update.mock.calls[0][0].custom_backends[0];
+    expect(saved.allow_lan).toBe(false);
+  });
+
+  it("shows a backend saved before the choice as local, and saves turning it off", async () => {
+    settings.get.mockImplementationOnce(async () => ({
+      custom_backends: [
+        {
+          id: "gpu",
+          name: "GPU box",
+          base_url: "http://gpu.tailnet.ts.net:8000",
+          model: "m",
+          api_key: null,
+        },
+      ],
+    }));
+    await render();
+    const lan = checkbox("Local network")!;
+    expect(lan.checked).toBe(true);
+    await act(async () => lan.click());
+    const saved = settings.update.mock.calls[0][0].custom_backends[0];
+    expect(saved.allow_lan).toBe(false);
   });
 });

@@ -246,6 +246,8 @@ export function LlmpmPanel({
             base_url: status.base_url,
             model: repo,
             api_key: null,
+            // The llmpm server runs on this Mac.
+            allow_lan: true,
           };
           await updateSettings({
             custom_backends: [
