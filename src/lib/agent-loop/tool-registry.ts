@@ -32,6 +32,11 @@ import {
   buildLinearFlow,
 } from "../workflow/create-flow";
 import { isMcpToolName } from "./mcp-tools";
+import {
+  DEFAULT_PERMISSIONS,
+  checkToolPermission,
+  type ToolPermissions,
+} from "./permissions";
 import { recall, saveMemory } from "../memory-client";
 import {
   DANGEROUS_TOOLS,
@@ -40,11 +45,13 @@ import {
   executeTool,
   looksLikeShellFileWrite,
   recordAuditSafe,
-  redactDiagDetailForRegistry,
+  redactDiagDetail,
   safeCalculate,
   setActiveShell,
 } from "./dispatch";
 import type { ExecuteToolOptions } from "./dispatch";
+import type { ContentOrigin } from "./egress";
+import type { RiskRule } from "./risk";
 
 /** Per-tool function-call schema (OpenAI function format payload). */
 export interface ToolSchema {
@@ -120,6 +127,11 @@ export interface ToolDescriptor {
   sideEffect: SideEffect;
   /** Membership in DANGEROUS_TOOLS — the confirmation-modal gate. */
   dangerous: boolean;
+  /** How risk is worked out (risk.ts). Required for every dangerous tool; a
+   *  dangerous tool without one is never covered by an advance approval. */
+  risk?: RiskRule;
+  /** What calling this tool brings into the run (egress.ts). */
+  contentOrigin: ContentOrigin;
   dryRun: DryRunMode;
   /** Membership in READ_ONLY_TOOLS — drives per-run caching + parallel
    *  prefetch. EXPLICIT, NOT inferred from sideEffect. */
@@ -153,11 +165,40 @@ export interface ToolDescriptor {
   scope: ToolScope;
 }
 
-// ── Handler-body shared helper aliases ──────────────────────────────────────
-// redactDiagDetail is module-private in dispatch.ts; the registry re-imports it
-// under an exported alias so the (verbatim) handler bodies that log diagnostics
-// keep the same redaction behaviour.
-const redactDiagDetail = redactDiagDetailForRegistry;
+/** Tools a saved skill may not contain, so a replay cannot nest or fan out.
+ *  Keep in step with FORBIDDEN_STEP_TOOLS in src-tauri/src/workflow_skills.rs. */
+const SKILL_RECURSION_TOOLS = new Set([
+  "workflow_invoke_skill",
+  "workflow_save_skill",
+  "workflow_delete_skill",
+  "spawn_subagent",
+  "await_subagents",
+]);
+
+/**
+ * Why a saved step may not run, or null when it may. Replay has nobody to
+ * confirm a step, so anything that needs approval is refused, and the rest
+ * must be something the run could call directly.
+ */
+function refuseSkillStep(
+  tool: string,
+  permissions: ToolPermissions = DEFAULT_PERMISSIONS,
+): { kind: string; message: string } | null {
+  if (SKILL_RECURSION_TOOLS.has(tool)) {
+    return {
+      kind: "forbidden_step_tool",
+      message: `"${tool}" cannot be part of a saved skill`,
+    };
+  }
+  if (DANGEROUS_TOOLS.has(tool) || isMcpToolName(tool)) {
+    return {
+      kind: "forbidden_step_tool",
+      message: `"${tool}" requires explicit confirmation and cannot run inside a replayed skill`,
+    };
+  }
+  const permitted = checkToolPermission(permissions, tool);
+  return permitted.ok ? null : permitted;
+}
 
 /**
  * TOOL_REGISTRY — authored in the EXACT order of the original `TOOLS` literal
@@ -194,6 +235,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_read_file",
@@ -239,6 +281,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_read_files",
@@ -284,6 +327,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_list_dir",
@@ -336,6 +380,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_search_files",
@@ -391,6 +436,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "local",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_multi_edit",
@@ -437,6 +484,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_git_status",
@@ -476,6 +524,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_git_diff",
@@ -513,6 +562,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_file_exists",
@@ -561,6 +611,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-command",
+    contentOrigin: "untrusted",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_run_shell",
@@ -649,6 +701,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-code",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_run_code",
@@ -707,6 +761,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -753,6 +808,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -813,6 +870,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "private",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -877,6 +935,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "none",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_write_file",
@@ -926,6 +986,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_write_files",
@@ -985,6 +1047,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "local",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_apply_patch",
@@ -1039,6 +1103,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -1101,6 +1166,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "local",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_edit_file",
@@ -1139,6 +1206,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_git_log",
@@ -1180,6 +1248,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_git_show",
@@ -1213,6 +1282,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_git_branches",
@@ -1250,6 +1320,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "local",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_git_commit",
@@ -1290,10 +1362,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_web_fetch",
-    approval: null,
+    approval: { rustCommand: "agent_web_fetch", payload: { url: "url" } },
     writeTool: false,
     irreversible: false,
     flow: {
@@ -1327,10 +1400,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_web_search",
-    approval: null,
+    approval: { rustCommand: "agent_web_search", payload: { text: "query" } },
     writeTool: false,
     irreversible: false,
     flow: {
@@ -1364,6 +1438,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_read_pdf",
@@ -1401,6 +1476,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "private",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_screenshot",
@@ -1431,11 +1508,13 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "read",
-    dangerous: false,
+    dangerous: true,
+    risk: "privileged",
+    contentOrigin: "private",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_clipboard_get",
-    approval: null,
+    approval: { rustCommand: "agent_clipboard_get", payload: {} },
     writeTool: false,
     irreversible: false,
     flow: {
@@ -1466,6 +1545,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_clipboard_set",
@@ -1503,6 +1584,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_open_app",
@@ -1539,6 +1622,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_show_notification",
@@ -1578,6 +1663,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-script",
+    contentOrigin: "untrusted",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_applescript_run",
@@ -1616,6 +1703,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "private",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_screenshot",
@@ -1651,6 +1740,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_click",
@@ -1689,6 +1780,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_move",
@@ -1724,6 +1817,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_drag",
@@ -1764,6 +1859,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_scroll",
@@ -1799,6 +1896,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_type",
@@ -1829,6 +1928,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_key",
@@ -1855,6 +1956,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_cursor_position",
@@ -1891,10 +1993,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-request",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_http_request",
-    approval: { rustCommand: "agent_http_request", payload: { url: "url" } },
+    approval: {
+      rustCommand: "agent_http_request",
+      payload: { url: "url", method: "method", headers: "headers", body: "body" },
+    },
     writeTool: true,
     irreversible: false,
     flow: {
@@ -1962,12 +2069,20 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-keyed-request",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_call_api",
     approval: {
       rustCommand: "agent_call_api",
-      payload: { url: "api|method|path" },
+      payload: {
+        url: "api|path",
+        method: "method",
+        headers: "headers",
+        query: "query",
+        body: "body",
+      },
     },
     writeTool: false,
     irreversible: false,
@@ -2017,6 +2132,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_find_definition",
@@ -2057,6 +2173,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_find_references",
@@ -2094,6 +2211,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "local",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_format_code",
@@ -2130,6 +2249,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-command",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "task_create",
@@ -2166,6 +2287,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "task_status",
@@ -2195,6 +2317,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "task_list",
@@ -2228,6 +2351,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "task_cancel",
@@ -2264,6 +2389,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_ask_user",
@@ -2316,6 +2442,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_watch_path",
@@ -2368,6 +2496,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_poll_watch",
@@ -2407,6 +2536,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_stop_watch",
@@ -2436,6 +2567,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_list_watches",
@@ -2475,6 +2607,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "untrusted",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_browser_navigate",
@@ -2510,6 +2644,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "untrusted",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_browser_click",
@@ -2549,6 +2685,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "privileged",
+    contentOrigin: "untrusted",
     dryRun: "preview",
     cacheableRead: false,
     rustCommand: "agent_browser_fill",
@@ -2581,6 +2719,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_browser_screenshot",
@@ -2618,6 +2758,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_browser_get_text",
@@ -2649,6 +2791,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_browser_close",
@@ -2695,6 +2839,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "private",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "rag_search",
@@ -2744,6 +2889,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -2778,6 +2925,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -2798,6 +2946,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -2829,6 +2978,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_move_path",
@@ -2876,6 +3027,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_copy_path",
@@ -2922,6 +3075,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "irreversible",
     dangerous: true,
+    risk: "destructive",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_delete_path",
@@ -2959,6 +3114,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "by-files",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_make_dir",
@@ -2999,6 +3156,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_hash_file",
@@ -3036,6 +3194,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "agent_diff_files",
@@ -3076,6 +3235,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_list_processes",
@@ -3117,6 +3277,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "irreversible",
     dangerous: true,
+    risk: "destructive",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_kill_process",
@@ -3159,6 +3321,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "irreversible",
     dangerous: true,
+    risk: "destructive",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_undo_last",
@@ -3192,6 +3356,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "local",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "agent_list_undo",
@@ -3297,6 +3462,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
+    risk: "normal",
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "workflow_save",
@@ -3388,6 +3555,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -3422,6 +3590,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -3452,6 +3621,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -3496,6 +3666,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: null,
@@ -3616,6 +3787,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "workflow_skill_save",
@@ -3629,7 +3801,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "workflow-only",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
         const { snapshot } = await import("../workflow/scratchpad");
         const snap = snapshot();
         if (!snap) {
@@ -3652,18 +3824,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             message: "steps must be an array",
           });
         }
-        // Client-side filter for tools that would invite recursion or escape
-        // the workflow-scoped intent. The Rust side enforces the same list at
-        // save time — this is a short-circuit so a friendly error lands
-        // without a round-trip. Keep in sync with FORBIDDEN_SKILL_TOOLS in
-        // src-tauri/src/workflow_skills.rs.
-        const FORBIDDEN_STEP_TOOLS = new Set([
-          "workflow_invoke_skill",
-          "workflow_save_skill",
-          "workflow_delete_skill",
-          "spawn_subagent",
-          "await_subagents",
-        ]);
+        // A step that could not be replayed is refused here already. The Rust
+        // side checks the recursion part of this again.
         for (let i = 0; i < stepsRaw.length; i++) {
           const step = stepsRaw[i] as { tool?: unknown };
           if (
@@ -3677,11 +3839,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
               message: `step ${i} is missing a string \`tool\` field`,
             });
           }
-          if (FORBIDDEN_STEP_TOOLS.has(step.tool)) {
+          const refused = refuseSkillStep(step.tool, options.permissions);
+          if (refused) {
             return JSON.stringify({
               ok: false,
-              kind: "forbidden_step_tool",
-              message: `step ${i} uses forbidden tool "${step.tool}"`,
+              kind: refused.kind,
+              message: `step ${i}: ${refused.message}`,
             });
           }
         }
@@ -3712,6 +3875,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "workflow_skill_list",
@@ -3755,6 +3919,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: false,
     rustCommand: "workflow_skill_get",
@@ -3804,7 +3969,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Workflow",
     schema: {
       description:
-        "Run a previously-saved skill. Each step is dispatched as a normal tool call honoring this card's allowlist + approval policy. Aborts on the first step that returns ok:false. Rate-limited to 10 invocations of the same skill per workflow run.",
+        "Run a previously-saved skill. Each step obeys the same tool limits as a direct call from this card, and steps that need approval (writes, shell, MCP) are refused. Aborts on the first step that returns ok:false. Rate-limited to 10 invocations of the same skill per workflow run.",
       parameters: {
         type: "object",
         properties: {
@@ -3820,6 +3985,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: null,
@@ -3901,8 +4067,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
 
         // Audit boundary markers — synthesised audit rows that bracket the
         // replay so a reviewer can see "skill X started here, finished
-        // here, ran N inner steps". The inner tool calls audit themselves
-        // normally via the runner.
+        // here, ran N inner steps". Each inner step adds its own row below.
         recordAuditSafe({
           toolName: "skill_invocation_start",
           args: { skill_name: skillName },
@@ -3932,36 +4097,26 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             stepResults.push({ step_index: i, ok: false, kind: "bad_step" });
             break;
           }
-          // SECURITY (skill-replay approval gate): this loop calls executeTool
-          // DIRECTLY, which means the runner's confirmation gate
-          // (DANGEROUS_TOOLS → requestConfirmation in runner.ts) is NOT applied
-          // to these inner steps. A replayed skill therefore must never auto-run
-          // a tool that would otherwise force a prompt — doing so is an
-          // unattended-execution bypass for run_shell / delete_path / http_request
-          // / MCP tools, etc. The save-time FORBIDDEN_STEP_TOOLS filter only
-          // blocks recursion/subagent escape and only at save time, so a row
-          // written before that list changed (or written directly to the DB)
-          // can still carry a dangerous step. Re-validate EVERY step here and
-          // fail closed. (Richer follow-up: thread the runner's real gate through
-          // ExecuteToolOptions so dangerous steps can prompt instead of refuse.)
-          const REPLAY_RECURSION_TOOLS = new Set([
-            "workflow_invoke_skill",
-            "workflow_save_skill",
-            "workflow_delete_skill",
-            "spawn_subagent",
-            "await_subagents",
-          ]);
-          if (
-            REPLAY_RECURSION_TOOLS.has(step.tool) ||
-            DANGEROUS_TOOLS.has(step.tool) ||
-            isMcpToolName(step.tool)
-          ) {
+          // Checked again at replay: the saved row may be older than the
+          // rules, or come from a card that had more tools.
+          const refused = refuseSkillStep(step.tool, options.permissions);
+          if (refused) {
             stepResults.push({
               step_index: i,
               tool: step.tool,
               ok: false,
-              kind: "forbidden_step_tool",
-              message: `skill step "${step.tool}" requires explicit confirmation and cannot run unattended inside a replayed skill`,
+              kind: refused.kind,
+              message: refused.message,
+            });
+            recordAuditSafe({
+              toolName: step.tool,
+              args: step.args,
+              resultBody: refused.message,
+              durationMs: 0,
+              approval: "denied",
+              outcome: "denied",
+              errorKind: refused.kind,
+              workflowRunId: options.workflowRunId ?? null,
             });
             break;
           }
@@ -3970,11 +4125,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             ...argsOverride,
           };
           let parsed: Record<string, unknown>;
+          let resultBody = "";
+          const stepStart = performance.now();
           try {
-            // Dispatch the (now confirmed-safe, non-dangerous) step through the
-            // same executeTool surface. Dangerous/recursive tools were already
-            // refused above — the runner's confirmation gate does NOT reach here.
+            // `options` carries the run's limits; executeTool applies them.
             const result = await executeTool(step.tool, mergedArgs, options);
+            resultBody = result;
             try {
               const decoded = JSON.parse(result);
               parsed =
@@ -3988,6 +4144,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             const message = e instanceof Error ? e.message : String(e);
             parsed = { ok: false, kind: "step_threw", message };
           }
+          recordAuditSafe({
+            toolName: step.tool,
+            args: mergedArgs,
+            resultBody: resultBody || String(parsed.message ?? ""),
+            durationMs: performance.now() - stepStart,
+            approval: "auto",
+            outcome: parsed.ok === false ? "error" : "ok",
+            errorKind:
+              parsed.ok === false ? String(parsed.kind ?? "tool_error") : null,
+            workflowRunId: options.workflowRunId ?? null,
+          });
           stepResults.push({ step_index: i, tool: step.tool, ...parsed });
           if (parsed && parsed.ok === false) break;
         }
@@ -4039,6 +4206,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: false,
+    contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "workflow_skill_delete",
@@ -4086,6 +4254,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "claude_skill_list",
@@ -4130,6 +4299,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "read",
     dangerous: false,
+    contentOrigin: "untrusted",
     dryRun: "run",
     cacheableRead: true,
     rustCommand: "claude_skill_get",

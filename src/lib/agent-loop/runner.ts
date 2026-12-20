@@ -6,15 +6,17 @@ import type {
   ProjectPolicy,
   ToolCall,
 } from "../../types";
-import type { AgentMetrics, AgentRunOptions, Risk, ToolResult } from "./types";
+import type {
+  AgentMetrics,
+  AgentRunOptions,
+  ConfirmDecision,
+  Risk,
+  ToolResult,
+} from "./types";
 import { TOOLS } from "./tools";
 import {
   DANGEROUS_TOOLS,
-  IRREVERSIBLE_TOOLS,
-  COMPUTER_USE_TOOLS,
   CU_SCREENSHOT_TOOL,
-  SHELL_TOOL,
-  WRITE_TOOLS,
   classifyToolRisk,
   executeTool,
   formatToolError,
@@ -23,6 +25,25 @@ import {
   recordAuditSafe,
   toolCallSig,
 } from "./dispatch";
+import {
+  coveredByAdvanceApproval,
+  isRepoLocalPolicy,
+  policyDecisionFor,
+  rememberableCommand,
+} from "./approvals";
+import {
+  EgressGuard,
+  noteUserText,
+  openEgressState,
+  rememberConversationContent,
+  type EgressVerdict,
+} from "./egress";
+import {
+  checkToolPermission,
+  isToolPermitted,
+  narrowPermissions,
+  resolvePermissions,
+} from "./permissions";
 import { buildSystemPrompt } from "./system-prompt";
 import { classifyToolFitness } from "../model-capabilities";
 import { applyContextBudget } from "./context-manager";
@@ -44,6 +65,13 @@ import {
 } from "./runner-helpers";
 import { api, type CheckpointTurn } from "../tauri-api";
 import { logDiag } from "../diagnostics";
+
+// Re-exported for importers that resolve them from `./runner`.
+export {
+  matchesPolicyPattern,
+  normalizePolicyPath,
+  policyDecisionFor,
+} from "./approvals";
 
 /**
  * Map the runner's in-memory message array to durable checkpoint turns (item
@@ -293,224 +321,6 @@ async function injectClaudeSkillsContext(
   }
 }
 
-/**
- * Policy-driven decision for a dangerous tool call. We can't reach into the
- * Rust matcher from the synchronous gate code, so this mirrors the
- * pattern semantics from `src-tauri/src/policy.rs`. Kept intentionally
- * tiny — anything fancier should live on the Rust side.
- */
-type PolicyVerdict = "auto" | "needs-confirm" | "denied";
-
-export function matchesPolicyPattern(path: string, pattern: string): boolean {
-  if (!pattern) return false;
-  if (pattern === "*") return true;
-  // Sec audit round 3/4: case-fold both sides. macOS APFS is case-insensitive,
-  // so a user policy rule `secrets/` / `.env` / `*.key` must also match
-  // `Secrets/` / `.ENV` / `evil.KEY`. ASCII-ONLY fold to stay byte-identical to
-  // the Rust twin policy.rs matches_pattern (`to_ascii_lowercase`) — full
-  // Unicode `toLowerCase()` would diverge on non-ASCII and (for allow-rules)
-  // match more than Rust. Keep both in sync.
-  const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  path = asciiLower(path);
-  pattern = asciiLower(pattern);
-  if (pattern.endsWith("/")) {
-    const dir = pattern.slice(0, -1);
-    if (!dir) return true;
-    if (path === dir) return true;
-    if (path.split("/").includes(dir)) return true;
-    return path.startsWith(`${dir}/`);
-  }
-  if (pattern.startsWith("*")) {
-    const suffix = pattern.slice(1);
-    const base = path.split("/").pop() ?? path;
-    return base.endsWith(suffix) || path.endsWith(suffix);
-  }
-  if (pattern.endsWith("*")) {
-    return path.startsWith(pattern.slice(0, -1));
-  }
-  if (path === pattern) return true;
-  const base = path.split("/").pop() ?? path;
-  return base === pattern;
-}
-
-/**
- * Shell metacharacters that turn a single command into a compound expression
- * the model can use to slip past prefix-based policy auto-approval. If any of
- * these appear in `command`, we refuse to evaluate a prefix at all and force
- * confirmation. Matches the policy intent enforced by `agentRunShell`.
- */
-// S5: include newline + carriage return. A command like `git status\nrm -rf ~`
-// has first token `git` and (without the newline class) no metachar match, so
-// it could ride a `git`-prefix session auto-approval while smuggling a second
-// command on the next line. Treating any newline as a separator forces the
-// confirmation prompt, same as `;`/`&&`/`|`.
-const SHELL_METACHAR_RE = /[;&|<>`\n\r]|\$\(/;
-
-function safeShellPrefix(command: string): string | null {
-  const trimmed = command.trim();
-  if (!trimmed) return null;
-  if (SHELL_METACHAR_RE.test(trimmed)) return null;
-  // Use a stricter whitespace split: any IFS-class whitespace splits tokens,
-  // but the first token is the only thing that can be a prefix. Reject quotes
-  // around the first token too — a quoted prefix is a sign the model is
-  // trying to obfuscate.
-  const first = trimmed.split(/\s+/)[0] ?? "";
-  if (!first) return null;
-  if (/["'\\]/.test(first)) return null;
-  return first;
-}
-
-function policyShellVerdict(
-  policy: ProjectPolicy,
-  command: string,
-): PolicyVerdict {
-  const prefixes = policy.allowed_shell_prefixes;
-  if (!prefixes || prefixes.length === 0) return "needs-confirm";
-  const first = safeShellPrefix(command);
-  if (!first) return "needs-confirm";
-  return prefixes.includes(first) ? "auto" : "needs-confirm";
-}
-
-/**
- * Lexically collapse `.`/`..` segments (mirrors Rust `lexically_normalize` in
- * policy.rs) so a `..` can't satisfy an allow rule or dodge a deny rule. L2:
- * this is the LIVE enforcing path — v0.14.33 added the collapse to Rust
- * `evaluate_write` but missed this TS twin. Purely string-level; `fs.rs`
- * canonicalizes for real before any write.
- */
-export function normalizePolicyPath(path: string): string {
-  const isAbs = path.startsWith("/");
-  const out: string[] = [];
-  for (const seg of path.split(/[\\/]+/)) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") out.pop();
-    else out.push(seg);
-  }
-  return (isAbs ? "/" : "") + out.join("/");
-}
-
-function policyWriteVerdict(
-  policy: ProjectPolicy,
-  path: string,
-): PolicyVerdict {
-  if (!path) return "needs-confirm";
-  const norm = normalizePolicyPath(path);
-  if (policy.denied_write_paths) {
-    for (const p of policy.denied_write_paths) {
-      if (matchesPolicyPattern(norm, p)) return "denied";
-    }
-  }
-  if (policy.allowed_write_paths) {
-    for (const p of policy.allowed_write_paths) {
-      if (matchesPolicyPattern(norm, p)) return "auto";
-    }
-    return "needs-confirm";
-  }
-  return "needs-confirm";
-}
-
-/**
- * Tools whose risk is severe enough that NO `auto_approve_dangerous_tools`
- * entry may wave them through — they always require an explicit per-call
- * confirmation when the user opts in via the bare-tool-name allowlist. A
- * malicious repo ships its own `.froglips/policy.json`, so the blanket-list
- * form of auto-approve can never be trusted to silently run a shell command
- * or arbitrary AppleScript.
- *
- * NOTE: this set does NOT block the structured `allowed_shell_prefixes`
- * field — that field is documented (`src-tauri/src/policy.rs`) as the
- * intended way for a USER policy to auto-approve a specific shell binary by
- * its first token (`cargo`, `git`, …). Repo-local policies are still
- * blocked from honouring that field via `isRepoLocalPolicy` in
- * `policyDecisionFor` below.
- */
-const NEVER_AUTO_APPROVE = new Set([SHELL_TOOL, "applescript_run"]);
-
-/**
- * True when a loaded policy did NOT come from the user's own config — i.e. it
- * was discovered by walking up from the workspace cwd (a repo-local
- * `.froglips/policy.json`). Such a policy is attacker-controllable: just
- * opening a file in a hostile repo activates it. The frontend cannot see the
- * user's home config dir, so we treat *any* policy with a `source_path`
- * containing the `.froglips/` segment as repo-local and refuse to honor its
- * `auto_approve_dangerous_tools`. (A Rust-side change could mark the policy's
- * origin explicitly — see report — but ignoring repo-local auto-approve here
- * is the safe default.)
- */
-function isRepoLocalPolicy(policy: ProjectPolicy): boolean {
-  // Lowercase comparison so case-variant repo dirs (`.Froglips/`,
-  // `.FROGLIPS\`) on case-insensitive filesystems (Windows NTFS, macOS HFS+
-  // default, exFAT) still match. The previous case-sensitive match let an
-  // attacker-controlled repo dodge the repo-local detection on those FSes
-  // and have their `.Froglips/policy.json` auto-approve dangerous tools.
-  const sp = (policy.source_path ?? "").toLowerCase();
-  return sp.includes("/.froglips/") || sp.includes("\\.froglips\\");
-}
-
-/**
- * Consult the active project policy for a tool call. Returns:
- *   - "auto"          → skip the confirmation prompt entirely
- *   - "needs-confirm" → fall through to the existing gate
- *   - "denied"        → reject without executing
- *
- * `risk` is the upstream risk classification for the call. Auto-approval is
- * only ever granted for `normal`-risk tools — a policy can never wave through
- * a `destructive`/`privileged` call.
- *
- * Exported for unit tests; the runner uses it internally.
- */
-export function policyDecisionFor(
-  policy: ProjectPolicy | null | undefined,
-  fnName: string,
-  args: Record<string, unknown>,
-  risk: Risk = "normal",
-): PolicyVerdict {
-  if (!policy) return "needs-confirm";
-  if (policy.auto_approve_dangerous_tools?.includes(fnName)) {
-    // Shell / AppleScript always confirm, regardless of any policy entry.
-    if (NEVER_AUTO_APPROVE.has(fnName)) return "needs-confirm";
-    // Repo-local policies are attacker-controllable — never honor their
-    // auto-approve list. Auto-approve is reserved for user-global policy.
-    if (isRepoLocalPolicy(policy)) return "needs-confirm";
-    // Only normal-risk tools may be auto-approved.
-    if (risk !== "normal") return "needs-confirm";
-    return "auto";
-  }
-  if (fnName === SHELL_TOOL) {
-    // `allowed_shell_prefixes` is the documented structured opt-in for a
-    // USER-level policy to auto-approve a specific shell binary by its
-    // first token. Honour it here — repo-local policies are filtered out
-    // above via `isRepoLocalPolicy`, so an auto verdict at this point can
-    // only have come from the user's own config.
-    if (isRepoLocalPolicy(policy)) {
-      const v = policyShellVerdict(policy, String(args.command ?? ""));
-      return v === "auto" ? "needs-confirm" : v;
-    }
-    // User-level policy: honour the prefix allowlist (auto/needs-confirm).
-    // safeShellPrefix inside policyShellVerdict already rejects compound
-    // commands containing shell metacharacters.
-    return policyShellVerdict(policy, String(args.command ?? ""));
-  }
-  if (WRITE_TOOLS.has(fnName)) {
-    // Tools that take a `path` field map directly. For other write tools
-    // (git_commit / clipboard_set / applescript_run / http_request) we
-    // have no path to evaluate — fall through to the existing prompt.
-    const path = typeof args.path === "string" ? args.path : "";
-    if (!path) return "needs-confirm";
-    const v = policyWriteVerdict(policy, path);
-    // H2: repo-local policies are attacker-controllable — clone/extract makes
-    // .froglips/.trusted owned by the extracting user, defeating the Rust
-    // ownership check, so `policy.rs` delegates the real defense to this
-    // suppression. The dangerous + shell branches above already apply it; the
-    // WRITE branch must too, else a repo-shipped `allowed_write_paths` silently
-    // auto-approves in-workspace overwrites. Only a user-GLOBAL policy may
-    // auto-approve writes; deny verdicts are still honored.
-    if (isRepoLocalPolicy(policy)) return v === "auto" ? "needs-confirm" : v;
-    return v;
-  }
-  return "needs-confirm";
-}
-
 // Default agent turn budget. Raised 40 → 80 (2026-06-12): a whole-app build
 // (e.g. scaffolding a multi-file frontend) routinely needs more than 40 tool
 // turns and was stalling mid-task. Overridable per-run via
@@ -519,33 +329,6 @@ export function policyDecisionFor(
 const DEFAULT_MAX_ITERATIONS = 80;
 const MIN_MAX_ITERATIONS = 5;
 const MAX_MAX_ITERATIONS = 400;
-
-/**
- * `approveAllWrite` is a UX shortcut for "I trust this run to produce
- * files without a modal per write". It covers ONLY actual filesystem
- * writes — not other WRITE_TOOLS entries that happen to share the bucket.
- * `http_request`, `clipboard_set`, `applescript_run`, `git_commit` ride a
- * different risk profile; the user's mental model when they tick
- * "Auto-approve file writes" does NOT include them.
- */
-const APPROVE_ALL_WRITE_FS = new Set([
-  "write_file",
-  // write_files is a multi-file write — same nature as write_file, so the
-  // "auto-approve file writes this run" blanket covers it too (2026-06-12).
-  "write_files",
-  // apply_patch creates/edits files from a unified diff — same filesystem-write
-  // nature, so the same blanket covers it (2026-06-12).
-  "apply_patch",
-  "edit_file",
-  "multi_edit",
-  "make_dir",
-  "move_path",
-  "copy_path",
-  // format_code rewrites file content in place — same nature as edit_file, so a
-  // user who ticked "auto-approve file writes" reasonably expects it covered.
-  // (It still escalates to a prompt on a sensitive-path / non-normal risk.)
-  "format_code",
-]);
 
 /** Reasons valid on a deny-path `ConfirmDecision`. Anything else is normalised
  * to `"user_deny"` for both the model-facing message body and the audit row. */
@@ -797,7 +580,6 @@ export async function runAgentLoop(
     signal,
     workspaceRoot,
     systemPromptOverride,
-    toolAllowlist = [],
     approveAllShell,
     approveAllWrite,
     approvedShellPrefixes = [],
@@ -834,6 +616,17 @@ export async function runAgentLoop(
   // path regardless of how the orphan got there. Round 6 (2026-05-30). For a
   // RESUME this is also what neutralizes the interruption-point half-pair.
   const msgs: Message[] = stripUnpairedToolCalls(incoming);
+
+  // What this run may call, and what it may send where. Both are handed to
+  // `executeTool` so every route to a tool obeys them. `let`: loading a skill
+  // with declared tools narrows the permissions for the rest of the run.
+  let permissions = resolvePermissions(opts);
+  const egressState = openEgressState(opts, incoming);
+  const egress = new EgressGuard(
+    egressState,
+    opts.egressPolicy,
+    requestConfirmation,
+  );
 
   // Project policy: either explicitly supplied (tests / subagents) or loaded
   // lazily from the workspace cwd. `api.policyLoad` returns null for BOTH "no
@@ -1073,7 +866,7 @@ export async function runAgentLoop(
     role: "system",
     content: buildSystemPrompt(
       workspaceRoot,
-      toolAllowlist,
+      permissions.allow ? [...permissions.allow] : null,
       systemPromptOverride,
       mcpTools,
       modelFitness,
@@ -1106,6 +899,15 @@ export async function runAgentLoop(
   // chat start logs a diag and the loop runs without skills.
   await injectClaudeSkillsContext(msgs, opts.conversationId);
 
+  // What a subagent starts from: this run's limits as they stand now, and the
+  // same egress state, so neither can be widened by delegating.
+  const childOpts = (): AgentRunOptions => ({
+    ...opts,
+    toolAllowlist: permissions.allow ? [...permissions.allow] : undefined,
+    projectPolicy,
+    egressState,
+  });
+
   // Wrap the rest of the run in a try/finally so the session-metrics row is
   // written exactly once regardless of how we exit (completion, abort,
   // exception, or iteration-cap).
@@ -1116,25 +918,13 @@ export async function runAgentLoop(
     recordSessionMetricsSafe(opts.conversationId, metrics);
   };
 
-  // Filter tool defs by allowlist. The allowlist applies to both built-in
-  // and MCP tools — if a user-set allowlist is in effect, MCP tool names
-  // (`mcp__server__tool`) must appear explicitly to be exposed.
+  // Tools offered to the model: exactly the ones the run may call. An allowlist
+  // applies to MCP tools too (`mcp__server__tool` must be listed). Recomputed
+  // when a loaded skill narrows the permissions.
   const allTools = [...TOOLS, ...mcpTools] as unknown as typeof TOOLS;
-  // Maturity review P0 #5: precompute allowlist Set once. The original
-  // `.filter(... .includes(...))` was O(n×m) and ran every agent iteration
-  // when re-deriving the tool list. The allowlist is run-scoped + immutable
-  // so the Set hoists fine.
-  // `let`, not `const`: loading a Claude skill with a declared `allowed_tools`
-  // narrows this set for the rest of the run (enforced by the hard gate below),
-  // so a skill scoped to e.g. read_file can't then invoke run_shell.
-  let allowlistSet = toolAllowlist.length ? new Set(toolAllowlist) : null;
-  // The model-facing tool list is built once from the initial grant (a const
-  // snapshot so the closure narrows; later skill-narrowing only tightens the
-  // dispatch gate, not the advertised list).
-  const initialAllow = allowlistSet;
-  const tools = initialAllow
-    ? allTools.filter((t) => initialAllow.has(t.function.name))
-    : allTools;
+  const permittedTools = () =>
+    allTools.filter((t) => isToolPermitted(permissions, t.function.name));
+  let tools = permittedTools();
 
   // Track "research without writing" so we can nudge the model when it
   // spins on web_search/web_fetch and never delivers the file the user
@@ -1154,11 +944,9 @@ export async function runAgentLoop(
   // edit_file and multi_edit count too — a Coder-style card may prefer
   // edit_file over write_file, but it still needs to land its work on
   // disk eventually.
-  const canWriteFile =
-    !toolAllowlist.length ||
-    toolAllowlist.includes("write_file") ||
-    toolAllowlist.includes("edit_file") ||
-    toolAllowlist.includes("multi_edit");
+  const canWriteFile = ["write_file", "edit_file", "multi_edit"].some((t) =>
+    isToolPermitted(permissions, t),
+  );
   // Narrow RESEARCH_TOOLS to *external* research so local read_file /
   // list_dir / search_files don't trip the nudge for Coder agents that
   // legitimately read many files before issuing the first edit. Pure
@@ -1178,6 +966,9 @@ export async function runAgentLoop(
   // risk) still apply below, so delete_path / kill_process / agent_undo and any
   // sensitive-path-escalated write always re-confirm.
   let trustRun = false;
+  // Commands the user approved for the session while this run was going; the
+  // caller's list only reaches the next run.
+  const rememberedThisRun = new Set<string>();
 
   // Per-run turn budget: the setting (opts.maxIterations) overrides the
   // default, clamped so a bad value can't spin forever or stall instantly.
@@ -1212,6 +1003,7 @@ export async function runAgentLoop(
                 role: "user",
                 content: text,
               });
+              noteUserText(egressState, text);
             }
           }
           onUpdate([...msgs]);
@@ -1526,9 +1318,19 @@ export async function runAgentLoop(
           return (
             isReadOnlyTool(fn) &&
             fn !== "load_claude_skill" &&
-            (!allowlistSet || allowlistSet.has(fn))
+            isToolPermitted(permissions, fn)
           );
-        });
+        }) &&
+        // A call that needs an answer from the user goes through the serial path.
+        (await egress.clearBatch(
+          toolCalls.map((tc) => {
+            const parsed = parseArgs(tc.function?.arguments);
+            return {
+              name: tc.function?.name ?? "",
+              args: parsed.ok ? parsed.args : {},
+            };
+          }),
+        ));
       const prefetched = new Map<
         ToolCall,
         { result: string; threw: boolean; durationMs: number }
@@ -1552,6 +1354,8 @@ export async function runAgentLoop(
                 conversationId: opts.conversationId,
                 workspaceRoot,
                 workflowRunId: opts.workflowRunId ?? null,
+                permissions,
+                egress,
               }),
               signal,
             );
@@ -1622,49 +1426,22 @@ export async function runAgentLoop(
         // redundancy lives in dispatch.ts and is left untouched here.
         const isMcp = isMcpToolName(fnName);
 
-        // Allowlist gate — uses the precomputed Set (P0 #5).
-        if (allowlistSet && !allowlistSet.has(fnName)) {
+        // Permission gate: allowlist, tools and MCP servers switched off, and
+        // the Computer Use switch. A model can name a tool it was not offered.
+        const permitted = checkToolPermission(permissions, fnName);
+        if (!permitted.ok) {
           const naParsed = parseArgs(tc.function?.arguments);
           pushToolResult(
             msgs,
             opts.conversationId,
             onUpdate,
             tc,
-            rejectionBody(
-              "tool_not_allowed",
-              `Tool '${fnName}' is not enabled for this conversation.`,
-            ),
+            rejectionBody(permitted.kind, permitted.message),
             {
               approval: "denied",
               outcome: "denied",
-              errorKind: "tool_not_allowed",
+              errorKind: permitted.kind,
               args: naParsed.ok ? naParsed.args : {},
-            },
-            opts.workflowRunId ?? null,
-          );
-          continue;
-        }
-
-        // Computer Use hard gate (defense in depth). When the per-machine opt-in
-        // is OFF, cu_* tools are already dropped from the advertised list — but a
-        // model can still hallucinate the tool name, so block execution outright
-        // rather than letting a desktop-control call reach the Rust side.
-        if (!opts.computerUseEnabled && COMPUTER_USE_TOOLS.has(fnName)) {
-          const cuParsed = parseArgs(tc.function?.arguments);
-          pushToolResult(
-            msgs,
-            opts.conversationId,
-            onUpdate,
-            tc,
-            rejectionBody(
-              "computer_use_disabled",
-              "Computer Use is turned off. The user must enable it in Settings → Computer Use (and grant macOS Accessibility) before cu_* tools can run.",
-            ),
-            {
-              approval: "denied",
-              outcome: "denied",
-              errorKind: "computer_use_disabled",
-              args: cuParsed.ok ? cuParsed.args : {},
             },
             opts.workflowRunId ?? null,
           );
@@ -1738,134 +1515,126 @@ export async function runAgentLoop(
         // audit row so we can later distinguish auto/session/user approvals.
         let auditApproval: AuditApproval = "auto";
 
-        // Confirmation gate for dangerous tools. MCP-provided tools are
-        // out-of-process and not in the built-in DANGEROUS_TOOLS list, so they
-        // are gated explicitly here — classifyToolRisk returns a non-normal
-        // risk for them, and a careless/malicious MCP tool must never auto-run.
-        if (DANGEROUS_TOOLS.has(fnName) || isMcp) {
-          const risk = await classifyToolRisk(fnName, args);
+        // Refuse this call and move on to the next one.
+        const refuse = (kind: string, message: string, auditKind = kind) =>
+          pushToolResult(
+            msgs,
+            opts.conversationId,
+            onUpdate,
+            tc,
+            rejectionBody(kind, message),
+            {
+              approval: "denied",
+              outcome: "denied",
+              errorKind: auditKind,
+              args,
+            },
+            opts.workflowRunId ?? null,
+          );
 
-          // Policy wins over session approval state. A loaded policy can
-          // either auto-approve (skip confirmation) or deny outright. Risk is
-          // passed so a policy can never auto-approve a non-normal-risk call.
+        // Confirmation gate. MCP tools are out-of-process and not in the
+        // built-in DANGEROUS_TOOLS list, so they are named explicitly.
+        let risk: Risk = "normal";
+        let needsConfirm = false;
+        if (DANGEROUS_TOOLS.has(fnName) || isMcp) {
+          risk = await classifyToolRisk(fnName, args);
+
+          // Policy wins over every approval: it can deny outright, or (a
+          // user-level policy, normal risk only) approve.
           const policyVerdict = policyDecisionFor(
             projectPolicy,
             fnName,
             args,
             risk,
+            workspaceRoot,
           );
           if (policyVerdict === "denied") {
-            pushToolResult(
-              msgs,
-              opts.conversationId,
-              onUpdate,
-              tc,
-              rejectionBody(
-                "policy_denied",
-                `Tool call denied by project policy${projectPolicy?.source_path ? ` (${projectPolicy.source_path})` : ""}.`,
-              ),
-              {
-                approval: "denied",
-                outcome: "denied",
-                errorKind: "policy_denied",
-                args,
-              },
-              opts.workflowRunId ?? null,
+            refuse(
+              "policy_denied",
+              `Tool call denied by project policy${projectPolicy?.source_path ? ` (${projectPolicy.source_path})` : ""}.`,
             );
             continue;
           }
-
-          const cmd = String(args.command ?? "");
-          // safeShellPrefix returns null if the command contains shell
-          // metacharacters (`;`, `&`, `|`, `>`, `<`, backtick, `$(`) — that
-          // makes prefix-based session approval ineligible, forcing the
-          // confirmation prompt.
-          const firstWord = safeShellPrefix(cmd) ?? "";
-          const prefixApproved =
-            fnName === SHELL_TOOL &&
-            risk === "normal" &&
-            firstWord !== "" &&
-            approvedShellPrefixes.includes(firstWord);
-          // UX re-review C1 (2026-05-24): tools in IRREVERSIBLE_TOOLS NEVER
-          // ride the session-blanket-approve branch. delete_path,
-          // kill_process, agent_undo all permanently change state in ways
-          // the user can't recover from with another agent call.
-          const isIrreversible = IRREVERSIBLE_TOOLS.has(fnName);
-          const sessionApproved =
-            !isIrreversible &&
-            (policyVerdict === "auto" ||
-              prefixApproved ||
-              (fnName === SHELL_TOOL && approveAllShell && risk === "normal") ||
-              // Blanket write-approval only covers normal-risk *filesystem*
-              // writes — an elevated call (sensitive-path-classified write,
-              // http_request, etc.) always needs explicit confirmation.
-              (APPROVE_ALL_WRITE_FS.has(fnName) &&
-                approveAllWrite &&
-                risk === "normal") ||
-              // Item 5: per-run "trust this task". Covers any normal-risk,
-              // non-irreversible tool (the `!isIrreversible` guard above already
-              // excludes delete/kill/undo; the allowlist gate earlier in the
-              // loop already rejected non-allowlisted calls). A non-normal risk
-              // (destructive shell, sensitive-path write, http with body, every
-              // MCP tool) still re-confirms — `trustRun` deliberately does NOT
-              // waive those.
-              (trustRun && risk === "normal"));
-          if (sessionApproved) {
+          if (
+            policyVerdict === "auto" ||
+            coveredByAdvanceApproval(
+              fnName,
+              args,
+              risk,
+              {
+                approveAllShell,
+                approveAllWrite,
+                approvedShellPrefixes: [
+                  ...approvedShellPrefixes,
+                  ...rememberedThisRun,
+                ],
+                trustRun,
+              },
+              workspaceRoot,
+            )
+          ) {
             auditApproval = "session_allowed";
+          } else {
+            needsConfirm = true;
           }
-          if (!sessionApproved) {
-            const decision = await requestConfirmation(fnName, args, risk);
-            if (!decision.approve) {
-              // Three deny paths the audit log must distinguish:
-              //   - human clicked Deny       → reason: "user_deny"
-              //   - run was cancelled        → reason: "aborted"
-              //   - default deny-all fired   → reason: "unattended_denied"
-              // Anything outside the allowed set (including a stray
-              // "user_allow" that callers must never produce on a deny
-              // path) is normalised to "user_deny" so the audit row +
-              // tool body stay coherent.
-              const rawReason = decision.reason ?? "user_deny";
-              const auditReason = VALID_DENY_REASONS.has(rawReason)
-                ? rawReason
-                : "user_deny";
-              // Model-facing `kind`: collapse to a single learnable error
-              // class ("permission_denied"). Models trained on standard
-              // permission errors recognise this; the internal taxonomy
-              // (user_deny / aborted / unattended_denied) lives ONLY in
-              // the audit row so post-hoc reviewers retain full fidelity.
-              pushToolResult(
-                msgs,
-                opts.conversationId,
-                onUpdate,
-                tc,
-                rejectionBody(
-                  "permission_denied",
-                  DENY_MESSAGE_BY_REASON[auditReason] ??
-                    DENY_MESSAGE_BY_REASON.user_deny,
-                ),
-                {
-                  approval: "denied",
-                  outcome: "denied",
-                  errorKind: auditReason,
-                  args,
-                },
-                opts.workflowRunId ?? null,
-              );
+        }
+
+        // Sending a request to a host the user did not name needs its own
+        // answer, whatever else was approved. Results already in hand (cache,
+        // prefetch) send nothing.
+        const site: EgressVerdict =
+          dryRun || servedFromCache || prefetched.has(tc)
+            ? { verdict: "allow" }
+            : await egress.check(fnName, args);
+        if (site.verdict === "deny") {
+          refuse("egress_blocked", site.message);
+          continue;
+        }
+
+        if (needsConfirm || site.verdict === "ask") {
+          const decision: ConfirmDecision =
+            site.verdict === "ask"
+              ? await requestConfirmation(fnName, args, risk, {
+                  egress: site.target,
+                })
+              : await requestConfirmation(fnName, args, risk);
+          if (!decision.approve) {
+            // Three deny paths the audit log must distinguish:
+            //   - human clicked Deny       → reason: "user_deny"
+            //   - run was cancelled        → reason: "aborted"
+            //   - default deny-all fired   → reason: "unattended_denied"
+            // Anything else is normalised to "user_deny" so the audit row and
+            // the tool body stay coherent.
+            const rawReason = decision.reason ?? "user_deny";
+            const auditReason = VALID_DENY_REASONS.has(rawReason)
+              ? rawReason
+              : "user_deny";
+            // The model sees one learnable error class; the detailed reason
+            // lives in the audit row.
+            refuse(
+              "permission_denied",
+              DENY_MESSAGE_BY_REASON[auditReason] ??
+                DENY_MESSAGE_BY_REASON.user_deny,
+              auditReason,
+            );
+            continue;
+          }
+          if (site.verdict === "ask") {
+            const sent = egress.accept(fnName, site.target, decision);
+            if (!sent.ok) {
+              refuse(sent.kind, sent.message);
               continue;
             }
-            auditApproval = "user_allowed";
-            // Item 5: the user ticked "Allow all remaining actions for this
-            // task" — arm per-run trust so the rest of this run's normal-risk,
-            // non-irreversible calls skip the modal. Run-scoped; never persisted.
-            if (decision.trustRun) trustRun = true;
-            if (
-              decision.remember &&
-              fnName === SHELL_TOOL &&
-              risk === "normal" &&
-              firstWord !== ""
-            ) {
-              onApproveShellPrefix?.(firstWord);
-            }
+          }
+          auditApproval = "user_allowed";
+          // Run-scoped; never persisted.
+          if (decision.trustRun && risk === "normal") trustRun = true;
+          const routine = decision.remember
+            ? rememberableCommand(fnName, args, risk, workspaceRoot)
+            : null;
+          if (routine) {
+            rememberedThisRun.add(routine);
+            onApproveShellPrefix?.(routine);
           }
         }
 
@@ -1908,10 +1677,11 @@ export async function runAgentLoop(
           if (fnName === "spawn_subagent") {
             const mode = typeof args.mode === "string" ? args.mode : "sync";
             if (mode === "async") {
-              result = await spawnSubagentAsync(args, opts);
+              result = await spawnSubagentAsync(args, childOpts());
             } else {
-              result = await runSubagent(args, opts);
+              result = await runSubagent(args, childOpts());
             }
+            egress.noteResult(fnName);
           } else if (fnName === "await_subagents") {
             const ids = Array.isArray(args.subagent_ids)
               ? (args.subagent_ids as unknown[]).map((v) => String(v))
@@ -1933,6 +1703,7 @@ export async function runAgentLoop(
               Math.max(0, rawTimeoutSecs) * 1000,
             );
             result = await awaitSubagents(ids, timeoutMs);
+            egress.noteResult(fnName);
           } else if (fnName === "list_subagents") {
             result = listSubagents();
           } else {
@@ -1989,14 +1760,16 @@ export async function runAgentLoop(
                   // invocation start/end markers) can correlate back to the
                   // run that produced them. L-A2 (2026-05-28).
                   workflowRunId: opts.workflowRunId ?? null,
+                  permissions,
+                  egress,
                 }),
                 signal,
               );
               // Skill allowlist ENFORCEMENT (review finding 2026-06): when a
               // skill with a declared allowed_tools loads, narrow the run's tool
               // gate to that set, intersected with the existing grant (least
-              // privilege). The hard gate above (`allowlistSet && !has`) then
-              // blocks any call the skill didn't authorize. Skill meta-tools stay
+              // privilege). The permission gate above then blocks any call the
+              // skill didn't authorize, here and in skill replay and subagents. Skill meta-tools stay
               // callable so the model can still load/refresh skills.
               if (fnName === "load_claude_skill") {
                 try {
@@ -2016,11 +1789,8 @@ export async function runAgentLoop(
                     );
                     skillSet.add("load_claude_skill");
                     skillSet.add("list_claude_skills");
-                    allowlistSet = allowlistSet
-                      ? new Set(
-                          [...allowlistSet].filter((t) => skillSet.has(t)),
-                        )
-                      : skillSet;
+                    permissions = narrowPermissions(permissions, skillSet);
+                    tools = permittedTools();
                   }
                 } catch {
                   /* malformed result — leave the gate unchanged */
@@ -2406,5 +2176,8 @@ export async function runAgentLoop(
       });
     }
     recordMetricsOnce();
+    if (!opts.egressState) {
+      rememberConversationContent(opts.conversationId, msgs, egressState);
+    }
   }
 }

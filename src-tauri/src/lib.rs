@@ -780,7 +780,6 @@ pub fn run() {
             commands::mcp::mcp_delete_remote_token,
             commands::mcp::mcp_registry_search,
             commands::agent::policy_load,
-            commands::agent::policy_evaluate_shell,
             commands::agent::policy_evaluate_write,
             commands::agent::agent_audit_record,
             commands::agent::agent_audit_list,

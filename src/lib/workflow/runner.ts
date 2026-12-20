@@ -14,6 +14,8 @@ import {
   getEntry as scratchpadGet,
 } from "./scratchpad";
 import { beginSkillRun, endSkillRun } from "./skill-invocations";
+import { allowlistFromSelection } from "../agent-loop/allowlist";
+import { openEgressState } from "../agent-loop/egress";
 
 /**
  * Per-card outcome.
@@ -368,9 +370,11 @@ function buildCardOptions(
   // Card-level `tools` win when non-empty; otherwise fall back to the preset's
   // allowlist (which itself may be empty = all tools). With the preset-existence
   // check above, the fallback is now safe: an empty allowlist on a *known*
-  // preset is explicitly that preset's intent.
-  const toolAllowlist =
-    card.tools.length > 0 ? card.tools : (preset?.allowedTools ?? []);
+  // preset is explicitly that preset's intent. "All tools" is passed to the
+  // agent loop as undefined; an empty list there means none.
+  const toolAllowlist = allowlistFromSelection(
+    card.tools.length > 0 ? card.tools : (preset?.allowedTools ?? []),
+  );
 
   const messages: Message[] = [];
   // NOTE: `opts.userProfile` is intentionally NOT injected here. The "About
@@ -470,6 +474,10 @@ function buildCardOptions(
     requestConfirmation,
     signal,
     workflowRunId: opts.workflowRunId ?? null,
+    // One record per card of what it has read and which sites the card's own
+    // prompt names; the card's helper runs share it, so text a model wrote
+    // for them never counts as named by the user.
+    egressState: openEgressState({ conversationId: 0 }, messages),
   };
 }
 

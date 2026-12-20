@@ -1,15 +1,21 @@
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import type { AuditApproval, AuditOutcome, ToolCall } from "../../types";
-import type { Risk } from "./types";
 import { dispatchMcpTool, isMcpToolName } from "./mcp-tools";
 import { looksLikeSecret } from "../memory-client";
 import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
-import securityManifest from "../../../src-tauri/security-manifest.json";
+import type { EgressGuard } from "./egress";
+import {
+  DEFAULT_PERMISSIONS,
+  checkToolPermission,
+  type ToolPermissions,
+} from "./permissions";
+import { toolTargets } from "./tool-targets";
 
-// Re-exported for tests that import it from `./dispatch`.
+// Re-exported for importers that resolve them from `./dispatch`.
+export { classifyToolRisk } from "./risk";
 export { dryRunValidateUrl } from "./url-safety";
 // `safeCalculate` (the `calculate` tool's shunting-yard evaluator) now lives in
 // its own module; re-export so existing importers (`tool-registry.ts`, tests)
@@ -103,6 +109,28 @@ export function summarizeToolCall(
 ): string {
   const str = (k: string): string =>
     typeof args[k] === "string" ? (args[k] as string) : "";
+  const point = (x: string, y: string): string =>
+    `${Number(args[x] ?? 0)}, ${Number(args[y] ?? 0)}`;
+  // Every file a multi-file call touches, however many there are.
+  const files = (): string => {
+    const { writes, complete } = toolTargets(name, args);
+    return writes.length > 0
+      ? `${writes.length} file${writes.length === 1 ? "" : "s"}: ${writes.join(", ")}${complete ? "" : " (and some without a path)"}`
+      : "(files could not be determined)";
+  };
+  // What a request sends besides its address.
+  const sentBody = (): string => {
+    const body = args.body == null ? "" : String(args.body);
+    return body ? ` — sends body: ${clampSummary(body)}` : "";
+  };
+  const sentQuery = (): string => {
+    const q = args.query;
+    if (!q || typeof q !== "object") return "";
+    const pairs = Object.entries(q as Record<string, unknown>).map(
+      ([k, v]) => `${k}=${String(v)}`,
+    );
+    return pairs.length > 0 ? `?${clampSummary(pairs.join("&"))}` : "";
+  };
   switch (name) {
     case "run_shell":
       return `Run shell: ${clampSummary(str("command")) || "(empty command)"}`;
@@ -114,10 +142,8 @@ export function summarizeToolCall(
       return `Run AppleScript: ${clampSummary(str("script")) || "(empty)"}`;
     case "write_file":
       return `Write file: ${str("path") || "(no path)"}`;
-    case "write_files": {
-      const files = Array.isArray(args.files) ? args.files.length : 0;
-      return `Write ${files} file${files === 1 ? "" : "s"}`;
-    }
+    case "write_files":
+      return `Write ${files()}`;
     case "edit_file":
       return `Edit file: ${str("path") || "(no path)"}`;
     case "multi_edit": {
@@ -125,7 +151,7 @@ export function summarizeToolCall(
       return `Edit file: ${str("path") || "(no path)"} (${n} change${n === 1 ? "" : "s"})`;
     }
     case "apply_patch":
-      return "Apply patch (multi-file unified diff)";
+      return `Apply patch to ${files()}`;
     case "make_dir":
       return `Create directory: ${str("path") || "(no path)"}`;
     case "move_path":
@@ -147,15 +173,21 @@ export function summarizeToolCall(
     case "git_commit":
       return `Git commit: ${clampSummary(str("message")) || "(no message)"}`;
     case "http_request":
-      return `${str("method") || "GET"} ${clampSummary(str("url")) || "(no url)"}`;
+      return `${str("method").toUpperCase() || "GET"} ${clampSummary(str("url")) || "(no url)"}${sentBody()}`;
+    case "call_api":
+      return `Call API ${str("api") || "(no api)"} with its saved key: ${str("method").toUpperCase() || "GET"} ${clampSummary(str("path")) || "/"}${sentQuery()}${sentBody()}`;
     case "web_fetch":
       return `Fetch: ${clampSummary(str("url")) || "(no url)"}`;
+    case "web_search":
+      return `Search the web: ${clampSummary(str("query")) || "(no query)"}`;
     case "browser_navigate":
       return `Open in browser: ${clampSummary(str("url")) || "(no url)"}`;
     case "browser_click":
       return `Browser click: ${clampSummary(str("selector")) || "(no selector)"}`;
     case "browser_fill":
       return `Browser fill: ${clampSummary(str("selector")) || "(no selector)"}`;
+    case "clipboard_get":
+      return "Read the clipboard";
     case "clipboard_set":
       return "Set clipboard contents";
     case "open_app":
@@ -163,9 +195,29 @@ export function summarizeToolCall(
     case "show_notification":
       return `Show notification: ${clampSummary(str("title") || str("body"))}`;
     case "screenshot":
-      return "Take a screenshot";
+      return str("out_path")
+        ? `Take a screenshot and save it to ${str("out_path")}`
+        : "Take a screenshot";
+    case "cu_screenshot":
+      return "Take a screenshot of the desktop";
+    case "cu_click":
+      return `Click the desktop at ${point("x", "y")}`;
+    case "cu_move":
+      return `Move the pointer to ${point("x", "y")}`;
+    case "cu_drag":
+      return `Drag on the desktop from ${point("x1", "y1")} to ${point("x2", "y2")}`;
+    case "cu_scroll":
+      return "Scroll on the desktop";
+    case "cu_type":
+      return `Type into the front app: ${clampSummary(str("text"))}`;
+    case "cu_key":
+      return `Press keys in the front app: ${clampSummary(str("keys") || str("combo") || str("key"))}`;
+    case "remember":
+      return `Save to memory: ${clampSummary(str("content") || str("text"))}`;
+    case "spawn_subagent":
+      return `Start a subagent${str("preset") ? ` (${str("preset")})` : ""}: ${clampSummary(str("prompt") || str("task"))}`;
     case "task_create":
-      return `Create background task: ${clampSummary(str("prompt") || str("title"))}`;
+      return `Run in the background: ${clampSummary(str("command")) || "(empty command)"}`;
     case "task_cancel":
       return `Cancel background task: ${str("task_id") || "(no id)"}`;
     default: {
@@ -579,246 +631,6 @@ export function recordAuditSafe(input: AuditInput): void {
   }
 }
 
-/* ── Risk classifier hookups for dangerous tools ── */
-
-/**
- * Lowercased protected-path tokens from the SINGLE security manifest, used by
- * `isSensitive` to escalate the write-confirmation badge. UX-only (the Rust
- * path gates are authoritative), but sourcing the credential/home/system set
- * from the manifest means this badge can't fall behind the real gate. We keep
- * EVERY manifest entry — read- or write-flagged — since any of them landing a
- * write deserves the loud badge.
- *
- *   • homeTokens  — `$HOME`-relative subpaths, matched component-wise as
- *     `(^|/)<tok>(/|$)` against the normalized path.
- *   • absoluteTokens — literal absolute prefixes, matched with `startsWith`.
- */
-const MANIFEST_HOME_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.homeRelative.map((e) =>
-    e.path.toLowerCase(),
-  );
-const MANIFEST_ABSOLUTE_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.absolute.map(
-    (e) => `${e.path.toLowerCase()}/`,
-  );
-
-/** True when `lower` (already normalized + lowercased) falls under a manifest
- *  protected path. Component-anchored for home tokens so `~/.sshfoo` does not
- *  match `~/.ssh`; the `escapeRe` keeps regex metachars (`.`) literal. */
-function matchesManifestProtected(lower: string): boolean {
-  for (const tok of MANIFEST_ABSOLUTE_TOKENS) {
-    if (lower.startsWith(tok)) return true;
-  }
-  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  for (const tok of MANIFEST_HOME_TOKENS) {
-    if (new RegExp(`(^|/)${escapeRe(tok)}(/|$)`).test(lower)) return true;
-  }
-  return false;
-}
-
-export async function classifyToolRisk(
-  fnName: string,
-  args: Record<string, unknown>,
-): Promise<Risk> {
-  // MCP-provided tools are out-of-process and attacker-influenceable — a
-  // malicious or careless server could ship an `mcp__srv__delete_everything`
-  // tool. They bypass the built-in DANGEROUS_TOOLS list entirely, so classify
-  // every MCP tool as at least `destructive` to force the confirmation gate.
-  if (isMcpToolName(fnName)) {
-    return "destructive";
-  }
-  // UX re-review C1: tools in IRREVERSIBLE_TOOLS (delete_path, kill_process,
-  // agent_undo) are inherently destructive regardless of arguments. The
-  // session-blanket approval branch already excludes them, but bumping risk
-  // here also flips the confirmation modal's visual badge from `normal` to
-  // `destructive`, which matters for the user-facing UX.
-  if (IRREVERSIBLE_TOOLS.has(fnName)) {
-    // delete_path with recursive=true is one tier worse than a single-file
-    // delete: bound it to `destructive` so the modal shows the loud badge.
-    return "destructive";
-  }
-  // File-write / file-mutation tools default to `normal`, but if the target
-  // path falls inside a sensitive system / auto-launch / config location
-  // we escalate to `destructive` so the `approveAllWrite` blanket-approve
-  // CANNOT silently waive it. This complements the Rust-side path safety
-  // checks: even if the FS write would be allowed, the user still sees a
-  // loud-badge modal.
-  if (
-    fnName === "write_file" ||
-    fnName === "edit_file" ||
-    fnName === "multi_edit" ||
-    fnName === "move_path" ||
-    fnName === "copy_path" ||
-    fnName === "make_dir"
-  ) {
-    // Collect every plausible path argument. write_file/edit_file/
-    // multi_edit/make_dir use `path`. move_path/copy_path use `{from, to}`
-    // — both sides matter: the `to` is the place data lands (privilege
-    // escalation vector); the `from` is the source (sensitive read /
-    // exfiltration). Checking each prevents the model from sliding a
-    // copy_path into ~/Library/LaunchAgents/ past the approveAllWrite
-    // blanket-approve.
-    const candidates: string[] = [];
-    if (typeof args.path === "string") candidates.push(args.path);
-    if (typeof args.from === "string") candidates.push(args.from);
-    if (typeof args.to === "string") candidates.push(args.to);
-    // Lexically collapse `/segment/../` so a model can't sidestep the
-    // classifier with `/Users/me/../../etc/hosts` → `/etc/hosts`. Rust's
-    // canonicalize is the authoritative gate, but if it failed AFTER the
-    // user clicked through `approveAllWrite`, the UX promise of the
-    // toggle is broken. Keep risk-classification honest at the lexical
-    // layer too.
-    const normalizePath = (p: string): string => {
-      const parts = p.split("/");
-      const out: string[] = [];
-      for (const seg of parts) {
-        if (seg === "..") {
-          const top = out.length > 0 ? out[out.length - 1] : undefined;
-          if (top === undefined || top === "~") {
-            // Above the home fence or an empty buffer — preserve the `..`
-            // as a literal so a relative-path call (e.g. `../foo`) stays
-            // recognizable.
-            out.push(seg);
-          } else if (top === "") {
-            // Past-root `..` (`/foo/../../etc/...`). On a POSIX filesystem
-            // `/..` resolves to `/` itself; absorb the segment instead of
-            // pushing it. Without this, `/foo/../../etc/hosts` lexically
-            // becomes `/../etc/hosts` and the `startsWith("/etc/")` check
-            // misses, letting a sensitive write slip past the risk
-            // escalation. Rust's canonicalize would still block the actual
-            // write — this keeps `approveAllWrite`'s UX promise honest.
-            // Do nothing — `..` is absorbed against the root.
-          } else {
-            out.pop();
-          }
-        } else if (seg !== "." || out.length === 0) {
-          out.push(seg);
-        }
-      }
-      return out.join("/");
-    };
-    // Match each candidate path independently. Lexical only — the Rust
-    // write layer does the authoritative check. `startsWith` anchors to
-    // the path beginning so it isn't tricked by an arbitrary substring.
-    const isSensitive = (raw: string): boolean => {
-      const lower = normalizePath(raw).toLowerCase();
-      const base = lower.split("/").pop() ?? lower;
-      const cb = securityManifest.credentialBasenames;
-      return (
-        // Manifest-sourced credential / home / system protected paths — the
-        // SAME set the Rust path gate enforces, so this badge can't lag behind
-        // it. Covers ~/.ssh, ~/.aws, ~/.gnupg, gh/gcloud, browser profiles,
-        // Keychains, /etc, /System, LaunchAgents, Froglips' own store, etc.
-        matchesManifestProtected(lower) ||
-        // Credential-style basenames anywhere (`.env*`, `credentials[.json]`).
-        cb.prefixes.some((p) => base.startsWith(p)) ||
-        cb.exact.includes(base) ||
-        // ── UX-only extras with NO Rust gate (kept verbatim) ──
-        // System dirs not in the manifest's path list.
-        lower.startsWith("/usr/") ||
-        lower.startsWith("/bin/") ||
-        lower.startsWith("/sbin/") ||
-        lower.startsWith("/private/var/") ||
-        // macOS auto-launch / startup locations.
-        lower.includes("/library/startupitems/") ||
-        // Executable-bound extensions that the user might double-click.
-        // The `(\/|$)` boundary catches both the bundle root (`foo.app`)
-        // and writes INSIDE the bundle (`foo.app/Contents/Info.plist`)
-        // — modifying internals can break Gatekeeper, hijack the
-        // executable, or persist arbitrary code through an app launch.
-        /\.(command|terminal|workflow|tool|app)(\/|$)/.test(lower)
-      );
-    };
-    if (candidates.some(isSensitive)) {
-      return "destructive";
-    }
-  }
-  // CRITICAL: Fail CLOSED. If any classifier RPC throws, we MUST NOT return
-  // `"normal"` — a broken classifier combined with `approveAllShell` /
-  // `approveAllWrite` would otherwise let a dangerous call slide past
-  // confirmation. Returning `"destructive"` forces a fresh user prompt.
-  if (fnName === SHELL_TOOL) {
-    try {
-      return (await api.agentClassifyShell(String(args.command ?? ""))) as Risk;
-    } catch (err) {
-      logDiag({
-        level: "warn",
-        source: "agent-loop",
-        message:
-          "classifyToolRisk: shell classifier failed — failing closed to destructive",
-        detail: redactDiagDetail(err),
-      });
-      return "destructive";
-    }
-  } else if (fnName === "run_code") {
-    // Audit A24: run_code with language bash/sh/shell re-enters a full shell —
-    // identical RCE surface to run_shell — but used to skip the shell risk
-    // classifier, so a destructive `rm -rf /` snippet showed only the generic
-    // dangerous badge. Route shell-language code through the SAME classifier so
-    // the destructive/privileged badge fires identically. Other languages keep
-    // the default dangerous risk (already gated + sandboxed temp-file run).
-    const lang = String(args.language ?? "").toLowerCase();
-    if (lang === "bash" || lang === "sh" || lang === "shell") {
-      try {
-        return (await api.agentClassifyShell(String(args.code ?? ""))) as Risk;
-      } catch (err) {
-        logDiag({
-          level: "warn",
-          source: "agent-loop",
-          message:
-            "classifyToolRisk: run_code shell classifier failed — failing closed to destructive",
-          detail: redactDiagDetail(err),
-        });
-        return "destructive";
-      }
-    }
-  } else if (fnName === "applescript_run") {
-    try {
-      return (await api.agentClassifyApplescript(
-        String(args.script ?? ""),
-      )) as Risk;
-    } catch (err) {
-      logDiag({
-        level: "warn",
-        source: "agent-loop",
-        message:
-          "classifyToolRisk: applescript classifier failed — failing closed to destructive",
-        detail: redactDiagDetail(err),
-      });
-      return "destructive";
-    }
-  } else if (fnName === "http_request") {
-    // A request carrying a body can exfiltrate data regardless of method —
-    // elevate it so it always needs confirmation and is never swept up by a
-    // blanket write-approval (which only covers `normal`-risk writes).
-    const hasBody = args.body != null && String(args.body).length > 0;
-    if (hasBody) return "privileged";
-    try {
-      const headers =
-        args.headers && typeof args.headers === "object"
-          ? (args.headers as Record<string, unknown>)
-          : {};
-      const hasAuth = Object.keys(headers).some(
-        (k) => k.toLowerCase() === "authorization",
-      );
-      return (await api.agentClassifyHttp(
-        String(args.method ?? "GET"),
-        hasAuth,
-      )) as Risk;
-    } catch (err) {
-      logDiag({
-        level: "warn",
-        source: "agent-loop",
-        message:
-          "classifyToolRisk: http classifier failed — failing closed to destructive",
-        detail: redactDiagDetail(err),
-      });
-      return "destructive";
-    }
-  }
-  return "normal";
-}
-
 /**
  * Strip secret-looking substrings from a `logDiag` detail value before it
  * lands in the (potentially user-visible) diagnostics ring. Strings are
@@ -826,7 +638,7 @@ export async function classifyToolRisk(
  * scrubbed; objects are recursively redacted. Non-redactable values are
  * passed through unchanged.
  */
-function redactDiagDetail(detail: unknown): unknown {
+export function redactDiagDetail(detail: unknown): unknown {
   if (typeof detail === "string") return redactSecrets(detail);
   if (detail instanceof Error) {
     return { name: detail.name, message: redactSecrets(detail.message) };
@@ -835,16 +647,6 @@ function redactDiagDetail(detail: unknown): unknown {
     return redactValue(detail);
   }
   return detail;
-}
-
-/**
- * Exported alias for `redactDiagDetail` so the registry's verbatim handler
- * bodies (moved out of the old executeTool switch) keep the same diagnostic
- * redaction behaviour. The original is module-private by design — this is the
- * single sanctioned re-export for the tool-registry split.
- */
-export function redactDiagDetailForRegistry(detail: unknown): unknown {
-  return redactDiagDetail(detail);
 }
 
 export interface ExecuteToolOptions {
@@ -884,6 +686,14 @@ export interface ExecuteToolOptions {
    * interactive chat turns. Audit L-A2 (2026-05-28).
    */
   workflowRunId?: number | null;
+  /**
+   * What the run may call. Checked here as well as by the runner, so a tool
+   * reached any other way obeys the same limits. Absent = a call outside any
+   * run: no lists, desktop control off.
+   */
+  permissions?: ToolPermissions;
+  /** The run's rule for contacting hosts the user did not name. */
+  egress?: EgressGuard;
 }
 
 export async function executeTool(
@@ -891,6 +701,17 @@ export async function executeTool(
   args: Record<string, unknown>,
   options: ExecuteToolOptions = {},
 ): Promise<string> {
+  const permitted = checkToolPermission(
+    options.permissions ?? DEFAULT_PERMISSIONS,
+    name,
+  );
+  if (!permitted.ok) {
+    return JSON.stringify({
+      ok: false,
+      kind: permitted.kind,
+      message: permitted.message,
+    });
+  }
   // Dry-run mode (sec audit round 3/4): DEFAULT-DENY execution.
   //   1. Tools with a rich preview (diffs, would_run) → structured preview.
   //   2. Explicit read-only tools → fall through and actually execute.
@@ -923,6 +744,25 @@ export async function executeTool(
   // replaced with `[REDACTED]`. Live secret hygiene belongs on the LOG
   // path: `redactArgsForAudit` runs on the audit-DB row, and `redactDiagDetail`
   // runs on diag warn/error payloads. The args going to execution stay raw.
+  if (options.egress) {
+    const sent = await options.egress.authorize(name, args);
+    if (!sent.ok) {
+      return JSON.stringify({ ok: false, kind: sent.kind, message: sent.message });
+    }
+  }
+  try {
+    return await runTool(name, args, options);
+  } finally {
+    // Failures count too: error text can quote what was read.
+    options.egress?.noteResult(name);
+  }
+}
+
+async function runTool(
+  name: string,
+  args: Record<string, unknown>,
+  options: ExecuteToolOptions,
+): Promise<string> {
   // MCP-routed tools: names prefixed `mcp__server__tool`.
   if (isMcpToolName(name)) {
     return dispatchMcpTool(name, args);

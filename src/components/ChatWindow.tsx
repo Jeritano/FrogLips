@@ -23,6 +23,8 @@ import {
 import { api, type RunCheckpoint } from "../lib/tauri-api";
 import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib/memory-client";
 import type { ConfirmDecision } from "../lib/agent-loop";
+import type { ConfirmContext } from "../lib/agent-loop/types";
+import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { buildConfirmDiff } from "../lib/agent-loop/diff";
 import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
@@ -93,6 +95,8 @@ interface ConfirmState {
   toolName: string;
   args: Record<string, unknown>;
   risk: string;
+  /** Set when the call would contact a site the user did not name. */
+  egress?: ConfirmContext["egress"];
 }
 
 /**
@@ -445,10 +449,13 @@ export function ChatWindow({
   const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [destructiveAck, setDestructiveAck] = useState(false);
-  // Item 5: "Allow all remaining actions for this task" — per-run trust ticked
+  // Item 5: "Allow remaining routine actions for this task" — per-run trust ticked
   // at a confirmation modal. Reset at each new confirmation request; the runner
   // keeps the armed state for the rest of the run once it's sent.
   const [trustRun, setTrustRun] = useState(false);
+  // "Allow this site for this run", offered when the call would contact a site
+  // the user did not name.
+  const [allowHost, setAllowHost] = useState(false);
   const [showToolHistory, setShowToolHistory] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
@@ -485,6 +492,11 @@ export function ChatWindow({
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
   const convRef = useRef<Conversation | null>(null);
   const confirmResolveRef = useRef<((v: ConfirmDecision) => void) | null>(null);
+  // Confirmations are shown one at a time, in the order they were asked for
+  // (subagents can ask while another is open). Stopping the run answers every
+  // waiting one with "aborted".
+  const confirmQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const confirmEpochRef = useRef(0);
 
   useEffect(() => {
     api
@@ -580,6 +592,8 @@ export function ChatWindow({
     setRoutedNotice(null); // clear the previous chat's route chip on switch
     setConvParams(parseConversationParams(conversation?.params));
     setShowParamsPanel(false);
+    // Commands approved for the session apply to the chat they were given in.
+    agent.setApprovedShellPrefixes([]);
     return () => {
       ignore = true;
     };
@@ -616,14 +630,26 @@ export function ChatWindow({
       toolName: string,
       args: Record<string, unknown>,
       risk: string,
+      context?: ConfirmContext,
     ): Promise<ConfirmDecision> => {
-      setRememberPrefix(false);
-      setDestructiveAck(false);
-      setTrustRun(false);
-      return new Promise((resolve) => {
-        confirmResolveRef.current = resolve;
-        setConfirmState({ toolName, args, risk });
-      });
+      const epoch = confirmEpochRef.current;
+      const shown = confirmQueueRef.current.then(
+        () =>
+          new Promise<ConfirmDecision>((resolve) => {
+            if (epoch !== confirmEpochRef.current) {
+              resolve({ approve: false, reason: "aborted" });
+              return;
+            }
+            setRememberPrefix(false);
+            setDestructiveAck(false);
+            setTrustRun(false);
+            setAllowHost(false);
+            confirmResolveRef.current = resolve;
+            setConfirmState({ toolName, args, risk, egress: context?.egress });
+          }),
+      );
+      confirmQueueRef.current = shown.catch(() => undefined);
+      return shown;
     },
   );
 
@@ -710,14 +736,18 @@ export function ChatWindow({
     // arms it (the trust checkbox is hidden for non-normal risk below), so this
     // can only carry through for a normal-risk approval.
     const trust = approved && trustRun;
+    const host = approved && allowHost;
     setConfirmState(null);
     setRememberPrefix(false);
     setDestructiveAck(false);
     setTrustRun(false);
+    setAllowHost(false);
     confirmResolveRef.current?.({
       approve: approved,
       remember,
       trustRun: trust,
+      allowHost: host,
+      reason: approved ? "user_allow" : "user_deny",
     });
     confirmResolveRef.current = null;
   }
@@ -729,6 +759,8 @@ export function ChatWindow({
   // runner also re-checks abort after the gate, so this is the un-park half.
   // Round 6 HIGH (2026-05-30).
   const abortWithConfirm = useEvent(() => {
+    confirmEpochRef.current += 1;
+    setAllowHost(false);
     if (confirmResolveRef.current) {
       confirmResolveRef.current({ approve: false, reason: "aborted" });
       confirmResolveRef.current = null;
@@ -1837,32 +1869,64 @@ export function ChatWindow({
                 </div>
               );
             })()}
+          {confirmState.egress && (
+            <div
+              className="agent-risk-warning"
+              data-testid="agent-confirm-egress"
+            >
+              This would contact {confirmState.egress.host}, a site you did not
+              name, after the task has read files, results or other content.
+              Anything in the address below is sent to that site:
+              <pre
+                className="agent-confirm-args"
+                data-testid="agent-confirm-egress-url"
+                style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}
+              >
+                {confirmState.egress.url}
+              </pre>
+            </div>
+          )}
           <ConfirmBody
             toolName={confirmState.toolName}
             args={confirmState.args}
           />
-          {confirmState.toolName === "run_shell" &&
-            confirmState.risk === "normal" &&
-            (() => {
-              const cmd = String(confirmState.args.command ?? "");
-              const first = cmd.trim().split(/\s+/)[0] ?? "";
-              if (!first) return null;
-              return (
-                <label className="agent-confirm-remember">
-                  <input
-                    type="checkbox"
-                    checked={rememberPrefix}
-                    onChange={(e) => setRememberPrefix(e.target.checked)}
-                  />
-                  Also approve all <code>{first} *</code> commands this session
-                </label>
-              );
-            })()}
-          {/* Item 5: per-run "trust this task". Shown only for normal-risk
-              calls — destructive / irreversible tools always re-confirm and a
-              trust tick must never imply otherwise. Auto-approves this run's
-              remaining normal-risk, non-irreversible tool calls. Does NOT
-              persist past this run. */}
+          {confirmState.egress && (
+            <label
+              className="agent-confirm-remember"
+              data-testid="agent-confirm-allow-host"
+            >
+              <input
+                type="checkbox"
+                checked={allowHost}
+                onChange={(e) => setAllowHost(e.target.checked)}
+              />
+              Allow {confirmState.egress.host} for this run
+            </label>
+          )}
+          {(() => {
+            const routine = rememberableCommand(
+              confirmState.toolName,
+              confirmState.args,
+              confirmState.risk,
+              workspaceRoot,
+            );
+            if (!routine) return null;
+            return (
+              <label className="agent-confirm-remember">
+                <input
+                  type="checkbox"
+                  checked={rememberPrefix}
+                  onChange={(e) => setRememberPrefix(e.target.checked)}
+                />
+                Also approve <code>{routine}</code> this session (that exact
+                command form only)
+              </label>
+            );
+          })()}
+          {/* Per-run "trust this task", shown only for normal-risk calls.
+              Covers this run's remaining normal-risk actions, except
+              irreversible ones, commands that run code, and sites you did not
+              name. Does NOT persist past this run. */}
           {confirmState.risk === "normal" && (
             <label
               className="agent-confirm-remember"
@@ -1873,8 +1937,8 @@ export function ChatWindow({
                 checked={trustRun}
                 onChange={(e) => setTrustRun(e.target.checked)}
               />
-              Allow all remaining actions for this task (this run only;
-              irreversible actions still ask)
+              Allow remaining routine actions for this task (this run only;
+              deletes, programs and scripts, and new sites still ask)
             </label>
           )}
         </ConfirmDialog>

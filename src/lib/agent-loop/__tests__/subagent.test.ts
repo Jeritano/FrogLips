@@ -337,3 +337,62 @@ describe("async subagent spawn", () => {
     expect(["cancelled", "error"]).toContain(entry.status);
   });
 });
+
+describe("subagent tool limits", () => {
+  beforeEach(() => {
+    runAgentLoopMock.mockReset();
+    runAgentLoopMock.mockImplementation(async () => "answer");
+    loadAllPresetsMock.mockReset();
+    loadAllPresetsMock.mockImplementation(() => [
+      { id: "web", allowedTools: ["web_fetch"] },
+      { id: "reader", allowedTools: ["read_file", "web_fetch"] },
+      { id: "any", allowedTools: [] },
+    ]);
+    __resetSubagentRegistryForTests();
+  });
+  afterEach(() => {
+    __resetSubagentRegistryForTests();
+  });
+
+  const narrowParent = (): AgentRunOptions => ({
+    ...makeParent(),
+    toolAllowlist: ["read_file"],
+    disabledTools: ["run_shell"],
+    mcpServerConfigs: [{ name: "files", enabled: false } as never],
+  });
+
+  it("refuses to start a child whose preset shares no tool with the run", async () => {
+    const sync = JSON.parse(
+      await runSubagent({ prompt: "x", preset: "web" }, narrowParent()),
+    );
+    const async_ = JSON.parse(
+      await spawnSubagentAsync({ prompt: "x", preset: "web" }, narrowParent()),
+    );
+    expect(sync).toMatchObject({ ok: false, kind: "no_tools_in_common" });
+    expect(async_).toMatchObject({ ok: false, kind: "no_tools_in_common" });
+    expect(runAgentLoopMock).not.toHaveBeenCalled();
+    expect(JSON.parse(listSubagents()).subagents).toHaveLength(0);
+  });
+
+  it("gives the child the tools both permit and the run's other limits", async () => {
+    const parent = narrowParent();
+    await runSubagent({ prompt: "x", preset: "reader" }, parent);
+    const child = runAgentLoopMock.mock.calls[0][0] as AgentRunOptions;
+    expect(child.toolAllowlist).toEqual(["read_file"]);
+    expect(child.disabledTools).toEqual(["run_shell"]);
+    expect(child.mcpServerConfigs).toEqual(parent.mcpServerConfigs);
+    expect(child.egressState).toBeDefined();
+  });
+
+  it("a preset that lists no tools keeps the run's own list", async () => {
+    await runSubagent({ prompt: "x", preset: "any" }, narrowParent());
+    const child = runAgentLoopMock.mock.calls[0][0] as AgentRunOptions;
+    expect(child.toolAllowlist).toEqual(["read_file"]);
+  });
+
+  it("an unrestricted run with a preset gets the preset's tools", async () => {
+    await runSubagent({ prompt: "x", preset: "web" }, makeParent());
+    const child = runAgentLoopMock.mock.calls[0][0] as AgentRunOptions;
+    expect(child.toolAllowlist).toEqual(["web_fetch"]);
+  });
+});

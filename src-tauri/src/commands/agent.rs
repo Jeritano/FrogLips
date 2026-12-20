@@ -43,6 +43,10 @@ pub struct ApprovalPayload {
     pub mcp_env_keys: Option<Vec<String>>,
     pub mcp_server: Option<String>,
     pub mcp_tool: Option<String>,
+    /// HTTP request parts shown in the confirmation (with `url` and `body`).
+    pub method: Option<String>,
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    pub query: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Mint a single-use approval token bound to `tool`. Wired from the frontend's
@@ -202,13 +206,36 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         "agent_cu_screenshot" => Some(sha256_hex(&kv(&[("op", "cu_screenshot")]))),
         "agent_cu_move" | "agent_cu_click" | "agent_cu_drag" | "agent_cu_type" | "agent_cu_key"
         | "agent_cu_scroll" => Some(sha256_hex(&kv(&[("cu", p.text.as_deref().unwrap_or(""))]))),
-        // HTTP + browser — URL-bound.
-        "agent_http_request" | "agent_web_fetch" | "agent_browser_navigate" => {
+        // Page loads — URL-bound.
+        "agent_web_fetch" | "agent_browser_navigate" => {
             Some(sha256_hex(&kv(&[("url", p.url.as_deref().unwrap_or(""))])))
         }
-        // call_api: bind to api id + method + path (the url field carries
-        // "<api>|<method>|<path>" from the dispatcher).
-        "agent_call_api" => Some(sha256_hex(&kv(&[("call", p.url.as_deref().unwrap_or(""))]))),
+        // Web search — bound to the exact query, which is what leaves the Mac.
+        "agent_web_search" => Some(sha256_hex(&kv(&[(
+            "query",
+            p.text.as_deref().unwrap_or(""),
+        )]))),
+        // Clipboard read takes no arguments, so a fixed marker.
+        "agent_clipboard_get" => Some(sha256_hex(&kv(&[("op", "clipboard_get")]))),
+        // API requests — bound to everything that is sent. For call_api the
+        // url field carries "<api>|<path>".
+        "agent_http_request" | "agent_call_api" => {
+            let map = |m: &Option<std::collections::HashMap<String, String>>| {
+                let pairs: Vec<(&str, &str)> = m
+                    .iter()
+                    .flatten()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                kv(&pairs)
+            };
+            Some(sha256_hex(&kv(&[
+                ("url", p.url.as_deref().unwrap_or("")),
+                ("method", p.method.as_deref().unwrap_or("")),
+                ("headers", &map(&p.headers)),
+                ("query", &map(&p.query)),
+                ("body", p.body.as_deref().unwrap_or("")),
+            ])))
+        }
         // Browser per-action — sec re-review H-NEW-2: after navigate the
         // CDP session was driven without further approval. Each
         // click/fill/screenshot/get_text/close is now bound to its target
@@ -598,7 +625,18 @@ pub async fn agent_git_commit(
 }
 
 #[tauri::command]
-pub async fn agent_web_fetch(url: String) -> Result<agent::WebFetchResult, String> {
+pub async fn agent_web_fetch(
+    url: String,
+    approval: String,
+) -> Result<agent::WebFetchResult, String> {
+    verify_bound(
+        "agent_web_fetch",
+        &approval,
+        ApprovalPayload {
+            url: Some(url.clone()),
+            ..Default::default()
+        },
+    )?;
     agent::web_fetch(url).await
 }
 
@@ -606,7 +644,16 @@ pub async fn agent_web_fetch(url: String) -> Result<agent::WebFetchResult, Strin
 pub async fn agent_web_search(
     query: String,
     n: Option<usize>,
+    approval: String,
 ) -> Result<agent::WebSearchResult, String> {
+    verify_bound(
+        "agent_web_search",
+        &approval,
+        ApprovalPayload {
+            text: Some(query.clone()),
+            ..Default::default()
+        },
+    )?;
     agent::web_search(query, n).await
 }
 
@@ -830,7 +877,10 @@ pub async fn agent_cu_cursor_position() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-pub async fn agent_clipboard_get() -> Result<String, String> {
+pub async fn agent_clipboard_get(approval: String) -> Result<String, String> {
+    // The clipboard often holds something private, so reading it is confirmed
+    // like a screenshot.
+    verify_bound("agent_clipboard_get", &approval, ApprovalPayload::default())?;
     agent::clipboard_get().await
 }
 
@@ -936,13 +986,16 @@ pub async fn agent_http_request(
     input: agent::HttpReqInput,
     approval: String,
 ) -> Result<agent::HttpResp, String> {
-    // URL-bound: a token approved for a public docs page can't be reused to
-    // post to a metadata endpoint within the 60s TTL.
+    // Bound to the whole request, so an approval can't be reused for another
+    // address, method, header or body within the 60s TTL.
     verify_bound(
         "agent_http_request",
         &approval,
         ApprovalPayload {
             url: Some(input.url.clone()),
+            method: Some(input.method.clone()),
+            headers: input.headers.clone(),
+            body: input.body.clone(),
             ..Default::default()
         },
     )?;
@@ -954,13 +1007,17 @@ pub async fn agent_call_api(
     input: agent::CallApiInput,
     approval: String,
 ) -> Result<agent::HttpResp, String> {
-    // Bound to api|method|path — an approval for a GET can't be replayed as a
-    // DELETE, nor reused against a different endpoint within the 60s TTL.
+    // Bound to the whole request: the stored key is attached to it, so nothing
+    // may differ from what was approved.
     verify_bound(
         "agent_call_api",
         &approval,
         ApprovalPayload {
-            url: Some(format!("{}|{}|{}", input.api, input.method, input.path)),
+            url: Some(format!("{}|{}", input.api, input.path)),
+            method: Some(input.method.clone()),
+            headers: input.headers.clone(),
+            query: input.query.clone(),
+            body: input.body.clone(),
             ..Default::default()
         },
     )?;
@@ -1275,14 +1332,6 @@ pub fn agent_classify_http(method: String, has_auth: bool) -> String {
 #[tauri::command]
 pub fn policy_load(cwd: String) -> Option<policy::ProjectPolicy> {
     policy::load_for_cwd(std::path::Path::new(&cwd))
-}
-
-#[tauri::command]
-pub fn policy_evaluate_shell(cwd: String, command: String) -> policy::Decision {
-    match policy::load_for_cwd(std::path::Path::new(&cwd)) {
-        Some(p) => policy::evaluate_shell(&command, &p),
-        None => policy::Decision::NeedsConfirm,
-    }
 }
 
 #[tauri::command]
@@ -1705,6 +1754,9 @@ mod binding_tests {
             mcp_env_keys: Some(vec!["X".into()]),
             mcp_server: Some("srv".into()),
             mcp_tool: Some("tool".into()),
+            method: Some("GET".into()),
+            headers: None,
+            query: None,
         };
         for t in [
             "agent_run_shell",
@@ -1734,6 +1786,8 @@ mod binding_tests {
             "agent_cu_key",
             "agent_http_request",
             "agent_web_fetch",
+            "agent_web_search",
+            "agent_clipboard_get",
             "agent_browser_navigate",
             "agent_browser_click",
             "agent_browser_fill",
@@ -1754,6 +1808,92 @@ mod binding_tests {
                 "tool {t} has no binding — declared but fell through to None"
             );
         }
+    }
+
+    /// A request approval covers one exact request: changing any part of what is
+    /// sent gives a different binding, and map order does not matter.
+    #[test]
+    fn request_binding_covers_every_part_sent() {
+        let map = |pairs: &[(&str, &str)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        };
+        let base = || ApprovalPayload {
+            url: Some("svc|/items".into()),
+            method: Some("POST".into()),
+            headers: map(&[("A", "1"), ("B", "2")]),
+            query: map(&[("q", "x")]),
+            body: Some("{}".into()),
+            ..Default::default()
+        };
+        for tool in ["agent_call_api", "agent_http_request"] {
+            let approved = binding_for(tool, &base());
+            assert_eq!(
+                approved,
+                binding_for(
+                    tool,
+                    &ApprovalPayload {
+                        headers: map(&[("B", "2"), ("A", "1")]),
+                        ..base()
+                    }
+                )
+            );
+            for changed in [
+                ApprovalPayload {
+                    url: Some("svc|/other".into()),
+                    ..base()
+                },
+                ApprovalPayload {
+                    method: Some("DELETE".into()),
+                    ..base()
+                },
+                ApprovalPayload {
+                    headers: map(&[("A", "1"), ("B", "3")]),
+                    ..base()
+                },
+                ApprovalPayload {
+                    query: map(&[("q", "y")]),
+                    ..base()
+                },
+                ApprovalPayload {
+                    body: Some("{\"a\":1}".into()),
+                    ..base()
+                },
+            ] {
+                assert_ne!(approved, binding_for(tool, &changed), "{tool}");
+            }
+        }
+    }
+
+    /// Loading a page, searching and reading the clipboard each refuse a
+    /// missing token and one approved for something else.
+    #[tokio::test]
+    async fn web_and_clipboard_reads_need_their_own_approval() {
+        assert!(
+            agent_web_fetch("https://example.com/a".into(), String::new())
+                .await
+                .is_err()
+        );
+        let other = mint_tool_approval(
+            "agent_web_fetch".into(),
+            None,
+            Some(ApprovalPayload {
+                url: Some("https://example.com/b".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(agent_web_fetch("https://example.com/a".into(), other)
+            .await
+            .is_err());
+        assert!(agent_web_search("cats".into(), None, String::new())
+            .await
+            .is_err());
+        assert!(agent_clipboard_get(String::new()).await.is_err());
     }
 
     /// Two-pass call with identical payloads must produce byte-identical

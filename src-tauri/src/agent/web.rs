@@ -646,8 +646,10 @@ pub struct HttpResp {
     pub truncated: bool,
 }
 
-pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
-    let method = input.method.to_ascii_uppercase();
+/// The methods `http_request` and `call_api` may send. Anything else is refused
+/// before a connection is made.
+fn allowed_method(raw: &str) -> Result<reqwest::Method, String> {
+    let method = raw.to_ascii_uppercase();
     if !matches!(
         method.as_str(),
         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
@@ -656,6 +658,12 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
             "method not allowed: {method}"
         ))));
     }
+    reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| err_string(ToolError::invalid(e.to_string())))
+}
+
+pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
+    let method_obj = allowed_method(&input.method)?;
     let url = url::Url::parse(&input.url)
         .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
     if url.scheme() != "https" && url.scheme() != "http" {
@@ -668,8 +676,6 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
         }));
     }
     let timeout = std::time::Duration::from_secs(input.timeout_secs.unwrap_or(15).min(60));
-    let method_obj = reqwest::Method::from_bytes(method.as_bytes())
-        .map_err(|e| err_string(ToolError::invalid(e.to_string())))?;
 
     // Validate headers up front so a bad header fails before any network I/O.
     let headers = input.headers.unwrap_or_default();
@@ -823,9 +829,7 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
         }));
     }
 
-    let method = input.method.to_ascii_uppercase();
-    let method_obj = reqwest::Method::from_bytes(method.as_bytes())
-        .map_err(|e| err_string(ToolError::invalid(e.to_string())))?;
+    let method_obj = allowed_method(&input.method)?;
     let timeout = std::time::Duration::from_secs(input.timeout_secs.unwrap_or(15).min(60));
 
     // Model-supplied headers get the SAME deny-list + length bounds as
@@ -958,23 +962,34 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
     })
 }
 
-/// Risk heuristic for HTTP requests beyond GET/HEAD. Read-only methods are
-/// the floor; writes are flagged as privileged so the confirm modal shows
-/// a louder banner.
+/// Risk of an HTTP method. Only GET and HEAD (and a POST without credentials)
+/// are normal; a method not known to be harmless is treated as destructive.
 pub fn classify_http_risk(method: &str, has_auth: bool) -> &'static str {
-    let m = method.to_ascii_uppercase();
-    if matches!(m.as_str(), "DELETE" | "PUT" | "PATCH") {
-        return "destructive";
+    match method.to_ascii_uppercase().as_str() {
+        "GET" | "HEAD" => "normal",
+        "POST" if has_auth => "privileged",
+        "POST" => "normal",
+        _ => "destructive",
     }
-    if m == "POST" {
-        return if has_auth { "privileged" } else { "normal" };
-    }
-    "normal"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_methods_are_limited_and_unknown_ones_are_destructive() {
+        for m in ["get", "HEAD", "Post", "PUT", "PATCH", "DELETE"] {
+            assert!(allowed_method(m).is_ok(), "{m}");
+        }
+        for m in ["TRACE", "CONNECT", "PURGE", "", "GET X"] {
+            assert!(allowed_method(m).is_err(), "{m}");
+            assert_eq!(classify_http_risk(m, false), "destructive", "{m}");
+        }
+        assert_eq!(classify_http_risk("GET", true), "normal");
+        assert_eq!(classify_http_risk("POST", true), "privileged");
+        assert_eq!(classify_http_risk("DELETE", false), "destructive");
+    }
 
     #[test]
     fn outbound_header_validator_blocks_spoofable_headers() {

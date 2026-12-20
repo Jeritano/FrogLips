@@ -3,6 +3,8 @@ import { runAgentLoop } from "./runner";
 import { cancelActiveShell } from "./dispatch";
 import { fenceUntrustedData } from "./untrusted-fence";
 import { logDiag } from "../diagnostics";
+import { openEgressState } from "./egress";
+import { allowlistFromSelection, intersectAllowlists } from "./permissions";
 
 /**
  * A subagent's final answer is model-generated text that may have laundered an
@@ -135,39 +137,42 @@ function makeId(): string {
   return `sa_${crypto.randomUUID().slice(0, 8)}`;
 }
 
+/**
+ * Tools the child may use: those both the parent and the chosen preset permit,
+ * or the parent's own when no preset is named. `refusal` is set when the two
+ * have nothing in common, and the child is then not started.
+ */
+function childAllowlist(
+  parent: AgentRunOptions,
+  preset: { id: string; allowedTools: string[] } | undefined,
+): { tools: string[] | undefined; refusal?: string } {
+  if (!preset) return { tools: parent.toolAllowlist };
+  const tools = intersectAllowlists(
+    parent.toolAllowlist,
+    allowlistFromSelection(preset.allowedTools),
+  );
+  if (tools && tools.length === 0) {
+    return {
+      tools,
+      refusal: JSON.stringify({
+        ok: false,
+        kind: "no_tools_in_common",
+        message: `Preset '${preset.id}' uses none of the tools this run may call, so the subagent was not started. Use a different preset, leave it out, or do the work here.`,
+      }),
+    };
+  }
+  return { tools };
+}
+
 /** Build the AgentRunOptions used by the actual subagent run. */
 function buildSubOpts(
   parent: AgentRunOptions,
   prompt: string,
   presetSystemPromptOverride: string | undefined,
-  presetAllowedTools: string[] | undefined,
-  /**
-   * True when the caller explicitly chose a preset. An explicit preset owns
-   * its tool scope: an empty `allowedTools` then means "all tools" (e.g. the
-   * `general` preset) — NOT "inherit the parent's restriction".
-   */
-  presetChosen: boolean,
+  toolAllowlist: string[] | undefined,
   depth: number,
   childSignal: AbortSignal,
 ): AgentRunOptions {
-  // Explicit preset → its allowlist, but NEVER broader than the parent's grant.
-  // Sec audit round 5 (least privilege): previously a chosen preset REPLACED
-  // the parent's allowlist, so a parent restricted to e.g. ["read_file"] could
-  // spawn_subagent(preset:"general") and the child got EVERY tool. Intersect
-  // instead. Empty list = "no ceiling" on that side (matches the runner's
-  // empty=all semantics). No preset → inherit the parent's allowlist verbatim.
-  const intersectAllow = (
-    parentList: string[],
-    presetList: string[],
-  ): string[] => {
-    if (presetList.length === 0) return parentList; // preset = all → bounded by parent
-    if (parentList.length === 0) return presetList; // parent = all → preset is the ceiling
-    const parentSet = new Set(parentList);
-    return presetList.filter((t) => parentSet.has(t));
-  };
-  const toolAllowlist = presetChosen
-    ? intersectAllow(parent.toolAllowlist ?? [], presetAllowedTools ?? [])
-    : parent.toolAllowlist;
   return {
     model: parent.model,
     messages: [
@@ -180,6 +185,16 @@ function buildSubOpts(
     systemPromptOverride:
       presetSystemPromptOverride ?? parent.systemPromptOverride,
     toolAllowlist,
+    // What the user switched off stays off. Desktop control is never handed to
+    // a subagent.
+    disabledTools: parent.disabledTools,
+    mcpServerConfigs: parent.mcpServerConfigs,
+    projectPolicy: parent.projectPolicy,
+    workflowRunId: parent.workflowRunId,
+    // Shared by reference: what the child reads counts for the parent too. The
+    // child's prompt was written by a model, so it names no hosts.
+    egressPolicy: parent.egressPolicy,
+    egressState: parent.egressState ?? openEgressState(parent, parent.messages),
     // Do NOT propagate blanket session approvals into subagents: a subagent's
     // prompt can be attacker-influenced, so dangerous tool calls inside it must
     // require fresh confirmation rather than inherit the parent's grants.
@@ -289,14 +304,16 @@ export async function runSubagent(
       ? presets.find((p) => p.id === presetId)
       : undefined;
 
+    const allowed = childAllowlist(parent, chosen);
+    if (allowed.refusal) return allowed.refusal;
+
     const childAbort = makeChildAbort(parent);
     release = childAbort.release;
     const subOpts = buildSubOpts(
       parent,
       prompt,
       chosen?.systemPromptOverride,
-      chosen?.allowedTools,
-      chosen != null,
+      allowed.tools,
       depth,
       childAbort.controller.signal,
     );
@@ -366,6 +383,12 @@ export async function spawnSubagentAsync(
       ? presets.find((p) => p.id === presetId)
       : undefined;
 
+    const allowed = childAllowlist(parent, chosen);
+    if (allowed.refusal) {
+      releaseSubagentSlot();
+      return allowed.refusal;
+    }
+
     id = makeId();
     const childAbortBundle = makeChildAbort(parent);
     childAbort = childAbortBundle.controller;
@@ -374,8 +397,7 @@ export async function spawnSubagentAsync(
       parent,
       prompt,
       chosen?.systemPromptOverride,
-      chosen?.allowedTools,
-      chosen != null,
+      allowed.tools,
       depth,
       childAbort.signal,
     );

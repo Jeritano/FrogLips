@@ -63,7 +63,7 @@ describe("Skills & Tools hub gating", () => {
     // No allowlist (all built-ins available) but run_shell switched off.
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       [],
       undefined,
@@ -77,8 +77,15 @@ describe("Skills & Tools hub gating", () => {
   });
 
   it("default (no disabled list) advertises run_shell as today", () => {
-    const p = buildSystemPrompt(null, []);
+    const p = buildSystemPrompt(null, null);
     expect(p).toMatch(/Available tools:[^\n]*\brun_shell\b/);
+  });
+
+  it("an empty allowlist advertises nothing; null means no restriction", () => {
+    expect(buildSystemPrompt(null, [])).toMatch(/Available tools: \n/);
+    expect(buildSystemPrompt(null, null)).toMatch(
+      /Available tools:[^\n]*\bread_file\b/,
+    );
   });
 
   it("excludes MCP tools from a server whose config is enabled:false", () => {
@@ -94,7 +101,7 @@ describe("Skills & Tools hub gating", () => {
     ];
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       mcpTools,
       undefined,
@@ -119,7 +126,7 @@ describe("Skills & Tools hub gating", () => {
     ];
     const p = buildSystemPrompt(
       null,
-      [],
+      null,
       undefined,
       mcpTools,
       undefined,

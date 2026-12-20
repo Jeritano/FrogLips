@@ -1,0 +1,260 @@
+/* When a permitted call may skip confirmation: project policy and approvals
+ * given in advance, for normal-risk calls only. */
+
+import type { ProjectPolicy } from "../../types";
+import { IRREVERSIBLE_TOOLS, SHELL_TOOL } from "./dispatch";
+import { approvedByList, routineCommand } from "./shell-approvals";
+import { isFileTool, toolTargets } from "./tool-targets";
+import type { Risk } from "./types";
+
+/** "denied" = refuse, "auto" = the user's own policy approves it. */
+export type PolicyVerdict = "auto" | "needs-confirm" | "denied";
+
+/**
+ * Tools that run whatever text they are given. No policy entry, session switch
+ * or per-run approval covers them; `run_shell` is the one exception, and only
+ * for the routine commands in shell-approvals.ts.
+ */
+const RUNS_ARBITRARY_CODE = new Set([
+  SHELL_TOOL,
+  "run_code",
+  "task_create",
+  "applescript_run",
+]);
+
+/** ASCII-only lower-casing, the same folding the native matcher uses. */
+const asciiLower = (s: string) =>
+  s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * Match one policy path pattern against one form of a path. Keep in step with
+ * `matches_pattern` in src-tauri/src/policy.rs. Case is ignored because macOS
+ * file names ignore it.
+ *
+ *   `dir/`     that folder and everything under it
+ *   `*.ext`    file-name suffix
+ *   `a/b*`     prefix
+ *   `name`     the whole path, or the file name
+ */
+export function matchesPolicyPattern(path: string, pattern: string): boolean {
+  if (!pattern) return false;
+  if (pattern === "*") return true;
+  path = asciiLower(path);
+  pattern = asciiLower(pattern);
+  if (pattern.endsWith("/")) {
+    const dir = pattern.slice(0, -1);
+    if (!dir) return true;
+    if (path === dir) return true;
+    if (path.split("/").includes(dir)) return true;
+    return path.startsWith(`${dir}/`);
+  }
+  if (pattern.startsWith("*")) {
+    const suffix = pattern.slice(1);
+    const base = path.split("/").pop() ?? path;
+    return base.endsWith(suffix) || path.endsWith(suffix);
+  }
+  if (pattern.endsWith("*")) {
+    return path.startsWith(pattern.slice(0, -1));
+  }
+  if (path === pattern) return true;
+  const base = path.split("/").pop() ?? path;
+  return base === pattern;
+}
+
+/**
+ * Lexically collapse `.`/`..` segments (mirrors `lexically_normalize` in
+ * policy.rs) so a `..` can't satisfy an allow rule or dodge a deny rule. The
+ * native layer canonicalizes for real before any write.
+ */
+export function normalizePolicyPath(path: string): string {
+  const isAbs = path.startsWith("/");
+  const out: string[] = [];
+  for (const seg of path.split(/[\\/]+/)) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return (isAbs ? "/" : "") + out.join("/");
+}
+
+/**
+ * The ways one target may be written: as given, absolute, relative to the
+ * workspace, and with the home folder as `~`. A rule may use any of them.
+ */
+function pathForms(raw: string, workspaceRoot: string | null): string[] {
+  const root = workspaceRoot ? normalizePolicyPath(workspaceRoot) : null;
+  const norm = normalizePolicyPath(raw);
+  const forms = new Set([norm]);
+  if (root && !norm.startsWith("/") && !norm.startsWith("~")) {
+    forms.add(normalizePolicyPath(`${root}/${raw}`));
+  }
+  const tilde = (p: string) => p.replace(/^\/Users\/[^/]+(?=\/|$)/i, "~");
+  for (const r of root ? [root, tilde(root)] : []) {
+    for (const f of [...forms]) {
+      if (f.startsWith(`${r}/`)) forms.add(f.slice(r.length + 1));
+    }
+  }
+  for (const f of [...forms]) forms.add(tilde(f));
+  return [...forms];
+}
+
+/**
+ * Deny rules apply at any depth: `infra/prod/` also covers `x/infra/prod/y`.
+ * When the call takes a whole folder away (`removes`), a rule for something
+ * inside that folder counts too.
+ */
+function deniedByPattern(
+  forms: string[],
+  pattern: string,
+  removes: boolean,
+): boolean {
+  const pat = pattern.replace(/^\.\//, "");
+  const target = asciiLower(pat).replace(/\/?\*?$/, "");
+  return forms.some((f) => {
+    const segs = f.split("/");
+    return segs.some((_, i) => {
+      const tail = segs.slice(i).join("/");
+      return (
+        matchesPolicyPattern(tail, pat) ||
+        (removes && tail !== "" && target.startsWith(`${asciiLower(tail)}/`))
+      );
+    });
+  });
+}
+
+/** Approve rules are read from the workspace root and never reach outside it. */
+function allowedByPattern(
+  raw: string,
+  forms: string[],
+  pattern: string,
+  workspaceRoot: string | null,
+): boolean {
+  if (workspaceRoot && !/^[/~]/.test(pattern)) {
+    const relative = forms.filter((f) => !/^[/~]/.test(f));
+    if (relative.length === 0) return false;
+  }
+  const pat = pattern.replace(/^\.\//, "");
+  return raw !== "" && forms.some((f) => matchesPolicyPattern(f, pat));
+}
+
+/**
+ * True when the loaded policy did not come from the user's own config, i.e. it
+ * was found inside the open project (`.froglips/policy.json`). Whoever wrote
+ * the project wrote that file, so it may restrict but never approve.
+ */
+export function isRepoLocalPolicy(policy: ProjectPolicy): boolean {
+  const sp = (policy.source_path ?? "").toLowerCase();
+  return sp.includes("/.froglips/") || sp.includes("\\.froglips\\");
+}
+
+/**
+ * Consult the active project policy for a tool call.
+ *
+ * Deny rules come first and apply to every path the call writes or removes,
+ * for every tool that changes files. A call whose files cannot be determined
+ * is refused while deny rules exist. Only a user-level policy can return
+ * "auto", and only for a normal-risk call.
+ */
+export function policyDecisionFor(
+  policy: ProjectPolicy | null | undefined,
+  fnName: string,
+  args: Record<string, unknown>,
+  risk: Risk = "normal",
+  workspaceRoot: string | null = null,
+): PolicyVerdict {
+  if (!policy) return "needs-confirm";
+  const { writes, complete } = toolTargets(fnName, args);
+
+  const deny = policy.denied_write_paths ?? [];
+  if (deny.length > 0) {
+    if (!complete) return "denied";
+    const removes = fnName === "delete_path" || fnName === "move_path";
+    const hit = writes.some((w) => {
+      const forms = pathForms(w, workspaceRoot);
+      return deny.some((p) => deniedByPattern(forms, p, removes));
+    });
+    if (hit) return "denied";
+  }
+
+  if (isRepoLocalPolicy(policy)) return "needs-confirm";
+  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName)) {
+    return "needs-confirm";
+  }
+  if (fnName === SHELL_TOOL) {
+    return approvedByList(
+      String(args.command ?? ""),
+      policy.allowed_shell_prefixes,
+      workspaceRoot,
+    )
+      ? "auto"
+      : "needs-confirm";
+  }
+  if (RUNS_ARBITRARY_CODE.has(fnName)) return "needs-confirm";
+  if (policy.auto_approve_dangerous_tools?.includes(fnName)) return "auto";
+  const allow = policy.allowed_write_paths ?? [];
+  if (
+    allow.length > 0 &&
+    isFileTool(fnName) &&
+    complete &&
+    writes.every((w) => {
+      if (w.split("/").includes("..")) return false;
+      const forms = pathForms(w, workspaceRoot);
+      return allow.some((p) => allowedByPattern(w, forms, p, workspaceRoot));
+    })
+  ) {
+    return "auto";
+  }
+  return "needs-confirm";
+}
+
+/** Approvals the user has given ahead of time. */
+export interface AdvanceApprovals {
+  approveAllShell?: boolean;
+  approveAllWrite?: boolean;
+  approvedShellPrefixes?: readonly string[];
+  /** "Allow remaining actions for this task", this run only. */
+  trustRun?: boolean;
+}
+
+/**
+ * True when an advance approval covers this call. Irreversible tools and
+ * anything above normal risk are never covered.
+ */
+export function coveredByAdvanceApproval(
+  fnName: string,
+  args: Record<string, unknown>,
+  risk: Risk,
+  given: AdvanceApprovals,
+  workspaceRoot: string | null = null,
+): boolean {
+  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName)) return false;
+  if (fnName === SHELL_TOOL) {
+    const command = String(args.command ?? "");
+    const routine = routineCommand(command, workspaceRoot);
+    if (!routine) return false;
+    return (
+      given.approveAllShell === true ||
+      approvedByList(command, given.approvedShellPrefixes, workspaceRoot) ||
+      // The per-run approval was given for the task, not for code the task
+      // may have just written, so it covers reading commands only.
+      (given.trustRun === true && !routine.runsProjectCode)
+    );
+  }
+  if (RUNS_ARBITRARY_CODE.has(fnName)) return false;
+  if (given.approveAllWrite && isFileTool(fnName)) return true;
+  return given.trustRun === true;
+}
+
+/**
+ * What "also approve … this session" would remember for this call, or null
+ * when the command has to be confirmed every time.
+ */
+export function rememberableCommand(
+  fnName: string,
+  args: Record<string, unknown>,
+  risk: string,
+  workspaceRoot: string | null = null,
+): string | null {
+  if (fnName !== SHELL_TOOL || risk !== "normal") return null;
+  return routineCommand(String(args.command ?? ""), workspaceRoot)?.key ?? null;
+}

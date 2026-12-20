@@ -1,6 +1,6 @@
 import { TOOLS } from "./tools";
-import { COMPUTER_USE_TOOLS } from "./dispatch";
-import { parseMcpToolName, type OpenAIToolDef } from "./mcp-tools";
+import type { OpenAIToolDef } from "./mcp-tools";
+import { isToolPermitted, resolvePermissions } from "./permissions";
 import type { ToolFitness } from "../model-capabilities";
 import type { McpServerConfig } from "../../types";
 
@@ -39,26 +39,17 @@ function sanitizeMcpDescription(desc: string): string {
 
 export function buildSystemPrompt(
   workspaceRoot: string | null,
-  allowlist: string[],
+  /** Tools the run may call; null = no restriction, empty = none. */
+  allowlist: readonly string[] | null,
   override?: string,
   mcpTools: OpenAIToolDef[] = [],
   modelFitness?: ToolFitness,
   savedApiNames: string[] = [],
   ragCorpora: string[] = [],
-  /** GLOBAL list of built-in tool names the user switched OFF in the Skills &
-   *  Tools hub (settings.disabled_tools). Excluded from the advertised tools
-   *  ON TOP of `allowlist` (only ever further restricts). Default `[]` =
-   *  nothing disabled = today's behavior. */
+  /** Tools, MCP servers and desktop control the user switched off; see
+   *  permissions.ts. Left out here and refused if called. */
   disabledTools: string[] = [],
-  /** MCP server configs (settings.mcp_servers). Tools whose server config has
-   *  `enabled === false` are excluded from the advertised tools. `undefined`
-   *  or `true` enabled = available (today's behavior). Default `[]` = no config
-   *  known → no server gated. */
   mcpServerConfigs: McpServerConfig[] = [],
-  /** Gated macOS "Computer Use" mode. When false (the default), the cu_*
-   *  desktop-control tools are dropped from the advertised list entirely (the
-   *  runner also hard-blocks them). When true, they're advertised and a short
-   *  operating guide is appended so the model uses the perceive→act loop. */
   computerUseEnabled = false,
 ): string {
   // Weak tool-callers (small/abliterated models) tend to narrate or emit
@@ -68,46 +59,19 @@ export function buildSystemPrompt(
     modelFitness === "weak"
       ? "\n\nTOOL-CALL FORMAT (important for this model): when you act, CALL the tool — do not describe the call in prose. Emit `arguments` as ONE valid JSON object: double quotes on every key and string value, no trailing commas, no markdown ``` fences, no text before or after the JSON."
       : "";
-  // Built-in tools the model may call, filtered by the active allowlist AND the
-  // global hub off-switch (`disabledTools`). The disabled set composes with the
-  // allowlist: it only ever FURTHER restricts. Empty set (the default) = today's
-  // behavior (allowlist alone decides).
-  const disabledSet = disabledTools.length ? new Set(disabledTools) : null;
-  // Computer Use is OFF by default: the cu_* tools are never advertised unless
-  // the per-machine opt-in is on. (The runner also hard-blocks them, so this is
-  // belt-and-suspenders — but advertising a tool the model can't use just wastes
-  // tokens and invites confused retries.)
-  const builtIn = (
-    allowlist.length
-      ? TOOLS.filter((t) => allowlist.includes(t.function.name))
-      : TOOLS
-  )
-    .map((t) => t.function.name)
-    .filter((name) => !disabledSet || !disabledSet.has(name))
-    .filter((name) => computerUseEnabled || !COMPUTER_USE_TOOLS.has(name));
-  // MCP server gate: drop tools from any server whose config `enabled === false`.
-  // `undefined`/`true` enabled (and any server with no config row) stays
-  // available — today's behavior. Built once as a name set for O(1) lookup.
-  const disabledMcpServers = new Set(
-    mcpServerConfigs
-      .filter((s) => s.enabled === false)
-      .map((s) => s.name),
+  const permissions = resolvePermissions({
+    toolAllowlist: allowlist,
+    disabledTools,
+    mcpServerConfigs,
+    computerUseEnabled,
+  });
+  const builtIn = TOOLS.map((t) => t.function.name).filter((name) =>
+    isToolPermitted(permissions, name),
   );
-  // MCP tools are subject to the same allowlist; when one is callable the
-  // model must be told it exists, with a one-line description so it knows
-  // when to reach for it. Tools from a disabled server are excluded.
-  const mcp = (
-    allowlist.length
-      ? mcpTools.filter((t) => allowlist.includes(t.function.name))
-      : mcpTools
-  )
-    .filter((t) => {
-      if (disabledMcpServers.size === 0) return true;
-      const parsed = parseMcpToolName(t.function.name);
-      // Unparseable names can't be attributed to a server — leave them in
-      // rather than silently dropping (fail open, matches prior behavior).
-      return !parsed || !disabledMcpServers.has(parsed.server);
-    })
+  // The model must be told an MCP tool exists, with a one-line description so
+  // it knows when to reach for it.
+  const mcp = mcpTools
+    .filter((t) => isToolPermitted(permissions, t.function.name))
     .map(
       (t) =>
         `${t.function.name} — ${sanitizeMcpDescription(t.function.description ?? "")}`,

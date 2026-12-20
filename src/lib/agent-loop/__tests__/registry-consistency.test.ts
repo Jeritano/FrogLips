@@ -22,6 +22,7 @@ import {
   CURATED_TOOLS_FOR_ROLE,
 } from "../../workflow/create-flow";
 import { TOOL_CATEGORIES } from "../../../components/workflows/tool-categories";
+import { SENDS_REQUESTS } from "../egress";
 
 /**
  * PARITY / TRIPWIRE test for the tool-registry consolidation.
@@ -131,6 +132,8 @@ const FROZEN_TOOLS_ORDER = [
 
 // dispatch.ts:19 — DANGEROUS_TOOLS.
 const FROZEN_DANGEROUS_TOOLS = [
+  // Reading the clipboard asks, like a screenshot.
+  "clipboard_get",
   "run_shell",
   "task_create",
   "write_file",
@@ -429,15 +432,17 @@ describe("registry ↔ Rust join targets", () => {
   });
 
   it("every dangerous tool with an approval binding is backend-bound", () => {
-    // A descriptor that mints an approval token MUST be dangerous (shows the
-    // modal). The inverse (dangerous without binding) is the documented
+    // A descriptor that mints an approval token MUST have a confirmation in
+    // front of it: dangerous (shows the modal), or a request the egress rule
+    // confirms (web_fetch, web_search). The inverse (dangerous without binding) is the documented
     // client-side set: create_flow / remember / spawn_subagent.
     const CLIENT_SIDE = new Set(["create_flow", "remember", "spawn_subagent"]);
     for (const d of TOOL_REGISTRY) {
       if (d.approval) {
-        expect(d.dangerous, `${d.name} binds a token but isn't dangerous`).toBe(
-          true,
-        );
+        expect(
+          d.dangerous || SENDS_REQUESTS.has(d.name),
+          `${d.name} binds a token but nothing confirms it`,
+        ).toBe(true);
       }
       if (d.dangerous && !d.approval) {
         expect(

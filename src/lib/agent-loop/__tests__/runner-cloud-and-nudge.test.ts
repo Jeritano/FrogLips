@@ -115,7 +115,9 @@ function baseOpts(
     onMetrics: (m) => {
       metrics.last = { ...m };
     },
-    requestConfirmation: async () => ({ approve: true }),
+    // A person approves: requests to sites the user did not name (later
+    // searches, once a result is in the run) need a real answer.
+    requestConfirmation: async () => ({ approve: true, reason: "user_allow" }),
     signal: new AbortController().signal,
     ...extra,
   };

@@ -28,6 +28,10 @@ export interface ApprovalPayload {
   mcp_env_keys?: string[];
   mcp_server?: string;
   mcp_tool?: string;
+  /** Request parts bound for http_request / call_api (with url and body). */
+  method?: string;
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
 }
 
 /**
@@ -799,10 +803,17 @@ export const api = {
       path: path ?? null,
       approval: await mintApproval("agent_git_commit", { text: message, path }),
     }),
-  agentWebFetch: (url: string) =>
-    invoke<WebFetchResult>("agent_web_fetch", { url }),
-  agentWebSearch: (query: string, n?: number) =>
-    invoke<WebSearchResult>("agent_web_search", { query, n: n ?? null }),
+  agentWebFetch: async (url: string) =>
+    invoke<WebFetchResult>("agent_web_fetch", {
+      url,
+      approval: await mintApproval("agent_web_fetch", { url }),
+    }),
+  agentWebSearch: async (query: string, n?: number) =>
+    invoke<WebSearchResult>("agent_web_search", {
+      query,
+      n: n ?? null,
+      approval: await mintApproval("agent_web_search", { text: query }),
+    }),
   agentReadPdf: (path: string, limit?: number) =>
     invoke<PdfResult>("agent_read_pdf", { path, limit: limit ?? null }),
   agentScreenshot: async (outPath?: string) =>
@@ -909,7 +920,10 @@ export const api = {
   messagingSend: (channel: string, target: string, text: string) =>
     invoke<void>("messaging_send", { channel, target, text }),
 
-  agentClipboardGet: () => invoke<string>("agent_clipboard_get"),
+  agentClipboardGet: async () =>
+    invoke<string>("agent_clipboard_get", {
+      approval: await mintApproval("agent_clipboard_get", {}),
+    }),
   agentClipboardSet: async (text: string) =>
     invoke<void>("agent_clipboard_set", {
       text,
@@ -951,15 +965,24 @@ export const api = {
   }) =>
     invoke<HttpResp>("agent_call_api", {
       input,
-      // Bound to api|method|path — matches the Rust verify_bound payload.
+      // Bound to the whole request, as the Rust side recomputes it.
       approval: await mintApproval("agent_call_api", {
-        url: `${input.api}|${input.method}|${input.path}`,
+        url: `${input.api}|${input.path}`,
+        method: input.method,
+        headers: input.headers,
+        query: input.query,
+        body: input.body,
       }),
     }),
   agentHttpRequest: async (input: HttpReqInput) =>
     invoke<HttpResp>("agent_http_request", {
       input,
-      approval: await mintApproval("agent_http_request", { url: input.url }),
+      approval: await mintApproval("agent_http_request", {
+        url: input.url,
+        method: input.method,
+        headers: input.headers ?? undefined,
+        body: input.body ?? undefined,
+      }),
     }),
   agentFindDefinition: (symbol: string, path?: string) =>
     invoke<SearchResult>("agent_find_definition", {
@@ -1093,8 +1116,6 @@ export const api = {
   // Per-project policy (`.froglips/policy.json`)
   policyLoad: (cwd: string) =>
     invoke<ProjectPolicy | null>("policy_load", { cwd }),
-  policyEvaluateShell: (cwd: string, command: string) =>
-    invoke<PolicyDecision>("policy_evaluate_shell", { cwd, command }),
   policyEvaluateWrite: (cwd: string, path: string) =>
     invoke<PolicyDecision>("policy_evaluate_write", { cwd, path }),
 
