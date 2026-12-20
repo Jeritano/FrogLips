@@ -165,7 +165,8 @@ Incidental concerns remain in focused hooks under `src/hooks/`:
 - `useChatSend` — the send pipeline (above).
 - `useAgentSettings` — agent preset, allowlist, approval flags, commands approved for the session.
 - `useCitationOpener` — workspace-confined citation-chip file opens.
-- `useAskUserModal` — the `ask_user` modal state.
+- `useApprovalQueue` — tool approvals, one at a time, answered by id (`ToolApprovalDialog`).
+- `AskUserHost` — questions from agent runs in this window (`lib/agent-loop/ask-user.ts`).
 - `useQuickPromptToast` — quick-prompt completion toast.
 - `usePlatformChrome` / `useWindowGeometry` — window chrome and geometry.
 - `useTauriEvent` — shared Tauri event-listener boilerplate, adopted across components that previously hand-rolled it.

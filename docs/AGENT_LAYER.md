@@ -53,7 +53,9 @@ LOOP (max 20 iterations):
   Push assistant message with tool_calls
   ↓
   FOR each tool_call:
-    parse args (JSON or object)
+    parse args (JSON or object); a built-in tool keeps only the keys its
+       schema declares (dispatch.ts normalizeToolArgs), so nothing else can
+       reach the approval, the risk check or the handler
     permission check (permissions.ts): allowlist (absent = all, [] = none),
        tools / MCP servers switched off, Computer Use switch
        → refused: tool_not_allowed | tool_disabled | computer_use_disabled
@@ -66,7 +68,14 @@ LOOP (max 20 iterations):
     IF it sends a request (egress.ts) after local/private/untrusted content,
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
-    IF asking → await requestConfirmation(name, args, risk, { egress? })
+    IF asking → await requestConfirmation(name, args, risk,
+                 { egress?, origin, signal })
+              approvals queue one at a time and are answered by id; a
+              stopped run withdraws its own (resolves "aborted")
+              the window lists every argument in full (approval-view.ts),
+              names hidden/bidi/control characters, says which run asked,
+              and keeps Allow inactive briefly and until a long body has
+              been scrolled to the end
               modal returns { approve, reason, remember, trustRun, allowHost }
               remember + routine command → remember that command form
     IF approved:
@@ -89,7 +98,9 @@ budgeted against the active model's context size:
 - **Oversized tool results are truncated** in the sent copy of the
   conversation (the stored transcript is untouched).
 - The **oldest turns collapse into a synthetic summary message** once the
-  budget is exceeded.
+  budget is exceeded. The summary keeps what the user typed (before any
+  fenced or dropped-in content) and records only the tool name and size of
+  each tool result and the length of each model reply, never their text.
 
 This stops long agent runs from silently overflowing small-context models and
 evicting their own tool definitions.
@@ -103,11 +114,19 @@ path. A successful tool call resets the counter.
 
 ## Tools
 
-> **Untrusted-content scanning.** Tool output that originates from outside the
-> model — `read_file`, `read_pdf`, `clipboard_get`, the browser get-text tool,
-> and the git read tools — is routed through an injection-scan wrapper before
-> it reaches the model, so file, clipboard, and repo content can't smuggle
-> instructions in unwrapped.
+> **Tool output is data.** Every result of a tool that brings in local,
+> private or untrusted content reaches the model inside
+> `<untrusted-data id="…" source="tool:<name>">…</untrusted-data id="…">`, with
+> a random id per result that stays the same for the rest of the run
+> (`wire-messages.ts`). Chat-template role tokens of every supported model
+> family are made inert in all tool results and messages (a zero-width breaker
+> after the first character; the stored transcript keeps the original text,
+> and file text the model copies back into an edit is restored before it is
+> written). The environment block of the system prompt, which survives preset
+> overrides, tells the model that such blocks and screenshots are never
+> instructions. The native injection scan still flags known phrases inside the
+> body. All of this is advice to the model, not an enforced boundary: the
+> approval and request rules are what stop an action.
 
 ### `read_file(path, offset?, limit?)`
 
@@ -310,9 +329,11 @@ Drops finished tasks older than threshold. Default 1 h.
 ### Control flow (v0.9+)
 
 #### `ask_user(question, hint?)`
-Pauses the agent and pops a Tauri-event-driven modal in `ChatWindow` with a textarea. User submits via Cmd+Enter, cancels via Esc or backdrop click. 10 min hard timeout server-side. Returns `{ok: true, answer: "<user text>"}`.
+Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once).
 
-Implementation: `ask_user::prepare()` registers a oneshot sender in a `Mutex<HashMap<id, Sender>>`, the command layer emits `ask-user` event, then awaits the receiver. Frontend modal calls `agent_ask_user_reply(id, answer)` to resolve.
+Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named.
+
+Implementation: the frontend picks the id (`ask-` + 16 hex), `ask_user::prepare(id, …)` registers a oneshot sender, and `agent_ask_user` awaits it. `agent_ask_user_reply(id, answer)` answers, `agent_ask_user_cancel(id)` declines; either errors once the question is no longer waiting.
 
 #### `spawn_subagent(prompt, preset?)`
 Recursive `runAgentLoop` in an isolated context. Caps at `MAX_SUBAGENT_DEPTH = 3` to prevent runaway recursion. **Classified as a confirmation-gated tool** (in `DANGEROUS_TOOLS`) — spawning a subagent itself needs explicit user approval.
@@ -401,10 +422,12 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   call can never reach the desktop. When on, each call still passes the
   confirmation modal, a payload-bound Rust approval token (`verify_bound`), and
   macOS Accessibility (`AXIsProcessTrusted`, checked driver-side, fails closed).
-- **MCP tool descriptions are sanitized** before they enter the system prompt,
-  so a malicious MCP server can't inject instructions through its tool
-  metadata. The tool audit log redacts secrets, and raw MCP protocol lines are
-  no longer logged.
+- **MCP tool descriptions stay out of the system prompt.** The prompt lists
+  MCP tools by name only; each description travels in the tool definition as
+  one plain line with role tokens made inert, and schema descriptions get the
+  same treatment. A tool whose schema hides role tokens, fence tags or
+  invisible characters in names, enum values or defaults is skipped. The tool
+  audit log redacts secrets, and raw MCP protocol lines are no longer logged.
 - **MCP tools are risk-classified and always require confirmation.** An MCP
   server's tools are treated as untrusted: every MCP tool call is
   confirmation-gated and can never be auto-approved, even under session
