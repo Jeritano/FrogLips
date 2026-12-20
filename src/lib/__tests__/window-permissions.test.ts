@@ -91,6 +91,21 @@ function commandsCalledBy(entry: string): Set<string> {
   return cmds;
 }
 
+/** `@tauri-apps/api/<module>` names imported by the code a window loads. */
+function tauriModulesUsedBy(entry: string): Set<string> {
+  const used = new Set<string>();
+  const spec = /["']@tauri-apps\/api\/([a-zA-Z]+)["']/g;
+  for (const file of filesLoadedBy(entry)) {
+    for (const m of fs.readFileSync(file, "utf8").matchAll(spec)) used.add(m[1]);
+  }
+  return used;
+}
+
+function capability(file: string): string[] {
+  const text = fs.readFileSync(path.resolve(SRC, "../src-tauri/capabilities", file), "utf8");
+  return JSON.parse(text).permissions;
+}
+
 function allowed(file: string): Set<string> {
   const text = fs.readFileSync(path.join(PERMISSIONS, file), "utf8");
   const list = text.split("commands.allow = [")[1].split("]")[0];
@@ -117,6 +132,52 @@ describe("window command permissions", () => {
     const cmds = commandsCalledBy("main-detached.tsx");
     expect(cmds.has("send_message") || cmds.has("add_message")).toBe(true);
     expect(cmds.has("mlx_endpoint")).toBe(true);
+  });
+});
+
+describe("window core permissions", () => {
+  const windows = [
+    ["main.tsx", "main.json"],
+    ["main-quick.tsx", "quick-prompt.json"],
+    ["main-detached.tsx", "conversation.json"],
+  ] as const;
+  /** The core permission each `@tauri-apps/api` module needs. */
+  const needs: Record<string, string> = {
+    app: "core:app:default",
+    event: "core:event:allow-listen",
+    image: "core:image:default",
+    menu: "core:menu:default",
+    path: "core:path:default",
+    tray: "core:tray:default",
+    webview: "core:webview:default",
+    webviewWindow: "core:webview:default",
+    window: "core:window:default",
+  };
+
+  it.each(windows)("%s gets the core permissions its code uses", (entry, file) => {
+    const granted = capability(file);
+    const missing = [...tauriModulesUsedBy(entry)]
+      .filter((m) => m !== "core" && m !== "dpi")
+      .filter((m) => !granted.includes(needs[m] ?? `unknown module ${m}`));
+    expect(missing).toEqual([]);
+  });
+
+  it.each(windows)("%s may listen for app events but never send them", (_entry, file) => {
+    const granted = capability(file);
+    expect(granted).toContain("core:event:allow-unlisten");
+    for (const p of granted) {
+      expect(p).not.toBe("core:default");
+      expect(p).not.toBe("core:event:default");
+      expect(p).not.toMatch(/^core:event:allow-emit/);
+    }
+  });
+
+  it("gives the quick prompt window nothing beyond listening", () => {
+    expect(capability("quick-prompt.json")).toEqual([
+      "core:event:allow-listen",
+      "core:event:allow-unlisten",
+      "quick-prompt-window",
+    ]);
   });
 });
 

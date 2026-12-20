@@ -6,7 +6,9 @@
     "conv-*"
   ],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:webview:allow-internal-toggle-devtools",
     "core:window:default",
     "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",

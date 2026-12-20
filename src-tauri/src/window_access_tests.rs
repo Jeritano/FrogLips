@@ -90,7 +90,9 @@ mod enforced {
     #[tauri::command]
     fn start_server() {}
 
-    fn call(window: &tauri::WebviewWindow<tauri::test::MockRuntime>, cmd: &str) -> bool {
+    type Window = tauri::WebviewWindow<tauri::test::MockRuntime>;
+
+    fn invoke(window: &Window, cmd: &str, body: serde_json::Value) -> Result<(), String> {
         get_ipc_response(
             window,
             InvokeRequest {
@@ -98,12 +100,17 @@ mod enforced {
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
                 url: "tauri://localhost".parse().unwrap(),
-                body: tauri::ipc::InvokeBody::default(),
+                body: tauri::ipc::InvokeBody::Json(body),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),
             },
         )
-        .is_ok()
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    fn call(window: &Window, cmd: &str) -> bool {
+        invoke(window, cmd, serde_json::json!({})).is_ok()
     }
 
     #[test]
@@ -132,5 +139,32 @@ mod enforced {
         assert!(call(&conv, "start_server"));
         assert!(!call(&conv, "mcp_start_server"));
         assert!(!call(&conv, "quick_prompt_hide"));
+
+        // Pages may listen for app events but never send them: an event from
+        // one window would reach the listeners of every other window.
+        let listen =
+            serde_json::json!({"event": "server-status", "target": {"kind": "Any"}, "handler": 7});
+        let send = serde_json::json!({"event": "messaging://inbound", "payload": {}});
+        let send_to = serde_json::json!({"event": "workflow-trigger", "target": {"kind": "Any"}, "payload": {}});
+        for window in [&main, &quick, &conv] {
+            let label = window.label();
+            invoke(window, "plugin:event|listen", listen.clone())
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (cmd, body) in [
+                ("plugin:event|emit", &send),
+                ("plugin:event|emit_to", &send_to),
+            ] {
+                let e = invoke(window, cmd, body.clone()).unwrap_err();
+                assert!(e.contains("not allowed"), "{label} {cmd}: {e}");
+            }
+        }
+        for cmd in [
+            "plugin:webview|create_webview_window",
+            "plugin:app|version",
+            "plugin:window|set_size",
+        ] {
+            let e = invoke(&quick, cmd, serde_json::json!({})).unwrap_err();
+            assert!(e.contains("not allowed"), "quick {cmd}: {e}");
+        }
     }
 }

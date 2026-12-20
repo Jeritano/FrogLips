@@ -6,7 +6,11 @@
     "main"
   ],
   "permissions": [
-    "core:default",
+    "core:app:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:webview:allow-internal-toggle-devtools",
+    "core:resources:default",
     "core:window:default",
     "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",
