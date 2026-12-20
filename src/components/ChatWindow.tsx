@@ -1,3 +1,4 @@
+import { isCloudModel } from "../lib/model-locality";
 import {
   lazy,
   memo,
@@ -928,8 +929,8 @@ export function ChatWindow({
   // local-only (ollama non-:cloud, mlx) and tell the user precisely why a cloud
   // route can't resume rather than risk it.
   const isLocalBackend =
-    (status?.backend === "ollama" && !status.model?.endsWith(":cloud")) ||
-    status?.backend === "mlx";
+    (status?.backend === "ollama" || status?.backend === "mlx") &&
+    !isCloudModel(status.backend, status.model);
 
   // RESUME: continue the interrupted run after the user reviewed it and clicked
   // Resume. Picks the original user prompt from the visible history (recall

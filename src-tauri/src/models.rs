@@ -16,6 +16,10 @@ pub struct ModelEntry {
     pub id: String,
     pub size_bytes: u64,
     pub backend: String, // "mlx" | "ollama"
+    /// True when the Ollama daemon reports the model as served by a remote
+    /// host (Ollama cloud), whatever the model is named locally.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
 }
 
 pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
@@ -38,6 +42,7 @@ pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
             id,
             size_bytes,
             backend: "mlx".into(),
+            remote: false,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -87,6 +92,10 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
         name: String,
         #[serde(default)]
         size: u64,
+        #[serde(default)]
+        remote_host: Option<String>,
+        #[serde(default)]
+        remote_model: Option<String>,
     }
 
     // Blocking reqwest client (the `blocking` feature is already enabled in
@@ -111,14 +120,24 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
         .models
         .into_iter()
         .filter(|m| !m.name.is_empty())
-        .map(|m| ModelEntry {
-            id: m.name,
-            size_bytes: m.size,
-            backend: "ollama".into(),
+        .map(|m| {
+            let remote = is_remote_tag(m.remote_host.as_deref(), m.remote_model.as_deref());
+            ModelEntry {
+                id: m.name,
+                size_bytes: m.size,
+                backend: "ollama".into(),
+                remote,
+            }
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// An `/api/tags` entry is remote when the daemon names a remote host or model.
+fn is_remote_tag(remote_host: Option<&str>, remote_model: Option<&str>) -> bool {
+    remote_host.is_some_and(|h| !h.trim().is_empty())
+        || remote_model.is_some_and(|m| !m.trim().is_empty())
 }
 
 fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
@@ -194,6 +213,7 @@ fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
             id: name.to_string(),
             size_bytes,
             backend: "ollama".into(),
+            remote: false,
         });
     }
     Ok(out)
@@ -673,5 +693,30 @@ mod tests {
         assert_eq!(m.context_length, None);
         assert_eq!(m.vision, None);
         assert_eq!(m.source, "");
+    }
+
+    #[test]
+    fn remote_tag_detection_uses_daemon_fields() {
+        assert!(is_remote_tag(Some("https://ollama.com:443"), None));
+        assert!(is_remote_tag(None, Some("gpt-oss:120b")));
+        assert!(!is_remote_tag(None, None));
+        assert!(!is_remote_tag(Some(""), Some("  ")));
+    }
+
+    #[test]
+    fn local_entries_omit_remote_field_in_json() {
+        let local = ModelEntry {
+            id: "llama3.1:8b".into(),
+            size_bytes: 1,
+            backend: "ollama".into(),
+            remote: false,
+        };
+        let v = serde_json::to_value(&local).unwrap();
+        assert!(v.get("remote").is_none());
+        let cloud = ModelEntry {
+            remote: true,
+            ..local
+        };
+        assert_eq!(serde_json::to_value(&cloud).unwrap()["remote"], true);
     }
 }

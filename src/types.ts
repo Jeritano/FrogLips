@@ -2,6 +2,8 @@ export interface ModelEntry {
   id: string;
   size_bytes: number;
   backend: "mlx" | "ollama" | "native";
+  /** Set when the Ollama daemon reports the model as served remotely. */
+  remote?: boolean;
 }
 
 /** Live host-machine facts from the `system_info` command (sysctl). */

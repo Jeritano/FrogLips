@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { registerRemoteOllamaModels } from "./model-locality";
 
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
@@ -255,7 +256,12 @@ export interface ModelMetadata {
 }
 
 export const api = {
-  listAllModels: () => invoke<AllModels>("list_all_models"),
+  listAllModels: async () => {
+    const all = await invoke<AllModels>("list_all_models");
+    // Keep the shared locality test aware of remote Ollama models by id.
+    registerRemoteOllamaModels(all?.ollama);
+    return all;
+  },
   /**
    * Authoritative context window + vision capability for one model, sourced
    * from the backend itself (Ollama `/api/show`, or the MLX/native HF

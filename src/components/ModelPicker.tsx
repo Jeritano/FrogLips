@@ -8,6 +8,7 @@ import {
 } from "react";
 import { formatSizeParen as formatSize } from "../lib/format";
 import { api } from "../lib/tauri-api";
+import { isCloudModel, isOllamaCloudModel } from "../lib/model-locality";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useSettingsField } from "../contexts/SettingsContext";
 import { useHardwareProfile } from "../hooks/useHardwareProfile";
@@ -76,7 +77,7 @@ const BACKEND_LABELS: Record<string, string> = {
   ollama: "Ollama",
   mlx: "MLX",
   native: "Native",
-  custom: "Cloud",
+  custom: "Custom",
   openrouter: "OpenRouter",
 };
 
@@ -213,14 +214,25 @@ export function ModelPicker({
     }
   }
 
+  // While a model is running the picker always shows it, including a model
+  // started outside the picker (e.g. by a flow), so the name on screen is the
+  // model that will receive the next message.
+  const syncedStatusRef = useRef<string | null>(null);
   useEffect(() => {
-    if (status?.model && status?.backend && !selected) {
+    if (!status?.model || !status?.backend) return;
+    const key = `${status.backend}:${status.model}:${status.running}`;
+    const statusChanged = syncedStatusRef.current !== key;
+    if (!selected || (status.running && statusChanged)) {
       const all = [...models.mlx, ...models.ollama];
       const match = all.find(
         (m) => m.id === status.model && m.backend === status.backend,
       );
-      if (match) setSelected(match);
+      if (match) {
+        setSelected(match);
+        syncedStatusRef.current = key;
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, models]);
 
   // Tracks the desiredModel value already restored, so a restore that can't
@@ -448,6 +460,10 @@ export function ModelPicker({
     }
   }
 
+  const ollamaCloud = models.ollama.filter(
+    (m) => m.remote === true || isOllamaCloudModel(m.id),
+  );
+  const ollamaLocal = models.ollama.filter((m) => !ollamaCloud.includes(m));
   const selValue = selectedCustom
     ? `__custom__:${selectedCustom.id}`
     : selected
@@ -515,11 +531,21 @@ export function ModelPicker({
           disabled={busy}
         >
           <option value="">— pick a model —</option>
-          {models.ollama.length > 0 && (
+          {ollamaLocal.length > 0 && (
             <optgroup label="Ollama (local)">
-              {models.ollama.map((m) => (
+              {ollamaLocal.map((m) => (
                 <option key={`ollama:${m.id}`} value={`ollama:${m.id}`}>
                   {m.id}
+                  {optionCapabilitySuffix(m.id)}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {ollamaCloud.length > 0 && (
+            <optgroup label="Ollama Cloud (runs on ollama.com)">
+              {ollamaCloud.map((m) => (
+                <option key={`ollama:${m.id}`} value={`ollama:${m.id}`}>
+                  ☁ {m.id}
                   {optionCapabilitySuffix(m.id)}
                 </option>
               ))}
@@ -537,10 +563,11 @@ export function ModelPicker({
             </optgroup>
           )}
           {customBackends.length > 0 && (
-            <optgroup label="Custom (cloud)">
+            <optgroup label="Custom backends">
               {customBackends.map((b) => (
                 <option key={`__custom__:${b.id}`} value={`__custom__:${b.id}`}>
-                  ☁ {b.name}
+                  {isCloudModel("custom", b.id, b.base_url) ? "☁ " : ""}
+                  {b.name}
                 </option>
               ))}
             </optgroup>
@@ -573,7 +600,12 @@ export function ModelPicker({
             ? "Loading · Native"
             : status?.running
               ? status.ready
-                ? `${backendLabel(status.backend)} · Running`
+                ? `${backendLabel(status.backend)}${
+                    status.backend !== "openrouter" &&
+                    isCloudModel(status.backend, status.model)
+                      ? " Cloud"
+                      : ""
+                  } · Running`
                 : `Loading · ${backendLabel(status.backend)}`
               : "Stopped"}
         </span>

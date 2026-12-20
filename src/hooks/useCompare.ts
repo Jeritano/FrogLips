@@ -1,3 +1,4 @@
+import { isOllamaCloudModel } from "../lib/model-locality";
 import { useCallback, useRef, useState } from "react";
 import { streamChat } from "../lib/mlx-client";
 import { streamOllamaPlain } from "../lib/ollama-plain-client";
@@ -140,7 +141,7 @@ function openStream(
   const temperature = params.temperature ?? undefined;
   const top_p = params.top_p ?? undefined;
   const maxTokens = params.max_tokens ?? undefined;
-  const isLocalOllama = backend === "ollama" && !model.endsWith(":cloud");
+  const isLocalOllama = backend === "ollama" && !isOllamaCloudModel(model);
 
   if (backend === "openrouter") {
     return streamCustomChat("openrouter", history, {

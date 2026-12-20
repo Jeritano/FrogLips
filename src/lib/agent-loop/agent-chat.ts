@@ -11,6 +11,7 @@
  *            event (see `native-client.ts`).
  */
 
+import { isOllamaCloudModel } from "../model-locality";
 import type { Message } from "../../types";
 import type { AgentBackend, AgentRunOptions } from "./types";
 import { resolveAgentChatConfig } from "./types";
@@ -124,8 +125,7 @@ export async function streamAgentChat(
     // "Value looks like object, but can't find closing '}' symbol" 400 —
     // even when every value is well-formed. Skip per-request tuning on
     // those routes; local-only Ollama models still honour it.
-    const isCloud =
-      typeof opts.model === "string" && opts.model.endsWith(":cloud");
+    const isCloud = isOllamaCloudModel(opts.model);
     const ollamaOptions: Record<string, unknown> = {};
     if (!isCloud) {
       if (cfg.temperature != null) ollamaOptions.temperature = cfg.temperature;

@@ -1,3 +1,4 @@
+import { isOllamaCloudModel } from "../model-locality";
 import type {
   AuditApproval,
   AuditOutcome,
@@ -1341,8 +1342,7 @@ export async function runAgentLoop(
       // one image path every backend serializer already supports.
       const pendingScreenshots: ChatImage[] = [];
       if (
-        typeof opts.model === "string" &&
-        opts.model.endsWith(":cloud") &&
+        isOllamaCloudModel(opts.model) &&
         toolCalls.length > 1
       ) {
         droppedParallelCount = toolCalls.length - 1;
@@ -1516,8 +1516,7 @@ export async function runAgentLoop(
       // + dedupe) — for the parallel path stall protection is a best-effort
       // budget, not a hard per-call cap. Read-only amplification only; a prompt
       // injection can't escalate past extra reads.
-      const isCloudRoute =
-        typeof opts.model === "string" && opts.model.endsWith(":cloud");
+      const isCloudRoute = isOllamaCloudModel(opts.model);
       const canParallelize =
         !isCloudRoute &&
         toolCalls.length > 1 &&

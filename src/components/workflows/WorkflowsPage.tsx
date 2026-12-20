@@ -36,6 +36,7 @@ import {
   type FlowTemplate,
 } from "../../lib/workflow/templates";
 import { healStaleTemplateClones } from "../../lib/workflow/heal-templates";
+import { cardModelToStart } from "../../lib/workflow/card-preload";
 import { flowToDoc, flowFromDoc } from "../../lib/workflow/export";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { CardForm, type FormOrigin } from "./CardForm";
@@ -663,25 +664,18 @@ export function WorkflowsPage({ status }: Props) {
 
   /**
    * Best-effort: start the local server for the card's pinned model if
-   * it differs from the currently-loaded one. Cloud Ollama models
-   * (anything ending with `:cloud`) bypass startup — the daemon routes
-   * them directly. Native + MLX + local Ollama models need a Start call
-   * so the agent loop has a serving endpoint.
+   * it differs from the currently-loaded one. Cloud models are never
+   * started and a running Ollama daemon loads models on demand (see
+   * cardModelToStart).
    */
   async function ensureCardModelLoaded(card: WorkflowCard): Promise<void> {
-    if (!card.model) return;
-    if (card.model.endsWith(":cloud")) return; // daemon-routed, no start needed
-    if (status?.model === card.model && status?.running) return;
-    const backend =
-      card.backend === "native" ||
-      card.backend === "mlx" ||
-      card.backend === "ollama"
-        ? card.backend
-        : (status?.backend ?? "ollama");
+    const target = cardModelToStart(card, status);
+    if (!target) return;
+    const backend = target.backend;
     try {
       // The App-level `server-status` listener picks up the new state
       // on the next tick — no setter wiring needed here.
-      await api.startServer(card.model, backend);
+      await api.startServer(target.model, backend);
     } catch (e) {
       // Non-fatal — the agent loop may still succeed (cloud routing,
       // pre-existing daemon, etc.). Surface in the diag layer so the

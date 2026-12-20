@@ -7,6 +7,7 @@ import { logDiag } from "../diagnostics";
 import { formatUserProfile } from "../user-profile";
 import { parseWorkflow, type ServerStatus, type WorkflowCard } from "../../types";
 import { resolveLinearOrder } from "./graph";
+import { cardModelToStart } from "./card-preload";
 import { parseWorkflowTrigger } from "./schedule";
 import { useWorkflowRunControl } from "./run-context";
 import type { RunWorkflowOptions } from "./runner";
@@ -63,21 +64,15 @@ export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
 
   // Best-effort: bring up the card's pinned local model before the run, exactly
   // like WorkflowsPage's manual entry points — otherwise a scheduled local-model
-  // flow runs with no server up and times out. Cloud (`:cloud`) models are
-  // daemon-routed and need no start.
+  // flow runs with no server up and times out. Cloud models are never started
+  // (see cardModelToStart).
   const ensureCardModelLoaded = useCallback(
     async (card: WorkflowCard): Promise<void> => {
-      if (!card.model) return;
-      if (card.model.endsWith(":cloud")) return;
-      if (status?.model === card.model && status?.running) return;
-      const backend =
-        card.backend === "native" ||
-        card.backend === "mlx" ||
-        card.backend === "ollama"
-          ? card.backend
-          : (status?.backend ?? "ollama");
+      const target = cardModelToStart(card, status);
+      if (!target) return;
+      const backend = target.backend;
       try {
-        await api.startServer(card.model, backend);
+        await api.startServer(target.model, backend);
       } catch (e) {
         logDiag({
           level: "info",

@@ -8,6 +8,7 @@
  * feed in the machine's RAM.
  */
 
+import { isOllamaCloudTag } from "../../lib/model-locality";
 import { classify, type HeadroomTier } from "../../lib/hardware-profile";
 import type { SystemInfo } from "../../types";
 
@@ -55,8 +56,7 @@ export function isCloudEntry(e: CatalogEntry): boolean {
   return (
     e.size.trim().toLowerCase() === "cloud" ||
     e.tags.includes("cloud") ||
-    e.id.includes(":cloud") ||
-    e.id.endsWith("-cloud")
+    isOllamaCloudTag(e.id)
   );
 }
 
