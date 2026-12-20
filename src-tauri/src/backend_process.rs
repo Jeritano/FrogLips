@@ -19,6 +19,14 @@ pub const OLLAMA_HOST: &str = "127.0.0.1";
 pub const OLLAMA_PORT: u16 = 11434;
 
 const STDERR_RING_LINES: usize = 64;
+
+/// How long an MLX child that reported ready may take to prove it holds the
+/// launch secret before it is stopped as not ours to use.
+const PROOF_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(3)
+} else {
+    std::time::Duration::from_secs(30)
+};
 /// Max consecutive auto-restart attempts before the watcher gives up. A model
 /// that crashes immediately on every launch must not loop forever.
 pub const MAX_RESTART_ATTEMPTS: u32 = 3;
@@ -493,8 +501,13 @@ impl ServerState {
                 None => return, // died; poll() reports it
             };
             let server = MlxEndpoint::new(port, token);
+            let proof_deadline = std::time::Instant::now() + PROOF_WAIT;
             while !server.is_ours().await {
                 if stale() {
+                    return;
+                }
+                if std::time::Instant::now() >= proof_deadline {
+                    state.refuse_unproven(my_generation, &model, port).await;
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -504,6 +517,23 @@ impl ServerState {
                 state.emit(&state.live_status(&model, "mlx"));
             }
         });
+    }
+
+    /// The child reported ready but never proved it holds the launch secret:
+    /// stop it and keep the reason, so nobody waits on it forever.
+    async fn refuse_unproven(&self, generation: u64, model: &str, port: u16) {
+        let mut guard = self.inner.lock().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        *self.start_failure.lock() = Some(format!(
+            "The MLX server for \"{model}\" did not prove that Froglips started it (port {port}), \
+             so it was stopped. Update Froglips, or install the tested version with: \
+             pip install mlx-lm==0.31.3"
+        ));
+        if let Some(child) = guard.as_mut().and_then(|s| s.child.as_mut()) {
+            kill_child(child).await;
+        }
     }
 
     /// Address and secret of the MLX server running `model`, waiting while it
@@ -520,11 +550,12 @@ impl ServerState {
                 if server.backend != "mlx" || server.model != model {
                     return Ok(None);
                 }
+                let why = self.start_failure.lock().clone();
+                if let Some(why) = why {
+                    return Err(anyhow!(why));
+                }
                 if server.exited().is_some() {
-                    let why = self.start_failure.lock().clone();
-                    return Err(anyhow!(why.unwrap_or_else(|| format!(
-                        "The MLX server for \"{model}\" stopped"
-                    ))));
+                    return Err(anyhow!("The MLX server for \"{model}\" stopped"));
                 }
                 if let Some(endpoint) = self.endpoint.lock().clone() {
                     return Ok(Some(endpoint));
@@ -626,12 +657,14 @@ impl ServerState {
                 WatchOutcome::Idle
             }
             Some((code, model, backend)) => {
-                let refused = code == Some(mlx_server::EXIT_REFUSED);
-                if refused && self.start_failure.lock().is_none() {
+                let exit_refused = code == Some(mlx_server::EXIT_REFUSED);
+                if exit_refused && self.start_failure.lock().is_none() {
                     // The reason was written just before the exit; let the
                     // reader catch up.
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
+                // A child stopped for a recorded reason is not retried either.
+                let refused = exit_refused || self.start_failure.lock().is_some();
                 *guard = None;
                 drop(guard);
                 self.invalidate();
@@ -1123,6 +1156,46 @@ mod tests {
         assert!(!state.status().await.running);
         assert!(matches!(state.poll().await, WatchOutcome::Crashed { .. }));
         assert!(matches!(state.poll().await, WatchOutcome::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_proves_itself_is_stopped_with_a_reason() {
+        let listener = tokio::net::TcpListener::bind((MLX_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let ready = format!(r#"echo '{{"event": "ready", "port": {port}}}'; exec sleep 60"#);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &ready])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let state = Arc::new(ServerState::default());
+        let generation = state.invalidate();
+        *state.inner.lock().await = Some(RunningServer {
+            child: Some(child),
+            model: "org/m".into(),
+            backend: "mlx".into(),
+        });
+        state.await_ready(stdout, "secret".into(), generation, "org/m".into());
+
+        let wait = state.mlx_endpoint("org/m");
+        let e = tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .expect("waited forever")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("did not prove"), "{e}");
+        assert!(!state.status().await.ready);
+        match state.poll().await {
+            WatchOutcome::StartFailed { reason, .. } => assert_eq!(reason, e),
+            _ => panic!("expected StartFailed"),
+        }
     }
 
     #[test]

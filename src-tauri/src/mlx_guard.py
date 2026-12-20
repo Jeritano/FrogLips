@@ -92,6 +92,14 @@ def _version():
     return getattr(server, "__version__", None) or getattr(sys.modules.get("mlx_lm"), "__version__", "unknown")
 
 
+def unsupported(detail=""):
+    fail(
+        "This version of mlx-lm (%s) is not supported by Froglips because its server works differently%s. "
+        "Update Froglips, or install the tested version with: pip install mlx-lm==0.31.3"
+        % (_version(), " (%s)" % detail if detail else "")
+    )
+
+
 _provider = getattr(server, "ModelProvider", None)
 _handler = getattr(server, "APIHandler", None)
 if not (
@@ -101,10 +109,7 @@ if not (
     and issubclass(_handler, http.server.BaseHTTPRequestHandler)
     and callable(getattr(utils, "load_config", None))
 ):
-    fail(
-        "This version of mlx-lm (%s) is not supported by Froglips because its server works differently. "
-        "Update Froglips, or install the tested version with: pip install mlx-lm==0.31.3" % _version()
-    )
+    unsupported()
 
 
 # ── Only installed Python runs ──────────────────────────────────────────────
@@ -380,6 +385,29 @@ def server_activate(self):
 
 socketserver.TCPServer.server_bind = server_bind
 socketserver.TCPServer.server_activate = server_activate
+
+
+# ── The checks above only hold if the server does not replace them ──────────
+
+
+def _replaced(cls, base, names):
+    """Names among `names` that `cls` or a non-stdlib class it inherits from
+    defines itself, ahead of `base`."""
+    found = []
+    for klass in cls.__mro__:
+        if klass is base:
+            break
+        if klass.__module__ not in ("http.server", "socketserver"):
+            found += [n for n in names if n in vars(klass)]
+    return found
+
+
+_unguarded = _replaced(_handler, Base, ("parse_request", "handle", "handle_one_request", "send_header", "end_headers"))
+for _cls in list(vars(server).values()):
+    if isinstance(_cls, type) and issubclass(_cls, socketserver.TCPServer):
+        _unguarded += _replaced(_cls, socketserver.TCPServer, ("server_bind", "server_activate"))
+if _unguarded:
+    unsupported("it replaces " + ", ".join(sorted(set(_unguarded))))
 
 sys.argv[0] = "mlx_lm.server"
 try:
