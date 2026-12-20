@@ -425,6 +425,16 @@ fn redact_log_text(s: &str) -> String {
 /// those hold arbitrary, often-credential values under names we can't predict
 /// (GH_PAT, DATABASE_URL, …), so every string value there is masked. Keeps the
 /// JSON shape readable; no plaintext key/token leaks. SEC-MED (2026-05-30).
+/// A URL string with its userinfo and query values masked (keys in a query
+/// string are as secret as a token); `None` when there is nothing to mask.
+fn mask_url_value(s: &str) -> Option<String> {
+    if !s.contains("://") {
+        return None;
+    }
+    let masked = mask_url_userinfo(s);
+    (masked != s).then_some(masked)
+}
+
 fn redact_secrets(value: &mut serde_json::Value) {
     redact_secrets_inner(value, false);
 }
@@ -451,6 +461,8 @@ fn redact_secrets_inner(value: &mut serde_json::Value, redact_all_strings: bool)
                         || value_looks_secret(v.as_str().unwrap_or("")));
                 if redact_this {
                     *v = serde_json::Value::String("__redacted__".into());
+                } else if let Some(masked) = v.as_str().and_then(mask_url_value) {
+                    *v = serde_json::Value::String(masked);
                 } else {
                     redact_secrets_inner(v, child_redact_all);
                 }
@@ -466,6 +478,10 @@ fn redact_secrets_inner(value: &mut serde_json::Value, redact_all_strings: bool)
                 if let serde_json::Value::String(s) = v {
                     if redact_all_strings || value_looks_secret(s) {
                         *v = serde_json::Value::String("__redacted__".into());
+                        continue;
+                    }
+                    if let Some(masked) = mask_url_value(s) {
+                        *v = serde_json::Value::String(masked);
                         continue;
                     }
                 }
@@ -1410,6 +1426,26 @@ mod multi_window_tests {
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn settings_redaction_masks_query_keys_in_urls() {
+        let mut v = serde_json::json!({
+            "mcp_servers": [
+                {"name": "r", "command": "", "url": "https://h.example/mcp?api_key=SECRET"},
+                {"name": "l", "command": "node", "args": ["--endpoint", "https://h.example/?k=S2"]}
+            ],
+            "ollama_url": "http://127.0.0.1:11434"
+        });
+        redact_secrets(&mut v);
+        let out = v.to_string();
+        assert!(!out.contains("SECRET") && !out.contains("S2"), "{out}");
+        assert!(
+            out.contains("https://h.example/mcp?api_key=<redacted>"),
+            "{out}"
+        );
+        // Plain URLs are kept readable.
+        assert_eq!(v["ollama_url"], "http://127.0.0.1:11434");
+    }
 
     #[test]
     fn mask_url_userinfo_masks_query_values_and_fragment() {
