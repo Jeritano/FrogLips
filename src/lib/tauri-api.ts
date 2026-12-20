@@ -156,6 +156,7 @@ import type {
   ServerStatus,
   LlmpmServeStatus,
   ShellOpts,
+  SandboxStatus,
   ShellResult,
   SystemInfo,
   SkillFull,
@@ -612,17 +613,21 @@ export const api = {
     }),
   agentCancelShell: (opId: string) =>
     invoke<void>("agent_cancel_shell", { opId }),
+  /** Whether the shell sandbox is in force, and why not when it is off. */
+  agentSandboxStatus: () => invoke<SandboxStatus>("agent_sandbox_status"),
   agentRunCode: async (
     language: string,
     code: string,
     timeoutSecs?: number,
     opId?: string,
+    allowUnsandboxed?: boolean,
   ) =>
     invoke<ShellResult>("agent_run_code", {
       language,
       code,
       timeoutSecs: timeoutSecs ?? null,
       opId: opId ?? null,
+      allowUnsandboxed: allowUnsandboxed ?? null,
       // Approval bound to language+code (same fields the Rust side hashes).
       approval: await mintApproval("agent_run_code", {
         command: code,
@@ -940,9 +945,10 @@ export const api = {
       line: line ?? null,
       approval: await mintApproval("agent_open_path_in_editor", { path }),
     }),
-  agentApplescriptRun: async (script: string) =>
+  agentApplescriptRun: async (script: string, allowUnsandboxed?: boolean) =>
     invoke<ShellResult>("agent_applescript_run", {
       script,
+      allowUnsandboxed: allowUnsandboxed ?? null,
       // Sec re-review H-1: payload-bind the script body.
       approval: await mintApproval("agent_applescript_run", { script }),
     }),

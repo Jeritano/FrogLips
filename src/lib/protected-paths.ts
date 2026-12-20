@@ -1,0 +1,119 @@
+/**
+ * Lexical checks against the protected-path manifest for the renderer's risk
+ * badge. The Rust path gates are authoritative; these decide only whether a
+ * call must be confirmed on its own instead of riding a blanket approval.
+ *
+ * Names are compared the way macOS compares file names: canonical
+ * decomposition, full case folding and the HFS+-ignored characters removed,
+ * matching `fold_name` in src-tauri/src/security_manifest.rs.
+ */
+import securityManifest from "../../src-tauri/security-manifest.json";
+
+const IGNORABLE = /[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/gu;
+
+/** Fold one file name. Errs toward calling names equal (deny side only). */
+export function foldName(name: string): string {
+  if (/^[\x00-\x7F]*$/.test(name)) return name.toLowerCase();
+  let out = "";
+  for (const ch of name.normalize("NFD").replace(IGNORABLE, "")) {
+    // Per character, so no context rule (final sigma) changes the result.
+    for (const up of ch.toUpperCase()) out += up.toLowerCase();
+  }
+  return out.normalize("NFD");
+}
+
+/** Fold every component of a slash-separated path. */
+export function foldPath(path: string): string {
+  return path.split("/").map(foldName).join("/");
+}
+
+/** A hidden name spelled with non-ASCII characters that fold to plain ASCII. */
+export function isLookalikeHiddenName(name: string): boolean {
+  if (/^[\x00-\x7F]*$/.test(name)) return false;
+  const folded = foldName(name);
+  return folded.startsWith(".") && /^[\x00-\x7F]*$/.test(folded);
+}
+
+type Row = { path: string };
+const homeRows: readonly Row[] = securityManifest.protectedPaths.homeRelative;
+const absoluteRows: readonly Row[] = securityManifest.protectedPaths.absolute;
+
+const HOME_TOKENS: readonly string[] = homeRows.map((r) => foldPath(r.path));
+const ABSOLUTE_TOKENS: readonly string[] = absoluteRows.map((r) =>
+  foldPath(r.path),
+);
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const HOME_TOKEN_RES: readonly RegExp[] = HOME_TOKENS.map(
+  (t) => new RegExp(`(^|/)${escapeRe(t)}(/|$)`),
+);
+
+/** `~` or `/Users/<name>`, as typed by the model. */
+const HOME_ROOT = String.raw`(?:~|/users/[^/]+)`;
+
+/** Folders that hold a protected entry, relative to home or absolute. */
+function ancestorsOf(token: string): string[] {
+  const parts = token.split("/").filter(Boolean);
+  const out: string[] = [];
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join("/"));
+  return out;
+}
+const HOME_ANCESTOR_RE = new RegExp(
+  `^${HOME_ROOT}(?:/(?:${[...new Set(HOME_TOKENS.flatMap(ancestorsOf))]
+    .map(escapeRe)
+    .join("|")}))?/?$`,
+);
+const ABSOLUTE_ANCESTORS: ReadonlySet<string> = new Set(
+  ABSOLUTE_TOKENS.flatMap((t) => ancestorsOf(t).map((a) => `/${a}`)).filter(
+    (a) => a !== "/",
+  ),
+);
+
+/** True when a folded path is, or is inside, a manifest protected entry. */
+export function matchesProtectedPath(folded: string): boolean {
+  for (const tok of ABSOLUTE_TOKENS) {
+    if (folded === tok || folded.startsWith(`${tok}/`)) return true;
+  }
+  return HOME_TOKEN_RES.some((re) => re.test(folded));
+}
+
+/** True when a folded path is home, or a folder above a protected entry, so
+ *  moving or removing it would carry protected files to an unprotected path. */
+export function holdsProtectedPath(folded: string): boolean {
+  const p = folded.replace(/\/+$/, "") || "/";
+  return HOME_ANCESTOR_RE.test(p) || ABSOLUTE_ANCESTORS.has(p);
+}
+
+/** True when the file name of a folded path matches a credential name rule. */
+export function isCredentialName(folded: string): boolean {
+  const base = folded.split("/").pop() ?? folded;
+  const cb = securityManifest.credentialBasenames;
+  return (
+    cb.prefixes.some((p) => base.startsWith(p)) ||
+    cb.suffixes.some((s) => base.endsWith(s)) ||
+    cb.exact.includes(base)
+  );
+}
+
+const HOME_CONFIG_RE = new RegExp(`^${HOME_ROOT}/(?:\\.[^/]+|library)(?:/|$)`);
+/** iCloud Drive and File Provider folders hold documents, not settings. */
+const HOME_DOCUMENT_STORES_RE = new RegExp(
+  `^${HOME_ROOT}/library/(?:mobile documents|cloudstorage)(?:/|$)`,
+);
+
+/** True for a hidden entry directly in home (and anything inside it) or for
+ *  ~/Library: where shells, tools and macOS look for startup code and
+ *  settings. A write there is confirmed on its own unless it lands inside an
+ *  explicitly chosen workspace that is itself one of those folders. */
+export function isHomeConfigLocation(
+  folded: string,
+  workspaceRoot?: string | null,
+): boolean {
+  if (!HOME_CONFIG_RE.test(folded) || HOME_DOCUMENT_STORES_RE.test(folded)) {
+    return false;
+  }
+  if (!workspaceRoot) return true;
+  const ws = foldPath(workspaceRoot).replace(/\/+$/, "");
+  if (new RegExp(`^${HOME_ROOT}$`).test(ws)) return true;
+  return !(folded === ws || folded.startsWith(`${ws}/`));
+}

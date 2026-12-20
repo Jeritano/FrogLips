@@ -603,6 +603,15 @@ export interface ShellResult {
   exit_code: number;
   duration_ms: number;
   timed_out: boolean;
+  /** Whether the child ran inside the shell sandbox. */
+  sandboxed?: boolean;
+}
+
+/** Whether the shell sandbox is in force (`agent_sandbox_status`). */
+export interface SandboxStatus {
+  active: boolean;
+  /** Why it is off, when it is. */
+  reason: string | null;
 }
 
 export interface EditResult {
@@ -639,6 +648,9 @@ export interface ShellOpts {
   /** Per-call wall-clock budget in seconds. Clamped to [1, 600] server-side;
    * `undefined` falls back to the 30s default. */
   timeout_secs?: number;
+  /** Set only when a person approved this exact call after being told the
+   * sandbox is off. Without it nothing runs while the sandbox is unavailable. */
+  allow_unsandboxed?: boolean;
 }
 
 export type MemoryScope = "global" | "project" | "conversation";

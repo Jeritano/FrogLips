@@ -7,7 +7,14 @@ import { looksLikeSecret } from "../memory-client";
 import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
-import securityManifest from "../../../src-tauri/security-manifest.json";
+import {
+  foldPath,
+  holdsProtectedPath,
+  isCredentialName,
+  isHomeConfigLocation,
+  isLookalikeHiddenName,
+  matchesProtectedPath,
+} from "../protected-paths";
 
 // Re-exported for tests that import it from `./dispatch`.
 export { dryRunValidateUrl } from "./url-safety";
@@ -581,44 +588,31 @@ export function recordAuditSafe(input: AuditInput): void {
 
 /* ── Risk classifier hookups for dangerous tools ── */
 
-/**
- * Lowercased protected-path tokens from the SINGLE security manifest, used by
- * `isSensitive` to escalate the write-confirmation badge. UX-only (the Rust
- * path gates are authoritative), but sourcing the credential/home/system set
- * from the manifest means this badge can't fall behind the real gate. We keep
- * EVERY manifest entry — read- or write-flagged — since any of them landing a
- * write deserves the loud badge.
- *
- *   • homeTokens  — `$HOME`-relative subpaths, matched component-wise as
- *     `(^|/)<tok>(/|$)` against the normalized path.
- *   • absoluteTokens — literal absolute prefixes, matched with `startsWith`.
- */
-const MANIFEST_HOME_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.homeRelative.map((e) =>
-    e.path.toLowerCase(),
-  );
-const MANIFEST_ABSOLUTE_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.absolute.map(
-    (e) => `${e.path.toLowerCase()}/`,
-  );
-
-/** True when `lower` (already normalized + lowercased) falls under a manifest
- *  protected path. Component-anchored for home tokens so `~/.sshfoo` does not
- *  match `~/.ssh`; the `escapeRe` keeps regex metachars (`.`) literal. */
-function matchesManifestProtected(lower: string): boolean {
-  for (const tok of MANIFEST_ABSOLUTE_TOKENS) {
-    if (lower.startsWith(tok)) return true;
+/** Paths named in a unified diff's `---` / `+++` headers. */
+function patchPaths(patch: string): string[] {
+  const out: string[] = [];
+  for (const line of patch.split("\n")) {
+    const m = /^(?:---|\+\+\+) (.+)$/.exec(line);
+    if (!m) continue;
+    const p = m[1].split("\t")[0].trim();
+    if (p === "/dev/null") continue;
+    out.push(p.replace(/^[ab]\//, ""));
   }
-  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  for (const tok of MANIFEST_HOME_TOKENS) {
-    if (new RegExp(`(^|/)${escapeRe(tok)}(/|$)`).test(lower)) return true;
-  }
-  return false;
+  return out;
 }
 
+/**
+ * Risk for a tool call. File writes whose target is a manifest-protected path
+ * (the SAME set the Rust gate enforces, from security-manifest.json), a
+ * credential file name, a folder above a protected entry (for a move), a
+ * look-alike hidden name, or a startup/config location in home outside the
+ * chosen workspace are `destructive`, so no blanket approval waives them.
+ * `ctx.workspaceRoot` is the run's explicitly chosen workspace, if any.
+ */
 export async function classifyToolRisk(
   fnName: string,
   args: Record<string, unknown>,
+  ctx: { workspaceRoot?: string | null } = {},
 ): Promise<Risk> {
   // MCP-provided tools are out-of-process and attacker-influenceable — a
   // malicious or careless server could ship an `mcp__srv__delete_everything`
@@ -645,6 +639,8 @@ export async function classifyToolRisk(
   // loud-badge modal.
   if (
     fnName === "write_file" ||
+    fnName === "write_files" ||
+    fnName === "apply_patch" ||
     fnName === "edit_file" ||
     fnName === "multi_edit" ||
     fnName === "move_path" ||
@@ -663,6 +659,23 @@ export async function classifyToolRisk(
     if (typeof args.path === "string") candidates.push(args.path);
     if (typeof args.from === "string") candidates.push(args.from);
     if (typeof args.to === "string") candidates.push(args.to);
+    if (Array.isArray(args.files)) {
+      for (const f of args.files) {
+        if (isPlainObject(f) && typeof f.path === "string") {
+          candidates.push(f.path);
+        }
+      }
+    }
+    if (typeof args.patch === "string") {
+      // Relative diff paths resolve against the workspace, or home when none
+      // is set (`resolve_patch_path` in fs.rs).
+      for (const p of patchPaths(args.patch)) {
+        const abs = p.startsWith("/") || p.startsWith("~");
+        candidates.push(
+          abs ? p : `${(ctx.workspaceRoot ?? "~").replace(/\/+$/, "")}/${p}`,
+        );
+      }
+    }
     // Lexically collapse `/segment/../` so a model can't sidestep the
     // classifier with `/Users/me/../../etc/hosts` → `/etc/hosts`. Rust's
     // canonicalize is the authoritative gate, but if it failed AFTER the
@@ -702,18 +715,18 @@ export async function classifyToolRisk(
     // write layer does the authoritative check. `startsWith` anchors to
     // the path beginning so it isn't tricked by an arbitrary substring.
     const isSensitive = (raw: string): boolean => {
-      const lower = normalizePath(raw).toLowerCase();
-      const base = lower.split("/").pop() ?? lower;
-      const cb = securityManifest.credentialBasenames;
+      const normalized = normalizePath(raw);
+      const lower = foldPath(normalized);
       return (
         // Manifest-sourced credential / home / system protected paths — the
         // SAME set the Rust path gate enforces, so this badge can't lag behind
         // it. Covers ~/.ssh, ~/.aws, ~/.gnupg, gh/gcloud, browser profiles,
         // Keychains, /etc, /System, LaunchAgents, Froglips' own store, etc.
-        matchesManifestProtected(lower) ||
-        // Credential-style basenames anywhere (`.env*`, `credentials[.json]`).
-        cb.prefixes.some((p) => base.startsWith(p)) ||
-        cb.exact.includes(base) ||
+        matchesProtectedPath(lower) ||
+        // Credential file names anywhere (`.env*`, `credentials*`, keys, …).
+        isCredentialName(lower) ||
+        normalized.split("/").some(isLookalikeHiddenName) ||
+        isHomeConfigLocation(lower, ctx.workspaceRoot) ||
         // ── UX-only extras with NO Rust gate (kept verbatim) ──
         // System dirs not in the manifest's path list.
         lower.startsWith("/usr/") ||
@@ -731,6 +744,14 @@ export async function classifyToolRisk(
       );
     };
     if (candidates.some(isSensitive)) {
+      return "destructive";
+    }
+    // A move takes its source away: refuse to carry protected files along.
+    if (
+      fnName === "move_path" &&
+      typeof args.from === "string" &&
+      holdsProtectedPath(foldPath(normalizePath(args.from)))
+    ) {
       return "destructive";
     }
   }
