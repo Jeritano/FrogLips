@@ -191,3 +191,22 @@ describe("DiagnosticsPanel", () => {
     container.remove();
   });
 });
+
+describe("describeImport", () => {
+  it("calls out held prompts and memories awaiting review", async () => {
+    const { describeImport } = await import("../DiagnosticsPanel");
+    const text = describeImport("/x.json", {
+      conversations: 2,
+      messages: 5,
+      memories: 3,
+      memories_pending: 3,
+      system_prompts_held: 1,
+      hidden_rows_skipped: 4,
+      memories_skipped: 0,
+    });
+    expect(text).toContain("3 memory item(s) are waiting for review");
+    expect(text).toContain("1 conversation(s) came with a system prompt");
+    expect(text).toContain("4 hidden agent-run row(s)");
+    expect(text).not.toContain("tied to a conversation");
+  });
+});

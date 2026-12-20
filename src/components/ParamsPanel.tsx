@@ -125,6 +125,47 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
           <span className="params-hint">reply cap</span>
         </label>
       </div>
+      {draft.imported_system_prompt && (
+        <div
+          className="params-field params-field-wide"
+          data-testid="param-imported-system-prompt"
+          role="note"
+        >
+          <span>
+            This conversation was imported with a system prompt. It is not used
+            until you accept it.
+          </span>
+          <pre className="params-imported-prompt">
+            {draft.imported_system_prompt}
+          </pre>
+          <div className="params-panel-actions">
+            <button
+              type="button"
+              className="agent-toggle"
+              data-testid="param-imported-accept"
+              disabled={disabled}
+              onClick={() =>
+                commit({
+                  ...draft,
+                  system_prompt: draft.imported_system_prompt ?? null,
+                  imported_system_prompt: null,
+                })
+              }
+            >
+              Use as system prompt
+            </button>
+            <button
+              type="button"
+              className="agent-toggle"
+              data-testid="param-imported-discard"
+              disabled={disabled}
+              onClick={() => commit({ ...draft, imported_system_prompt: null })}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
       <label className="params-field params-field-wide">
         <span>System prompt</span>
         <textarea

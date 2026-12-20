@@ -45,7 +45,8 @@ export function parseConversationParams(
     return emptyParams();
   }
   const sys = obj.system_prompt;
-  return {
+  const held = obj.imported_system_prompt;
+  const out: ConversationParams = {
     temperature: clampNum(obj.temperature, 0, 2),
     top_p: clampNum(obj.top_p, 0, 1),
     // 2026-05-26 SE review round 2: a manually-edited localStorage with
@@ -70,6 +71,10 @@ export function parseConversationParams(
     })(),
     system_prompt: typeof sys === "string" && sys.trim() !== "" ? sys : null,
   };
+  if (typeof held === "string" && held.trim() !== "") {
+    out.imported_system_prompt = held;
+  }
+  return out;
 }
 
 /** True when every field is null (nothing to persist / send). */
@@ -78,7 +83,8 @@ export function paramsAreEmpty(p: ConversationParams): boolean {
     p.temperature == null &&
     p.top_p == null &&
     p.max_tokens == null &&
-    p.system_prompt == null
+    p.system_prompt == null &&
+    p.imported_system_prompt == null
   );
 }
 
@@ -95,5 +101,8 @@ export function serializeConversationParams(
     top_p: p.top_p,
     max_tokens: p.max_tokens,
     system_prompt: p.system_prompt,
+    ...(p.imported_system_prompt != null
+      ? { imported_system_prompt: p.imported_system_prompt }
+      : {}),
   });
 }

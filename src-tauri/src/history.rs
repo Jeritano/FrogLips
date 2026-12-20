@@ -371,6 +371,23 @@ pub(crate) fn vec_delete_rag_old_generation(
     );
 }
 
+/// Delete the vec0 rows for a corpus's chunks ABOVE `committed` (rows an
+/// interrupted ingest left unpublished). Best-effort; run before the
+/// rag_chunks delete so the ids still resolve.
+pub(crate) fn vec_delete_rag_above(tx: &rusqlite::Transaction<'_>, corpus_id: i64, committed: i64) {
+    if !vec0_available() || !matches!(table_exists(tx, VEC_RAG_CHUNKS), Ok(true)) {
+        return;
+    }
+    let _ = tx.execute(
+        &format!(
+            "DELETE FROM {VEC_RAG_CHUNKS} WHERE chunk_id IN (
+                SELECT id FROM rag_chunks WHERE corpus_id = ?1 AND id > ?2
+             )"
+        ),
+        params![corpus_id, committed],
+    );
+}
+
 /// Delete all vec0 rows belonging to a corpus (used by delete_corpus before the
 /// FK cascade drops the rag_chunks rows). Best-effort.
 pub(crate) fn vec_delete_rag_corpus(tx: &rusqlite::Transaction<'_>, corpus_id: i64) {
@@ -426,6 +443,17 @@ pub(crate) fn test_open_in_memory_with_vec() -> Connection {
     conn
 }
 
+/// Test-only: an in-memory connection carrying the full, current schema (the
+/// whole migration ladder applied), for tests of code that reads real tables.
+#[cfg(test)]
+pub(crate) fn test_migrated_in_memory() -> Connection {
+    let conn = test_open_in_memory_with_vec();
+    conn.execute_batch("PRAGMA foreign_keys=ON;")
+        .expect("foreign keys");
+    run_migrations(&conn).expect("full schema");
+    conn
+}
+
 /* ── Connection pool ── */
 
 pub(crate) struct SqliteManager {
@@ -452,7 +480,10 @@ impl ManageConnection for SqliteManager {
              PRAGMA cache_size=-16000;
              PRAGMA mmap_size=268435456;
              PRAGMA synchronous=NORMAL;
-             PRAGMA temp_store=MEMORY;",
+             PRAGMA temp_store=MEMORY;
+             -- Deleted rows are zeroed in their b-tree pages where that costs
+             -- no extra I/O, so deleted chat text does not linger in the file.
+             PRAGMA secure_delete=FAST;",
         )?;
         // P0 #6: bump prepared-statement cache so the busy code paths
         // (list_messages, search_text, memory recall) don't reparse SQL
@@ -1141,6 +1172,48 @@ const MIGRATIONS: &[Migration] = &[
                     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
                  END;
                  INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
+            )?;
+            Ok(())
+        },
+    },
+    // v33 — data hygiene. (a) RAG corpora record their glob filter and last
+    // published chunk id, and an existing keyword index is rebuilt once (see
+    // `rag::corpus_state_rung`). (b) Finished agent runs keep no content: the
+    // tombstone rows stay (so a closed run is never re-opened) but their tool
+    // output and typed answers are blanked, as `close_run` now does. (c)
+    // Conversation-scoped memories whose conversation was deleted (left with a
+    // NULL id by the SET NULL foreign key) are removed: no context can list
+    // them, and they belong to a conversation the user deleted.
+    Migration {
+        version: 33,
+        apply: |conn| {
+            crate::rag::corpus_state_rung(conn)?;
+            conn.execute(
+                "UPDATE messages SET content = '', images = NULL
+                 WHERE run_id IS NOT NULL AND run_done = 1 AND content <> ''",
+                [],
+            )?;
+            let orphan_ids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM memories
+                     WHERE scope = 'conversation' AND conversation_id IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                rows
+            };
+            if vec0_available() && table_exists(conn, VEC_MEMORIES)? {
+                for id in &orphan_ids {
+                    let _ = conn.execute(
+                        &format!("DELETE FROM {VEC_MEMORIES} WHERE memory_id = ?1"),
+                        params![id],
+                    );
+                }
+            }
+            conn.execute(
+                "DELETE FROM memories WHERE scope = 'conversation' AND conversation_id IS NULL",
+                [],
             )?;
             Ok(())
         },
@@ -1868,10 +1941,13 @@ pub fn list_conversations() -> Result<Vec<Conversation>> {
     Ok(rows)
 }
 
+/// Delete a conversation and everything that belongs only to it: its messages
+/// (cascade), its conversation-scoped memories, and any archived copy of its
+/// messages. Audit rows are kept with the reference cleared.
 pub fn delete_conversation(id: i64) -> Result<()> {
     // WS3: single-writer gate. All statements run on the one serialized
     // IMMEDIATE transaction `with_write` opens.
-    with_write(|tx| {
+    let dropped_memories = with_write(|tx| {
         // SQLite ALTER TABLE can't add a FOREIGN KEY ... ON DELETE SET NULL to
         // an existing column, so do the cascade in the app layer: any
         // conversation whose `parent_conv_id` points at the deleted row has its
@@ -1902,9 +1978,23 @@ pub fn delete_conversation(id: i64) -> Result<()> {
             "UPDATE agent_session_metrics SET conv_id = NULL WHERE conv_id = ?1",
             params![id],
         );
+        // Conversation-scoped memories would otherwise survive with a NULL
+        // conversation id (FK is SET NULL): unlistable, but still exported.
+        let dropped = crate::memory::delete_conversation_memories_in(tx, id)?;
         tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
-        Ok(())
-    })
+        Ok(dropped)
+    })?;
+    crate::memory::evict_cached(&dropped_memories);
+    // The archive lives in a separate file; a failure here is retried by the
+    // maintenance pass, which drops archived rows of deleted conversations.
+    if let Err(e) = crate::maintenance::purge_archived(id) {
+        crate::diagnostics::warn_with(
+            "history",
+            "archived copy of a deleted conversation not removed yet; the next maintenance pass removes it",
+            serde_json::json!({ "error": e.to_string() }),
+        );
+    }
+    Ok(())
 }
 
 /// Returns the conversation_id of the deleted message so callers can scope refresh events.
@@ -2316,6 +2406,19 @@ pub fn checkpoint_run(run_id: &str, conv_id: i64, turns: &[CheckpointTurn]) -> R
         );
     }
     with_write(|tx| {
+        // A closed run is final: a late write must not put content back.
+        let closed: bool = tx
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE conversation_id = ?1 AND run_id = ?2 AND run_done = 1 LIMIT 1",
+                params![conv_id, run_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if closed {
+            return Ok(0);
+        }
         // Incremental checkpoint (perf): the runner passes the CUMULATIVE turn
         // list each iteration, so the old delete-all-then-reinsert wrote
         // 1+2+…+K = O(K²) rows over a K-iteration run and tore down/rebuilt the
@@ -2495,18 +2598,19 @@ pub fn latest_unfinished_run(conv_id: i64) -> Result<Option<RunCheckpoint>> {
 /// served by `idx_messages_conv_run_turn`). Idempotent: re-closing an already-
 /// closed (or absent) run is a benign no-op.
 ///
-/// We KEEP the shadow rows (just flip the flag) rather than deleting them so the
-/// durable record survives for forensics; the periodic `cleanup_finished_runs`
-/// trim bounds their on-disk footprint. Returns the number of rows flipped.
+/// A closed run's content is no longer needed (it is never resumed), so it is
+/// blanked here: tool output and typed answers do not outlive the run. The rows
+/// stay as content-free tombstones so a late checkpoint write cannot re-open the
+/// run; `cleanup_finished_runs` trims them. Returns the number of rows flipped.
 pub fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
     if run_id.trim().is_empty() {
         anyhow::bail!("run_id must not be empty");
     }
     with_write(|tx| {
         let n = tx.execute(
-            "UPDATE messages SET run_done = 1
+            "UPDATE messages SET run_done = 1, content = '', images = NULL
              WHERE conversation_id = ?1 AND run_id = ?2 AND run_id IS NOT NULL
-               AND (run_done IS NULL OR run_done = 0)",
+               AND (run_done IS NULL OR run_done = 0 OR content <> '')",
             params![conv_id, run_id],
         )?;
         Ok(n)
@@ -3622,6 +3726,47 @@ mod tests {
             .unwrap()
     }
 
+    /// v33 blanks finished runs, drops memories orphaned by an earlier
+    /// conversation delete, and records RAG ingest state; open runs and
+    /// global memories are untouched.
+    #[test]
+    fn v33_rung_cleans_closed_runs_and_orphan_memories() {
+        let conn = test_open_in_memory_with_vec();
+        run_migrations(&conn).expect("full schema");
+        conn.execute_batch(
+            "INSERT INTO conversations (id, title, created_at) VALUES (1, 't', 0);
+             INSERT INTO messages (conversation_id, role, content, created_at, run_id, turn_index, run_done)
+               VALUES (1, 'tool', 'closed output', 0, 'run:a', 0, 1),
+                      (1, 'tool', 'open output', 0, 'run:b', 0, 0);
+             INSERT INTO memories (content, conversation_id, tags, status, created_at, scope)
+               VALUES ('orphan', NULL, '', 'active', 0, 'conversation'),
+                      ('keep', NULL, '', 'active', 0, 'global');
+             PRAGMA user_version = 32;",
+        )
+        .unwrap();
+        run_migrations(&conn).expect("v33");
+        let content = |run: &str| -> String {
+            conn.query_row(
+                "SELECT content FROM messages WHERE run_id = ?1",
+                params![run],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(content("run:a"), "");
+        assert_eq!(content("run:b"), "open output");
+        let mems: Vec<String> = conn
+            .prepare("SELECT content FROM memories ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(mems, vec!["keep".to_string()]);
+        assert!(column_exists(&conn, "rag_corpora", "filter_glob").unwrap());
+        assert!(column_exists(&conn, "rag_corpora", "committed_max_id").unwrap());
+    }
+
     /// A fresh DB run through the ladder lands on the final user_version with
     /// the complete current schema, and (when vec0 is linked) the vec0 tables
     /// materialize via the runtime backfill once data exists.
@@ -4039,10 +4184,23 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(surviving, 2, "close keeps the rows, only flips run_done");
+        assert_eq!(surviving, 2, "close keeps content-free tombstone rows");
+        let kept_bytes: i64 = get_db()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM messages
+                 WHERE conversation_id = ?1 AND run_id = ?2",
+                params![conv, run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_bytes, 0, "a closed run keeps no tool output");
 
         // Re-closing is a benign no-op (0 rows flipped, already done).
         assert_eq!(close_run(&run, conv).unwrap(), 0);
+        // A late checkpoint write cannot re-open or refill a closed run.
+        assert_eq!(checkpoint_run(&run, conv, &turns).unwrap(), 0);
+        assert!(latest_unfinished_run(conv).unwrap().is_none());
 
         // A newer open run wins over an older one.
         let run2 = format!("run:resume2:{}", std::process::id());

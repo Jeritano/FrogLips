@@ -1,6 +1,6 @@
 //! Long-term memory store commands (CRUD, search, promotion).
 
-use super::{blocking, MAX_EMBEDDING_DIMS, MAX_MEMORY_BYTES, MAX_QUERY_LEN, MAX_TAGS_LEN};
+use super::{blocking, MAX_EMBEDDING_DIMS, MAX_QUERY_LEN};
 use crate::memory;
 
 #[tauri::command]
@@ -15,41 +15,24 @@ pub async fn add_memory(
     scope: Option<String>,
     project_root: Option<String>,
 ) -> Result<i64, String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err("memory content empty".into());
-    }
-    if trimmed.len() > MAX_MEMORY_BYTES {
-        return Err(format!("memory exceeds {MAX_MEMORY_BYTES} bytes"));
-    }
     let st = status.as_deref().unwrap_or("active").to_string();
-    if !matches!(st.as_str(), "active" | "pending" | "archived") {
-        return Err(format!("invalid status: {st}"));
-    }
     // Default scope='global' preserves legacy caller behavior (callers that
     // pre-date scopes still produce global memories).
     let sc = scope.as_deref().unwrap_or("global").to_string();
-    if !matches!(sc.as_str(), "global" | "project" | "conversation") {
-        return Err(format!("invalid scope: {sc}"));
-    }
     let tags_s = tags.unwrap_or_default();
-    if tags_s.len() > MAX_TAGS_LEN {
-        return Err(format!("tags exceed {MAX_TAGS_LEN} chars"));
-    }
-    if tags_s.contains('\n') || tags_s.contains('\r') {
-        return Err("tags must not contain newlines".into());
-    }
+    let content = super::check_memory(
+        &content,
+        &tags_s,
+        &st,
+        &sc,
+        project_root.as_deref(),
+        conversation_id.is_some(),
+    )?;
     if let Some(emb) = &embedding {
         if emb.len() > MAX_EMBEDDING_DIMS {
             return Err(format!("embedding exceeds {MAX_EMBEDDING_DIMS} dims"));
         }
     }
-    if let Some(pr) = &project_root {
-        if pr.len() > 4096 {
-            return Err("project_root too long".into());
-        }
-    }
-    let content = trimmed.to_string();
     blocking(move || {
         memory::add_memory(
             &content,
@@ -84,12 +67,36 @@ pub async fn delete_memory(id: i64) -> Result<(), String> {
     blocking(move || memory::delete_memory(id)).await
 }
 
+/// `embedding`, when given, is stored only if the memory has none yet (an
+/// approved import), so it becomes reachable by vector recall.
 #[tauri::command]
-pub async fn update_memory_status(id: i64, status: String) -> Result<(), String> {
+pub async fn update_memory_status(
+    id: i64,
+    status: String,
+    embedding: Option<Vec<f32>>,
+) -> Result<(), String> {
     if !matches!(status.as_str(), "active" | "pending" | "archived") {
         return Err(format!("invalid status: {status}"));
     }
-    blocking(move || memory::update_memory_status(id, &status)).await
+    if let Some(emb) = &embedding {
+        if emb.len() > MAX_EMBEDDING_DIMS {
+            return Err(format!("embedding exceeds {MAX_EMBEDDING_DIMS} dims"));
+        }
+    }
+    blocking(move || {
+        if let Some(emb) = embedding {
+            // Best-effort: a mismatch keeps keyword recall and must not block approval.
+            if let Err(e) = memory::fill_missing_embedding(id, &emb) {
+                crate::diagnostics::warn_with(
+                    "memory",
+                    "approved memory kept without an embedding",
+                    serde_json::json!({ "id": id, "error": e.to_string() }),
+                );
+            }
+        }
+        memory::update_memory_status(id, &status)
+    })
+    .await
 }
 
 #[tauri::command]

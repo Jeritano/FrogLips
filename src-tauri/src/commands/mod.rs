@@ -44,6 +44,83 @@ pub const MAX_RAG_QUERY_LEN: usize = 4096;
 /// IPC call can't blow up the SQLite row size budget.
 pub const MAX_MESSAGE_IMAGES_BYTES: usize = 24 * 1024 * 1024;
 
+/* ── Record checks shared by live writes and data import ── */
+
+/// A message as accepted by `add_message`.
+pub(crate) fn check_message(role: &str, content: &str, images: Option<&str>) -> Result<(), String> {
+    if content.len() > MAX_MESSAGE_BYTES {
+        return Err(format!("message exceeds {MAX_MESSAGE_BYTES} bytes"));
+    }
+    if !matches!(role, "system" | "user" | "assistant") {
+        return Err(format!("invalid role: {role}"));
+    }
+    if let Some(j) = images {
+        if j.len() > MAX_MESSAGE_IMAGES_BYTES {
+            return Err(format!(
+                "images payload exceeds {MAX_MESSAGE_IMAGES_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A memory as accepted by `add_memory`; returns the trimmed content.
+/// `has_conversation` says whether a conversation id accompanies it.
+pub(crate) fn check_memory(
+    content: &str,
+    tags: &str,
+    status: &str,
+    scope: &str,
+    project_root: Option<&str>,
+    has_conversation: bool,
+) -> Result<String, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("memory content empty".into());
+    }
+    if trimmed.len() > MAX_MEMORY_BYTES {
+        return Err(format!("memory exceeds {MAX_MEMORY_BYTES} bytes"));
+    }
+    if !matches!(status, "active" | "pending" | "archived") {
+        return Err(format!("invalid status: {status}"));
+    }
+    if !matches!(scope, "global" | "project" | "conversation") {
+        return Err(format!("invalid scope: {scope}"));
+    }
+    if tags.len() > MAX_TAGS_LEN {
+        return Err(format!("tags exceed {MAX_TAGS_LEN} chars"));
+    }
+    if tags.contains('\n') || tags.contains('\r') {
+        return Err("tags must not contain newlines".into());
+    }
+    if let Some(pr) = project_root {
+        if pr.len() > 4096 {
+            return Err("project_root too long".into());
+        }
+    }
+    if scope == "project" && project_root.is_none_or(|s| s.trim().is_empty()) {
+        return Err("scope=project requires project_root".into());
+    }
+    if scope == "conversation" && !has_conversation {
+        return Err("scope=conversation requires conversation_id".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Conversation params as accepted by `update_conversation_params`: absent, or
+/// a bounded JSON object.
+pub(crate) fn check_params(params: Option<&str>) -> Result<(), String> {
+    let Some(raw) = params else { return Ok(()) };
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Err("params payload too large".into());
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v) if v.is_object() => Ok(()),
+        Ok(_) => Err("params must be a JSON object".into()),
+        Err(e) => Err(format!("params is not valid JSON: {e}")),
+    }
+}
+
 /* ── Validators ── */
 static OLLAMA_MODEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9._:@/-]+$").unwrap());
 static HF_REPO_RE: Lazy<Regex> =

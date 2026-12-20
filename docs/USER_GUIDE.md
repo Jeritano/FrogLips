@@ -160,14 +160,18 @@ drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
 **Ingest folder**. Indexing runs on the backend and reports how many files and
 chunks it created.
 
-**The corpus manifest:** each indexed corpus shows its **chunk count** and how
-long ago it was last indexed. When the source files on disk have changed since
-the last index, a yellow **Stale** badge appears next to the corpus name.
+**The corpus manifest:** each indexed corpus shows its **chunk count**, how
+long ago it was last indexed, and its glob filter if it has one. When the
+source files covered by that filter have changed since the last index, a yellow
+**Stale** badge appears next to the corpus name.
 
 **Re-index:** click the ↻ button on a corpus row to re-ingest it from its
-recorded folder. Unchanged files take a fast copy-forward path (no re-embed), so
-re-indexing is cheap when little changed. A stale corpus is also refreshed on
-the app's daily maintenance pass; this button is the on-demand path.
+recorded folder with its recorded filter. Unchanged files take a fast
+copy-forward path (no re-embed), so re-indexing is cheap when little changed. A
+stale corpus is also refreshed on the app's daily maintenance pass, always with
+its recorded filter; this button is the on-demand path. Corpora indexed before
+filters were recorded show **filter not recorded**: they are never refreshed
+automatically, and the ↻ button asks which filter to use before re-ingesting.
 
 **Click-to-open hits:** the **Test search (debug)** box runs the real retriever
 against a corpus and lists the top hits with their relevance score and a
@@ -540,14 +544,26 @@ Open the **Diagnostics** panel from the menu.
   `~/.local-llm-app/crash.log`. The Diagnostics panel has a refreshable
   crash-log section showing recorded panics (or an empty state when there are
   none). Everything stays on disk — there is no telemetry.
-- **Diagnostics bundle**: export a single archive (logs + crash log + redacted
-  settings) to attach to a bug report. API keys and other secrets are redacted
-  before it is written. The app version is shown in the Diagnostics header
+- **Diagnostics bundle**: export a single archive (newest log + crash log + a
+  summary of non-sensitive settings) to attach to a bug report. Keys, tokens,
+  your profile, contact lists, MCP arguments and environment, paths and URL
+  paths are left out, and credential-shaped text in the logs is masked.
+  Masking is pattern-based, so look through the bundle before attaching it
+  to a public issue. The app version is shown in the Diagnostics header
   (next to the title), and a **Report an issue** link opens the GitHub tracker.
-- **Data backup**: take an online backup of the conversation database.
+- **Data backup**: take an online backup of the conversation database. The
+  backup is compacted, so text you already deleted is not carried into it, and
+  the file is readable only by your account.
 - **Export / import**: export your conversations, messages, and memory to a
-  versioned JSON file, and import one back. Import is **additive** — it merges
-  into your existing data inside a transaction rather than overwriting it.
+  versioned JSON file, and import one back. The export holds what you can see
+  in each chat (hidden agent-run state is left out) and is readable only by
+  your account. Import is **additive** — it merges into your existing data
+  inside a transaction rather than overwriting it. Imported memories wait in
+  the Memory panel's review queue until you approve them, and a system prompt
+  that came with an imported conversation is held in that conversation's
+  **Params** panel until you choose **Use as system prompt**.
+- **Deleting a conversation** also deletes its conversation-scoped memories and
+  any archived copy of its messages.
 
 Your data also self-protects: on startup Froglips integrity-checks the
 database and, if it finds corruption, quarantines the bad file and starts

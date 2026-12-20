@@ -2,7 +2,7 @@
 
 use tauri::Emitter;
 
-use super::{blocking, MAX_MESSAGE_BYTES, MAX_MESSAGE_IMAGES_BYTES, MAX_TITLE_LEN};
+use super::{blocking, MAX_MESSAGE_BYTES, MAX_TITLE_LEN};
 use crate::history;
 
 #[tauri::command]
@@ -55,19 +55,7 @@ pub async fn add_message(
     images_json: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<i64, String> {
-    if content.len() > MAX_MESSAGE_BYTES {
-        return Err(format!("message exceeds {MAX_MESSAGE_BYTES} bytes"));
-    }
-    if !matches!(role.as_str(), "system" | "user" | "assistant") {
-        return Err(format!("invalid role: {role}"));
-    }
-    if let Some(j) = images_json.as_deref() {
-        if j.len() > MAX_MESSAGE_IMAGES_BYTES {
-            return Err(format!(
-                "images payload exceeds {MAX_MESSAGE_IMAGES_BYTES} bytes"
-            ));
-        }
-    }
+    super::check_message(&role, &content, images_json.as_deref())?;
     let id = blocking(move || {
         history::add_message(
             conversation_id,
@@ -159,11 +147,7 @@ pub async fn delete_message(id: i64, app: tauri::AppHandle) -> Result<(), String
 /// rejected — the column never holds unparseable garbage.
 #[tauri::command]
 pub async fn update_conversation_params(id: i64, params: Option<String>) -> Result<(), String> {
-    if let Some(p) = params.as_deref() {
-        if p.len() > MAX_MESSAGE_BYTES {
-            return Err("params payload too large".into());
-        }
-    }
+    super::check_params(params.as_deref())?;
     blocking(move || history::update_conversation_params(id, params.as_deref())).await
 }
 

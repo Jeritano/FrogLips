@@ -348,6 +348,22 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
                            )",
                         params![now, cutoff, active_floor],
                     )?;
+                    // Archived rows of conversations the user has deleted
+                    // (left by older builds, or a purge that failed) go now.
+                    // Conversation ids are AUTOINCREMENT, never reused.
+                    let orphans = conn.execute(
+                        "DELETE FROM arch.messages_archive
+                         WHERE conversation_id NOT IN (SELECT id FROM main.conversations)",
+                        [],
+                    )?;
+                    if orphans > 0 {
+                        crate::diagnostics::info(
+                            "maintenance",
+                            &format!(
+                                "removed {orphans} archived message(s) of deleted conversations"
+                            ),
+                        );
+                    }
                     // M4: honor `hard_delete_archived`. Once opted in (default
                     // off — archive-not-delete stays the contract), prune rows
                     // that have lived in the archive past the retention window.
@@ -501,6 +517,11 @@ pub fn refresh_stale_corpora() -> RefreshReport {
     };
     for c in &corpora {
         report.checked += 1;
+        // A corpus whose filter was never recorded could be widened to the
+        // whole folder by a refresh; it waits for the user to re-ingest.
+        if !c.filter_known {
+            continue;
+        }
         let stale = match crate::rag::corpus_stale(&c.name) {
             Ok(s) => s,
             Err(e) => {
@@ -518,7 +539,7 @@ pub fn refresh_stale_corpora() -> RefreshReport {
         match crate::rag::ingest_folder(crate::rag::IngestOpts {
             name: c.name.clone(),
             root: c.root_path.clone(),
-            glob: None,
+            glob: c.glob.clone(),
         }) {
             Ok(rep) => {
                 report.refreshed += 1;
@@ -742,13 +763,24 @@ pub fn start_maintenance_scheduler(
     });
 }
 
-/* ── Recovery: restore archived messages ── */
+/* ── Deletion: archived copies follow their conversation ── */
 
-/// Restore every archived message for `conversation_id` back into the live
-/// `messages` table, then delete them from the archive. Makes archive-not-delete
-/// real: an archived conversation can be fully reconstituted. Returns the number
-/// of messages restored. Atomic via the write gate.
-pub fn restore_archived(conversation_id: i64) -> Result<usize> {
+/// Remove the archived messages of `conversation_id` (called when the user
+/// deletes the conversation). Returns rows removed; a missing archive is 0.
+pub fn purge_archived(conversation_id: i64) -> Result<usize> {
+    with_archive(|conn| {
+        conn.execute(
+            "DELETE FROM arch.messages_archive WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(Into::into)
+    })
+}
+
+/// Run `f` inside one write-gated IMMEDIATE transaction on a pooled connection
+/// with the archive attached as `arch`. No-op (0) when the archive file or its
+/// table does not exist.
+fn with_archive(f: impl FnOnce(&rusqlite::Connection) -> Result<usize>) -> Result<usize> {
     let archive = archive_db_path()?;
     if !archive.exists() {
         return Ok(0);
@@ -757,7 +789,7 @@ pub fn restore_archived(conversation_id: i64) -> Result<usize> {
     let archive_str = archive.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("ATTACH DATABASE '{archive_str}' AS arch"))
         .context("attach archive db")?;
-    let restored = (|| -> Result<usize> {
+    let out = (|| -> Result<usize> {
         let has_table: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM arch.sqlite_master \
@@ -771,41 +803,7 @@ pub fn restore_archived(conversation_id: i64) -> Result<usize> {
         }
         history::with_write_lock(|| {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            let inner = (|| -> Result<usize> {
-                // The parent conversation may have been DELETED after its
-                // messages were archived (the archive snapshots the title for
-                // exactly this case). Recreate a stub from the snapshotted title
-                // first, or the restored messages would be orphaned / violate the
-                // messages→conversations FK (review M5). INSERT OR IGNORE is a
-                // no-op when the conversation still exists; HAVING COUNT(*)>0
-                // means no stub is created when there's nothing to restore.
-                conn.execute(
-                    "INSERT OR IGNORE INTO conversations (id, title, created_at)
-                     SELECT ?1,
-                            COALESCE(MIN(conversation_title), 'Restored conversation'),
-                            COALESCE(MIN(created_at), strftime('%s','now'))
-                     FROM arch.messages_archive
-                     WHERE conversation_id = ?1
-                     HAVING COUNT(*) > 0",
-                    params![conversation_id],
-                )?;
-                // Re-insert with the ORIGINAL ids (the archive preserves them).
-                // The FTS insert-trigger reindexes each restored row.
-                let n = conn.execute(
-                    "INSERT OR IGNORE INTO messages
-                        (id, conversation_id, role, content, created_at, model, images)
-                     SELECT id, conversation_id, role, content, created_at, model, images
-                     FROM arch.messages_archive
-                     WHERE conversation_id = ?1",
-                    params![conversation_id],
-                )?;
-                conn.execute(
-                    "DELETE FROM arch.messages_archive WHERE conversation_id = ?1",
-                    params![conversation_id],
-                )?;
-                Ok(n)
-            })();
-            match inner {
+            match f(&conn) {
                 Ok(n) => {
                     conn.execute_batch("COMMIT")?;
                     Ok(n)
@@ -818,7 +816,52 @@ pub fn restore_archived(conversation_id: i64) -> Result<usize> {
         })
     })();
     let _ = conn.execute_batch("DETACH DATABASE arch");
-    restored
+    out
+}
+
+/* ── Recovery: restore archived messages ── */
+
+/// Restore every archived message for `conversation_id` back into the live
+/// `messages` table, then delete them from the archive. Makes archive-not-delete
+/// real: an archived conversation can be fully reconstituted. Returns the number
+/// of messages restored. Atomic via the write gate. Deleting a conversation
+/// removes its archived copy, so only conversations that still exist (or
+/// archives written before that rule) have anything to restore.
+pub fn restore_archived(conversation_id: i64) -> Result<usize> {
+    with_archive(|conn| {
+        // Archives written by older builds can still hold messages of a
+        // conversation deleted later (the archive snapshots the title for
+        // this case). Recreate a stub from the snapshotted title first, or
+        // the restored messages would be orphaned / violate the
+        // messages→conversations FK (review M5). INSERT OR IGNORE is a
+        // no-op when the conversation still exists; HAVING COUNT(*)>0
+        // means no stub is created when there's nothing to restore.
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations (id, title, created_at)
+             SELECT ?1,
+                    COALESCE(MIN(conversation_title), 'Restored conversation'),
+                    COALESCE(MIN(created_at), strftime('%s','now'))
+             FROM arch.messages_archive
+             WHERE conversation_id = ?1
+             HAVING COUNT(*) > 0",
+            params![conversation_id],
+        )?;
+        // Re-insert with the ORIGINAL ids (the archive preserves them).
+        // The FTS insert-trigger reindexes each restored row.
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO messages
+                (id, conversation_id, role, content, created_at, model, images)
+             SELECT id, conversation_id, role, content, created_at, model, images
+             FROM arch.messages_archive
+             WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        conn.execute(
+            "DELETE FROM arch.messages_archive WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        Ok(n)
+    })
 }
 
 /* ── Tests ── */
@@ -927,6 +970,109 @@ mod tests {
         // Cleanup.
         history::delete_conversation(quiet).unwrap();
         history::delete_conversation(active).unwrap();
+    }
+
+    /// Deleting a conversation removes its archived copy and its
+    /// conversation-scoped memories; other conversations' data is untouched.
+    #[test]
+    fn deleting_a_conversation_removes_archive_and_scoped_memories() {
+        let _guard = maint_test_lock();
+        let now = now_unix();
+        let doomed = history::create_conversation(
+            &format!("__test_maint_doomed_{}", std::process::id()),
+            None,
+        )
+        .unwrap();
+        let keep = history::create_conversation(
+            &format!("__test_maint_keep_{}", std::process::id()),
+            None,
+        )
+        .unwrap();
+        for c in [doomed, keep] {
+            let m = history::add_message(c, "user", "aged text", None, None).unwrap();
+            history::with_write(|tx| {
+                tx.execute(
+                    "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+                    params![now - 2 * 365 * 86_400, m],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let scoped = crate::memory::add_memory(
+            "pinned in doomed chat",
+            Some(doomed),
+            None,
+            "",
+            None,
+            "active",
+            "conversation",
+            None,
+        )
+        .unwrap();
+        let global = crate::memory::add_memory(
+            "global from doomed chat",
+            Some(doomed),
+            None,
+            "",
+            None,
+            "active",
+            "global",
+            None,
+        )
+        .unwrap();
+        let cfg = MaintenanceConfig {
+            enabled: true,
+            archive_messages: true,
+            archive_age_days: 365,
+            active_window_secs: 86_400,
+            hard_delete_archived: false,
+            archive_retention_days: 365,
+            auto_vacuum: false,
+            idle_interval_hours: 6,
+        };
+        assert!(run_archive_phase(&cfg).ran);
+        let archived = |c: i64| -> i64 {
+            let conn = get_db().unwrap();
+            let a = archive_db_path()
+                .unwrap()
+                .to_string_lossy()
+                .replace('\'', "''");
+            conn.execute_batch(&format!("ATTACH DATABASE '{a}' AS arch"))
+                .unwrap();
+            let n = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM arch.messages_archive WHERE conversation_id = ?1",
+                    params![c],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute_batch("DETACH DATABASE arch").unwrap();
+            n
+        };
+        assert!(archived(doomed) >= 1 && archived(keep) >= 1);
+        history::delete_conversation(doomed).unwrap();
+        assert_eq!(
+            archived(doomed),
+            0,
+            "archived copy must go with the conversation"
+        );
+        assert!(archived(keep) >= 1, "other archives untouched");
+        let exists = |id: i64| -> i64 {
+            get_db()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(exists(scoped), 0, "conversation-scoped memory deleted");
+        assert_eq!(exists(global), 1, "global memory kept");
+        let _ = crate::memory::delete_memory(global);
+        let _ = restore_archived(keep);
+        history::delete_conversation(keep).unwrap();
     }
 
     /// Agent checkpoint "shadow" rows (non-null run_id, migration v28) are

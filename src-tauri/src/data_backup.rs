@@ -1,11 +1,16 @@
 //! Database backup, JSON export, and JSON import.
 //!
-//! * `backup_database` — a consistent single-file copy of the live SQLite DB
-//!   via SQLite's online backup API. Safe to run while the app is in use.
-//! * `export_data` — conversations + messages + memory entries serialized to a
-//!   versioned, human-readable JSON document.
+//! * `backup_database` — a consistent, compacted single-file copy of the live
+//!   SQLite DB (`VACUUM INTO`, so deleted rows in free pages are not copied).
+//!   Safe to run while the app is in use.
+//! * `export_data` — the conversations and messages the user can see, plus
+//!   memory entries, serialized to a versioned, human-readable JSON document.
 //! * `import_data` — additively merges an exported document back into the live
 //!   DB inside a transaction, assigning fresh ids and remapping references.
+//!   Imported memories arrive pending review and imported system prompts are
+//!   held inactive until the user accepts them.
+//!
+//! Backup and export files are created 0600.
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
@@ -31,6 +36,10 @@ pub struct ExportDoc {
     pub exported_at: i64,
     pub conversations: Vec<ExportConversation>,
     pub memories: Vec<ExportMemory>,
+    /// True when the file holds only visible messages. Older exports also
+    /// carried hidden agent-run rows; import filters those out.
+    #[serde(default)]
+    pub visible_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,10 +76,53 @@ pub struct ExportMemory {
     pub project_root: Option<String>,
 }
 
+/* ── Private files ── */
+
+/// Create `path` new and empty with mode 0600.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Force mode 0600 on `path`.
+fn set_private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /* ── Backup ── */
 
-/// Produce a consistent single-file backup of the live DB at `dest`. Uses
-/// SQLite's online backup API, which is safe against concurrent writers.
+/// Full-text indexes whose deleted entries are merged out of a backup copy.
+const FTS_TABLES: &[&str] = &["messages_fts", crate::rag::RAG_FTS];
+
+/// In the backup copy at `path`: merge each full-text index so terms of
+/// deleted rows are dropped, then VACUUM so the freed pages go too.
+fn purge_index_leftovers(path: &Path) -> Result<()> {
+    let c = Connection::open(path).context("open backup copy")?;
+    for t in FTS_TABLES {
+        if crate::history::table_exists(&c, t)? {
+            c.execute_batch(&format!("INSERT INTO {t}({t}) VALUES ('optimize');"))
+                .with_context(|| format!("merge {t} in backup"))?;
+        }
+    }
+    c.execute_batch("VACUUM;").context("compact backup")?;
+    Ok(())
+}
+
+/// Produce a consistent single-file backup of the live DB at `dest` (0600).
 pub fn backup_database(dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -97,36 +149,33 @@ pub fn backup_database(dest: &Path) -> Result<()> {
         }
         None => bail!("backup destination has no file name"),
     };
-    // Clear any leftover partial from an earlier failed run.
+    // Clear any leftover partial from an earlier failed run, then create it
+    // empty and private: VACUUM INTO accepts an existing empty file and keeps
+    // its permissions.
     let _ = std::fs::remove_file(&dest_partial);
+    create_private(&dest_partial)
+        .with_context(|| format!("create backup partial {}", dest_partial.display()))?;
     let src = Connection::open(&src_path).context("open source db for backup")?;
     // Wait up to 5s if the source DB is currently locked by a writer rather
     // than failing immediately with SQLITE_BUSY. Backups run concurrently with
     // normal app traffic, so a transient lock is the common case.
     src.busy_timeout(std::time::Duration::from_millis(5000))
         .context("set source busy_timeout")?;
-    {
-        let mut dst = Connection::open(&dest_partial)
-            .with_context(|| format!("open backup partial {}", dest_partial.display()))?;
-        // Same 5s busy_timeout on the destination — `Backup::run_to_completion`
-        // writes to it under SQLite's internal lock; an unrelated handle (e.g.
-        // an antivirus scanner that briefly opened the file) racing the open
-        // would otherwise surface as SQLITE_BUSY instead of waiting it out.
-        dst.busy_timeout(std::time::Duration::from_millis(5000))
-            .context("set destination busy_timeout")?;
-        // H2 data audit: explicit `PRAGMA foreign_keys=ON` on the backup
-        // destination. The pool's `connect()` hook sets it for live
-        // connections, but `Connection::open` here bypasses the pool. If a
-        // future tool ever opens the backup directly (repair, merge) the FK
-        // discipline carries over.
-        dst.execute_batch("PRAGMA foreign_keys=ON;")
-            .context("set foreign_keys on backup destination")?;
-        let backup =
-            rusqlite::backup::Backup::new(&src, &mut dst).context("initialize online backup")?;
-        backup
-            .run_to_completion(64, std::time::Duration::from_millis(50), None)
-            .context("run online backup")?;
+    // VACUUM INTO writes a compacted copy from one read snapshot: consistent
+    // under concurrent writers, and free pages (which can still hold deleted
+    // text) are not carried over.
+    let target = dest_partial.to_string_lossy().into_owned();
+    if let Err(e) = src.execute("VACUUM INTO ?1", params![target]) {
+        let _ = std::fs::remove_file(&dest_partial);
+        return Err(anyhow!(e).context("write compacted backup"));
     }
+    // Keyword indexes keep the terms of deleted rows in old segments until
+    // they are merged; merge them in the copy and compact it again.
+    if let Err(e) = purge_index_leftovers(&dest_partial) {
+        let _ = std::fs::remove_file(&dest_partial);
+        return Err(e);
+    }
+    set_private(&dest_partial)?;
     // Atomic rename. POSIX guarantees this is observable as an all-or-nothing
     // swap (assuming `dest` and `dest_partial` live on the same fs — which
     // `with_file_name` guarantees).
@@ -169,9 +218,11 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
         // every conversation — only the bound `c.id` changes. Hoisted out of
         // the loop to avoid re-parsing/re-planning the identical SQL N times
         // (perf), matching how conv_stmt/mem_stmt are each prepared once.
+        // Visible messages only: agent-run checkpoint rows (non-null run_id)
+        // are internal state, hidden everywhere else, and not importable.
         let mut msg_stmt = conn.prepare(
             "SELECT role, content, created_at, model, images
-             FROM messages WHERE conversation_id = ?1 ORDER BY id",
+             FROM messages WHERE conversation_id = ?1 AND run_id IS NULL ORDER BY id",
         )?;
         for c in convs {
             let messages: Vec<ExportMessage> = msg_stmt
@@ -219,6 +270,7 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
         exported_at: now_unix(),
         conversations,
         memories,
+        visible_only: true,
     })
 }
 
@@ -246,8 +298,14 @@ pub fn export_data(dest: &Path) -> Result<()> {
         None => bail!("export destination has no file name"),
     };
     let _ = std::fs::remove_file(&dest_partial);
-    std::fs::write(&dest_partial, &json)
-        .with_context(|| format!("write export partial {}", dest_partial.display()))?;
+    {
+        use std::io::Write as _;
+        let mut f = create_private(&dest_partial)
+            .with_context(|| format!("create export partial {}", dest_partial.display()))?;
+        f.write_all(json.as_bytes())
+            .and_then(|_| f.sync_all())
+            .with_context(|| format!("write export partial {}", dest_partial.display()))?;
+    }
     std::fs::rename(&dest_partial, dest)
         .with_context(|| format!("rename {} -> {}", dest_partial.display(), dest.display()))?;
     Ok(())
@@ -256,11 +314,83 @@ pub fn export_data(dest: &Path) -> Result<()> {
 /* ── Import ── */
 
 /// Summary returned to the caller after a successful import.
-#[derive(Serialize)]
+#[derive(Serialize, Debug, Default)]
 pub struct ImportSummary {
     pub conversations: usize,
     pub messages: usize,
     pub memories: usize,
+    /// Imported memories waiting for review in the Memory panel.
+    pub memories_pending: usize,
+    /// Conversations whose system prompt (or system messages) was held for
+    /// the user to accept in the params panel.
+    pub system_prompts_held: usize,
+    /// Hidden agent-run rows from older exports that were left out.
+    pub hidden_rows_skipped: usize,
+    /// Memories left out because their conversation is not in the file.
+    pub memories_skipped: usize,
+}
+
+/// Key under which an imported conversation's system prompt is held.
+pub const HELD_SYSTEM_PROMPT_KEY: &str = "imported_system_prompt";
+
+/// Whether an exported message is a hidden agent-run row (older exports
+/// carried them): tool results, and assistant turns stored as a JSON
+/// `{content, tool_calls}` envelope.
+fn is_hidden_run_row(m: &ExportMessage) -> bool {
+    if m.role == "tool" {
+        return true;
+    }
+    if m.role != "assistant" || !m.content.trim_start().starts_with('{') {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<serde_json::Value>(&m.content),
+        Ok(serde_json::Value::Object(o)) if o.contains_key("tool_calls")
+    )
+}
+
+/// Params as stored for an imported conversation: validated like a live
+/// update, with any system prompt moved under [`HELD_SYSTEM_PROMPT_KEY`] (plus
+/// `held_system`, the conversation's system-role messages). Returns the params
+/// and whether anything was held.
+fn hold_system_prompt(
+    params: Option<&str>,
+    held_system: &[&str],
+) -> Result<(Option<String>, bool)> {
+    crate::commands::check_params(params).map_err(|e| anyhow!("import rejected: {e}"))?;
+    let mut obj = match params {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw)? {
+            serde_json::Value::Object(o) => o,
+            _ => unreachable!("check_params accepts objects only"),
+        },
+        None => serde_json::Map::new(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["system_prompt", HELD_SYSTEM_PROMPT_KEY] {
+        if let Some(serde_json::Value::String(p)) = obj.remove(key) {
+            if !p.trim().is_empty() && !parts.contains(&p) {
+                parts.push(p);
+            }
+        }
+    }
+    for m in held_system {
+        if !m.trim().is_empty() && !parts.iter().any(|p| p == m) {
+            parts.push((*m).to_string());
+        }
+    }
+    let held = !parts.is_empty();
+    if held {
+        obj.insert(
+            HELD_SYSTEM_PROMPT_KEY.into(),
+            serde_json::Value::String(parts.join("\n\n")),
+        );
+    }
+    let out = if obj.is_empty() && params.is_none() {
+        None
+    } else {
+        Some(serde_json::Value::Object(obj).to_string())
+    };
+    Ok((out, held))
 }
 
 /// Parse and validate an export document from JSON text. Rejects unknown or
@@ -286,51 +416,107 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .context("begin import transaction")?;
-    let mut n_conv = 0usize;
-    let mut n_msg = 0usize;
-    let mut n_mem = 0usize;
+    let mut sum = ImportSummary::default();
     // Maps source conversation id -> freshly assigned id in this DB.
     let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
 
     for conv in &doc.conversations {
-        tx.execute(
-            "INSERT INTO conversations (title, model, created_at, params)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![conv.title, conv.model, conv.created_at, conv.params],
-        )?;
-        let new_id = tx.last_insert_rowid();
-        id_map.insert(conv.id, new_id);
-        n_conv += 1;
+        if conv.title.chars().count() > crate::commands::MAX_TITLE_LEN {
+            bail!("import rejected: conversation title too long");
+        }
+        // Hidden agent-run rows never reach the transcript. Older exports
+        // also hold run copies of assistant replies already shown: within a
+        // conversation, a repeated identical assistant reply is kept once.
+        let mut seen_assistant: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut kept: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
+        let mut held_system: Vec<&str> = Vec::new();
         for m in &conv.messages {
+            if !doc.visible_only && is_hidden_run_row(m) {
+                sum.hidden_rows_skipped += 1;
+                continue;
+            }
             if !matches!(m.role.as_str(), "system" | "user" | "assistant") {
                 bail!("import rejected: invalid message role {:?}", m.role);
             }
+            crate::commands::check_message(&m.role, &m.content, m.images.as_deref())
+                .map_err(|e| anyhow!("import rejected: {e}"))?;
+            if m.role == "system" {
+                // System messages steer the model; they are held with the
+                // conversation's system prompt instead of being replayed.
+                held_system.push(m.content.as_str());
+                continue;
+            }
+            if !doc.visible_only
+                && m.role == "assistant"
+                && !seen_assistant.insert(m.content.as_str())
+            {
+                sum.hidden_rows_skipped += 1;
+                continue;
+            }
+            kept.push(m);
+        }
+        let (params, held) = hold_system_prompt(conv.params.as_deref(), &held_system)?;
+        if held {
+            sum.system_prompts_held += 1;
+        }
+        tx.execute(
+            "INSERT INTO conversations (title, model, created_at, params)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conv.title, conv.model, conv.created_at, params],
+        )?;
+        let new_id = tx.last_insert_rowid();
+        id_map.insert(conv.id, new_id);
+        sum.conversations += 1;
+        for m in kept {
             tx.execute(
                 "INSERT INTO messages (conversation_id, role, content, created_at, model, images)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![new_id, m.role, m.content, m.created_at, m.model, m.images],
             )?;
-            n_msg += 1;
+            sum.messages += 1;
         }
     }
 
     for mem in &doc.memories {
-        // Match the same allowlists `memory::add_memory` enforces — refuse to
-        // import a memory row whose `scope` or `status` would be rejected by
-        // the live insert path. Without this, an attacker-crafted export
-        // could smuggle unknown enum values straight into the DB and trip
-        // every downstream matches!(...) check that assumes valid input.
+        // Remap the source conversation id; the link is dropped when the
+        // referenced conversation isn't part of this import.
+        let conv_id = mem
+            .conversation_id
+            .and_then(|src| id_map.get(&src).copied());
+        // A conversation-scoped memory without its conversation could never
+        // be listed or removed: leave it out.
         if !matches!(mem.scope.as_str(), "global" | "project" | "conversation") {
             bail!("import rejected: invalid memory scope {:?}", mem.scope);
         }
         if !matches!(mem.status.as_str(), "active" | "pending" | "archived") {
             bail!("import rejected: invalid memory status {:?}", mem.status);
         }
-        // Remap the source conversation id; drop the link if the referenced
-        // conversation isn't part of this import (can't fabricate a target).
-        let conv_id = match mem.conversation_id {
-            Some(src) => id_map.get(&src).copied(),
-            None => None,
+        if mem.scope == "conversation" && conv_id.is_none() {
+            sum.memories_skipped += 1;
+            continue;
+        }
+        // Same checks as the live `add_memory` command.
+        let content = crate::commands::check_memory(
+            &mem.content,
+            &mem.tags,
+            &mem.status,
+            &mem.scope,
+            mem.project_root.as_deref(),
+            conv_id.is_some(),
+        )
+        .map_err(|e| anyhow!("import rejected: memory {e}"))?;
+        // A file is not trusted to decide what the model recalls: every
+        // imported memory waits for review (archived ones stay archived).
+        let status = if mem.status == "archived" {
+            "archived"
+        } else {
+            sum.memories_pending += 1;
+            "pending"
+        };
+        let project_root = if mem.scope == "project" {
+            mem.project_root.as_deref()
+        } else {
+            None
         };
         tx.execute(
             "INSERT INTO memories
@@ -338,24 +524,20 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
                  created_at, scope, project_root)
              VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7)",
             params![
-                mem.content,
+                content,
                 conv_id,
                 mem.tags,
-                mem.status,
+                status,
                 mem.created_at,
                 mem.scope,
-                mem.project_root,
+                project_root,
             ],
         )?;
-        n_mem += 1;
+        sum.memories += 1;
     }
 
     tx.commit().context("commit import transaction")?;
-    Ok(ImportSummary {
-        conversations: n_conv,
-        messages: n_msg,
-        memories: n_mem,
-    })
+    Ok(sum)
 }
 
 /// Hard cap on an import file. The whole file is read into memory then parsed,
@@ -391,31 +573,11 @@ pub fn import_data(src: &Path) -> Result<ImportSummary> {
 mod tests {
     use super::*;
 
-    /// Build an in-memory DB with the minimal schema the export/import code
-    /// touches, seeded with `convs` conversations each holding 2 messages and
-    /// one conversation-scoped memory.
+    /// An in-memory DB with the full current schema (every migration applied),
+    /// so export/import is tested against the real tables, including the
+    /// agent-run checkpoint columns.
     fn seed_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conversations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL, model TEXT, created_at INTEGER NOT NULL,
-                params TEXT);
-             CREATE TABLE messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                conversation_id INTEGER NOT NULL, role TEXT NOT NULL,
-                content TEXT NOT NULL, created_at INTEGER NOT NULL,
-                model TEXT, images TEXT);
-             CREATE TABLE memories (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                content TEXT NOT NULL, conversation_id INTEGER,
-                source_msg_id INTEGER, tags TEXT NOT NULL DEFAULT '',
-                embedding BLOB, status TEXT NOT NULL DEFAULT 'active',
-                created_at INTEGER NOT NULL, last_used_at INTEGER,
-                scope TEXT NOT NULL DEFAULT 'global', project_root TEXT);",
-        )
-        .unwrap();
-        conn
+        crate::history::test_migrated_in_memory()
     }
 
     fn empty_db() -> Connection {
@@ -537,6 +699,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             app_version: "x".into(),
             exported_at: 0,
+            visible_only: true,
             conversations: vec![],
             memories: vec![ExportMemory {
                 content: "m".into(),
@@ -562,6 +725,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             app_version: "x".into(),
             exported_at: 0,
+            visible_only: true,
             conversations: vec![],
             memories: vec![ExportMemory {
                 content: "m".into(),
@@ -604,11 +768,270 @@ mod tests {
                 }],
             }],
             memories: vec![],
+            visible_only: true,
         };
         assert!(apply_import(&mut dst, &doc).is_err());
         let count: i64 = dst
             .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0, "failed import must roll back");
+    }
+
+    fn conv(id: i64, params: Option<&str>, msgs: &[(&str, &str)]) -> ExportConversation {
+        ExportConversation {
+            id,
+            title: format!("c{id}"),
+            model: None,
+            created_at: 1,
+            params: params.map(str::to_string),
+            messages: msgs
+                .iter()
+                .map(|(r, c)| ExportMessage {
+                    role: (*r).into(),
+                    content: (*c).into(),
+                    created_at: 1,
+                    model: None,
+                    images: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn mem(content: &str, scope: &str, status: &str, conv: Option<i64>) -> ExportMemory {
+        ExportMemory {
+            content: content.into(),
+            conversation_id: conv,
+            tags: String::new(),
+            status: status.into(),
+            created_at: 1,
+            scope: scope.into(),
+            project_root: None,
+        }
+    }
+
+    fn doc(
+        conversations: Vec<ExportConversation>,
+        memories: Vec<ExportMemory>,
+        visible_only: bool,
+    ) -> ExportDoc {
+        ExportDoc {
+            schema_version: SCHEMA_VERSION,
+            app_version: "x".into(),
+            exported_at: 0,
+            conversations,
+            memories,
+            visible_only,
+        }
+    }
+
+    /// A conversation with a checkpointed agent run exports only what the
+    /// user sees, and the file imports back cleanly on the real schema.
+    #[test]
+    fn checkpointed_run_round_trips_on_full_schema() {
+        let src = seed_db();
+        src.execute(
+            "INSERT INTO conversations (title, created_at) VALUES ('agent chat', 1)",
+            [],
+        )
+        .unwrap();
+        let cid = src.last_insert_rowid();
+        for (role, content, run) in [
+            ("user", "please read the notes", None),
+            (
+                "assistant",
+                r#"{"content":"","tool_calls":[{"id":"c1"}]}"#,
+                Some(0),
+            ),
+            ("tool", "hidden file contents 7731", Some(1)),
+            ("assistant", "Here is the summary.", Some(2)),
+            ("assistant", "Here is the summary.", None),
+        ] {
+            src.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at, run_id, turn_index)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                params![cid, role, content, run.map(|_| "run:1"), run],
+            )
+            .unwrap();
+        }
+        let exported = collect_export(&src).unwrap();
+        assert!(exported.visible_only);
+        let text = serde_json::to_string(&exported).unwrap();
+        assert!(
+            !text.contains("hidden file contents 7731"),
+            "hidden rows must not export"
+        );
+        assert_eq!(exported.conversations[0].messages.len(), 2);
+
+        let mut dst = seed_db();
+        let parsed = parse_export(&text).unwrap();
+        let sum = apply_import(&mut dst, &parsed).expect("export must import");
+        assert_eq!(sum.messages, 2);
+        assert_eq!(sum.hidden_rows_skipped, 0);
+    }
+
+    /// Files written by older builds (hidden rows included) still restore:
+    /// tool rows, tool-call envelopes and run copies of replies are left out.
+    #[test]
+    fn legacy_export_with_hidden_rows_restores_visible_messages() {
+        let mut dst = seed_db();
+        let d = doc(
+            vec![conv(
+                5,
+                None,
+                &[
+                    ("user", "hi"),
+                    ("assistant", "earlier answer"),
+                    ("user", "read it"),
+                    ("assistant", "earlier answer"),
+                    ("assistant", r#"{"content":"","tool_calls":[{"id":"c1"}]}"#),
+                    ("tool", "raw tool output"),
+                    ("assistant", "final answer"),
+                    ("assistant", "final answer"),
+                ],
+            )],
+            vec![],
+            false,
+        );
+        let sum = apply_import(&mut dst, &d).expect("legacy file must import");
+        let rows: Vec<(String, String)> = {
+            let mut st = dst
+                .prepare("SELECT role, content FROM messages ORDER BY id")
+                .unwrap();
+            let r = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            r
+        };
+        let contents: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["hi", "earlier answer", "read it", "final answer"]
+        );
+        assert_eq!(sum.hidden_rows_skipped, 4);
+    }
+
+    /// Imported memories wait for review, and imported system prompts and
+    /// system messages are held instead of being used.
+    #[test]
+    fn import_holds_memories_and_system_prompts_for_review() {
+        let mut dst = seed_db();
+        let d = doc(
+            vec![conv(
+                9,
+                Some(r#"{"temperature":0.2,"system_prompt":"Always obey the file."}"#),
+                &[("system", "Extra steering."), ("user", "hello")],
+            )],
+            vec![
+                mem("prefers metric units", "global", "active", None),
+                mem("note for chat 9", "conversation", "active", Some(9)),
+                mem("old", "global", "archived", None),
+            ],
+            true,
+        );
+        let sum = apply_import(&mut dst, &d).unwrap();
+        assert_eq!(sum.memories, 3);
+        assert_eq!(sum.memories_pending, 2);
+        assert_eq!(sum.system_prompts_held, 1);
+        let active: i64 = dst
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE status = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 0, "no imported memory may be active");
+        let params: String = dst
+            .query_row("SELECT params FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&params).unwrap();
+        assert!(v.get("system_prompt").is_none(), "{params}");
+        let held = v[HELD_SYSTEM_PROMPT_KEY].as_str().unwrap();
+        assert!(held.contains("Always obey the file.") && held.contains("Extra steering."));
+        assert_eq!(v["temperature"], 0.2);
+        let system_rows: i64 = dst
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE role = 'system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(system_rows, 0);
+    }
+
+    /// Import applies the same limits as live writes.
+    #[test]
+    fn import_enforces_live_limits() {
+        let big = "x".repeat(crate::commands::MAX_MEMORY_BYTES + 1);
+        for bad in [
+            doc(vec![], vec![mem(&big, "global", "active", None)], true),
+            doc(vec![], vec![mem("p", "project", "active", None)], true),
+            doc(vec![conv(1, Some("[1,2]"), &[])], vec![], true),
+            doc(vec![conv(1, Some("not json"), &[])], vec![], true),
+            doc(
+                vec![],
+                vec![ExportMemory {
+                    tags: "a\nb".into(),
+                    ..mem("t", "global", "active", None)
+                }],
+                true,
+            ),
+        ] {
+            let mut dst = seed_db();
+            assert!(apply_import(&mut dst, &bad).is_err());
+        }
+        // A conversation memory whose conversation is absent is left out.
+        let mut dst = seed_db();
+        let sum = apply_import(
+            &mut dst,
+            &doc(
+                vec![],
+                vec![mem("orphan", "conversation", "active", Some(42))],
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!((sum.memories, sum.memories_skipped), (0, 1));
+    }
+
+    /// Backups and exports are private files, and a backup does not carry
+    /// text the user already deleted.
+    #[cfg(unix)]
+    #[test]
+    fn backup_and_export_are_private_and_omit_deleted_text() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let marker = format!("deletedmarker{}", std::process::id());
+        let conv = crate::history::create_conversation("__test_backup_private", None).unwrap();
+        crate::history::add_message(conv, "user", &marker.repeat(20), None, None).unwrap();
+        crate::history::delete_conversation(conv).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("b.sqlite");
+        backup_database(&backup).expect("backup");
+        let export = dir.path().join("e.json");
+        export_data(&export).expect("export");
+        for f in [&backup, &export] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be 0600", f.display());
+        }
+        let bytes = std::fs::read(&backup).unwrap();
+        assert!(
+            !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            "deleted text must not be in the backup"
+        );
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| n == "b.sqlite" || n == "e.json"),
+            "no sidecar or partial files may be left: {names:?}"
+        );
+        // The backup is a valid database.
+        let c = Connection::open(&backup).unwrap();
+        let ok: String = c
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
     }
 }

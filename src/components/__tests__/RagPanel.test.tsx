@@ -125,4 +125,91 @@ describe("RagPanel", () => {
     });
     container.remove();
   });
+
+  it("re-ingest reuses the stored filter, and asks when it is unknown", async () => {
+    const { api } = await import("../../lib/tauri-api");
+    const list = api.ragListCorpora as unknown as ReturnType<typeof vi.fn>;
+    const ingest = api.ragIngestFolder as unknown as ReturnType<typeof vi.fn>;
+    const now = Math.floor(Date.now() / 1000);
+    const previous = list.getMockImplementation();
+    list.mockResolvedValue([
+      {
+        id: 1,
+        name: "docs-only",
+        root_path: "/tmp/demo",
+        chunk_count: 3,
+        created_at: now - 100,
+        updated_at: now - 10,
+        glob: "**/*.md",
+        filter_known: true,
+      },
+      {
+        id: 2,
+        name: "legacy",
+        root_path: "/tmp/old",
+        chunk_count: 3,
+        created_at: now - 100,
+        updated_at: now - 10,
+        glob: null,
+        filter_known: false,
+      },
+    ]);
+    ingest.mockClear();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RagPanel />);
+    });
+    await flush();
+    expect(container.textContent).toContain("**/*.md");
+    expect(container.textContent).toContain("filter not recorded");
+
+    const reDocs = container.querySelector(
+      '[data-testid="rag-reingest-docs-only"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      reDocs.click();
+    });
+    await flush();
+    expect(ingest).toHaveBeenCalledWith("docs-only", "/tmp/demo", "**/*.md");
+
+    ingest.mockClear();
+    const reLegacy = container.querySelector(
+      '[data-testid="rag-reingest-legacy"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      reLegacy.click();
+    });
+    await flush();
+    expect(ingest).not.toHaveBeenCalled();
+    const ask = container.querySelector('[data-testid="rag-filter-ask"]');
+    expect(ask).not.toBeNull();
+    const globInput = container.querySelector(
+      '[data-testid="rag-filter-ask-glob"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      const desc = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(globInput),
+        "value",
+      );
+      desc?.set?.call(globInput, "**/*.txt");
+      globInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      (
+        container.querySelector(
+          '[data-testid="rag-filter-ask-go"]',
+        ) as HTMLButtonElement
+      ).click();
+    });
+    await flush();
+    expect(ingest).toHaveBeenCalledWith("legacy", "/tmp/old", "**/*.txt");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    if (previous) list.mockImplementation(previous);
+  });
 });
