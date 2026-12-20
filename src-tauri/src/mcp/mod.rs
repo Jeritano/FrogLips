@@ -191,7 +191,7 @@ impl RemoteTransport {
     /// HTTP client for this server. Rebuilt when the proxy setting changed
     /// since it was built, so a running server follows the current proxy.
     async fn http(&self) -> Result<reqwest::Client> {
-        let now = crate::net::proxy_url();
+        let now = proxy_now();
         if *self.client_proxy.read() == now {
             return Ok(self.client.read().clone());
         }
@@ -635,30 +635,71 @@ impl ServerHandle {
 static REGISTRY: Lazy<RwLock<HashMap<String, Arc<ServerHandle>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
+/// The proxy setting every MCP decision is made against.
+#[cfg(not(test))]
+fn proxy_now() -> Option<String> {
+    crate::net::proxy_url()
+}
+
+// Tests read a per-thread proxy so they don't race tests that set the global.
+#[cfg(test)]
+thread_local! {
+    static TEST_PROXY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn proxy_now() -> Option<String> {
+    TEST_PROXY.with(|p| p.borrow().clone())
+}
+
 /// Local servers the user agreed, this session, to run under the current
-/// proxy. Keyed by name, command and proxy URL.
+/// proxy. Keyed by name, launch binding and proxy URL.
 static PROXY_ACKS: Lazy<RwLock<std::collections::HashSet<String>>> =
     Lazy::new(|| RwLock::new(std::collections::HashSet::new()));
 
-fn proxy_ack_key(name: &str, command: &str, proxy: &str) -> String {
-    format!("{name}\u{0}{command}\u{0}{proxy}")
+/// Canonical identity of a local server launch: program, arguments in order
+/// and the sorted names of its variables. Same value the start approval binds.
+pub fn launch_binding(
+    command: &str,
+    args: &[String],
+    env: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let mut env_keys: Vec<String> = env.map(|e| e.keys().cloned().collect()).unwrap_or_default();
+    env_keys.sort();
+    let payload = crate::commands::agent::ApprovalPayload {
+        mcp_command: Some(command.to_string()),
+        mcp_args: Some(args.to_vec()),
+        mcp_env_keys: Some(env_keys),
+        ..Default::default()
+    };
+    crate::commands::agent::binding_for("mcp_start_server", &payload)
+}
+
+fn proxy_ack_key(name: &str, binding: &str, proxy: &str) -> String {
+    format!("{name}\u{0}{binding}\u{0}{proxy}")
 }
 
 /// The proxy a local server would be started under, when the user has not yet
-/// agreed to run it that way; `None` when no question is needed.
-pub fn stdio_proxy_question(name: &str, command: &str) -> Option<String> {
-    let proxy = crate::net::proxy_url()?;
+/// agreed to run this exact launch that way; `None` when no question is needed.
+pub fn stdio_proxy_question(name: &str, binding: &str) -> Option<String> {
+    let proxy = proxy_now()?;
     (!PROXY_ACKS
         .read()
-        .contains(&proxy_ack_key(name, command, &proxy)))
+        .contains(&proxy_ack_key(name, binding, &proxy)))
     .then_some(proxy)
 }
 
-/// Record that the user agreed to run this local server under `proxy`.
-pub fn accept_stdio_proxy(name: &str, command: &str, proxy: &str) {
+/// Record that the user agreed to run this exact launch under `proxy`.
+pub fn accept_stdio_proxy(name: &str, binding: &str, proxy: &str) {
     PROXY_ACKS
         .write()
-        .insert(proxy_ack_key(name, command, proxy));
+        .insert(proxy_ack_key(name, binding, proxy));
+}
+
+/// Forget every proxy agreement recorded for `name`.
+fn forget_stdio_proxy_acks(name: &str) {
+    let prefix = format!("{name}\u{0}");
+    PROXY_ACKS.write().retain(|k| !k.starts_with(&prefix));
 }
 
 /// What the user is told before a local server starts under the proxy.
@@ -782,12 +823,12 @@ pub async fn start_server(
     if command.trim().is_empty() {
         bail!("command must not be empty");
     }
-    let proxy_at_start = crate::net::proxy_url();
-    let agreed = proxy_at_start.as_deref().is_some_and(|p| {
-        PROXY_ACKS
-            .read()
-            .contains(&proxy_ack_key(&name, &command, p))
-    });
+    let proxy_at_start = proxy_now();
+    let binding = launch_binding(&command, &args, env.as_ref());
+    let agreed = match (proxy_at_start.as_deref(), binding.as_deref()) {
+        (Some(p), Some(b)) => PROXY_ACKS.read().contains(&proxy_ack_key(&name, b, p)),
+        _ => false,
+    };
     stdio_proxy_gate(&name, proxy_at_start.as_deref(), agreed)?;
 
     // Stop any existing server with the same name (idempotent restart).
@@ -1239,7 +1280,24 @@ async fn finish_start(handle: Arc<ServerHandle>, name: String) -> Result<Vec<Too
     }
     *handle.last_error.write() = None;
 
-    REGISTRY.write().insert(name, handle);
+    REGISTRY.write().insert(name.clone(), handle.clone());
+
+    // A proxy change saved while this local server was starting missed it in
+    // the registry sweep; re-checked after the insert so one of the two sees it.
+    if let Transport::Stdio(t) = &handle.transport {
+        if let Err(e) =
+            stdio_proxy_current(&name, t.proxy_at_start.as_deref(), proxy_now().as_deref())
+        {
+            {
+                let mut g = REGISTRY.write();
+                if g.get(&name).is_some_and(|h| Arc::ptr_eq(h, &handle)) {
+                    g.remove(&name);
+                }
+            }
+            handle.shutdown().await;
+            return Err(e);
+        }
+    }
 
     Ok(tools)
 }
@@ -1455,7 +1513,7 @@ pub(crate) async fn server_reach(raw: &str) -> ServerReach {
     if is_local_only_name(&bare) {
         return local;
     }
-    if crate::net::proxy_enabled() {
+    if proxy_now().is_some() {
         return public;
     }
     let Some(host) = url.host_str().map(str::to_string) else {
@@ -1537,7 +1595,7 @@ pub(crate) async fn build_client_pinned(
     check_url_scope(url, scope)?;
     let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
     let bare = bare_host(&parsed)?;
-    let plan = connect_plan(&bare, crate::net::proxy_url().as_deref())?;
+    let plan = connect_plan(&bare, proxy_now().as_deref())?;
     let mut builder = crate::net::client_builder()
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
@@ -1710,7 +1768,7 @@ pub async fn start_remote_server(
 
     // SSRF / DNS-rebinding-hardened client (validate + pin + no redirects),
     // built for the proxy setting read just before it.
-    let client_proxy = crate::net::proxy_url();
+    let client_proxy = proxy_now();
     let client = build_pinned_client(&url).await?;
 
     if let Some(existing) = REGISTRY.write().remove(&name) {
@@ -1818,6 +1876,7 @@ pub async fn remove_server(name: &str) -> Result<()> {
         h.shutdown().await;
     }
     credentials::delete_all(name);
+    forget_stdio_proxy_acks(name);
     Ok(())
 }
 
@@ -2025,11 +2084,7 @@ async fn call_tool_unfenced(server: &str, tool: &str, args_json: Value) -> Resul
     };
     let handle = handle.ok_or_else(|| anyhow!("no MCP server named '{}'", server))?;
     if let Transport::Stdio(t) = &handle.transport {
-        stdio_proxy_current(
-            server,
-            t.proxy_at_start.as_deref(),
-            crate::net::proxy_url().as_deref(),
-        )?;
+        stdio_proxy_current(server, t.proxy_at_start.as_deref(), proxy_now().as_deref())?;
     }
 
     let params = json!({
@@ -2132,7 +2187,7 @@ pub async fn shutdown_all() {
 /// current one, when a proxy is on. Call after the proxy setting changes.
 /// Returns the names stopped.
 pub async fn stop_local_servers_off_proxy() -> Vec<String> {
-    let now = crate::net::proxy_url();
+    let now = proxy_now();
     let stale: Vec<_> = {
         let mut g = REGISTRY.write();
         let names: Vec<String> = g
@@ -2574,6 +2629,123 @@ done
         assert!(!grant_issued_bearer(Some("pasted"), &grant("at-1")));
         assert!(!grant_issued_bearer(None, &grant("at-1")));
         assert!(!grant_issued_bearer(Some(""), &grant("")));
+    }
+
+    /// Sets this thread's proxy for MCP decisions; cleared on drop.
+    struct TestProxy;
+    impl TestProxy {
+        fn set(p: Option<&str>) -> Self {
+            TEST_PROXY.with(|c| *c.borrow_mut() = p.map(str::to_string));
+            TestProxy
+        }
+    }
+    impl Drop for TestProxy {
+        fn drop(&mut self) {
+            TEST_PROXY.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_agreement_covers_only_the_exact_launch_and_ends_on_removal() {
+        let p = "socks5h://127.0.0.1:9050";
+        let _proxy = TestProxy::set(Some(p));
+        let name = "ack-test-1";
+        let args = vec!["-y".to_string(), "pkg-a".to_string()];
+        let env: HashMap<String, String> = [("TOKEN".to_string(), "v".to_string())].into();
+        let agreed = launch_binding("npx", &args, Some(&env)).unwrap();
+        assert_eq!(stdio_proxy_question(name, &agreed).as_deref(), Some(p));
+        accept_stdio_proxy(name, &agreed, p);
+        assert!(stdio_proxy_question(name, &agreed).is_none());
+        // Env values may change; the agreed launch is the same.
+        let env2: HashMap<String, String> = [("TOKEN".to_string(), "w".to_string())].into();
+        assert!(
+            stdio_proxy_question(name, &launch_binding("npx", &args, Some(&env2)).unwrap())
+                .is_none()
+        );
+        // Other arguments or variable names are another program: ask again.
+        let other_args = vec!["-y".to_string(), "pkg-b".to_string()];
+        assert!(stdio_proxy_question(
+            name,
+            &launch_binding("npx", &other_args, Some(&env)).unwrap()
+        )
+        .is_some());
+        let env3: HashMap<String, String> = [("NODE_OPTIONS".to_string(), "x".to_string())].into();
+        assert!(
+            stdio_proxy_question(name, &launch_binding("npx", &args, Some(&env3)).unwrap())
+                .is_some()
+        );
+        // A different proxy needs its own agreement.
+        {
+            let _other = TestProxy::set(Some("socks5h://127.0.0.1:1"));
+            assert!(stdio_proxy_question(name, &agreed).is_some());
+        }
+        let _proxy = TestProxy::set(Some(p));
+        // Removing the server forgets the agreement.
+        remove_server(name).await.unwrap();
+        assert!(stdio_proxy_question(name, &agreed).is_some());
+    }
+
+    #[tokio::test]
+    async fn start_refuses_a_launch_the_user_did_not_agree_to_under_the_proxy() {
+        let p = "socks5h://127.0.0.1:9050";
+        let _proxy = TestProxy::set(Some(p));
+        let name = "ack-test-2";
+        let args = vec!["/nonexistent/a.sh".to_string()];
+        accept_stdio_proxy(name, &launch_binding("/bin/sh", &args, None).unwrap(), p);
+        let other = vec!["/nonexistent/b.sh".to_string()];
+        let err = start_server(name.into(), "/bin/sh".into(), other, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("anonymizing proxy is on"), "{err}");
+        forget_stdio_proxy_acks(name);
+    }
+
+    #[tokio::test]
+    async fn proxy_turned_on_while_a_local_server_starts_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.sh");
+        // Slow tools/list leaves time for the proxy to change mid-start.
+        let slow = STDIO_SERVER.replacen(
+            "*'\"method\":\"tools/list\"'*)\n",
+            "*'\"method\":\"tools/list\"'*)\n      sleep 1\n",
+            1,
+        );
+        assert_ne!(slow, STDIO_SERVER);
+        std::fs::write(&script, slow).unwrap();
+        let name = "stdio-race-1";
+        let start = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            vec![script.to_string_lossy().into_owned()],
+            None,
+        );
+        let flip = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            TEST_PROXY.with(|c| *c.borrow_mut() = Some("socks5h://127.0.0.1:9050".into()));
+        };
+        let _reset = TestProxy;
+        let (res, ()) = tokio::join!(start, flip);
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("anonymizing proxy changed"), "{err}");
+        assert!(!list_servers().iter().any(|s| s.name == name));
+    }
+
+    #[test]
+    fn mcp_http_clients_come_from_the_proxy_aware_factory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let src = std::fs::read_to_string(&path).unwrap();
+            for needle in ["Client::builder(", "ClientBuilder::new(", "Client::new("] {
+                let hits = src
+                    .lines()
+                    .filter(|l| l.contains(needle) && !l.contains("\"Client::"))
+                    .filter(|l| !l.contains("\"ClientBuilder::"))
+                    .count();
+                assert_eq!(hits, 0, "{} builds a client with {needle}", path.display());
+            }
+        }
     }
 
     #[test]

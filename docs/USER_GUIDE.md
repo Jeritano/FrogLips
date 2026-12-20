@@ -431,8 +431,9 @@ settings), remote servers and sign-in go through the proxy; a server on your
 local network can't be reached that way, so Froglips says so instead of
 connecting directly. A local (stdio) server is a separate program: Froglips
 gives it the proxy settings, but it could ignore them. So with the proxy on,
-starting a local server first asks you to confirm (**Cancel** is the default),
-local servers are not started automatically at launch, and a local server that
+starting a local server first asks you to confirm (**Cancel** is the default;
+it asks again if the server's command, arguments or variable names change, or
+after the server is removed), local servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
 it again to use it.
 

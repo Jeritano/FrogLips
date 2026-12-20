@@ -28,23 +28,16 @@ pub async fn mcp_start_server(
     // program + its arg vector + the set of variables it will read.
     let args_vec = args.unwrap_or_default();
     let env_map = env.unwrap_or_default();
-    let mut env_keys: Vec<String> = env_map.keys().cloned().collect();
-    env_keys.sort(); // canonicalize so the binding is stable across HashMap order
-    let payload = ApprovalPayload {
-        mcp_command: Some(command.clone()),
-        mcp_args: Some(args_vec.clone()),
-        mcp_env_keys: Some(env_keys),
-        ..Default::default()
-    };
-    let Some(expected) = binding_for("mcp_start_server", &payload) else {
+    let Some(expected) = mcp::launch_binding(&command, &args_vec, Some(&env_map)) else {
         return Err("internal: mcp_start_server binding missing".into());
     };
     if !approval::consume_with_binding("mcp_start_server", &approval, &expected) {
         return Err("tool approval required or expired".into());
     }
     // With the anonymizing proxy on, a local program may ignore it: ask once
-    // per server and proxy setting, in a dialog the webview cannot answer.
-    if let Some(proxy) = mcp::stdio_proxy_question(&name, &command) {
+    // per server, exact launch and proxy setting, in a dialog the webview
+    // cannot answer.
+    if let Some(proxy) = mcp::stdio_proxy_question(&name, &expected) {
         let msg = mcp::stdio_proxy_message(&name, &command);
         if !mcp::confirm::ask(
             &app,
@@ -56,7 +49,7 @@ pub async fn mcp_start_server(
         {
             return Err(format!("'{name}' was not started."));
         }
-        mcp::accept_stdio_proxy(&name, &command, &proxy);
+        mcp::accept_stdio_proxy(&name, &expected, &proxy);
     }
     mcp::start_server(name, command, args_vec, Some(env_map))
         .await
