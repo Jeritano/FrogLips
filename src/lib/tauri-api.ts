@@ -28,6 +28,9 @@ export interface ApprovalPayload {
   mcp_env_keys?: string[];
   mcp_server?: string;
   mcp_tool?: string;
+  /** Shell, code and AppleScript: a person approved running this one call
+   *  without the shell sandbox. Bound into the token. */
+  unsandboxed?: boolean;
 }
 
 /**
@@ -609,7 +612,10 @@ export const api = {
       command,
       opts: opts ?? null,
       opId: opId ?? null,
-      approval: await mintApproval("agent_run_shell", { command }),
+      approval: await mintApproval("agent_run_shell", {
+        command,
+        unsandboxed: opts?.allow_unsandboxed === true || undefined,
+      }),
     }),
   agentCancelShell: (opId: string) =>
     invoke<void>("agent_cancel_shell", { opId }),
@@ -632,6 +638,7 @@ export const api = {
       approval: await mintApproval("agent_run_code", {
         command: code,
         text: language,
+        unsandboxed: allowUnsandboxed === true || undefined,
       }),
     }),
   agentWriteFile: async (path: string, content: string) =>
@@ -950,7 +957,10 @@ export const api = {
       script,
       allowUnsandboxed: allowUnsandboxed ?? null,
       // Sec re-review H-1: payload-bind the script body.
-      approval: await mintApproval("agent_applescript_run", { script }),
+      approval: await mintApproval("agent_applescript_run", {
+        script,
+        unsandboxed: allowUnsandboxed === true || undefined,
+      }),
     }),
   agentCallApi: async (input: {
     api: string;
