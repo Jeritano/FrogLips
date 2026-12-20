@@ -201,27 +201,28 @@ pub fn run() {
                             return;
                         };
                         let name = cfg.name.clone();
-                        // Remote (streamable-HTTP) server: token comes from the
-                        // Keychain (account mcp:<name>), never settings.json.
-                        let start_res = if let Some(url) = cfg.url.clone() {
-                            let token = crate::settings::keychain_get(&format!("mcp:{}", cfg.name));
-                            tokio::time::timeout(
-                                Duration::from_secs(15),
-                                mcp::start_remote_server(cfg.name, url, token),
-                            )
-                            .await
-                        } else {
-                            let env_opt = if cfg.env.is_empty() {
-                                None
+                        // Remote (streamable-HTTP) server: only a credential
+                        // saved for this URL's origin is attached (never one
+                        // from settings.json or for another server).
+                        let start_res =
+                            if let Some(url) = cfg.url.clone().filter(|u| !u.trim().is_empty()) {
+                                tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    mcp::connect_remote(cfg.name, url, None),
+                                )
+                                .await
                             } else {
-                                Some(cfg.env)
+                                let env_opt = if cfg.env.is_empty() {
+                                    None
+                                } else {
+                                    Some(cfg.env)
+                                };
+                                tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    mcp::start_server(cfg.name, cfg.command, cfg.args, env_opt),
+                                )
+                                .await
                             };
-                            tokio::time::timeout(
-                                Duration::from_secs(15),
-                                mcp::start_server(cfg.name, cfg.command, cfg.args, env_opt),
-                            )
-                            .await
-                        };
                         match start_res {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
@@ -776,8 +777,8 @@ pub fn run() {
             commands::mcp::mcp_server_stderr,
             commands::mcp::mcp_start_remote_server,
             commands::mcp::mcp_oauth_connect,
-            commands::mcp::mcp_remote_has_token,
-            commands::mcp::mcp_delete_remote_token,
+            commands::mcp::mcp_remote_token_status,
+            commands::mcp::mcp_remove_server,
             commands::mcp::mcp_registry_search,
             commands::agent::policy_load,
             commands::agent::policy_evaluate_shell,

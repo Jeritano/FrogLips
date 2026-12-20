@@ -25,6 +25,9 @@ import {
   readCachedConfigs,
   reconcileConfigs,
   persistConfigs,
+  setMcpEnabled,
+  startMcpConfig,
+  errorText,
 } from "../lib/mcp-servers";
 import { TOOL_REGISTRY, type ToolCategory } from "../lib/agent-loop/tool-registry";
 import { EmptyState } from "./EmptyState";
@@ -651,7 +654,10 @@ function ToolsetsTab({
         if (cancelled) return;
         const { configs: reconciled, migrated } = reconcileConfigs(s);
         setConfigs(reconciled);
-        if (migrated) void persistConfigs(reconciled, updateSettings);
+        if (migrated)
+          persistConfigs(reconciled, updateSettings).catch((e) =>
+            onError(`Couldn't save MCP servers: ${errorText(e)}`),
+          );
       })
       .catch(() => {
         /* keep cached list */
@@ -706,25 +712,44 @@ function ToolsetsTab({
     return m;
   }, [servers]);
 
+  // Toggles run one at a time, each on the freshest list, so rapid toggles
+  // build on each other's saved result instead of a stale snapshot (L32).
+  const configsRef = useRef(configs);
+  useEffect(() => {
+    configsRef.current = configs;
+  }, [configs]);
+  const toggleQueue = useRef<Promise<void>>(Promise.resolve());
+
   const toggleMcpEnabled = useCallback(
     (cfg: McpServerConfig) => {
-      // L32: read the freshest list via a functional update so two rapid toggles
-      // in one render batch don't both close over a stale `configs` snapshot
-      // (one would clobber the other). Mirrors setToolEnabled's fresh read.
-      setConfigs((prev) => {
-        const next = prev.map((c) =>
-          c.name === cfg.name ? { ...c, enabled: !mcpEnabled(c) } : c,
-        );
-        void persistConfigs(next, updateSettings);
-        return next;
+      toggleQueue.current = toggleQueue.current.then(async () => {
+        const current =
+          configsRef.current.find((c) => c.name === cfg.name) ?? cfg;
+        const enable = !mcpEnabled(current);
+        try {
+          // Saves settings.json first; turning a server off also stops it.
+          const next = await setMcpEnabled(
+            configsRef.current,
+            cfg.name,
+            enable,
+            updateSettings,
+          );
+          configsRef.current = next;
+          setConfigs(next);
+          if (!enable) void refreshServers();
+          announce(
+            enable
+              ? `Enabled MCP server ${cfg.name}`
+              : `Disabled MCP server ${cfg.name}`,
+          );
+        } catch (e) {
+          onError(
+            `Couldn't ${enable ? "enable" : "disable"} MCP server ${cfg.name}: ${errorText(e)}`,
+          );
+        }
       });
-      announce(
-        mcpEnabled(cfg)
-          ? `Disabled MCP server ${cfg.name}`
-          : `Enabled MCP server ${cfg.name}`,
-      );
     },
-    [updateSettings],
+    [updateSettings, refreshServers, onError],
   );
 
   const startServer = useCallback(
@@ -732,8 +757,7 @@ function ToolsetsTab({
       setBusy(cfg.name);
       onError(null);
       try {
-        if (cfg.url) await api.mcpStartRemoteServer(cfg.name, cfg.url);
-        else await api.mcpStartServer(cfg.name, cfg.command, cfg.args, cfg.env);
+        await startMcpConfig(cfg);
         await refreshServers();
       } catch (e) {
         onError(

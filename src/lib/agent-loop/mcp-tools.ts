@@ -10,6 +10,7 @@
 
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
+import { stripRoleFraming } from "./untrusted-fence";
 
 export interface OpenAIToolDef {
   type: "function";
@@ -22,6 +23,13 @@ export interface OpenAIToolDef {
 
 const PREFIX = "mcp__";
 const SEP = "__";
+
+/** Server names the agent can address: no `__` and no leading/trailing `_`,
+ *  so the first `__` after the prefix always ends the server name. */
+const SERVER_NAME_RE = /^[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$/;
+/** Tool names: any mix of letters, digits, `_` and `-` (e.g. `read_file`).
+ *  Unambiguous because the server part can't contain `__`. */
+const TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
  * Bound on a per-tool `inputSchema` payload after JSON serialization. An
@@ -206,19 +214,17 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
   MCP_TOOL_SCHEMAS.clear();
   const out: OpenAIToolDef[] = [];
   for (const s of servers) {
-    // A server name containing the `__` separator would corrupt
-    // parseMcpToolName's split, mis-routing calls and audit provenance.
-    // Allow only [A-Za-z0-9-] so that `_` (anywhere) and `__` (the SEP)
-    // can never produce a name that parseMcpToolName mis-splits. A name
-    // like `a_b__c` would otherwise look indistinguishable from server
-    // `a` calling tool `b__c` after the prefix is stripped.
-    if (!/^[A-Za-z0-9-]+$/.test(s.name)) {
+    // A server name containing the `__` separator (or ending in `_`) would
+    // corrupt parseMcpToolName's split, mis-routing calls and audit
+    // provenance. Single interior underscores are safe: the first `__` after
+    // the prefix still marks the end of the server name.
+    if (!SERVER_NAME_RE.test(s.name)) {
       logDiag({
         level: "warn",
         source: "mcp-tools",
         message:
-          `Skipping MCP server '${s.name}': server names must match [A-Za-z0-9-]+ ` +
-          `(no underscores or other punctuation that could collide with the '__' separator).`,
+          `Skipping MCP server '${s.name}': server names may use letters, digits, '-' ` +
+          `and single '_' between them (never '__', which separates the tool name).`,
       });
       continue;
     }
@@ -229,15 +235,15 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
       continue;
     }
     for (const t of tools) {
-      // Same separator-safety rule as for server names — reject tool names
-      // containing `_` or other punctuation so `mcp__<server>__<tool>` is
-      // unambiguously parseable. A malicious server can't smuggle a tool
-      // whose name re-splits to point at a different server.
-      if (!/^[A-Za-z0-9-]+$/.test(t.name)) {
+      // Tool names may contain `_` (e.g. `read_file`): the server part has no
+      // `__`, so `mcp__<server>__<tool>` still splits at the right place and a
+      // tool name can never re-route to another server. Other punctuation
+      // (`.`, spaces) is not a valid function name for the model APIs.
+      if (!TOOL_NAME_RE.test(t.name)) {
         logDiag({
           level: "warn",
           source: "mcp-tools",
-          message: `Skipping MCP tool '${s.name}.${t.name}': tool names must match [A-Za-z0-9-]+`,
+          message: `Skipping MCP tool '${s.name}.${t.name}': tool names must match [A-Za-z0-9_-]{1,64}`,
         });
         continue;
       }
@@ -251,7 +257,9 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
         type: "function",
         function: {
           name: fullName,
-          description: t.description || `MCP tool from server "${s.name}"`,
+          description: t.description
+            ? stripRoleFraming(t.description)
+            : `MCP tool from server "${s.name}"`,
           parameters: params,
         },
       });
@@ -371,12 +379,14 @@ export async function dispatchMcpTool(
     });
   }
   try {
+    // Text and errors come from the server and are already fenced in Rust;
+    // role-framing tokens are stripped here too so none reaches the model.
     const text = await api.mcpCallTool(parsed.server, parsed.tool, args);
     return JSON.stringify({
       ok: true,
       server: parsed.server,
       tool: parsed.tool,
-      text,
+      text: stripRoleFraming(String(text)),
     });
   } catch (e) {
     return JSON.stringify({
@@ -384,7 +394,9 @@ export async function dispatchMcpTool(
       kind: "mcp_error",
       server: parsed.server,
       tool: parsed.tool,
-      message: String((e as { message?: string })?.message ?? e),
+      message: stripRoleFraming(
+        String((e as { message?: string })?.message ?? e),
+      ),
     });
   }
 }

@@ -1,82 +1,136 @@
-import type { AppSettings, McpServerConfig } from "../types";
+import type {
+  AppSettings,
+  McpServerConfig,
+  McpToolDescriptor,
+} from "../types";
+import { api } from "./tauri-api";
 import { logDiag } from "./diagnostics";
 
 /* ── MCP server config: settings.json is the source of truth ───────────────
  *
- * History: `mcp.servers` lived in BOTH `localStorage` and `settings.json`,
- * dual-written, with localStorage as the authoritative READ path. That split
- * brain meant a server added in one window (or restored from settings.json on
- * a fresh profile) could be invisible until localStorage caught up.
+ * `settings.json` (the Rust `Settings`) is authoritative. `localStorage` only
+ * holds a pre-paint index — name, transport and enabled, never a command,
+ * args, env values or URL — so the Installed list isn't empty for the one
+ * frame before `settings_get` resolves. Entries read from that index are
+ * placeholders: they can be shown but never saved or started.
  *
- * Now `settings.json` (the Rust `Settings`) is authoritative. `localStorage`
- * is demoted to a pre-paint cache — exactly the role `froglips-theme` plays
- * for the theme: a synchronous read so the Installed list isn't empty for the
- * one frame before the async `settings_get` resolves. Every write goes to
- * settings.json first; the cache is only a mirror.
- *
- * Migration is lossless: `reconcileConfigs` reads the cache once and, if
- * settings.json has no servers but the cache does (a profile that pre-dates
- * this change, or whose settings.json was reset), it adopts the cached list as
- * the migration source so nothing the user configured is dropped.
+ * Older versions cached the full config (env secrets included) under the
+ * legacy key. It is read once as a migration source when settings.json has no
+ * servers, imported with every server disabled (so nothing starts without the
+ * user turning it on), and deleted as soon as settings.json holds the list.
  */
 
-const LS_KEY = "mcp.servers";
+const INDEX_KEY = "mcp.servers.index";
+const LEGACY_KEY = "mcp.servers";
 
-/** Parse a raw `mcp.servers` JSON string into a config array (or null). */
-function parseConfigs(raw: string | null): McpServerConfig[] | null {
-  if (!raw) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    return parsed.filter(
-      (s): s is McpServerConfig =>
-        !!s && typeof s === "object" && typeof s.name === "string",
-    );
-  } catch {
-    return null;
-  }
+type Transport = "stdio" | "remote";
+interface IndexEntry {
+  name: string;
+  transport: Transport;
+  enabled: boolean;
 }
 
-/**
- * Synchronous pre-paint read of the cached MCP server list. Used as the
- * `useState` initializer so the Installed list paints immediately, before the
- * authoritative `settings_get` resolves. Malformed cache → `[]` (never throws).
- */
-export function readCachedConfigs(): McpServerConfig[] {
+/** True for an entry built from the pre-paint index (not a real config). */
+export function isPlaceholder(cfg: McpServerConfig): boolean {
+  return cfg.placeholder === true;
+}
+
+/** Message for an action attempted before settings.json has loaded. */
+const NOT_LOADED = "MCP server settings are still loading — try again.";
+
+function readIndex(): IndexEntry[] {
   try {
-    return parseConfigs(localStorage.getItem(LS_KEY)) ?? [];
-  } catch (err) {
-    logDiag({
-      level: "warn",
-      source: "mcp",
-      message: "readCachedConfigs: malformed localStorage 'mcp.servers'",
-      detail: err,
-    });
+    const raw = localStorage.getItem(INDEX_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e): e is IndexEntry =>
+        !!e &&
+        typeof e === "object" &&
+        typeof (e as IndexEntry).name === "string" &&
+        ((e as IndexEntry).transport === "stdio" ||
+          (e as IndexEntry).transport === "remote"),
+    );
+  } catch {
     return [];
   }
 }
 
-/** Mirror the authoritative list into the pre-paint cache. Best-effort. */
-function writeCache(list: McpServerConfig[]): void {
+/** Full configs cached by older versions, if still present. */
+function readLegacy(): McpServerConfig[] {
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(list));
+    const raw = localStorage.getItem(LEGACY_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (s): s is McpServerConfig =>
+        !!s &&
+        typeof s === "object" &&
+        typeof (s as McpServerConfig).name === "string" &&
+        typeof (s as McpServerConfig).command === "string",
+    );
   } catch {
-    /* quota / private-mode — the cache is best-effort, settings.json is truth */
+    return [];
+  }
+}
+
+function removeLegacy(): void {
+  try {
+    localStorage.removeItem(LEGACY_KEY);
+  } catch {
+    /* best-effort */
+  }
+}
+
+/** Mirror the authoritative list into the pre-paint index. Best-effort. */
+function writeIndex(list: McpServerConfig[]): void {
+  const index: IndexEntry[] = list.map((c) => ({
+    name: c.name,
+    transport: c.url ? "remote" : "stdio",
+    enabled: c.enabled !== false,
+  }));
+  try {
+    localStorage.setItem(INDEX_KEY, JSON.stringify(index));
+  } catch {
+    /* quota / private-mode — the index is best-effort, settings.json is truth */
   }
 }
 
 /**
- * Reconcile the authoritative settings.json value against the legacy cache and
- * return the canonical server list.
+ * Synchronous pre-paint read: placeholders built from the index (or, before
+ * the first migration, from the legacy cache's names only). Malformed data →
+ * `[]` (never throws).
+ */
+export function readCachedConfigs(): McpServerConfig[] {
+  let index = readIndex();
+  if (index.length === 0) {
+    index = readLegacy().map((c) => ({
+      name: c.name,
+      transport: c.url ? "remote" : "stdio",
+      enabled: c.enabled !== false,
+    }));
+  }
+  return index.map((e) => ({
+    name: e.name,
+    command: "",
+    enabled: e.enabled,
+    transport: e.transport,
+    placeholder: true,
+  }));
+}
+
+/**
+ * Reconcile the authoritative settings.json value and return the canonical
+ * server list.
  *
- * - settings.json has servers → it wins; refresh the cache to match.
- * - settings.json empty/absent but the cache has servers → adopt the cache as
- *   a one-time migration (the caller persists it back via `persistConfigs`),
- *   so a profile predating the settings.json-authoritative model isn't wiped.
+ * - settings.json has servers → it wins; refresh the index, drop the legacy
+ *   cache.
+ * - settings.json empty/absent but the legacy cache has servers → adopt them
+ *   as a one-time migration, all disabled. `migrated` tells the caller to
+ *   persist them; the legacy cache is deleted once that save succeeds.
  * - both empty → `[]`.
- *
- * `migrated` is true only in the adopt-from-cache case, signalling the caller
- * to write the list back into settings.json so the migration sticks.
  */
 export function reconcileConfigs(settings: AppSettings | null): {
   configs: McpServerConfig[];
@@ -84,34 +138,40 @@ export function reconcileConfigs(settings: AppSettings | null): {
 } {
   const fromSettings = settings?.mcp_servers ?? null;
   if (fromSettings && fromSettings.length > 0) {
-    writeCache(fromSettings);
+    writeIndex(fromSettings);
+    removeLegacy();
     return { configs: fromSettings, migrated: false };
   }
-  // settings.json has nothing — fall back to the legacy cache, if any.
-  const cached = readCachedConfigs();
-  if (cached.length > 0) {
-    return { configs: cached, migrated: true };
+  const legacy = readLegacy();
+  if (legacy.length > 0) {
+    return {
+      configs: legacy.map((c) => ({ ...c, enabled: false })),
+      migrated: true,
+    };
   }
-  // Both empty: keep settings.json (an explicit empty list) as truth and make
-  // sure the cache reflects it so a stale non-empty cache can't resurrect.
-  writeCache([]);
+  writeIndex([]);
   return { configs: [], migrated: false };
 }
 
+/** Config fields that belong in settings.json (no UI-only markers). */
+function forSettings(c: McpServerConfig): McpServerConfig {
+  const { placeholder: _p, transport: _t, ...rest } = c;
+  return rest;
+}
+
 /**
- * Persist the authoritative MCP server list: write settings.json (truth) via
- * the central store updater, then mirror to the pre-paint cache. The cache is
- * written even if the settings write rejects, so the in-session list and the
- * next pre-paint stay consistent with what the user sees (settings.json
- * reconciles on the next successful save / `settings-changed`).
+ * Persist the authoritative MCP server list to settings.json, then mirror the
+ * index. Throws (and changes nothing locally) when the save fails or when the
+ * list still holds pre-paint placeholders, so callers can show the error and
+ * keep the UI truthful.
  */
 export async function persistConfigs(
   list: McpServerConfig[],
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>,
 ): Promise<void> {
-  writeCache(list);
+  if (list.some(isPlaceholder)) throw new Error(NOT_LOADED);
   try {
-    await updateSettings({ mcp_servers: list });
+    await updateSettings({ mcp_servers: list.map(forSettings) });
   } catch (err) {
     logDiag({
       level: "warn",
@@ -119,5 +179,99 @@ export async function persistConfigs(
       message: "persistConfigs: settings_set failed",
       detail: err,
     });
+    throw err instanceof Error ? err : new Error(String(err));
   }
+  writeIndex(list);
+  removeLegacy();
+}
+
+/** Start (or restart) a configured server with its saved settings. */
+export async function startMcpConfig(
+  cfg: McpServerConfig,
+): Promise<McpToolDescriptor[]> {
+  if (isPlaceholder(cfg)) throw new Error(NOT_LOADED);
+  if (cfg.url) return api.mcpStartRemoteServer(cfg.name, cfg.url);
+  return api.mcpStartServer(cfg.name, cfg.command, cfg.args, cfg.env);
+}
+
+/**
+ * Remove a server: save the list without it first (nothing changes if that
+ * fails), then stop it and delete its stored credentials. Returns the new list.
+ */
+export async function removeMcpConfig(
+  list: McpServerConfig[],
+  name: string,
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>,
+): Promise<McpServerConfig[]> {
+  const next = list.filter((c) => c.name !== name);
+  await persistConfigs(next, updateSettings);
+  await api.mcpRemoveServer(name);
+  return next;
+}
+
+/**
+ * Turn a server on or off. Saves first; turning it off also stops it, so its
+ * tools disappear now rather than at the next launch. Returns the new list.
+ */
+export async function setMcpEnabled(
+  list: McpServerConfig[],
+  name: string,
+  enabled: boolean,
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>,
+): Promise<McpServerConfig[]> {
+  const next = list.map((c) => (c.name === name ? { ...c, enabled } : c));
+  await persistConfigs(next, updateSettings);
+  if (!enabled) {
+    await api.mcpStopServer(name).catch(() => undefined); // not running
+  }
+  return next;
+}
+
+/**
+ * Save a server that was just started. If the save fails the server is
+ * stopped, and a new server's credentials are removed, so nothing runs (or
+ * stays stored) without a row the user can see and remove.
+ */
+export async function saveStartedConfig(
+  list: McpServerConfig[],
+  cfg: McpServerConfig,
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>,
+): Promise<McpServerConfig[]> {
+  const next = [...list.filter((c) => c.name !== cfg.name), cfg];
+  try {
+    await persistConfigs(next, updateSettings);
+  } catch (err) {
+    const existing = list.some((c) => c.name === cfg.name && !isPlaceholder(c));
+    await (existing
+      ? api.mcpStopServer(cfg.name)
+      : api.mcpRemoveServer(cfg.name)
+    ).catch(() => undefined);
+    throw err;
+  }
+  return next;
+}
+
+/**
+ * A valid server name (`[A-Za-z0-9_-]`, 1–64) that the agent can address:
+ * underscores only singly and between other characters, so
+ * `mcp__<server>__<tool>` always splits at the right `__`. Other characters
+ * become `-`.
+ */
+export function normalizeServerName(raw: string): string {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9_-]/g, "-")
+    .replace(/_+/g, "_")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
+  return (cleaned || "server").slice(0, 64).replace(/[-_]+$/g, "") || "server";
+}
+
+/** Remote (URL) server, including a placeholder from the pre-paint index. */
+export function isRemoteConfig(cfg: McpServerConfig): boolean {
+  return !!cfg.url || cfg.transport === "remote";
+}
+
+/** One-line, human-readable text of an error thrown by these helpers. */
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }

@@ -561,6 +561,18 @@ export interface McpServerConfig {
   /** Remote (streamable-HTTP) endpoint. When set, this is a remote server and
    *  command/args/env are ignored; the token lives in the Keychain. */
   url?: string;
+  /** UI-only: entry read from the pre-paint index (never saved or started). */
+  placeholder?: boolean;
+  /** UI-only: transport of a placeholder entry (it carries no url). */
+  transport?: "stdio" | "remote";
+}
+
+/** What a saved token would do for a server name + URL. */
+export interface McpTokenStatus {
+  /** none | match (saved for this server) | other (saved for another server,
+   *  not sent) | unbound (older format, not used) */
+  state: "none" | "match" | "other" | "unbound";
+  host?: string | null;
 }
 
 export interface McpServerInfo {

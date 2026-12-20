@@ -98,10 +98,10 @@ pub async fn mcp_server_stderr(name: String) -> Option<String> {
 /// Connect a remote (streamable-HTTP) MCP server. Approval reuses the
 /// `mcp_start_server` binding with the endpoint URL standing in for the
 /// command — connecting an MCP server and handing it a token still warrants
-/// explicit approval, even though no local process is spawned. The bearer
-/// token (if supplied) is stored in the Keychain (account `mcp:<name>`) and
-/// never persisted in settings.json; a re-start with `token: None` reads the
-/// stored one.
+/// explicit approval, even though no local process is spawned. A pasted token
+/// is saved in the Keychain (bound to the URL's origin) only after the
+/// connection succeeds; with `token: None` a token saved for that same origin
+/// is used, never one saved for a different server (see `mcp::credentials`).
 #[tauri::command]
 pub async fn mcp_start_remote_server(
     name: String,
@@ -109,50 +109,51 @@ pub async fn mcp_start_remote_server(
     token: Option<String>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
+    consume_remote_approval(&url, &approval)?;
+    mcp::connect_remote(name, url, token)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Remote-server approval: the `mcp_start_server` binding with the endpoint
+/// URL as the command and no args/env.
+fn consume_remote_approval(url: &str, approval: &str) -> Result<(), String> {
     let payload = ApprovalPayload {
-        mcp_command: Some(url.clone()),
+        mcp_command: Some(url.to_string()),
         mcp_args: Some(Vec::new()),
         mcp_env_keys: Some(Vec::new()),
         ..Default::default()
     };
     let Some(expected) = binding_for("mcp_start_server", &payload) else {
-        return Err("internal: mcp_start_remote_server binding missing".into());
+        return Err("internal: remote MCP approval binding missing".into());
     };
-    if !approval::consume_with_binding("mcp_start_server", &approval, &expected) {
+    if !approval::consume_with_binding("mcp_start_server", approval, &expected) {
         return Err("tool approval required or expired".into());
     }
+    Ok(())
+}
 
-    let kc = format!("mcp:{name}");
-    let provided = token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    if let Some(t) = &provided {
-        crate::settings::keychain_set_account(&kc, t);
-    }
-    let effective = provided.or_else(|| crate::settings::keychain_get(&kc));
+/// What a saved token for `name` would do when connecting to `url`: none
+/// saved, saved for this server, saved for another server, or saved without a
+/// server address (older format, not used).
+#[tauri::command]
+pub fn mcp_remote_token_status(name: String, url: String) -> mcp::credentials::TokenStatus {
+    mcp::credentials::token_status(&name, &url)
+}
 
-    mcp::start_remote_server(name, url, effective)
+/// Remove a server: stop it if running and delete every stored credential.
+/// The only removal path, shared by every settings surface.
+#[tauri::command]
+pub async fn mcp_remove_server(name: String) -> Result<(), String> {
+    mcp::remove_server(&name)
         .await
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Whether a Keychain token is stored for a remote MCP server.
-#[tauri::command]
-pub fn mcp_remote_has_token(name: String) -> bool {
-    crate::settings::keychain_get(&format!("mcp:{name}")).is_some()
-}
-
-/// Drop a remote MCP server's stored token + any OAuth creds (call on remove).
-#[tauri::command]
-pub fn mcp_delete_remote_token(name: String) {
-    crate::settings::keychain_delete_account(&format!("mcp:{name}"));
-    crate::settings::keychain_delete_account(&format!("mcp_oauth:{name}"));
-}
-
 /// One-click OAuth connect for a remote MCP server: run the browser auth flow
-/// (discover → register → PKCE → token), persist the tokens, then start the
-/// server. Same approval gate as `mcp_start_remote_server` (consumed up front,
-/// before the browser wait).
+/// (discover → confirm → register → PKCE → token), start the server, then
+/// persist the grant bound to the server's origin. Same approval gate as
+/// `mcp_start_remote_server` (consumed up front, before the browser wait).
 #[tauri::command]
 pub async fn mcp_oauth_connect(
     app: tauri::AppHandle,
@@ -160,29 +161,23 @@ pub async fn mcp_oauth_connect(
     url: String,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
-    let payload = ApprovalPayload {
-        mcp_command: Some(url.clone()),
-        mcp_args: Some(Vec::new()),
-        mcp_env_keys: Some(Vec::new()),
-        ..Default::default()
-    };
-    let Some(expected) = binding_for("mcp_start_server", &payload) else {
-        return Err("internal: mcp_oauth_connect binding missing".into());
-    };
-    if !approval::consume_with_binding("mcp_start_server", &approval, &expected) {
-        return Err("tool approval required or expired".into());
-    }
+    consume_remote_approval(&url, &approval)?;
+    mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
 
     let creds = mcp::oauth::connect(&app, &url)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    crate::settings::keychain_set_account(&format!("mcp:{name}"), &creds.access_token);
-    if let Ok(json) = serde_json::to_string(&creds) {
-        crate::settings::keychain_set_account(&format!("mcp_oauth:{name}"), &json);
-    }
-    mcp::start_remote_server(name, url, Some(creds.access_token))
+    let tools = mcp::start_remote_server(name.clone(), url, Some(creds.access_token.clone()))
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+    if !mcp::credentials::store_oauth(&name, &creds) {
+        crate::diagnostics::warn_with(
+            "mcp",
+            &format!("could not save the sign-in for '{name}'"),
+            serde_json::json!({ "server": name }),
+        );
+    }
+    Ok(tools)
 }
 
 // L5: the renderer-callable `mcp_oauth_refresh` command was removed — it had no

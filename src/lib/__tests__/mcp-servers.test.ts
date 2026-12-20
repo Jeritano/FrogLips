@@ -1,9 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, McpServerConfig } from "../../types";
+
+vi.mock("../tauri-api", () => ({
+  api: {
+    mcpStartServer: vi.fn(async () => []),
+    mcpStartRemoteServer: vi.fn(async () => []),
+    mcpStopServer: vi.fn(async () => undefined),
+    mcpRemoveServer: vi.fn(async () => undefined),
+  },
+}));
+
+import { api } from "../tauri-api";
 import {
   readCachedConfigs,
   reconcileConfigs,
   persistConfigs,
+  startMcpConfig,
+  removeMcpConfig,
+  setMcpEnabled,
+  saveStartedConfig,
+  normalizeServerName,
+  isPlaceholder,
 } from "../mcp-servers";
 
 /*
@@ -39,7 +56,9 @@ Object.defineProperty(globalThis, "localStorage", {
   configurable: true,
 });
 
+// Legacy full-config cache written by older versions (migration source only).
 const LS_KEY = "mcp.servers";
+const INDEX_KEY = "mcp.servers.index";
 
 const SRV = (name: string, command = "npx"): McpServerConfig => ({
   name,
@@ -52,7 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
   localStorage.clear();
-  vi.restoreAllMocks();
+  vi.clearAllMocks();
 });
 
 describe("readCachedConfigs", () => {
@@ -129,14 +148,183 @@ describe("persistConfigs", () => {
     expect(readCachedConfigs().map((c) => c.name)).toEqual(["fs"]);
   });
 
-  it("still updates the cache when the settings write rejects", async () => {
+  it("rejects and leaves the cache untouched when the settings write fails", async () => {
+    // A failed save must surface to the caller (so the UI can say so and keep
+    // showing the real state) instead of pretending the change was made.
+    localStorage.setItem(INDEX_KEY, JSON.stringify([]));
     const update = vi.fn(async () => {
       throw new Error("ipc down");
     });
-    const list = [SRV("fs")];
-    await expect(persistConfigs(list, update)).resolves.toBeUndefined();
-    // Cache was written before the (failed) settings_set, so the in-session
-    // list and next pre-paint stay consistent.
-    expect(readCachedConfigs().map((c) => c.name)).toEqual(["fs"]);
+    await expect(persistConfigs([SRV("fs")], update)).rejects.toThrow(
+      "ipc down",
+    );
+    expect(readCachedConfigs()).toEqual([]);
+  });
+
+  it("saves a mixed list of local and remote servers", async () => {
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    const list: McpServerConfig[] = [
+      SRV("fs"),
+      { name: "notes", command: "", url: "https://mcp.example.com/mcp", enabled: true },
+    ];
+    await persistConfigs(list, update);
+    expect(update).toHaveBeenCalledWith({ mcp_servers: list });
+    const cached = readCachedConfigs();
+    expect(cached.map((c) => [c.name, c.transport])).toEqual([
+      ["fs", "stdio"],
+      ["notes", "remote"],
+    ]);
+  });
+
+  it("refuses to save pre-paint placeholders over the real list", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([SRV("fs")]));
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    const placeholders = readCachedConfigs();
+    expect(placeholders.every(isPlaceholder)).toBe(true);
+    await expect(persistConfigs(placeholders, update)).rejects.toThrow(
+      /still loading/,
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe("secrets stay out of webview storage", () => {
+  const secretCfg: McpServerConfig = {
+    name: "gh",
+    command: "npx",
+    args: ["-y", "server-github", "--token", "ghp_ARGSECRET"],
+    env: { GITHUB_TOKEN: "ghp_ENVSECRET" },
+    enabled: true,
+  };
+  const remoteCfg: McpServerConfig = {
+    name: "notes",
+    command: "",
+    url: "https://mcp.example.com/mcp?api_key=URLSECRET",
+  };
+
+  function storageDump(): string {
+    return [LS_KEY, INDEX_KEY]
+      .map((k) => localStorage.getItem(k) ?? "")
+      .join("\n");
+  }
+
+  it("the pre-paint index never holds env, args, command or url", async () => {
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    await persistConfigs([secretCfg, remoteCfg], update);
+    const dump = storageDump();
+    for (const secret of ["ENVSECRET", "ARGSECRET", "URLSECRET", "npx"]) {
+      expect(dump).not.toContain(secret);
+    }
+    expect(readCachedConfigs().map((c) => c.name)).toEqual(["gh", "notes"]);
+  });
+
+  it("purges the legacy full cache once settings.json holds the list", () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    reconcileConfigs({ mcp_servers: [secretCfg] });
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+    expect(storageDump()).not.toContain("ENVSECRET");
+  });
+
+  it("migrates the legacy cache disabled, then purges it after saving", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    const { configs, migrated } = reconcileConfigs({ mcp_servers: [] });
+    expect(migrated).toBe(true);
+    // Imported entries never start on their own (nothing was approved).
+    expect(configs.map((c) => c.enabled)).toEqual([false]);
+    expect(configs[0].env).toEqual(secretCfg.env); // full config migrated
+    const update = vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+    await persistConfigs(configs, update);
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+    expect(storageDump()).not.toContain("ENVSECRET");
+  });
+
+  it("keeps the legacy cache when the migration save fails (nothing lost)", async () => {
+    localStorage.setItem(LS_KEY, JSON.stringify([secretCfg]));
+    const { configs } = reconcileConfigs({});
+    const update = vi.fn(async () => {
+      throw new Error("ipc down");
+    });
+    await expect(persistConfigs(configs, update)).rejects.toThrow();
+    expect(localStorage.getItem(LS_KEY)).not.toBeNull();
+  });
+});
+
+describe("shared server actions", () => {
+  const ok = () =>
+    vi.fn(async (patch: Partial<AppSettings>) => patch as AppSettings);
+  const failing = () =>
+    vi.fn(async () => {
+      throw new Error("save failed");
+    });
+
+  it("startMcpConfig routes remote and local servers", async () => {
+    await startMcpConfig({ name: "r", command: "", url: "https://x.example/mcp" });
+    expect(api.mcpStartRemoteServer).toHaveBeenCalledWith("r", "https://x.example/mcp");
+    await startMcpConfig({ name: "l", command: "node", args: ["s.js"], env: { A: "1" } });
+    expect(api.mcpStartServer).toHaveBeenCalledWith("l", "node", ["s.js"], { A: "1" });
+  });
+
+  it("startMcpConfig refuses a placeholder", async () => {
+    await expect(
+      startMcpConfig({ name: "p", command: "", placeholder: true }),
+    ).rejects.toThrow(/still loading/);
+    expect(api.mcpStartServer).not.toHaveBeenCalled();
+  });
+
+  it("removeMcpConfig saves first, then stops and deletes credentials", async () => {
+    const next = await removeMcpConfig([SRV("a"), SRV("b")], "a", ok());
+    expect(next.map((c) => c.name)).toEqual(["b"]);
+    expect(api.mcpRemoveServer).toHaveBeenCalledWith("a");
+  });
+
+  it("removeMcpConfig changes nothing when the save fails", async () => {
+    await expect(removeMcpConfig([SRV("a")], "a", failing())).rejects.toThrow(
+      "save failed",
+    );
+    expect(api.mcpRemoveServer).not.toHaveBeenCalled();
+  });
+
+  it("disabling a server stops it; enabling does not start it", async () => {
+    const off = await setMcpEnabled([SRV("a")], "a", false, ok());
+    expect(off[0].enabled).toBe(false);
+    expect(api.mcpStopServer).toHaveBeenCalledWith("a");
+    vi.clearAllMocks();
+    const on = await setMcpEnabled(off, "a", true, ok());
+    expect(on[0].enabled).toBe(true);
+    expect(api.mcpStopServer).not.toHaveBeenCalled();
+    expect(api.mcpStartServer).not.toHaveBeenCalled();
+  });
+
+  it("a disable that cannot be saved leaves the server running", async () => {
+    await expect(setMcpEnabled([SRV("a")], "a", false, failing())).rejects.toThrow();
+    expect(api.mcpStopServer).not.toHaveBeenCalled();
+  });
+
+  it("saveStartedConfig removes the started server when the save fails", async () => {
+    await expect(
+      saveStartedConfig([], SRV("new"), failing()),
+    ).rejects.toThrow("save failed");
+    expect(api.mcpRemoveServer).toHaveBeenCalledWith("new");
+    // A saved server that failed to re-save keeps its row and credentials.
+    vi.clearAllMocks();
+    await expect(
+      saveStartedConfig([SRV("old")], SRV("old"), failing()),
+    ).rejects.toThrow();
+    expect(api.mcpRemoveServer).not.toHaveBeenCalled();
+    expect(api.mcpStopServer).toHaveBeenCalledWith("old");
+    const saved = await saveStartedConfig([SRV("a")], SRV("b"), ok());
+    expect(saved.map((c) => c.name)).toEqual(["a", "b"]);
+  });
+});
+
+describe("normalizeServerName", () => {
+  it("keeps valid names and makes others addressable", () => {
+    expect(normalizeServerName("filesystem")).toBe("filesystem");
+    expect(normalizeServerName("my_server")).toBe("my_server");
+    expect(normalizeServerName("a__b")).toBe("a_b");
+    expect(normalizeServerName("_x_")).toBe("x");
+    expect(normalizeServerName("io.github/x")).toBe("io-github-x");
+    expect(normalizeServerName("")).toBe("server");
+    expect(normalizeServerName("a".repeat(80))).toHaveLength(64);
   });
 });

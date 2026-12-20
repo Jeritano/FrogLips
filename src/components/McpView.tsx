@@ -6,6 +6,12 @@ import {
   readCachedConfigs,
   reconcileConfigs,
   persistConfigs,
+  startMcpConfig,
+  removeMcpConfig,
+  saveStartedConfig,
+  normalizeServerName,
+  isRemoteConfig,
+  errorText,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -19,6 +25,7 @@ import type {
   McpServerConfig,
   McpServerInfo,
   McpRegistryEntry,
+  McpTokenStatus,
 } from "../types";
 import "../styles/mcp.css";
 
@@ -27,19 +34,29 @@ import "../styles/mcp.css";
  * (local stdio packages OR remote streamable-HTTP endpoints), and manage the
  * running set (status, tools, start/stop/remove). settings.json is the source
  * of truth for the configured set (see lib/mcp-servers); `localStorage` is a
- * pre-paint cache only, shared with the legacy Agent-Settings panel so both
+ * pre-paint index only, shared with the legacy Agent-Settings panel so both
  * surfaces paint the same list immediately. Remote tokens live in the
- * Keychain (Rust side).
+ * Keychain (Rust side), each bound to the server address it was saved for.
  */
 
-/** Sanitize a registry id into a valid server name ([A-Za-z0-9_-]{1,64}). */
+/** Sanitize a registry id into a valid server name. */
 function deriveName(id: string): string {
-  const tail = id.split("/").pop() ?? id;
-  const cleaned = tail
-    .replace(/[^A-Za-z0-9_-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return (cleaned || "server").slice(0, 64);
+  return normalizeServerName(id.split("/").pop() ?? id);
+}
+
+/** Hint shown under the token field about a token saved under this name. */
+function tokenHint(st: McpTokenStatus | null): string | null {
+  if (!st) return null;
+  switch (st.state) {
+    case "match":
+      return `A token saved for ${st.host ?? "this server"} will be used. Paste a new one to replace it.`;
+    case "other":
+      return `A token saved under this name belongs to ${st.host ?? "another server"} and will not be sent here.`;
+    case "unbound":
+      return "A token saved by an older version will not be sent. Paste it again if this server needs one.";
+    default:
+      return null;
+  }
 }
 
 /** Map a package entry to a stdio launch command, or null if unsupported. */
@@ -87,7 +104,10 @@ export function McpView() {
         if (cancelled) return;
         const { configs: reconciled, migrated } = reconcileConfigs(s);
         setConfigs(reconciled);
-        if (migrated) void persistConfigs(reconciled, updateSettings);
+        if (migrated)
+          persistConfigs(reconciled, updateSettings).catch((e) =>
+            setErr(`Couldn't save MCP servers: ${errorText(e)}`),
+          );
       })
       .catch(() => {
         /* keep the cached list — settings_get unavailable this session */
@@ -225,22 +245,36 @@ export function McpView() {
     return () => clearTimeout(t);
   }, [tab, source, query, loadBrowse]);
 
-  function persist(next: McpServerConfig[]) {
-    setConfigs(next);
-    void persistConfigs(next, updateSettings);
-  }
+  // Saved-token hint for the remote form (name + URL decide which applies).
+  const [tokenStatus, setTokenStatus] = useState<McpTokenStatus | null>(null);
+  const formName = form?.kind === "remote" ? form.name : "";
+  const formUrl = form?.kind === "remote" ? form.url.trim() : "";
+  useEffect(() => {
+    setTokenStatus(null);
+    if (!formUrl) return;
+    let cancelled = false;
+    const t = setTimeout(() => {
+      api
+        .mcpRemoteTokenStatus(deriveName(formName.trim() || "server"), formUrl)
+        .then((st) => {
+          if (!cancelled) setTokenStatus(st);
+        })
+        .catch(() => undefined);
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [formName, formUrl]);
 
   const startConfig = useCallback(
     async (cfg: McpServerConfig) => {
       setBusy(cfg.name);
       setErr(null);
       try {
-        if (cfg.url) {
-          // Restart: token is in Keychain, no need to re-send.
-          await api.mcpStartRemoteServer(cfg.name, cfg.url);
-        } else {
-          await api.mcpStartServer(cfg.name, cfg.command, cfg.args, cfg.env);
-        }
+        // Remote restart: Rust attaches a token only if it was saved for
+        // this server's address.
+        await startMcpConfig(cfg);
         await refresh();
       } catch (e) {
         setErr(
@@ -268,15 +302,18 @@ export function McpView() {
     [refresh],
   );
 
+  // Saves first, then stops the server and deletes its stored credentials.
   const removeConfig = useCallback(
     async (cfg: McpServerConfig) => {
-      await api.mcpStopServer(cfg.name).catch(() => undefined);
-      if (cfg.url)
-        await api.mcpDeleteRemoteToken(cfg.name).catch(() => undefined);
-      persist(configs.filter((c) => c.name !== cfg.name));
+      setErr(null);
+      try {
+        setConfigs(await removeMcpConfig(configs, cfg.name, updateSettings));
+      } catch (e) {
+        setErr(`Couldn't remove '${cfg.name}': ${errorText(e)}`);
+      }
       await refresh();
     },
-    [configs, refresh],
+    [configs, refresh, updateSettings],
   );
 
   // Add a server from the manual/prefilled form.
@@ -331,15 +368,21 @@ export function McpView() {
         await api.mcpStartServer(name, form.command.trim(), args, env);
         cfg = { name, command: form.command.trim(), args, env, enabled: true };
       }
-      persist([...configs.filter((c) => c.name !== name), cfg]);
+      try {
+        setConfigs(await saveStartedConfig(configs, cfg, updateSettings));
+      } catch (e) {
+        setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
+        await refresh();
+        return;
+      }
       setForm(null);
       await refresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(errorText(e));
     } finally {
       setBusy(null);
     }
-  }, [form, configs, refresh]);
+  }, [form, configs, refresh, updateSettings]);
 
   // One-click OAuth: authorize a remote server in the browser — no API key.
   const submitOauth = useCallback(async () => {
@@ -357,18 +400,27 @@ export function McpView() {
     setErr(null);
     try {
       await api.mcpOauthConnect(name, form.url.trim());
-      persist([
-        ...configs.filter((c) => c.name !== name),
-        { name, command: "", url: form.url.trim(), enabled: true },
-      ]);
+      try {
+        setConfigs(
+          await saveStartedConfig(
+            configs,
+            { name, command: "", url: form.url.trim(), enabled: true },
+            updateSettings,
+          ),
+        );
+      } catch (e) {
+        setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
+        await refresh();
+        return;
+      }
       setForm(null);
       await refresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(errorText(e));
     } finally {
       setBusy(null);
     }
-  }, [form, configs, refresh]);
+  }, [form, configs, refresh, updateSettings]);
 
   // One-click add from a registry card.
   const addFromEntry = useCallback((e: McpRegistryEntry) => {
@@ -559,6 +611,11 @@ export function McpView() {
                 value={form.token}
                 onChange={(e) => setForm({ ...form, token: e.target.value })}
               />
+              {tokenHint(tokenStatus) && (
+                <div className="mcp-note" role="status">
+                  {tokenHint(tokenStatus)}
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -641,8 +698,8 @@ export function McpView() {
                 <div className="mcp-item-head">
                   <span className={`mcp-dot ${status}`} />
                   <span className="mcp-item-name">{cfg.name}</span>
-                  <Badge tone={cfg.url ? "accent" : "neutral"}>
-                    {cfg.url ? "remote" : "stdio"}
+                  <Badge tone={isRemoteConfig(cfg) ? "accent" : "neutral"}>
+                    {isRemoteConfig(cfg) ? "remote" : "stdio"}
                   </Badge>
                   {running && (
                     <span className="mcp-toolcount">
