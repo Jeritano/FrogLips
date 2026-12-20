@@ -56,13 +56,26 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// True when the host itself says it is on this machine or the local network:
-/// a private address literal, a single-label name, or a local-only suffix.
+/// a private address literal, a single-label name, a local-only suffix, or an
+/// address in a notation only resolvers read.
 pub fn is_local_host(host: &str) -> bool {
     let h = bare_host(host);
     match h.parse::<IpAddr>() {
         Ok(ip) => !ip_allowed(&ip, Reach::Public),
-        Err(_) => !h.contains('.') || LOCAL_SUFFIXES.iter().any(|s| h.ends_with(s)),
+        Err(_) => {
+            !h.contains('.') || numeric_name(&h) || LOCAL_SUFFIXES.iter().any(|s| h.ends_with(s))
+        }
     }
+}
+
+/// A name whose last label is a number, such as `127.1` or `0x7f.1`. No real
+/// top-level domain is numeric, but resolvers read these as IPv4 addresses.
+fn numeric_name(h: &str) -> bool {
+    let last = h.rsplit('.').next().unwrap_or("");
+    let hex = last.strip_prefix("0x");
+    !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || hex.is_some_and(|d| d.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 /// Name-level check, done before any lookup and on every redirect hop.
@@ -248,6 +261,24 @@ mod tests {
         }
         assert!(host_allowed("example.com", Reach::Public));
         assert!(host_allowed("internal.example.com", Reach::Public));
+    }
+
+    #[test]
+    fn addresses_in_other_notations_are_not_public_names() {
+        // A proxy that looks names up would read these as addresses.
+        for h in [
+            "127.1",
+            "0177.0.0.1",
+            "0x7f.1",
+            "10.1.1",
+            "169.254.43518",
+            "127.0.0.1.",
+        ] {
+            assert!(!host_allowed(h, Reach::Public), "{h}");
+        }
+        for h in ["1.example.com", "0x7f.example", "example.co", "a1.b2"] {
+            assert!(host_allowed(h, Reach::Public), "{h}");
+        }
     }
 
     #[test]

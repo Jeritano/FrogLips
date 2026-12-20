@@ -2,7 +2,7 @@
 //! puts a program which cannot check its own connections (the browser tool's
 //! Chrome) behind the same checks as the web tools.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +97,15 @@ async fn connect_first(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
         }
     }
     Err(last)
+}
+
+/// An IP address written as a name, with or without IPv6 brackets.
+fn address_literal(name: &str) -> Option<IpAddr> {
+    let bare = name
+        .strip_prefix('[')
+        .and_then(|n| n.strip_suffix(']'))
+        .unwrap_or(name);
+    bare.parse().ok()
 }
 
 /// Letters, digits, dots, dashes and underscores: nothing a proxy request
@@ -413,12 +422,18 @@ async fn read_connect(s: &mut TcpStream) -> std::io::Result<Option<(String, u16)
             s.read_exact(&mut n).await?;
             let mut name = vec![0u8; n[0] as usize];
             s.read_exact(&mut name).await?;
-            match String::from_utf8(name) {
-                Ok(name) if plain_hostname(&name) => name,
-                _ => {
-                    s.write_all(&socks_reply(SOCKS_BAD_ADDRESS)).await?;
-                    return Ok(None);
-                }
+            // Chrome sends address literals as names too; they get the
+            // address rules like any other address.
+            let name = String::from_utf8(name).ok();
+            match name.as_deref().and_then(address_literal) {
+                Some(ip) => ip.to_string(),
+                None => match name {
+                    Some(name) if plain_hostname(&name) => name,
+                    _ => {
+                        s.write_all(&socks_reply(SOCKS_BAD_ADDRESS)).await?;
+                        return Ok(None);
+                    }
+                },
             }
         }
         _ => {
@@ -550,6 +565,45 @@ mod tests {
         let (code, s) = ask(relay.port(), "site.example", 443).await;
         assert_eq!(code, SOCKS_OK);
         assert_eq!(read_all(s).await, b"hello");
+    }
+
+    #[tokio::test]
+    async fn address_literals_sent_as_names_get_the_address_rules() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let relay = Relay::serve(Arc::new(move |host, _| {
+            log.lock().unwrap().push(host);
+            Box::pin(async { Err::<TcpStream, String>("recorded".into()) })
+        }))
+        .await
+        .unwrap();
+        for name in ["2606:4700::1111", "[2606:4700::1111]", "93.184.216.34"] {
+            assert_eq!(ask(relay.port(), name, 443).await.0, SOCKS_NOT_ALLOWED);
+        }
+        let want = ["2606:4700::1111", "2606:4700::1111", "93.184.216.34"];
+        assert_eq!(*asked.lock().unwrap(), want);
+
+        // This Mac and the local network stay out of reach.
+        let relay = Relay::start(|_| true).await.unwrap();
+        for name in ["::1", "[::1]", "::ffff:127.0.0.1", "fe80::1", "fd00::5"] {
+            let (code, _) = ask(relay.port(), name, 443).await;
+            assert_eq!(code, SOCKS_NOT_ALLOWED, "{name}");
+        }
+        assert_eq!(ask(relay.port(), "a b", 443).await.0, SOCKS_BAD_ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn a_public_ipv6_site_is_reached_through_the_proxy() {
+        let (proxy, seen) = fake_upstream(b"v6").await;
+        set_proxy(Some(proxy));
+        let relay = Relay::start(|_| true).await.unwrap();
+        let (code, s) = ask(relay.port(), "2606:4700::1111", 443).await;
+        assert_eq!(code, SOCKS_OK);
+        assert_eq!(read_all(s).await, b"v6");
+        let ip: Ipv6Addr = "2606:4700::1111".parse().unwrap();
+        let mut want = vec![4];
+        want.extend_from_slice(&ip.octets());
+        assert_eq!(seen.lock().unwrap()[0], want);
     }
 
     #[tokio::test]
