@@ -362,7 +362,7 @@ Write-blocked: all of the above plus `/System`, `/private/etc`, `/etc`, `/privat
 
 `agent_set_workspace(path)` canonicalizes the path and stores it in a `RwLock`. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed).
 
-When unset, the agent has full filesystem access (still subject to protected list and OS perms).
+When unset, file access is limited to your home folder (still subject to the protected list and OS permissions). If the chosen folder is unavailable, for example an unplugged drive, file and shell tools are refused until it returns or another folder is chosen; the app does not fall back to your home folder.
 
 ### OS sandbox on shell/code (Seatbelt, default-on)
 
@@ -418,13 +418,24 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Workflow approval — per-card `unattended` flag** is the only knob. The
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
-  to: if `card.unattended === true` the card blanket-approves its own tool
-  calls (relying on the Rust write-layer + shell-risk classifier as the
-  authoritative gates), otherwise dangerous calls follow the same agent-loop
-  confirm path as chat. Scheduled (unattended-trigger) runs additionally
-  apply the curated never-auto deny list — `run_shell`, `applescript_run`,
-  `delete_path`, `kill_process`, `agent_undo`, `http_request`,
-  `spawn_subagent`, MCP-routed tools — refused with no UI prompt at all.
+  to: if `card.unattended === true` the card approves its own tool calls,
+  except `IRREVERSIBLE_TOOLS` (relying on the Rust write-layer + shell-risk
+  classifier as the authoritative gates); otherwise every call that needs
+  approval is denied, because a Flow has no one to ask. Scheduled runs use the
+  same rule. A card's `verifyCmd` goes through the same disabled-tool check,
+  risk class, project policy, approval and audit row as `run_shell`.
+- **One start check for every Flow entry point** (`workflow/review.ts`): Run,
+  run one card, run from here, Test, the scheduler and `runWorkflow` itself
+  refuse a card with `needsReview`, and no model is preloaded before that check
+  passes. `runWorkflow` holds a run lease (`agent_run_begin`) for the whole
+  chain, uses the folder the lease names, loads the project policy and the
+  user's disabled tools and MCP servers once, and refuses a card whose
+  `armedWorkspace` names another folder (scheduled runs also refuse one with
+  none). Leases are per window and per run, so a reload drops only that
+  window's runs. A router route only narrows its card's tools.
+- **Workspace states**: no folder chosen = home folder; chosen and reachable =
+  that folder; chosen but unavailable at startup = file and shell tools are
+  refused (no fallback to home) until the folder returns or another is chosen.
 - **Replayed workflow skills are gated identically.** A saved workflow *skill*
   (`workflow_invoke_skill`) replays its steps by calling `executeTool`
   directly, which bypasses the loop's confirmation gate. To prevent unattended

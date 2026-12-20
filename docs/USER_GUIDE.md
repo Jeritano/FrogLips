@@ -259,7 +259,7 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 - Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
-- **MCP server tools always require confirmation** — they can't be auto-approved, even with a session "approve all" active, and they're explicitly excluded from the unattended scheduled-workflow auto-approve.
+- **MCP server tools always require confirmation** — they can't be auto-approved, even with a session "approve all" active. The exception is a Flow card with **Unattended** ticked, which runs them without asking (see §7).
 - The agent loop manages the model's context window for you: on long runs it trims oversized tool results and summarizes the oldest turns so a small-context model doesn't overflow and forget its tools mid-task.
 - If tool calls keep failing turn after turn, the agent stops with a clear message rather than burning its whole iteration budget retrying.
 - Optional **workspace root** confines all filesystem operations to a chosen directory. Set in agent settings (⚙).
@@ -344,22 +344,44 @@ sidebar (the 🧩 Workflows entry).
   doesn't survive the editor's re-render, so click-to-disconnect is the
   reliable affordance.
 - **Approval — per-card Unattended** — each card has a single **Unattended**
-  checkbox in its form (no global session-level toggles, no run-panel
-  checkbox, no per-call modal stream). When the box is ticked the card
-  blanket-bypasses confirmation for every tool call it makes during this
-  workflow run — including `run_shell` and `applescript_run` — relying on the
-  Rust write-layer protected-prefix list and the shell-risk classifier as the
-  authoritative gates. When the box is NOT ticked, every dangerous tool call
-  on that card surfaces the same confirmation modal you'd see in chat agent
-  mode; click **Allow** / **Deny**, or click **Stop** to abort the whole run
-  cleanly. The Unattended flag is per-card and persists with the card; it is
-  not reset on workflow open. The unification means a research → summary →
-  report chain runs end-to-end on a single decision per card instead of one
-  modal per tool call.
-- **Navigation cancels runs** — leaving the Workflows view while a run is in
-  progress aborts it cleanly (you'll see the run recorded as failed with the
-  remaining cards skipped). A blue banner warns while a run is live. Future
-  releases will lift run state above the page so navigation is non-destructive.
+  (auto-approve) checkbox in its form (no global session-level toggles, no
+  run-panel checkbox, no per-call modal stream). When the box is ticked the card
+  runs its tool calls without asking during the workflow run — including
+  `run_shell`, `applescript_run`, MCP tools and the card's verify command —
+  relying on the Rust write-layer protected-prefix list and the shell-risk
+  classifier as the authoritative gates. Irreversible tools such as
+  `delete_path` stay refused. When the box is NOT ticked, a Flow never stops to
+  ask: tools that need approval are refused, and a card that needs one fails at
+  the start with a message saying so. The flag persists with the card.
+- **Approved folder** — turning on auto-approve, setting a schedule or arming a
+  card records the workspace folder that is open at that moment. Such a card
+  only runs in that folder: if the workspace has changed, a manual run asks you
+  to approve the new folder first, and a scheduled run is skipped with a desktop
+  notification. Cards saved by an older version have no recorded folder yet;
+  run the flow once by hand (or press **Approve for this folder** in the card)
+  before its schedule can fire. The workspace cannot be changed while any agent
+  run, in any window, is in progress.
+- **Local data and the web** — a card that can see data from this Mac (or gets
+  it from an earlier card) and can also reach the web is marked in its editor.
+  Unless you tick **Let it send requests to any site**, its requests are held to
+  the sites named in its instructions once such data is in the run. You are
+  asked once, before its first run.
+- **Ask me before the next card** — in a card's Advanced section you can enter a
+  yes/no question. Froglips itself asks it when the card finishes, over whatever
+  view is open, and shows what the card reported. Only **Yes** continues; No,
+  closing the question, Stop, or 10 minutes without an answer ends the flow.
+  Starting a run part-way through a flow asks the questions that come before.
+  The authorization cards in the security templates use this, and saved copies
+  of those templates get it automatically.
+- **Import** — an imported Flow gets new card ids and arrives switched off: no
+  schedule, no auto-approve, and every card marked for review. A card waiting
+  for review cannot run and its model is not loaded until you open it and press
+  **Arm this card**. The banner lists everything you are approving: the tools
+  (including a role's tools, or "every tool"), every model and backend it can
+  start, the schedule, the full verify command and the folder. Exports leave out
+  your approvals and folder paths.
+- **Navigation keeps runs going** — leaving the Workflows view does not stop a
+  run. Come back to Flows to watch it or press Stop.
 - **Run History** — click the **History** button to open a panel of this
   workflow's past runs (manual and scheduled). Each entry records when it ran,
   its overall status, and a per-card summary you can expand to see what each card
@@ -368,15 +390,19 @@ sidebar (the 🧩 Workflows entry).
 - **Schedule** — a card with a schedule triggers the workflow unattended. A
   card must explicitly opt into `unattended` for its declared tools to
   auto-approve on a scheduled run; everything else still hits the deny-all gate.
+  A scheduled run only starts when every card it covers has passed review and
+  the workspace is the folder its auto-approved cards were approved for; it is
+  also skipped while the chosen folder is unavailable (for example an
+  unplugged drive). A skipped run shows one desktop notification saying why.
   **Scheduling needs the app open + the Mac awake.** There is no background
   service: the scheduler and the agent loop both live in the running app, so a
   flow only fires while Froglips is open and the machine is awake — not if the
   app is quit or the Mac is asleep. The trigger is handled at app scope, so it
   no longer matters which view (Chat/Table/Flows) you happen to be on.
-  Even with `unattended`, the curated never-auto list (`run_shell`,
-  `applescript_run`, `delete_path`, `kill_process`, `agent_undo`,
-  `http_request`, `spawn_subagent`, MCP tools) ALWAYS requires explicit
-  confirmation — they're refused on scheduled runs with no UI involved.
+  With `unattended`, scheduled runs approve the same tools as manual runs,
+  `run_shell` and MCP tools included; only irreversible tools (`delete_path`,
+  `kill_process`, `agent_undo`) are always refused. Schedule only cards whose
+  tools you would let run without you.
 - **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
   The form validator matches what the Rust scheduler actually accepts; an
   invalid schedule disables Save with an inline hint.
@@ -421,8 +447,9 @@ tool count + tool chips, and **Remove** it (two-click confirm; removing a remote
 server also deletes its stored token). A failed start shows its error inline.
 
 > **Note.** MCP tools are always confirmation-gated in the agent — they can
-> never be auto-approved even with a session "approve all" active, and they're
-> refused outright on unattended scheduled workflow runs.
+> never be auto-approved even with a session "approve all" active. In a Flow,
+> a card with **Unattended** ticked runs them without asking, on manual and
+> scheduled runs alike; without it they are refused.
 
 ## 8. About You
 
