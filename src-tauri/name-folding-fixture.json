@@ -1,0 +1,61 @@
+{
+  "_comment": "Cross-language parity fixture for file-name folding: security_manifest.rs fold_name and src/lib/protected-paths.ts foldName must both produce `folded` for `name`.",
+  "cases": [
+    {
+      "name": ".zſhenv",
+      "folded": ".zshenv"
+    },
+    {
+      "name": ".ZSHRC",
+      "folded": ".zshrc"
+    },
+    {
+      "name": "Kube",
+      "folded": "kube"
+    },
+    {
+      "name": ".conﬁg",
+      "folded": ".config"
+    },
+    {
+      "name": ".g‌it",
+      "folded": ".git"
+    },
+    {
+      "name": "Straße",
+      "folded": "strasse"
+    },
+    {
+      "name": "Café",
+      "folded": "café"
+    },
+    {
+      "name": "Café",
+      "folded": "café"
+    },
+    {
+      "name": "ΣΟΦΟΣ",
+      "folded": "σοφοσ"
+    },
+    {
+      "name": "İstanbul",
+      "folded": "i̇stanbul"
+    },
+    {
+      "name": ".ſſh",
+      "folded": ".ssh"
+    },
+    {
+      "name": "Library",
+      "folded": "library"
+    },
+    {
+      "name": "ＡＢＣ",
+      "folded": "ａｂｃ"
+    },
+    {
+      "name": ";",
+      "folded": ";"
+    }
+  ]
+}

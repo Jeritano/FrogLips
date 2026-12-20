@@ -17,7 +17,68 @@
 //! the additive injection-token tests).
 
 use serde::Deserialize;
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
+
+/// Format characters HFS+ leaves out of name comparisons.
+fn is_ignorable(c: char) -> bool {
+    matches!(c as u32, 0x200C..=0x200F | 0x202A..=0x202E | 0x206A..=0x206F | 0xFEFF)
+}
+
+/// A file name folded so that every spelling macOS treats as the same name
+/// folds to the same string: canonical decomposition, full case folding
+/// (`ſ`→`s`, `K`→`k`, `ﬁ`→`fi`) and the HFS+-ignored characters removed. It errs
+/// toward calling names equal, so use it for deny checks only, never to decide
+/// that a path is allowed.
+pub fn fold_name(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let folded: String = s
+        .nfd()
+        .filter(|c| !is_ignorable(*c))
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
+    folded.nfd().collect()
+}
+
+fn names_equal_folded(a: &OsStr, b: &OsStr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) => fold_name(a) == fold_name(b),
+        _ => false,
+    }
+}
+
+/// True when `p` is `prefix` or inside it, comparing each component with
+/// [`fold_name`]. For deny checks.
+pub fn path_under(p: &Path, prefix: &Path) -> bool {
+    let mut pc = p.components();
+    for pre in prefix.components() {
+        match pc.next() {
+            Some(c) if names_equal_folded(c.as_os_str(), pre.as_os_str()) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A hidden name typed with non-ASCII characters that fold to a plain ASCII
+/// name (`.zſhenv`). Shells and tools read such a file as the ASCII name, so a
+/// new file may not be created under it.
+pub fn is_lookalike_hidden_name(name: &str) -> bool {
+    if name.is_ascii() {
+        return false;
+    }
+    let folded = fold_name(name);
+    folded.is_ascii() && folded.starts_with('.')
+}
 
 /// One protected-path entry. `path` is either a literal absolute path
 /// (`ProtectedPaths::absolute`) or a path relative to `$HOME`
@@ -52,9 +113,12 @@ pub struct WriteProtectedDirNames {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CredentialBasenames {
-    /// Case-folded `starts_with` matches (e.g. `.env` catches `.env.local`).
+    /// Folded `starts_with` matches (e.g. `.env` catches `.env.local`).
     pub prefixes: Vec<String>,
-    /// Case-folded full-equality matches.
+    /// Folded `ends_with` matches (e.g. `_history`, `.p12`).
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+    /// Folded full-equality matches.
     pub exact: Vec<String>,
 }
 
@@ -141,22 +205,27 @@ impl SecurityManifest {
     /// True when `p` is, or is inside, a folder whose name is write-protected
     /// (`.git`). Compared the way macOS file systems do: without case, and
     /// without the invisible characters HFS+ ignores in names.
-    pub fn in_write_protected_dir(&self, p: &std::path::Path) -> bool {
+    pub fn in_write_protected_dir(&self, p: &Path) -> bool {
         p.components().any(|c| {
-            let std::path::Component::Normal(name) = c else {
+            let Component::Normal(name) = c else {
                 return false;
             };
-            let folded: String = name
-                .to_string_lossy()
-                .chars()
-                .filter(|c| {
-                    !matches!(*c as u32,
-                        0x200C..=0x200F | 0x202A..=0x202E | 0x206A..=0x206F | 0xFEFF)
-                })
-                .collect::<String>()
-                .to_ascii_lowercase();
+            let folded = fold_name(&name.to_string_lossy());
             self.write_protected_dir_names.names.contains(&folded)
         })
+    }
+
+    /// True when the file name of `p` matches a credential name rule, after
+    /// [`fold_name`]. Shared by the agent gates and the renderer IPC gate.
+    pub fn is_credential_basename(&self, p: &Path) -> bool {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let folded = fold_name(name);
+        let cb = &self.credential_basenames;
+        cb.prefixes.iter().any(|x| folded.starts_with(x.as_str()))
+            || cb.suffixes.iter().any(|x| folded.ends_with(x.as_str()))
+            || cb.exact.contains(&folded)
     }
 
     /// `$HOME`-relative subpaths the Seatbelt cage denies for shell children.
@@ -214,6 +283,100 @@ mod tests {
             "/w/git/config",
         ] {
             assert!(!hit(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn folding_matches_every_spelling_macos_treats_as_the_same_name() {
+        for (a, b) in [
+            (".zſhenv", ".zshenv"),
+            (".ZSHRC", ".zshrc"),
+            ("\u{212A}ube", "kube"),
+            (".con\u{FB01}g", ".config"),
+            (".g\u{200C}it", ".git"),
+            ("Stra\u{DF}e", "strasse"),
+            ("Cafe\u{301}", "caf\u{E9}"),
+        ] {
+            assert_eq!(fold_name(a), fold_name(b), "{a} vs {b}");
+        }
+        assert_ne!(fold_name(".zshrc"), fold_name(".zshrc2"));
+        assert!(path_under(
+            Path::new("/Users/u/.\u{17F}\u{17F}h/id_ed25519"),
+            Path::new("/Users/u/.ssh")
+        ));
+        assert!(path_under(
+            Path::new("/Users/U/.SSH"),
+            Path::new("/Users/u/.ssh")
+        ));
+        assert!(!path_under(
+            Path::new("/Users/u/.sshx"),
+            Path::new("/Users/u/.ssh")
+        ));
+        assert!(!path_under(
+            Path::new("/Users/u"),
+            Path::new("/Users/u/.ssh")
+        ));
+    }
+
+    #[test]
+    fn folding_agrees_with_the_cross_language_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../name-folding-fixture.json")).unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let (name, want) = (c["name"].as_str().unwrap(), c["folded"].as_str().unwrap());
+            assert_eq!(fold_name(name), want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn lookalike_hidden_names_are_flagged_and_ordinary_names_are_not() {
+        for n in [".zſhenv", ".ba\u{17F}hrc", ".\u{212A}ube", ".zsh\u{200D}rc"] {
+            assert!(is_lookalike_hidden_name(n), "{n}");
+        }
+        for n in [
+            ".zshenv",
+            "Straße.txt",
+            "caf\u{E9}.md",
+            ".caf\u{E9}",
+            "notes.txt",
+        ] {
+            assert!(!is_lookalike_hidden_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn credential_names_match_prefix_suffix_and_exact_rules_after_folding() {
+        let m = manifest();
+        let hit = |n: &str| m.is_credential_basename(Path::new("/w").join(n).as_path());
+        for n in [
+            ".env",
+            ".ENV.local",
+            "credentials",
+            "credentials.toml",
+            "Credentials.tfrc.json",
+            ".git-credentials",
+            ".npmrc",
+            ".pgpass",
+            "id_ed25519",
+            "id_rsa.pub",
+            ".zsh_history",
+            "cert.P12",
+            "AuthKey_ABC.p8",
+            "vault.kdbx",
+            ".pgpa\u{17F}\u{17F}",
+        ] {
+            assert!(hit(n), "{n}");
+        }
+        assert!(hit(".e\u{FEFF}nv"));
+        for n in [
+            "README.md",
+            "identity.rs",
+            "id_card.png",
+            "history.md",
+            "env.ts",
+            "keys.json",
+        ] {
+            assert!(!hit(n), "{n}");
         }
     }
 

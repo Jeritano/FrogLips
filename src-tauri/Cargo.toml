@@ -139,6 +139,9 @@ either = { version = "1", optional = true }
 # feature-flag transitive path. Listed once at the top level instead of as
 # `optional = true` so the dep graph stays uniform across feature sets.
 serde_yaml = "0.9"
+# Canonical decomposition for macOS-style file-name folding in the path gates
+# (already in the tree through pdf-extract).
+unicode-normalization = "0.1"
 
 # Browser automation (alpha) — agent-controlled headless Chrome via CDP.
 # Enabled via the "browser-automation" feature; requires a Chrome/Chromium

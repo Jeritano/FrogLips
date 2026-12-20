@@ -21,8 +21,8 @@ use std::path::PathBuf;
 ///   * symlinked leaves (so the resolved path can't escape via a swap-in)
 ///   * the system + per-user denylist (system dirs, keychain, ssh/aws/gpg,
 ///     gh config, mail/messages databases, TCC, sudo state, …)
-///   * credential-style basenames inside the user's home (`.env*`,
-///     `credentials`, `credentials.json`)
+///   * credential-style basenames (`.env*`, `credentials*`, key files, …)
+///   * a new hidden name spelled with characters that read as a plain name
 pub fn validate_write_dest(dest: &str) -> Result<PathBuf, String> {
     if dest.trim().is_empty() {
         return Err("destination path must not be empty".into());
@@ -49,9 +49,28 @@ pub fn validate_write_dest(dest: &str) -> Result<PathBuf, String> {
 
     // Reject writes through an existing symlink leaf — would let the resolved
     // path escape to a denylisted target after the parent check passes.
-    if let Ok(md) = std::fs::symlink_metadata(&resolved) {
-        if md.file_type().is_symlink() {
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(md) if md.file_type().is_symlink() => {
             return Err("refusing to write through a symlink".into());
+        }
+        Ok(_) => {
+            // An existing leaf is checked under its on-disk spelling too.
+            if let Ok(real) = std::fs::canonicalize(&resolved) {
+                if is_denied(&real) || is_credential_basename(&real) {
+                    return Err("destination path is in a protected directory".into());
+                }
+            }
+        }
+        Err(_) => {
+            let lookalike = file_name
+                .to_str()
+                .is_some_and(crate::security_manifest::is_lookalike_hidden_name);
+            if lookalike {
+                return Err(
+                    "destination file name uses characters that read as a different, plain name"
+                        .into(),
+                );
+            }
         }
     }
 
@@ -147,30 +166,19 @@ fn is_denied(resolved: &std::path::Path) -> bool {
         return true;
     };
     deny.extend(m.home_write().map(|sub| home.join(sub)));
-    // Case-INSENSITIVE component-wise containment (sec audit round 2): macOS
-    // APFS is case-insensitive but case-preserving, so a plain `starts_with`
-    // let a renderer-supplied dest like `~/.SSH/authorized_keys` or `~/.ZSHRC`
-    // slip past this write denylist and plant persistence / clobber creds.
-    // Shares the exact helper the agent fs gate uses so the two can't drift.
+    // Component-wise containment with the same full Unicode fold the agent fs
+    // gate uses, so `~/.SSH/authorized_keys`, `~/.ZSHRC` or `~/.zſhrc` can't
+    // slip past this write denylist on a case-insensitive volume.
     deny.iter()
-        .any(|pre| crate::agent::fs::path_starts_with_ci(resolved, pre))
+        .any(|pre| crate::security_manifest::path_under(resolved, pre))
 }
 
 /// Reject credential-style basenames so a stray click can't overwrite or
 /// read `~/.env`, `~/credentials.json`, etc. (would otherwise be inside
-/// home and outside the explicit denylist above). Sourced from the manifest's
-/// `credentialBasenames` — same set the agent fs read gate uses.
+/// home and outside the explicit denylist above). Same manifest rule as the
+/// agent fs gate.
 fn is_credential_basename(resolved: &std::path::Path) -> bool {
-    if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
-        // Case-fold the basename (sec audit round 2) so `.ENV` / `Credentials`
-        // can't slip past on a case-insensitive volume.
-        let lower = name.to_ascii_lowercase();
-        let cb = &crate::security_manifest::manifest().credential_basenames;
-        if cb.prefixes.iter().any(|pre| lower.starts_with(pre)) || cb.exact.contains(&lower) {
-            return true;
-        }
-    }
-    false
+    crate::security_manifest::manifest().is_credential_basename(resolved)
 }
 
 #[cfg(test)]
@@ -215,6 +223,32 @@ mod tests {
         if let Some(home) = dirs::home_dir() {
             assert!(!is_denied(&home.join("Downloads/foo.json")));
         }
+    }
+
+    #[test]
+    fn denies_unicode_folded_spellings_of_protected_files() {
+        if let Some(home) = dirs::home_dir() {
+            assert!(is_denied(&home.join(".z\u{17F}hrc")));
+            assert!(is_denied(&home.join(".\u{17F}\u{17F}h/authorized_keys")));
+            assert!(is_denied(&home.join(".\u{212A}ube/config")));
+            assert!(is_credential_basename(&home.join("proj/.e\u{200C}nv")));
+            assert!(!is_denied(&home.join("Documents/caf\u{E9}.json")));
+        }
+    }
+
+    #[test]
+    fn refuses_a_new_lookalike_hidden_file_and_allows_plain_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bad = root.join(".zl\u{17F}gin").to_string_lossy().into_owned();
+        assert!(validate_write_dest(&bad)
+            .unwrap_err()
+            .contains("plain name"));
+        let ok = root
+            .join("backup-caf\u{E9}.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(validate_write_dest(&ok).is_ok());
     }
 
     #[test]

@@ -225,22 +225,15 @@ fn protected_prefixes() -> Vec<PathBuf> {
     v
 }
 
-/// Component-wise, case-INSENSITIVE `Path::starts_with`.
+/// Component-wise `Path::starts_with` that ignores ASCII case, for ALLOW
+/// checks (is this path inside the workspace?).
 ///
-/// Sec audit (2026-06, round 2): macOS (APFS) and Windows are case-insensitive
-/// but case-PRESERVING. `std::fs::canonicalize` (realpath) returns each
-/// component in the case the *caller* supplied unless that component crossed a
-/// symlink — so `~/.SSH/id_ed25519` canonicalizes to `/Users/u/.SSH/...` while
-/// the kernel still opens the real `.ssh` key. A case-sensitive `starts_with`
-/// against a `~/.ssh` denylist therefore MISSES it: a prompt-injected agent
-/// could read SSH/AWS/GPG keys and our own secret store just by changing case.
-/// The DENY gates must compare case-insensitively. ASCII-only folding is enough
-/// (every protected name is ASCII); non-ASCII bytes compare exactly, and the
-/// match stays component-wise so `/etc/sudoersfoo` never matches `/etc/sudoers`.
-///
-/// `pub(crate)` so `commands::path_safety` (which carries a parallel write-dest
-/// denylist for backup/export/import) reuses the exact same comparison — the
-/// security-critical logic must not drift between the two gates.
+/// `std::fs::canonicalize` keeps the caller's spelling of a component unless it
+/// crossed a symlink, so on case-insensitive APFS `~/PROJ` and `~/proj` are one
+/// folder. Non-ASCII bytes compare exactly here on purpose: folding them too
+/// would let a differently spelled sibling folder count as inside the
+/// workspace. Deny checks use the full Unicode fold in
+/// [`crate::security_manifest::path_under`] instead, which errs the other way.
 pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
     let mut pc = p.components();
     for pre in prefix.components() {
@@ -263,9 +256,9 @@ pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
 
 pub(super) fn is_protected_for_read(p: &Path) -> bool {
     // Read denylist is sourced from the single security manifest
-    // (`security_manifest.json`). Component-wise + case-insensitive (see
-    // `path_starts_with_ci`) so `/ETC/sudoers` and `~/.SSH` can't slip past,
-    // while `/etc/sudoersfoo` still does NOT match.
+    // (`security_manifest.json`). Component-wise with full Unicode folding (see
+    // `security_manifest::path_under`) so `/ETC/sudoers`, `~/.SSH` and
+    // `~/.ſſh` can't slip past, while `/etc/sudoersfoo` still does NOT match.
     //
     // Sec audit (2026-06): the READ gate must never be a strict subset of the
     // WRITE gate for credential dirs — a path write-protected because it holds
@@ -273,30 +266,19 @@ pub(super) fn is_protected_for_read(p: &Path) -> bool {
     // `read:true` rows are the reconciled set (Keychains, /etc, sudo state,
     // ~/.ssh/~/.aws/~/.gnupg, ~/.gitconfig/~/.npmrc/~/.pypirc, gh/gcloud,
     // browser profiles, Mail/Messages, and Froglips' own 0600 store / DB).
+    use crate::security_manifest::path_under;
     let m = crate::security_manifest::manifest();
-    if m.absolute_read()
-        .any(|r| path_starts_with_ci(p, Path::new(r)))
-    {
+    if m.absolute_read().any(|r| path_under(p, Path::new(r))) {
         return true;
     }
     if let Some(home) = dirs::home_dir() {
-        if m.home_read()
-            .any(|sub| path_starts_with_ci(p, &home.join(sub)))
-        {
+        if m.home_read().any(|sub| path_under(p, &home.join(sub))) {
             return true;
         }
     }
-    // Block .env-style files / credential basenames anywhere. Case-fold the
-    // filename so `.ENV` / `Credentials` don't slip past on case-insensitive
-    // volumes. Sourced from the manifest's `credentialBasenames`.
-    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        let cb = &m.credential_basenames;
-        if cb.prefixes.iter().any(|pre| lower.starts_with(pre)) || cb.exact.contains(&lower) {
-            return true;
-        }
-    }
-    false
+    // Credential file names anywhere (`.env*`, `credentials.*`, key files,
+    // histories), from the manifest's `credentialBasenames`.
+    m.is_credential_basename(p)
 }
 
 fn is_protected_for_write(p: &Path) -> bool {
@@ -304,7 +286,9 @@ fn is_protected_for_write(p: &Path) -> bool {
         return true;
     }
     let prefixes = protected_prefixes();
-    prefixes.iter().any(|pre| path_starts_with_ci(p, pre))
+    prefixes
+        .iter()
+        .any(|pre| crate::security_manifest::path_under(p, pre))
 }
 
 /// Default workspace root used when no project has been explicitly set.
@@ -458,6 +442,21 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     // Only the parent-join (not-yet-existing) case has an un-canonicalized leaf,
     // so it still runs the symlink-leaf guard.
     if !fully_canonical {
+        // A new hidden file spelled with characters that fold to an ASCII name
+        // would be read by shells and tools as that name.
+        let new_leaf = std::fs::symlink_metadata(&resolved).is_err();
+        if new_leaf
+            && resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::security_manifest::is_lookalike_hidden_name)
+        {
+            return Err(ToolError::Protected {
+                message: "this hidden file name uses characters that read as a different, \
+                          plain name; use the plain spelling"
+                    .into(),
+            });
+        }
         // resolve_path canonicalizes only the parent for write targets, so an
         // existing symlink leaf would let a write escape via the link target.
         // Reject symlinked leaves and re-check the canonical target.
@@ -490,9 +489,10 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
 /// path the gates do not cover.
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
     let resolved = validate_for_write(p)?;
-    let holds_protected = protected_prefixes()
-        .iter()
-        .any(|pre| path_starts_with_ci(pre, &resolved) && std::fs::symlink_metadata(pre).is_ok());
+    let holds_protected = protected_prefixes().iter().any(|pre| {
+        crate::security_manifest::path_under(pre, &resolved)
+            && std::fs::symlink_metadata(pre).is_ok()
+    });
     if holds_protected {
         return Err(ToolError::Protected {
             message: "this folder contains a protected location".into(),
@@ -2077,6 +2077,116 @@ mod tests {
         // Component-wise: a sibling that merely shares a prefix is NOT blocked.
         assert!(!is_protected_for_read(&home.join(".sshfoo/notes.txt")));
         assert!(!is_protected_for_read(Path::new("/etcfoo/file")));
+    }
+
+    #[test]
+    fn read_gate_blocks_plaintext_token_stores_histories_and_other_browsers() {
+        let Some(home) = dirs::home_dir() else { return };
+        for sub in [
+            ".git-credentials",
+            ".config/git/credentials",
+            ".cargo/credentials.toml",
+            ".cache/huggingface/token",
+            ".terraform.d/credentials.tfrc.json",
+            ".tauri/release.key",
+            ".azure/msal_token_cache.json",
+            ".config/doctl/config.yaml",
+            ".vault-token",
+            ".pgpass",
+            ".codex/auth.json",
+            ".zsh_history",
+            ".zsh_sessions/A.history",
+            "Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+            "Library/Application Support/Microsoft Edge/Default/Login Data",
+            "Library/Application Support/Arc/User Data/Default/Cookies",
+            "Library/WebKit/com.joseph.froglips/WebsiteData/LocalStorage/x",
+            // File-name rules apply in any folder.
+            "proj/.npmrc",
+            "proj/.git-credentials",
+            "proj/config/credentials.yml.enc",
+            "proj/keys/id_ed25519",
+            "proj/AuthKey_ABCD.p8",
+            // Unicode spellings macOS treats as the protected name.
+            ".\u{17F}\u{17F}h/id_ed25519",
+            ".con\u{FB01}g/gh/hosts.yml",
+        ] {
+            let p = home.join(sub);
+            assert!(
+                is_protected_for_read(&p),
+                "read gate must block {}",
+                p.display()
+            );
+        }
+        for sub in [
+            ".cache/huggingface/hub/models--x/config.json",
+            ".cargo/registry/index/x",
+            ".config/fish/config.fish",
+            "proj/src/identity.rs",
+            "proj/README.md",
+            "proj/docs/history.md",
+        ] {
+            let p = home.join(sub);
+            assert!(!is_protected_for_read(&p), "{} stays readable", p.display());
+        }
+    }
+
+    #[test]
+    fn write_gate_blocks_every_startup_file_and_tool_config_that_runs_code() {
+        let Some(home) = dirs::home_dir() else { return };
+        for sub in [
+            ".zlogin",
+            ".zlogout",
+            ".bash_login",
+            ".config/fish/config.fish",
+            ".config/fish/conf.d/x.fish",
+            ".config/git/config",
+            ".vimrc",
+            ".config/nvim/init.lua",
+            ".tmux.conf",
+            ".cargo/config.toml",
+            ".gradle/init.d/x.gradle",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            "Library/Application Support/iTerm2/Scripts/AutoLaunch/x.py",
+            ".z\u{17F}henv",
+            ".ZLOGIN",
+        ] {
+            let p = home.join(sub);
+            assert!(
+                is_protected_for_write(&p),
+                "write gate must block {}",
+                p.display()
+            );
+        }
+        // These stay readable for the agent (asking it to fix a PATH is normal).
+        for sub in [
+            ".zlogin",
+            ".config/git/config",
+            ".cargo/config.toml",
+            ".claude/settings.json",
+        ] {
+            assert!(
+                !is_protected_for_read(&home.join(sub)),
+                "{sub} stays readable"
+            );
+        }
+        assert!(is_protected_for_write(Path::new("/private/var/at/tabs/u")));
+    }
+
+    #[test]
+    fn a_new_hidden_file_with_a_lookalike_name_is_refused() {
+        let _g = WS_TEST_LOCK.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        set_workspace_root(Some(root.to_string_lossy().into_owned())).unwrap();
+        let path = |n: &str| root.join(n).to_string_lossy().into_owned();
+        let err = validate_for_write(&path(".zl\u{17F}gin")).unwrap_err();
+        assert!(err.to_string().contains("plain"), "{err}");
+        // Plain hidden names and non-ASCII ordinary names are fine.
+        assert!(validate_for_write(&path(".prettierrc")).is_ok());
+        assert!(validate_for_write(&path("Stra\u{DF}e.md")).is_ok());
+        assert!(validate_for_write(&path(".caf\u{E9}")).is_ok());
+        set_workspace_root(None).unwrap();
     }
 
     #[test]
