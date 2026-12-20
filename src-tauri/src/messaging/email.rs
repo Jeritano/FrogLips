@@ -418,10 +418,44 @@ async fn fetch_uid(
             .await
             .map_err(|_| format!("fetch {uid} collect timed out"))?
             .map_err(|e| format!("fetch {uid} collect failed: {e}"))?;
-    Ok(all
-        .into_iter()
-        .filter(|f| f.uid.is_none_or(|u| u == uid))
-        .collect())
+    Ok(all.into_iter().filter(|f| f.uid == Some(uid)).collect())
+}
+
+/// What a UID FETCH returned for one message.
+#[derive(Debug, PartialEq)]
+enum Part<T> {
+    /// No response for this UID: the message has left the mailbox.
+    Gone,
+    /// Responses for this UID came back without the requested part.
+    Missing,
+    Found(T),
+}
+
+/// The first copy of a part among the responses that carry this UID;
+/// responses for other messages (or with no UID) never stand in for it.
+fn pick_part<F, T>(
+    replies: &[F],
+    uid: u32,
+    uid_of: impl Fn(&F) -> Option<u32>,
+    part: impl Fn(&F) -> Option<T>,
+) -> Part<T> {
+    let mut own = replies.iter().filter(|f| uid_of(f) == Some(uid)).peekable();
+    if own.peek().is_none() {
+        return Part::Gone;
+    }
+    own.find_map(part).map_or(Part::Missing, Part::Found)
+}
+
+/// After a failed read: `Err` to retry on a later poll, or `Ok(notice)` once
+/// the message has failed `MAX_TRIES` times and is skipped.
+fn read_failed(prefix: &str, uid: u32, from: &str, why: String) -> Result<String, String> {
+    if retry_exhausted(prefix, uid) {
+        Ok(format!(
+            "A message from {from} could not be read after {MAX_TRIES} tries and was skipped ({why})."
+        ))
+    } else {
+        Err(why)
+    }
 }
 
 /// Best-effort `UID STORE <uid> +FLAGS (\Seen)`; drains the response stream so
@@ -508,6 +542,16 @@ struct PollOutcome {
     accepted: usize,
 }
 
+/// The notice to show after a poll: a new one replaces the old, a quiet poll
+/// keeps it, and only a message that was run clears it.
+fn carry_notice(prev: Option<String>, out: PollOutcome) -> Option<String> {
+    match out.notice {
+        Some(n) => Some(n),
+        None if out.accepted > 0 => None,
+        None => prev,
+    }
+}
+
 /// Show a configuration problem and stay idle until the channel is restarted.
 async fn idle(msg: String) {
     set_error("email", Some(msg));
@@ -551,11 +595,7 @@ pub async fn run(mut ctx: GwCtx) {
     loop {
         match poll_once(&ctx, &acct).await {
             Ok(out) => {
-                if out.notice.is_some() {
-                    notice = out.notice;
-                } else if out.accepted > 0 {
-                    notice = None;
-                }
+                notice = carry_notice(notice, out);
                 set_error("email", notice.clone());
                 backoff.reset();
                 tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
@@ -616,10 +656,20 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
     // The cursor moves past a message only once it is screened out or about
     // to be run, so a passing failure retries it on the next poll (at most
     // MAX_TRIES times) and a run never repeats.
-    let skip_note = |from: &str| {
-        format!("A message from {from} could not be read after {MAX_TRIES} tries and was skipped.")
-    };
     let mut out = PollOutcome::default();
+    // A read that fails ends this poll; the session may be out of step.
+    macro_rules! failed_read {
+        ($uid:expr, $from:expr, $why:expr) => {
+            match read_failed(&prefix, $uid, $from, $why) {
+                Ok(note) => {
+                    advance($uid);
+                    out.notice = Some(note);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+    }
     for uid in uids {
         let head = match fetch_uid(
             &mut session,
@@ -629,21 +679,28 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         .await
         {
             Ok(h) => h,
-            Err(e) => {
-                if retry_exhausted(&prefix, uid) {
-                    advance(uid);
-                    return Err(format!("{e}; {}", skip_note("an unknown sender")));
-                }
-                return Err(e);
+            Err(e) => failed_read!(uid, "an unknown sender", e),
+        };
+        let uid_of = |f: &async_imap::types::Fetch| f.uid;
+        let header = match pick_part(&head, uid, uid_of, |f| f.header().map(<[u8]>::to_vec)) {
+            Part::Gone => {
+                advance(uid);
+                continue;
             }
+            Part::Missing => {
+                failed_read!(
+                    uid,
+                    "an unknown sender",
+                    format!("no header came back for message {uid}")
+                )
+            }
+            Part::Found(h) => h,
         };
-        let Some(f) = head.first() else {
-            // Gone from the mailbox.
-            advance(uid);
-            continue;
+        let size = match pick_part(&head, uid, uid_of, |f| f.size) {
+            Part::Found(n) => Some(n),
+            _ => None,
         };
-        let header = f.header().map(<[u8]>::to_vec).unwrap_or_default();
-        let screen = screen_message(&header, f.size, &acct.own_lc, &acct.trusted, |a| {
+        let screen = screen_message(&header, size, &acct.own_lc, &acct.trusted, |a| {
             ctx.allowed.contains(a)
         });
         let msg = match screen {
@@ -672,17 +729,21 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         }
         let body = match fetch_uid(&mut session, uid, "BODY.PEEK[]").await {
             Ok(b) => b,
-            Err(e) => {
-                if retry_exhausted(&prefix, uid) {
-                    advance(uid);
-                    return Err(format!("{e}; {}", skip_note(&msg.from)));
-                }
-                return Err(e);
-            }
+            Err(e) => failed_read!(uid, &msg.from, e),
         };
-        let Some(raw) = body.first().and_then(|f| f.body()).map(<[u8]>::to_vec) else {
-            advance(uid);
-            continue;
+        let raw = match pick_part(&body, uid, uid_of, |f| f.body().map(<[u8]>::to_vec)) {
+            Part::Gone => {
+                advance(uid);
+                continue;
+            }
+            Part::Missing => {
+                failed_read!(
+                    uid,
+                    &msg.from,
+                    format!("no body came back for message {uid}")
+                )
+            }
+            Part::Found(b) => b,
         };
         if raw.len() > MAX_MESSAGE_BYTES as usize {
             advance(uid);
@@ -694,16 +755,18 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         }
         let text = match parse_body(raw).await {
             Ok(t) => t,
-            Err(why) if why == PARSER_BUSY => {
-                if retry_exhausted(&prefix, uid) {
+            Err(why) if why == PARSER_BUSY => match read_failed(&prefix, uid, &msg.from, why) {
+                Ok(note) => {
                     advance(uid);
-                    out.notice = Some(skip_note(&msg.from));
+                    out.notice = Some(note);
                     continue;
                 }
-                // Try again next poll; later messages wait behind it.
-                out.notice = Some(format!("A message from {} is waiting: {why}.", msg.from));
-                break;
-            }
+                Err(why) => {
+                    // Try again next poll; later messages wait behind it.
+                    out.notice = Some(format!("A message from {} is waiting: {why}.", msg.from));
+                    break;
+                }
+            },
             Err(why) => {
                 advance(uid);
                 out.notice = Some(format!("A message from {} was skipped: {why}.", msg.from));
@@ -725,7 +788,7 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         out.accepted += 1;
     }
 
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), session.logout()).await;
     Ok(out)
 }
 
@@ -1184,6 +1247,62 @@ mod tests {
         clear_retry();
         assert!(!retry_exhausted("k:1", 8));
         clear_retry();
+        // A failed read retries twice, then gives up with a notice naming the sender.
+        assert_eq!(
+            read_failed("k:1", 9, "a@example.org", "x".into()),
+            Err("x".into())
+        );
+        assert_eq!(
+            read_failed("k:1", 9, "a@example.org", "x".into()),
+            Err("x".into())
+        );
+        let note = read_failed("k:1", 9, "a@example.org", "x".into()).unwrap();
+        assert!(note.contains("a@example.org") && note.contains("skipped"));
+        clear_retry();
+    }
+
+    type Reply = (Option<u32>, Option<&'static str>);
+
+    fn hdr_of(r: &Reply) -> Option<&'static str> {
+        r.1
+    }
+
+    #[test]
+    fn reply_for_another_message_never_stands_in() {
+        // A flags-only update with no UID, then one for another message, then the real one.
+        let replies: Vec<Reply> = vec![
+            (None, None),
+            (Some(4), Some("other")),
+            (Some(5), Some("real")),
+        ];
+        assert_eq!(pick_part(&replies, 5, |r| r.0, hdr_of), Part::Found("real"));
+        // Only unrelated responses: the message is gone, not empty.
+        assert_eq!(pick_part(&replies[..2], 5, |r| r.0, hdr_of), Part::Gone);
+        // A response for this message without the part is a failed read.
+        let bare: Vec<Reply> = vec![(Some(5), None)];
+        assert_eq!(pick_part(&bare, 5, |r| r.0, hdr_of), Part::Missing);
+    }
+
+    #[test]
+    fn plain_reply_is_picked() {
+        let replies: Vec<Reply> = vec![(Some(5), None), (Some(5), Some("hdr"))];
+        assert_eq!(pick_part(&replies, 5, |r| r.0, hdr_of), Part::Found("hdr"));
+    }
+
+    #[test]
+    fn skip_notice_survives_quiet_polls() {
+        let skipped = PollOutcome {
+            notice: Some("skipped".into()),
+            accepted: 0,
+        };
+        let n = carry_notice(None, skipped);
+        let n = carry_notice(n, PollOutcome::default());
+        assert_eq!(n.as_deref(), Some("skipped"));
+        let ran = PollOutcome {
+            notice: None,
+            accepted: 1,
+        };
+        assert_eq!(carry_notice(n, ran), None);
     }
 
     #[test]
