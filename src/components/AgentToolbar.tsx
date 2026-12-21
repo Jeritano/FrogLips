@@ -64,6 +64,8 @@ function AgentUndoButton() {
     kind: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  // Why the last undo did not happen, shown until the next click.
+  const [failure, setFailure] = useState<string | null>(null);
   const confirmer = useTwoClickConfirm();
   const refresh = useCallback(async () => {
     try {
@@ -116,23 +118,26 @@ function AgentUndoButton() {
       type="button"
       className={`agent-settings-btn${armed ? " armed" : ""}`}
       title={
-        armed
-          ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
-          : `Revert ${topEntry.kind} of ${topEntry.path}`
+        failure
+          ? `Undo did not happen: ${failure}`
+          : armed
+            ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
+            : `Revert ${topEntry.kind} of ${topEntry.path}`
       }
       data-testid="agent-undo-btn"
       disabled={busy}
       onClick={() => {
+        setFailure(null);
         confirmer.request("undo", () => {
           void (async () => {
             setBusy(true);
             try {
               await api.agentUndoLast();
-              await refresh();
-            } catch {
-              // Approval rejection / nothing-to-undo — surface in toolbar
-              // is not actionable; the diag layer already logs the cause.
+            } catch (err) {
+              // The reason says whether the entry stays for another try.
+              setFailure(err instanceof Error ? err.message : String(err));
             } finally {
+              await refresh();
               setBusy(false);
             }
           })();

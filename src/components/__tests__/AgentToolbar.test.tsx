@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 
 // AgentToolbar's undo button hits the agent-undo IPC on mount; stub the two
 // calls it uses so the component renders without a Tauri runtime.
-const { agentListUndoMock } = vi.hoisted(() => ({
+const { agentListUndoMock, agentUndoLastMock } = vi.hoisted(() => ({
   agentListUndoMock: vi.fn(async () => [] as { path: string; kind: string }[]),
+  agentUndoLastMock: vi.fn(async (): Promise<unknown> => undefined),
 }));
 vi.mock("../../lib/tauri-api", () => ({
   api: {
     agentListUndo: agentListUndoMock,
-    agentUndoLast: vi.fn(async () => undefined),
+    agentUndoLast: agentUndoLastMock,
   },
 }));
 
@@ -280,5 +281,54 @@ describe("AgentToolbar run-status pill", () => {
     expect(pill(container)!.getAttribute("title")).toBe(
       "No tool calls yet this run",
     );
+  });
+});
+
+describe("AgentToolbar undo button", () => {
+  beforeEach(() => {
+    agentListUndoMock.mockReset();
+    agentUndoLastMock.mockReset();
+    agentListUndoMock.mockResolvedValue([
+      { path: "/work/proj", kind: "delete_path" },
+    ]);
+    globalThis.localStorage?.setItem("agent.coachSeen", "true");
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  async function clickTwice(container: HTMLElement): Promise<HTMLElement> {
+    const btn = () =>
+      container.querySelector('[data-testid="agent-undo-btn"]') as HTMLElement;
+    await act(async () => btn().click());
+    await act(async () => btn().click());
+    await flush();
+    await flush();
+    return btn();
+  }
+
+  it("says why an undo did not happen", async () => {
+    agentUndoLastMock.mockRejectedValue(
+      "undo refused: /work/proj exists again; move it away first; the snapshot is kept, so undo can be tried again",
+    );
+    const { container } = await mount(makeProps());
+    const btn = await clickTwice(container);
+    expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
+    expect(btn.getAttribute("title")).toContain("Undo did not happen");
+    expect(btn.getAttribute("title")).toContain("exists again");
+  });
+
+  it("shows the next entry after an undo that worked", async () => {
+    agentUndoLastMock.mockResolvedValue({ path: "/work/proj" });
+    const { container } = await mount(makeProps());
+    agentListUndoMock.mockResolvedValue([]);
+    await clickTwice(container);
+    expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
+    const labels = Array.from(container.querySelectorAll("button")).map(
+      (b) => b.textContent ?? "",
+    );
+    expect(labels.some((l) => l.includes("Undo (none)"))).toBe(true);
+    expect(container.querySelector('[data-testid="agent-undo-btn"]')).toBeNull();
   });
 });
