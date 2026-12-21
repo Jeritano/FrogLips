@@ -140,7 +140,7 @@ describe("workflow-only tools", () => {
 
   it("a handle from an earlier Flow run does not reach a later run's pad", async () => {
     const old = beginRun(1);
-    endRun();
+    endRun(old);
     beginRun(2);
     for (const name of ["workflow_set", "workflow_keys", "workflow_list_skills"]) {
       const out = JSON.parse(

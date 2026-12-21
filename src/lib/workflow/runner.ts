@@ -673,10 +673,9 @@ async function runCards(
   }
   const runEnv: RunEnvironment = { ...env, pad };
   // Phase: per-run skill invocation rate-limit. Lifecycle matches the
-  // scratchpad — initialise alongside, clear alongside. Unlike the
-  // scratchpad this is not workflow-id-keyed; the in-process singleton
-  // is sufficient since only one workflow run is in flight at a time.
-  beginSkillRun();
+  // scratchpad: only the run holding the pad starts and ends it, so a run
+  // without one (a card test) cannot reset another run's counts.
+  if (pad) beginSkillRun(pad);
 
   // MED (2026-05-30): everything from here to the run result is wrapped in
   // try/finally so the scratchpad + skill-run singletons are ALWAYS released —
@@ -1016,11 +1015,10 @@ async function runCards(
     // tools now return {ok:false, kind:"not_in_workflow"} for any subsequent
     // chat-mode call, which is the correct posture (they're workflow-scoped).
     // In `finally` so an exception anywhere above still releases them.
-    // Only end the scratchpad if THIS run took ownership of it (begin returned
-    // true) — a re-entrant run that found the pad busy must not clear the
-    // active run's state.
-    if (pad) endScratchpadRun();
-    endSkillRun();
+    // Both act only for the handle this run took, so a run that found the
+    // pad busy never ends another run's state.
+    endScratchpadRun(pad);
+    endSkillRun(pad);
     opts.signal?.removeEventListener("abort", stopRun);
     runAbort.abort();
   }

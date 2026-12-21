@@ -433,7 +433,8 @@ describe("workflow_invoke_skill", () => {
   });
 
   it("returns rate_limit_hit on the 11th call to the same skill within a run", async () => {
-    beginSkillRun();
+    const run = Object.freeze({ workflowId: 1 });
+    beginSkillRun(run);
     mocks.workflowSkillGet.mockResolvedValue(
       skillWith(JSON.stringify([{ tool: "read_file", args: { path: "/a" } }])),
     );
@@ -451,7 +452,7 @@ describe("workflow_invoke_skill", () => {
     expect(parsed.kind).toBe("rate_limit_hit");
     expect(parsed.cap).toBe(10);
     expect(api.workflowSkillGet).not.toHaveBeenCalled();
-    endSkillRun();
+    endSkillRun(run);
   });
 
   it("emits skill_invocation_start + skill_invocation_end audit rows", async () => {

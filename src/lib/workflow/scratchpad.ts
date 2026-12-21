@@ -99,17 +99,18 @@ export function isActiveRun(run: ScratchpadRun | null | undefined): boolean {
 
 /** Called by the workflow runner when the run terminates (success,
  *  failure, abort). Releases the scratchpad so subsequent chat-mode
- *  calls to the workflow_* tools return "not in workflow". */
-export function endRun(): void {
-  active = null;
+ *  calls to the workflow_* tools return "not in workflow". Only the run
+ *  holding the pad in use can release it. */
+export function endRun(run: ScratchpadRun | null | undefined): void {
+  if (isActiveRun(run)) active = null;
 }
 
-/** Empty the active scratchpad WITHOUT ending the run. Used by the
- *  `blackboard` orchestration node's "clear" op so downstream cards start
- *  from a clean shared state. No-op when no run is active. Returns true if a
- *  pad was cleared. */
-export function clearAll(): boolean {
-  if (!active) return false;
+/** Empty the pad WITHOUT ending the run. Used by the `blackboard`
+ *  orchestration node's "clear" op so downstream cards start from a clean
+ *  shared state. Returns true if a pad was cleared; nothing changes unless
+ *  `run` holds the pad in use. */
+export function clearAll(run: ScratchpadRun | null | undefined): boolean {
+  if (!active || !isActiveRun(run)) return false;
   active.data = {};
   active.bytesUsed = 2; // "{}" baseline
   return true;
@@ -295,9 +296,16 @@ export function __resetForTests(): void {
   active = null;
 }
 
-/** Debug snapshot. NOT exposed via tools — internal use (e.g. UI panel
- *  showing the live scratchpad). Returns a structural clone so a caller
- *  can't mutate live state. */
+/** {@link snapshot} for one run: null unless `run` holds the pad in use. */
+export function snapshotFor(
+  run: ScratchpadRun | null | undefined,
+): ReturnType<typeof snapshot> {
+  return isActiveRun(run) ? snapshot() : null;
+}
+
+/** Debug snapshot. Returns a structural clone so a caller can't mutate live
+ *  state. Reached by the workflow-only tools only after the permission check
+ *  has matched the caller's handle; any other caller uses {@link snapshotFor}. */
 export function snapshot(): {
   workflowId: number;
   entries: Record<string, ScratchValue>;

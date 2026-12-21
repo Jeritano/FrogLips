@@ -20,24 +20,30 @@
  * the same skill 11 times.
  */
 
+import type { ScratchpadRun } from "./scratchpad";
+
 /** Maximum times the same skill name may be invoked within a single workflow run. */
 export const PER_RUN_SKILL_INVOCATION_CAP = 10;
 
 interface ActiveSkillRun {
+  /** The Flow run whose pad these counts belong to. */
+  run: ScratchpadRun;
   /** Per-skill-name invocation count for the current workflow run. */
   counts: Map<string, number>;
 }
 
 let active: ActiveSkillRun | null = null;
 
-/** Called by the workflow runner before any card runs. */
-export function beginSkillRun(): void {
-  active = { counts: new Map() };
+/** Called by the workflow runner, for the run that holds the pad, before any
+ *  card runs. */
+export function beginSkillRun(run: ScratchpadRun): void {
+  active = { run, counts: new Map() };
 }
 
-/** Called by the workflow runner when the run terminates. */
-export function endSkillRun(): void {
-  active = null;
+/** Called by the workflow runner when the run terminates; another run's
+ *  counts are left as they are. */
+export function endSkillRun(run: ScratchpadRun | null | undefined): void {
+  if (active && run != null && active.run === run) active = null;
 }
 
 /**
