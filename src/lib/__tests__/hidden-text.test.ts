@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   countHiddenChars,
+  hasHiddenChars,
   revealHiddenChars,
   stripHiddenChars,
   stripInvisibleChars,
@@ -89,5 +90,50 @@ describe("revealHiddenChars", () => {
       .map((p) => p.text)
       .join("");
     expect(kept).toBe(stripHiddenChars(text));
+  });
+});
+
+describe("marks a script needs", () => {
+  const ZWNJ = "\u200C";
+  const ZWJ = "\u200D";
+
+  it("keeps a joiner inside a Persian, Kurdish or Indic word", () => {
+    const persian = `می${ZWNJ}خواهم`;
+    const kurdish = `کورد${ZWNJ}ی`;
+    const devanagari = `क्${ZWJ}ष`;
+    const sinhala = `ශ්${ZWJ}රී`;
+    const malayalam = `ന്${ZWJ} ok`;
+    for (const t of [persian, kurdish, devanagari, sinhala, malayalam]) {
+      expect(stripHiddenChars(t)).toBe(t);
+      expect(countHiddenChars(t)).toBe(0);
+      expect(hasHiddenChars(t)).toBe(false);
+      expect(revealHiddenChars(t)).toEqual([{ text: t, hidden: false }]);
+    }
+  });
+
+  it("keeps one variation selector after a Han ideograph", () => {
+    const ivs = "\u845B" + String.fromCodePoint(0xe0100);
+    expect(stripHiddenChars(`${ivs}の`)).toBe(`${ivs}の`);
+    // A second selector carries data: it goes.
+    expect(stripHiddenChars(ivs + String.fromCodePoint(0xe0101))).toBe(ivs);
+  });
+
+  it("keeps a direction mark beside a right-to-left letter", () => {
+    const hebrew = "שלום\u200F (v2)";
+    const arabic = "\u200Fمرحبا world";
+    expect(stripHiddenChars(hebrew)).toBe(hebrew);
+    expect(stripHiddenChars(arabic)).toBe(arabic);
+  });
+
+  it("still removes the same marks anywhere else, and runs of them", () => {
+    expect(stripHiddenChars(`a${ZWNJ}b`)).toBe("ab");
+    expect(stripHiddenChars("a\u200Fb")).toBe("ab");
+    expect(stripHiddenChars("a" + String.fromCodePoint(0xe0100))).toBe("a");
+    expect(stripHiddenChars(`ب${ZWNJ}${ZWNJ}ب`)).toBe("بب");
+    expect(stripHiddenChars(`ب${ZWNJ}x`)).toBe("بx");
+    expect(stripHiddenChars("ש\u202Eא")).toBe("שא");
+    expect(stripHiddenChars("ש" + tags("go"))).toBe("ש");
+    expect(hasHiddenChars(`a${ZWNJ}b`)).toBe(true);
+    expect(shown(`a${ZWNJ}b`)).toBe("a⟦ZWNJ⟧b");
   });
 });

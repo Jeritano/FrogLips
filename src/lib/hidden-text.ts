@@ -6,7 +6,10 @@
  * screens mark (`revealHiddenChars`), so the model reads what the reviewer
  * saw. The invisible parts of an emoji (joiners, presentation selectors, the
  * tags of the three recommended subdivision flags) belong to the picture and
- * stay. Import-free, so the data layer, the stores and the views share it.
+ * stay, and so do the marks some scripts need to be spelled right: a joiner
+ * inside an Arabic or Indic word, a variation selector after a Han ideograph,
+ * a direction mark beside a right-to-left letter. Import-free, so the data
+ * layer, the stores and the views share it.
  */
 
 /** Characters that draw nothing or reorder text: zero-width, bidi controls,
@@ -34,11 +37,46 @@ const EMOJI_SEQUENCE =
   `|[#*0-9]\\uFE0F?\\u20E3` +
   `|${EMOJI_ELEMENT}(?:\\u200D${EMOJI_ELEMENT})*`;
 
-const INVISIBLE_G = new RegExp(`(${EMOJI_SEQUENCE})|[${INVISIBLE_CLASS}]`, "gu");
-const HIDDEN_G = new RegExp(
-  `(${EMOJI_SEQUENCE})|[${INVISIBLE_CLASS}${CONTROL_CLASS}]`,
-  "gu",
-);
+/** Any character of `scripts`. */
+const ofScripts = (scripts: readonly string[]) =>
+  `[${scripts.map((sc) => `\\p{scx=${sc}}`).join("")}]`;
+/** One character of `scripts` that is a letter or a combining mark. */
+const letterOf = (scripts: readonly string[]) => `(?=${ofScripts(scripts)})[\\p{L}\\p{M}]`;
+/** One of `marks` directly after `prev`; the mark is matched first. */
+const after = (prev: string, marks: string) => `[${marks}](?<=${prev}[${marks}])`;
+
+/** Scripts whose spelling uses the zero-width joiner and non-joiner. */
+const JOINING = [
+  "Arab", "Syrc", "Nkoo", "Mand", "Mong", "Adlm", "Rohg",
+  "Deva", "Beng", "Guru", "Gujr", "Orya", "Taml", "Telu", "Knda", "Mlym",
+  "Sinh", "Mymr", "Khmr", "Tibt",
+];
+/** Right-to-left scripts, beside whose letters direction marks are kept. */
+const RTL = ["Hebr", "Arab", "Syrc", "Thaa", "Nkoo", "Samr", "Mand", "Adlm", "Rohg"];
+
+const JOINERS = "\\u200C\\u200D";
+const DIRECTION_MARKS = "\\u200E\\u200F\\u061C";
+const HAN_SELECTORS = "\\uFE00-\\uFE02\\u{E0100}-\\u{E01EF}";
+
+/** Single marks that are part of how a script is written: ZWNJ or ZWJ between
+ *  letters or marks of a joining script, or after such a mark (a virama ending
+ *  a half form); one Mongolian selector or vowel separator after a Mongolian
+ *  letter; one variation selector after a Han ideograph; LRM, RLM or ALM
+ *  beside a right-to-left letter. */
+const SCRIPT_MARK = [
+  `${after(letterOf(JOINING), JOINERS)}(?=${letterOf(JOINING)})`,
+  after(`(?=${ofScripts(JOINING)})\\p{M}`, JOINERS),
+  after(letterOf(["Mong"]), "\\u180B-\\u180F"),
+  after("\\p{sc=Han}", HAN_SELECTORS),
+  after(letterOf(RTL), DIRECTION_MARKS),
+  `[${DIRECTION_MARKS}](?=${letterOf(RTL)})`,
+].join("|");
+
+/** What stays: whole emoji and script marks (group 1); the rest of the
+ *  pattern matches what goes. */
+const KEPT = `(${EMOJI_SEQUENCE}|${SCRIPT_MARK})`;
+const INVISIBLE_G = new RegExp(`${KEPT}|[${INVISIBLE_CLASS}]`, "gu");
+const HIDDEN_G = new RegExp(`${KEPT}|[${INVISIBLE_CLASS}${CONTROL_CLASS}]`, "gu");
 const TAG_CHAR = /^[\u{E0000}-\u{E007F}]$/u;
 
 /** `text` without invisible characters; emoji, controls and line breaks stay. */
@@ -50,6 +88,13 @@ export function stripInvisibleChars(text: string): string {
  *  emoji stay. A CRLF line break becomes LF. */
 export function stripHiddenChars(text: string): string {
   return text.replace(HIDDEN_G, (_m, emoji?: string) => emoji ?? "");
+}
+
+/** True when {@link stripHiddenChars} would remove anything, a carriage
+ *  return included. */
+export function hasHiddenChars(text: string): boolean {
+  for (const m of text.matchAll(HIDDEN_G)) if (m[1] == null) return true;
+  return false;
 }
 
 /** How many characters {@link stripHiddenChars} removes, not counting the

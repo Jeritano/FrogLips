@@ -19,6 +19,7 @@ import securityManifest from "../../../src-tauri/security-manifest.json";
 import {
   CONTROL_CLASS,
   INVISIBLE_CLASS,
+  hasHiddenChars,
   stripHiddenChars,
   stripInvisibleChars,
 } from "../hidden-text";
@@ -33,7 +34,6 @@ export {
 const INV = `[${INVISIBLE_CLASS}]*`;
 const INVISIBLE_RE = new RegExp(`[${INVISIBLE_CLASS}]`, "gu");
 const INVISIBLE_1 = new RegExp(`[${INVISIBLE_CLASS}]`, "u");
-const HIDDEN_1 = new RegExp(`[${INVISIBLE_CLASS}${CONTROL_CLASS}]`, "u");
 const CONTROL_G = new RegExp(`[${CONTROL_CLASS}]`, "gu");
 
 /** Inserted after the first character of a role token or fence tag so it can
@@ -214,11 +214,12 @@ export function sanitizePromptLine(text: string, max: number): string {
   return flat.length > max ? `${[...flat].slice(0, max).join("")}…` : flat;
 }
 
-/** True when `text` holds a role token, a fence tag, or a hidden character. */
+/** True when `text` holds a role token, a fence tag, or a hidden character
+ *  by the shared rule. */
 export function hasHiddenFraming(text: string): boolean {
   return (
     ROLE_TOKEN_1.test(text) ||
     FENCE_OPEN_1.test(text) ||
-    HIDDEN_1.test(text)
+    hasHiddenChars(text)
   );
 }
