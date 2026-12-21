@@ -705,24 +705,40 @@ where
 /// Persist/load a connector's poll cursor (Matrix `since`, Telegram `offset`,
 /// Email UID) so a task restart doesn't replay old history or reset to the
 /// beginning (review M6). Stored next to settings; best-effort (errors ignored).
-pub fn cursor_path(channel: &str) -> Option<std::path::PathBuf> {
-    // Beside settings.json (same folder in production; relocated with
-    // FROGLIPS_SETTINGS_DIR and kept out of the real profile in tests).
-    crate::settings::config_dir().map(|d| d.join(format!("messaging-{channel}.cursor")))
-}
 pub fn load_cursor(channel: &str) -> Option<String> {
-    let p = cursor_path(channel)?;
-    std::fs::read_to_string(p)
+    load_state(channel, "cursor")
+}
+pub fn save_cursor(channel: &str, cursor: &str) {
+    save_state(channel, "cursor", cursor)
+}
+
+/// Largest connector state file read back.
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+/// A connector's state file `messaging-<channel>.<kind>`, beside settings.json
+/// (same folder in production; relocated with FROGLIPS_SETTINGS_DIR and kept
+/// out of the real profile in tests).
+fn state_path(channel: &str, kind: &str) -> Option<std::path::PathBuf> {
+    crate::settings::config_dir().map(|d| d.join(format!("messaging-{channel}.{kind}")))
+}
+
+/// The trimmed text of a state file; `None` when absent, empty or too large.
+pub fn load_state(channel: &str, kind: &str) -> Option<String> {
+    let p = state_path(channel, kind)?;
+    let bytes = crate::util::read_capped(&p, MAX_STATE_BYTES).ok()?;
+    String::from_utf8(bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
-pub fn save_cursor(channel: &str, cursor: &str) {
-    if let Some(p) = cursor_path(channel) {
+
+/// Replace a state file; best-effort (errors ignored).
+pub fn save_state(channel: &str, kind: &str, text: &str) {
+    if let Some(p) = state_path(channel, kind) {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, cursor);
+        let _ = std::fs::write(p, text);
     }
 }
 

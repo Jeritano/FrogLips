@@ -230,8 +230,53 @@ fn id_matches(id: &str, trusted: &[String]) -> bool {
             .any(|t| id == t || id.ends_with(&format!(".{t}")))
 }
 
+/// One DKIM-Signature field, reduced to what the replay checks need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimSignature {
+    /// Signing domain (`d=`), lowercase.
+    pub domain: String,
+    /// Header fields the signature covers (`h=`), lowercase.
+    pub signed: Vec<String>,
+    /// The signature value (`b=`) without folding whitespace.
+    pub value: String,
+}
+
+/// The DKIM-Signature fields of a header block, in message order.
+pub fn dkim_signatures(headers: &[RawHeader]) -> Vec<DkimSignature> {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("DKIM-Signature"))
+        .map(|h| {
+            let mut sig = DkimSignature {
+                domain: String::new(),
+                signed: Vec::new(),
+                value: String::new(),
+            };
+            for tag in h.value.split(';') {
+                let Some((k, v)) = tag.split_once('=') else {
+                    continue;
+                };
+                let v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "d" => sig.domain = v.to_ascii_lowercase(),
+                    "h" => {
+                        sig.signed = v
+                            .split(':')
+                            .map(str::to_ascii_lowercase)
+                            .filter(|f| !f.is_empty())
+                            .collect()
+                    }
+                    "b" => sig.value = v,
+                    _ => {}
+                }
+            }
+            sig
+        })
+        .collect()
+}
+
 /// Relaxed alignment between a DKIM signing domain and the From domain.
-fn dkim_aligned(d: &str, from_domain: &str) -> bool {
+pub fn dkim_aligned(d: &str, from_domain: &str) -> bool {
     let d = d.trim_end_matches('.');
     if d.is_empty() || !d.contains('.') {
         return false;
@@ -491,6 +536,16 @@ mod tests {
             evaluate(&h, &ids("dmarc=pass"), "sender.example"),
             AuthVerdict::NoTrustedResult
         );
+    }
+
+    #[test]
+    fn dkim_signature_tags_are_read_across_folds() {
+        let h = hs("DKIM-Signature: v=1; a=rsa-sha256; d=Example.org; s=s1;\r\n\th=From:To:Date:\r\n Message-ID; bh=AAAA;\r\n b=abc\r\n def=\r\nFrom: a@example.org\r\n\r\n");
+        let sigs = dkim_signatures(&h);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].domain, "example.org");
+        assert_eq!(sigs[0].signed, vec!["from", "to", "date", "message-id"]);
+        assert_eq!(sigs[0].value, "abcdef=");
     }
 
     #[test]
