@@ -155,10 +155,49 @@ function inertValue(v: unknown, depth = 0): unknown {
   return changed ? out : v;
 }
 
+/** `text` with every bare `NaN`, `Infinity` and `-Infinity` outside a string
+ *  written as `null`; one linear pass, strings left as they are. */
+function nullConstants(text: string): string {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22) {
+      // A string runs to the next quote that is not escaped.
+      for (i++; i < text.length; i++) {
+        const d = text.charCodeAt(i);
+        if (d === 0x5c) i++;
+        else if (d === 0x22) break;
+      }
+      i++;
+      continue;
+    }
+    const len = text.startsWith("NaN", i)
+      ? 3
+      : text.startsWith("Infinity", i)
+        ? 8
+        : text.startsWith("-Infinity", i)
+          ? 9
+          : 0;
+    if (len) {
+      parts.push(text.slice(start, i), "null");
+      i += len;
+      start = i;
+    } else {
+      i++;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.join("");
+}
+
 /**
- * Arguments as the template will print them. A JSON string is read first, so
- * a token written with JSON escapes (which the server decodes before it
- * renders) is caught too; unchanged arguments keep their exact text.
+ * Arguments as the template will print them. A JSON string is read first, the
+ * way a server reads it before it renders, so a token written with JSON
+ * escapes is caught too; unchanged arguments keep their exact text. What goes
+ * out is always plain JSON: the number words `NaN` and `Infinity`, which some
+ * readers take, become null, and text no reader takes becomes an empty object.
  */
 function inertArguments(args: ToolCall["function"]["arguments"]): ToolCall["function"]["arguments"] {
   if (typeof args !== "string") {
@@ -168,7 +207,12 @@ function inertArguments(args: ToolCall["function"]["arguments"]): ToolCall["func
   try {
     parsed = JSON.parse(args);
   } catch {
-    return inert(args);
+    if (!/NaN|Infinity/.test(args)) return "{}";
+    try {
+      return JSON.stringify(inertValue(JSON.parse(nullConstants(args))));
+    } catch {
+      return "{}";
+    }
   }
   const out = inertValue(parsed);
   return out === parsed ? inert(args) : JSON.stringify(out);
