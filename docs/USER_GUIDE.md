@@ -772,7 +772,7 @@ First loads download weights from HuggingFace into `~/.cache/huggingface/hub`; a
 The message under the model picker gives the reason. Froglips refuses MLX models that ship their own Python code, since that code would run on your Mac; pick another build of the model (most `mlx-community` repos need none). A model that is only partly downloaded is finished first, so the first Start can take a while.
 
 **llmpm will not serve a model**
-Froglips refuses llmpm models that ship their own Python code, because llmpm would run that code on your Mac; pick a GGUF build of the model instead. If the server stops while loading, the message shows the last lines llmpm printed. After quitting Froglips or stopping the server, press **Serve** again before chatting with the llmpm model.
+Froglips refuses llmpm models that ship their own Python code, or whose settings point at code outside the model folder, because llmpm would run that code on your Mac; pick a GGUF build of the model instead. llmpm models are also served only while the macOS sandbox works; when it does not, Diagnostics shows why. If the server stops while loading, the message shows the last lines llmpm printed. After quitting Froglips or stopping the server, press **Serve** again before chatting with the llmpm model.
 
 **"This can only be done from the main Froglips window"**
 Detached conversation windows can chat, run the agent and pick models, but MCP servers, API keys, backend and other settings, llmpm installs, model deletions and app updates are managed from the main window.

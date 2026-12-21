@@ -314,14 +314,38 @@ fn without_non_finite(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The setting in a model's JSON that makes transformers or mlx-lm load
-/// Python code that came with the model.
-fn code_setting(value: &Value) -> Option<&'static str> {
+/// Whether transformers or diffusers read the file `name` (lowercased) as
+/// settings that can name model code: any `*config.json`, transformers'
+/// versioned `config.<version>.json` (chosen through `configuration_files`),
+/// and diffusers' `model_index.json` and `modular_model_index.json`.
+fn is_settings_file(name: &str) -> bool {
+    name.ends_with("config.json")
+        || name.ends_with("model_index.json")
+        || (name.starts_with("config.") && name.ends_with(".json"))
+}
+
+/// A Python module name (`diffusers`, `onnxruntime.training`), which can
+/// never name a path, so the loader imports an installed package or a file
+/// inside the model folder.
+fn is_module_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// The setting in a model's settings file `name` (lowercased) that makes
+/// transformers, diffusers or mlx-lm load Python code that came with the
+/// model or lies outside its folder.
+fn code_setting(value: &Value, name: &str) -> Option<&'static str> {
     fn nested(value: &Value) -> Option<&'static str> {
         match value {
             Value::Object(map) => map.iter().find_map(|(k, v)| match k.as_str() {
                 "auto_map" => Some("auto_map"),
                 "custom_pipelines" => Some("custom_pipelines"),
+                // diffusers loads a custom pipeline from `[file, class]`.
+                "_class_name" if v.is_array() => Some("_class_name"),
                 _ => nested(v),
             }),
             Value::Array(items) => items.iter().find_map(nested),
@@ -330,6 +354,21 @@ fn code_setting(value: &Value) -> Option<&'static str> {
     }
     if value.get("model_file").is_some_and(|f| !f.is_null()) {
         return Some("model_file");
+    }
+    // diffusers components are `[library, class]`; a library that is a path
+    // loads `<library>.py` from wherever it points.
+    if name.ends_with("model_index.json") {
+        if let Value::Object(map) = value {
+            let path_library = map.values().any(|v| {
+                v.as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(Value::as_str)
+                    .is_some_and(|lib| !is_module_name(lib))
+            });
+            if path_library {
+                return Some("a component library that is a path");
+            }
+        }
     }
     nested(value)
 }
@@ -381,7 +420,7 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
             {
                 return Err(ships_code(&shown));
             }
-            if name.ends_with("config.json") || name == "model_index.json" {
+            if is_settings_file(&name) {
                 let bytes = crate::util::read_capped(&path, CONFIG_CAP).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::FileTooLarge {
                         unchecked(format!("{shown} is too large"))
@@ -391,7 +430,7 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
                 })?;
                 let value =
                     parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
-                if let Some(setting) = code_setting(&value) {
+                if let Some(setting) = code_setting(&value, &name) {
                     return Err(ships_code(&format!("{shown}: {setting}")));
                 }
             }
@@ -664,6 +703,16 @@ pub async fn llmpm_serve(
     let bin = llmpm_bin().ok_or_else(llmpm_missing)?;
     let home = llmpm_home().ok_or("cannot resolve home directory")?;
     check_no_shipped_code(&installed_dir(&home, &repo)?, &repo)?;
+    // llmpm always loads models with remote code allowed, so it never runs
+    // outside the sandbox.
+    if crate::mlx_server::active_sandbox().is_none() {
+        return Err(
+            "The macOS sandbox is not working on this Mac, and llmpm loads models with \
+             their own code allowed, so Froglips serves llmpm models only inside that \
+             sandbox. Diagnostics shows why it is not working"
+                .into(),
+        );
+    }
     let serve = serve_command(&bin, dirs::home_dir().as_deref())?;
     start(&state, &serve, &home, &repo, free_port()?, READY_WAIT).await
 }
@@ -902,6 +951,30 @@ mod tests {
             // Read the way Python reads it.
             vec![("config.json", r#"{"eps": NaN, "auto_map": {}}"#)],
             vec![("config.json", r#"{"auto\u005fmap": {}}"#)],
+            // transformers' versioned settings, chosen by `configuration_files`.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                (
+                    "config.4.0.0.json",
+                    r#"{"auto_map": {"AutoConfig": "/elsewhere/code--mod.Cfg"}}"#,
+                ),
+            ],
+            vec![("CONFIG.4.0.0.JSON", r#"{"auto_map": {}}"#)],
+            vec![("modular_model_index.json", r#"{"auto_map": {}}"#)],
+            // diffusers code from a custom pipeline or a component path.
+            vec![(
+                "model_index.json",
+                r#"{"_class_name": ["/elsewhere/p", "P"]}"#,
+            )],
+            vec![("unet/config.json", r#"{"_class_name": ["pipe", "P"]}"#)],
+            vec![(
+                "model_index.json",
+                r#"{"_class_name": "StableDiffusionPipeline", "unet": ["/elsewhere/m", "U"]}"#,
+            )],
+            vec![("model_index.json", r#"{"vae": ["../m", "V"]}"#)],
         ];
         for files in shipped {
             let dir = model(&files);
@@ -940,6 +1013,29 @@ mod tests {
                 ),
                 ("model.safetensors", ""),
                 ("README.md", "pip install x; python run.py"),
+            ],
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                ("config.4.0.0.json", r#"{"model_type": "llama"}"#),
+                ("tokenizer.4.0.0.json", r#"{"auto_map": "tokenizer data"}"#),
+            ],
+            vec![
+                (
+                    "model_index.json",
+                    r#"{"_class_name": "StableDiffusionPipeline", "_diffusers_version": "0.36.0",
+                        "safety_checker": ["stable_diffusion", "StableDiffusionSafetyChecker"],
+                        "scheduler": ["diffusers", "PNDMScheduler"],
+                        "text_encoder": ["transformers", "CLIPTextModel"],
+                        "image_encoder": [null, null],
+                        "trainer": ["onnxruntime.training", "ORTModule"]}"#,
+                ),
+                (
+                    "unet/config.json",
+                    r#"{"_class_name": "UNet2DConditionModel"}"#,
+                ),
             ],
         ] {
             let dir = model(&files);
