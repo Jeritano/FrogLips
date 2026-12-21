@@ -14,6 +14,7 @@
 
 import { api } from "../tauri-api";
 import { makeUnifiedDiff } from "./diff";
+import { readPatchHeaders } from "./patch-headers";
 import { dryRunValidateUrl } from "./url-safety";
 import { TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
@@ -248,15 +249,13 @@ export async function dryRunExecute(
     }
     case "apply_patch": {
       const patch = String(args.patch ?? "");
-      // Light parse of the +++ headers to list the files the patch would touch
-      // (strip git a//b/ prefixes; skip /dev/null). The real apply is suppressed.
-      const files: string[] = [];
-      for (const line of patch.split("\n")) {
-        if (line.startsWith("+++ ")) {
-          const p = line.slice(4).split("\t")[0].trim();
-          if (p && p !== "/dev/null") files.push(p.replace(/^[ab]\//, ""));
-        }
-      }
+      // The +++ headers, read as the native parser reads them, list the files
+      // the patch would touch. The real apply is suppressed.
+      const files = readPatchHeaders(patch)
+        .headers.filter(
+          (h) => h.side === "+++" && h.path && h.path !== "/dev/null",
+        )
+        .map((h) => h.path);
       return JSON.stringify({
         ok: true,
         dry_run: true,

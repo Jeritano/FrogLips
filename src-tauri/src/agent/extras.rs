@@ -57,14 +57,16 @@ pub struct FileOpResult {
 
 /// Rename / move a file or directory within the workspace. Both source and
 /// destination are workspace-confined; refuses to clobber an existing
-/// destination unless `overwrite=true`.
+/// destination unless `overwrite=true`. A link at either end is moved or
+/// replaced as a link; what it points to is not touched.
 pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<FileOpResult, String> {
     let src = validate_for_removal(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let dst = validate_for_placement(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
-    if !src.exists() {
+    // Both ends are entries: a link is moved or replaced, never followed.
+    let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
         return Err(ok_err("not_found", format!("source not found: {from}")));
-    }
-    if dst.exists() && !overwrite {
+    };
+    if std::fs::symlink_metadata(&dst).is_ok() && !overwrite {
         return Err(ok_err(
             "invalid_argument",
             "destination exists; pass overwrite=true to replace it",
@@ -77,7 +79,9 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
         // agent_undo can put the file back at its old path. We can't restore
         // the directory shape of a moved tree, but we can at least save the
         // single-file move (the common case).
-        super::snapshot::capture(&src2, "move_path");
+        if !src_meta.file_type().is_symlink() {
+            super::snapshot::capture(&src2, "move_path");
+        }
         from.rename_to(&to, overwrite)
     })
     .await?;
@@ -140,7 +144,8 @@ pub struct DeleteResult {
     pub was_dir: bool,
 }
 
-/// Delete a file or empty directory. Refuses non-empty directories unless
+/// Delete a file, link or empty directory; a link is removed, never what it
+/// points to. Refuses non-empty directories unless
 /// `recursive=true` (which itself caps at 1000 entries to bound blast
 /// radius — past that the model should be using a shell with approval).
 pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, String> {
@@ -150,7 +155,9 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
     let target = resolved.clone();
     let entry = std::sync::Arc::new(blocking_io(move || Entry::open(&target)).await?);
     let probe = entry.clone();
-    let was_dir = blocking_io(move || probe.meta()).await?.kind == Kind::Dir;
+    // Read without following: a link is removed as a link.
+    let kind = blocking_io(move || probe.meta()).await?.kind;
+    let was_dir = kind == Kind::Dir;
     if was_dir {
         if !recursive {
             // Try non-recursive first — succeeds only for empty dirs.
@@ -220,7 +227,9 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
         // _BYTES) silently skip the snapshot and lose undo coverage.
         let snap_path = resolved.clone();
         blocking_io(move || {
-            super::snapshot::capture(&snap_path, "delete_path");
+            if kind == Kind::File {
+                super::snapshot::capture(&snap_path, "delete_path");
+            }
             entry.remove_file()
         })
         .await?;
@@ -589,6 +598,67 @@ mod tests {
             assert!(block_on(delete_path(s(&dir), true)).unwrap().was_dir);
             assert!(!dir.exists());
             assert!(!block_on(delete_path(s(&c), false)).unwrap().was_dir);
+        });
+    }
+
+    #[test]
+    fn delete_and_move_act_on_a_link_and_leave_its_target() {
+        workspace(|root| {
+            let src = root.join("src");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::write(src.join("main.rs"), "fn main() {}").unwrap();
+            let real = root.join("real.txt");
+            std::fs::write(&real, "real").unwrap();
+            std::os::unix::fs::symlink(&src, root.join("build")).unwrap();
+            std::os::unix::fs::symlink(&real, root.join("ln.txt")).unwrap();
+            std::os::unix::fs::symlink(&src, root.join("dist")).unwrap();
+            std::os::unix::fs::symlink(&real, root.join("old.txt")).unwrap();
+            let is_link =
+                |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+
+            // Deleting a link to a folder, even recursively, removes the link.
+            let r = block_on(delete_path(s(&root.join("build")), true)).unwrap();
+            assert!(!r.was_dir);
+            assert!(std::fs::symlink_metadata(root.join("build")).is_err());
+            assert!(src.join("main.rs").exists());
+            // Deleting a link to a file removes the link.
+            block_on(delete_path(s(&root.join("ln.txt")), false)).unwrap();
+            assert!(std::fs::symlink_metadata(root.join("ln.txt")).is_err());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "real");
+
+            // Moving a link moves the link.
+            block_on(move_path(
+                s(&root.join("dist")),
+                s(&root.join("dist2")),
+                false,
+            ))
+            .unwrap();
+            assert!(is_link(&root.join("dist2")));
+            assert!(src.join("main.rs").exists());
+            // Replacing a link replaces the link, not what it points to.
+            std::fs::write(root.join("new.txt"), "new").unwrap();
+            assert!(block_on(move_path(
+                s(&root.join("new.txt")),
+                s(&root.join("old.txt")),
+                false
+            ))
+            .is_err());
+            block_on(move_path(
+                s(&root.join("new.txt")),
+                s(&root.join("old.txt")),
+                true,
+            ))
+            .unwrap();
+            assert!(!is_link(&root.join("old.txt")));
+            assert_eq!(
+                std::fs::read_to_string(root.join("old.txt")).unwrap(),
+                "new"
+            );
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "real");
+
+            // Real folders and files are still deleted as before.
+            assert!(block_on(delete_path(s(&src), true)).unwrap().was_dir);
+            assert!(!src.exists());
         });
     }
 

@@ -2,6 +2,7 @@
  * with, in full, with hidden characters made visible, and who asked. */
 
 import { declaredProperties } from "./dispatch";
+import { readPatchHeaders } from "./patch-headers";
 import { CONTROL_CLASS, INVISIBLE_CLASS } from "./untrusted-fence";
 import type { RunOrigin } from "./types";
 
@@ -133,9 +134,8 @@ export function targetPaths(name: string, args: Record<string, unknown>): string
   }
   if (name === "apply_patch" && typeof args.patch === "string") {
     const out: string[] = [];
-    for (const m of args.patch.matchAll(/^(?:\+\+\+|---) (?!\/dev\/null)(?:[ab]\/)?([^\t\n]+)/gm)) {
-      const p = m[1].trim();
-      if (p && !out.includes(p)) out.push(p);
+    for (const { path } of readPatchHeaders(args.patch).headers) {
+      if (path && path !== "/dev/null" && !out.includes(path)) out.push(path);
     }
     return out;
   }

@@ -304,46 +304,95 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
     Ok(resolved)
 }
 
-pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
-    let (resolved, fully_canonical) =
-        resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
-    if crate::security_manifest::manifest().in_write_protected_dir(&resolved) {
+/// The entry `p` names, without following its last component: the parent
+/// canonicalized and the leaf joined as given, plus what is there now (`None`
+/// when nothing is).
+fn resolve_entry(p: &str) -> Result<(PathBuf, Option<std::fs::FileType>)> {
+    let raw = expand_home(p)?;
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow!("path may not contain '..'"));
+    }
+    let name = raw
+        .file_name()
+        .ok_or_else(|| anyhow!("path has no file name"))?;
+    let parent = match raw.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let cparent =
+        std::fs::canonicalize(parent).map_err(|e| anyhow!("parent not accessible: {e}"))?;
+    let entry = crate::security_manifest::without_data_volume_prefix(&cparent.join(name));
+    let kind = std::fs::symlink_metadata(&entry)
+        .ok()
+        .map(|m| m.file_type());
+    Ok((entry, kind))
+}
+
+/// The protected-location and workspace checks every change runs on a path.
+fn check_write_gates(resolved: &Path) -> Result<(), ToolError> {
+    if crate::security_manifest::manifest().in_write_protected_dir(resolved) {
         return Err(ToolError::Protected {
             message: "files inside .git can name programs that git runs, so the file tools do \
                       not change them; use git itself (for example run_shell with git config)"
                 .into(),
         });
     }
-    if is_protected_for_write(&resolved) {
+    if is_protected_for_write(resolved) {
         return Err(ToolError::Protected {
             message: "path is restricted for writes".into(),
         });
     }
-    if !within_workspace(&resolved) {
-        return Err(outside_workspace(&resolved));
+    if !within_workspace(resolved) {
+        return Err(outside_workspace(resolved));
     }
-    // Opt: when `resolve_path_status` fully canonicalized the path (the existing
-    // non-`..` target), the leaf already followed any symlink to its real target,
-    // so the symlink_metadata + second canonicalize below would just re-confirm
-    // checks we ran on the already-canonical `resolved`. Skip them — the actual
-    // write goes through `safe_io`, which refuses a symlink anywhere in the path.
-    // Only the parent-join (not-yet-existing) case has an un-canonicalized leaf,
-    // so it still runs the symlink-leaf guard.
+    Ok(())
+}
+
+/// A new hidden file spelled with characters that fold to an ASCII name would
+/// be read by shells and tools as that name.
+fn refuse_lookalike_new_name(resolved: &Path) -> Result<(), ToolError> {
+    if resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::security_manifest::is_lookalike_hidden_name)
+    {
+        return Err(ToolError::Protected {
+            message: "this hidden file name uses characters that read as a different, \
+                      plain name; use the plain spelling"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
+    let (resolved, fully_canonical) =
+        resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+    check_write_gates(&resolved)?;
+    if fully_canonical && !resolved.is_dir() {
+        // A link to a file would change a file other than the one named, so
+        // the call has to name the real file (and be judged and shown as it).
+        if let Ok((_, Some(kind))) = resolve_entry(p) {
+            if kind.is_symlink() {
+                return Err(ToolError::Protected {
+                    message: format!(
+                        "{p} is a link to {}; to change that file, name it directly",
+                        resolved.display()
+                    ),
+                });
+            }
+        }
+    }
+    // When the whole path was canonicalized, every component is real and the
+    // checks above ran on it. Only the parent-join (not-yet-existing) case has
+    // an unresolved leaf to look at.
     if !fully_canonical {
-        // A new hidden file spelled with characters that fold to an ASCII name
-        // would be read by shells and tools as that name.
         let new_leaf = std::fs::symlink_metadata(&resolved).is_err();
-        if new_leaf
-            && resolved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::security_manifest::is_lookalike_hidden_name)
-        {
-            return Err(ToolError::Protected {
-                message: "this hidden file name uses characters that read as a different, \
-                          plain name; use the plain spelling"
-                    .into(),
-            });
+        if new_leaf {
+            refuse_lookalike_new_name(&resolved)?;
         }
         // resolve_path canonicalizes only the parent for write targets, so an
         // existing symlink leaf would let a write escape via the link target.
@@ -368,6 +417,30 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     }
     check_project_policy(p, &resolved, false)?;
     Ok(resolved)
+}
+
+/// The checks for an operation on the entry `p` names itself (a delete, either
+/// end of a move). A symlink there is the entry: it is checked, moved or
+/// removed as a link, and what it points to is left alone. Returns the entry's
+/// path (canonical parent, leaf as given) and what is there now.
+fn validate_entry(
+    p: &str,
+    removes: bool,
+) -> Result<(PathBuf, Option<std::fs::FileType>), ToolError> {
+    let (entry, kind) = resolve_entry(p).map_err(|e| ToolError::invalid(e.to_string()))?;
+    check_write_gates(&entry)?;
+    match kind {
+        None => refuse_lookalike_new_name(&entry)?,
+        Some(k) if !k.is_symlink() => {
+            // An existing entry is judged under its on-disk spelling too.
+            if let Ok(real) = std::fs::canonicalize(&entry) {
+                check_write_gates(&crate::security_manifest::without_data_volume_prefix(&real))?;
+            }
+        }
+        Some(_) => {}
+    }
+    check_project_policy(p, &entry, removes)?;
+    Ok((entry, kind))
 }
 
 /// `path` relative to `base` with `/` between names, when it is inside it.
@@ -446,18 +519,20 @@ fn check_project_policy(p: &str, resolved: &Path, removes: bool) -> Result<(), T
     Ok(())
 }
 
-/// Like [`validate_for_write`], for an operation that removes `p` from where it
-/// is (delete, or the source of a move). Also refuses a folder that contains a
-/// protected location, which would otherwise be deleted or carried along to a
-/// path the gates do not cover.
+/// For an operation that removes `p` from where it is (delete, or the source of
+/// a move). Acts on the entry itself, as [`validate_entry`]. Also refuses a
+/// folder that contains a protected location, which would otherwise be deleted
+/// or carried along to a path the gates do not cover.
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
-    let resolved = validate_for_write(p)?;
-    check_project_policy(p, &resolved, true)?;
+    let (resolved, kind) = validate_entry(p, true)?;
     let rows = crate::security_manifest::protected_rows();
+    // A link's own removal leaves what it points to where it is.
+    let is_link = kind.is_some_and(|k| k.is_symlink());
     let holds_protected = rows.holds_startup_code(&resolved)
-        || rows
-            .inside(&resolved)
-            .any(|row| std::fs::symlink_metadata(row).is_ok());
+        || (!is_link
+            && rows
+                .inside(&resolved)
+                .any(|row| std::fs::symlink_metadata(row).is_ok()));
     if holds_protected {
         return Err(ToolError::Protected {
             message: "this folder contains a protected location".into(),
@@ -466,12 +541,13 @@ pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
     Ok(resolved)
 }
 
-/// Like [`validate_for_write`], for the place a move puts a file or folder.
-/// Also refuses a destination that a protected location would sit inside
+/// For the place a move puts a file or folder. Acts on the entry itself, as
+/// [`validate_entry`]: an existing link there is replaced only as a link. Also
+/// refuses a destination that a protected location would sit inside
 /// (`~/.cargo` while it does not exist yet), since the moved folder's contents
 /// would land there.
 pub(super) fn validate_for_placement(p: &str) -> Result<PathBuf, ToolError> {
-    let resolved = validate_for_write(p)?;
+    let (resolved, _) = validate_entry(p, false)?;
     let rows = crate::security_manifest::protected_rows();
     if rows.holds_startup_code(&resolved) {
         return Err(ToolError::Protected {
@@ -912,12 +988,31 @@ pub(super) async fn write_one_validated(
     prior_bytes: Option<Vec<u8>>,
     snapshot_label: &'static str,
 ) -> Result<(), String> {
+    write_validated(resolved, content, prior_bytes, snapshot_label, false).await
+}
+
+/// [`write_one_validated`]; with `must_be_new` an existing file is refused by
+/// the kernel instead of being replaced.
+async fn write_validated(
+    resolved: std::path::PathBuf,
+    content: String,
+    prior_bytes: Option<Vec<u8>>,
+    snapshot_label: &'static str,
+    must_be_new: bool,
+) -> Result<(), String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(err_string(ToolError::TooLarge {
             message: format!("content exceeds {MAX_WRITE_BYTES} bytes"),
         }));
     }
     tokio::task::spawn_blocking(move || {
+        if must_be_new {
+            // Recorded only once the file is known to be new, so undo never
+            // removes a file that was already there.
+            super::safe_io::write(&resolved, content.as_bytes(), true, 0o666)?;
+            super::snapshot::capture_created(&resolved, snapshot_label);
+            return Ok(());
+        }
         match prior_bytes {
             Some(b) => super::snapshot::capture_with_bytes(&resolved, b, snapshot_label),
             None => super::snapshot::capture(&resolved, snapshot_label),
@@ -1524,18 +1619,63 @@ struct FilePatch {
     hunks: Vec<Hunk>,
 }
 
-/// Strip a git `a/` or `b/` prefix and any trailing tab-separated timestamp
-/// from a `---`/`+++` header path. `/dev/null` is returned verbatim (sentinel
-/// for create/delete).
-fn parse_diff_path(rest: &str) -> String {
-    let p = rest.split('\t').next().unwrap_or(rest).trim();
-    if p == "/dev/null" {
-        return p.to_string();
+/// The lines of a patch: split at `\n`, one trailing `\r` dropped from each,
+/// no empty line after a final `\n`. `src/lib/agent-loop/patch-headers.ts`
+/// splits the same way; `patch-header-fixture.json` pins both.
+fn patch_lines(diff: &str) -> impl Iterator<Item = &str> {
+    diff.strip_suffix('\n')
+        .unwrap_or(diff)
+        .split('\n')
+        .filter(move |_| !diff.is_empty())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+}
+
+/// A character that may not appear in a `---`/`+++` header: a control
+/// character other than tab, a line or paragraph separator, or an invisible
+/// format character. Other readers would split or show such a header
+/// differently from this parser.
+fn is_unreadable_header_char(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(
+            c as u32,
+            0x180E | 0x2028 | 0x2029 | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+        )
+}
+
+/// Which header a patch line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderSide {
+    Old,
+    New,
+}
+
+/// The path of a `---`/`+++` header line, or `None` for any other line. The
+/// path is the text before the first tab, trimmed, without a git `a/` or `b/`
+/// prefix; `/dev/null` is returned verbatim (create/delete sentinel). A header
+/// with a character from [`is_unreadable_header_char`] is an error.
+fn header_path(line: &str) -> Option<Result<(HeaderSide, String), String>> {
+    let (side, rest) = if let Some(rest) = line.strip_prefix("--- ") {
+        (HeaderSide::Old, rest)
+    } else if let Some(rest) = line.strip_prefix("+++ ") {
+        (HeaderSide::New, rest)
+    } else {
+        return None;
+    };
+    if line.chars().any(is_unreadable_header_char) {
+        return Some(Err(err_string(ToolError::invalid(
+            "a file header in the patch contains a line break, control or invisible \
+             character; name each file in plain text",
+        ))));
     }
-    p.strip_prefix("a/")
-        .or_else(|| p.strip_prefix("b/"))
-        .unwrap_or(p)
-        .to_string()
+    let p = rest.split('\t').next().unwrap_or(rest).trim();
+    let path = if p == "/dev/null" {
+        p
+    } else {
+        p.strip_prefix("a/")
+            .or_else(|| p.strip_prefix("b/"))
+            .unwrap_or(p)
+    };
+    Some(Ok((side, path.to_string())))
 }
 
 /// Parse the old-file start line from a `@@ -a,b +c,d @@` header (the `a`).
@@ -1552,7 +1692,7 @@ fn parse_hunk_old_start(line: &str) -> Result<usize, String> {
 fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
     let mut files: Vec<FilePatch> = Vec::new();
     let mut cur: Option<FilePatch> = None;
-    for line in diff.lines() {
+    for line in patch_lines(diff) {
         if line.starts_with("diff --git ") {
             if let Some(f) = cur.take() {
                 files.push(f);
@@ -1564,8 +1704,8 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
             });
             continue;
         }
-        if let Some(rest) = line.strip_prefix("--- ") {
-            let path = parse_diff_path(rest);
+        let header = header_path(line).transpose()?;
+        if let Some((HeaderSide::Old, path)) = header {
             match cur.as_mut() {
                 // Fill the slot opened by a preceding `diff --git`.
                 Some(f) if f.old_path.is_empty() && f.hunks.is_empty() => f.old_path = path,
@@ -1583,9 +1723,9 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if let Some((HeaderSide::New, path)) = header {
             if let Some(f) = cur.as_mut() {
-                f.new_path = parse_diff_path(rest);
+                f.new_path = path;
             }
             continue;
         }
@@ -1802,6 +1942,13 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         // them rather than re-reading the file (perf, low). Validate UTF-8 once and
         // split into lines from that borrow — no extra String allocation.
         let (orig_lines, orig_bytes): (Vec<String>, Option<Vec<u8>>) = if created {
+            if std::fs::symlink_metadata(&resolved).is_ok() {
+                return Err(err_string(ToolError::invalid(format!(
+                    "{} already exists; a --- /dev/null section only creates new files, \
+                     so patch it against its current lines instead",
+                    fp.new_path
+                ))));
+            }
             (split_lines(""), None)
         } else {
             let bytes = read_for_edit(&resolved)
@@ -1845,9 +1992,16 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         let new_size = p.content.len() as u64;
         // Snapshot from the bytes the dry pass already read (perf, low) — created
         // files pass None so capture() records them as Absent for undo.
-        write_one_validated(p.resolved, p.content, p.orig_bytes, "apply_patch")
-            .await
-            .map_err(|e| format!("apply_patch failed at {}: {e}", p.raw_path))?;
+        // A created file is written only if it still does not exist.
+        write_validated(
+            p.resolved,
+            p.content,
+            p.orig_bytes,
+            "apply_patch",
+            p.created,
+        )
+        .await
+        .map_err(|e| format!("apply_patch failed at {}: {e}", p.raw_path))?;
         results.push(ApplyPatchFileResult {
             path: p.raw_path,
             created: p.created,
@@ -1937,6 +2091,185 @@ mod tests {
         .unwrap();
         assert_eq!(patches.len(), 2);
         assert_eq!(patches[0].new_path, patches[1].new_path);
+    }
+
+    #[test]
+    fn patch_headers_agree_with_the_cross_language_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../patch-header-fixture.json")).unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let (name, patch) = (c["name"].as_str().unwrap(), c["patch"].as_str().unwrap());
+            let read: Result<Vec<_>, String> = patch_lines(patch).filter_map(header_path).collect();
+            if c["unreadable"].as_bool() == Some(true) {
+                assert!(read.is_err(), "{name}");
+                assert!(parse_unified_diff(patch).is_err(), "{name}");
+                continue;
+            }
+            let got: Vec<(String, String)> = read
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .into_iter()
+                .map(|(side, p)| {
+                    let mark = if side == HeaderSide::Old {
+                        "---"
+                    } else {
+                        "+++"
+                    };
+                    (mark.to_string(), p)
+                })
+                .collect();
+            let want: Vec<(String, String)> = c["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| {
+                    (
+                        h[0].as_str().unwrap().to_string(),
+                        h[1].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn patch_lines_match_str_lines_for_ordinary_text() {
+        for text in ["", "\n", "a", "a\nb", "a\nb\n", "a\r\nb\r\n", "a\n\nb\n\n"] {
+            let mine: Vec<&str> = patch_lines(text).collect();
+            let std: Vec<&str> = text.lines().collect();
+            assert_eq!(mine, std, "{text:?}");
+        }
+    }
+
+    fn patch_workspace() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into_owned())).unwrap();
+        (t, root)
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn a_create_section_does_not_replace_an_existing_file() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        std::fs::write(root.join("config.rs"), "keep\n").unwrap();
+        let err = run(apply_patch(
+            "--- /dev/null\n+++ b/config.rs\n@@ -0,0 +1 @@\n+replaced\n".into(),
+        ))
+        .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.rs")).unwrap(),
+            "keep\n"
+        );
+        // The kernel refuses too, should the file appear after the check.
+        let err = run(write_validated(
+            root.join("config.rs"),
+            "x".into(),
+            None,
+            "apply_patch",
+            true,
+        ))
+        .unwrap_err();
+        assert!(err.contains("exists"), "{err}");
+        // Creating a new file and patching an existing one still work.
+        run(apply_patch(
+            "--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+fresh\n--- a/config.rs\n+++ b/config.rs\n@@ -1 +1 @@\n-keep\n+kept\n"
+                .into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("new.rs")).unwrap(),
+            "fresh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.rs")).unwrap(),
+            "kept\n"
+        );
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn a_patch_header_with_a_hidden_line_break_writes_nothing() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        std::fs::write(root.join("README.md"), "a\n").unwrap();
+        for sep in ["\u{2028}", "\r\tjunk", "\u{85}"] {
+            let patch = format!(
+                "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n\
+                 --- /dev/null\n+++ b/run.command{sep}\n@@ -0,0 +1 @@\n+x\n"
+            );
+            let err = run(apply_patch(patch)).unwrap_err();
+            assert!(err.contains("header"), "{sep:?}: {err}");
+        }
+        assert!(!root.join("run.command").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "a\n"
+        );
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn a_write_through_a_link_to_a_file_names_the_real_file() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        std::fs::write(root.join("AGENTS.md"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("AGENTS.md"), root.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir(root.join("pkg")).unwrap();
+        std::os::unix::fs::symlink(root.join("pkg"), root.join("pkg-link")).unwrap();
+        let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+        let err = validate_for_write(&at("CLAUDE.md"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AGENTS.md"), "{err}");
+        let err = run(write_file(at("CLAUDE.md"), "changed".into())).unwrap_err();
+        assert!(err.contains("is a link to"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            "x"
+        );
+        // The real file, and a folder reached through a link, are fine.
+        assert_eq!(
+            validate_for_write(&at("AGENTS.md")).ok(),
+            Some(root.join("AGENTS.md"))
+        );
+        assert!(validate_for_write(&at("pkg-link")).is_ok());
+        assert_eq!(
+            validate_for_write(&at("pkg-link/new.rs")).ok(),
+            Some(root.join("pkg/new.rs"))
+        );
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn removal_and_placement_gates_return_the_link_itself() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("build")).unwrap();
+        let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+        assert_eq!(
+            validate_for_removal(&at("build")).ok(),
+            Some(root.join("build"))
+        );
+        assert_eq!(
+            validate_for_placement(&at("build")).ok(),
+            Some(root.join("build"))
+        );
+        assert_eq!(
+            validate_for_removal(&at("src")).ok(),
+            Some(root.join("src"))
+        );
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]

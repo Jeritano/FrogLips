@@ -1,0 +1,171 @@
+{
+  "_comment": "Cross-language parity fixture for apply_patch headers: fs.rs (patch_lines, header_path) and src/lib/agent-loop/patch-headers.ts must read the same headers from each patch, or both find it unreadable.",
+  "cases": [
+    {
+      "name": "plain two-file patch",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-a\n+b\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "src/main.rs"
+        ],
+        [
+          "+++",
+          "src/main.rs"
+        ]
+      ]
+    },
+    {
+      "name": "CRLF line ends",
+      "patch": "--- a/README.md\r\n+++ b/README.md\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ]
+      ]
+    },
+    {
+      "name": "create from /dev/null",
+      "patch": "--- /dev/null\n+++ b/new file.txt\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "new file.txt"
+        ]
+      ]
+    },
+    {
+      "name": "timestamp after a tab",
+      "patch": "--- a/x.rs\t2024-01-01 10:00:00 +0000\n+++ b/x.rs\t2024-01-02 10:00:00 +0000\n@@ -1 +1 @@\n-a\n+b\n",
+      "headers": [
+        [
+          "---",
+          "x.rs"
+        ],
+        [
+          "+++",
+          "x.rs"
+        ]
+      ]
+    },
+    {
+      "name": "trailing Unicode spaces are trimmed",
+      "patch": "--- a/notes.md\u00a0\n+++ b/notes.md\u3000\n@@ -1 +1 @@\n-a\n+b\n",
+      "headers": [
+        [
+          "---",
+          "notes.md"
+        ],
+        [
+          "+++",
+          "notes.md"
+        ]
+      ]
+    },
+    {
+      "name": "last line ends in a lone CR",
+      "patch": "--- a/x\n+++ b/run.command\r",
+      "headers": [
+        [
+          "---",
+          "x"
+        ],
+        [
+          "+++",
+          "run.command"
+        ]
+      ]
+    },
+    {
+      "name": "a CR inside a body line does not start a header",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\r+++ b/z.command\n+b\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ]
+      ]
+    },
+    {
+      "name": "no space after the marker is not a header",
+      "patch": "+++b/x\n",
+      "headers": []
+    },
+    {
+      "name": "second section header with line separator",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u2028\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with paragraph separator",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u2029\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with next line",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u0085\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with lone CR then tab",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\r\tjunk\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with vertical tab",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u000b\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with form feed",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\f\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with NUL",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u0000\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with byte order mark",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\ufeff\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with right-to-left override",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u202e\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with zero width space",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u200b\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "second section header with DEL",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u007f\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    }
+  ]
+}

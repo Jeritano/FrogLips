@@ -85,6 +85,23 @@ pub fn capture_with_bytes(path: &Path, prior_bytes: Vec<u8>, kind: &'static str)
     }
 }
 
+/// Record that `path` did not exist before an operation that just created it,
+/// so undo removes it. Call only after the create succeeded.
+pub fn capture_created(path: &Path, kind: &'static str) {
+    let canonical_parent = canonical_parent_of(path);
+    let mut s = STACK.lock();
+    s.push_back(Entry {
+        path: path.to_path_buf(),
+        prior: PriorState::Absent,
+        canonical_parent,
+        taken_at_ms: now_ms(),
+        kind,
+    });
+    while s.len() > MAX_ENTRIES {
+        s.pop_front();
+    }
+}
+
 /// Snapshot the current contents of `path` (or mark it absent) before a
 /// mutating operation. Silently no-ops if the file is larger than the
 /// per-entry cap so we never block a legitimate large write — the user
