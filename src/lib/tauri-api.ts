@@ -1,5 +1,19 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { registerRemoteOllamaModels } from "./model-locality";
+
+/** Message for a command this window is not allowed to call. */
+export const MAIN_WINDOW_ONLY =
+  "This can only be done from the main Froglips window.";
+
+/** Calls an app command; one this window may not use fails with MAIN_WINDOW_ONLY. */
+function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  return tauriInvoke<T>(cmd, args).catch((e: unknown) => {
+    if (typeof e === "string" && e.includes(`${cmd} not allowed`)) {
+      throw MAIN_WINDOW_ONLY;
+    }
+    throw e;
+  });
+}
 
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
@@ -297,6 +311,11 @@ export const api = {
     invoke<ServerStatus>("start_server", { model, backend }),
   stopServer: () => invoke<void>("stop_server"),
   serverStatus: () => invoke<ServerStatus>("server_status"),
+  /** Address and per-launch secret of the MLX server for `model`, once it has
+   *  loaded. Switches the server to `model` if another one is loaded; rejects
+   *  when no model is running. */
+  mlxEndpoint: (model: string) =>
+    invoke<{ base_url: string; token: string }>("mlx_endpoint", { model }),
 
   /** Live host-machine facts (RAM / cores / CPU) for hardware-aware model sizing. */
   systemInfo: () => invoke<SystemInfo>("system_info"),
@@ -346,6 +365,13 @@ export const api = {
   pullOllamaModel: (name: string) =>
     invoke<string>("pull_ollama_model", { name }),
   pullHfModel: (repoId: string) => invoke<string>("pull_hf_model", { repoId }),
+  /** GET a Hugging Face model-catalog route (`/api/models...`) through the
+   *  app, so the proxy setting applies. `body` is null on an error status. */
+  hfApiGet: (path: string) =>
+    invoke<{ status: number; total_count: number | null; body: unknown }>(
+      "hf_api_get",
+      { path },
+    ),
   // True while a HuggingFace pull is in flight for this repo. Used to refuse
   // auto-starting a model that is still downloading (which would spawn a second
   // racing downloader and corrupt the pull).

@@ -1,17 +1,15 @@
 //! Tracks in-flight HuggingFace model downloads so two downloaders never race
 //! the same repo's `.incomplete` blobs.
 //!
-//! The bug this guards (2026-06-22): `pull_hf_model` (the Model Library "Pull")
-//! spawns `hf download`, while `start_server` auto-start-on-select spawns
-//! `mlx_lm.server`, which ALSO downloads from HuggingFace when the snapshot
-//! isn't fully cached. Run concurrently against the same repo, the two writers
-//! reset each other's partial blobs — observed ~9.9 GB of progress collapse
-//! back to ~1 GB, then stall, forcing a manual clean re-pull.
+//! Two writers on the same repo reset each other's partial blobs. The MLX
+//! server itself runs offline; the server-start path completes a partial
+//! download with `pull_hf_model` first, and refuses to start a model whose
+//! download is still in flight.
 //!
 //! `begin()` is a single-flight gate: it records the repo as downloading and
 //! returns an RAII guard that clears it on drop (download finished, errored, or
 //! was cancelled via `kill_on_drop`). `is_active()` lets the server-start path
-//! refuse to launch a second downloader while a pull is in flight.
+//! refuse to start a model while its pull is in flight.
 
 use std::collections::HashSet;
 use std::sync::Mutex;

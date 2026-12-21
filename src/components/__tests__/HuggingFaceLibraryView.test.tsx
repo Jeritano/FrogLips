@@ -2,12 +2,16 @@
  * Tests for the new HuggingFaceLibraryView.
  *
  * We mount the view directly (NOT through ModelBrowser) so we can drive
- * the props in isolation. The HF API is mocked via a fetch stub that
- * returns predictable repos and reports URL params we can assert on.
+ * the props in isolation. The app's HF catalog command is mocked to
+ * return predictable repos and report URL params we can assert on.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+
+const hfApiGet = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/tauri-api", () => ({ api: { hfApiGet } }));
+
 import { HuggingFaceLibraryView } from "../HuggingFaceLibraryView";
 
 (
@@ -57,18 +61,16 @@ const SAMPLE_MODELS = [
   },
 ];
 
+/** Answers the app's HF catalog command; `calls` holds the full URLs. */
 function mockFetch() {
   const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
-    calls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ "x-total-count": "2898041" }),
-      json: async () => SAMPLE_MODELS,
-    } as unknown as Response;
+  const fn = hfApiGet.mockImplementation(async (path: string) => {
+    calls.push(`https://huggingface.co${path}`);
+    return { status: 200, total_count: 2898041, body: SAMPLE_MODELS };
   });
-  globalThis.fetch = fn as unknown as typeof fetch;
+  globalThis.fetch = vi.fn(async () => {
+    throw new Error("the webview must not fetch HF directly");
+  }) as unknown as typeof fetch;
   return { fn, calls };
 }
 
@@ -137,6 +139,7 @@ describe("HuggingFaceLibraryView", () => {
     expect(container.querySelector('[data-testid="hfl-skeleton"]')).toBeNull();
     // Initial fetch URL is to the HF /api/models endpoint.
     expect(calls.some((u) => u.includes("/api/models?"))).toBe(true);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     await act(async () => {
       root.unmount();
     });

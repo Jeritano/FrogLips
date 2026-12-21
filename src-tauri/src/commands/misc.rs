@@ -913,14 +913,39 @@ fn validate_settings_patch(
     Ok(())
 }
 
+/// Settings a window other than the main one may change: view preferences
+/// only. Everything else (servers, keys, backends, tools) is set from main.
+const SECONDARY_WINDOW_SETTINGS: &[&str] = &["hardware_profile", "simple_mode"];
+
+/// Refuses a patch from a non-main window that touches any other setting.
+fn check_window_may_set(
+    window_label: &str,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if window_label == "main" {
+        return Ok(());
+    }
+    match patch
+        .keys()
+        .find(|k| !SECONDARY_WINDOW_SETTINGS.contains(&k.as_str()))
+    {
+        Some(key) => Err(format!(
+            "The \"{key}\" setting can only be changed from the main Froglips window."
+        )),
+        None => Ok(()),
+    }
+}
+
 #[tauri::command]
 pub fn settings_set(
     patch: serde_json::Value,
     app: tauri::AppHandle,
+    webview: tauri::Webview,
 ) -> Result<settings::Settings, String> {
     let patch_obj = patch
         .as_object()
         .ok_or("settings patch must be a JSON object")?;
+    check_window_may_set(webview.label(), patch_obj)?;
     validate_settings_patch(patch_obj)?;
     // Reject a malformed anonymizing-proxy URL before it's persisted — a bad
     // value that silently failed open would be a deanonymizing leak.
@@ -1289,6 +1314,41 @@ mod settings_validation_tests {
 #[cfg(test)]
 mod multi_window_tests {
     use super::*;
+
+    #[test]
+    fn other_windows_may_change_view_settings_only() {
+        let patch = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(
+            check_window_may_set("main", &patch(serde_json::json!({"mcp_servers": []}))).is_ok()
+        );
+        assert!(
+            check_window_may_set("conv-3", &patch(serde_json::json!({"simple_mode": true})))
+                .is_ok()
+        );
+        assert!(check_window_may_set(
+            "conv-3",
+            &patch(serde_json::json!({"hardware_profile": null, "simple_mode": false}))
+        )
+        .is_ok());
+        for key in [
+            "mcp_servers",
+            "custom_backends",
+            "saved_apis",
+            "computer_use_enabled",
+            "web_proxy",
+        ] {
+            let err = check_window_may_set(
+                "conv-3",
+                &patch(serde_json::json!({ "simple_mode": true, key: [] })),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(key) && err.contains("main Froglips window"),
+                "{err}"
+            );
+            assert!(check_window_may_set("quick", &patch(serde_json::json!({ key: [] }))).is_err());
+        }
+    }
 
     #[test]
     fn detached_label_is_stable_and_safe() {

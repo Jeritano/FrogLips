@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-prompt",
+  "description": "The menu-bar quick prompt window: send a prompt, hide, and receive its reply events.",
+  "windows": [
+    "quick"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "quick-prompt-window"
+  ]
+}

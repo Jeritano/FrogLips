@@ -2,9 +2,13 @@
  * Unit tests for the loader helpers in hf-library/loader.ts.
  *
  * Covers URL construction, fan-out for multi-task selection, and the
- * client-side filter helpers (apps / providers / params).
+ * client-side filter helpers (apps / providers / params). The catalog is
+ * fetched through the app's `hfApiGet` command, never by the webview.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+const hfApiGet = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/tauri-api", () => ({ api: { hfApiGet } }));
 import {
   loadHuggingFace,
   matchesApps,
@@ -19,16 +23,13 @@ function stubFetch(returnValue: HfModel[] = []): {
   fn: ReturnType<typeof vi.fn>;
 } {
   const calls: string[] = [];
-  const fn = vi.fn(async (url: string) => {
-    calls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ "x-total-count": "5" }),
-      json: async () => returnValue,
-    } as unknown as Response;
+  const fn = hfApiGet.mockImplementation(async (path: string) => {
+    calls.push(`https://huggingface.co${path}`);
+    return { status: 200, total_count: 5, body: returnValue };
   });
-  globalThis.fetch = fn as unknown as typeof fetch;
+  globalThis.fetch = vi.fn(async () => {
+    throw new Error("the webview must not fetch HF directly");
+  }) as unknown as typeof fetch;
   return { calls, fn };
 }
 
@@ -57,6 +58,7 @@ describe("loadHuggingFace", () => {
     expect(calls[0]).toMatch(/^https:\/\/huggingface\.co\/api\/models\?/);
     expect(calls[0]).not.toContain("sort=");
     expect(calls[0]).not.toContain("pipeline_tag=");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it("fans out to N parallel fetches when multiple tasks are picked, capped at 10", async () => {
@@ -93,14 +95,8 @@ describe("loadHuggingFace", () => {
   });
 
   it("propagates abort via AbortSignal", async () => {
-    globalThis.fetch = (async (_u: string, init?: RequestInit) => {
-      // Simulate a hung request that respects the signal.
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () =>
-          reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
-        );
-      });
-    }) as unknown as typeof fetch;
+    // A hung request: the app never answers, the abort still ends the wait.
+    hfApiGet.mockImplementation(() => new Promise(() => {}));
     const ctrl = new AbortController();
     const p = loadHuggingFace({
       query: "",
@@ -171,5 +167,26 @@ describe("client-side filter helpers", () => {
     expect(matchesParams(big, 4, 5, buckets)).toBe(true);
     // Unknowns excluded when slider isn't at default.
     expect(matchesParams(M("foo/no-params"), 1, 3, buckets)).toBe(false);
+  });
+});
+
+describe("catalog errors", () => {
+  it("reports the HTTP status the app saw", async () => {
+    hfApiGet.mockResolvedValueOnce({
+      status: 429,
+      total_count: null,
+      body: null,
+    });
+    await expect(
+      loadHuggingFace({
+        query: "",
+        tasks: [],
+        libraries: [],
+        inference: false,
+        sort: "trending",
+        offset: 0,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("HF API 429");
   });
 });

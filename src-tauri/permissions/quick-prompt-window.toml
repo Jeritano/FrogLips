@@ -1,0 +1,10 @@
+# Commands the menu-bar quick prompt window may call: send, hide, log.
+
+[[permission]]
+identifier = "quick-prompt-window"
+description = "The few commands the quick prompt window uses."
+commands.allow = [
+  "append_diag_log",
+  "quick_prompt_hide",
+  "quick_prompt_submit",
+]

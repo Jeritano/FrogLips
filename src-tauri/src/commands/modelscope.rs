@@ -34,8 +34,9 @@ pub struct MsModel {
     pub cover: Option<String>,
 }
 
+/// Goes through the configured proxy like every other outbound client.
 fn ms_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("http client: {e}"))
@@ -171,6 +172,22 @@ async fn inference_models(client: &reqwest::Client) -> Result<Vec<(String, i64)>
 ///   * Query → the dolphin catalog search (richer metadata) by name.
 #[tauri::command]
 pub async fn modelscope_search(query: Option<String>) -> Result<Vec<MsModel>, String> {
+    let mut out = search(query).await?;
+    if crate::net::proxy_enabled() {
+        without_images(&mut out);
+    }
+    Ok(out)
+}
+
+/// Drops image URLs: the webview loads them directly, outside the proxy.
+fn without_images(models: &mut [MsModel]) {
+    for m in models {
+        m.avatar = None;
+        m.cover = None;
+    }
+}
+
+async fn search(query: Option<String>) -> Result<Vec<MsModel>, String> {
     let name = query
         .as_deref()
         .map(str::trim)

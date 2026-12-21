@@ -77,8 +77,9 @@ export async function streamAgentChat(
           "MLX backend selected but no server status was provided",
         );
       }
+      // The run's own model, which may differ from the one last loaded.
       return await streamMlxAgentChat(
-        opts.serverStatus,
+        { ...opts.serverStatus, model: opts.model || opts.serverStatus.model },
         msgs,
         tools,
         signal,

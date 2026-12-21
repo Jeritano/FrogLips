@@ -21,7 +21,7 @@ import {
   Play,
   Columns,
 } from "lucide-react";
-import { api, type RunCheckpoint } from "../lib/tauri-api";
+import { api, MAIN_WINDOW_ONLY, type RunCheckpoint } from "../lib/tauri-api";
 import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib/memory-client";
 import type { ConfirmDecision } from "../lib/agent-loop";
 import type { ConfirmContext } from "../lib/agent-loop/types";
@@ -634,7 +634,12 @@ export function ChatWindow({
       setUpdateMsg("Installed. Relaunching…");
       await relaunch();
     } catch (e) {
-      setUpdateMsg(`Update failed: ${e}`);
+      // Updates are installed from the main window only.
+      setUpdateMsg(
+        String(e).includes("not allowed")
+          ? MAIN_WINDOW_ONLY
+          : `Update failed: ${e}`,
+      );
     }
   }
 

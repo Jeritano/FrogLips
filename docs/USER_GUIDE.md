@@ -659,6 +659,15 @@ Load a model first: model dropdown → **⚡ Load a HuggingFace model natively�
 **Model fails to load**
 First loads download weights from HuggingFace into `~/.cache/huggingface/hub`; a slow or interrupted download is the usual cause. Retry the load — completed shards are reused. Very large models may exceed available memory; try a smaller repo. Note: the native backend loads **standard** transformers checkpoints only — MLX-format repos (`mlx-community/*-4bit`, etc.) won't load natively; pick a plain safetensors repo (e.g. `Qwen/Qwen2.5-1.5B-Instruct`) or use the MLX backend for MLX models.
 
+**MLX model "could not be started"**
+The message under the model picker gives the reason. Froglips refuses MLX models that ship their own Python code, since that code would run on your Mac; pick another build of the model (most `mlx-community` repos need none). A model that is only partly downloaded is finished first, so the first Start can take a while.
+
+**llmpm will not serve a model**
+Froglips refuses llmpm models that ship their own Python code, because llmpm would run that code on your Mac; pick a GGUF build of the model instead. If the server stops while loading, the message shows the last lines llmpm printed. After quitting Froglips or stopping the server, press **Serve** again before chatting with the llmpm model.
+
+**"This can only be done from the main Froglips window"**
+Detached conversation windows can chat, run the agent and pick models, but MCP servers, API keys, backend and other settings, llmpm installs, model deletions and app updates are managed from the main window.
+
 **"Workspace root is outside" errors**
 Run an agent tool whose path falls outside the configured workspace. Either widen the workspace (settings ⚙) or move the file in. With no workspace chosen, hidden folders in your home folder and `~/Library` are refused the same way; choose that folder as the workspace to work there.
 

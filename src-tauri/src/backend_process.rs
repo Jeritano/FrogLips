@@ -1,34 +1,32 @@
-//! Backend process lifecycle. Manages BOTH the MLX (`mlx_lm.server`) child
-//! process and the externally-managed Ollama daemon — start/stop, readiness
-//! probing, and stderr ring buffering for whichever backend is selected.
+//! Backend process lifecycle. Manages BOTH the MLX model server (our child, see
+//! `mlx_server`) and the externally-managed Ollama daemon — start/stop,
+//! readiness, and stderr ring buffering for whichever backend is selected. Only
+//! processes started here are ever stopped.
 
+use crate::mlx_server::{self, GuardEvent, MlxEndpoint, MLX_HOST};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex as PLMutex;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-pub const MLX_HOST: &str = "127.0.0.1";
-pub const MLX_PORT: u16 = 8080;
 pub const OLLAMA_HOST: &str = "127.0.0.1";
 pub const OLLAMA_PORT: u16 = 11434;
 
 const STDERR_RING_LINES: usize = 64;
-/// Hard per-line cap when draining the MLX child's stderr. A model server
-/// that prints one giant unterminated line would otherwise let tokio's
-/// `next_line()` allocate without bound. The custom drainer below assembles
-/// logical lines from a fixed-size scratch buffer and refuses to grow the
-/// per-line carry Vec past this cap (overflow bytes are dropped until the
-/// next `\n` arrives). 64 KiB is roomy vs typical MLX stderr (~1 KiB/line).
-const STDERR_LINE_CAP: usize = 64 * 1024;
 
+/// How long an MLX child that reported ready may take to prove it holds the
+/// launch secret before it is stopped as not ours to use.
+const PROOF_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(3)
+} else {
+    std::time::Duration::from_secs(30)
+};
 /// Max consecutive auto-restart attempts before the watcher gives up. A model
 /// that crashes immediately on every launch must not loop forever.
 pub const MAX_RESTART_ATTEMPTS: u32 = 3;
@@ -66,6 +64,13 @@ pub enum WatchOutcome {
     Idle,
     /// The running MLX child died unexpectedly — try to restart this model.
     Crashed { model: String, backend: String },
+    /// The MLX server reported why it cannot serve this model. Trying again
+    /// would fail the same way, so the reason is shown instead.
+    StartFailed {
+        model: String,
+        backend: String,
+        reason: String,
+    },
     /// A READY backend stopped answering its liveness probe for
     /// `UNRESPONSIVE_THRESHOLD` consecutive ticks (TCP open but HTTP wedged, or
     /// the port itself stopped accepting). `consecutive` is the streak length at
@@ -91,15 +96,23 @@ pub struct ServerState {
     /// Only the MLX child has piped stderr; ollama is externally managed and
     /// runs detached, so its label is set but the ring stays empty.
     ring_backend: PLMutex<Option<String>>,
-    /// True once the MLX/Ollama backend has accepted a TCP connection on its
-    /// port. Used so the UI can distinguish "process running" from
-    /// "ready to serve requests" (MLX takes 10-60s to load a model).
-    ready: Arc<AtomicBool>,
-    /// Incremented on every start() and stop(). Background tasks capture the
-    /// value at spawn time and bail if it has changed when they wake up —
-    /// prevents stale probes from reporting ready=true for a server that has
-    /// since been stopped or replaced.
+    /// True once the backend can answer requests: Ollama accepted a connection,
+    /// or our MLX child loaded its model and proved it owns the port. Used so
+    /// the UI can distinguish "process running" from "ready to serve requests"
+    /// (MLX takes 10-60s to load a model).
+    ready: AtomicBool,
+    /// Incremented on every start(), stop() and death. Background tasks capture
+    /// the value at spawn time and bail if it has changed when they wake up, so
+    /// a stale task can't report ready for a server that is gone.
     generation: Arc<AtomicU64>,
+    /// Port and secret of the ready MLX server. `ready`, `generation` and this
+    /// change together under its lock.
+    endpoint: PLMutex<Option<MlxEndpoint>>,
+    /// Why the MLX child said it cannot serve its model.
+    start_failure: PLMutex<Option<String>>,
+    /// Counts start and stop requests, so one that had to download first can
+    /// tell that the user has since asked for something else.
+    requests: AtomicU64,
     /// Set true by stop(), cleared by start(). Lets the watcher tell an
     /// intentional shutdown apart from an unexpected crash so a user-initiated
     /// stop never triggers auto-restart.
@@ -131,6 +144,17 @@ struct RunningServer {
     backend: String,
 }
 
+impl RunningServer {
+    /// `None` while alive, else the exit code (if it exited normally).
+    fn exited(&mut self) -> Option<Option<i32>> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(status.code()),
+            Err(_) => Some(None),
+        }
+    }
+}
+
 /// Structured terminal-failure payload (item 3) emitted as `backend-gave-up`
 /// once auto-restart is exhausted. The frontend turns this into an actionable
 /// recovery panel: the captured stderr tail, a Retry button, and a
@@ -148,12 +172,13 @@ pub struct BackendGaveUp {
 #[derive(Serialize, Clone, PartialEq)]
 pub struct ServerStatus {
     pub running: bool,
-    /// True when the backend port accepts TCP connections. For Ollama this is
-    /// set during start(); for MLX this flips after the model finishes loading.
+    /// True when the backend can answer requests. For Ollama this is set during
+    /// start(); for MLX this flips after the model finishes loading.
     pub ready: bool,
     pub model: Option<String>,
     pub backend: Option<String>,
     pub host: String,
+    /// 0 for MLX until it is ready: the port is chosen per launch.
     pub port: u16,
     pub last_error: Option<String>,
 }
@@ -163,30 +188,39 @@ impl ServerState {
         *self.app.lock() = Some(app);
     }
 
-    /// Boot-time orphan reap, gated on idle and serialized via the inner lock.
-    /// `reclaim_mlx_port` can't tell a freshly-spawned valid child from a stale
-    /// orphan, so reaping while a `start()` is in flight could SIGKILL the live
-    /// child (review M2). Holding the inner lock across the reclaim serializes
-    /// it against start()/stop(); if a server is already running/starting we
-    /// skip entirely. Only meaningful at boot (reaping a PRIOR process's
-    /// orphan) — the lock-hold is acceptable there: it's instant unless an
-    /// orphan is actually found, and nothing else is mid-start during boot.
-    pub async fn reap_orphans_if_idle(&self) {
-        let guard = self.inner.lock().await;
-        if guard.is_some() {
-            return;
+    /// Forget the current server's readiness and address, and make its
+    /// background tasks stale. Returns the new generation.
+    fn invalidate(&self) -> u64 {
+        let mut endpoint = self.endpoint.lock();
+        *endpoint = None;
+        self.ready.store(false, Ordering::Release);
+        self.unresponsive_streak.store(0, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Publish a verified MLX server. False if it was stopped or replaced.
+    fn publish(&self, generation: u64, server: MlxEndpoint) -> bool {
+        let mut endpoint = self.endpoint.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
         }
-        let reaped = reclaim_mlx_port(MLX_PORT).await;
-        // L3: start() releases the inner lock across its own reclaim+spawn, so a
-        // child it spawned in that window is on the port while `guard` is still
-        // None here — reclaim could kill it. If we reaped anything, bump the
-        // generation so that start()'s post-reclaim re-check detects the change
-        // and aborts cleanly (killing its now-dead child) instead of storing it
-        // → no spurious "crashed repeatedly" restart loop.
-        if reaped > 0 {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        drop(guard);
+        *endpoint = Some(server);
+        self.ready.store(true, Ordering::Release);
+        true
+    }
+
+    /// Register a start request; see [`Self::is_latest_request`].
+    pub fn begin_request(&self) -> u64 {
+        self.requests.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn latest_request(&self) -> u64 {
+        self.requests.load(Ordering::Acquire)
+    }
+
+    /// False once another start or stop was requested after `request`.
+    pub fn is_latest_request(&self, request: u64) -> bool {
+        self.latest_request() == request
     }
 
     fn emit(&self, status: &ServerStatus) {
@@ -243,17 +277,28 @@ impl ServerState {
         *self.ring_backend.lock() = None;
     }
 
-    pub async fn start(&self, model: String, backend: String) -> Result<ServerStatus> {
+    pub async fn start(self: &Arc<Self>, model: String, backend: String) -> Result<ServerStatus> {
         let mut guard = self.inner.lock().await;
         if let Some(existing) = guard.as_mut() {
-            if existing.model == model && existing.backend == backend {
+            if existing.model == model && existing.backend == backend && existing.exited().is_none()
+            {
                 return Ok(self.live_status(&existing.model, &existing.backend));
             }
+        }
+        // Check the model before giving up the one that is running.
+        let launch = if backend == "mlx" {
+            let options = mlx_server::LaunchOptions::from_settings();
+            Some(mlx_server::prepare(&model, &options).await?)
+        } else {
+            None
+        };
+        if let Some(mut existing) = guard.take() {
             if let Some(child) = existing.child.as_mut() {
                 kill_child(child).await;
             }
         }
         self.clear_stderr();
+        *self.start_failure.lock() = None;
         // Label the (about-to-be-populated) stderr ring with the backend being
         // started so last_error()/dead_status() can attribute it.
         *self.ring_backend.lock() = Some(backend.clone());
@@ -261,16 +306,12 @@ impl ServerState {
         // recovery payload (item 3) can name it after dead_status() has cleared
         // the live model field.
         *self.last_crashed_model.lock() = Some(model.clone());
-        self.ready.store(false, Ordering::Release);
-        // Fresh backend → fresh liveness streak.
-        self.unresponsive_streak.store(0, Ordering::Release);
         // A fresh start clears any pending intentional-stop flag — the watcher
         // should treat a future death of this new server as a crash.
         self.intentional_stop.store(false, Ordering::Release);
-        // Invalidate any in-flight probe from a prior start
-        let my_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let my_generation = self.invalidate();
 
-        if backend == "ollama" {
+        let Some(launch) = launch else {
             // Probe the daemon so we don't claim ready while ollama is down.
             // First chat call would hang otherwise. TCP connect is cheap and
             // doesn't need an HTTP client dep.
@@ -357,353 +398,181 @@ impl ServerState {
             // health recorded by an earlier spawn-fallback failure.
             crate::health::clear("backend");
             return Ok(self.live_status(&model, &backend));
-        }
+        };
 
-        // MLX backend — spawn mlx_lm.server with captured stderr.
-        //
-        // Authoritative double-download gate (2026-06-22): mlx_lm.server starts
-        // its OWN HuggingFace download when the snapshot isn't fully cached. If
-        // a Model Library "Pull" is in flight for this repo, spawning here would
-        // race the same `.incomplete` blobs and corrupt the partial download
-        // (observed ~9.9 GB → ~1 GB collapse). Refuse until the pull finishes;
-        // the frontend pre-checks `model_download_active` for a gentle UX, but
-        // this is the backstop that holds even if that check is bypassed.
-        if crate::download_registry::is_active(&model) {
-            return Err(anyhow!(
-                "\"{model}\" is still downloading — wait for the pull to finish, then press Start"
-            ));
-        }
-        let binary =
-            mlx_server_binary().context("mlx_lm.server not found — install: pip install mlx-lm")?;
-        let mut cmd = Command::new(&binary);
-        cmd.arg("--model")
-            .arg(&model)
-            .arg("--host")
-            .arg(MLX_HOST)
-            .arg("--port")
-            .arg(MLX_PORT.to_string());
-        // Inference perf M2/M5/M8 (2026-06-11): tuning flags, each gated on
-        // the INSTALLED server's --help so an older mlx_lm never exits on an
-        // unknown flag (which would read as "server won't start").
-        //   --prefill-step-size 4096  → ~10-20% lower TTFT on long prompts
-        //   --prompt-cache-size/-bytes → more chat switch-backs hit the KV
-        //     cache AND caps a previously UNBOUNDED cache-growth path
-        //   --draft-model (settings)  → speculative decoding, 1.5-2.5x
-        //     decode on big models, output distribution unchanged
-        //   --max-tokens (settings)   → default response length; the built-in
-        //     512 truncates long replies. mlx_lm.server has NO context-window
-        //     flag (context is fixed by the model config), so this is the only
-        //     user-settable generation knob.
-        let help = mlx_server_help(&binary).await;
-        // Single settings read for every settings-driven MLX flag below.
-        let mlx_settings = crate::settings::load();
-        if help.contains("--prefill-step-size") {
-            cmd.arg("--prefill-step-size").arg("4096");
-        }
-        if help.contains("--prompt-cache-size") {
-            cmd.arg("--prompt-cache-size").arg("20");
-        }
-        if help.contains("--prompt-cache-bytes") {
-            cmd.arg("--prompt-cache-bytes").arg("32G");
-        }
-        if help.contains("--draft-model") {
-            if let Some(draft) = mlx_settings
-                .mlx_draft_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
-            {
-                cmd.arg("--draft-model").arg(draft);
-                if help.contains("--num-draft-tokens") {
-                    cmd.arg("--num-draft-tokens").arg("3");
-                }
-            }
-        }
-        if help.contains("--max-tokens") {
-            if let Some(max) = mlx_settings.mlx_max_tokens.filter(|n| *n > 0) {
-                cmd.arg("--max-tokens").arg(max.to_string());
-            }
-        }
-        // Reclaim the port before binding. An orphaned mlx_lm.server (left by an
-        // unclean app exit, or an OS-killed parent that skipped Drop) keeps the
-        // port bound; without this, the spawn below dies on bind and the watcher
-        // misreads it as a repeated crash. Covers both restart attempts (this
-        // path) and a fresh first launch.
-        //
-        // M2 (review): reclaim_mlx_port spawns `lsof` and can wait up to ~2s for
-        // the socket to close, but it touches no `self.inner` state — so release
-        // the inner lock across it. Otherwise a user stop()/status() IPC contends
-        // for that whole window during a restart storm. We re-acquire below and
-        // re-validate the generation before storing, so a concurrent start()/
-        // stop() that ran during the gap wins and we abort instead of clobbering.
+        *guard = Some(self.spawn_mlx(launch, my_generation).await?);
         drop(guard);
-        reclaim_mlx_port(MLX_PORT).await;
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", binary.display()))?;
-        // (L14: the PID breadcrumb is written below, only AFTER the generation
-        // re-check passes — a superseded start must not point the breadcrumb at
-        // the child it's about to kill.)
-
-        // Pump stderr into a bounded ring
-        if let Some(stderr) = child.stderr.take() {
-            let ring = self.stderr_ring.clone();
-            let generation = self.generation.clone();
-            tokio::spawn(async move {
-                // Tokio's `next_line()` reads a logical line with no per-line
-                // cap — a model server that prints one massive line without
-                // `\n` would let the buffer grow unbounded. We instead read
-                // into a fixed-size stack buffer and assemble logical lines
-                // by hand: when a single line exceeds STDERR_LINE_CAP we
-                // truncate at the cap and discard until the next `\n`, then
-                // resume normally. The `carry` Vec is bounded by the cap.
-                let mut reader = BufReader::new(stderr);
-                let cap = STDERR_LINE_CAP;
-                let mut scratch = [0u8; 4096];
-                let mut carry: Vec<u8> = Vec::with_capacity(1024);
-                let mut discarding = false; // true once this line has hit the cap
-                loop {
-                    // Exit cleanly on app shutdown even if our generation hasn't
-                    // changed (a hard exit fires the global SHUTDOWN flag without
-                    // necessarily calling stop() on this backend). Mirrors the MCP
-                    // stderr drainer's sticky-flag check; keeps the task from
-                    // lingering on a read past app exit.
-                    if crate::is_shutting_down() {
-                        break;
-                    }
-                    let n: usize = reader.read(&mut scratch).await.unwrap_or_default();
-                    if n == 0 {
-                        // EOF — emit any partial line we still have, then exit.
-                        if !carry.is_empty() {
-                            let line = String::from_utf8_lossy(&carry).into_owned();
-                            if generation.load(Ordering::Acquire) == my_generation {
-                                let mut r = ring.lock();
-                                if r.len() >= STDERR_RING_LINES {
-                                    r.pop_front();
-                                }
-                                r.push_back(line);
-                            }
-                        }
-                        break;
-                    }
-                    let mut i = 0;
-                    while i < n {
-                        match scratch[..n].iter().skip(i).position(|&b| b == b'\n') {
-                            Some(rel) => {
-                                let nl = i + rel;
-                                if !discarding {
-                                    let room = cap.saturating_sub(carry.len());
-                                    let take = (nl - i).min(room);
-                                    carry.extend_from_slice(&scratch[i..i + take]);
-                                    if take < nl - i {
-                                        // Overflow within this line — mark
-                                        // truncated but don't grow further.
-                                        discarding = true;
-                                    }
-                                }
-                                let mut line = String::from_utf8_lossy(&carry).into_owned();
-                                if discarding {
-                                    line.push_str(" [line truncated]");
-                                }
-                                carry.clear();
-                                discarding = false;
-                                if generation.load(Ordering::Acquire) != my_generation {
-                                    return;
-                                }
-                                let mut r = ring.lock();
-                                if r.len() >= STDERR_RING_LINES {
-                                    r.pop_front();
-                                }
-                                r.push_back(line);
-                                i = nl + 1;
-                            }
-                            None => {
-                                if !discarding {
-                                    let room = cap.saturating_sub(carry.len());
-                                    let take = (n - i).min(room);
-                                    carry.extend_from_slice(&scratch[i..i + take]);
-                                    if take < n - i {
-                                        discarding = true;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        // Re-acquire the inner lock dropped before reclaim. If the generation
-        // moved while it was released, another start()/stop() superseded this one
-        // during the gap — abort: kill the child we just spawned and report the
-        // current status rather than clobbering the winner. (Status is built
-        // AFTER dropping the guard so live_status/dead_status can't deadlock on
-        // self.inner.)
-        let mut guard = self.inner.lock().await;
-        if self.generation.load(Ordering::Acquire) != my_generation {
-            let cur = guard.as_ref().map(|s| (s.model.clone(), s.backend.clone()));
-            drop(guard);
-            kill_child(&mut child).await;
-            return Ok(match cur {
-                Some((m, b)) => self.live_status(&m, &b),
-                None => self.dead_status(),
-            });
-        }
-        // L14: generation held — now this child is the winner, so breadcrumb its
-        // PID for future orphan-reaping.
-        if let Some(pid) = child.id() {
-            write_mlx_pid(pid);
-        }
-        // The watcher in lib.rs::setup polls `status()` periodically and detects
-        // natural child death there; no per-server watcher task needed here.
-        *guard = Some(RunningServer {
-            child: Some(child),
-            model: model.clone(),
-            backend: backend.clone(),
-        });
-        drop(guard);
-
-        // Background readiness probe: poll TCP every 500ms for up to 90s.
-        // Bails immediately if the server generation changed (stop/restart),
-        // so a stale probe can't flip ready=true on a server it doesn't own.
-        let ready = self.ready.clone();
-        let generation = self.generation.clone();
-        let app = self.app.lock().clone();
-        let model_for_probe = model.clone();
-        let backend_for_probe = backend.clone();
-        tokio::spawn(async move {
-            let addr = format!("{}:{}", MLX_HOST, MLX_PORT);
-            let mut iterations = 0u32;
-            for _ in 0..180 {
-                iterations += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if generation.load(Ordering::Acquire) != my_generation {
-                    return; // server stopped or replaced
-                }
-                // Also bail on app shutdown — a hard exit sets the global SHUTDOWN
-                // flag without necessarily bumping our generation, so the gen check
-                // alone would keep this probe polling for up to 90s past app exit.
-                if crate::is_shutting_down() {
-                    return;
-                }
-                // Staged liveness diagnostics (audit HIGH 2026-05-28).
-                // At 500 ms/iter the 90 s probe was previously silent
-                // until the final timeout, so a slow-but-healthy cold
-                // load (weights still downloading) was indistinguishable
-                // from a hung/misconfigured backend. Emit a heartbeat at
-                // 10 s / 30 s / 60 s so the UI + Diagnostics panel show
-                // progress and the user can tell "still loading" from
-                // "stuck". Only fires while the port is NOT yet open.
-                if matches!(iterations, 20 | 60 | 120) {
-                    let secs = iterations / 2;
-                    crate::diagnostics::info(
-                        "backend-process",
-                        &format!(
-                            "MLX backend still warming up after {secs}s (model={model_for_probe}, \
-                             backend={backend_for_probe}) — port not open yet. Cold loads download \
-                             + map weights; large models can take 1-2 min."
-                        ),
-                    );
-                }
-                let probe = tokio::net::TcpStream::connect(&addr);
-                if tokio::time::timeout(std::time::Duration::from_millis(200), probe)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .is_some()
-                {
-                    // Three generation re-checks bracket the flip:
-                    //   (1) before ready.store — already present
-                    //   (2) AFTER ready.store but before emit — closes the
-                    //       window where a competing `start(modelB)` lands
-                    //       between (1) and the emit, which would otherwise
-                    //       broadcast `ready=true` for the old model.
-                    //   (3) the lifetime watcher in status() also re-checks
-                    //       via the inner.lock state.
-                    if generation.load(Ordering::Acquire) != my_generation {
-                        return;
-                    }
-                    ready.store(true, Ordering::Release);
-                    // Recovery: MLX port opened — clear any degraded health from
-                    // a prior readiness timeout / crash on this subsystem.
-                    crate::health::clear("backend");
-                    // (2) Post-store, pre-emit re-check.
-                    if generation.load(Ordering::Acquire) != my_generation {
-                        return;
-                    }
-                    if let Some(app) = app {
-                        let _ = app.emit(
-                            "server-status",
-                            &ServerStatus {
-                                running: true,
-                                ready: true,
-                                model: Some(model_for_probe),
-                                backend: Some(backend_for_probe),
-                                host: MLX_HOST.into(),
-                                port: MLX_PORT,
-                                last_error: None,
-                            },
-                        );
-                    }
-                    return;
-                }
-            }
-            // Probe ran the full 180 iterations × 500ms ≈ 90s and never
-            // saw the port open. Without this diag the user sees
-            // running=true, ready=false forever with no signal why
-            // (audit M4, 2026-05-27). Emit a structured warning + an
-            // error-shaped server-status so the UI can surface it.
-            if generation.load(Ordering::Acquire) != my_generation {
-                return;
-            }
-            crate::diagnostics::warn_with(
-                "backend-process",
-                &format!(
-                    "readiness probe timed out after {} iterations against {} (model={}, backend={})",
-                    iterations, addr, model_for_probe, backend_for_probe
-                ),
-                serde_json::Value::Null,
-            );
-            crate::health::set(
-                "backend",
-                crate::health::HealthState::Degraded,
-                &format!(
-                    "readiness probe timed out after 90s (model={model_for_probe}) — backend started but the HTTP port never opened"
-                ),
-            );
-            if let Some(app) = app {
-                let _ = app.emit(
-                    "server-status",
-                    &ServerStatus {
-                        running: true,
-                        ready: false,
-                        model: Some(model_for_probe.clone()),
-                        backend: Some(backend_for_probe.clone()),
-                        host: MLX_HOST.into(),
-                        port: MLX_PORT,
-                        last_error: Some(format!(
-                            "Readiness probe timed out after 90s — backend started but the HTTP port \
-                             never opened. Check the model name ({}) and the backend logs.",
-                            model_for_probe
-                        )),
-                    },
-                );
-            }
-        });
 
         let status = self.live_status(&model, &backend);
         self.emit(&status);
         Ok(status)
     }
 
+    /// Start the MLX child and the tasks that follow its output. Its death is
+    /// noticed by poll(), which the watcher in lib.rs::setup calls periodically.
+    async fn spawn_mlx(
+        self: &Arc<Self>,
+        launch: mlx_server::Launch,
+        my_generation: u64,
+    ) -> Result<RunningServer> {
+        let (mut child, token) = launch.spawn().await?;
+        if let Some(stderr) = child.stderr.take() {
+            self.keep_stderr(stderr, my_generation);
+        }
+        if let Some(stdout) = child.stdout.take() {
+            self.await_ready(stdout, token, my_generation, launch.model.clone());
+        }
+        Ok(RunningServer {
+            child: Some(child),
+            model: launch.model,
+            backend: "mlx".into(),
+        })
+    }
+
+    /// Pump the child's stderr into the bounded ring.
+    fn keep_stderr(&self, stderr: ChildStderr, my_generation: u64) {
+        let ring = self.stderr_ring.clone();
+        let generation = self.generation.clone();
+        tokio::spawn(mlx_server::for_each_line(stderr, move |line| {
+            // Also stop on app shutdown: a hard exit sets the global flag
+            // without necessarily calling stop() on this backend.
+            if crate::is_shutting_down() || generation.load(Ordering::Acquire) != my_generation {
+                return false;
+            }
+            let mut r = ring.lock();
+            if r.len() >= STDERR_RING_LINES {
+                r.pop_front();
+            }
+            r.push_back(line);
+            true
+        }));
+    }
+
+    /// Wait in the background for the child to report its port or a failure.
+    /// The server counts as ready only after it proved that it holds this
+    /// launch's secret.
+    fn await_ready(
+        self: &Arc<Self>,
+        stdout: ChildStdout,
+        token: String,
+        my_generation: u64,
+        model: String,
+    ) {
+        let (tx, mut events) = tokio::sync::mpsc::channel::<GuardEvent>(1);
+        tokio::spawn(mlx_server::for_each_line(stdout, move |line| {
+            if let Ok(event) = serde_json::from_str(&line) {
+                let _ = tx.try_send(event);
+            }
+            true
+        }));
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let stale = || {
+                crate::is_shutting_down()
+                    || state.generation.load(Ordering::Acquire) != my_generation
+            };
+            // Large models can take minutes to map; say so now and then instead
+            // of leaving "loading" unexplained.
+            let mut waited = 0u64;
+            let event = loop {
+                tokio::select! {
+                    event = events.recv() => break event,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                if stale() {
+                    return;
+                }
+                waited += 1;
+                if matches!(waited, 10 | 30 | 60) || waited.is_multiple_of(300) {
+                    crate::diagnostics::info(
+                        "backend-process",
+                        &format!("MLX is still loading \"{model}\" after {waited}s"),
+                    );
+                }
+            };
+            let port = match event {
+                Some(GuardEvent::Ready { port }) => port,
+                Some(GuardEvent::Failed { reason }) => {
+                    if !stale() {
+                        *state.start_failure.lock() = Some(reason);
+                    }
+                    return;
+                }
+                None => return, // died; poll() reports it
+            };
+            let server = MlxEndpoint::new(port, token);
+            let proof_deadline = std::time::Instant::now() + PROOF_WAIT;
+            while !server.is_ours().await {
+                if stale() {
+                    return;
+                }
+                if std::time::Instant::now() >= proof_deadline {
+                    state.refuse_unproven(my_generation, &model, port).await;
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            if state.publish(my_generation, server) {
+                crate::health::clear("backend");
+                state.emit(&state.live_status(&model, "mlx"));
+            }
+        });
+    }
+
+    /// The child reported ready but never proved it holds the launch secret:
+    /// stop it and keep the reason, so nobody waits on it forever.
+    async fn refuse_unproven(&self, generation: u64, model: &str, port: u16) {
+        let mut guard = self.inner.lock().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        *self.start_failure.lock() = Some(format!(
+            "The MLX server for \"{model}\" did not prove that Froglips started it (port {port}), \
+             so it was stopped. Update Froglips, or install the tested version with: \
+             pip install mlx-lm==0.31.3"
+        ));
+        if let Some(child) = guard.as_mut().and_then(|s| s.child.as_mut()) {
+            kill_child(child).await;
+        }
+    }
+
+    /// Address and secret of the MLX server running `model`, waiting while it
+    /// loads. `Ok(None)` means a different model or backend is running.
+    pub async fn mlx_endpoint(&self, model: &str) -> Result<Option<MlxEndpoint>> {
+        loop {
+            {
+                let mut guard = self.inner.lock().await;
+                let Some(server) = guard.as_mut() else {
+                    return Err(anyhow!(
+                        "No model is running. Press Start to load \"{model}\""
+                    ));
+                };
+                if server.backend != "mlx" || server.model != model {
+                    return Ok(None);
+                }
+                let why = self.start_failure.lock().clone();
+                if let Some(why) = why {
+                    return Err(anyhow!(why));
+                }
+                if server.exited().is_some() {
+                    return Err(anyhow!("The MLX server for \"{model}\" stopped"));
+                }
+                if let Some(endpoint) = self.endpoint.lock().clone() {
+                    return Ok(Some(endpoint));
+                }
+            }
+            if crate::is_shutting_down() {
+                return Err(anyhow!("Froglips is closing"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    }
+
     pub async fn stop(&self) {
         // Mark intentional BEFORE killing so a watcher poll racing this stop
         // sees the flag and never misclassifies the kill as a crash.
         self.intentional_stop.store(true, Ordering::Release);
+        self.begin_request();
         let mut guard = self.inner.lock().await;
         if let Some(mut s) = guard.take() {
             if let Some(child) = s.child.as_mut() {
@@ -711,15 +580,7 @@ impl ServerState {
             }
         }
         drop(guard);
-        // Graceful stop reaped the child cleanly — drop the breadcrumb so a
-        // later launch doesn't try to kill a (now dead, possibly PID-recycled)
-        // process. is_live_mlx already guards against that, but clearing keeps
-        // the file honest.
-        clear_mlx_pid();
-        self.ready.store(false, Ordering::Release);
-        self.unresponsive_streak.store(0, Ordering::Release);
-        // Invalidate any in-flight probe so it can't emit ready=true after stop
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.invalidate();
         let s = self.dead_status();
         self.emit(&s);
     }
@@ -730,16 +591,9 @@ impl ServerState {
     /// model/backend so the watcher can relaunch it.
     pub async fn poll(&self) -> WatchOutcome {
         let mut guard = self.inner.lock().await;
-        let dead = match guard.as_mut() {
-            Some(s) => match s.child.as_mut() {
-                None => None,
-                Some(child) => match child.try_wait() {
-                    Ok(None) => None,
-                    _ => Some((s.model.clone(), s.backend.clone())),
-                },
-            },
-            None => None,
-        };
+        let dead = guard
+            .as_mut()
+            .and_then(|s| Some((s.exited()?, s.model.clone(), s.backend.clone())));
         match dead {
             None => {
                 // Mirror status()'s emit for the no-death path.
@@ -802,17 +656,30 @@ impl ServerState {
                 }
                 WatchOutcome::Idle
             }
-            Some((model, backend)) => {
+            Some((code, model, backend)) => {
+                let exit_refused = code == Some(mlx_server::EXIT_REFUSED);
+                if exit_refused && self.start_failure.lock().is_none() {
+                    // The reason was written just before the exit; let the
+                    // reader catch up.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                // A child stopped for a recorded reason is not retried either.
+                let refused = exit_refused || self.start_failure.lock().is_some();
                 *guard = None;
                 drop(guard);
-                self.ready.store(false, Ordering::Release);
-                self.unresponsive_streak.store(0, Ordering::Release);
-                // Bump generation so stale probes from the dead process bail.
-                self.generation.fetch_add(1, Ordering::AcqRel);
+                self.invalidate();
                 if self.intentional_stop.load(Ordering::Acquire) {
                     let s = self.dead_status();
                     self.emit(&s);
                     WatchOutcome::Idle
+                } else if refused {
+                    let reason = self.start_failure.lock().clone();
+                    WatchOutcome::StartFailed {
+                        reason: reason
+                            .unwrap_or_else(|| format!("\"{model}\" could not be loaded")),
+                        model,
+                        backend,
+                    }
                 } else {
                     WatchOutcome::Crashed { model, backend }
                 }
@@ -822,24 +689,27 @@ impl ServerState {
 
     /// Lightweight liveness probe for the CURRENTLY-running backend (item 5).
     ///
-    /// Stage 1 TCP-connects to the backend's port (~2s timeout); a closed port
-    /// is not responsive. Stage 2 issues a cheap HTTP GET to a well-known
-    /// endpoint (ollama `/api/version`, mlx `/v1/models`) with the same budget —
-    /// TCP-open but HTTP-timeout means WEDGED, the key case the bare TCP check
-    /// missed (the daemon accepts connections but its request loop is stuck).
+    /// The MLX server has to answer an identity challenge, so a foreign listener
+    /// never counts as healthy. For Ollama, stage 1 TCP-connects to its port
+    /// and stage 2 issues a cheap HTTP GET to `/api/version`: TCP-open but
+    /// HTTP-timeout means WEDGED (the daemon accepts connections but its request
+    /// loop is stuck). Any non-2xx-or-timeout (incl. 5xx) counts as a failure for
+    /// streak purposes: a backend returning 500 to its own health endpoint is
+    /// not serving.
     ///
-    /// Returns `true` only when both stages succeed within the budget. Any
-    /// non-2xx-or-timeout (incl. 5xx) counts as a failure for streak purposes: a
-    /// backend returning 500 to its own health endpoint is not serving.
+    /// The MLX guard answers each request on its own thread, so a long
+    /// generation does not fail this probe.
     pub async fn probe_responsive(&self, backend: &str) -> bool {
         const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-        let (host, port, path) = if backend == "ollama" {
-            (OLLAMA_HOST, OLLAMA_PORT, "/api/version")
-        } else {
-            (MLX_HOST, MLX_PORT, "/v1/models")
-        };
+        if backend != "ollama" {
+            let endpoint = self.endpoint.lock().clone();
+            return match endpoint {
+                Some(server) => server.is_ours().await,
+                None => false,
+            };
+        }
         // Stage 1: TCP connect.
-        let addr = format!("{host}:{port}");
+        let addr = format!("{OLLAMA_HOST}:{OLLAMA_PORT}");
         let tcp_ok = matches!(
             tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(&addr)).await,
             Ok(Ok(_))
@@ -847,20 +717,14 @@ impl ServerState {
         if !tcp_ok {
             return false;
         }
-        // Stage 2: HTTP GET. Reuse a single long-lived client (perf review
-        // 2026-06-14) instead of rebuilding one every ~2s tick — the builder
-        // allocates a connection pool + TLS config each call. Cached in a
-        // OnceLock; the per-probe timeout is set on the request, not the client,
-        // so one shared client serves every backend.
-        // M3 (review, resolved not-a-bug): a concern was that a long MLX
-        // generation could starve this probe and get the server killed
-        // mid-output. It can't for the shipped backend: mlx_lm.server uses a
-        // ThreadingHTTPServer (each request its own thread), `/v1/models` takes
-        // no model/generation lock, and MLX releases the GIL during Metal
-        // decode — so the probe answers promptly even while a generation runs.
-        // The kill path therefore only trips on a genuinely wedged server.
-        let url = format!("http://{host}:{port}{path}");
-        match probe_client().get(&url).timeout(PROBE_TIMEOUT).send().await {
+        // Stage 2: HTTP GET on the shared loopback client (per-probe timeout).
+        let url = format!("http://{addr}/api/version");
+        match mlx_server::loopback_client()
+            .get(&url)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+        {
             Ok(resp) => resp.status().is_success(),
             Err(_) => false, // timeout / connection reset mid-request => wedged
         }
@@ -941,6 +805,25 @@ impl ServerState {
         }
     }
 
+    /// Emit why a model could not be started, with the same recovery panel as
+    /// [`Self::emit_gave_up`] (0 attempts: it was not retried).
+    pub fn emit_start_failed(&self, model: &str, backend: &str, reason: &str) {
+        let mut s = self.dead_status();
+        s.last_error = Some(reason.to_string());
+        self.emit(&s);
+        if let Some(app) = self.app.lock().clone() {
+            let _ = app.emit(
+                "backend-gave-up",
+                BackendGaveUp {
+                    model: model.into(),
+                    backend: backend.into(),
+                    attempts: 0,
+                    stderr_tail: reason.into(),
+                },
+            );
+        }
+    }
+
     /// Join the captured stderr ring into a single string for the recovery
     /// payload. Unfiltered (unlike `last_error`) so the user sees the real
     /// tail — the actual Python traceback / OOM line, not just lines matching
@@ -952,20 +835,9 @@ impl ServerState {
 
     pub async fn status(&self) -> ServerStatus {
         let mut guard = self.inner.lock().await;
-        let died = match guard.as_mut() {
-            Some(s) => match s.child.as_mut() {
-                None => false,
-                Some(child) => !matches!(child.try_wait(), Ok(None)),
-            },
-            None => false,
-        };
-        if died {
-            *guard = None;
-            drop(guard);
-            self.ready.store(false, Ordering::Release);
-            let s = self.dead_status();
-            self.emit(&s);
-            return s;
+        // A dead child stays in place for poll(), which decides what to do next.
+        if guard.as_mut().is_some_and(|s| s.exited().is_some()) {
+            return self.dead_status();
         }
         match guard.as_ref() {
             Some(s) => self.live_status(&s.model, &s.backend),
@@ -977,7 +849,8 @@ impl ServerState {
         let (host, port) = if backend == "ollama" {
             (OLLAMA_HOST, OLLAMA_PORT)
         } else {
-            (MLX_HOST, MLX_PORT)
+            let port = self.endpoint.lock().as_ref().map_or(0, |e| e.port);
+            (MLX_HOST, port)
         };
         ServerStatus {
             running: true,
@@ -1003,135 +876,11 @@ impl ServerState {
     }
 }
 
-/// Path to the MLX child PID breadcrumb. Written on every successful spawn,
-/// removed on graceful stop. Its whole reason to exist: `kill_on_drop(true)`
-/// only fires when Rust runs Drop, which it does NOT when the app process is
-/// itself SIGKILLed (force-quit, crash, an external `kill -9`). In that case
-/// the `mlx_lm.server` child is reparented to init and keeps the MLX TCP port
-/// bound — so the next launch's spawn dies on bind and the watcher misreports
-/// it as "model server crashed repeatedly". The breadcrumb lets a fresh launch
-/// reap that orphan precisely (by PID), even across the unclean exit.
-fn mlx_pid_file() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".local-llm-app").join("mlx.pid"))
-}
-
-fn write_mlx_pid(pid: u32) {
-    if let Some(p) = mlx_pid_file() {
-        let _ = std::fs::write(&p, pid.to_string());
-    }
-}
-
-fn clear_mlx_pid() {
-    if let Some(p) = mlx_pid_file() {
-        let _ = std::fs::remove_file(&p);
-    }
-}
-
-/// True iff `pid` is a LIVE `mlx_lm.server` process. Two-step so a recycled PID
-/// (the OS reassigned it to an unrelated process after the original died) is
-/// never killed: first a `kill(pid, 0)` liveness check, then a `ps` command
-/// match confirming it is actually our model server. Returns false for pid<=1.
-fn is_live_mlx(pid: i32) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    // signal 0 delivers nothing — pure liveness probe. 0 == process exists.
-    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-    if !alive {
-        return false;
-    }
-    match std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("mlx_lm.server"),
-        Err(_) => false,
-    }
-}
-
-fn sigkill(pid: i32) {
-    if pid > 1 {
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
-}
-
-/// Reclaim the MLX TCP port before a spawn so an orphaned `mlx_lm.server` can't
-/// cause a false "crashed repeatedly" bind-failure loop. Reaps from two
-/// sources, each verified to be an `mlx_lm.server` before SIGKILL: (1) the PID
-/// breadcrumb — precise, and survives an app SIGKILL where Drop (and thus
-/// `kill_on_drop`) never runs; (2) whatever currently LISTENs on the port via
-/// `lsof` — catches orphans left by an app version that predates the breadcrumb.
-///
-/// After killing, polls up to ~2s for the socket to actually close so the
-/// follow-on bind succeeds. Returns the number of processes reaped.
-///
-/// `lsof` is invoked by absolute path: a GUI app launched from Finder/`open`
-/// does not inherit `/usr/sbin` on PATH, so a bare `lsof` would silently fail.
-pub async fn reclaim_mlx_port(port: u16) -> usize {
-    let mut reaped = 0usize;
-    // (1) breadcrumb
-    if let Some(pidf) = mlx_pid_file() {
-        if let Ok(s) = std::fs::read_to_string(&pidf) {
-            if let Ok(pid) = s.trim().parse::<i32>() {
-                if is_live_mlx(pid) {
-                    sigkill(pid);
-                    reaped += 1;
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&pidf);
-    }
-    // (2) port holders. No -sTCP:LISTEN filter (review L10): an orphan still
-    // stuck on its startup HuggingFace GET has the port bound but is not yet
-    // LISTENing, and the filter would miss it. is_live_mlx() gates every PID to
-    // an actual mlx_lm.server, so a mere client connection on the port (e.g. the
-    // app itself) is never killed.
-    if let Ok(out) = Command::new("/usr/sbin/lsof")
-        .args(["-ti", &format!("tcp:{port}")])
-        .output()
-        .await
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Ok(pid) = line.trim().parse::<i32>() {
-                if is_live_mlx(pid) {
-                    sigkill(pid);
-                    reaped += 1;
-                }
-            }
-        }
-    }
-    if reaped > 0 {
-        // Wait for the OS to release the socket before the caller binds it.
-        for _ in 0..20 {
-            if tokio::net::TcpStream::connect((MLX_HOST, port))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        crate::diagnostics::warn_with(
-            "backend",
-            &format!(
-                "reclaimed MLX port {port}: killed {reaped} orphaned mlx_lm.server \
-                 process(es) holding the port before spawn"
-            ),
-            serde_json::json!({ "port": port, "reaped": reaped }),
-        );
-    }
-    reaped
-}
-
 async fn kill_child(child: &mut Child) {
     // `tokio::process::Child::kill()` already sends SIGKILL on Unix — no
     // SIGTERM-first courtesy step. If the wait times out the process is in
     // uninterruptible kernel state (Metal driver hang, FUSE blocked, etc.)
-    // and we can't reap it cleanly. Infra audit H3: log the PID so the
-    // next-launch port probe can detect "port still in use, kill by PID"
-    // and the user has a breadcrumb instead of a silent zombie.
+    // and we can't reap it cleanly. Log the PID so the user can find it.
     let pid_for_log = child.id();
     let _ = child.kill().await;
     let reaped = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
@@ -1140,9 +889,8 @@ async fn kill_child(child: &mut Child) {
             crate::diagnostics::warn_with(
                 "backend",
                 &format!(
-                    "child pid {pid} did not reap within 3s of SIGKILL — \
-                     possible kernel-state hang; next-launch port probe may need to \
-                     reclaim the port manually"
+                    "child pid {pid} did not exit within 3s of SIGKILL — \
+                     possible kernel-state hang"
                 ),
                 serde_json::json!({ "pid": pid }),
             );
@@ -1194,28 +942,6 @@ fn spawn_ollama_daemon() -> Result<()> {
     Ok(())
 }
 
-/// Cached `mlx_lm.server --help` text — spawning a Python interpreter per
-/// flag check would add ~300ms to every model start; once per app run is
-/// enough (the binary doesn't change underneath a running app).
-async fn mlx_server_help(binary: &std::path::Path) -> String {
-    use tokio::sync::OnceCell;
-    static HELP: OnceCell<String> = OnceCell::const_new();
-    // get_or_try_init caches ONLY on Ok — a transient `--help` spawn failure
-    // (e.g. mlx not yet installed) is NOT cached, so a later start retries
-    // and picks up the tuning flags once mlx is present (post-bump review
-    // 2026-06-11). A successful-but-empty help (unlikely) still caches.
-    HELP.get_or_try_init(|| async {
-        Command::new(binary)
-            .arg("--help")
-            .output()
-            .await
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    })
-    .await
-    .cloned()
-    .unwrap_or_default()
-}
-
 /// Whether the backend liveness probe is enabled (item 5). Reads the
 /// `backend_liveness_probe` setting; absent/None => enabled (default on).
 ///
@@ -1252,54 +978,9 @@ fn liveness_probe_enabled() -> bool {
     val
 }
 
-/// Long-lived reqwest client for the liveness probe (perf review 2026-06-14).
-/// Rebuilding a client every ~2s tick reallocated a connection pool + TLS
-/// config each time; one shared client (per-request timeout) eliminates that
-/// churn. If the one-time build fails we fall back to a default client.
-fn probe_client() -> &'static reqwest::Client {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| crate::net::client_builder().build().unwrap_or_default())
-}
-
-fn mlx_server_binary() -> Result<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        let candidate = home.join(".venvs/mlx/bin/mlx_lm.server");
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    which("mlx_lm.server").ok_or_else(|| anyhow!("mlx_lm.server not found on PATH"))
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn is_live_mlx_rejects_unkillable_pids() {
-        // pid 0 (process group), 1 (init/launchd), and negatives must never be
-        // candidates for SIGKILL — reaping any of them would be catastrophic.
-        assert!(!is_live_mlx(0));
-        assert!(!is_live_mlx(1));
-        assert!(!is_live_mlx(-1));
-        assert!(!is_live_mlx(-12345));
-    }
-
-    #[test]
-    fn is_live_mlx_false_for_dead_pid() {
-        // A very high PID almost certainly doesn't exist; even if it did, the
-        // ps-command match would reject a non-mlx process. Either way: false,
-        // so the reclaim never kills an unrelated/recycled PID.
-        assert!(!is_live_mlx(2_000_000_000));
-    }
 
     #[test]
     fn restart_attempts_are_capped() {
@@ -1371,12 +1052,13 @@ mod tests {
         assert_eq!(s.model.as_deref(), Some("llama3"));
         assert_eq!(s.backend.as_deref(), Some("ollama"));
 
-        // mlx path: our child, port still open.
+        // mlx path: our child, on the port it got for this launch.
+        assert!(st.publish(0, MlxEndpoint::new(50123, "secret".into())));
         let mut m = st.live_status("phi3", "mlx");
         m.ready = false;
         assert!(m.running);
         assert_eq!(m.host, MLX_HOST);
-        assert_eq!(m.port, MLX_PORT);
+        assert_eq!(m.port, 50123);
 
         // Contrast: dead_status IS the empty/zeroed shape — what we must NOT use.
         let dead = st.dead_status();
@@ -1410,5 +1092,129 @@ mod tests {
         assert!(!observe(&mut s2, false));
         assert!(!observe(&mut s2, false));
         assert!(observe(&mut s2, false));
+    }
+    async fn with_mlx(launch: mlx_server::Launch) -> Arc<ServerState> {
+        let state = Arc::new(ServerState::default());
+        let generation = state.invalidate();
+        let server = state.spawn_mlx(launch, generation).await.unwrap();
+        *state.inner.lock().await = Some(server);
+        state
+    }
+
+    #[tokio::test]
+    async fn mlx_is_ready_only_once_our_own_child_answers() {
+        let Some(fixture) = mlx_server::test_support::Fixture::new() else {
+            return;
+        };
+        let state = with_mlx(fixture.launch("test/plain", None)).await;
+        assert!(!state.status().await.ready);
+        assert_eq!(state.status().await.port, 0);
+
+        let endpoint = state.mlx_endpoint("test/plain").await.unwrap().unwrap();
+        let status = state.status().await;
+        assert!(status.running && status.ready);
+        assert_eq!(status.port, endpoint.port);
+        assert!(state.probe_responsive("mlx").await);
+        // Another model is not served by this server.
+        assert!(state.mlx_endpoint("test/other").await.unwrap().is_none());
+
+        state.stop().await;
+        assert!(state.mlx_endpoint("test/plain").await.is_err());
+        assert!(!state.status().await.ready);
+        assert!(!endpoint.is_ours().await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_model_reports_its_reason_and_is_not_a_crash() {
+        let Some(fixture) = mlx_server::test_support::Fixture::new() else {
+            return;
+        };
+        let state = with_mlx(fixture.launch("test/own-code", None)).await;
+        assert!(state.mlx_endpoint("test/own-code").await.is_err());
+        match state.poll().await {
+            WatchOutcome::StartFailed { model, reason, .. } => {
+                assert_eq!(model, "test/own-code");
+                assert!(reason.contains("its own Python code"), "{reason}");
+            }
+            _ => panic!("expected StartFailed"),
+        }
+        assert!(!state.status().await.running);
+    }
+
+    #[tokio::test]
+    async fn a_killed_mlx_child_is_a_crash() {
+        let Some(fixture) = mlx_server::test_support::Fixture::new() else {
+            return;
+        };
+        let state = with_mlx(fixture.launch("test/plain", None)).await;
+        state.mlx_endpoint("test/plain").await.unwrap().unwrap();
+        {
+            let mut guard = state.inner.lock().await;
+            kill_child(guard.as_mut().unwrap().child.as_mut().unwrap()).await;
+        }
+        // status() reports the death but leaves it for the watcher.
+        assert!(!state.status().await.running);
+        assert!(matches!(state.poll().await, WatchOutcome::Crashed { .. }));
+        assert!(matches!(state.poll().await, WatchOutcome::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_proves_itself_is_stopped_with_a_reason() {
+        let listener = tokio::net::TcpListener::bind((MLX_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let ready = format!(r#"echo '{{"event": "ready", "port": {port}}}'; exec sleep 60"#);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &ready])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let state = Arc::new(ServerState::default());
+        let generation = state.invalidate();
+        *state.inner.lock().await = Some(RunningServer {
+            child: Some(child),
+            model: "org/m".into(),
+            backend: "mlx".into(),
+        });
+        state.await_ready(stdout, "secret".into(), generation, "org/m".into());
+
+        let wait = state.mlx_endpoint("org/m");
+        let e = tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .expect("waited forever")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("did not prove"), "{e}");
+        assert!(!state.status().await.ready);
+        match state.poll().await {
+            WatchOutcome::StartFailed { reason, .. } => assert_eq!(reason, e),
+            _ => panic!("expected StartFailed"),
+        }
+    }
+
+    #[test]
+    fn a_stale_start_cannot_publish_its_server() {
+        let state = ServerState::default();
+        let old = state.invalidate();
+        let current = state.invalidate();
+        assert!(!state.publish(old, MlxEndpoint::new(1, "old".into())));
+        assert!(!state.ready.load(Ordering::Acquire));
+        assert!(state.publish(current, MlxEndpoint::new(2, "new".into())));
+        assert_eq!(state.live_status("m", "mlx").port, 2);
+    }
+
+    #[test]
+    fn a_later_request_supersedes_an_earlier_one() {
+        let state = ServerState::default();
+        let first = state.begin_request();
+        assert!(state.is_latest_request(first));
+        state.begin_request();
+        assert!(!state.is_latest_request(first));
     }
 }

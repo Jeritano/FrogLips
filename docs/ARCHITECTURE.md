@@ -3,7 +3,7 @@
 Froglips is a Tauri 2 app with a Rust core, a React 19 + TypeScript frontend, and three backends:
 
 1. **Ollama** — external daemon at `127.0.0.1:11434`, HTTP IPC
-2. **MLX** — `mlx_lm.server` Python subprocess, HTTP IPC
+2. **MLX** — `mlx_lm.server` Python subprocess behind a small bundled guard (`mlx_guard.py`), HTTP IPC on a per-launch loopback port with a per-launch token
 3. **Native** — `mistralrs-core` + candle + Metal kernels embedded directly in the Tauri Rust process (no subprocess, no HTTP, no Python)
 
 ## High-level diagram
@@ -43,7 +43,7 @@ Froglips is a Tauri 2 app with a Rust core, a React 19 + TypeScript frontend, an
 
 Froglips itself is one process (the Tauri binary `local-llm-app`). It spawns and supervises:
 
-- **One model server at a time** — either `mlx_lm.server` or none (Ollama runs on its own as a system service). When the user clicks *Start*, `backend_process.rs` either spawns `mlx_lm.server` and polls TCP readiness, or in Ollama mode just probes that Ollama is listening on `127.0.0.1:11434`.
+- **One model server at a time** — either `mlx_lm.server` or none (Ollama runs on its own as a system service). When the user clicks *Start*, `backend_process.rs` either starts `mlx_lm.server` through the guard in `mlx_server.rs` — scrubbed environment, offline, Seatbelt sandbox when available, free port, secret passed on stdin — and reports ready only once the listener proves it holds that launch's secret, or in Ollama mode just probes that Ollama is listening on `127.0.0.1:11434`. Froglips never stops a server it did not start.
 - **Shell subprocesses on demand** via the agent's `run_shell` tool — short-lived, killed on drop, 30 s timeout.
 
 The main process is `tokio` based throughout the Rust side. React state lives in components; no global state manager (no Redux, no Zustand).
@@ -133,7 +133,11 @@ Agent-orchestration canvas backing. Card definitions (input / agent / tool / out
 
 ### `backend_process.rs`
 
-Owns the spawned model-server child (formerly `mlx_server.rs`; renamed because it manages both the MLX and Ollama processes). Captures stderr to a 64-line ring buffer (`VecDeque`). TCP readiness probe with a 90 s timeout. An `AtomicU64` generation counter prevents stale-probe emissions emitting `ready` for a process that has since been killed. A crashed MLX server is auto-restarted with bounded retries and backoff; after the cap it gives up with a clear diagnostic, and a user-initiated stop never triggers a restart.
+Owns the spawned model-server child (formerly `mlx_server.rs`; renamed because it manages both the MLX and Ollama processes). Captures stderr to a 64-line ring buffer (`VecDeque`). An `AtomicU64` generation counter keeps a superseded start from publishing its server, and a request counter lets a newer Start/Stop win over an older one. A crashed MLX server is auto-restarted with bounded retries and backoff; after the cap it gives up with a clear diagnostic, a model the guard refuses (for example one that would run its own Python code) is reported once with its reason and not retried, and a user-initiated stop never triggers a restart.
+
+### `mlx_server.rs` + `mlx_guard.py`
+
+Launches `mlx_lm.server` through `mlx_guard.py` (embedded in the binary). The guard accepts only requests to `127.0.0.1:<port>` that carry the launch's bearer token, from no origin or the app's own origin (CORS preflight answered for that origin only); pins every request to the model and draft model the app started and refuses adapters; and refuses to load a model that ships its own Python code (`model_file`, remote code). The child runs offline (`HF_HUB_OFFLINE=1`) with a scrubbed environment, binds port 0, and exits when the app's stdin pipe closes. The webview, quick prompt and native code get the base URL and token from the `mlx_endpoint` command; the token never appears in process arguments, logs or diagnostics. A model that is still partly downloaded is completed (through the configured proxy) before the server starts.
 
 ### `settings.rs`
 

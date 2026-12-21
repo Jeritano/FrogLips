@@ -15,7 +15,7 @@ use super::{ChatMsg, ModelRef, NativeBackend, SamplingOpts};
 pub struct NativeRuntime;
 
 impl NativeRuntime {
-    pub async fn load(_model_id: String) -> Result<Self> {
+    pub async fn load_from(_model_id: String, _source: String) -> Result<Self> {
         Err(anyhow!("Native backend not available on this platform"))
     }
 

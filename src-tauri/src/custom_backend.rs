@@ -9,10 +9,10 @@
 //! ## Why this routes through Rust, not the webview
 //!
 //! Two reasons the chat request is made from Rust (`reqwest`) instead of a
-//! frontend `fetch()` like the HF browse tab:
+//! frontend `fetch()`:
 //!
-//!   1. **CSP.** The Tauri webview's `connect-src` whitelists only the hosts
-//!      we ship (huggingface.co, modelscope.cn, loopback). Arbitrary
+//!   1. **CSP.** The Tauri webview's `connect-src` allows only loopback and
+//!      the app's IPC. Arbitrary
 //!      user-entered cloud hosts would be blocked, and we can't statically
 //!      whitelist an open-ended set.
 //!   2. **Secret hygiene.** The API key stays in the Keychain → Rust →
@@ -515,7 +515,16 @@ async fn chat_stream_inner(
     model_override: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let (base, stored_model, key) = resolve_backend(backend_id)?;
+    let (base, stored_model, mut key) = resolve_backend(backend_id)?;
+    if backend_id == crate::commands::llmpm::BACKEND_ID {
+        // Only while the llmpm server started by this app still holds the
+        // port, and with that launch's secret.
+        use tauri::Manager;
+        let state = app
+            .try_state::<crate::commands::llmpm::LlmpmState>()
+            .ok_or_else(|| anyhow!("llmpm is not available"))?;
+        key = Some(crate::commands::llmpm::live_token(&state, &base).map_err(|e| anyhow!(e))?);
+    }
     // Per-call model wins (OpenRouter picks any catalogue model with one
     // shared backend); fall back to the backend's stored model.
     let model = model_override

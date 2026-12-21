@@ -14,6 +14,7 @@ import { resolveAgentChatConfig } from "./agent-loop/types";
 import { toOpenAiMessages } from "./openai-messages";
 import { withInactivityTimeout } from "./signal-utils";
 import { readLines } from "./stream-lines";
+import { api } from "./tauri-api";
 
 /** Server-reported reply stats, surfaced on the FINAL chunk when available
  *  (Ollama /api/chat done-frame; /v1 with stream_options.include_usage). */
@@ -45,6 +46,51 @@ const STREAM_CONNECT_TIMEOUT_MS = 300_000;
 // a slow heavy model between tokens never trips it.
 const STREAM_IDLE_TIMEOUT_MS = 120_000;
 
+/** Settle with `p`, or reject as soon as `signal` aborts. */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () =>
+      reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+  });
+}
+
+/**
+ * URL and headers for one OpenAI-compatible chat request. The app's MLX server
+ * listens on a port chosen per launch and answers only with that launch's
+ * secret, so both come from Rust for every request (switching the server to
+ * `status.model` if another model is loaded). Other backends use host:port.
+ */
+async function chatTarget(
+  status: ServerStatus,
+  signal: AbortSignal,
+): Promise<{ url: string; headers: Record<string, string> }> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (status.backend !== "mlx") {
+    return {
+      url: `http://${status.host}:${status.port}/v1/chat/completions`,
+      headers,
+    };
+  }
+  if (!status.model) throw new Error("No MLX model is selected");
+  const access = await untilAborted(api.mlxEndpoint(status.model), signal);
+  headers.Authorization = `Bearer ${access.token}`;
+  return { url: `${access.base_url}/v1/chat/completions`, headers };
+}
+
 export async function* streamChat(
   status: ServerStatus,
   messages: Message[],
@@ -55,7 +101,6 @@ export async function* streamChat(
     signal?: AbortSignal;
   } = {},
 ): AsyncGenerator<ChatChunk> {
-  const url = `http://${status.host}:${status.port}/v1/chat/completions`;
   const body: Record<string, unknown> = {
     model: status.model,
     stream: true,
@@ -83,9 +128,10 @@ export async function* streamChat(
   );
   to.kick(STREAM_CONNECT_TIMEOUT_MS);
   try {
+    const { url, headers } = await chatTarget(status, to.signal);
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
       signal: to.signal,
     });
@@ -192,7 +238,6 @@ export async function streamMlxAgentChat(
   onContentChunk: (delta: string) => void,
   params?: ChatParams | null,
 ): Promise<StreamChatResult> {
-  const url = `http://${status.host}:${status.port}/v1/chat/completions`;
   // Shared AgentChatConfig base; per-conversation params override fields.
   const cfg = resolveAgentChatConfig(params);
   const body: Record<string, unknown> = {
@@ -214,9 +259,10 @@ export async function streamMlxAgentChat(
   );
   to.kick(STREAM_CONNECT_TIMEOUT_MS);
   try {
+    const { url, headers } = await chatTarget(status, to.signal);
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
       signal: to.signal,
     });

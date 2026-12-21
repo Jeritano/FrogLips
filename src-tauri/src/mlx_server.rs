@@ -1,0 +1,1178 @@
+//! Launches the app's own MLX model server and talks to it.
+//!
+//! The stock `mlx_lm.server` runs under a small embedded Python guard
+//! (`mlx_guard.py`). Each launch gets a fresh secret and a port picked by the
+//! kernel; the guard refuses every request without that secret, from another
+//! browser origin, or for another model. The child runs offline, with a minimal
+//! environment, inside the credential sandbox, and exits when the app does.
+
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+pub const MLX_HOST: &str = "127.0.0.1";
+
+const GUARD: &str = include_str!("mlx_guard.py");
+
+/// Reads one JSON line (guard source, secret, limits) from stdin and runs it,
+/// so neither the secret nor the source appears in the process arguments.
+const BOOT: &str = "import sys\n\
+sys.path[:] = [p for p in sys.path if p]\n\
+import json\n\
+_boot = json.loads(sys.stdin.buffer.readline())\n\
+exec(compile(_boot['source'], '<froglips-guard>', 'exec'), {'__name__': '__main__', '_boot': _boot})";
+
+/// `python` set up to run a guard handed over by [`spawn_guarded`].
+pub(crate) fn guarded_command(python: &Path) -> Command {
+    let mut cmd = server_command(python);
+    cmd.args(["-E", "-u", "-c", BOOT]);
+    cmd
+}
+
+/// Spawn a [`guarded_command`] and hand it `boot` (which carries the guard's
+/// `source`) on stdin. Stdin stays open for as long as the child should live:
+/// the guard exits when it closes, also when the app is killed outright.
+pub(crate) async fn spawn_guarded(mut cmd: Command, boot: &serde_json::Value) -> Result<Child> {
+    let mut line = serde_json::to_vec(boot)?;
+    line.push(b'\n');
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no stdin for the server")?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        stdin.write_all(&line).await?;
+        stdin.flush().await
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r.map_err(anyhow::Error::from))
+    .context("the server did not read its start settings")?;
+    child.stdin = Some(stdin);
+    Ok(child)
+}
+
+/// Exit code the guard uses after it has reported why it cannot serve.
+pub const EXIT_REFUSED: i32 = 3;
+
+/// Where the running server listens and the secret it expects. `Debug` leaves
+/// the secret out so it cannot reach a log.
+#[derive(Clone)]
+pub struct MlxEndpoint {
+    pub port: u16,
+    token: String,
+}
+
+impl std::fmt::Debug for MlxEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlxEndpoint")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlxEndpoint {
+    pub fn new(port: u16, token: String) -> Self {
+        Self { port, token }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{MLX_HOST}:{}", self.port)
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// True only if the process listening on our port answers a fresh challenge
+    /// with the launch secret. Any other listener fails, and never sees it.
+    pub async fn is_ours(&self) -> bool {
+        self.challenge().await.unwrap_or(false)
+    }
+
+    async fn challenge(&self) -> Result<bool> {
+        const ANSWER_CAP: usize = 1024;
+        let nonce = random_hex()?;
+        let mut resp = loopback_client()
+            .get(format!("{}/froglips/identity", self.base_url()))
+            .header("X-Froglips-Nonce", &nonce)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > ANSWER_CAP {
+                return Ok(false);
+            }
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&body)?;
+        let expected = hmac_sha256_hex(self.token.as_bytes(), nonce.as_bytes());
+        Ok(answer.get("proof").and_then(|p| p.as_str()) == Some(expected.as_str()))
+    }
+}
+
+/// Client for our own loopback servers: never proxied, never redirected.
+pub fn loopback_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build loopback http client")
+    })
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn random_hex() -> Result<String> {
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).map_err(|e| anyhow!("no randomness available: {e}"))?;
+    Ok(to_hex(&raw))
+}
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut block = [0u8; 64];
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let inner = Sha256::new()
+        .chain_update(block.map(|b| b ^ 0x36))
+        .chain_update(message)
+        .finalize();
+    let outer = Sha256::new()
+        .chain_update(block.map(|b| b ^ 0x5c))
+        .chain_update(inner)
+        .finalize();
+    to_hex(&outer)
+}
+
+/* ── Model files ──────────────────────────────────────────────────────── */
+
+fn read_config(snapshot: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let bytes = std::fs::read(snapshot.join("config.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Errors unless `repo` is a valid id, is on disk, and can be loaded without
+/// running code that ships inside the model. The guard applies the same rule
+/// while loading.
+pub fn check_model(hub: &Path, repo: &str) -> Result<()> {
+    crate::commands::validate_hf_repo(repo).map_err(|e| anyhow!("\"{repo}\": {e}"))?;
+    // Never read a model while its files are still being written.
+    if crate::download_registry::is_active(repo) {
+        bail!("\"{repo}\" is still downloading — wait for the pull to finish, then press Start");
+    }
+    let config = crate::models::hf_snapshot_dir(hub, repo)
+        .and_then(|dir| read_config(&dir))
+        .ok_or_else(|| {
+            anyhow!("\"{repo}\" is not fully downloaded. Pull it in the Model Library, then press Start")
+        })?;
+    if config.get("model_file").is_some_and(|f| !f.is_null()) {
+        bail!(
+            "\"{repo}\" needs to run its own Python code, so Froglips will not load it. \
+             Choose a version that mlx-lm supports directly"
+        );
+    }
+    Ok(())
+}
+
+/// Whether the cached snapshot has its config, tokenizer and every weight file.
+pub fn looks_complete(hub: &Path, repo: &str) -> bool {
+    let Some(dir) = crate::models::hf_snapshot_dir(hub, repo) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    // Snapshot entries are links into the blob store; a dangling one is missing.
+    let names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().exists())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let has = |name: &str| names.iter().any(|n| n == name);
+    let tokenizer = names.iter().any(|n| {
+        n.starts_with("tokenizer")
+            || n.starts_with("vocab.")
+            || n.ends_with(".tiktoken")
+            || n == "tiktoken.model"
+            || n == "spiece.model"
+    });
+    read_config(&dir).is_some() && tokenizer && has_all_weights(&dir, &names, has)
+}
+
+fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> bool {
+    if has("model.safetensors") {
+        return true;
+    }
+    let shards: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("model") && n.ends_with(".safetensors"))
+        .collect();
+    if shards.is_empty() {
+        return false;
+    }
+    let index = std::fs::read(dir.join("model.safetensors.index.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    if let Some(map) = index
+        .as_ref()
+        .and_then(|v| v.get("weight_map")?.as_object())
+    {
+        return map.values().filter_map(|f| f.as_str()).all(has);
+    }
+    // No index: `model-00001-of-00004.safetensors` says how many there are.
+    let expected = shards
+        .iter()
+        .filter_map(|n| {
+            n.trim_end_matches(".safetensors")
+                .rsplit_once("-of-")?
+                .1
+                .parse()
+                .ok()
+        })
+        .max()
+        .unwrap_or(1usize);
+    shards.len() >= expected
+}
+
+/* ── Finding Python ───────────────────────────────────────────────────── */
+
+fn server_script() -> Result<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        let candidate = home.join(".venvs/mlx/bin/mlx_lm.server");
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    which("mlx_lm.server").context("mlx_lm.server not found. Install it with: pip install mlx-lm")
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|p| p.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The Python that a pip-installed console script runs under.
+pub(crate) fn python_for(script: &Path) -> Result<PathBuf> {
+    let is_python = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("python"))
+            && p.is_file()
+    };
+    let mut head = Vec::new();
+    if let Ok(f) = std::fs::File::open(script) {
+        use std::io::Read;
+        let _ = f.take(4096).read_to_end(&mut head);
+    }
+    if let Some(p) = interpreter_in(&String::from_utf8_lossy(&head)) {
+        let p = if p.is_absolute() {
+            Some(p)
+        } else {
+            which(&p.to_string_lossy())
+        };
+        if let Some(p) = p.filter(|p| is_python(p)) {
+            return Ok(p);
+        }
+    }
+    let real = std::fs::canonicalize(script).unwrap_or_else(|_| script.to_path_buf());
+    [script, real.as_path()]
+        .iter()
+        .filter_map(|s| s.parent())
+        .flat_map(|dir| [dir.join("python3"), dir.join("python")])
+        .find(|p| is_python(p))
+        .with_context(|| {
+            format!(
+                "could not tell which Python runs {}. Reinstall it with: pip install -U mlx-lm",
+                script.display()
+            )
+        })
+}
+
+/// Parse the interpreter out of a script head: a plain `#!/path/python`, an
+/// `env` line, or the `sh` form pip writes when the path is long or has spaces.
+fn interpreter_in(head: &str) -> Option<PathBuf> {
+    let mut lines = head.lines();
+    let first = lines.next()?.strip_prefix("#!")?.trim();
+    if first.starts_with("/bin/sh") {
+        let exec = lines.next()?.trim().strip_prefix("'''exec'")?.trim_start();
+        let path = match exec.strip_prefix('"') {
+            Some(rest) => rest.split('"').next()?,
+            None => exec.split_whitespace().next()?,
+        };
+        return Some(PathBuf::from(path));
+    }
+    let mut words = first.split_whitespace();
+    let program = words.next()?;
+    if program.ends_with("/env") {
+        return words
+            .find(|w| !w.starts_with('-') && !w.contains('='))
+            .map(PathBuf::from);
+    }
+    Some(PathBuf::from(program))
+}
+
+/* ── Child process ────────────────────────────────────────────────────── */
+
+/// Everything a model server child may see. Built from nothing, so no key, token
+/// or loader setting of the app's own environment reaches it. Models are already
+/// on disk, so it never needs the network or a Hugging Face login.
+fn child_env() -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = [
+        "HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    ]
+    .iter()
+    .filter_map(|k| Some((OsString::from(k), std::env::var_os(k)?)))
+    .collect();
+    for (k, v) in [
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        ("HF_HUB_OFFLINE", "1"),
+        ("TRANSFORMERS_OFFLINE", "1"),
+        ("HF_HUB_DISABLE_TELEMETRY", "1"),
+        ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
+        ("HF_TOKEN_PATH", "/dev/null"),
+    ] {
+        env.push((k.into(), v.into()));
+    }
+    env
+}
+
+/// Seatbelt profile for the server child: no outgoing connections, writes only
+/// to scratch space (Metal keeps its shader cache there), and the credential
+/// stores of the security manifest unreadable.
+fn sandbox_profile(home: &Path) -> String {
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let home = quote(&home.to_string_lossy());
+    let manifest = crate::security_manifest::manifest();
+    let mut p = String::from(
+        "(version 1)\n(allow default)\n(deny network-outbound)\n(deny file-write*)\n\
+         (allow file-write* (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/dev\"))\n\
+         (deny file-read* file-write*\n",
+    );
+    for sub in manifest.home_sandbox_deny() {
+        p.push_str(&format!("  (subpath \"{home}/{}\")\n", quote(sub)));
+    }
+    for abs in manifest.absolute_sandbox_deny() {
+        p.push_str(&format!("  (subpath \"{}\")\n", quote(abs)));
+    }
+    p.push_str(")\n");
+    p
+}
+
+/// The profile, if `sandbox-exec` accepts it on this Mac. Probed once; a Mac
+/// where it does not work still gets a model server, and a visible warning.
+pub(crate) fn active_sandbox() -> Option<&'static str> {
+    static PROFILE: OnceLock<Option<String>> = OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            let profile = sandbox_profile(&dirs::home_dir()?);
+            let works = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/usr/bin/true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !works {
+                crate::diagnostics::warn_with(
+                    "backend",
+                    "the macOS sandbox is not available; model servers run without it",
+                    serde_json::Value::Null,
+                );
+            }
+            works.then_some(profile)
+        })
+        .as_deref()
+}
+
+/// A model server child: the minimal offline environment above, an empty
+/// working directory, the credential sandbox when it works, stopped with the app.
+pub(crate) fn server_command(program: &Path) -> Command {
+    let mut cmd = match active_sandbox() {
+        Some(profile) => {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(profile).arg(program);
+            c
+        }
+        None => Command::new(program),
+    };
+    // An empty working directory, so a model id can never name a local folder.
+    cmd.env_clear()
+        .envs(child_env())
+        .current_dir("/var/empty")
+        .kill_on_drop(true);
+    cmd
+}
+
+fn python_command(python: &Path, hub: &Path) -> Command {
+    let mut cmd = server_command(python);
+    cmd.env("HF_HUB_CACHE", hub);
+    cmd
+}
+
+/// Cached `--help` text of the installed server, used to pass only flags it
+/// knows. Cached on success only, so installing mlx-lm later is picked up.
+async fn server_help(python: &Path, script: &Path, hub: &Path) -> String {
+    static HELP: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    HELP.get_or_try_init(|| async {
+        let run = python_command(python, hub)
+            .arg("-E")
+            .arg(script)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output();
+        let out = tokio::time::timeout(Duration::from_secs(30), run).await??;
+        if !out.status.success() {
+            bail!("--help failed");
+        }
+        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+    .await
+    .cloned()
+    .unwrap_or_default()
+}
+
+/// User-chosen settings for one launch.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct LaunchOptions {
+    pub draft_model: Option<String>,
+    pub max_tokens: Option<i64>,
+}
+
+impl LaunchOptions {
+    pub fn from_settings() -> Self {
+        let s = crate::settings::load();
+        Self {
+            draft_model: s
+                .mlx_draft_model
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            max_tokens: s.mlx_max_tokens.filter(|n| *n > 0),
+        }
+    }
+}
+
+/// Tuning flags, each only if the installed server lists it in `--help`:
+/// larger prefill steps (faster first token), a bounded prompt cache, draft
+/// decoding, and the default reply length.
+fn server_flags(help: &str, options: &LaunchOptions) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    let mut add = |flag: &str, value: &str| {
+        let known = help.contains(flag);
+        if known {
+            flags.extend([flag.to_string(), value.to_string()]);
+        }
+        known
+    };
+    add("--prefill-step-size", "4096");
+    add("--prompt-cache-size", "20");
+    add("--prompt-cache-bytes", "32G");
+    if let Some(draft) = &options.draft_model {
+        if add("--draft-model", draft) {
+            add("--num-draft-tokens", "3");
+        }
+    }
+    if let Some(max) = options.max_tokens {
+        add("--max-tokens", &max.to_string());
+    }
+    flags
+}
+
+/// A checked launch: the model may be loaded and its server can be started.
+pub struct Launch {
+    python: PathBuf,
+    hub: PathBuf,
+    pub model: String,
+    draft: Option<String>,
+    flags: Vec<String>,
+}
+
+/// Find the installed server and check the model (and draft model) it would
+/// load. Starts nothing.
+pub async fn prepare(model: &str, options: &LaunchOptions) -> Result<Launch> {
+    let hub = crate::models::hf_hub_dir();
+    check_model(&hub, model)?;
+    let script = server_script()?;
+    let python = python_for(&script)?;
+    let flags = server_flags(&server_help(&python, &script, &hub).await, options);
+    let draft = options
+        .draft_model
+        .clone()
+        .filter(|_| flags.iter().any(|f| f == "--draft-model"));
+    if let Some(draft) = &draft {
+        check_model(&hub, draft).context("The draft model chosen in Settings cannot be used")?;
+    }
+    Ok(Launch {
+        python,
+        hub,
+        model: model.to_string(),
+        draft,
+        flags,
+    })
+}
+
+impl Launch {
+    /// Start the server and return it with its one-launch secret. It is not
+    /// usable yet: wait for its `ready` event on stdout, then confirm with
+    /// [`MlxEndpoint::is_ours`].
+    pub async fn spawn(&self) -> Result<(Child, String)> {
+        let token = random_hex()?;
+        let boot = serde_json::json!({
+            "source": GUARD,
+            "token": &token,
+            "origins": app_origins(),
+            "model": &self.model,
+            "draft_model": &self.draft,
+            "blocked_dirs": [&self.hub],
+        });
+        let mut cmd = guarded_command(&self.python);
+        cmd.env("HF_HUB_CACHE", &self.hub)
+            .args(["--model", &self.model, "--host", MLX_HOST, "--port", "0"])
+            .args(&self.flags);
+        let child = spawn_guarded(cmd, &boot)
+            .await
+            .with_context(|| format!("failed to start {}", self.python.display()))?;
+        Ok((child, token))
+    }
+}
+
+/// The app's own page origins: the packaged webview, and the dev server only in
+/// a dev build.
+fn app_origins() -> Vec<&'static str> {
+    let mut origins = vec!["tauri://localhost"];
+    if tauri::is_dev() {
+        origins.push("http://localhost:1420");
+    }
+    origins
+}
+
+/// What the guard reports on its stdout.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum GuardEvent {
+    Ready { port: u16 },
+    Failed { reason: String },
+}
+
+/// Longest line kept from a child; the rest of it is dropped.
+const LINE_CAP: usize = 64 * 1024;
+
+/// Feed each output line of a child to `on_line` until it returns false or the
+/// output ends. Memory stays bounded however long a line gets.
+pub async fn for_each_line<R: AsyncRead + Unpin>(
+    mut reader: R,
+    mut on_line: impl FnMut(String) -> bool,
+) {
+    let mut scratch = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut scratch).await.unwrap_or(0);
+        if n == 0 {
+            if !line.is_empty() {
+                on_line(String::from_utf8_lossy(&line).into_owned());
+            }
+            return;
+        }
+        for (i, part) in scratch[..n].split(|&b| b == b'\n').enumerate() {
+            if i > 0 {
+                let mut text = String::from_utf8_lossy(&line).into_owned();
+                if truncated {
+                    text.push_str(" [line truncated]");
+                }
+                line.clear();
+                truncated = false;
+                if !on_line(text) {
+                    return;
+                }
+            }
+            let take = part.len().min(LINE_CAP - line.len());
+            line.extend_from_slice(&part[..take]);
+            truncated |= take < part.len();
+        }
+    }
+}
+
+/// A stand-in `mlx_lm` package in a throwaway Python environment, so the real
+/// guard, sandbox and handshake run without MLX or a model.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    const SERVER: &str = r#"
+import argparse, json, os, pathlib, socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from . import utils
+
+def snapshot(repo):
+    root = pathlib.Path(os.environ["HF_HUB_CACHE"]) / ("models--" + repo.replace("/", "--"))
+    return root / "snapshots" / (root / "refs" / "main").read_text()
+
+class ModelProvider:
+    def load(self, model_path, adapter_path=None, draft_model_path=None):
+        for repo in (model_path, draft_model_path):
+            repo = {"default_model": args.model, None: None}.get(repo, repo)
+            if repo is None:
+                continue
+            path = snapshot(repo)
+            utils.load_config(path)
+            extra = path / "extra.py"
+            if extra.exists():
+                exec(compile(extra.read_text(), str(extra), "exec"), {})
+
+class APIHandler(BaseHTTPRequestHandler):
+    def _answer(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._answer({"path": self.path})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        provider.load(body["model"], body.get("adapters"), body.get("draft_model"))
+        reached = False
+        if body.get("probe_port"):
+            try:
+                socket.create_connection(("127.0.0.1", body["probe_port"]), 2).close()
+                reached = True
+            except OSError:
+                pass
+        self._answer({"body": body, "env": dict(os.environ), "cwd": os.getcwd(), "reached": reached})
+
+def main():
+    global args, provider
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model")
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--draft-model")
+    args = parser.parse_args()
+    provider = ModelProvider()
+    provider.load("default_model", None, args.draft_model)
+    ThreadingHTTPServer((args.host, args.port), APIHandler).serve_forever()
+"#;
+
+    const UTILS: &str = r#"
+import json
+def load_config(path):
+    return json.loads((path / "config.json").read_text())
+"#;
+
+    pub(crate) struct Fixture {
+        dir: tempfile::TempDir,
+        python: PathBuf,
+        package: PathBuf,
+    }
+
+    impl Fixture {
+        /// None (the test is skipped) on a machine without Python 3.
+        pub(crate) fn new() -> Option<Self> {
+            let dir = tempfile::tempdir().unwrap();
+            let venv = dir.path().join("venv");
+            let made = std::process::Command::new("python3")
+                .args(["-m", "venv", "--without-pip"])
+                .arg(&venv)
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no python3 that can make a venv");
+                return None;
+            }
+            let lib = std::fs::read_dir(venv.join("lib")).unwrap().next()?.ok()?;
+            let package = lib.path().join("site-packages/mlx_lm");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("__init__.py"), "").unwrap();
+            std::fs::write(package.join("server.py"), SERVER).unwrap();
+            std::fs::write(package.join("utils.py"), UTILS).unwrap();
+            let f = Self {
+                python: venv.join("bin/python3"),
+                package,
+                dir,
+            };
+            f.add_model("test/plain", "{}", &[]);
+            f.add_model("test/other", "{}", &[]);
+            f.add_model("test/own-code", r#"{"model_file": "net.py"}"#, &[]);
+            f.add_model("test/hidden-code", "{}", &[("extra.py", "x = 1")]);
+            Some(f)
+        }
+
+        /// Change the stand-in server's source: `edit` gets the default one.
+        pub(crate) fn edit_server(&self, edit: impl FnOnce(&str) -> String) {
+            std::fs::write(self.package.join("server.py"), edit(SERVER)).unwrap();
+        }
+
+        pub(crate) fn hub(&self) -> PathBuf {
+            self.dir.path().join("hub")
+        }
+
+        pub(crate) fn add_model(&self, repo: &str, config: &str, files: &[(&str, &str)]) {
+            write_model(&self.hub(), repo, config, files);
+        }
+
+        pub(crate) fn launch(&self, model: &str, draft: Option<&str>) -> Launch {
+            let mut flags = Vec::new();
+            if let Some(d) = draft {
+                flags.extend(["--draft-model".to_string(), d.to_string()]);
+            }
+            Launch {
+                python: self.python.clone(),
+                hub: self.hub(),
+                model: model.into(),
+                draft: draft.map(Into::into),
+                flags,
+            }
+        }
+    }
+
+    pub(crate) fn write_model(hub: &Path, repo: &str, config: &str, files: &[(&str, &str)]) {
+        let root = hub.join(format!("models--{}", repo.replace('/', "--")));
+        let snapshot = root.join("snapshots/abc123");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(root.join("refs")).unwrap();
+        std::fs::write(root.join("refs/main"), "abc123").unwrap();
+        std::fs::write(snapshot.join("config.json"), config).unwrap();
+        for (name, text) in files {
+            std::fs::write(snapshot.join(name), text).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{write_model, Fixture};
+    use super::*;
+    use reqwest::{Method, StatusCode};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn first_event(child: &mut Child) -> GuardEvent {
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    async fn serve(launch: Launch) -> (Child, MlxEndpoint) {
+        let (mut child, token) = launch.spawn().await.unwrap();
+        match first_event(&mut child).await {
+            GuardEvent::Ready { port } => (child, MlxEndpoint::new(port, token)),
+            GuardEvent::Failed { reason } => panic!("{reason}"),
+        }
+    }
+
+    async fn refusal(launch: Launch) -> String {
+        let (mut child, _) = launch.spawn().await.unwrap();
+        let GuardEvent::Failed { reason } = first_event(&mut child).await else {
+            panic!("the model was served");
+        };
+        assert_eq!(child.wait().await.unwrap().code(), Some(EXIT_REFUSED));
+        reason
+    }
+
+    #[tokio::test]
+    async fn requests_need_the_secret_our_origin_and_the_started_model() {
+        let Some(f) = Fixture::new() else { return };
+        let (_child, server) = serve(f.launch("test/plain", Some("test/other"))).await;
+        assert!(server.is_ours().await);
+        let chat = format!("{}/v1/chat/completions", server.base_url());
+        let send = |method: Method, headers: Vec<(&'static str, String)>, body: &'static str| {
+            let mut r = loopback_client().request(method, &chat).body(body);
+            for (k, v) in headers {
+                r = r.header(k, v);
+            }
+            async move { r.send().await.unwrap() }
+        };
+        let auth = || ("Authorization", format!("Bearer {}", server.token()));
+        let origin = |o: &str| ("Origin", o.to_string());
+
+        // The app itself, from its own page and from Rust.
+        let ok = send(
+            Method::POST,
+            vec![auth(), origin("tauri://localhost")],
+            r#"{"model": "test/plain", "stream": true}"#,
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()["access-control-allow-origin"],
+            "tauri://localhost"
+        );
+        let answer: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(answer["body"]["model"], "test/plain");
+        assert_eq!(answer["body"]["stream"], true);
+        assert!(answer["cwd"].as_str().unwrap().ends_with("/var/empty"));
+        assert_eq!(answer["env"]["HF_HUB_OFFLINE"], "1");
+        assert!(answer["env"].get("CARGO_MANIFEST_DIR").is_none());
+        let ok = send(Method::POST, vec![auth()], "{}").await;
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // Inside the sandbox the server cannot open connections of its own.
+        let elsewhere = std::net::TcpListener::bind((MLX_HOST, 0)).unwrap();
+        let probe = format!(
+            r#"{{"probe_port": {}}}"#,
+            elsewhere.local_addr().unwrap().port()
+        );
+        let answer: serde_json::Value = loopback_client()
+            .post(&chat)
+            .bearer_auth(server.token())
+            .body(probe)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["reached"], active_sandbox().is_none());
+
+        // The browser's preflight, which cannot carry the secret.
+        let pre = send(Method::OPTIONS, vec![origin("tauri://localhost")], "").await;
+        assert_eq!(pre.status(), StatusCode::NO_CONTENT);
+        assert!(pre.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("Authorization"));
+
+        let refused = [
+            (Method::POST, vec![], "{}", StatusCode::UNAUTHORIZED),
+            (Method::GET, vec![], "", StatusCode::UNAUTHORIZED),
+            (
+                Method::POST,
+                vec![("Authorization", "Bearer wrong".into())],
+                "{}",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::POST,
+                vec![auth(), origin("https://example.com")],
+                "{}",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                vec![auth(), origin("null")],
+                "{}",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::OPTIONS,
+                vec![origin("https://example.com")],
+                "",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                vec![auth(), ("Host", "example.com".into())],
+                "{}",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                vec![auth()],
+                r#"{"model": "test/other"}"#,
+                StatusCode::CONFLICT,
+            ),
+            (
+                Method::POST,
+                vec![auth()],
+                r#"{"draft_model": "test/own-code"}"#,
+                StatusCode::CONFLICT,
+            ),
+            (
+                Method::POST,
+                vec![auth()],
+                r#"{"adapters": "/tmp/a"}"#,
+                StatusCode::CONFLICT,
+            ),
+            (
+                Method::PUT,
+                vec![auth()],
+                "",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ];
+        for (method, headers, body, expected) in refused {
+            let what = format!("{method} {body} {}", headers.len());
+            let resp = send(method, headers, body).await;
+            assert_eq!(resp.status(), expected, "{what}");
+            assert!(
+                resp.headers().get("access-control-allow-origin").is_none(),
+                "{what}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn code_inside_a_model_never_runs() {
+        let Some(f) = Fixture::new() else { return };
+        for launch in [
+            f.launch("test/own-code", None),
+            f.launch("test/hidden-code", None),
+            f.launch("test/plain", Some("test/own-code")),
+        ] {
+            let reason = refusal(launch).await;
+            assert!(reason.contains("its own Python code"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_would_bypass_the_guard_is_refused() {
+        let Some(f) = Fixture::new() else { return };
+        let handler = "class APIHandler(BaseHTTPRequestHandler):\n";
+        for (edit, hook) in [
+            (
+                format!("{handler}    def parse_request(self):\n        return True\n\n"),
+                "parse_request",
+            ),
+            (
+                format!("{handler}    def end_headers(self):\n        BaseHTTPRequestHandler.end_headers(self)\n\n"),
+                "end_headers",
+            ),
+        ] {
+            f.edit_server(|s| s.replace(handler, &edit));
+            let reason = refusal(f.launch("test/plain", None)).await;
+            assert!(reason.contains("not supported") && reason.contains(hook), "{reason}");
+        }
+        f.edit_server(|s| {
+            format!("{s}\nclass Server(ThreadingHTTPServer):\n    def server_activate(self):\n        pass\n")
+        });
+        let reason = refusal(f.launch("test/plain", None)).await;
+        assert!(reason.contains("server_activate"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_with_the_app_and_never_shows_its_secret() {
+        let Some(f) = Fixture::new() else { return };
+        let (mut child, server) = serve(f.launch("test/plain", None)).await;
+        let args = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p"])
+            .arg(child.id().unwrap().to_string())
+            .output()
+            .unwrap();
+        let args = String::from_utf8_lossy(&args.stdout).into_owned();
+        assert!(args.contains("test/plain"), "{args}");
+        assert!(!args.contains(server.token()));
+        assert!(!format!("{server:?}").contains(server.token()));
+
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the server outlived the app")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_listener_is_never_taken_for_ours() {
+        let listener = tokio::net::TcpListener::bind((MLX_HOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            let body = r#"{"proof": "0000"}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let server = MlxEndpoint::new(port, "the-launch-secret".into());
+        assert!(!server.is_ours().await);
+        assert!(!seen.await.unwrap().contains("the-launch-secret"));
+    }
+
+    /// Runs against the installed mlx-lm when pointed at a hub with a small
+    /// model: FROGLIPS_TEST_MLX_HUB=<hub> FROGLIPS_TEST_MLX_MODEL=<org/name>.
+    #[tokio::test]
+    async fn the_installed_mlx_lm_serves_through_the_guard() {
+        let (Some(hub), Ok(model)) = (
+            std::env::var_os("FROGLIPS_TEST_MLX_HUB"),
+            std::env::var("FROGLIPS_TEST_MLX_MODEL"),
+        ) else {
+            return;
+        };
+        let hub = PathBuf::from(hub);
+        check_model(&hub, &model).unwrap();
+        let script = server_script().unwrap();
+        let python = python_for(&script).unwrap();
+        let help = server_help(&python, &script, &hub).await;
+        let flags = server_flags(&help, &LaunchOptions::default());
+        assert!(flags.contains(&"--prompt-cache-size".to_string()), "{help}");
+        let (_child, server) = serve(Launch {
+            python,
+            hub,
+            model: model.clone(),
+            draft: None,
+            flags,
+        })
+        .await;
+        let reply = loopback_client()
+            .post(format!("{}/v1/chat/completions", server.base_url()))
+            .bearer_auth(server.token())
+            .header("Origin", "tauri://localhost")
+            .json(&serde_json::json!({
+                "model": model,
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: serde_json::Value = reply.json().await.unwrap();
+        assert!(
+            body["choices"][0]["message"]["content"].is_string(),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn the_dev_origin_matches_the_dev_server() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["build"]["devUrl"], "http://localhost:1420");
+        assert!(app_origins().contains(&"tauri://localhost"));
+    }
+
+    #[test]
+    fn hmac_matches_published_vectors() {
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn models_are_checked_before_they_are_started() {
+        let hub = tempfile::tempdir().unwrap();
+        let hub = hub.path();
+        write_model(hub, "org/fine", r#"{"model_type": "llama"}"#, &[]);
+        write_model(hub, "org/none", r#"{"model_file": null}"#, &[]);
+        write_model(hub, "org/code", r#"{"model_file": "net.py"}"#, &[]);
+        write_model(hub, "org/broken", "{", &[]);
+        assert!(check_model(hub, "org/fine").is_ok());
+        assert!(check_model(hub, "org/none").is_ok());
+        let e = check_model(hub, "org/code").unwrap_err().to_string();
+        assert!(e.contains("its own Python code"), "{e}");
+        for missing in ["org/broken", "org/absent"] {
+            let e = check_model(hub, missing).unwrap_err().to_string();
+            assert!(e.contains("not fully downloaded"), "{e}");
+        }
+        for bad in ["../x", "--flag", "/abs/path", "plain"] {
+            assert!(check_model(hub, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn partial_downloads_are_recognised() {
+        let hub = tempfile::tempdir().unwrap();
+        let hub = hub.path();
+        let index = r#"{"weight_map": {"a": "model-00001-of-00002.safetensors",
+                                       "b": "model-00002-of-00002.safetensors"}}"#;
+        let one = ("model-00001-of-00002.safetensors", "");
+        let two = ("model-00002-of-00002.safetensors", "");
+        let tok = ("tokenizer.json", "{}");
+        let idx = ("model.safetensors.index.json", index);
+        let cases: [(&[(&str, &str)], bool); 8] = [
+            (&[tok, ("model.safetensors", "")], true),
+            (&[tok, idx, one, two], true),
+            (&[tok, one, two], true),
+            // A leftover index next to a single merged file is fine.
+            (&[tok, idx, ("model.safetensors", "")], true),
+            (&[tok, idx, one], false),
+            (&[tok, one], false),
+            (&[tok], false),
+            (&[("model.safetensors", "")], false),
+        ];
+        for (i, (files, complete)) in cases.iter().enumerate() {
+            let repo = format!("org/m{i}");
+            write_model(hub, &repo, "{}", files);
+            assert_eq!(looks_complete(hub, &repo), *complete, "case {i}");
+        }
+        assert!(!looks_complete(hub, "org/absent"));
+    }
+
+    #[test]
+    fn interpreter_is_read_from_every_script_form() {
+        let of = |head: &str| interpreter_in(head).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            of("#!/Users/me/.venvs/mlx/bin/python\nimport sys\n").as_deref(),
+            Some("/Users/me/.venvs/mlx/bin/python")
+        );
+        assert_eq!(
+            of("#!/usr/bin/python3 -sE\n").as_deref(),
+            Some("/usr/bin/python3")
+        );
+        assert_eq!(
+            of("#!/usr/bin/env -S python3 -E\n").as_deref(),
+            Some("python3")
+        );
+        assert_eq!(
+            of("#!/bin/sh\n'''exec' \"/My Disk/venv/bin/python3\" \"$0\" \"$@\"\n' '''\n")
+                .as_deref(),
+            Some("/My Disk/venv/bin/python3")
+        );
+        assert_eq!(
+            of("#!/bin/sh\n'''exec' /long/venv/bin/python3 \"$0\" \"$@\"\n' '''\n").as_deref(),
+            Some("/long/venv/bin/python3")
+        );
+        assert_eq!(of("import sys\n"), None);
+    }
+
+    #[test]
+    fn only_flags_the_server_knows_are_passed() {
+        let options = LaunchOptions {
+            draft_model: Some("org/small".into()),
+            max_tokens: Some(4096),
+        };
+        assert!(server_flags("", &options).is_empty());
+        let flags = server_flags("--draft-model X --max-tokens N", &options);
+        assert_eq!(
+            flags,
+            ["--draft-model", "org/small", "--max-tokens", "4096"]
+        );
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_cut_and_the_next_line_survives() {
+        let mut input = vec![b'x'; LINE_CAP + 10_000];
+        input.extend_from_slice(b"\nnext\nlast");
+        let mut lines = Vec::new();
+        for_each_line(input.as_slice(), |l| {
+            lines.push(l);
+            true
+        })
+        .await;
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("[line truncated]"));
+        assert!(lines[0].len() < LINE_CAP + 100);
+        assert_eq!(lines[1..], ["next", "last"]);
+    }
+}

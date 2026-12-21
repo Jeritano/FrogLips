@@ -82,7 +82,7 @@ export interface LlmpmServeStatus {
   serving: boolean;
   repo: string | null;
   port: number | null;
-  /** `http://localhost:<port>/v1` when serving — register as a custom backend. */
+  /** `http://127.0.0.1:<port>` when serving — register as a custom backend. */
   base_url: string | null;
 }
 
