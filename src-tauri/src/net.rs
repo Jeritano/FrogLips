@@ -5,8 +5,8 @@
 //! [`SharedClient`], [`pinned_client`]), raw connections come from
 //! [`connect_tcp`], and programs that cannot check their own connections go
 //! through a [`Relay`]. One `web_proxy` setting then routes web tools, the
-//! browser tool, cloud model APIs and custom backends, model catalogs and the
-//! updater through a proxy, typically Tor's SOCKS port
+//! browser tool, cloud model APIs and custom backends, model catalogs, the chat
+//! connectors and the updater through a proxy, typically Tor's SOCKS port
 //! (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
 //! [`loopback_client_builder`]. A test at the bottom of this file fails if
 //! code elsewhere opens connections of its own, except the files it lists.
@@ -62,7 +62,6 @@ pub use relay::*;
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.
 pub const NOT_PROXIED: &[&str] = &[
-    "chat connectors (Telegram, Discord, Slack, Matrix, Mattermost, email)",
     "commands the agent runs in a shell or as code",
     "model downloads and cloud models through an Ollama service Froglips did not start, \
      such as the Ollama app",
@@ -715,7 +714,11 @@ mod tests {
             ".to_socket_addrs()",
             "MCP address checks, only when no proxy looks names up",
         ),
-        ("src/messaging/", "", NOT_PROXIED[0]),
+        (
+            "src/messaging/email.rs",
+            "async_imap::Client::new(tls)",
+            "an IMAP session over a stream from connect_tcp",
+        ),
     ];
 
     /// The lines of `text` that are not inside a `#[cfg(test)] mod … { … }`

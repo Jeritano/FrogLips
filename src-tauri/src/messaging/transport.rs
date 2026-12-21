@@ -5,19 +5,19 @@
 //! * HTTP clients come from `crate::net::client_builder()`, so the app's proxy
 //!   setting applies to every REST call.
 //! * Raw sockets (WebSocket, IMAP, SMTP) are dialed through [`dial`], which
-//!   tunnels through the configured proxy (SOCKS5 or HTTP CONNECT) or refuses
-//!   to connect. Loopback destinations are always dialed directly.
+//!   uses `crate::net::connect_tcp`: through the configured proxy, or not at
+//!   all, never directly around it. Loopback destinations are always direct.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+pub use crate::net::{is_loopback_host, Reach};
 
 /// WebSocket stream type returned by [`ws_connect`].
 pub type WsStream =
@@ -78,271 +78,62 @@ pub fn http_client_with(
     Ok(c)
 }
 
-/// True for destinations that never go through the proxy (the local machine).
-pub fn is_loopback_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    h == "localhost"
-        || h.ends_with(".localhost")
-        || h.parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+/// Largest JSON body a connector reads (a Matrix sync can be large).
+pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Response readers that stop at a byte limit, so a hostile or broken server
+/// cannot make a connector buffer an unbounded body.
+pub trait CappedBody {
+    /// Parse a JSON body of at most [`MAX_JSON_BYTES`]. Errors name `what`
+    /// and never carry the request URL.
+    fn json_capped<T: serde::de::DeserializeOwned>(
+        self,
+        what: &'static str,
+    ) -> impl std::future::Future<Output = Result<T, String>> + Send;
+    /// The start of an error body, for status messages. Never fails.
+    fn error_text(self) -> impl std::future::Future<Output = String> + Send;
 }
 
-fn bare_host(host: &str) -> &str {
-    host.trim_start_matches('[').trim_end_matches(']')
+impl CappedBody for reqwest::Response {
+    async fn json_capped<T: serde::de::DeserializeOwned>(
+        self,
+        what: &'static str,
+    ) -> Result<T, String> {
+        crate::net::read_json_capped(self, MAX_JSON_BYTES)
+            .await
+            .map_err(|e| super::scrub(&format!("{what}: {e:#}"), &[]))
+    }
+
+    async fn error_text(self) -> String {
+        crate::net::read_text_capped(self, crate::net::ERROR_BODY_BYTES).await
+    }
 }
 
 fn check_host(host: &str) -> Result<(), String> {
-    let h = bare_host(host);
+    let h = host.trim_start_matches('[').trim_end_matches(']');
     if h.is_empty() || h.len() > 255 || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("invalid host name".into());
     }
     Ok(())
 }
 
-async fn direct(host: &str, port: u16) -> Result<TcpStream, String> {
-    let tcp = TcpStream::connect((bare_host(host), port))
+/// Open a TCP connection to `host:port` within `reach`. With a proxy
+/// configured the connection is tunnelled through it, or this fails; it never
+/// falls back to a direct connection. Loopback hosts are dialed directly.
+pub async fn dial(host: &str, port: u16, reach: Reach) -> Result<TcpStream, String> {
+    check_host(host)?;
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, crate::net::connect_tcp(host, port, reach))
         .await
+        .map_err(|_| format!("connect {host}:{port} timed out"))?
         .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
 
-/// Open a TCP connection to `host:port`. With a proxy configured the
-/// connection is tunnelled through it, or this fails; it never falls back to
-/// a direct connection. Loopback hosts are dialed directly.
-pub async fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
-    check_host(host)?;
-    let fut = async {
-        if is_loopback_host(host) {
-            return direct(host, port).await;
-        }
-        match crate::net::proxy_url() {
-            None => direct(host, port).await,
-            Some(proxy) => via_proxy(&proxy, host, port).await,
-        }
-    };
-    tokio::time::timeout(DIAL_TIMEOUT, fut)
-        .await
-        .map_err(|_| format!("connect {host}:{port} timed out"))?
-}
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
-            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-async fn via_proxy(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
-    let refuse = |why: &str| {
-        format!("{why}; the connection was not made directly because a proxy is set in Privacy settings")
-    };
-    let u = url::Url::parse(proxy).map_err(|_| refuse("the proxy URL is invalid"))?;
-    let phost = u
-        .host_str()
-        .ok_or_else(|| refuse("the proxy URL has no host"))?
-        .to_string();
-    let pport = u
-        .port()
-        .ok_or_else(|| refuse("the proxy URL has no port"))?;
-    let creds = if u.username().is_empty() {
-        None
-    } else {
-        Some((
-            pct_decode(u.username()),
-            pct_decode(u.password().unwrap_or("")),
-        ))
-    };
-    match u.scheme() {
-        "socks5" | "socks5h" | "http" => {}
-        other => {
-            return Err(refuse(&format!(
-                "chat channels can't tunnel through a {other}:// proxy (use socks5h:// or http://)"
-            )))
-        }
-    }
-    let mut s = direct(&phost, pport)
-        .await
-        .map_err(|e| refuse(&format!("proxy unreachable ({e})")))?;
-    match u.scheme() {
-        "http" => http_connect(&mut s, host, port, creds.as_ref()).await?,
-        _ => socks5_connect(&mut s, host, port, creds.as_ref()).await?,
-    }
-    Ok(s)
-}
-
-fn io_err(e: std::io::Error) -> String {
-    format!("proxy connection failed: {e}")
-}
-
-/// RFC 1928 CONNECT (with RFC 1929 username/password when configured). The
-/// destination name is sent to the proxy unresolved, so DNS happens there.
-pub async fn socks5_connect<S>(
-    s: &mut S,
-    host: &str,
-    port: u16,
-    creds: Option<&(String, String)>,
-) -> Result<(), String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let methods: &[u8] = if creds.is_some() {
-        &[0x00, 0x02]
-    } else {
-        &[0x00]
-    };
-    let mut hello = vec![0x05, methods.len() as u8];
-    hello.extend_from_slice(methods);
-    s.write_all(&hello).await.map_err(io_err)?;
-    let mut rep = [0u8; 2];
-    s.read_exact(&mut rep).await.map_err(io_err)?;
-    if rep[0] != 0x05 {
-        return Err("the proxy is not a SOCKS5 proxy".into());
-    }
-    match rep[1] {
-        0x00 => {}
-        0x02 => {
-            let (user, pass) = creds.ok_or("the SOCKS5 proxy asked for a password")?;
-            if user.len() > 255 || pass.len() > 255 {
-                return Err("proxy username or password is too long".into());
-            }
-            let mut auth = vec![0x01, user.len() as u8];
-            auth.extend_from_slice(user.as_bytes());
-            auth.push(pass.len() as u8);
-            auth.extend_from_slice(pass.as_bytes());
-            s.write_all(&auth).await.map_err(io_err)?;
-            let mut ar = [0u8; 2];
-            s.read_exact(&mut ar).await.map_err(io_err)?;
-            if ar[1] != 0x00 {
-                return Err("the SOCKS5 proxy rejected the username/password".into());
-            }
-        }
-        _ => return Err("the SOCKS5 proxy accepted none of the offered login methods".into()),
-    }
-    let h = bare_host(host);
-    let mut req = vec![0x05, 0x01, 0x00];
-    match h.parse::<IpAddr>() {
-        Ok(IpAddr::V4(a)) => {
-            req.push(0x01);
-            req.extend_from_slice(&a.octets());
-        }
-        Ok(IpAddr::V6(a)) => {
-            req.push(0x04);
-            req.extend_from_slice(&a.octets());
-        }
-        Err(_) => {
-            if h.is_empty() || h.len() > 255 {
-                return Err("invalid host name".into());
-            }
-            req.push(0x03);
-            req.push(h.len() as u8);
-            req.extend_from_slice(h.as_bytes());
-        }
-    }
-    req.extend_from_slice(&port.to_be_bytes());
-    s.write_all(&req).await.map_err(io_err)?;
-    let mut head = [0u8; 4];
-    s.read_exact(&mut head).await.map_err(io_err)?;
-    if head[0] != 0x05 {
-        return Err("the proxy sent an invalid SOCKS5 reply".into());
-    }
-    if head[1] != 0x00 {
-        let why = match head[1] {
-            0x01 => "general failure",
-            0x02 => "not allowed by the proxy's rules",
-            0x03 => "network unreachable",
-            0x04 => "host unreachable",
-            0x05 => "connection refused",
-            0x06 => "TTL expired",
-            0x07 => "command not supported",
-            0x08 => "address type not supported",
-            _ => "unknown error",
-        };
-        return Err(format!("the proxy could not reach {h}:{port} ({why})"));
-    }
-    let skip = match head[3] {
-        0x01 => 4,
-        0x04 => 16,
-        0x03 => {
-            let mut l = [0u8; 1];
-            s.read_exact(&mut l).await.map_err(io_err)?;
-            l[0] as usize
-        }
-        _ => return Err("the proxy sent an invalid SOCKS5 reply".into()),
-    };
-    let mut rest = vec![0u8; skip + 2];
-    s.read_exact(&mut rest).await.map_err(io_err)?;
-    Ok(())
-}
-
-/// HTTP CONNECT tunnel. Reads the proxy's reply head one byte at a time so no
-/// tunnelled bytes are consumed.
-pub async fn http_connect<S>(
-    s: &mut S,
-    host: &str,
-    port: u16,
-    creds: Option<&(String, String)>,
-) -> Result<(), String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    use base64::Engine;
-    let h = bare_host(host);
-    let authority = if h.contains(':') {
-        format!("[{h}]:{port}")
-    } else {
-        format!("{h}:{port}")
-    };
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let Some((u, p)) = creds {
-        let b = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        req.push_str(&format!("Proxy-Authorization: Basic {b}\r\n"));
-    }
-    req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.map_err(io_err)?;
-    let mut head = Vec::with_capacity(256);
-    let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 8192 {
-            return Err("the proxy sent an oversized reply".into());
-        }
-        s.read_exact(&mut b).await.map_err(io_err)?;
-        head.push(b[0]);
-    }
-    let text = String::from_utf8_lossy(&head);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("");
-    if status != "200" {
-        return Err(format!(
-            "the proxy refused the tunnel to {h}:{port} (status {status})"
-        ));
-    }
-    Ok(())
-}
-
 /// Connect a WebSocket (`wss://`, or `ws://` to loopback only) through
-/// [`dial`] with the shared TLS configuration.
-pub async fn ws_connect(url: &str) -> Result<WsStream, String> {
+/// [`dial`] with the shared TLS configuration. `reach` is [`Reach::Public`]
+/// for URLs a platform handed out, [`Reach::Lan`] for a server the user set up.
+pub async fn ws_connect(url: &str, reach: Reach) -> Result<WsStream, String> {
     let parsed = url::Url::parse(url).map_err(|_| "invalid websocket url".to_string())?;
     let tls = match parsed.scheme() {
         "wss" => true,
@@ -357,7 +148,7 @@ pub async fn ws_connect(url: &str) -> Result<WsStream, String> {
         return Err("refusing an unencrypted websocket to a remote host".into());
     }
     let port = parsed.port().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = dial(&host, port).await?;
+    let tcp = dial(&host, port, reach).await?;
     let connector = tokio_tungstenite::Connector::Rustls(tls_config());
     let (ws, _resp) = tokio::time::timeout(
         Duration::from_secs(20),
@@ -372,6 +163,7 @@ pub async fn ws_connect(url: &str) -> Result<WsStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
@@ -391,103 +183,81 @@ mod tests {
         assert!(Arc::strong_count(&cfg) >= 1);
     }
 
-    #[test]
-    fn pct_decode_handles_escapes() {
-        assert_eq!(pct_decode("a%40b"), "a@b");
-        assert_eq!(pct_decode("plain"), "plain");
-        assert_eq!(pct_decode("bad%zz"), "bad%zz");
-        assert_eq!(pct_decode("tail%4"), "tail%4");
-    }
-
-    /// Minimal SOCKS5 server: no-auth, CONNECT by domain, then echo.
-    async fn fake_socks5(l: TcpListener) -> (String, u16) {
-        let (mut c, _) = l.accept().await.unwrap();
-        let mut g = [0u8; 3];
-        c.read_exact(&mut g).await.unwrap();
-        assert_eq!(g, [5, 1, 0]);
-        c.write_all(&[5, 0]).await.unwrap();
-        let mut h = [0u8; 4];
-        c.read_exact(&mut h).await.unwrap();
-        assert_eq!(h[..2], [5, 1]);
-        assert_eq!(h[3], 3, "destination must be sent as a name (remote DNS)");
-        let mut l1 = [0u8; 1];
-        c.read_exact(&mut l1).await.unwrap();
-        let mut name = vec![0u8; l1[0] as usize];
-        c.read_exact(&mut name).await.unwrap();
-        let mut p = [0u8; 2];
-        c.read_exact(&mut p).await.unwrap();
-        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-        let mut buf = [0u8; 4];
-        c.read_exact(&mut buf).await.unwrap();
-        c.write_all(&buf).await.unwrap();
-        (String::from_utf8(name).unwrap(), u16::from_be_bytes(p))
-    }
-
     #[tokio::test]
-    async fn socks5_handshake_sends_name_and_tunnels() {
+    async fn dial_reaches_loopback_directly_even_with_a_proxy() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        let server = tokio::spawn(fake_socks5(l));
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        socks5_connect(&mut s, "imap.example.com", 993, None)
-            .await
-            .unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 4];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&b).await.unwrap();
+        });
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:1".into()));
+        let mut s = dial("127.0.0.1", port, Reach::Lan).await.unwrap();
+        crate::net::set_proxy(None);
         s.write_all(b"ping").await.unwrap();
         let mut back = [0u8; 4];
         s.read_exact(&mut back).await.unwrap();
         assert_eq!(&back, b"ping");
-        let (name, port) = server.await.unwrap();
-        assert_eq!(name, "imap.example.com");
-        assert_eq!(port, 993);
     }
 
     #[tokio::test]
-    async fn socks5_reports_refusal() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut c, _) = l.accept().await.unwrap();
-            let mut g = [0u8; 3];
-            c.read_exact(&mut g).await.unwrap();
-            c.write_all(&[5, 0]).await.unwrap();
-            let mut buf = [0u8; 64];
-            let _ = c.read(&mut buf).await;
-            c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-        });
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        let e = socks5_connect(&mut s, "example.com", 443, None)
+    async fn dial_goes_through_the_proxy_and_never_around_it() {
+        let (proxy, asked) = crate::net::test_support::fake_socks().await;
+        crate::net::set_proxy(Some(proxy));
+        // The fake proxy refuses every tunnel: the dial must fail, not connect
+        // directly, and the name must have been sent to the proxy unresolved.
+        let e = dial("imap.example.com", 993, Reach::Lan).await.unwrap_err();
+        crate::net::set_proxy(None);
+        assert!(e.contains("imap.example.com:993"), "{e}");
+        assert_eq!(asked.lock().unwrap().as_slice(), ["imap.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn platform_urls_may_not_reach_the_local_network() {
+        let e = dial("10.0.0.5", 443, Reach::Public).await.unwrap_err();
+        assert!(e.contains("private"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn bodies_are_read_within_a_cap() {
+        use crate::net::test_support::{response, FakeServer};
+        let big = vec![b' '; MAX_JSON_BYTES + 1];
+        let server = FakeServer::start(move |req| {
+            if req.starts_with("GET /big") {
+                response("200 OK", &big)
+            } else {
+                response("200 OK", br#"{"ok":true}"#)
+            }
+        })
+        .await;
+        let c = http_client(10).unwrap();
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let small = c.get(format!("{base}/ok")).send().await.unwrap();
+        let v: serde_json::Value = small.json_capped("ok").await.unwrap();
+        assert_eq!(v["ok"], true);
+        let resp = c
+            .get(format!("{base}/big/bot123456:AAEsecretTokenValue"))
+            .send()
+            .await
+            .unwrap();
+        let e = resp
+            .json_capped::<serde_json::Value>("big")
             .await
             .unwrap_err();
-        assert!(e.contains("refused"), "{e}");
-    }
-
-    #[tokio::test]
-    async fn http_connect_accepts_200_and_rejects_others() {
-        for (status, ok) in [("200 Connection established", true), ("407 Auth", false)] {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            let reply = format!("HTTP/1.1 {status}\r\n\r\n");
-            tokio::spawn(async move {
-                let (mut c, _) = l.accept().await.unwrap();
-                let mut got = Vec::new();
-                let mut b = [0u8; 1];
-                while !got.ends_with(b"\r\n\r\n") {
-                    c.read_exact(&mut b).await.unwrap();
-                    got.push(b[0]);
-                }
-                assert!(String::from_utf8_lossy(&got).starts_with("CONNECT smtp.example.com:465 "));
-                c.write_all(reply.as_bytes()).await.unwrap();
-            });
-            let mut s = TcpStream::connect(addr).await.unwrap();
-            let r = http_connect(&mut s, "smtp.example.com", 465, None).await;
-            assert_eq!(r.is_ok(), ok, "{r:?}");
-        }
+        assert!(e.starts_with("big:"), "{e}");
+        assert!(!e.contains("AAEsecretTokenValue"), "{e}");
     }
 
     #[tokio::test]
     async fn ws_connect_refuses_plain_remote() {
-        let e = ws_connect("ws://example.com/socket").await.unwrap_err();
+        let e = ws_connect("ws://example.com/socket", Reach::Public)
+            .await
+            .unwrap_err();
         assert!(e.contains("unencrypted"), "{e}");
-        assert!(ws_connect("https://example.com").await.is_err());
+        assert!(ws_connect("https://example.com", Reach::Public)
+            .await
+            .is_err());
     }
 }

@@ -4,6 +4,7 @@
 //!   • app_token  (xapp-...) opens the Socket Mode connection.
 //!   • bot_token  (xoxb-...) calls the Web API (auth.test / chat.postMessage).
 
+use super::transport::CappedBody;
 use super::{accept, chunk, emit, net_err, room_allowed, set_error, GwCtx};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -45,9 +46,8 @@ async fn auth_test(token: &str) -> Result<(String, String), String> {
         .send()
         .await
         .map_err(|e| net_err("auth.test failed", e))?
-        .json()
-        .await
-        .map_err(|e| net_err("auth.test decode", e))?;
+        .json_capped("auth.test decode")
+        .await?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
         Ok((
             v.get("user_id")
@@ -81,9 +81,8 @@ async fn open_connection(client: &reqwest::Client, app_token: &str) -> Result<St
         .send()
         .await
         .map_err(|e| net_err("apps.connections.open failed", e))?
-        .json()
-        .await
-        .map_err(|e| net_err("apps.connections.open decode", e))?;
+        .json_capped("apps.connections.open decode")
+        .await?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
         v.get("url")
             .and_then(|s| s.as_str())
@@ -141,7 +140,7 @@ pub async fn run(ctx: GwCtx) {
         };
 
         // 2) Connect the WebSocket.
-        let ws = match super::transport::ws_connect(&url).await {
+        let ws = match super::transport::ws_connect(&url, super::transport::Reach::Public).await {
             Ok(ws) => ws,
             Err(e) => {
                 set_error("slack", Some(e));
@@ -306,9 +305,8 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
             .send()
             .await
             .map_err(|e| net_err("chat.postMessage failed", e))?
-            .json()
-            .await
-            .map_err(|e| net_err("chat.postMessage decode", e))?;
+            .json_capped("chat.postMessage decode")
+            .await?;
         if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
             return Err(v
                 .get("error")

@@ -393,8 +393,8 @@ export function PrivacyPanel({
           <p className="privacy-muted">
             Send the app's requests to the internet through a proxy — typically
             Tor: web tools and the browser tool, cloud model APIs and custom
-            backends, the Hugging Face, ModelScope and Ollama catalogs, and the
-            updater. Use{" "}
+            backends, the Hugging Face, ModelScope and Ollama catalogs, the chat
+            connectors, and the updater. Use{" "}
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
             proxy look up site names, so this Mac never does. With plain{" "}
             <code>socks5://</code> names are looked up here. Loopback is never

@@ -3,6 +3,7 @@
 //! The bot token is part of every request URL, so every error goes through
 //! `net_err` (URL dropped) and the status scrubber before it is shown.
 
+use super::transport::CappedBody;
 use super::{accept, chunk, emit, mentions_handle, net_err, room_allowed, set_error, GwCtx};
 use serde_json::Value;
 
@@ -23,9 +24,8 @@ async fn get_me(token: &str) -> Result<Me, String> {
         .send()
         .await
         .map_err(|e| net_err("getMe failed", e))?
-        .json()
-        .await
-        .map_err(|e| net_err("getMe decode failed", e))?;
+        .json_capped("getMe decode failed")
+        .await?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
         Ok(Me {
             username: v
@@ -116,10 +116,10 @@ pub async fn run(ctx: GwCtx) {
             "https://api.telegram.org/bot{token}/getUpdates?timeout=25&offset={offset}&allowed_updates=%5B%22message%22%5D"
         );
         let v: Value = match client.get(&url).send().await {
-            Ok(r) => match r.json().await {
+            Ok(r) => match r.json_capped::<Value>("decode error").await {
                 Ok(v) => v,
                 Err(e) => {
-                    set_error("telegram", Some(net_err("decode error", e)));
+                    set_error("telegram", Some(e));
                     backoff.sleep().await;
                     continue;
                 }
@@ -195,13 +195,7 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
             .map_err(|e| net_err("sendMessage failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            let body: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
+            let body: String = resp.error_text().await.chars().take(300).collect();
             return Err(format!("sendMessage {code}: {body}"));
         }
     }

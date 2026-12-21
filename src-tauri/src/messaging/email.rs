@@ -126,7 +126,7 @@ async fn imap_login(
     username: &str,
     password: &str,
 ) -> Result<ImapSession, String> {
-    let tcp = super::transport::dial(host, port).await?;
+    let tcp = super::transport::dial(host, port, super::transport::Reach::Lan).await?;
     let tls = tls_handshake(host, tcp).await?;
     let mut client = async_imap::Client::new(tls);
     // Consume the server greeting.
@@ -925,7 +925,7 @@ async fn smtp_deliver(
     email: &Message,
 ) -> Result<(), String> {
     let hello = ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST);
-    let tcp = super::transport::dial(host, port).await?;
+    let tcp = super::transport::dial(host, port, super::transport::Reach::Lan).await?;
     let mut conn = if port == 465 {
         let tls = tls_handshake(host, tcp).await?;
         AsyncSmtpConnection::connect_with_transport(Box::new(SmtpTls(tls)), &hello)

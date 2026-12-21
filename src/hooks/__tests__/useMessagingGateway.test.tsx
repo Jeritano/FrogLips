@@ -10,8 +10,13 @@ vi.mock("../../contexts/SettingsContext", () => ({
 }));
 
 const messagingSend = vi.fn(async (..._a: unknown[]) => undefined);
+let workspace: { workspace_root: string | null; unavailable: string | null } = {
+  workspace_root: "/ws",
+  unavailable: null,
+};
 vi.mock("../../lib/tauri-api", () => ({
   api: {
+    agentWorkspaceStatus: vi.fn(async () => workspace),
     messagingHasToken: vi.fn(async () => true),
     messagingStart: vi.fn(async () => undefined),
     messagingStop: vi.fn(async () => undefined),
@@ -30,7 +35,15 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-type RunOpts = { signal: AbortSignal; disabledTools?: string[]; egressPolicy?: { mode: string } };
+type RunOpts = {
+  signal: AbortSignal;
+  disabledTools?: string[];
+  mcpServerConfigs?: unknown[];
+  egressPolicy?: { mode: string };
+  workspaceRoot?: string | null;
+  workspacePinned?: boolean;
+  injectSkills?: boolean;
+};
 const runAgentLoop = vi.fn<(o: RunOpts) => Promise<string | null>>();
 vi.mock("../../lib/agent-loop", () => ({
   runAgentLoop: (o: RunOpts) => runAgentLoop(o),
@@ -79,7 +92,9 @@ beforeEach(() => {
   settings = {
     messaging: { telegram: { enabled: true, allowed_user_ids: ["111"] } },
     disabled_tools: ["git_diff"],
+    mcp_servers: [{ name: "srv", command: "x", enabled: false }] as AppSettings["mcp_servers"],
   };
+  workspace = { workspace_root: "/ws", unavailable: null };
   messagingSend.mockClear();
   runAgentLoop.mockReset();
 });
@@ -100,7 +115,22 @@ describe("useMessagingGateway", () => {
     const opts = runAgentLoop.mock.calls[0][0];
     expect(opts.disabledTools).toEqual(["git_diff"]);
     expect(opts.egressPolicy).toEqual({ mode: "deny" });
+    expect(opts.mcpServerConfigs).toEqual(settings.mcp_servers);
+    expect(opts.workspaceRoot).toBe("/ws");
+    expect(opts.workspacePinned).toBe(true);
+    expect(opts.injectSkills).toBeFalsy();
     expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", "the answer");
+  });
+
+  it("does not run while the workspace folder is unavailable", async () => {
+    workspace = { workspace_root: null, unavailable: "/gone" };
+    runAgentLoop.mockResolvedValue("the answer");
+    await mount();
+    await deliver("111");
+    await flush();
+    expect(runAgentLoop).not.toHaveBeenCalled();
+    expect(messagingSend).toHaveBeenCalledTimes(1);
+    expect(messagingSend.mock.calls[0].slice(0, 3)).toEqual(["telegram", "chat-1", "111"]);
   });
 
   it("stays silent when the run produces no text", async () => {

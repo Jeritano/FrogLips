@@ -11,6 +11,7 @@
 //! unique transaction id.
 //! validate(): `/account/whoami` -> the bot's user_id.
 
+use super::transport::CappedBody;
 use super::{accept, chunk, emit, net_err, now_unix, room_allowed, set_error, GwCtx};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +59,10 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
         .map_err(|e| net_err("whoami failed", e))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        let v: Value = resp
+            .json_capped::<Value>("error body")
+            .await
+            .unwrap_or(Value::Null);
         let msg = v
             .get("error")
             .and_then(|s| s.as_str())
@@ -66,7 +70,7 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
             .unwrap_or_else(|| format!("whoami {code}"));
         return Err(msg);
     }
-    let v: Value = resp.json().await.map_err(|e| net_err("whoami decode", e))?;
+    let v: Value = resp.json_capped("whoami decode").await?;
     v.get("user_id")
         .and_then(|s| s.as_str())
         .map(String::from)
@@ -198,21 +202,15 @@ pub async fn run(ctx: GwCtx) {
         };
         if !resp.status().is_success() {
             let code = resp.status();
-            let body: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
+            let body: String = resp.error_text().await.chars().take(300).collect();
             set_error("matrix", Some(format!("sync {code}: {body}")));
             backoff.sleep().await;
             continue;
         }
-        let v: Value = match resp.json().await {
+        let v: Value = match resp.json_capped::<Value>("decode error").await {
             Ok(v) => v,
             Err(e) => {
-                set_error("matrix", Some(net_err("decode error", e)));
+                set_error("matrix", Some(e));
                 backoff.sleep().await;
                 continue;
             }
@@ -307,13 +305,7 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
             .map_err(|e| net_err("send failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            let body: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
+            let body: String = resp.error_text().await.chars().take(300).collect();
             return Err(format!("send {code}: {body}"));
         }
     }

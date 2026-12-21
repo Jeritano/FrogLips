@@ -1,5 +1,6 @@
 //! Discord connector — Gateway WebSocket (gateway intents) + REST send.
 
+use super::transport::CappedBody;
 use super::{
     accept, chunk, emit, groups_allowed, net_err, room_allowed, set_error, set_username, GwCtx,
 };
@@ -48,19 +49,10 @@ async fn fetch_me(token: &str) -> Result<(String, String), String> {
         .map_err(|e| net_err("users/@me failed", e))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let body: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect();
+        let body: String = resp.error_text().await.chars().take(300).collect();
         return Err(format!("users/@me {code}: {body}"));
     }
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| net_err("users/@me decode", e))?;
+    let v: Value = resp.json_capped("users/@me decode").await?;
     let id = v
         .get("id")
         .and_then(|s| s.as_str())
@@ -175,16 +167,15 @@ async fn run_once(ctx: &GwCtx, bot_id: &str) -> Result<(), String> {
         .send()
         .await
         .map_err(|e| net_err("gateway lookup failed", e))?
-        .json()
-        .await
-        .map_err(|e| net_err("gateway lookup decode", e))?;
+        .json_capped("gateway lookup decode")
+        .await?;
     let base = gw
         .get("url")
         .and_then(|s| s.as_str())
         .ok_or_else(|| "gateway url missing".to_string())?;
     let url = format!("{base}/?v=10&encoding=json");
 
-    let ws_stream = super::transport::ws_connect(&url).await?;
+    let ws_stream = super::transport::ws_connect(&url, super::transport::Reach::Public).await?;
     let (write, mut read) = ws_stream.split();
     let writer = Arc::new(AsyncMutex::new(write));
 
@@ -384,13 +375,7 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
             .map_err(|e| net_err("send failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            let body: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
+            let body: String = resp.error_text().await.chars().take(300).collect();
             return Err(format!("send {code}: {body}"));
         }
     }

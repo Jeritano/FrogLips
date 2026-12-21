@@ -23,7 +23,6 @@ const MAX_PROXY_REPLY: usize = 8 * 1024;
 
 /// A TCP connection to `host:port` within `reach`: to the checked address, or
 /// through the proxy while one is set. Loopback is always direct.
-#[allow(dead_code)] // For raw-socket features (chat connectors) moving onto this module.
 pub async fn connect_tcp(host: &str, port: u16, reach: Reach) -> Result<TcpStream, String> {
     let route = route_to(host, port, reach)
         .await

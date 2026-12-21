@@ -5,6 +5,7 @@
 //! webhook, bot, plugin or system post are skipped. Replies go back via REST
 //! `POST /api/v4/posts`.
 
+use super::transport::CappedBody;
 use super::{
     accept, chunk, emit, mentions_handle, net_err, room_allowed, set_error, set_username, GwCtx,
 };
@@ -55,16 +56,10 @@ async fn fetch_me(base: &str, token: &str) -> Result<Value, String> {
         .map_err(|e| net_err("users/me failed", e))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let body: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect();
+        let body: String = resp.error_text().await.chars().take(300).collect();
         return Err(format!("users/me {code}: {body}"));
     }
-    resp.json().await.map_err(|e| net_err("users/me decode", e))
+    resp.json_capped("users/me decode").await
 }
 
 pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
@@ -201,14 +196,15 @@ pub async fn run(ctx: GwCtx) {
             }
         }
 
-        let mut stream = match super::transport::ws_connect(&ws_url).await {
-            Ok(s) => s,
-            Err(e) => {
-                set_error("mattermost", Some(format!("connect failed: {e}")));
-                backoff.sleep().await;
-                continue;
-            }
-        };
+        let mut stream =
+            match super::transport::ws_connect(&ws_url, super::transport::Reach::Lan).await {
+                Ok(s) => s,
+                Err(e) => {
+                    set_error("mattermost", Some(format!("connect failed: {e}")));
+                    backoff.sleep().await;
+                    continue;
+                }
+            };
 
         // Authentication challenge.
         let auth = serde_json::json!({
@@ -299,13 +295,7 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
             .map_err(|e| net_err("create post failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            let body: String = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect();
+            let body: String = resp.error_text().await.chars().take(300).collect();
             return Err(format!("create post {code}: {body}"));
         }
     }
