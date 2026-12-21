@@ -409,7 +409,8 @@ fn hf_repo_dir(hub: &Path, repo_id: &str) -> PathBuf {
 /// `refs/main` names. None when the repo is not cached.
 pub(crate) fn hf_snapshot_dir(hub: &Path, repo_id: &str) -> Option<PathBuf> {
     let repo = hf_repo_dir(hub, repo_id);
-    let rev = std::fs::read_to_string(repo.join("refs/main")).ok()?;
+    let rev = crate::util::read_capped(&repo.join("refs/main"), 1024).ok()?;
+    let rev = String::from_utf8(rev).ok()?;
     let rev = rev.trim();
     if rev.is_empty() || !rev.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
@@ -449,7 +450,8 @@ fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::V
     let hub = hf_hub_dir();
     let snapshot = hf_snapshot_dir(&hub, repo_id).or_else(|| newest_snapshot(&hub, repo_id))?;
     let config_path = snapshot.join("config.json");
-    let bytes = std::fs::read(&config_path).ok()?;
+    // Read within the cap the start checks use; a larger file gives no metadata.
+    let bytes = crate::util::read_capped(&config_path, crate::util::MODEL_JSON_CAP).ok()?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(serde_json::Value::Object(map)) => Some(map),
         _ => None,

@@ -85,9 +85,48 @@ pub fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
+/// Largest JSON settings file of a model (config, weight index) that is read.
+pub const MODEL_JSON_CAP: u64 = 64 * 1024 * 1024;
+
+/// Read a whole file of at most `cap` bytes. A larger file is an error of
+/// kind `FileTooLarge`, also when it grows while it is read.
+pub fn read_capped(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("{} is larger than {cap} bytes", path.display()),
+        )
+    };
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > cap {
+        return Err(too_large());
+    }
+    let mut out = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > cap {
+        return Err(too_large());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_capped_refuses_files_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.json");
+        std::fs::write(&p, b"{\"a\":1}").unwrap();
+        assert_eq!(read_capped(&p, 7).unwrap(), b"{\"a\":1}");
+        let e = read_capped(&p, 6).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(
+            read_capped(&dir.path().join("none"), 6).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn test_builds_never_use_the_real_state_or_config_dirs() {

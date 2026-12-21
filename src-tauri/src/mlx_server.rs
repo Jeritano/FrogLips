@@ -160,10 +160,26 @@ fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
 
 /* ── Model files ──────────────────────────────────────────────────────── */
 
-fn read_config(snapshot: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let bytes = std::fs::read(snapshot.join("config.json")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// A model's JSON settings file, read within [`crate::util::MODEL_JSON_CAP`].
+#[derive(Debug)]
+enum ModelJson {
+    /// Absent, unreadable or not JSON.
+    Missing,
+    /// Larger than the cap; never read into memory.
+    TooLarge,
+    Found(serde_json::Value),
 }
+
+fn read_model_json(path: &Path) -> ModelJson {
+    match crate::util::read_capped(path, crate::util::MODEL_JSON_CAP) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_or(ModelJson::Missing, ModelJson::Found),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => ModelJson::TooLarge,
+        Err(_) => ModelJson::Missing,
+    }
+}
+
+/// The settings files a start reads, by name.
+const MODEL_JSON_FILES: &[&str] = &["config.json", "model.safetensors.index.json"];
 
 /// Errors unless `repo` is a valid id, is on disk, and can be loaded without
 /// running code that ships inside the model. The guard applies the same rule
@@ -174,11 +190,24 @@ pub fn check_model(hub: &Path, repo: &str) -> Result<()> {
     if crate::download_registry::is_active(repo) {
         bail!("\"{repo}\" is still downloading — wait for the pull to finish, then press Start");
     }
-    let config = crate::models::hf_snapshot_dir(hub, repo)
-        .and_then(|dir| read_config(&dir))
-        .ok_or_else(|| {
-            anyhow!("\"{repo}\" is not fully downloaded. Pull it in the Model Library, then press Start")
-        })?;
+    let not_downloaded = || {
+        anyhow!(
+            "\"{repo}\" is not fully downloaded. Pull it in the Model Library, then press Start"
+        )
+    };
+    let dir = crate::models::hf_snapshot_dir(hub, repo).ok_or_else(not_downloaded)?;
+    for name in MODEL_JSON_FILES {
+        if matches!(read_model_json(&dir.join(name)), ModelJson::TooLarge) {
+            bail!(
+                "\"{repo}\" has a {name} larger than {} MiB, so Froglips will not load it",
+                crate::util::MODEL_JSON_CAP / (1024 * 1024)
+            );
+        }
+    }
+    let config = match read_model_json(&dir.join("config.json")) {
+        ModelJson::Found(serde_json::Value::Object(m)) => m,
+        _ => return Err(not_downloaded()),
+    };
     if config.get("model_file").is_some_and(|f| !f.is_null()) {
         bail!(
             "\"{repo}\" needs to run its own Python code, so Froglips will not load it. \
@@ -210,7 +239,13 @@ pub fn looks_complete(hub: &Path, repo: &str) -> bool {
             || n == "tiktoken.model"
             || n == "spiece.model"
     });
-    read_config(&dir).is_some() && tokenizer && has_all_weights(&dir, &names, has)
+    // An oversized config is here; starting refuses it with the reason.
+    let config = match read_model_json(&dir.join("config.json")) {
+        ModelJson::Found(v) => v.is_object(),
+        ModelJson::TooLarge => true,
+        ModelJson::Missing => false,
+    };
+    config && tokenizer && has_all_weights(&dir, &names, has)
 }
 
 fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> bool {
@@ -224,9 +259,12 @@ fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> 
     if shards.is_empty() {
         return false;
     }
-    let index = std::fs::read(dir.join("model.safetensors.index.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    // An oversized index is not read; the shard names decide, and starting
+    // refuses the model.
+    let index = match read_model_json(&dir.join("model.safetensors.index.json")) {
+        ModelJson::Found(v) => Some(v),
+        _ => None,
+    };
     if let Some(map) = index
         .as_ref()
         .and_then(|v| v.get("weight_map")?.as_object())
@@ -1125,6 +1163,44 @@ mod tests {
         for bad in ["../x", "--flag", "/abs/path", "plain"] {
             assert!(check_model(hub, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn oversized_model_settings_are_refused_without_being_read() {
+        let hub = tempfile::tempdir().unwrap();
+        let hub = hub.path();
+        let tok = ("tokenizer.json", "{}");
+        write_model(hub, "org/big", "{}", &[tok, ("model.safetensors", "")]);
+        let dir = crate::models::hf_snapshot_dir(hub, "org/big").unwrap();
+        let grow = |name: &str| {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(crate::util::MODEL_JSON_CAP + 1).unwrap();
+        };
+        grow("config.json");
+        // Present (no download is started for it), but never loaded.
+        assert!(looks_complete(hub, "org/big"));
+        let e = check_model(hub, "org/big").unwrap_err().to_string();
+        assert!(e.contains("config.json larger than"), "{e}");
+
+        write_model(
+            hub,
+            "org/bigindex",
+            "{}",
+            &[
+                tok,
+                ("model-00001-of-00001.safetensors", ""),
+                ("model.safetensors.index.json", "{}"),
+            ],
+        );
+        let dir = crate::models::hf_snapshot_dir(hub, "org/bigindex").unwrap();
+        let f = std::fs::File::create(dir.join("model.safetensors.index.json")).unwrap();
+        f.set_len(crate::util::MODEL_JSON_CAP + 1).unwrap();
+        assert!(looks_complete(hub, "org/bigindex"));
+        let e = check_model(hub, "org/bigindex").unwrap_err().to_string();
+        assert!(
+            e.contains("model.safetensors.index.json larger than"),
+            "{e}"
+        );
     }
 
     #[test]

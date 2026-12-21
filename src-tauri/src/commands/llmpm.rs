@@ -270,7 +270,7 @@ pub async fn llmpm_install(
 /* ── Checking a model before it is served ─────────────────────────────── */
 
 /// Largest settings file read; a bigger one is refused rather than skipped.
-const CONFIG_CAP: u64 = 64 * 1024 * 1024;
+const CONFIG_CAP: u64 = crate::util::MODEL_JSON_CAP;
 /// How deep and how many entries of a model folder are checked.
 const SCAN_DEPTH: usize = 8;
 const SCAN_ENTRIES: usize = 50_000;
@@ -390,10 +390,13 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
                 return Err(ships_code(&shown));
             }
             if name.ends_with("config.json") || name == "model_index.json" {
-                if meta.len() > CONFIG_CAP {
-                    return Err(unchecked(format!("{shown} is too large")));
-                }
-                let bytes = std::fs::read(&path).map_err(|e| unchecked(e.to_string()))?;
+                let bytes = crate::util::read_capped(&path, CONFIG_CAP).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::FileTooLarge {
+                        unchecked(format!("{shown} is too large"))
+                    } else {
+                        unchecked(e.to_string())
+                    }
+                })?;
                 let value =
                     parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
                 if let Some(setting) = code_setting(&value) {
@@ -410,11 +413,12 @@ fn installed_dir(home: &Path, repo: &str) -> Result<PathBuf, String> {
     let not_installed =
         || format!("\"{repo}\" is not installed through llmpm yet. Install it first");
     let file = home.join("registry.json");
-    if std::fs::metadata(&file).is_ok_and(|m| m.len() > CONFIG_CAP) {
-        return Err("llmpm's list of installed models is too large to read".into());
-    }
-    let Ok(bytes) = std::fs::read(&file) else {
-        return Err(not_installed());
+    let bytes = match crate::util::read_capped(&file, CONFIG_CAP) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err("llmpm's list of installed models is too large to read".into())
+        }
+        Err(_) => return Err(not_installed()),
     };
     let registry = parse_json(&bytes)
         .ok_or("llmpm's list of installed models could not be read. Install the model again")?;
