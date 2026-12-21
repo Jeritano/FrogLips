@@ -21,13 +21,15 @@ vi.mock("../../agent-loop", () => ({
 
 let snap: { workflowId: number; entries: Record<string, unknown> } | null =
   null;
+/** The handle of the run whose pad is in use in these tests. */
+const PAD = vi.hoisted(() => Object.freeze({ workflowId: 1 }));
 const clearAllMock = vi.fn(() => {
   snap = { workflowId: 1, entries: {} };
   return true;
 });
 vi.mock("../scratchpad", () => ({
-  snapshot: () => snap,
-  clearAll: () => clearAllMock(),
+  snapshotFor: (run: unknown) => (run === PAD ? snap : null),
+  clearAll: (run: unknown) => (run === PAD ? clearAllMock() : false),
 }));
 
 /** Shell mock for the critic's verifyCmd path. Same responder pattern as the
@@ -855,10 +857,15 @@ describe("Budget node", () => {
 });
 
 describe("Blackboard node", () => {
+  const withPad = () => ({ ...baseOpts(), workflowPad: PAD });
+
   it("snapshots the shared scratchpad as JSON", async () => {
     snap = { workflowId: 1, entries: { k: "v" } };
     const out = await runWorkflowNode(
-      ctx({ nodeType: "blackboard", nodeConfig: { blackboardOp: "snapshot" } }),
+      ctx(
+        { nodeType: "blackboard", nodeConfig: { blackboardOp: "snapshot" } },
+        withPad(),
+      ),
     );
     expect(out).toContain("```json");
     expect(out).toContain('"k": "v"');
@@ -868,9 +875,30 @@ describe("Blackboard node", () => {
   it("clears the scratchpad", async () => {
     snap = { workflowId: 1, entries: { k: "v" } };
     const out = await runWorkflowNode(
-      ctx({ nodeType: "blackboard", nodeConfig: { blackboardOp: "clear" } }),
+      ctx(
+        { nodeType: "blackboard", nodeConfig: { blackboardOp: "clear" } },
+        withPad(),
+      ),
     );
     expect(out).toBe("Blackboard cleared.");
     expect(clearAllMock).toHaveBeenCalledOnce();
+  });
+
+  it("a card whose run holds no pad sees an empty blackboard and clears nothing", async () => {
+    snap = { workflowId: 1, entries: { secret: "other run" } };
+    const shown = await runWorkflowNode(
+      ctx({ nodeType: "blackboard", nodeConfig: { blackboardOp: "snapshot" } }),
+    );
+    expect(shown).not.toContain("other run");
+    expect(shown).toContain("no shared blackboard");
+    const cleared = await runWorkflowNode(
+      ctx({ nodeType: "blackboard", nodeConfig: { blackboardOp: "clear" } }),
+    );
+    expect(cleared).toContain("not cleared");
+    expect(clearAllMock).not.toHaveBeenCalled();
+    await runWorkflowNode(
+      ctx({ nodeType: "blackboard", nodeConfig: { blackboardOp: "summarize" } }),
+    );
+    expect(JSON.stringify(calls[0].messages)).not.toContain("other run");
   });
 });

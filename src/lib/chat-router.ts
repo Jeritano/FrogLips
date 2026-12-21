@@ -26,7 +26,7 @@ import { streamChat } from "./mlx-client";
 import { streamNativeChat } from "./native-client";
 import { embed } from "./memory-client";
 import { logDiag } from "./diagnostics";
-import { isCloudModel } from "./model-locality";
+import { isCloudModel, mayRunOnThisMac } from "./model-locality";
 import { admitOllamaCloudChat } from "./inference-gate";
 import { splitUserText } from "./agent-loop/outside-text";
 
@@ -736,11 +736,11 @@ export async function routeChatMessage(
       /* no embedder → semantic stage skipped */
     }
   }
-  // The classifier runs on the active model. When that model is in the cloud
-  // and any route is local, classifying would send the message off the Mac
-  // just to pick a route, so Stage 3 is skipped.
+  // The classifier runs on the active model. When that model may be off this
+  // Mac and any route may run here, classifying could send the message off the
+  // Mac just to pick a route, so Stage 3 is skipped.
   const activeCloud = isCloudModel(opts.status.backend, opts.status.model);
-  const anyLocalRoute = routes.some((r) => !isCloudModel(r.backend, r.model));
+  const anyLocalRoute = routes.some((r) => mayRunOnThisMac(r.backend, r.model));
   return routeMessage(text, routes, {
     stickyRouteId: opts.stickyRouteId,
     classify:

@@ -7,6 +7,8 @@ import { isToolStalling } from "../runner-helpers";
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The daemon reports the test model as running on this Mac.
+      modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
       agentReadFile: vi.fn(async () => ({
         content: "x",
         bytes_read: 1,

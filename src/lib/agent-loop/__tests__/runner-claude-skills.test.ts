@@ -34,6 +34,8 @@ const { claudeSkillListMock, claudeSkillGetMock, auditMock, metricsMock } =
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The daemon reports the test model as running on this Mac.
+    modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     claudeSkillList: claudeSkillListMock,
     claudeSkillGet: claudeSkillGetMock,
     agentClassifyShell: vi.fn(async () => "normal"),

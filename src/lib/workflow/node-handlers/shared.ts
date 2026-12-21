@@ -318,6 +318,8 @@ export async function withBudgetCeiling(
   } finally {
     if (timer) clearTimeout(timer);
     ctx.signal.removeEventListener("abort", onParentAbort);
+    // Nothing started under this budget keeps running after it returns.
+    child.abort();
   }
 }
 

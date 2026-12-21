@@ -1,4 +1,5 @@
 import { isOllamaCloudModel } from "../model-locality";
+import { resolveModelLocality } from "../model-locality-resolve";
 import {
   declaredSkillTools,
   skillLimitsFromResult,
@@ -275,9 +276,12 @@ const CLAUDE_SKILLS_STUB_HEADER =
   "  Glob → search_files (use glob arg)\n" +
   "  Grep → search_files (use pattern arg)\n" +
   "  WebFetch → web_fetch\n" +
-  "  WebSearch → web_search\n" +
-  "  TodoWrite → workflow_set (not a perfect mapping; use scratchpad)\n\n" +
-  "When a skill body references one of the above Anthropic tool names, call the Froglips equivalent instead.";
+  "  WebSearch → web_search\n";
+/** Added to the translation list only for a run that may use the Flow scratchpad. */
+const CLAUDE_SKILLS_STUB_SCRATCHPAD_LINE =
+  "  TodoWrite → workflow_set (not a perfect mapping; use scratchpad)\n";
+const CLAUDE_SKILLS_STUB_FOOTER =
+  "\nWhen a skill body references one of the above Anthropic tool names, call the Froglips equivalent instead.";
 
 /**
  * Inject Claude Skills context into `msgs` immediately after the main
@@ -316,7 +320,7 @@ interface SkillContext {
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
-  { catalog }: { catalog: boolean },
+  { catalog, scratchpad }: { catalog: boolean; scratchpad: boolean },
 ): Promise<SkillContext> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
@@ -361,7 +365,9 @@ async function injectClaudeSkillsContext(
       )
       .join("\n");
     const stub =
-      `${CLAUDE_SKILLS_STUB_HEADER}\n\n` +
+      CLAUDE_SKILLS_STUB_HEADER +
+      (scratchpad ? CLAUDE_SKILLS_STUB_SCRATCHPAD_LINE : "") +
+      `${CLAUDE_SKILLS_STUB_FOOTER}\n\n` +
       `Available skills:\n${bullets}\n\n` +
       "Call list_claude_skills() to refresh this list, load_claude_skill(name) to read the full instructions on demand.";
     msgs.splice(insertAt, 0, {
@@ -777,6 +783,8 @@ async function runLeasedAgentLoop(
   // with declared tools narrows the permissions for the rest of the run. The
   // saved Skills & Tools switches apply whatever the caller passed.
   const savedSwitches = await loadSavedSwitches();
+  // The memory and document tools check where the model runs; learn it first.
+  await resolveModelLocality(opts.backend ?? "ollama", opts.model);
   if (!savedSwitches && isUnattendedRun(opts)) {
     const notice =
       "[Not started: the tool switches in Skills & Tools could not be read, " +
@@ -1067,6 +1075,7 @@ async function runLeasedAgentLoop(
       switches.disabledTools,
       switches.mcpServerConfigs,
       switches.computerUseEnabled,
+      permissions.flowRun,
     ),
   };
   msgs.unshift(sysMsg);
@@ -1093,6 +1102,7 @@ async function runLeasedAgentLoop(
   const skillContext: SkillContext = opts.injectSkills
     ? await injectClaudeSkillsContext(msgs, opts.conversationId, {
         catalog: isToolPermitted(permissions, "load_claude_skill"),
+        scratchpad: isToolPermitted(permissions, "workflow_set"),
       })
     : { injected: false, pinnedLimit: null };
   if (skillContext.injected) {
@@ -1114,8 +1124,15 @@ async function runLeasedAgentLoop(
   // What a subagent starts from: this run's limits as they stand now
   // (including any skill narrowing), and the same egress state, so neither
   // can be widened by delegating.
+  // Helpers started by this run stop when it stops or returns, so none keeps
+  // working (with this run's approvals) after it; only this run may join them.
+  const helperScope = new AbortController();
+  const stopHelpers = () => helperScope.abort();
+  if (signal.aborted) helperScope.abort();
+  else signal.addEventListener("abort", stopHelpers, { once: true });
   const childOpts = (): AgentRunOptions => ({
     ...opts,
+    signal: helperScope.signal,
     toolAllowlist: permissions.allow ? [...permissions.allow] : undefined,
     disabledTools: switches.disabledTools,
     mcpServerConfigs: switches.mcpServerConfigs,
@@ -1954,10 +1971,10 @@ async function runLeasedAgentLoop(
               AWAIT_TIMEOUT_CAP_MS,
               Math.max(0, rawTimeoutSecs) * 1000,
             );
-            result = await awaitSubagents(ids, timeoutMs);
+            result = await awaitSubagents(ids, timeoutMs, helperScope.signal);
             egress.noteResult(fnName);
           } else if (fnName === "list_subagents") {
-            result = listSubagents();
+            result = listSubagents(helperScope.signal);
           } else {
             // Read-only cache short-circuit: if the model just called the same
             // read-only tool with the same args (e.g. read_file the same path
@@ -2396,6 +2413,8 @@ async function runLeasedAgentLoop(
     onStatusChange("done");
     return limitNotice;
   } finally {
+    signal.removeEventListener("abort", stopHelpers);
+    helperScope.abort();
     // Item 4A: always flush the final settled checkpoint on any exit
     // (completion, abort, exception, iteration cap) so the coalescing throttle
     // can never drop the last few turns. `flushCheckpoint` is a no-op when there

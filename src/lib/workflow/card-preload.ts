@@ -5,9 +5,10 @@ import { isCloudModel, isOllamaCloudModel } from "../model-locality";
  * Decide whether a flow card's pinned model needs `start_server` before the run,
  * and on which backend. Returns null when no start is needed or allowed.
  *
- * Guarantees: a cloud model is never started (starting one would make it the
- * chat's active model), and an Ollama card never replaces a running Ollama
- * model, because the daemon loads the card's model on demand.
+ * Guarantees: a cloud model, or an Ollama model not known to run on this Mac,
+ * is never started (starting one would make it the chat's active model), and
+ * an Ollama card never replaces a running Ollama model, because the daemon
+ * loads the card's model on demand.
  */
 export function cardModelToStart(
   card: Pick<WorkflowCard, "model" | "backend">,

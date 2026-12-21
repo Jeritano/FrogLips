@@ -1,8 +1,9 @@
 import {
-  isOllamaCloudModel,
+  isCloudModel,
   modelLocation,
   registerCustomBackendHosts,
 } from "./model-locality";
+import { resolveModelLocality } from "./model-locality-resolve";
 import { api, type OllamaServiceStatus } from "./tauri-api";
 
 /* ── Local-inference admission control (item 1) ─────────────────────────────
@@ -312,9 +313,11 @@ export function forgetOllamaCloudApprovals(): void {
 }
 
 function refusal(model: string, reason: string): OllamaCloudRouteRefused {
-  return new OllamaCloudRouteRefused(
-    `Not sent: "${model}" runs on Ollama Cloud, and ${reason}`,
-  );
+  const where =
+    modelLocation("ollama", model) === "remote"
+      ? "runs on Ollama Cloud"
+      : "may run on Ollama Cloud (Froglips could not confirm it runs on this Mac)";
+  return new OllamaCloudRouteRefused(`Not sent: "${model}" ${where}, and ${reason}`);
 }
 
 /** Ask once for everyone waiting on the same proxy setting. */
@@ -341,14 +344,17 @@ function askOnce(
  * Before an Ollama chat with `model`: throws `OllamaCloudRouteRefused` when
  * the model runs on Ollama Cloud and the request would not go through the
  * proxy that is set. `askPerson` = a person is at this window and can answer;
- * they are asked once per session and proxy setting. Local models pass
- * without a check.
+ * they are asked once per session and proxy setting. Models known to run on
+ * this Mac pass without a check; one whose location is unknown is checked.
  */
 export async function admitOllamaCloudChat(
   model: string | null | undefined,
   opts: { askPerson?: boolean; signal?: AbortSignal } = {},
 ): Promise<void> {
-  if (!model || !isOllamaCloudModel(model)) return;
+  if (!model) return;
+  // A model whose location cannot be learned is checked like a cloud model.
+  await resolveModelLocality("ollama", model);
+  if (!isCloudModel("ollama", model)) return;
   let status: OllamaServiceStatus;
   try {
     status = await api.ollamaServiceStatus();

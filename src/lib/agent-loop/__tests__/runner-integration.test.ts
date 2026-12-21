@@ -30,6 +30,8 @@ const { auditMock, metricsMock, listDirMock } = vi.hoisted(() => ({
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The daemon reports the test model as running on this Mac.
+      modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
       agentListDir: listDirMock,
       agentClassifyShell: vi.fn(async () => "normal"),
       agentClassifyApplescript: vi.fn(async () => "normal"),

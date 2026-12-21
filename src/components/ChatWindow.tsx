@@ -1,4 +1,9 @@
-import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+import {
+  cloudProviderLabel,
+  isCloudModel,
+  modelPlaceTag,
+} from "../lib/model-locality";
+import { useModelLocality } from "../hooks/useModelLocality";
 import { loadRunSettings } from "../lib/run-settings";
 import {
   lazy,
@@ -311,6 +316,8 @@ export function ChatWindow({
   onForked,
   ensureModel,
 }: Props) {
+  // Badges and cloud checks below follow where the active model runs.
+  useModelLocality(status);
   const [messages, setMessages] = useState<Message[]>([]);
   // Streaming text isolation (perf 2026-06-12). The per-token reply text used
   // to live in ChatWindow state, so every rAF flush (~60×/sec) re-rendered the
@@ -1222,7 +1229,10 @@ export function ChatWindow({
             >
               → {routedNotice.label} · <code>{routedNotice.model}</code>
               {isCloudModel(routedNotice.backend, routedNotice.model) && (
-                <span className="route-method"> · ☁ cloud</span>
+                <span className="route-method">
+                  {" "}
+                  · ☁ {modelPlaceTag(routedNotice.backend, routedNotice.model)}
+                </span>
               )}
               <span className="route-method"> · {routedNotice.method}</span>
             </span>
@@ -1445,7 +1455,7 @@ export function ChatWindow({
 
       {cloudConfirm && (
         <ConfirmDialog
-          ariaLabel="Send to a cloud model"
+          ariaLabel="Confirm a send that may leave this Mac"
           data-testid="cloud-send-confirm"
           onDismiss={() => answerCloudConfirm(false)}
           title={
@@ -1475,8 +1485,12 @@ export function ChatWindow({
         >
           <div className="cs-confirm-body">
             {cloudConfirm.reason === "route"
-              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which runs on ${cloudConfirm.provider}. So far this conversation has stayed on this Mac.`
-              : `This message matched the local route "${cloudConfirm.routeLabel}", but its model isn't loaded. The active model, ${cloudConfirm.model}, runs on ${cloudConfirm.provider}.`}{" "}
+              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which ${cloudConfirm.place}. ${
+                  isCloudModel(status?.backend, status?.model)
+                    ? "Froglips could not confirm that the model used so far runs on this Mac."
+                    : "So far this conversation has stayed on this Mac."
+                }`
+              : `This message matched the local route "${cloudConfirm.routeLabel}", but its model isn't loaded. The active model, ${cloudConfirm.model}, ${cloudConfirm.place}.`}{" "}
             It would receive: {cloudConfirm.includes.join(", ")}.
           </div>
         </ConfirmDialog>

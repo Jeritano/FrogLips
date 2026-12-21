@@ -588,3 +588,115 @@ describe("runWorkflow — what each card run is told about itself", () => {
     expect(states[1]).toEqual({ carries: [], named: ["status.example.com"] });
   });
 });
+
+describe("runWorkflow — what a card's run holds for the run's length only", () => {
+  it("each card holds the run's scratchpad handle, which ends with the run", async () => {
+    const { isActiveRun } = await import("../scratchpad");
+    const pads: unknown[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      pads.push(opts.workflowPad);
+      expect(isActiveRun(opts.workflowPad)).toBe(true);
+      return "ok";
+    });
+    await runWorkflow(twoCardGraph, {}, { model: "m", workflowId: 7 });
+    expect(pads).toHaveLength(2);
+    expect(pads[0]).toBe(pads[1]);
+    expect(isActiveRun(pads[0] as never)).toBe(false);
+  });
+
+  it("a run without the pad (a card test) cannot read, clear or end another run's state", async () => {
+    const { beginRun, endRun, snapshot } = await import("../scratchpad");
+    const skills = await import("../skill-invocations");
+    const other = beginRun(9)!;
+    skills.beginSkillRun(other);
+    setEntry("plan", "the other run's notes");
+    for (let i = 0; i < skills.PER_RUN_SKILL_INVOCATION_CAP; i++) {
+      skills.recordSkillInvocation("s");
+    }
+    const board = (op: "snapshot" | "summarize" | "clear"): WorkflowCard => ({
+      ...card(op),
+      nodeType: "blackboard",
+      nodeConfig: { blackboardOp: op },
+    });
+    const prompts: string[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      prompts.push(JSON.stringify(opts.messages));
+      return "summary";
+    });
+    try {
+      const outputs: string[] = [];
+      for (const op of ["snapshot", "summarize", "clear"] as const) {
+        const r = await runWorkflow(
+          { cards: [board(op)], edges: [] },
+          {},
+          { model: "m", workflowId: null },
+        );
+        outputs.push(r.cards[0].output);
+      }
+      expect(outputs.join("\n")).not.toContain("the other run's notes");
+      expect(prompts.join("\n")).not.toContain("the other run's notes");
+      expect(outputs[2]).toContain("not cleared");
+      // The other run's pad and skill counts are as it left them.
+      expect(snapshot()?.entries).toEqual({ plan: "the other run's notes" });
+      expect(skills.recordSkillInvocation("s").ok).toBe(false);
+    } finally {
+      skills.endSkillRun(other);
+      endRun(other);
+    }
+  });
+
+  it("a Flow run's own blackboard card reads and clears its pad", async () => {
+    runAgentLoopMock.mockImplementation(async () => {
+      setEntry("plan", "draft");
+      return "ok";
+    });
+    const board = (op: "snapshot" | "clear"): WorkflowCard => ({
+      ...card(op),
+      nodeType: "blackboard",
+      nodeConfig: { blackboardOp: op },
+    });
+    const r = await runWorkflow(
+      {
+        cards: [card("a"), board("snapshot"), board("clear")],
+        edges: [
+          { from: "a", to: "snapshot" },
+          { from: "snapshot", to: "clear" },
+        ],
+      },
+      {},
+      { model: "m", workflowId: 7 },
+    );
+    expect(r.cards[1].output).toContain('"plan": "draft"');
+    expect(r.cards[2].output).toBe("Blackboard cleared.");
+  });
+
+  it("the signal a card runs under is stopped once the run ends", async () => {
+    const signals: AbortSignal[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      signals.push(opts.signal);
+      expect(opts.signal.aborted).toBe(false);
+      return "ok";
+    });
+    const budgeted: WorkflowCard = { ...card("b"), nodeConfig: { maxMs: 60_000 } };
+    await runWorkflow(
+      { cards: [card("a"), budgeted], edges: [{ from: "a", to: "b" }] },
+      {},
+      { model: "m" },
+    );
+    expect(signals).toHaveLength(2);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("Stop from the caller still reaches the cards", async () => {
+    const ctrl = new AbortController();
+    let seen: AbortSignal | null = null;
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seen = opts.signal;
+      ctrl.abort();
+      expect(opts.signal.aborted).toBe(true);
+      return "ok";
+    });
+    await runWorkflow(twoCardGraph, {}, { model: "m", signal: ctrl.signal });
+    expect(seen).not.toBeNull();
+  });
+});

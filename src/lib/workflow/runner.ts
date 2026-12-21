@@ -35,6 +35,7 @@ import {
   beginRun as beginScratchpadRun,
   endRun as endScratchpadRun,
   getEntry as scratchpadGet,
+  type ScratchpadRun,
 } from "./scratchpad";
 import { beginSkillRun, endSkillRun } from "./skill-invocations";
 import { openEgressState } from "../agent-loop/egress";
@@ -529,6 +530,8 @@ function buildCardOptions(
     requestConfirmation,
     signal,
     workflowRunId: opts.workflowRunId ?? null,
+    // Lets this card's run use the workflow-only tools on this run's pad.
+    workflowPad: env.pad ?? null,
     // Named on the card's approvals; marks the run as one nobody may watch.
     origin: { kind: "flow", label: card.name },
     // One record per card of what it has read and which sites the card's own
@@ -546,6 +549,8 @@ interface RunEnvironment {
   projectPolicy: ProjectPolicy | null;
   disabledTools: string[];
   mcpServerConfigs: McpServerConfig[];
+  /** This run's scratchpad handle; null when the run has none. */
+  pad?: ScratchpadRun | null;
 }
 
 /**
@@ -637,7 +642,13 @@ async function runCards(
   opts: RunWorkflowOptions,
   env: RunEnvironment,
 ): Promise<WorkflowRunResult> {
-  const signal = opts.signal ?? new AbortController().signal;
+  // Run-wide stop: the caller's Stop reaches it, and it is aborted when the run
+  // ends, so nothing a card started (an async subagent) outlives the run.
+  const runAbort = new AbortController();
+  const stopRun = () => runAbort.abort();
+  if (opts.signal?.aborted) runAbort.abort();
+  else opts.signal?.addEventListener("abort", stopRun, { once: true });
+  const signal = runAbort.signal;
 
   // Phase 1.1: initialize the workflow scratchpad for this run. Any
   // card that calls workflow_set / workflow_get / workflow_keys hits
@@ -648,10 +659,10 @@ async function runCards(
   // re-entering), we did NOT take ownership — record that so the finally below
   // doesn't clear the OTHER run's scratchpad. The run-context serializes runs
   // today, so this is defense-in-depth for non-provider callers.
-  let scratchpadOwned = false;
+  let pad: ScratchpadRun | null = null;
   if (opts.workflowId != null) {
-    scratchpadOwned = beginScratchpadRun(opts.workflowId);
-    if (!scratchpadOwned) {
+    pad = beginScratchpadRun(opts.workflowId);
+    if (!pad) {
       logDiag({
         level: "warn",
         source: "workflow",
@@ -660,11 +671,11 @@ async function runCards(
       });
     }
   }
+  const runEnv: RunEnvironment = { ...env, pad };
   // Phase: per-run skill invocation rate-limit. Lifecycle matches the
-  // scratchpad — initialise alongside, clear alongside. Unlike the
-  // scratchpad this is not workflow-id-keyed; the in-process singleton
-  // is sufficient since only one workflow run is in flight at a time.
-  beginSkillRun();
+  // scratchpad: only the run holding the pad starts and ends it, so a run
+  // without one (a card test) cannot reset another run's counts.
+  if (pad) beginSkillRun(pad);
 
   // MED (2026-05-30): everything from here to the run result is wrapped in
   // try/finally so the scratchpad + skill-run singletons are ALWAYS released —
@@ -742,7 +753,7 @@ async function runCards(
           hooks,
           signal,
           presets,
-          env,
+          runEnv,
         );
         // Phase 1.6: per-card retry. `card.retry.max` extra attempts on
         // a thrown error; on each attempt the abort signal is re-checked
@@ -878,10 +889,10 @@ async function runCards(
         // `haltWhen: {key, equals}` stops the chain when the shared scratchpad
         // entry matches. Clean stop, NOT a failure — remaining cards are
         // skipped and the run records `ok` with a `halted` marker. Guarded on
-        // scratchpadOwned so a re-entrant run that found the pad busy can
+        // the pad handle so a re-entrant run that found the pad busy can
         // never read (and halt on) ANOTHER run's state.
         const haltWhen = card.nodeConfig?.haltWhen;
-        if (haltWhen && scratchpadOwned) {
+        if (haltWhen && pad) {
           const entry = scratchpadGet(haltWhen.key);
           if (entry.ok) {
             // String-compare: pad values are JSON scalars/objects, the gate
@@ -1004,10 +1015,11 @@ async function runCards(
     // tools now return {ok:false, kind:"not_in_workflow"} for any subsequent
     // chat-mode call, which is the correct posture (they're workflow-scoped).
     // In `finally` so an exception anywhere above still releases them.
-    // Only end the scratchpad if THIS run took ownership of it (begin returned
-    // true) — a re-entrant run that found the pad busy must not clear the
-    // active run's state.
-    if (scratchpadOwned) endScratchpadRun();
-    endSkillRun();
+    // Both act only for the handle this run took, so a run that found the
+    // pad busy never ends another run's state.
+    endScratchpadRun(pad);
+    endSkillRun(pad);
+    opts.signal?.removeEventListener("abort", stopRun);
+    runAbort.abort();
   }
 }

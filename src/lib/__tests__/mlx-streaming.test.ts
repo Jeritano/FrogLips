@@ -7,7 +7,18 @@ const mlxEndpoint = vi.hoisted(() =>
     token: "launch-secret",
   })),
 );
-vi.mock("../tauri-api", () => ({ api: { mlxEndpoint } }));
+vi.mock("../tauri-api", () => ({
+  api: {
+    mlxEndpoint,
+    // The daemon reports the test model as running on this Mac.
+    modelMetadata: async () => ({
+      context_length: null,
+      vision: null,
+      remote: false,
+      source: "ollama",
+    }),
+  },
+}));
 
 import { streamChat } from "../mlx-client";
 

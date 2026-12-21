@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useModelLocality } from "../hooks/useModelLocality";
 import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { api, type ProxyStatus } from "../lib/tauri-api";
@@ -8,6 +9,7 @@ import {
   cloudProviderLabel,
   isCloudModel,
   modelLocation,
+  modelServiceName,
 } from "../lib/model-locality";
 import { loadRoutes } from "../lib/chat-router";
 import {
@@ -56,6 +58,8 @@ export function PrivacyPanel({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useModalA11y({ open, onClose, containerRef: ref });
+  // Where the active model runs decides which warnings apply.
+  useModelLocality(status);
 
   const [share, setShare] = useState<Record<CloudShareKind, boolean>>(() => ({
     profile: getCloudShare("profile"),
@@ -280,7 +284,9 @@ export function PrivacyPanel({
                 <strong>
                   {location === "network"
                     ? `Model on another machine active (${active?.model} via ${provider}).`
-                    : `Cloud model active (${active?.model} via ${provider}).`}
+                    : location === "unknown"
+                      ? `Model not confirmed to run on this Mac (${active?.model} via ${modelServiceName(active?.backend, active?.model)}).`
+                      : `Cloud model active (${active?.model} via ${provider}).`}
                 </strong>{" "}
                 Each message you send goes to {provider} together with this
                 chat&apos;s earlier messages, attached images and any tool
@@ -306,8 +312,9 @@ export function PrivacyPanel({
           <p className="privacy-muted">
             Private context is added to messages sent to a cloud model, or to
             a model on another machine in your network, only if you switch it
-            on here. Models on this Mac always get it. In agent mode the memory
-            and knowledge-search tools follow the same switches.
+            on here. Models known to run on this Mac always get it; an Ollama
+            model Froglips cannot place counts as a cloud model. In agent mode
+            the memory and knowledge-search tools follow the same switches.
           </p>
           {SHARE_ROWS.map((r) => (
             <label key={r.kind} className="privacy-share-row">

@@ -44,8 +44,11 @@ Object.defineProperty(globalThis, "localStorage", {
 
 import { executeTool, agentRagSearch } from "../dispatch";
 import { TOOLS } from "../tools";
+import { registerRemoteOllamaModels } from "../../model-locality";
 
 const LOCAL_RUN = { backend: "ollama", model: "llama3:8b" };
+// The model list reported it as running on this Mac.
+registerRemoteOllamaModels([{ id: LOCAL_RUN.model, remote: false }]);
 
 describe("search_project_knowledge tool", () => {
   it("appears in the TOOLS registry with required parameters", () => {

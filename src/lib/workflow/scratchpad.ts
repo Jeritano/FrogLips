@@ -7,12 +7,10 @@
  * clears it on `end`. Between those points, the `workflow_set` /
  * `workflow_get` / `workflow_keys` tools dispatch through this module.
  *
- * Why not pass via AgentRunOptions: the workflow runner already constructs
- * per-card `AgentRunOptions`; threading the same scratchpad reference
- * through dispatch (which is keyed on tool name, not run identity) would
- * require a bigger refactor of the dispatch signature. Module-local
- * singleton is acceptable because JS is single-threaded and only one
- * workflow run is in flight at a time (provider enforces that).
+ * Only one pad is in use at a time. `beginRun` hands the run a handle; the
+ * cards pass it on in their run options, and the tool permission check
+ * refuses the workflow-only tools to any run (chat, remote, a leftover from an
+ * earlier Flow) that does not hold the handle of the pad in use.
  *
  * Cap: 64 KiB total JSON size. Cards that exceed it get an error result;
  * UX surface is a console diag + the tool returns ok:false so the model
@@ -40,7 +38,16 @@ interface ScratchObj {
   [k: string]: ScratchValue;
 }
 
+/**
+ * Held by the cards of one Flow run and the helpers they start. The workflow-only
+ * tools work only for a run that holds the pad currently in use.
+ */
+export interface ScratchpadRun {
+  readonly workflowId: number;
+}
+
 interface ActiveScratchpad {
+  run: ScratchpadRun;
   workflowId: number;
   runStartedAt: number;
   data: Record<string, ScratchValue>;
@@ -61,7 +68,7 @@ let active: ActiveScratchpad | null = null;
  *  the live scratchpad mid-flight. Now refuses if a run is already
  *  active and logs a diag — the caller is expected to dedupe before
  *  reaching here (handleWorkflowTrigger). */
-export function beginRun(workflowId: number): boolean {
+export function beginRun(workflowId: number): ScratchpadRun | null {
   if (active !== null) {
     logDiag({
       level: "warn",
@@ -72,30 +79,38 @@ export function beginRun(workflowId: number): boolean {
         requestedWorkflowId: workflowId,
       },
     });
-    return false;
+    return null;
   }
+  const run: ScratchpadRun = Object.freeze({ workflowId });
   active = {
+    run,
     workflowId,
     runStartedAt: Date.now(),
     data: {},
     bytesUsed: 2, // "{}" baseline
   };
-  return true;
+  return run;
+}
+
+/** True only for the handle of the Flow run whose pad is in use now. */
+export function isActiveRun(run: ScratchpadRun | null | undefined): boolean {
+  return run != null && active !== null && active.run === run;
 }
 
 /** Called by the workflow runner when the run terminates (success,
  *  failure, abort). Releases the scratchpad so subsequent chat-mode
- *  calls to the workflow_* tools return "not in workflow". */
-export function endRun(): void {
-  active = null;
+ *  calls to the workflow_* tools return "not in workflow". Only the run
+ *  holding the pad in use can release it. */
+export function endRun(run: ScratchpadRun | null | undefined): void {
+  if (isActiveRun(run)) active = null;
 }
 
-/** Empty the active scratchpad WITHOUT ending the run. Used by the
- *  `blackboard` orchestration node's "clear" op so downstream cards start
- *  from a clean shared state. No-op when no run is active. Returns true if a
- *  pad was cleared. */
-export function clearAll(): boolean {
-  if (!active) return false;
+/** Empty the pad WITHOUT ending the run. Used by the `blackboard`
+ *  orchestration node's "clear" op so downstream cards start from a clean
+ *  shared state. Returns true if a pad was cleared; nothing changes unless
+ *  `run` holds the pad in use. */
+export function clearAll(run: ScratchpadRun | null | undefined): boolean {
+  if (!active || !isActiveRun(run)) return false;
   active.data = {};
   active.bytesUsed = 2; // "{}" baseline
   return true;
@@ -281,9 +296,16 @@ export function __resetForTests(): void {
   active = null;
 }
 
-/** Debug snapshot. NOT exposed via tools — internal use (e.g. UI panel
- *  showing the live scratchpad). Returns a structural clone so a caller
- *  can't mutate live state. */
+/** {@link snapshot} for one run: null unless `run` holds the pad in use. */
+export function snapshotFor(
+  run: ScratchpadRun | null | undefined,
+): ReturnType<typeof snapshot> {
+  return isActiveRun(run) ? snapshot() : null;
+}
+
+/** Debug snapshot. Returns a structural clone so a caller can't mutate live
+ *  state. Reached by the workflow-only tools only after the permission check
+ *  has matched the caller's handle; any other caller uses {@link snapshotFor}. */
 export function snapshot(): {
   workflowId: number;
   entries: Record<string, ScratchValue>;

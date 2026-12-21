@@ -2,7 +2,8 @@ export interface ModelEntry {
   id: string;
   size_bytes: number;
   backend: "mlx" | "ollama" | "native";
-  /** Set when the Ollama daemon reports the model as served remotely. */
+  /** Ollama: whether the model runs on a remote host (Ollama cloud); absent
+   *  when neither the daemon nor its stored manifest could tell. */
   remote?: boolean;
 }
 

@@ -126,11 +126,19 @@
 /* ── KaTeX ──────────────────────────────────────────────────────────────── */
 /* Display math gets breathing room plus horizontal scroll so a wide
    equation scrolls instead of blowing out the bubble. Inline math inherits
-   the surrounding text flow — no overrides needed. */
+   the surrounding text flow. */
 .markdown .katex-display {
   margin: var(--space-3) 0;
   padding: var(--space-1) 0;
   overflow: auto hidden;
+}
+
+/* A reply paints only inside its own box: anything it draws above or below
+   it (such as smashed or shifted math) is cut at its edges, so it cannot cover
+   other messages. `clip` keeps layout and margins as they are. */
+.content.markdown,
+.rt-bubble-body.markdown {
+  overflow-y: clip;
 }
 
 /* Plain-text fallback for replies too large or nested to render as markdown. */

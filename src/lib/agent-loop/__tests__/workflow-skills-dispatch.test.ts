@@ -38,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   agentAuditRecord: vi.fn<(entry: { tool_name: string }) => Promise<void>>(
     async () => undefined,
   ),
+  // These calls stand for a card of the Flow run whose pad is in use.
+  isActiveRun: vi.fn(() => true),
   // Snapshot mock — flipped between null and an active workflow per test.
   scratchpadSnapshot: vi.fn(
     () =>
@@ -96,6 +98,7 @@ vi.mock("../../tauri-api", () => ({
 
 vi.mock("../../workflow/scratchpad", () => ({
   snapshot: mocks.scratchpadSnapshot,
+  isActiveRun: mocks.isActiveRun,
 }));
 
 // Real skill-invocations module — we want the actual counter behaviour
@@ -442,7 +445,8 @@ describe("workflow_invoke_skill", () => {
   });
 
   it("returns rate_limit_hit on the 11th call to the same skill within a run", async () => {
-    beginSkillRun();
+    const run = Object.freeze({ workflowId: 1 });
+    beginSkillRun(run);
     mocks.workflowSkillGet.mockResolvedValue(
       skillWith(JSON.stringify([{ tool: "read_file", args: { path: "/a" } }])),
     );
@@ -460,7 +464,7 @@ describe("workflow_invoke_skill", () => {
     expect(parsed.kind).toBe("rate_limit_hit");
     expect(parsed.cap).toBe(10);
     expect(api.workflowSkillGet).not.toHaveBeenCalled();
-    endSkillRun();
+    endSkillRun(run);
   });
 
   it("emits skill_invocation_start + skill_invocation_end audit rows", async () => {

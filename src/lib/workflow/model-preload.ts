@@ -3,6 +3,7 @@ import { logDiag } from "../diagnostics";
 import { api } from "../tauri-api";
 import { assertCardsReviewed } from "./review";
 import { cardModelToStart } from "./card-preload";
+import { resolveModelLocality } from "../model-locality-resolve";
 
 /**
  * Bring up the local models a run pins, best-effort: a start failure is logged
@@ -27,6 +28,7 @@ export async function preloadCardModels(
     seen.add(model);
     // Cloud models are never started (that would make one the chat's active
     // model), and a running Ollama daemon loads a card's model on demand.
+    await resolveModelLocality(card.backend ?? "ollama", model);
     const target = cardModelToStart(card, opts.getStatus());
     if (!target) continue;
     const backend = target.backend;

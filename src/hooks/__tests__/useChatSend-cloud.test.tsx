@@ -5,8 +5,16 @@ import type { Conversation, ServerStatus } from "../../types";
 
 // ── Module stubs ───────────────────────────────────────────────────────────
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+/** Models the daemon cannot place; every other test model runs on this Mac. */
+const unplaced = vi.hoisted(() => new Set<string>());
 vi.mock("../../lib/tauri-api", () => ({
   api: {
+    modelMetadata: vi.fn(async (model: string) => ({
+      context_length: null,
+      vision: null,
+      remote: unplaced.has(model) ? null : false,
+      source: "ollama",
+    })),
     addMessage: vi.fn(async () => 1),
     touchMemories: vi.fn(async () => undefined),
     agentRunBegin: vi.fn(async () => undefined),
@@ -155,6 +163,7 @@ const hasProfile = (h: Hist) => h.some((m) => m.content.includes("Pat Example"))
 beforeEach(() => {
   calls.length = 0;
   store.clear();
+  unplaced.clear();
   memMode = "off";
   saveMemory.mockClear();
   runAgentLoop.mockReset();
@@ -183,6 +192,34 @@ describe("useChatSend cloud gating", () => {
     expect(calls[0].model).toBe("llama3:8b");
     // Local sends still carry the profile.
     expect(hasProfile(calls[0].history)).toBe(true);
+  });
+
+  it("asks before a cloud route when the active model could not be placed", async () => {
+    unplaced.add("mystery:7b");
+    decision = route("gpt-oss:120b-cloud");
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(makeConfig({ status: { ...LOCAL, model: "mystery:7b" }, confirmCloudSend }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "route", model: "gpt-oss:120b-cloud" }),
+    );
+    expect(calls.map((c) => c.model)).toEqual(["mystery:7b"]);
+  });
+
+  it("a route to the model already in use asks nothing, placed or not", async () => {
+    unplaced.add("mystery:7b");
+    decision = route("mystery:7b");
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(makeConfig({ status: { ...LOCAL, model: "mystery:7b" }, confirmCloudSend }));
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).not.toHaveBeenCalled();
+    expect(calls.map((c) => c.model)).toEqual(["mystery:7b"]);
+    // Not confirmed to run here, so the private profile stays off.
+    expect(hasProfile(calls[0].history)).toBe(false);
   });
 
   it("without a confirm handler a cloud route is not taken", async () => {
@@ -225,6 +262,31 @@ describe("useChatSend cloud gating", () => {
     );
     expect(calls).toHaveLength(0);
     expect(setErr).toHaveBeenCalledWith(expect.stringContaining("Not sent"));
+    expect(setErr).toHaveBeenCalledWith(expect.stringContaining("runs in the cloud"));
+  });
+
+  it("an unplaced active model is described as unconfirmed, not as cloud", async () => {
+    unplaced.add("mystery:7b");
+    decision = { ...route("qwen-local"), backend: "mlx" };
+    const setErr = vi.fn();
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(
+      makeConfig({ status: { ...LOCAL, model: "mystery:7b" }, confirmCloudSend, setErr }),
+    );
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: "local-route-unavailable",
+        place: expect.stringContaining("not confirmed to run on this Mac"),
+      }),
+    );
+    expect(calls).toHaveLength(0);
+    const msg = String(setErr.mock.calls[setErr.mock.calls.length - 1]?.[0]);
+    expect(msg).toContain("Not sent");
+    expect(msg).toContain("not confirmed to run on this Mac");
+    expect(msg).not.toContain("cloud");
   });
 
   it("shares the profile with a cloud model only when that sharing is on", async () => {

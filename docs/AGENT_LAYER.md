@@ -369,7 +369,7 @@ Inherits parent's:
 - `model` / `backend`
 - `workspaceRoot`
 - `requestConfirmation`
-- `signal`
+- `signal`, through a helper signal that also fires when the parent run ends, so an async subagent stops with the run that started it (only that run can list or join it)
 
 Also inherits the parent's limits: `disabledTools`, `mcpServerConfigs`, `projectPolicy`, `egressPolicy` and the shared request record (`egressState`). Computer Use is not passed down.
 

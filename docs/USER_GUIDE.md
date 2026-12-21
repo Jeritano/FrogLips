@@ -100,7 +100,10 @@ If vector search returns nothing, it falls back to keyword search.
 With a cloud model, or a custom backend on another machine in your network,
 recalled memories (and in agent mode the `recall_memory` tool) are sent only if
 **Privacy → Send my recalled memories to cloud models** is on. The same rule
-applies to your About You profile and to indexed document excerpts.
+applies to your About You profile and to indexed document excerpts. An Ollama
+model counts as a cloud model when Ollama or its stored model files report it
+as one (including a copy of a cloud model saved under another name), and also
+whenever Froglips cannot tell where it runs.
 
 ### How extraction works
 
@@ -146,16 +149,19 @@ Only the text you type steers routing; the contents of attached files are
 ignored. The first stages are near-instant; the classifier only runs when the
 faster stages are unsure, and it can answer "none of these". If nothing routes,
 the active model answers (no failure). When the active model is a cloud model
-and any route is local, the classifier is skipped so your message is not sent
-to the cloud just to pick a route.
+(or one Froglips cannot confirm runs on this Mac) and any route is local (or
+not yet confirmed to be cloud), the classifier is skipped so your message is
+not sent to the cloud just to pick a route.
 
 **Cloud routes:** cloud models are marked ☁ in the route editor and on the route
-chip. The first time a route would move a conversation that has stayed on this
-Mac to a cloud model, Froglips asks first and names the provider. A custom
+chip; a model Froglips cannot place is marked ☁ too and labelled "unconfirmed".
+The first time a route would move a conversation that has stayed on this
+Mac (or may have) to a cloud model, Froglips asks first and names the provider. A custom
 backend on another machine (LAN, VPN or tailnet address) counts as leaving this
 Mac for this check. If a message
-matches a local route whose model is not loaded while a cloud model is active,
-Froglips asks before sending it to the cloud model instead.
+matches a local route whose model is not loaded while the active model is a
+cloud model (or one not confirmed to run on this Mac), Froglips asks before
+sending it to the active model instead, and says which of the two it is.
 
 **Configurations:** save a whole set of routes as a named **configuration**
 (e.g. "Hybrid cloud+local", "All-local private"), add **notes**, and switch
