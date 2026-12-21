@@ -176,6 +176,10 @@ export interface ToolDescriptor {
   writeTool: boolean;
   /** Membership in IRREVERSIBLE_TOOLS — never eligible for blanket approval. */
   irreversible: boolean;
+  /** Membership in OUTLIVES_RUN_TOOLS: what the call saves outlasts the run
+   *  (a memory, the clipboard, a saved workflow skill), so a person approves
+   *  every call and no blanket, per-run or unattended approval covers it. */
+  outlivesRun?: true;
   /** Flow / picker curation flags (mirror create-flow.ts + tool-categories.ts;
    *  asserted, not regenerated). */
   flow: {
@@ -845,6 +849,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    outlivesRun: true,
     flow: {
       pickerExposed: true,
       presetCategory: "memory",
@@ -1591,6 +1596,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     writeTool: true,
     irreversible: false,
+    outlivesRun: true,
     flow: {
       advancedForbidden: true,
       pickerExposed: true,
@@ -3866,6 +3872,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    outlivesRun: true,
     flow: {
       pickerExposed: true,
       presetCategory: "memory",
@@ -4310,6 +4317,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    outlivesRun: true,
     flow: {
       pickerExposed: true,
       presetCategory: "memory",

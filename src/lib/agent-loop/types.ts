@@ -114,11 +114,13 @@ export interface ConfirmDecision {
    *   - "aborted"           : run-level abort fired while the modal was open
    *                           OR before the gate had a chance to render
    *   - "unattended_denied" : default deny-all gate fired (no UI involved)
+   *   - "needs_person"      : an auto-approving gate met a tool only a person
+   *                           may approve (OUTLIVES_RUN_TOOLS)
    *
    * A request to a site the user did not name is sent only on "user_allow": an
    * approval nobody clicked does not count for it.
    */
-  reason?: "user_allow" | "user_deny" | "aborted" | "unattended_denied";
+  reason?: "user_allow" | "user_deny" | "aborted" | "unattended_denied" | "needs_person";
 }
 
 /** Who started a run, shown with its approvals and questions. */

@@ -18,6 +18,7 @@ import {
   verifyCommandProblem,
   visibleCommandText,
 } from "../../lib/workflow/command-text";
+import { OUTLIVES_RUN_TOOLS } from "../../lib/agent-loop/dispatch";
 import { approvedHere, CardApprovals, ReviewBanner } from "./CardSafety";
 import {
   applyMasterToggle,
@@ -957,9 +958,11 @@ export function CardForm({
             <p className="wf-field-hint" style={{ marginTop: "-4px" }}>
               When checked, this agent runs its tool calls without asking, in
               manual and scheduled runs, inside the folder you approve it for.
-              Irreversible actions such as deleting files stay blocked.
-              Unchecked: tools that need approval are refused, because a Flow
-              never stops to ask.
+              Irreversible actions such as deleting files stay blocked, and so
+              do tools that keep something after the run (saving a memory,
+              setting the clipboard, saving or deleting a skill), which need a
+              person every time. Unchecked: tools that need approval are
+              refused, because a Flow never stops to ask.
             </p>
             {draft.needsReview !== true && (
               <CardApprovals
@@ -2366,6 +2369,12 @@ function RouteEditor({
  * so a contributor adding a new tool without categorizing it produces a
  * visible signal instead of silent omission.
  */
+/** Why a tool whose effect outlasts the run never runs in a Flow. */
+const NEEDS_PERSON_HINT =
+  "Keeps something after the run (a memory, the clipboard or a saved skill), " +
+  "so a person must approve every call. A Flow has no one to ask, so calls " +
+  "to it are refused, with or without auto-approve.";
+
 const ToolPicker = memo(function ToolPicker({
   selected,
   onChange,
@@ -2461,16 +2470,23 @@ const ToolPicker = memo(function ToolPicker({
                 >
                   {cat.tools.map((tool) => {
                     const isOn = selected.includes(tool);
+                    const asks = OUTLIVES_RUN_TOOLS.has(tool);
                     return (
                       <button
                         key={tool}
                         type="button"
-                        className="wf-tool-item"
+                        className={asks ? "wf-tool-item wf-tool-item-asks" : "wf-tool-item"}
                         data-on={isOn}
                         aria-pressed={isOn}
                         onClick={() => onToggleOne(tool)}
+                        title={asks ? NEEDS_PERSON_HINT : undefined}
                       >
                         <span className="wf-tool-item-name">{tool}</span>
+                        {asks && (
+                          <span className="wf-tool-item-note" data-testid={`wf-tool-needs-person-${tool}`}>
+                            needs a person
+                          </span>
+                        )}
                         <span className="wf-tool-item-check" aria-hidden="true">
                           {isOn ? "☑" : "☐"}
                         </span>

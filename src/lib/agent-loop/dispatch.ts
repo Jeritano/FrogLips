@@ -43,6 +43,7 @@ export { safeCalculate } from "./tool-handlers/calculator";
 //   • DANGEROUS_TOOLS  ← descriptor.dangerous     (confirmation-modal gate)
 //   • WRITE_TOOLS      ← descriptor.writeTool      (blanket-write eligible)
 //   • IRREVERSIBLE_TOOLS ← descriptor.irreversible (never blanket-approve)
+//   • OUTLIVES_RUN_TOOLS ← descriptor.outlivesRun  (a person approves each call)
 //
 // The rationale comments for each membership live in tool-registry.ts beside
 // the descriptor flag they justify.
@@ -76,6 +77,15 @@ export const WRITE_TOOLS = lazyDerivedSet(() =>
  */
 export const IRREVERSIBLE_TOOLS = lazyDerivedSet(() =>
   TOOL_REGISTRY.filter((d) => d.irreversible).map((d) => d.name),
+);
+
+/**
+ * Tools whose effect outlasts the run: saving a memory, setting the clipboard,
+ * saving or deleting a workflow skill. A person approves every call; no
+ * blanket, per-run, policy or unattended (Flow) approval covers them.
+ */
+export const OUTLIVES_RUN_TOOLS = lazyDerivedSet(() =>
+  TOOL_REGISTRY.filter((d) => d.outlivesRun).map((d) => d.name),
 );
 
 /**

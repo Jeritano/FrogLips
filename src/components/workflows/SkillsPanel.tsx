@@ -16,8 +16,8 @@ interface Props {
 }
 
 /**
- * Workflows → Skills panel. Lists the procedural-memory skills an agent has
- * saved against this workflow via the `workflow_save_skill` tool, lets the
+ * Workflows → Skills panel. Lists the procedural-memory skills saved against
+ * this workflow with the `workflow_save_skill` tool, lets the
  * user inspect a skill's `steps_json`, and delete the ones they don't want
  * future agent runs to use.
  *
@@ -175,7 +175,7 @@ export function SkillsPanel({
             <EmptyState
               icon={<Wrench size={24} />}
               heading="No skills saved"
-              sub="Skills are saved by your agents when they call `workflow_save_skill`. They survive across runs of this workflow."
+              sub="Saving a skill (`workflow_save_skill`) needs a person to approve each call, and a Flow has no one to ask, so Flow cards do not save new skills. Skills saved earlier are listed here and survive across runs of this workflow."
               data-testid="skills-panel-empty"
             />
           ) : (

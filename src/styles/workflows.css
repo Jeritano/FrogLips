@@ -1275,6 +1275,15 @@
   text-overflow: ellipsis;
   min-width: 0;
 }
+/* A tool only a person may approve: refused in Flows, said beside its name. */
+.wf-tool-item.wf-tool-item-asks {
+  grid-template-columns: 1fr auto auto;
+}
+.wf-tool-item-note {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 .wf-tool-item-check {
   font-size: 14px;
   line-height: 1;

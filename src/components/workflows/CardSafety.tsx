@@ -19,6 +19,7 @@ import {
   hasSiteChoice,
   hostsNamedIn,
   needsAnySite,
+  needsPersonTools,
   reachesNetworkDirectly,
   readsAndReachesWeb,
   routeGrants,
@@ -210,6 +211,7 @@ export function ReviewBanner({
   const [seenCommand, setSeenCommand] = useState<string | null>(null);
   const verifySeen = verify != null && seenCommand === verify;
   const web = canReachWeb(card, presets);
+  const personOnly = needsPersonTools(card, presets);
   const role = presets.find((p) => p.id === card.preset)?.name ?? card.preset;
   const unavailable = workspace ? workspaceUnavailableReason(workspace) : null;
   const verifyProblem = verify ? verifyCommandProblem(verify) : null;
@@ -276,6 +278,13 @@ export function ReviewBanner({
             : "tools that need approval are refused"}
         </strong>
       </Line>
+      {personOnly.length > 0 && (
+        <Line>
+          Always refused here, because each call needs a person and keeps
+          something after the run:
+          <Tools tools={personOnly} />
+        </Line>
+      )}
       {verify && (
         <VerifyCommand
           command={verify}

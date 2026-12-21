@@ -27,6 +27,7 @@ vi.mock("../../agent-presets", () => ({
 }));
 
 import { runWorkflow } from "../runner";
+import { OUTLIVES_RUN_TOOLS } from "../../agent-loop/dispatch";
 import { isUnattendedRun } from "../../agent-loop/permissions";
 import { clearPastes, recordPaste } from "../../agent-loop/pasted-text";
 import { openEgressState } from "../../agent-loop/egress";
@@ -299,6 +300,34 @@ describe("runWorkflow — unattended opt-in", () => {
     expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
   });
 
+  it("never approves a tool whose effect outlasts the run, on any unattended run", async () => {
+    let gate: AgentRunOptions["requestConfirmation"] | undefined;
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      gate = opts.requestConfirmation;
+      return "ok";
+    });
+    const keeps = [...OUTLIVES_RUN_TOOLS].sort();
+    expect(keeps).toEqual(
+      ["clipboard_set", "remember", "workflow_delete_skill", "workflow_save_skill"],
+    );
+    for (const scheduled of [true, false]) {
+      await runWorkflow(
+        single({ ...unattendedCard(), tools: ["read_file", ...keeps] }),
+        {},
+        { model: "m", scheduled },
+      );
+      for (const tool of keeps) {
+        for (const risk of ["normal", "privileged"] as const) {
+          const r = await gate!(tool, {}, risk);
+          expect(r, `${tool}:${risk}`).toEqual({ approve: false, reason: "needs_person" });
+        }
+      }
+      // The card's other tools still run without asking.
+      expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
+      expect((await gate!("cu_click", {}, "privileged")).approve).toBe(true);
+    }
+  });
+
   it("still denies for a non-unattended card on a scheduled run", async () => {
     let gate: AgentRunOptions["requestConfirmation"] | undefined;
     runAgentLoopMock.mockImplementation(async (opts) => {
@@ -388,6 +417,25 @@ describe("runWorkflow — arming gate (fail-loud)", () => {
     );
     expect(res.status).toBe("ok");
     expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ask to arm a card for tools that need a person either way", async () => {
+    let gate: AgentRunOptions["requestConfirmation"] | undefined;
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      gate = opts.requestConfirmation;
+      return "ok";
+    });
+    const notes = { ...card("d"), tools: ["read_file", "remember"], unattended: false };
+    const res = await runWorkflow(single(notes), {}, { model: "m" });
+    expect(res.status).toBe("ok");
+    expect(await gate!("remember", {}, "privileged")).toEqual({
+      approve: false,
+      reason: "needs_person",
+    });
+    // Another dangerous tool beside it still needs arming.
+    await expect(
+      runWorkflow(single({ ...notes, tools: ["remember", "write_file"] }), {}, { model: "m" }),
+    ).rejects.toThrow(/needs arming — it uses write_file but/);
   });
 
   it("does NOT fire for a read-only card", async () => {

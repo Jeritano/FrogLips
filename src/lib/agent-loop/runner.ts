@@ -29,6 +29,7 @@ import {
   executeTool,
   formatToolError,
   isReadOnlyTool,
+  OUTLIVES_RUN_TOOLS,
   parseToolArgs,
   recordAuditSafe,
   toolCallSig,
@@ -434,6 +435,7 @@ const VALID_DENY_REASONS = new Set([
   "user_deny",
   "aborted",
   "unattended_denied",
+  "needs_person",
 ]);
 
 /** Per-reason text shown to the model in the rejection body. */
@@ -443,6 +445,11 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
   unattended_denied:
     "Tool call denied by the default unattended gate. " +
     "Enable the card's `unattended` flag and ensure the tool name is in the card's allowlist.",
+  needs_person:
+    "Not run: this tool keeps something after the run (a memory, the clipboard " +
+    "or a saved workflow skill), so a person must approve each call, and this " +
+    "run approves calls without one. Do not retry it; report what you would " +
+    "have saved instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
 // oscillation (which a one-turn-back check never catches) trips the guard.
@@ -1812,8 +1819,11 @@ async function runLeasedAgentLoop(
             );
             continue;
           }
+          // A tool whose effect outlasts the run asks a person every time:
+          // no policy or advance approval covers it.
           if (
-            policyVerdict === "auto" ||
+            !OUTLIVES_RUN_TOOLS.has(fnName) &&
+            (policyVerdict === "auto" ||
             coveredByAdvanceApproval(
               fnName,
               args,
@@ -1829,7 +1839,7 @@ async function runLeasedAgentLoop(
                 filesChangedUnasked: changedUnaskedFor(fnName, args),
               },
               workspaceRoot,
-            )
+            ))
           ) {
             auditApproval = "session_allowed";
           } else {

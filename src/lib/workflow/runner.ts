@@ -7,7 +7,7 @@ import type {
 } from "../../types";
 import type { AgentRunOptions } from "../agent-loop";
 import { runAgentLoop } from "../agent-loop";
-import { IRREVERSIBLE_TOOLS } from "../agent-loop/dispatch";
+import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS } from "../agent-loop/dispatch";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 import { loadAllPresets } from "../agent-presets";
@@ -281,7 +281,11 @@ function unarmedDangerousError(
   presets: ReturnType<typeof loadAllPresets>,
 ): string | null {
   if (card.unattended === true) return null;
-  const dangerous = dangerousCapabilities(card, presets);
+  // Tools only a person may approve are refused either way; arming the card
+  // would not change that, so they do not call for it.
+  const dangerous = dangerousCapabilities(card, presets).filter(
+    (t) => !OUTLIVES_RUN_TOOLS.has(t),
+  );
   if (dangerous.length === 0) return null;
   const list = dangerous.join(", ");
   return (
@@ -310,14 +314,18 @@ async function askToContinue(
   }
 }
 
-/** Default confirmation gate for cards that have NOT opted into unattended: deny every dangerous call. */
-const denyAll: AgentRunOptions["requestConfirmation"] = async () => ({
+/** Default confirmation gate for cards that have NOT opted into unattended:
+ *  deny every dangerous call. A tool only a person may approve says so, since
+ *  turning on unattended would not let it run either. */
+const denyAll: AgentRunOptions["requestConfirmation"] = async (toolName) => ({
   approve: false,
-  reason: "unattended_denied",
+  reason: OUTLIVES_RUN_TOOLS.has(toolName) ? "needs_person" : "unattended_denied",
 });
 
 /**
- * Approve everything EXCEPT irreversible tools. Used for cards with
+ * Approve everything EXCEPT irreversible tools and tools whose effect outlasts
+ * the run (OUTLIVES_RUN_TOOLS: a person approves each of those, and an
+ * unattended card has nobody to ask). Used for cards with
  * `unattended === true`. Irreversible tools (`delete_path` / `kill_process` /
  * `agent_undo`) destroy state in ways no later agent call can recover, so a
  * non-interactive blanket approval must NOT satisfy them — they always require
@@ -336,6 +344,9 @@ const approveAll: AgentRunOptions["requestConfirmation"] = async (
 ) => {
   if (IRREVERSIBLE_TOOLS.has(toolName)) {
     return { approve: false, reason: "unattended_denied" };
+  }
+  if (OUTLIVES_RUN_TOOLS.has(toolName)) {
+    return { approve: false, reason: "needs_person" };
   }
   // A call the risk check marks destructive (protected, startup or settings
   // locations, moves of folders that hold them, destructive commands or
@@ -458,9 +469,9 @@ function buildCardOptions(
   // Approval gate. Per the workflow UX contract, the per-card `unattended`
   // checkbox in the CardForm is the SOLE approval surface. When checked, the
   // card runs the tool calls it issues without prompting, except irreversible
-  // tools and calls the risk check marks destructive or piped from the network
-  // (see approveAll). The user opted in explicitly at edit time on their own
-  // machine.
+  // tools, tools whose effect outlasts the run, and calls the risk check marks
+  // destructive or piped from the network (see approveAll). The user opted in
+  // explicitly at edit time on their own machine.
   //
   // When unchecked, the card uses the caller-supplied gate (default deny-all),
   // so a card without the checkbox NEVER auto-runs a dangerous tool.
