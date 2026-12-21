@@ -3244,7 +3244,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Unified diff between two arbitrary files (works outside git repos via `git diff --no-index`). Each side ≤ 4 MiB. Returns {diff, identical}. Read-only — no approval needed.",
+        "Unified diff between two files, not folders (works outside git repos via `git diff --no-index`). Each side ≤ 4 MiB. Returns {diff, identical}. Read-only — no approval needed.",
       parameters: {
         type: "object",
         properties: {

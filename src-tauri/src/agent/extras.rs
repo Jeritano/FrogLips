@@ -339,7 +339,7 @@ pub async fn hash_file(path: String, algorithm: String) -> Result<HashResult, St
 
 // ── (3) diff_files ─────────────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct DiffResult {
     pub diff: String,
     pub identical: bool,
@@ -349,7 +349,9 @@ const MAX_DIFF_INPUT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per side
 
 /// Unified diff between two arbitrary files. Uses `git diff --no-index`
 /// which works outside repos and produces standard unified output, started by
-/// the same launcher as the git tools. Each side is capped at 4 MiB.
+/// the same launcher as the git tools. Each side is capped at 4 MiB. Both
+/// sides must be regular files: git would compare two folders file by file,
+/// with no way to leave out the files the read tools refuse.
 pub async fn diff_files(left: String, right: String) -> Result<DiffResult, String> {
     let lp = validate_for_read(&left).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let rp = validate_for_read(&right).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
@@ -357,6 +359,12 @@ pub async fn diff_files(left: String, right: String) -> Result<DiffResult, Strin
         let m = tokio::fs::symlink_metadata(p)
             .await
             .map_err(|e| ok_err("not_found", e.to_string()))?;
+        if !m.file_type().is_file() {
+            return Err(ok_err(
+                "invalid_argument",
+                "diff_files compares two files, not folders",
+            ));
+        }
         if m.len() > MAX_DIFF_INPUT_BYTES {
             return Err(ok_err(
                 "too_large",
@@ -577,6 +585,39 @@ mod tests {
 
     fn s(p: &Path) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn diff_files_compares_files_and_refuses_folders() {
+        workspace(|root| {
+            for (name, text) in [
+                ("l/.env", concat!("TOKEN=", "dummy-left\n")),
+                ("r/.env", concat!("TOKEN=", "dummy-right\n")),
+                ("a.txt", "one\n"),
+                ("b.txt", "two\n"),
+            ] {
+                std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+                std::fs::write(root.join(name), text).unwrap();
+            }
+            let err = block_on(diff_files(s(&root.join("l")), s(&root.join("r")))).unwrap_err();
+            assert!(err.contains("not folders"), "{err}");
+            assert!(!err.contains("dummy"), "{err}");
+            let err = block_on(diff_files(s(&root.join("a.txt")), s(&root.join("r")))).unwrap_err();
+            assert!(err.contains("not folders"), "{err}");
+            if std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                let d =
+                    block_on(diff_files(s(&root.join("a.txt")), s(&root.join("b.txt")))).unwrap();
+                assert!(
+                    d.diff.contains("-one") && d.diff.contains("+two"),
+                    "{}",
+                    d.diff
+                );
+            }
+        });
     }
 
     #[test]
