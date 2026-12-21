@@ -281,7 +281,7 @@ fn unlockable(dir: &Path, home: Option<&Path>) -> bool {
         }
     }
     let tool_install = |d: &Path| {
-        d.join("bin/brew").is_file()
+        d.ancestors().any(|a| a.join("bin/brew").is_file())
             || home.is_some_and(|h| {
                 d.strip_prefix(h)
                     .ok()
