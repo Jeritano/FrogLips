@@ -9,6 +9,7 @@ import type { LanguageFn } from "highlight.js";
 // against, and lazy-loading the fallback would race the very first render.
 import plaintext from "highlight.js/lib/languages/plaintext";
 import createDOMPurify from "dompurify";
+import { ownValue } from "./own-key";
 // KaTeX (the ~260 KB typesetter + its ~270 KB of bundled fonts/CSS) is loaded
 // LAZILY — see the "Lazy KaTeX" section below. A static `import katex from
 // "katex"` here would drag the whole library + stylesheet into the synchronous
@@ -96,7 +97,7 @@ const GRAMMAR_ALIASES: Record<string, string> = {
 };
 
 function canonicalGrammar(lang: string): string {
-  return GRAMMAR_ALIASES[lang] ?? lang;
+  return ownValue(GRAMMAR_ALIASES, lang) ?? lang;
 }
 
 // Names we've already kicked off (or completed) a load for — so a code-heavy
@@ -611,7 +612,7 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     dlBtn.type = "button";
     // Inferred filename — the delegated handler reads `data-filename` to build
     // the download blob. e.g. python → snippet.py.
-    const ext = LANG_FILE_EXT[lang] ?? "txt";
+    const ext = ownValue(LANG_FILE_EXT, lang) ?? "txt";
     dlBtn.setAttribute("data-filename", `snippet.${ext}`);
     dlBtn.title = `Download as snippet.${ext}`;
     dlBtn.textContent = "Download";
@@ -773,7 +774,7 @@ function texLengthEm(n: number, unit: string): number | null {
   if (unit === "em") return n;
   if (unit === "ex") return n * 0.431;
   if (unit === "mu") return n / 18;
-  const pt = TEX_PT_PER_UNIT[unit];
+  const pt = ownValue(TEX_PT_PER_UNIT, unit);
   return pt === undefined ? null : (n * pt) / 10;
 }
 

@@ -18,6 +18,8 @@
  *   3. Bare `<name>:cloud` — last resort for cloud models with no size chips.
  */
 
+import { ownValue } from "./own-key";
+
 /** base family name → verified cloud pull id. */
 export const KNOWN_CLOUD_TAGS: Record<string, string> = {
   "kimi-k2-thinking": "kimi-k2-thinking:cloud",
@@ -62,7 +64,7 @@ function largestSizeToken(sizes: string[]): string | null {
 export function resolveCloudPullId(name: string, sizes: string[] = []): string {
   // Already tagged (defensive — library names are bare families).
   if (name.includes(":")) return name;
-  const known = KNOWN_CLOUD_TAGS[name];
+  const known = ownValue(KNOWN_CLOUD_TAGS, name);
   if (known) return known;
   const largest = largestSizeToken(sizes);
   if (largest) return `${name}:${largest}-cloud`;
