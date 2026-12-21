@@ -3,7 +3,9 @@
 
 import securityManifest from "../../../src-tauri/security-manifest.json";
 import {
+  ABSOLUTE_TOKENS,
   foldPath,
+  HOME_TOKENS,
   holdsProtectedPath,
   isCredentialName,
   isHomeConfigLocation,
@@ -137,10 +139,6 @@ export function collapsePath(p: string): string {
   return out.join("/");
 }
 
-const HOME_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.homeRelative.map((e) => e.path.toLowerCase());
-const ABSOLUTE_TOKENS: readonly string[] =
-  securityManifest.protectedPaths.absolute.map((e) => e.path.toLowerCase());
 
 /** Locations the manifest's protected paths do not list whose content shells
  *  or build tools run, that hold credentials, or that hold project policy. */

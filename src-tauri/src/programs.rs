@@ -232,14 +232,133 @@ fn trusted_in(
         return false;
     };
     let guarded = |x: &Path| rows.blocks_write(x) || x.parent().is_some_and(|d| !writable_by_me(d));
-    let fixed = |dir: &Path| {
-        rows.blocks_write(dir)
-            || match std::fs::symlink_metadata(dir) {
-                Ok(m) => m.uid() == 0 && !writable_by_me(dir),
-                Err(_) => dir.parent().is_some_and(|d| !writable_by_me(d)),
-            }
+    guarded(p) && guarded(&real) && code_folders(p, home).iter().all(|d| fixed_in(d, rows))
+}
+
+/// True when nothing in the agent sandbox can change `dir` or what is in it:
+/// it is write-protected, or owned by root and not writable by this user (a
+/// missing one: its folder is not writable by this user).
+pub fn out_of_sandbox_reach(dir: &Path) -> bool {
+    dir.is_absolute() && fixed_in(dir, &crate::security_manifest::protected_rows())
+}
+
+fn fixed_in(dir: &Path, rows: &crate::security_manifest::ProtectedRows) -> bool {
+    rows.blocks_write(dir)
+        || match std::fs::symlink_metadata(dir) {
+            Ok(m) => m.uid() == 0 && !writable_by_me(dir),
+            Err(_) => dir.parent().is_some_and(|d| !writable_by_me(d)),
+        }
+}
+
+/// Variables of a program's environment that name folders it finds programs
+/// or loads code from, `:`-separated.
+const FOLDER_LIST_VARS: &[&str] = &[
+    "PATH",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "RUBYLIB",
+    "GEM_PATH",
+    "GEM_HOME",
+    "PERL5LIB",
+];
+
+/// Variables whose value names a file or folder a shell, interpreter or
+/// library loads code from on start.
+const STARTUP_FILE_VARS: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PYTHONSTARTUP",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+];
+
+/// Variables holding interpreter options, some of which load code from a
+/// path (`--require /x.js`, `-javaagent:/x.jar`).
+const OPTION_VARS: &[&str] = &[
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+];
+
+/// Why a variable in the environment of a program the app starts outside the
+/// sandbox would let that program run code the sandbox can change, or None.
+/// Covered: the search-path variables, startup-file variables, interpreter
+/// options that name a path, and the variables that move a toolchain a
+/// launcher dispatches to (`RUSTUP_HOME`, a `RUSTUP_TOOLCHAIN` path).
+pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
+    let changeable = |p: &Path| !out_of_sandbox_reach(p);
+    let refuse = |p: &str| {
+        Some(format!(
+            "its variable {key} names {p}, which the agent sandbox can change, so what the \
+             server runs from there could be changed by an agent command. Use a folder \
+             installed with Homebrew or in a toolchain folder Froglips protects, or leave \
+             {key} out"
+        ))
     };
-    guarded(p) && guarded(&real) && code_folders(p, home).iter().all(|d| fixed(d))
+    let not_absolute = |p: &str| {
+        Some(format!(
+            "its variable {key} names {p}, which is not an absolute path, so where it leads \
+             is not known"
+        ))
+    };
+    let mut folders: Vec<&str> = Vec::new();
+    if FOLDER_LIST_VARS.contains(&key) {
+        folders.extend(value.split(':').filter(|d| !d.is_empty()));
+    } else if STARTUP_FILE_VARS.contains(&key)
+        || crate::security_manifest::is_dispatch_variable(key)
+    {
+        folders.push(value);
+    } else if key == "RUSTUP_TOOLCHAIN" {
+        folders.extend(Some(value).filter(|v| v.contains('/')));
+    } else if OPTION_VARS.contains(&key) {
+        for word in value.split_whitespace() {
+            let path = word.rsplit(['=', ':']).next().unwrap_or(word);
+            if word.contains('/') && !path.starts_with('/') {
+                return not_absolute(word);
+            }
+            if path.starts_with('/') {
+                folders.push(path);
+            }
+        }
+    }
+    for f in folders {
+        let p = Path::new(f);
+        if !p.is_absolute() {
+            return not_absolute(f);
+        }
+        if changeable(p) {
+            return refuse(f);
+        }
+    }
+    None
+}
+
+/// The interpreter that the script at `p` runs when its `env` line is looked
+/// up along `dirs`, as a program started with that `PATH` finds it. None for
+/// a file that is no script or names its interpreter by absolute path.
+pub fn env_interpreter_along(p: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
+    use std::io::Read;
+    let real = std::fs::canonicalize(p).ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(real)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let named = interpreter_in(&String::from_utf8_lossy(&head))?;
+    if named.is_absolute() {
+        return None;
+    }
+    dirs.iter()
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(&named))
+        .find(|c| c.is_file())
 }
 
 /// An executable file at an absolute path, owned by root or this user and
@@ -503,6 +622,12 @@ fn collect_code_folders(
             out.push(d);
         }
     };
+    // A launcher that runs a toolchain from another folder (a rustup proxy).
+    if let Some(name) = real.file_name().and_then(|n| n.to_str()) {
+        for d in crate::security_manifest::dispatched_folders(name, home) {
+            push(d);
+        }
+    }
     if let Some((prefix, formula, keg)) = keg_of(&real) {
         for f in std::iter::once(formula).chain(runtime_dependencies(&keg)) {
             if let Some(v) = f.strip_prefix("python@") {
@@ -683,8 +808,8 @@ pub fn interpreter_in(head: &str) -> Option<PathBuf> {
 /// copy is the one [`find`] would choose: the first in [`lookup_order`],
 /// outside `PATH`, that is a [`runnable_file`] and loads code from no
 /// [`unlockable`] folder. Copies after it, and copies that load code from a
-/// project, are left writable and so are not trusted. The app programs' names
-/// in writable system folders and the paths in [`chosen_programs`] are kept
+/// project, are left writable and so are not trusted. The system folders this
+/// user can write to, whole, and the paths in [`chosen_programs`] are kept
 /// even when missing. All are write-protected like the manifest's rows, so a
 /// sandboxed child cannot change code the app later runs outside the sandbox.
 /// The folders are found anew for each child: a program installed or upgraded
@@ -705,10 +830,10 @@ fn runtime_folders_with(home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBuf>
         }
     };
     let mut outside_path = system_dirs();
-    for name in APP_PROGRAMS {
-        for d in &outside_path {
-            add(d.join(name), &mut out);
-        }
+    // A new program in one of these would shadow a system command for the app
+    // and for the user's own terminal.
+    for d in &outside_path {
+        add(d.clone(), &mut out);
     }
     for p in chosen {
         add(p.clone(), &mut out);
@@ -879,8 +1004,10 @@ mod tests {
         ] {
             assert!(rows.blocks_write(&p), "{p:?}");
         }
-        // Other tools and Pythons uv keeps stay writable.
-        assert!(!rows.blocks_write(&home.join(".local/share/uv/tools/ruff/x.pth")));
+        // So are the other tools uv keeps: the links in ~/.local/bin run them.
+        assert!(rows.blocks_write(&home.join(".local/share/uv/tools/ruff/x.pth")));
+        // uv's cache stays writable.
+        assert!(!rows.blocks_write(&home.join(".cache/uv/archive-v0/x.py")));
         // The environment's base Python does not read the user's own packages.
         assert!(!rows.blocks_write(&home.join("Library/Python/3.99/lib/x.py")));
         for p in [
@@ -1146,8 +1273,96 @@ mod tests {
             for name in APP_PROGRAMS {
                 assert!(rows.blocks_write(&dir.join(name)), "{dir:?}/{name}");
             }
-            assert!(!rows.blocks_write(&dir.join("some-other-tool")));
+            // A new name there would shadow a system command too.
+            assert!(rows.blocks_write(&dir.join("some-other-tool")));
         }
+    }
+
+    /// A rustup proxy in a protected folder is trusted only through the
+    /// toolchain folder it runs: that folder is among the code it loads.
+    #[test]
+    fn a_rustup_proxy_counts_the_toolchains_it_runs() {
+        let _system = NoSystemDirs::new();
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        let rustup = home.join(".cargo/bin/rustup");
+        exe(&rustup, 0o755);
+        // A program, not a script.
+        std::fs::write(&rustup, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        link(&rustup, &home.join(".cargo/bin/cargo"));
+        std::fs::create_dir_all(home.join(".rustup/toolchains/stable/bin")).unwrap();
+        let cargo = home.join(".cargo/bin/cargo");
+        assert!(code_folders(&cargo, Some(&home)).contains(&home.join(".rustup")));
+        // With the toolchains protected (the manifest does), it is trusted.
+        assert!(trusted_in(&cargo, Some(&home), &rows_for(&home)));
+        // With only the proxy's folder protected, what it runs stays open.
+        let only_bin = crate::security_manifest::ProtectedRows {
+            write: vec![home.join(".cargo/bin")],
+            ..Default::default()
+        };
+        assert!(!trusted_in(&cargo, Some(&home), &only_bin));
+    }
+
+    #[test]
+    fn a_launch_environment_may_name_only_folders_the_sandbox_cannot_change() {
+        let t = tempfile::tempdir().unwrap();
+        let open = std::fs::canonicalize(t.path()).unwrap();
+        let o = open.to_string_lossy().into_owned();
+        for (k, v) in [
+            ("PATH", format!("{o}:/usr/bin")),
+            ("PATH", "/usr/bin:bin".to_string()),
+            ("NODE_PATH", o.clone()),
+            ("PYTHONPATH", format!("/usr/lib:{o}/src")),
+            ("RUSTUP_HOME", o.clone()),
+            ("RUSTUP_TOOLCHAIN", format!("{o}/tc")),
+            (
+                "NODE_OPTIONS",
+                format!("--max-old-space-size=4096 --require {o}/x.js"),
+            ),
+            ("NODE_OPTIONS", "--import=./x.mjs".to_string()),
+            ("JAVA_TOOL_OPTIONS", format!("-javaagent:{o}/a.jar")),
+            ("BASH_ENV", format!("{o}/env.sh")),
+            ("OPENSSL_CONF", format!("{o}/openssl.cnf")),
+        ] {
+            assert!(launch_env_problem(k, &v).is_some(), "{k}={v}");
+        }
+        for (k, v) in [
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("RUSTUP_TOOLCHAIN", "stable"),
+            (
+                "NODE_OPTIONS",
+                "--max-old-space-size=4096 --enable-source-maps",
+            ),
+            ("OPENSSL_CONF", "/etc/ssl/openssl.cnf"),
+            ("API_TOKEN", "anything"),
+            ("NODE_PATH", ""),
+        ] {
+            assert_eq!(launch_env_problem(k, v), None, "{k}={v}");
+        }
+        let msg = launch_env_problem("PATH", &format!("{o}:/usr/bin")).unwrap();
+        assert!(msg.contains("PATH") && msg.contains(&o), "{msg}");
+    }
+
+    #[test]
+    fn an_env_line_is_looked_up_along_the_path_the_program_gets() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let launcher = root.join("bin/npx");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/usr/bin/env node\n").unwrap();
+        exe(&root.join("a/node"), 0o755);
+        exe(&root.join("b/node"), 0o755);
+        let along = |dirs: &[&str]| {
+            env_interpreter_along(
+                &launcher,
+                &dirs.iter().map(|d| root.join(d)).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(along(&["b", "a"]), Some(root.join("b/node")));
+        assert_eq!(along(&["missing", "a"]), Some(root.join("a/node")));
+        assert_eq!(along(&["missing"]), None);
+        std::fs::write(&launcher, "#!/usr/bin/python3\n").unwrap();
+        assert_eq!(along(&["a"]), None);
     }
 
     #[test]
@@ -1273,6 +1488,9 @@ mod tests {
         }
         // Ordinary build output stays writable.
         assert!(!rows.blocks_write(&home.join(".cargo/registry/cache/x")));
-        assert!(!rows.blocks_write(&home.join(".llmpm/models/x")));
+        assert!(!rows.blocks_write(&home.join(".llmpm/cache/x")));
+        // The models llmpm serve loads are not.
+        assert!(rows.blocks_write(&home.join(".llmpm/models/x")));
+        assert!(rows.blocks_write(&home.join(".llmpm/registry.json")));
     }
 }

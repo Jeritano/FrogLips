@@ -1262,11 +1262,40 @@ fn child_env(
             if !proxy.is_empty() && crate::net::is_proxy_env_key(k) {
                 continue;
             }
+            // A search path or toolchain variable may name only folders the
+            // agent sandbox cannot change.
+            if let Some(problem) = crate::programs::launch_env_problem(k, v) {
+                bail!("{problem}");
+            }
+            // The server's own value replaces the app's (one entry per name).
+            out.retain(|(o, _)| o != k);
             out.push((k.clone(), v.clone()));
         }
     }
     out.extend(proxy.iter().map(|(k, v)| (k.to_string(), v.clone())));
     Ok(out)
+}
+
+/// When the server's `PATH` replaces the app's, the interpreter a script
+/// launcher's `env` line finds along it must pass the same check as the
+/// launcher.
+fn check_interpreter_along(
+    program: &std::path::Path,
+    env: &[(String, String)],
+) -> std::result::Result<(), String> {
+    let Some((_, path)) = env.iter().find(|(k, _)| k == "PATH") else {
+        return Ok(());
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+    match crate::programs::env_interpreter_along(program, &dirs) {
+        Some(i) if !crate::programs::trusted(&i) => Err(format!(
+            "{} runs {} along the server's PATH, and that copy, or the code it loads, is in \
+             a folder the agent sandbox can change",
+            program.display(),
+            i.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub async fn start_server(
@@ -1369,7 +1398,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     let search_path = crate::programs::search_path()
         .to_string_lossy()
         .into_owned();
-    cmd.envs(child_env(
+    let child_vars = child_env(
         env.as_ref(),
         &launcher_env(&launchers),
         &proxy_pairs,
@@ -1377,7 +1406,10 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
             "PATH" => Some(search_path.clone()),
             _ => std::env::var(k).ok(),
         },
-    )?);
+    )
+    .map_err(|e| started(e.to_string()))?;
+    check_interpreter_along(&program, &child_vars).map_err(started)?;
+    cmd.envs(child_vars);
 
     let mut child = cmd
         .spawn()
@@ -3927,6 +3959,68 @@ done
         // Turning the proxy off never blocks.
         assert!(stdio_proxy_current("fs", p, None).is_ok());
         assert!(stdio_proxy_current("fs", None, None).is_ok());
+    }
+
+    /// A server's own PATH replaces the app's search path, once, and only
+    /// when the sandbox cannot change any folder in it.
+    #[test]
+    fn a_servers_own_path_must_name_folders_the_sandbox_cannot_change() {
+        let inherited = |k: &str| (k == "PATH").then(|| "/opt/homebrew/bin:/usr/bin".to_string());
+        let t = tempfile::tempdir().unwrap();
+        let open = std::fs::canonicalize(t.path()).unwrap();
+        let own = |v: String| -> HashMap<String, String> {
+            [("PATH".to_string(), v)].into_iter().collect()
+        };
+        let err = child_env(
+            Some(&own(format!("{}:/usr/bin", open.display()))),
+            &[],
+            &[],
+            inherited,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(&open.display().to_string()), "{err}");
+        let env = child_env(Some(&own("/usr/bin:/bin".into())), &[], &[], inherited).unwrap();
+        let paths: Vec<&str> = env
+            .iter()
+            .filter(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/usr/bin:/bin"]);
+        // Without one, the app's search path is used.
+        let env = child_env(None, &[], &[], inherited).unwrap();
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == "/opt/homebrew/bin:/usr/bin"));
+        // Interpreter search variables follow the same rule.
+        let py: HashMap<String, String> = [("PYTHONPATH".to_string(), open.display().to_string())]
+            .into_iter()
+            .collect();
+        assert!(child_env(Some(&py), &[], &[], inherited).is_err());
+    }
+
+    #[test]
+    fn the_interpreter_a_launcher_finds_along_the_servers_path_is_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let launcher = root.join("npx");
+        std::fs::write(&launcher, "#!/usr/bin/env node\n").unwrap();
+        let node = root.join("bin/node");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = vec![(
+            "PATH".to_string(),
+            format!("{}:/usr/bin", root.join("bin").display()),
+        )];
+        let err = check_interpreter_along(&launcher, &env).unwrap_err();
+        assert!(err.contains(&node.display().to_string()), "{err}");
+        // No server PATH, or one that finds a copy outside the sandbox's reach.
+        assert!(check_interpreter_along(&launcher, &[]).is_ok());
+        std::fs::write(&launcher, "#!/usr/bin/env sh\n").unwrap();
+        let env = vec![("PATH".to_string(), "/bin:/usr/bin".to_string())];
+        assert!(check_interpreter_along(&launcher, &env).is_ok());
     }
 
     #[test]

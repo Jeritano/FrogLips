@@ -33,10 +33,13 @@ describe("protected-paths", () => {
       "/users/u/.config",
       "/users/u/.config/",
       "/users/u/library/application support/google",
-      "/applications",
+      "/opt",
     ]) {
       expect(holdsProtectedPath(p), p).toBe(true);
     }
+    // The app folders are protected entries themselves.
+    expect(matchesProtectedPath("/applications/x.app")).toBe(true);
+    expect(matchesProtectedPath("/users/u/applications")).toBe(true);
     for (const p of [
       "/users/u/projects",
       "/users/u/.config/gh/hosts.yml",
@@ -102,6 +105,37 @@ describe("protected-paths", () => {
       true,
     );
     expect(holdsProtectedPath(foldPath("/Users/u/proj"))).toBe(false);
+  });
+
+  it("protects what programs outside the sandbox run later, from the same inventory", () => {
+    for (const p of [
+      "/Users/u/.zcompdump-host-5.9",
+      "/Users/u/.cache/p10k-instant-prompt-u.zsh",
+      "/Users/u/.config/zsh/.zshrc",
+      "/Users/u/.gradle/init.gradle.kts",
+      "/Users/u/.sbt/1.0/global.sbt",
+      "/Users/u/.rustup/toolchains/stable/bin/rustc",
+      "/Users/u/.nvm/versions/node/v20/bin/node",
+      "/Users/u/go/bin/gopls",
+      "/Users/u/.ollama/models/manifests/x",
+      "/Users/u/.cache/huggingface/hub/x",
+      "/opt/homebrew/bin/git",
+      "/opt/homebrew/Cellar/git/1/bin/git",
+      "/Applications/Evil.app",
+      "~/Applications/Evil.app",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/opt/homebrew/var/log/x",
+      "/Users/u/.cargo/registry/cache/x",
+      "/Users/u/proj/go/bin/x",
+      "/Users/u/proj/applications/x",
+      "/Users/u/.cache/pip/x",
+      "/Users/u/Library/pnpm/store/x",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
   });
 
   it("reads the data volume's spelling of home as home", () => {

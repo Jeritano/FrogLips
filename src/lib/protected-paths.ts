@@ -43,13 +43,89 @@ export function isLookalikeHiddenName(name: string): boolean {
 }
 
 type Row = { path: string };
+type Group = {
+  dirs?: string[];
+  paths: string[];
+  except?: string[];
+};
+/** A folder pattern whose matching entries are protected, below home
+ *  (`home`) or absolute. */
+type StartupFolder = {
+  home: boolean;
+  path: string;
+  names: string[];
+  except: string[];
+};
+
+/**
+ * The manifest's `runsLater` inventory as rows and patterns, lexically: a
+ * group's `~` bases and absolute bases, and for `$ZDOTDIR` home and the XDG
+ * zsh folder. Folders that variables or startup files move are known only
+ * to the Rust gates.
+ */
+function runsLater(): {
+  home: string[];
+  homeOnly: string[];
+  absolute: string[];
+  folders: StartupFolder[];
+} {
+  const out = {
+    home: [] as string[],
+    homeOnly: [] as string[],
+    absolute: [] as string[],
+    folders: [] as StartupFolder[],
+  };
+  for (const g of securityManifest.runsLater.groups as Group[]) {
+    const bases: { home: boolean; path: string }[] = [];
+    for (const d of g.dirs ?? []) {
+      if (d === "$ZDOTDIR") {
+        bases.push({ home: true, path: "" }, { home: true, path: ".config/zsh" });
+      } else if (d === "~") bases.push({ home: true, path: "" });
+      else if (d.startsWith("~/")) bases.push({ home: true, path: d.slice(2) });
+      else if (d.startsWith("/")) bases.push({ home: false, path: d.slice(1) });
+    }
+    for (const b of bases) {
+      for (const rel of g.paths) {
+        const full = [b.path, rel].filter(Boolean).join("/");
+        if (!full.includes("*")) {
+          if (!b.home) out.absolute.push(`/${full}`);
+          // Ordinary names (`node_modules`, `go/bin`) count only in home.
+          else if (/^(?:\.|library(?:\/|$))/i.test(full)) out.home.push(full);
+          else out.homeOnly.push(full);
+          continue;
+        }
+        const parts = full.split("/");
+        const name = parts.pop() ?? "";
+        out.folders.push({
+          home: b.home,
+          path: parts.join("/"),
+          names: [name],
+          except: g.except ?? [],
+        });
+      }
+    }
+  }
+  return out;
+}
+const RUNS_LATER = runsLater();
+
 const homeRows: readonly Row[] = securityManifest.protectedPaths.homeRelative;
 const absoluteRows: readonly Row[] = securityManifest.protectedPaths.absolute;
 
-const HOME_TOKENS: readonly string[] = homeRows.map((r) => foldPath(r.path));
-const ABSOLUTE_TOKENS: readonly string[] = absoluteRows.map((r) =>
-  foldPath(r.path),
-);
+/** Every protected row below home, folded: the manifest's rows and the
+ *  inventory's. */
+export const HOME_TOKENS: readonly string[] = [
+  ...homeRows.map((r) => r.path),
+  ...RUNS_LATER.home,
+].map(foldPath);
+/** Protected rows with ordinary names, folded: they count directly in home
+ *  only, not wherever the name appears. */
+const HOME_ONLY_TOKENS: readonly string[] = RUNS_LATER.homeOnly.map(foldPath);
+/** Every absolute protected row, folded. */
+export const ABSOLUTE_TOKENS: readonly string[] = [
+  ...absoluteRows.map((r) => r.path),
+  ...RUNS_LATER.absolute,
+].map(foldPath);
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const HOME_TOKEN_RES: readonly RegExp[] = HOME_TOKENS.map(
@@ -58,6 +134,9 @@ const HOME_TOKEN_RES: readonly RegExp[] = HOME_TOKENS.map(
 
 /** `~` or `/Users/<name>`, as typed by the model. */
 const HOME_ROOT = String.raw`(?:~|/users/[^/]+)`;
+const HOME_ONLY_RES: readonly RegExp[] = HOME_ONLY_TOKENS.map(
+  (t) => new RegExp(`^${HOME_ROOT}/${escapeRe(t)}(/|$)`),
+);
 
 /** Folders that hold a protected entry, relative to home or absolute. */
 function ancestorsOf(token: string): string[] {
@@ -67,7 +146,9 @@ function ancestorsOf(token: string): string[] {
   return out;
 }
 const HOME_ANCESTOR_RE = new RegExp(
-  `^${HOME_ROOT}(?:/(?:${[...new Set(HOME_TOKENS.flatMap(ancestorsOf))]
+  `^${HOME_ROOT}(?:/(?:${[
+    ...new Set([...HOME_TOKENS, ...HOME_ONLY_TOKENS].flatMap(ancestorsOf)),
+  ]
     .map(escapeRe)
     .join("|")}))?/?$`,
 );
@@ -80,31 +161,35 @@ const ABSOLUTE_ANCESTORS: ReadonlySet<string> = new Set(
 /** One folded name glob as a regex body: `*` matches within one name. */
 const globRe = (g: string) => g.split("*").map(escapeRe).join("[^/]*");
 
-type StartupFolder = { path: string; names: string[] };
-const STARTUP_FOLDERS: readonly StartupFolder[] =
-  securityManifest.startupCodeFolders.folders;
+const STARTUP_FOLDERS: readonly StartupFolder[] = RUNS_LATER.folders;
 
-/** A startup-code folder's names below home as regex bodies; none for home. */
+/** A startup-code folder's names below its root as regex bodies. */
 const folderParts = (path: string): string[] => {
   const folded = foldPath(path);
   return folded ? folded.split("/").map(globRe) : [];
 };
+const rootOf = (f: StartupFolder) => (f.home ? HOME_ROOT : "");
+const namesRe = (names: string[]) =>
+  `/(?:${names.map((n) => globRe(foldName(n))).join("|")})(?:/|$)`;
 
-/** Entries in startup-code folders (`*.pth` in the Python user site). */
-const STARTUP_ENTRY_RES: readonly RegExp[] = STARTUP_FOLDERS.map(
-  (f) =>
-    new RegExp(
-      `^${HOME_ROOT}${folderParts(f.path)
-        .map((p) => `/${p}`)
-        .join("")}/(?:${f.names.map((n) => globRe(foldName(n))).join("|")})(?:/|$)`,
-    ),
-);
+/** Entries in startup-code folders (`*.pth` in the Python user site), each
+ *  with the entries it leaves out. */
+const STARTUP_ENTRY_RES: readonly { re: RegExp; except: RegExp | null }[] =
+  STARTUP_FOLDERS.map((f) => {
+    const folder = `^${rootOf(f)}${folderParts(f.path)
+      .map((p) => `/${p}`)
+      .join("")}`;
+    return {
+      re: new RegExp(`${folder}${namesRe(f.names)}`),
+      except: f.except.length ? new RegExp(`${folder}${namesRe(f.except)}`) : null,
+    };
+  });
 
-/** A startup-code folder or a folder between home and it. */
+/** A startup-code folder or a folder between its root and it. */
 const STARTUP_LEVEL_RES: readonly RegExp[] = STARTUP_FOLDERS.flatMap((f) => {
   const parts = folderParts(f.path);
   return parts.map(
-    (_, i) => new RegExp(`^${HOME_ROOT}/${parts.slice(0, i + 1).join("/")}$`),
+    (_, i) => new RegExp(`^${rootOf(f)}/${parts.slice(0, i + 1).join("/")}$`),
   );
 });
 
@@ -115,7 +200,10 @@ export function matchesProtectedPath(folded: string): boolean {
   }
   return (
     HOME_TOKEN_RES.some((re) => re.test(folded)) ||
-    STARTUP_ENTRY_RES.some((re) => re.test(folded))
+    HOME_ONLY_RES.some((re) => re.test(folded)) ||
+    STARTUP_ENTRY_RES.some(
+      ({ re, except }) => re.test(folded) && !except?.test(folded),
+    )
   );
 }
 
