@@ -120,6 +120,7 @@ pub async fn mcp_start_remote_server(
     token: Option<String>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
+    mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
     consume_remote_approval(&url, &approval)?;
     mcp::connect_remote(name, url, token)
         .await
@@ -172,8 +173,8 @@ pub async fn mcp_oauth_connect(
     url: String,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
-    consume_remote_approval(&url, &approval)?;
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
+    consume_remote_approval(&url, &approval)?;
 
     let creds = mcp::oauth::connect(&app, &url)
         .await

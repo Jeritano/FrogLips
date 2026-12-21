@@ -30,6 +30,7 @@ mod parse_helper;
 mod policy;
 mod quick_prompt;
 mod rag;
+mod redact;
 mod roundtable;
 mod security_manifest;
 mod settings;
@@ -967,4 +968,38 @@ pub fn run() {
             agent::fs_watcher::shutdown_all();
         }
     });
+}
+
+#[cfg(test)]
+mod updater_config_tests {
+    const TAURI_CONF: &str = include_str!("../tauri.conf.json");
+
+    fn updater() -> serde_json::Value {
+        let conf: serde_json::Value = serde_json::from_str(TAURI_CONF).expect("tauri.conf.json");
+        conf["plugins"]["updater"].clone()
+    }
+
+    /// An update is accepted only when its signature names the announced version.
+    #[test]
+    fn updater_requires_a_signed_version() {
+        let u = updater();
+        assert_eq!(u["requireSignedVersion"], serde_json::Value::Bool(true));
+        assert_ne!(u["allowDowngrades"], serde_json::Value::Bool(true));
+    }
+
+    /// Updates still come over https from the release host with a pinned key.
+    #[test]
+    fn updater_keeps_https_endpoint_and_pubkey() {
+        let u = updater();
+        let endpoints = u["endpoints"].as_array().expect("endpoints");
+        assert!(!endpoints.is_empty());
+        assert!(endpoints
+            .iter()
+            .all(|e| e.as_str().is_some_and(|s| s.starts_with("https://"))));
+        assert!(u["pubkey"].as_str().is_some_and(|k| !k.is_empty()));
+        assert_ne!(
+            u["dangerousInsecureTransportProtocol"],
+            serde_json::Value::Bool(true)
+        );
+    }
 }

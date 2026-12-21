@@ -5,6 +5,7 @@ import {
   useUpdateSettings,
 } from "../contexts/SettingsContext";
 import type { SavedApi } from "../types";
+import { sameOrigin } from "../lib/secret-redact";
 
 /*
  * Saved-API registry editor (Settings → APIs, 2026-06-11). Lets the user
@@ -12,7 +13,7 @@ import type { SavedApi } from "../types";
  * The key is written to the Keychain on save (settings.rs redacts it on
  * disk); the model only ever references the API by name and never sees the
  * secret. The redacted marker round-trips so re-saving without retyping the
- * key leaves it untouched.
+ * key leaves it untouched, as long as the base URL keeps the same origin.
  */
 
 const REDACTED = "__keychain__";
@@ -62,6 +63,20 @@ export function ApiRegistrySettings() {
     }
     if (!/^https?:\/\//i.test(draft.base_url.trim())) {
       setErr("Base URL must start with http(s)://");
+      return;
+    }
+    // A stored key is only ever sent to the host it was saved for, so moving
+    // an entry to another host needs the key typed again.
+    const prev = apis.find((a) => a.id === draft.id);
+    if (
+      prev &&
+      !draft.api_key &&
+      prev.api_key === REDACTED &&
+      !sameOrigin(prev.base_url, draft.base_url)
+    ) {
+      setErr(
+        "The base URL now points at a different host. Enter the key again: a stored key is only sent to the host it was saved for.",
+      );
       return;
     }
     const cleaned: SavedApi = {
@@ -163,7 +178,9 @@ export function ApiRegistrySettings() {
           <label className="api-field">
             Key{" "}
             {apis.some((a) => a.id === draft.id) && (
-              <span className="settings-hint">(blank = keep current)</span>
+              <span className="settings-hint">
+                (blank = keep current; same host only)
+              </span>
             )}
             <input
               type="password"

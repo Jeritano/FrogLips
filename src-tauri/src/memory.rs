@@ -488,6 +488,46 @@ pub fn list_memories(status_filter: Option<&str>, ctx: &MemoryContext) -> Result
     Ok(filtered)
 }
 
+/// Delete the memories scoped to conversation `conv_id` (and their vec rows)
+/// on `tx`. They belong to that conversation and must go with it: once its id
+/// is gone no context can list them. Returns the deleted ids so the caller can
+/// evict them from the embedding cache after commit.
+pub(crate) fn delete_conversation_memories_in(
+    tx: &rusqlite::Transaction<'_>,
+    conv_id: i64,
+) -> Result<Vec<i64>> {
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM memories WHERE scope = 'conversation' AND conversation_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![conv_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        rows
+    };
+    for id in &ids {
+        crate::history::vec_delete(tx, crate::history::VEC_MEMORIES, "memory_id", *id);
+    }
+    tx.execute(
+        "DELETE FROM memories WHERE scope = 'conversation' AND conversation_id = ?1",
+        params![conv_id],
+    )?;
+    Ok(ids)
+}
+
+/// Drop `ids` from the embedding cache (after their rows were deleted).
+pub(crate) fn evict_cached(ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut cache = EMB_CACHE.write();
+    if let Some(map) = cache.as_mut() {
+        for id in ids {
+            map.remove(id);
+        }
+    }
+}
+
 pub fn delete_memory(id: i64) -> Result<()> {
     // Data-layer audit C2 (2026-05-24): the prior implementation held
     // `EMB_CACHE.write()` ACROSS `get_db()` (can block on pool exhaustion)
@@ -510,6 +550,38 @@ pub fn delete_memory(id: i64) -> Result<()> {
         map.remove(&id);
     }
     Ok(())
+}
+
+/// Store `emb` for memory `id` when it has none yet (rows restored from an
+/// export carry no embedding, so vector recall would never find them). An
+/// existing embedding is left alone. Returns whether one was stored.
+pub fn fill_missing_embedding(id: i64, emb: &[f32]) -> Result<bool> {
+    if emb.is_empty() || emb.iter().any(|x| !x.is_finite()) {
+        anyhow::bail!("embedding is empty or non-finite");
+    }
+    let existing_dim = if crate::history::vec0_available() {
+        existing_active_dim()?
+    } else {
+        warm_cache()?;
+        EMB_CACHE
+            .read()
+            .as_ref()
+            .and_then(|m| m.values().next().map(|v| v.len()))
+    };
+    if existing_dim.is_some_and(|d| d != emb.len()) {
+        anyhow::bail!("embedding dimension mismatch with existing memories");
+    }
+    let blob = embedding_to_blob(emb);
+    crate::history::with_write(|tx| {
+        let n = tx.execute(
+            "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND embedding IS NULL",
+            params![blob, id],
+        )?;
+        if n > 0 {
+            crate::history::vec_insert_memory(tx, id, emb, &blob);
+        }
+        Ok(n > 0)
+    })
 }
 
 pub fn update_memory_status(id: i64, status: &str) -> Result<()> {

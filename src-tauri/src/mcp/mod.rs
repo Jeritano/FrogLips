@@ -807,54 +807,9 @@ pub async fn start_server(
     }
 
     // Log the command line + env var NAMES so a surprise/unexpected server spawn
-    // is visible in Diagnostics. MCP args routinely carry secrets positionally
-    // (`--token ghp_…`, `--api-key sk_…`, `postgres://u:p@host`), so redact them
-    // before logging — env values were already withheld; args were not, and the
-    // log feeds the shareable diagnostics bundle (sec audit 2026-06). Uses the
-    // shared credential-shape predicate so the rule stays in one place.
-    let safe_args: Vec<String> = {
-        let secret_flag = |s: &str| {
-            let l = s.to_ascii_lowercase();
-            l.contains("token")
-                || l.contains("secret")
-                || l.contains("password")
-                || l.contains("apikey")
-                || l.contains("api-key")
-                || l.contains("api_key")
-                || l.ends_with("key")
-                || l.ends_with("-pat")
-        };
-        let mut out = Vec::with_capacity(args.len());
-        let mut redact_next = false;
-        for a in &args {
-            if redact_next {
-                out.push("<redacted>".to_string());
-                redact_next = false;
-                continue;
-            }
-            if let Some((k, v)) = a.split_once('=') {
-                if !v.is_empty() && secret_flag(k) {
-                    out.push(format!("{k}=<redacted>"));
-                    continue;
-                }
-            }
-            if a.starts_with('-') && secret_flag(a) {
-                out.push(a.clone());
-                redact_next = true; // next positional is the secret value
-                continue;
-            }
-            if a.contains("://") {
-                out.push(crate::commands::misc::mask_url_userinfo(a));
-                continue;
-            }
-            if crate::commands::misc::value_looks_secret(a) {
-                out.push("<redacted>".to_string());
-                continue;
-            }
-            out.push(a.clone());
-        }
-        out
-    };
+    // is visible in Diagnostics. Args go through the shared redactor (the same
+    // one the diagnostics bundle uses); env values are never logged.
+    let safe_args: Vec<String> = crate::redact::redact_args(&args);
     crate::diagnostics::warn_with(
         "mcp",
         &format!(
@@ -1656,9 +1611,10 @@ fn resolve_pinned_addrs(
 
 /// Display copy of an endpoint URL that is safe to log: userinfo, query
 /// values, key-like path segments and the fragment are masked (hosted servers
-/// often put the key in the query string or the path).
+/// often put the key in the query string or the path). Shared rule in
+/// `crate::redact::redact_url`.
 fn redact_url_for_log(raw: &str) -> String {
-    crate::commands::misc::mask_url_userinfo(raw)
+    crate::redact::redact_url(raw)
 }
 
 /// Connect to a remote (streamable-HTTP) MCP server. `token`, if present, is
@@ -2253,6 +2209,11 @@ mod tests {
         assert_eq!(
             redact_url_for_log("https://user:secret@host.example/mcp?x=1"),
             "https://<redacted>@host.example/mcp?x=<redacted>"
+        );
+        // Username-only is also masked.
+        assert_eq!(
+            redact_url_for_log("https://user@host.example/mcp"),
+            "https://<redacted>@host.example/mcp"
         );
         // A key carried in the query string never reaches the log.
         let logged = redact_url_for_log("https://host.example/mcp?api_key=SECRET#frag");

@@ -63,9 +63,17 @@ pub fn set_app_handle(handle: AppHandle) {
 }
 
 fn emit(level: DiagLevel, source: &str, message: &str, detail: Option<Value>) {
+    // Credentials never reach the on-disk log or the webview stream: message
+    // and detail pass through the shared redactor first.
+    let message_owned = crate::redact::redact_text(message);
+    let message = message_owned.as_str();
+    let detail = detail.map(|mut d| {
+        crate::redact::redact_json(&mut d);
+        d
+    });
     // Route through `tracing` so the event lands in the persistent rolling
-    // log at ~/.local-llm-app/app.log (and stderr, via the fmt subscriber).
-    // Non-panic failures are now durable across restarts.
+    // log at ~/.local-llm-app/app.<date>.log (and stderr, via the fmt
+    // subscriber). Non-panic failures are now durable across restarts.
     let detail_str = detail.as_ref().map(|d| d.to_string()).unwrap_or_default();
     match level {
         DiagLevel::Info => {

@@ -122,6 +122,9 @@ export interface ConversationParams {
   top_p: number | null;
   max_tokens: number | null;
   system_prompt: string | null;
+  /** System prompt that arrived with an imported conversation. Held, never
+   *  sent, until the user accepts it in the params panel. */
+  imported_system_prompt?: string | null;
 }
 
 /** Direct-child branch summary, returned by `conversationListBranches`. */
@@ -907,6 +910,11 @@ export interface RagCorpusInfo {
    * `rag_corpus_stale` command, then renders a "Stale" badge when `true`.
    */
   stale?: boolean | null;
+  /** Glob filter the corpus was ingested with (null = whole folder). */
+  glob?: string | null;
+  /** False for corpora indexed before the filter was recorded: not refreshed
+   *  automatically, and the panel asks for a filter before re-ingesting. */
+  filter_known?: boolean;
 }
 
 export interface RagIngestReport {
@@ -924,6 +932,8 @@ export interface RagHit {
   score: number;
   start_byte: number;
   end_byte: number;
+  /** Set when the path itself contains injection patterns (treat as data). */
+  injection_warning?: string;
 }
 
 /* ── Workflows (agent orchestration) ────────────────────────────────── */

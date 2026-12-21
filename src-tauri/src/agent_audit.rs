@@ -203,30 +203,49 @@ fn hash_result(body: &str) -> String {
 /// is incomplete. Data-layer audit C4 (2026-05-24).
 pub const MAX_ARGS_JSON_BYTES: usize = 32 * 1024;
 
-/// Insert one audit row. Errors are returned (caller decides whether to swallow).
-pub fn record(entry: AuditEntry) -> Result<()> {
-    let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
-    let hash = hash_result(&entry.result_body);
-    let size = entry.result_body.len() as i64;
-    let args_capped = if entry.args_json.len() > MAX_ARGS_JSON_BYTES {
+/// The `(result_hash, result_size, args_json)` actually stored for `entry`.
+/// Args are redacted here so no caller can skip it, then capped. A typed
+/// answer (`ask_user`) gets no digest and no size: an unsalted hash of a
+/// short code could be reversed offline, and its length narrows a guess.
+fn storable_fields(entry: &AuditEntry) -> (String, i64, String) {
+    let typed = entry.tool_name == "ask_user";
+    let hash = if typed {
+        String::new()
+    } else {
+        hash_result(&entry.result_body)
+    };
+    let size = if typed {
+        0
+    } else {
+        entry.result_body.len() as i64
+    };
+    let args = crate::redact::redact_json_text(&entry.args_json);
+    let args_capped = if args.len() > MAX_ARGS_JSON_BYTES {
         // Walk back to a UTF-8 char boundary so the trailing marker stays
-        // valid JSON-loadable text (the value is no longer parseable as
-        // JSON, but downstream consumers `SUBSTR` / display it as text).
+        // valid text (the value is no longer parseable as JSON, but
+        // downstream consumers `SUBSTR` / display it as text).
         let mut cut = MAX_ARGS_JSON_BYTES;
-        while cut > 0 && !entry.args_json.is_char_boundary(cut) {
+        while cut > 0 && !args.is_char_boundary(cut) {
             cut -= 1;
         }
         let mut s = String::with_capacity(cut + 64);
-        s.push_str(&entry.args_json[..cut]);
+        s.push_str(&args[..cut]);
         s.push_str(&format!(
             "…[truncated {} bytes from {}-byte args]",
-            entry.args_json.len() - cut,
-            entry.args_json.len()
+            args.len() - cut,
+            args.len()
         ));
         s
     } else {
-        entry.args_json
+        args
     };
+    (hash, size, args_capped)
+}
+
+/// Insert one audit row. Errors are returned (caller decides whether to swallow).
+pub fn record(entry: AuditEntry) -> Result<()> {
+    let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
+    let (hash, size, args_capped) = storable_fields(&entry);
     // WS2: write the numeric `conv_id` sibling alongside the unchanged TEXT
     // `conversation_id`. Parsed from the same incoming string; `None` for
     // non-numeric ids so the FK/IN constraints stay satisfiable.
@@ -815,6 +834,53 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn stored_args_are_redacted_by_name_and_shape() {
+        let e = AuditEntry {
+            ts: 1,
+            conversation_id: None,
+            tool_name: "http_request".into(),
+            args_json: concat!(
+                r#"{"url":"https://api.example/v1","headers":{"x-api-key":"opaque-key-value"},"#,
+                r#""body":"sk-ant-"#,
+                r#"api03-AAAAAAAAAAAAAAAAAAAAAAAA"}"#
+            )
+            .into(),
+            result_body: "ok".into(),
+            duration_ms: 1,
+            approval: "approved".into(),
+            outcome: "ok".into(),
+            error_kind: None,
+            workflow_run_id: None,
+        };
+        let (hash, size, args) = storable_fields(&e);
+        assert!(!args.contains("opaque-key-value"), "{args}");
+        assert!(!args.contains("sk-ant-api03"), "{args}");
+        assert!(args.contains("api.example"), "{args}");
+        assert_eq!(hash, hash_result("ok"));
+        assert_eq!(size, 2);
+    }
+
+    #[test]
+    fn typed_answers_get_no_digest() {
+        let e = AuditEntry {
+            ts: 1,
+            conversation_id: None,
+            tool_name: "ask_user".into(),
+            args_json: r#"{"question":"code?"}"#.into(),
+            result_body: "482913".into(),
+            duration_ms: 1,
+            approval: "auto".into(),
+            outcome: "ok".into(),
+            error_kind: None,
+            workflow_run_id: None,
+        };
+        let (hash, size, args) = storable_fields(&e);
+        assert!(hash.is_empty());
+        assert_eq!(size, 0, "the answer's length is not recorded");
+        assert!(args.contains("code?"));
     }
 
     #[test]

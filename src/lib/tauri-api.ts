@@ -118,6 +118,21 @@ export interface HealthSubsystem {
   since: number;
 }
 
+/** Counts returned by `import_data` (mirrors `ImportSummary` in data_backup.rs). */
+export interface ImportSummary {
+  conversations: number;
+  messages: number;
+  memories: number;
+  /** Imported memories waiting for review in the Memory panel. */
+  memories_pending: number;
+  /** Conversations whose system prompt was held until accepted. */
+  system_prompts_held: number;
+  /** Hidden agent-run rows from older exports that were left out. */
+  hidden_rows_skipped: number;
+  /** Memories left out because their conversation was not in the file. */
+  memories_skipped: number;
+}
+
 /**
  * One agent-run checkpoint turn (item 4A) — mirrors `CheckpointTurn` in
  * `src-tauri/src/history.rs`. `turnIndex` is the position within the run; the
@@ -487,7 +502,8 @@ export const api = {
   backupDatabase: (destPath: string) =>
     invoke<void>("backup_database", { destPath }),
   exportData: (destPath: string) => invoke<void>("export_data", { destPath }),
-  importData: (srcPath: string) => invoke<void>("import_data", { srcPath }),
+  importData: (srcPath: string) =>
+    invoke<ImportSummary>("import_data", { srcPath }),
   exportDiagnosticsBundle: (destPath: string) =>
     invoke<void>("export_diagnostics_bundle", { destPath }),
 
@@ -654,8 +670,17 @@ export const api = {
       convId: convId ?? null,
     }),
   deleteMemory: (id: number) => invoke<void>("delete_memory", { id }),
-  updateMemoryStatus: (id: number, status: "active" | "pending" | "archived") =>
-    invoke<void>("update_memory_status", { id, status }),
+  /** `embedding` is stored only when the memory has none (approved import). */
+  updateMemoryStatus: (
+    id: number,
+    status: "active" | "pending" | "archived",
+    embedding?: number[] | null,
+  ) =>
+    invoke<void>("update_memory_status", {
+      id,
+      status,
+      embedding: embedding ?? null,
+    }),
   touchMemory: (id: number) => invoke<void>("touch_memory", { id }),
   touchMemories: (ids: number[]) => invoke<void>("touch_memories", { ids }),
   searchMemoriesKeyword: (

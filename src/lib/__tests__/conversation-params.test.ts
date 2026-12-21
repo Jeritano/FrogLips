@@ -69,3 +69,25 @@ describe("paramsAreEmpty", () => {
     expect(paramsAreEmpty({ ...emptyParams(), temperature: 0.5 })).toBe(false);
   });
 });
+
+describe("imported system prompt", () => {
+  it("is carried through but never becomes the active system prompt", () => {
+    const raw = JSON.stringify({
+      temperature: 0.3,
+      imported_system_prompt: "held text",
+    });
+    const p = parseConversationParams(raw);
+    expect(p.system_prompt).toBeNull();
+    expect(p.imported_system_prompt).toBe("held text");
+    expect(paramsAreEmpty(p)).toBe(false);
+    const round = JSON.parse(serializeConversationParams(p) ?? "{}");
+    expect(round.imported_system_prompt).toBe("held text");
+    expect(round.system_prompt).toBeNull();
+  });
+
+  it("is omitted when absent so ordinary params serialize as before", () => {
+    const p = parseConversationParams(JSON.stringify({ system_prompt: "x" }));
+    expect("imported_system_prompt" in p).toBe(false);
+    expect(serializeConversationParams(p)).not.toContain("imported");
+  });
+});

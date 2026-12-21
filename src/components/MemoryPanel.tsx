@@ -6,6 +6,7 @@ import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 import type { Memory, MemoryMode, MemoryScope } from "../types";
 import {
   demoteMemory,
+  embed,
   getMemoryMode,
   promoteMemory,
   saveMemory,
@@ -143,7 +144,11 @@ export function MemoryPanel({
     setBusy(id);
     setErr(null);
     try {
-      await api.updateMemoryStatus(id, "active");
+      // Imported memories arrive without an embedding; supply one so vector
+      // recall can find them (ignored when the memory already has one).
+      const m = pending.find((x) => x.id === id);
+      const emb = m ? await embed(m.content).catch(() => null) : null;
+      await api.updateMemoryStatus(id, "active", emb);
       await refresh();
     } catch (e) {
       setErr(`Approve failed: ${e}`);

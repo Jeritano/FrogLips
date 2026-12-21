@@ -228,10 +228,7 @@ pub async fn append_diag_log(line: String) -> Result<(), String> {
         // by being driven from a single panic hook, so there's no lock to mirror.)
         static DIAG_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(home) = dirs::home_dir() else {
-            anyhow::bail!("no home dir");
-        };
-        let dir = home.join(".local-llm-app");
+        let dir = crate::util::app_state_dir()?;
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("diag.log");
         // Cap individual line length so a single 50MB body doesn't fill disk.
@@ -258,13 +255,17 @@ pub async fn append_diag_log(line: String) -> Result<(), String> {
         } else {
             &line[..]
         };
-        let ts = crate::crash_log::now_rfc3339();
-        let record = format!("[{ts}] {safe}\n");
+        let record = diag_record(&crate::crash_log::now_rfc3339(), safe);
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         f.write_all(record.as_bytes())?;
         Ok(())
     })
     .await
+}
+
+/// One `diag.log` record: timestamped, with credentials masked.
+fn diag_record(ts: &str, line: &str) -> String {
+    format!("[{ts}] {}\n", crate::redact::redact_text(line))
 }
 
 /// Snapshot of the subsystem health/degradation registry. Observational only —
@@ -311,221 +312,149 @@ fn os_description() -> String {
     format!("{os} {arch} {detail}").trim().to_string()
 }
 
-/// A string VALUE that looks like a credential regardless of its key name —
-/// caught so secrets in arbitrarily-named fields don't slip past the name
-/// filter. Conservative on purpose (prefix + embedded-URL-credential only) so
-/// it doesn't over-redact useful debug data like file paths or model ids.
+/// Whether a value contains a credential shape. Thin alias over the shared
+/// redactor so existing callers keep one rule.
+#[allow(dead_code)]
 pub(crate) fn value_looks_secret(s: &str) -> bool {
-    let t = s.trim();
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xapp-",
-        "glpat-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "ya29.",
-        "Bearer ",
-        "-----BEGIN",
-        // JWT (base64url of `{"` ) — the near-universal bearer-token shape.
-        "eyJ",
-    ];
-    if PREFIXES.iter().any(|p| t.starts_with(p)) {
-        return true;
-    }
-    // scheme://user:pass@host — credentials embedded in a URL.
-    if let Some(rest) = t.split("://").nth(1) {
-        if let Some(authority) = rest.split('/').next() {
-            if authority.contains('@')
-                && authority.split('@').next().is_some_and(|c| c.contains(':'))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    crate::redact::looks_secret(s)
 }
 
-/// A URL path segment that looks like a key: a known credential shape, a
-/// UUID, or a long run of mixed letters and digits.
-fn path_segment_looks_secret(seg: &str) -> bool {
-    if seg.is_empty() {
-        return false;
-    }
-    if value_looks_secret(seg) {
-        return true;
-    }
-    let uuid = seg.len() == 36
-        && seg.char_indices().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                c == '-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        });
-    if uuid {
-        return true;
-    }
-    seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
-        run.len() >= 20
-            && run.chars().any(|c| c.is_ascii_digit())
-            && run.chars().any(|c| c.is_ascii_alphabetic())
-    })
-}
-
-/// Mask the secret-bearing parts of a URL token: userinfo (`user:pass@`),
-/// every query value (`?api_key=…` → `?api_key=<redacted>`), key-like path
-/// segments and the fragment. Scheme, host, other path segments and query
-/// parameter names are kept.
+/// Display copy of a URL with userinfo, query values and fragment masked.
+#[allow(dead_code)]
 pub(crate) fn mask_url_userinfo(tok: &str) -> String {
-    let Some(i) = tok.find("://") else {
-        return tok.to_string();
-    };
-    let (scheme, rest) = tok.split_at(i + 3);
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(auth_end);
-    let authority = match authority.rfind('@') {
-        Some(at) => format!("<redacted>@{}", &authority[at + 1..]),
-        None => authority.to_string(),
-    };
-    let (path, after) = tail.split_at(tail.find(['?', '#']).unwrap_or(tail.len()));
-    let path: String = path
-        .split('/')
-        .map(|seg| {
-            if path_segment_looks_secret(seg) {
-                "<redacted>"
-            } else {
-                seg
+    crate::redact::redact_url(tok)
+}
+
+/// Origin (`scheme://host:port`) of a configured URL for the bundle; never the
+/// path or query, which can carry tokens.
+fn origin_for_bundle(url: &str) -> serde_json::Value {
+    match crate::redact::url_origin(url) {
+        Some(o) => serde_json::Value::String(o),
+        None if url.trim().is_empty() => serde_json::Value::Null,
+        None => serde_json::Value::String("<unparseable>".into()),
+    }
+}
+
+/// Settings summary for the shareable diagnostics bundle, built from an
+/// ALLOWLIST of fields that carry no credentials or personal data. Anything
+/// not named here (profile text, contact allowlists, usernames, paths, MCP
+/// args/env, URL paths and queries) never enters the bundle.
+fn settings_summary_for_bundle(s: &settings::Settings) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let proxy = s
+        .web_proxy
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| match url::Url::parse(p.trim()) {
+            Ok(u) => {
+                let host = u.host_str().unwrap_or("");
+                let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                json!({
+                    "scheme": u.scheme(),
+                    "loopback": loopback,
+                    "port": u.port(),
+                })
             }
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    let query = after
-        .strip_prefix('?')
-        .map(|q| q.split('#').next().unwrap_or(""))
-        .unwrap_or("");
-    let params: Vec<String> = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| match p.split_once('=') {
-            Some((k, _)) => format!("{k}=<redacted>"),
-            None => "<redacted>".to_string(),
+            Err(_) => json!({ "scheme": "<unparseable>" }),
+        });
+    let backends: Vec<Value> = s
+        .custom_backends
+        .iter()
+        .flatten()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "origin": origin_for_bundle(&b.base_url),
+                "model": b.model,
+            })
         })
         .collect();
-    if params.is_empty() {
-        format!("{scheme}{authority}{path}")
-    } else {
-        format!("{scheme}{authority}{path}?{}", params.join("&"))
-    }
-}
-
-/// Best-effort redaction of secret-looking tokens from a PLAIN-TEXT log before it
-/// enters the shareable diagnostics bundle. The JSON settings section gets the
-/// structural `redact_secrets`, but the bundled logs (app.log/crash.log/diag.log)
-/// are free-form and can carry credentials — most concretely MCP-server spawn
-/// args like `--token ghp_…` / `--api-key sk_…` / `postgres://u:p@host`, plus any
-/// Bearer/JWT/key reflected into a log line. Scan each whitespace token with the
-/// same credential-shape predicate used for settings + mask URL userinfo, so the
-/// bundle a user attaches to a bug report no longer leaks secrets (sec audit
-/// 2026-06: redaction previously covered ONLY settings.json, not the logs).
-fn redact_log_text(s: &str) -> String {
-    s.split_inclusive(char::is_whitespace)
-        .map(|piece| {
-            let end = piece.trim_end_matches(char::is_whitespace).len();
-            let (tok, ws) = piece.split_at(end);
-            if tok.is_empty() {
-                piece.to_string()
-            } else if tok.contains("://") {
-                format!("{}{ws}", mask_url_userinfo(tok))
-            } else if value_looks_secret(tok) {
-                format!("<redacted>{ws}")
-            } else {
-                piece.to_string()
-            }
+    let apis: Vec<Value> = s
+        .saved_apis
+        .iter()
+        .flatten()
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "origin": origin_for_bundle(&a.base_url),
+                "auth_header": a.auth_header,
+            })
         })
-        .collect()
-}
-
-/// A URL string with its userinfo, query values and key-like path segments masked (keys in a query
-/// string are as secret as a token); `None` when there is nothing to mask.
-fn mask_url_value(s: &str) -> Option<String> {
-    if !s.contains("://") {
-        return None;
-    }
-    let masked = mask_url_userinfo(s);
-    (masked != s).then_some(masked)
-}
-
-/// Recursively mask secret-bearing values for the shareable diagnostics
-/// bundle. Redacts when (a) the KEY name looks secret-bearing, (b) the VALUE
-/// looks like a credential, or (c) we're inside an MCP-server `env` block —
-/// those hold arbitrary, often-credential values under names we can't predict
-/// (GH_PAT, DATABASE_URL, …), so every string value there is masked. Keeps the
-/// JSON shape readable; no plaintext key/token leaks. SEC-MED (2026-05-30).
-fn redact_secrets(value: &mut serde_json::Value) {
-    redact_secrets_inner(value, false);
-}
-
-fn redact_secrets_inner(value: &mut serde_json::Value, redact_all_strings: bool) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                let kl = k.to_ascii_lowercase();
-                let name_secret = kl.contains("key")
-                    || kl.contains("token")
-                    || kl.contains("secret")
-                    || kl.contains("password")
-                    || kl.contains("passwd")
-                    || kl.contains("auth")
-                    || kl.contains("credential")
-                    || kl.contains("bearer");
-                // Any object under an `env` key (MCP server environment) →
-                // redact every string value within it.
-                let child_redact_all = redact_all_strings || kl == "env";
-                let redact_this = v.is_string()
-                    && (redact_all_strings
-                        || name_secret
-                        || value_looks_secret(v.as_str().unwrap_or("")));
-                if redact_this {
-                    *v = serde_json::Value::String("__redacted__".into());
-                } else if let Some(masked) = v.as_str().and_then(mask_url_value) {
-                    *v = serde_json::Value::String(masked);
-                } else {
-                    redact_secrets_inner(v, child_redact_all);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for v in items.iter_mut() {
-                // Redact credential-shaped string ELEMENTS too — e.g. an MCP
-                // server's `args: ["--token", "ghp_…"]` or
-                // `["--header", "Authorization: Bearer …"]`. Without this an
-                // array-positioned secret would survive into the shared bundle
-                // (the object-key path never sees it). SEC-MED (2026-05-30).
-                if let serde_json::Value::String(s) = v {
-                    if redact_all_strings || value_looks_secret(s) {
-                        *v = serde_json::Value::String("__redacted__".into());
-                        continue;
-                    }
-                    if let Some(masked) = mask_url_value(s) {
-                        *v = serde_json::Value::String(masked);
-                        continue;
-                    }
-                }
-                redact_secrets_inner(v, redact_all_strings);
-            }
-        }
-        _ => {}
-    }
+        .collect();
+    let mcp: Vec<Value> = s
+        .mcp_servers
+        .iter()
+        .flatten()
+        .map(|m| {
+            let remote = m.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            let command = std::path::Path::new(m.command.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            json!({
+                "name": m.name,
+                "enabled": m.enabled,
+                "transport": if remote { "remote" } else { "stdio" },
+                "command": if remote { Value::Null } else { Value::String(command) },
+                "arg_count": m.args.len(),
+                "env_count": m.env.len(),
+                "url_origin": m.url.as_deref().map(origin_for_bundle).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let m = &s.messaging;
+    let channel = |enabled: bool, allowed: &[String]| json!({ "enabled": enabled, "allowed_count": allowed.len() });
+    let profile = s.user_profile.as_ref().map(|p| {
+        let filled = [
+            &p.name,
+            &p.occupation,
+            &p.location,
+            &p.about,
+            &p.response_style,
+        ]
+        .iter()
+        .filter(|f| f.as_deref().is_some_and(|v| !v.trim().is_empty()))
+        .count();
+        json!({ "enabled": p.enabled, "fields_filled": filled })
+    });
+    json!({
+        "theme": s.theme,
+        "last_model": s.last_model,
+        "last_backend": s.last_backend,
+        "memory_mode": s.memory_mode,
+        "active_preset_id": s.active_preset_id,
+        "embedding_model": s.embedding_model,
+        "recall_threshold": s.recall_threshold,
+        "setup_complete": s.setup_complete,
+        "ollama_keep_alive": s.ollama_keep_alive,
+        "mlx_draft_model": s.mlx_draft_model,
+        "mlx_max_tokens": s.mlx_max_tokens,
+        "auto_update_check": s.auto_update_check,
+        "backend_liveness_probe": s.backend_liveness_probe,
+        "agent_max_iterations": s.agent_max_iterations,
+        "max_concurrent_subagents": s.max_concurrent_subagents,
+        "inference_permits": s.inference_permits,
+        "simple_mode": s.simple_mode,
+        "computer_use_enabled": s.computer_use_enabled,
+        "disabled_tools": s.disabled_tools,
+        "maintenance": s.maintenance,
+        "hardware_profile": s.hardware_profile,
+        "workspace_root_set": s.workspace_root.as_deref().is_some_and(|w| !w.trim().is_empty()),
+        "user_profile": profile,
+        "web_proxy": proxy,
+        "custom_backends": backends,
+        "saved_apis": apis,
+        "mcp_servers": mcp,
+        "messaging": {
+            "telegram": channel(m.telegram.enabled, &m.telegram.allowed_user_ids),
+            "matrix": channel(m.matrix.enabled, &m.matrix.allowed_user_ids),
+            "discord": channel(m.discord.enabled, &m.discord.allowed_user_ids),
+            "slack": channel(m.slack.enabled, &m.slack.allowed_user_ids),
+            "mattermost": channel(m.mattermost.enabled, &m.mattermost.allowed_user_ids),
+            "email": channel(m.email.enabled, &m.email.allowed_user_ids),
+        },
+        "unknown_keys": s.extra.len(),
+    })
 }
 
 /// Reject obviously dangerous destinations for a write performed by a
@@ -566,18 +495,16 @@ fn read_diag_log() -> String {
     }
 }
 
-/// Build the redacted settings.json text for the bundle (or a placeholder
-/// describing why it's unavailable). Secrets are masked by `redact_secrets`.
+/// Build the settings section of the bundle: the allowlisted summary of the
+/// on-disk settings (or a placeholder describing why it's unavailable). Reads
+/// the file directly so no Keychain item is touched.
 fn settings_section_for_bundle() -> String {
     match crate::settings::settings_path_for_diagnostics() {
         Some(p) => match std::fs::read_to_string(&p) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(mut v) => {
-                    redact_secrets(&mut v);
-                    serde_json::to_string_pretty(&v)
-                        .unwrap_or_else(|_| "<settings serialize failed>".into())
-                }
-                Err(_) => "<settings.json is not valid JSON>".into(),
+            Ok(text) => match serde_json::from_str::<settings::Settings>(&text) {
+                Ok(s) => serde_json::to_string_pretty(&settings_summary_for_bundle(&s))
+                    .unwrap_or_else(|_| "<settings serialize failed>".into()),
+                Err(_) => "<settings.json could not be parsed>".into(),
             },
             Err(_) => "<settings.json not found>".into(),
         },
@@ -605,8 +532,8 @@ fn write_zip_sections<W: std::io::Write + std::io::Seek>(
 }
 
 /// Write a real `.zip` diagnostics bundle to `dest_path` containing separate
-/// entries for `app.log` (tail), `crash.log`, `diag.log`, settings.json with
-/// secret-like values redacted, and a `manifest.txt` header (app version, host
+/// entries for `app.log` (tail), `crash.log`, `diag.log`, an allowlisted
+/// settings summary, and a `manifest.txt` header (app version, host
 /// OS, generation time). Turns "the app misbehaved" into a single actionable
 /// artifact the user can attach to a bug report. Stores entries deflated; the
 /// DB is intentionally NOT included (it can be large and may hold private chat
@@ -630,10 +557,13 @@ pub async fn export_diagnostics_bundle(dest_path: String) -> Result<(), String> 
              generated: {ts}\n\
              \n\
              Contents:\n\
-             - app.log       rolling application log (tail; secret-like values redacted)\n\
-             - crash.log     panic / crash records (secret-like values redacted)\n\
-             - diag.log      frontend diagnostic ring buffer (secret-like values redacted)\n\
-             - settings.json app settings (secret-like values redacted)\n",
+             - app.log       newest application log (tail; credential shapes masked)\n\
+             - crash.log     panic / crash records (credential shapes masked)\n\
+             - diag.log      frontend diagnostic ring buffer (credential shapes masked)\n\
+             - settings.json summary of non-sensitive settings only (no keys, tokens,\n\
+                             profile, contacts, paths, MCP args/env or URL paths)\n\
+             \n\
+             Masking is pattern-based. Review the files before sharing them publicly.\n",
             version = env!("CARGO_PKG_VERSION"),
             os = os_description(),
             ts = crate::crash_log::now_rfc3339(),
@@ -644,9 +574,12 @@ pub async fn export_diagnostics_bundle(dest_path: String) -> Result<(), String> 
         // (settings.json is already structurally redacted by settings_section).
         let sections: [(&str, String); 5] = [
             ("manifest.txt", manifest),
-            ("app.log", empty_or(&redact_log_text(&app_log))),
-            ("crash.log", empty_or(&redact_log_text(&crash_log))),
-            ("diag.log", empty_or(&redact_log_text(&diag_log))),
+            ("app.log", empty_or(&crate::redact::redact_text(&app_log))),
+            (
+                "crash.log",
+                empty_or(&crate::redact::redact_text(&crash_log)),
+            ),
+            ("diag.log", empty_or(&crate::redact::redact_text(&diag_log))),
             ("settings.json", settings_section),
         ];
         let section_refs: Vec<(&str, &str)> =
@@ -1065,7 +998,8 @@ pub fn settings_set(
             c.insert(k.clone(), v.clone());
         }
     }
-    let updated: settings::Settings = serde_json::from_value(current).map_err(|e| e.to_string())?;
+    let mut updated: settings::Settings =
+        serde_json::from_value(current).map_err(|e| e.to_string())?;
     // Only a patch that names the proxy changes it; other saves keep it.
     if patch_obj.contains_key("web_proxy") {
         crate::net::set_proxy(updated.web_proxy.clone());
@@ -1073,9 +1007,14 @@ pub fn settings_set(
     if patch_obj.contains_key("web_proxy_confirmed") {
         crate::net::set_confirmed_proxy(updated.web_proxy_confirmed.clone());
     }
-    settings::save(&updated).map_err(|e| e.to_string())?;
+    settings::save_reflecting(&mut updated).map_err(|e| e.to_string())?;
     // Local MCP servers started under another proxy setting may go direct.
     crate::mcp::after_proxy_change(proxy_before);
+    // The user saved a proxy choice: a "settings were damaged" notice about
+    // the proxy no longer applies.
+    if patch_obj.contains_key("web_proxy") {
+        crate::health::clear("settings");
+    }
     // Code review M5: notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
     // is non-fatal.
@@ -1562,126 +1501,79 @@ mod redaction_tests {
     use super::*;
 
     #[test]
-    fn settings_redaction_masks_query_keys_in_urls() {
-        let mut v = serde_json::json!({
-            "mcp_servers": [
-                {"name": "r", "command": "", "url": "https://h.example/mcp?api_key=SECRET"},
-                {"name": "l", "command": "node", "args": ["--endpoint", "https://h.example/?k=S2"]}
+    fn diag_log_records_mask_credentials_and_keep_ordinary_text() {
+        let rec = diag_record(
+            "T",
+            "[ollama-400] body={\"x\":1} Authorization: Bearer abcdefghijklmnop0123",
+        );
+        assert!(!rec.contains("abcdefghijklmnop0123"), "{rec}");
+        assert!(rec.starts_with("[T] [ollama-400]"), "{rec}");
+        let plain = diag_record("T", "model qwen2 failed to load: out of memory");
+        assert_eq!(plain, "[T] model qwen2 failed to load: out of memory\n");
+    }
+
+    #[test]
+    fn diagnostics_bundle_settings_are_allowlisted() {
+        let s: settings::Settings = serde_json::from_value(serde_json::json!({
+            "theme": "dark",
+            "workspace_root": "/Users/joe/private-client",
+            "custom_backends": [
+                { "id": "x", "name": "vLLM", "api_key": "sk-secret123",
+                  "base_url": "http://127.0.0.1:8000/v1?api_key=querysecret", "model": "m" }
             ],
-            "ollama_url": "http://127.0.0.1:11434"
-        });
-        redact_secrets(&mut v);
-        let out = v.to_string();
-        assert!(!out.contains("SECRET") && !out.contains("S2"), "{out}");
+            "mcp_servers": [{
+                "name": "gh",
+                "command": "/opt/homebrew/bin/npx",
+                "args": ["server", "--access-token", "opaquetokenvalue", "--api-key=k3yvalue"],
+                "env": { "GH_PAT": "ghp_envtoken" }
+            }],
+            "user_profile": { "enabled": true, "name": "Jane Roe", "occupation": "Acme Corp" },
+            "messaging": { "email": { "enabled": false, "allowed_user_ids": ["friend@example.com"],
+                                      "username": "me@example.com" } },
+            "web_proxy": "socks5h://user:pw@127.0.0.1:9050"
+        }))
+        .unwrap();
+        let out = serde_json::to_string(&settings_summary_for_bundle(&s)).unwrap();
+        for leaked in [
+            "sk-secret123",
+            "querysecret",
+            "opaquetokenvalue",
+            "k3yvalue",
+            "ghp_envtoken",
+            "Jane Roe",
+            "Acme Corp",
+            "friend@example.com",
+            "me@example.com",
+            "private-client",
+            "pw@",
+            "/opt/homebrew",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} leaked into bundle: {out}");
+        }
+        // Useful, non-sensitive debugging facts survive.
+        assert!(out.contains("\"theme\":\"dark\""));
+        assert!(out.contains("\"name\":\"gh\""));
+        assert!(out.contains("\"command\":\"npx\""));
+        assert!(out.contains("\"arg_count\":4"));
+        assert!(out.contains("http://127.0.0.1:8000"));
+        assert!(out.contains("\"allowed_count\":1"));
+        assert!(out.contains("\"fields_filled\":2"));
+    }
+
+    #[test]
+    fn bundle_log_text_masks_credentials() {
+        let log = concat!(
+            "starting server 'gh': npx server --access-token opaquetokenvalue\n",
+            "sendMessage failed: https://api.telegram.org/bot123456789:",
+            "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ/sendMessage"
+        );
+        let out = crate::redact::redact_text(log);
+        assert!(!out.contains("opaquetokenvalue"), "{out}");
         assert!(
-            out.contains("https://h.example/mcp?api_key=<redacted>"),
+            !out.contains("AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ"),
             "{out}"
         );
-        // Plain URLs are kept readable.
-        assert_eq!(v["ollama_url"], "http://127.0.0.1:11434");
-    }
-
-    #[test]
-    fn mask_url_userinfo_masks_query_values_and_fragment() {
-        assert_eq!(
-            mask_url_userinfo("https://host.example/mcp?api_key=SECRET&v=2#frag"),
-            "https://host.example/mcp?api_key=<redacted>&v=<redacted>"
-        );
-        assert_eq!(
-            mask_url_userinfo("https://user:pw@host.example/mcp?token=T"),
-            "https://<redacted>@host.example/mcp?token=<redacted>"
-        );
-        assert_eq!(
-            mask_url_userinfo("https://host.example?SECRET"),
-            "https://host.example?<redacted>"
-        );
-        // An '@' in the query is not userinfo; the host is kept.
-        assert_eq!(
-            mask_url_userinfo("https://host.example/p?email=a@b.example"),
-            "https://host.example/p?email=<redacted>"
-        );
-        // Plain URLs and non-URLs are unchanged.
-        assert_eq!(
-            mask_url_userinfo("https://host.example/mcp"),
-            "https://host.example/mcp"
-        );
-        assert_eq!(mask_url_userinfo("plain-token"), "plain-token");
-        // The log-text redactor uses the same rule.
-        assert_eq!(
-            redact_log_text("starting https://h.example/mcp?key=abc now"),
-            "starting https://h.example/mcp?key=<redacted> now"
-        );
-    }
-
-    #[test]
-    fn mask_url_userinfo_masks_keys_in_the_path() {
-        let key = concat!("a8F3kQ9z", "Lm2Xv7Pq4Rt6Wy1B");
-        let masked = mask_url_userinfo(&format!("https://mcp.example/s/{key}/sse"));
-        assert_eq!(masked, "https://mcp.example/s/<redacted>/sse");
-        assert_eq!(
-            mask_url_userinfo("https://mcp.example/mcp/sk-ak-abc/sse"),
-            "https://mcp.example/mcp/<redacted>/sse"
-        );
-        assert_eq!(
-            mask_url_userinfo(
-                "https://mcp.example/server/0f8fad5b-d9cb-469f-a165-70867728950e/mcp"
-            ),
-            "https://mcp.example/server/<redacted>/mcp"
-        );
-        let logged = redact_log_text(&format!("connect https://mcp.example/{key}/mcp ok"));
-        assert!(!logged.contains(key), "{logged}");
-        // Ordinary paths, model names and versions stay readable.
-        for url in [
-            "https://mcp.example/v1/mcp",
-            "https://huggingface.co/mlx-community/Qwen2.5-7B-Instruct-4bit",
-            "https://registry.example/v0/servers/io.github.user/server-filesystem",
-        ] {
-            assert_eq!(mask_url_userinfo(url), url);
-        }
-    }
-
-    #[test]
-    fn diagnostics_bundle_redacts_secrets() {
-        let mut v = serde_json::json!({
-            "theme": "dark",
-            "workspace_root": "/Users/joe/proj2",          // path w/ digit: must survive
-            "custom_backends": [
-                { "id": "x", "name": "vLLM", "api_key": "sk-secret123", "base_url": "http://127.0.0.1:8000" }
-            ],
-            "mcp_servers": [
-                {
-                    "name": "gh",
-                    "command": "npx",
-                    "args": ["server", "--token", "ghp_realtoken", "--port", "3000"],
-                    "env": { "GH_PAT": "ghp_envtoken", "REGION": "us-east-1", "DEBUG": "1" }
-                }
-            ],
-            // A standalone credential-shaped value (JWT) under a non-secret key.
-            "session": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
-        });
-        redact_secrets(&mut v);
-        let s = serde_json::to_string(&v).unwrap();
-
-        // Secrets gone.
-        assert!(!s.contains("sk-secret123"), "api_key leaked");
-        assert!(!s.contains("ghp_realtoken"), "args token leaked");
-        assert!(!s.contains("ghp_envtoken"), "env token leaked");
-        assert!(
-            !s.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
-            "JWT leaked"
-        );
-
-        // Non-secrets preserved (env blanket redacts REGION/DEBUG too — that's
-        // acceptable over-redaction; the load-bearing checks are paths + names).
-        assert!(
-            s.contains("/Users/joe/proj2"),
-            "workspace path over-redacted"
-        );
-        assert!(s.contains("dark"), "theme over-redacted");
-        assert!(s.contains("\"name\":\"gh\""), "server name over-redacted");
-        // Non-secret positional args survive.
-        assert!(s.contains("server"), "non-secret arg over-redacted");
-        assert!(s.contains("3000"), "port arg over-redacted");
+        assert!(out.contains("starting server 'gh'"));
     }
 
     #[test]
