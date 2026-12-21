@@ -1,4 +1,5 @@
 import { hasCredentialShape } from "./secret-redact";
+import { stripHiddenChars } from "./hidden-text";
 import { api } from "./tauri-api";
 import { admitOllamaCloudChat } from "./inference-gate";
 import { logDiag } from "./diagnostics";
@@ -351,10 +352,27 @@ let embedCallWarned = false;
 
 /* ── Recall (search active memories matching a user query) ── */
 
+/** A recalled memory as every caller hands it to a model: hidden characters
+ *  removed by the shared rule, as the Memory panel marks them. */
+function visibleMemory(m: Memory): Memory {
+  const content = stripHiddenChars(m.content);
+  const tags = typeof m.tags === "string" ? stripHiddenChars(m.tags) : m.tags;
+  return content === m.content && tags === m.tags ? m : { ...m, content, tags };
+}
+
 export async function recall(
   query: string,
   k = 5,
   ctx: RecallContext = {},
+  signal?: AbortSignal,
+): Promise<Memory[]> {
+  return (await searchMemories(query, k, ctx, signal)).map(visibleMemory);
+}
+
+async function searchMemories(
+  query: string,
+  k: number,
+  ctx: RecallContext,
   signal?: AbortSignal,
 ): Promise<Memory[]> {
   if (!query.trim()) return [];
@@ -408,6 +426,8 @@ export async function saveMemory(args: {
   /** Required when scope === "project". */
   projectRoot?: string | null;
 }): Promise<{ id: number; deduped: boolean }> {
+  // Stored as it will be shown and recalled.
+  args = { ...args, content: stripHiddenChars(args.content) };
   const emb = await embed(args.content);
   if (emb && emb.length) {
     const dup = await api.findDuplicateMemory(emb, getDedupThreshold());
@@ -614,29 +634,10 @@ export async function extractFacts(
 
 /* ── Format recalled memories as a reference block ── */
 
-// Bidi / zero-width characters that can rearrange visible text and mask
-// prompt injection. Built from explicit code points so the source is readable
-// and reviewable (literal characters render as invisible and trip diff tools).
-//  - U+200B..U+200F : zero-width + bidi marks
-//  - U+202A..U+202E : explicit directional overrides
-//  - U+2066..U+2069 : bidi isolates
-//  - U+FEFF         : byte-order mark / zero-width no-break space
-const BIDI_AND_ZERO_WIDTH = new RegExp(
-  "[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]",
-  "g",
-);
-// C0 (U+0000..U+001F) + DEL (U+007F) + C1 (U+0080..U+009F), excluding common
-// whitespace (\t = 09, \n = 0A, \r = 0D) which are safe to keep.
-const CONTROL_CHARS = new RegExp(
-  "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]",
-  "g",
-);
-
-/** Exported for unit tests. */
+/** Exported for unit tests. Hidden characters go by the shared rule, so the
+ *  model reads what the Memory panel shows. */
 export function sanitizeMemoryContent(s: string): string {
-  return s
-    .replace(BIDI_AND_ZERO_WIDTH, "")
-    .replace(CONTROL_CHARS, "")
+  return stripHiddenChars(s)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");

@@ -42,6 +42,7 @@ import type {
   McpServerInfo,
   McpToolReview,
 } from "../types";
+import { VisibleText } from "./VisibleText";
 import "../styles/skills-tools.css";
 
 /* ── Skills & Tools hub ───────────────────────────────────────────────────
@@ -568,7 +569,9 @@ function SkillBodyViewer({
             </code>
           </div>
         </div>
-        <pre className="cs-body-pre">{skill.body_md}</pre>
+        <pre className="cs-body-pre">
+          <VisibleText text={skill.body_md} />
+        </pre>
       </div>
     </div>
   );

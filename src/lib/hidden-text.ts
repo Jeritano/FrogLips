@@ -1,0 +1,159 @@
+/* ── Characters a reader cannot see ──────────────────────────────────────────
+ *
+ * The one rule for text that reaches a model after someone reviewed it on
+ * screen: imported Flow cards, imported conversations and held system
+ * prompts, memories and skills. What is removed here is exactly what review
+ * screens mark (`revealHiddenChars`), so the model reads what the reviewer
+ * saw. The invisible parts of an emoji (joiners, presentation selectors, the
+ * tags of the three recommended subdivision flags) belong to the picture and
+ * stay. Import-free, so the data layer, the stores and the views share it.
+ */
+
+/** Characters that draw nothing or reorder text: zero-width, bidi controls,
+ *  invisible fillers, variation selectors and Unicode tag characters. */
+export const INVISIBLE_CLASS =
+  "\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180B-\\u180F" +
+  "\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\u3164\\uFE00-\\uFE0F" +
+  "\\uFEFF\\uFFA0\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}";
+
+/** Control characters other than tab and newline, plus the Unicode line and
+ *  paragraph separators. */
+export const CONTROL_CLASS =
+  "\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u2028\\u2029";
+
+const tagged = (code: string) =>
+  [...code].map((c) => `\\u{${(0xe0000 + c.charCodeAt(0)).toString(16)}}`).join("");
+
+/** An emoji whose sequence includes characters that are invisible alone: one
+ *  presentation selector or skin tone per picture, joiners between pictures,
+ *  keycaps, and the England, Scotland and Wales flags. */
+const EMOJI_ELEMENT =
+  "\\p{Extended_Pictographic}(?:[\\u{1F3FB}-\\u{1F3FF}]|[\\uFE0E\\uFE0F])?";
+const EMOJI_SEQUENCE =
+  `\\u{1F3F4}(?:${["gbeng", "gbsct", "gbwls"].map(tagged).join("|")})\\u{E007F}` +
+  `|[#*0-9]\\uFE0F?\\u20E3` +
+  `|${EMOJI_ELEMENT}(?:\\u200D${EMOJI_ELEMENT})*`;
+
+const INVISIBLE_G = new RegExp(`(${EMOJI_SEQUENCE})|[${INVISIBLE_CLASS}]`, "gu");
+const HIDDEN_G = new RegExp(
+  `(${EMOJI_SEQUENCE})|[${INVISIBLE_CLASS}${CONTROL_CLASS}]`,
+  "gu",
+);
+const TAG_CHAR = /^[\u{E0000}-\u{E007F}]$/u;
+
+/** `text` without invisible characters; emoji, controls and line breaks stay. */
+export function stripInvisibleChars(text: string): string {
+  return text.replace(INVISIBLE_G, (_m, emoji?: string) => emoji ?? "");
+}
+
+/** Remove invisible, bidi and control characters; line breaks, tabs and
+ *  emoji stay. A CRLF line break becomes LF. */
+export function stripHiddenChars(text: string): string {
+  return text.replace(HIDDEN_G, (_m, emoji?: string) => emoji ?? "");
+}
+
+/** How many characters {@link stripHiddenChars} removes, not counting the
+ *  carriage return of a CRLF line break. */
+export function countHiddenChars(text: string): number {
+  const lf = text.replace(/\r\n/g, "\n");
+  return [...lf].length - [...stripHiddenChars(lf)].length;
+}
+
+/** A run of text: visible as it is, or hidden characters written out. */
+export type HiddenPart =
+  | { text: string; hidden: false }
+  | { text: string; hidden: true };
+
+const NAMED: Record<number, string> = {
+  0x0d: "CR",
+  0x1b: "ESC",
+  0xad: "SHY",
+  0x200b: "ZWSP",
+  0x200c: "ZWNJ",
+  0x200d: "ZWJ",
+  0x200e: "LRM",
+  0x200f: "RLM",
+  0x202a: "LRE",
+  0x202b: "RLE",
+  0x202c: "PDF",
+  0x202d: "LRO",
+  0x202e: "RLO",
+  0x2028: "LSEP",
+  0x2029: "PSEP",
+  0x2060: "WJ",
+  0x2066: "LRI",
+  0x2067: "RLI",
+  0x2068: "FSI",
+  0x2069: "PDI",
+  0xfe0e: "VS15",
+  0xfe0f: "VS16",
+  0xfeff: "BOM",
+};
+
+function codeLabel(ch: string): string {
+  const cp = ch.codePointAt(0) ?? 0;
+  return NAMED[cp] ?? `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+}
+
+/** Tag characters spell ASCII; show what they spell. */
+function tagLabel(run: string[]): string {
+  const spelled = run
+    .map((ch) => {
+      const v = (ch.codePointAt(0) ?? 0) - 0xe0000;
+      return v >= 0x20 && v <= 0x7e ? String.fromCharCode(v) : "";
+    })
+    .join("");
+  return `⟦${run.length} hidden tag character${run.length === 1 ? "" : "s"}${
+    spelled ? `: "${spelled}"` : ""
+  }⟧`;
+}
+
+/**
+ * Split `text` so that every character {@link stripHiddenChars} would remove
+ * stands out as a visible label; a run of tag characters is one label that
+ * shows the text it spells. CRLF line breaks, newlines, tabs and emoji stay
+ * as they are.
+ */
+export function revealHiddenChars(text: string): HiddenPart[] {
+  const parts: HiddenPart[] = [];
+  let plain = "";
+  let tags: string[] = [];
+  const flushPlain = () => {
+    if (plain) parts.push({ text: plain, hidden: false });
+    plain = "";
+  };
+  const flushTags = () => {
+    if (tags.length) parts.push({ text: tagLabel(tags), hidden: true });
+    tags = [];
+  };
+  let last = 0;
+  for (const m of text.matchAll(HIDDEN_G)) {
+    const at = m.index ?? 0;
+    const before = text.slice(last, at);
+    if (before) {
+      flushTags();
+      plain += before;
+    }
+    last = at + m[0].length;
+    if (m[1] != null || (m[0] === "\r" && text[last] === "\n")) {
+      flushTags();
+      plain += m[0];
+      continue;
+    }
+    flushPlain();
+    if (TAG_CHAR.test(m[0])) {
+      tags.push(m[0]);
+    } else {
+      flushTags();
+      parts.push({ text: `⟦${codeLabel(m[0])}⟧`, hidden: true });
+    }
+  }
+  const rest = text.slice(last);
+  if (rest) {
+    flushTags();
+    plain += rest;
+  }
+  flushTags();
+  flushPlain();
+  return parts;
+}
