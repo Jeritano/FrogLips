@@ -6,3 +6,11 @@
 if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = function scrollIntoView() {};
 }
+// MessageList scrolls its list in an animation frame; jsdom has no
+// Element.scrollTo, so the frame would throw after the test and fail the run.
+if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+  Element.prototype.scrollTo = function scrollTo() {};
+}
+if (typeof window !== "undefined" && typeof window.scrollTo !== "function") {
+  window.scrollTo = function scrollTo() {};
+}
