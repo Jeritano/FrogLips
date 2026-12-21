@@ -19,6 +19,7 @@ interface FieldDef {
   label: string;
   placeholder?: string;
   numeric?: boolean;
+  hint?: string;
 }
 interface ChannelSpec {
   id: string;
@@ -35,6 +36,8 @@ interface ChannelSpec {
   allowedLabel?: string;
   allowedHint?: string;
   fields?: FieldDef[];
+  /** Supports the per-channel group opt-in (direct messages otherwise). */
+  groups?: boolean;
   creds?: string;
   guide?: { label: string; url: string };
 }
@@ -42,7 +45,8 @@ interface ChannelSpec {
 const CHANNELS: ChannelSpec[] = [
   {
     id: "telegram", name: "Telegram", color: "#229ED9", badge: "T", available: true,
-    desc: "Run Froglips from Telegram DMs and groups.",
+    desc: "Run Froglips from Telegram direct messages (groups optional).",
+    groups: true,
     secretLabel: "Bot token",
     secretHint: "Create a bot with @BotFather, then paste the token. Stored in your macOS Keychain.",
     allowedLabel: "Allowed user IDs",
@@ -52,7 +56,8 @@ const CHANNELS: ChannelSpec[] = [
   },
   {
     id: "matrix", name: "Matrix", color: "#0A1B2A", badge: "m", available: true,
-    desc: "Run Froglips from Matrix rooms.",
+    desc: "Run Froglips from Matrix direct rooms (group rooms optional).",
+    groups: true,
     secretLabel: "Access token",
     secretHint: "A bot/user access token. Stored in your macOS Keychain.",
     allowedLabel: "Allowed user IDs",
@@ -66,7 +71,8 @@ const CHANNELS: ChannelSpec[] = [
   },
   {
     id: "discord", name: "Discord", color: "#5865F2", badge: "D", available: true, beta: true,
-    desc: "Run Froglips from Discord servers and DMs.",
+    desc: "Run Froglips from Discord DMs (server channels optional).",
+    groups: true,
     secretLabel: "Bot token",
     secretHint: "Bot token from the Discord Developer Portal (enable the Message Content intent).",
     allowedLabel: "Allowed user IDs",
@@ -76,17 +82,19 @@ const CHANNELS: ChannelSpec[] = [
   },
   {
     id: "slack", name: "Slack", color: "#4A154B", badge: "S", available: true, beta: true,
-    desc: "Run Froglips from Slack via Socket Mode.",
+    desc: "Run Froglips from Slack DMs via Socket Mode (channels optional).",
+    groups: true,
     secretLabel: "App token | Bot token",
     secretHint: "Both tokens separated by a pipe: xapp-… | xoxb-… (Socket Mode app token, then bot token).",
     allowedLabel: "Allowed user IDs",
     allowedHint: "Comma-separated Slack user IDs (e.g. U012ABCDEF).",
-    creds: "api.slack.com/apps → create an app, enable Socket Mode (xapp- app token), add a bot token (xoxb-) with chat:write + message scopes.",
+    creds: "api.slack.com/apps → create an app, enable Socket Mode (xapp- app token), add a bot token (xoxb-) with chat:write + im:history scopes and subscribe to message.im (add message.channels only if you allow channels).",
     guide: { label: "Slack Socket Mode", url: "https://api.slack.com/apis/socket-mode" },
   },
   {
     id: "mattermost", name: "Mattermost", color: "#0058CC", badge: "M", available: true, beta: true,
-    desc: "Run Froglips from Mattermost.",
+    desc: "Run Froglips from Mattermost direct messages (channels optional).",
+    groups: true,
     secretLabel: "Bot token",
     secretHint: "A bot access token. Stored in your macOS Keychain.",
     allowedLabel: "Allowed user IDs",
@@ -108,6 +116,12 @@ const CHANNELS: ChannelSpec[] = [
       { key: "imap_port", label: "IMAP port", placeholder: "993", numeric: true },
       { key: "smtp_host", label: "SMTP host", placeholder: "smtp.example.com" },
       { key: "smtp_port", label: "SMTP port", placeholder: "465", numeric: true },
+      {
+        key: "auth_serv_id",
+        label: "Trusted mail server",
+        placeholder: "mx.google.com",
+        hint: "The server name your provider writes first in the Authentication-Results header of mail you receive (Gmail: mx.google.com). The From line of an email can be forged, so mail is accepted only when this server confirms the sender's domain (DMARC or aligned DKIM pass); anyone who can send as that domain passes. Microsoft 365 and Outlook.com write no server name there and are not supported yet. Required: without it all incoming mail is ignored.",
+      },
     ],
     creds: "Use your provider's IMAP/SMTP hosts. For Gmail, create an App Password (2FA required).",
   },
@@ -162,6 +176,7 @@ export function MessagingView() {
   const [hasToken, setHasToken] = useState(false);
   const [allowedDraft, setAllowedDraft] = useState("");
   const [fieldDraft, setFieldDraft] = useState<Record<string, string>>({});
+  const [groupsDraft, setGroupsDraft] = useState(false);
   const [validateMsg, setValidateMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -176,6 +191,7 @@ export function MessagingView() {
       fd[f.key] = v == null ? "" : String(v);
     }
     setFieldDraft(fd);
+    setGroupsDraft(cfg.allow_groups === true);
     void api.messagingHasToken(selected).then(setHasToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, settings?.messaging]);
@@ -210,6 +226,7 @@ export function MessagingView() {
 
   const buildCfg = useCallback((): ChanCfg => {
     const out: ChanCfg = { ...cfg, allowed_user_ids: parsedAllowed() };
+    if (chan.groups) out.allow_groups = groupsDraft;
     for (const f of chanFields) {
       const raw = (fieldDraft[f.key] ?? "").trim();
       if (f.numeric) {
@@ -224,7 +241,7 @@ export function MessagingView() {
       }
     }
     return out;
-  }, [cfg, chanFields, fieldDraft, parsedAllowed]);
+  }, [cfg, chan.groups, chanFields, fieldDraft, groupsDraft, parsedAllowed]);
 
   const writeCfg = useCallback(
     async (next: ChanCfg) => {
@@ -280,7 +297,9 @@ export function MessagingView() {
   );
 
   const allowedCount = (cfg.allowed_user_ids ?? []).length;
-  const ready = hasToken && allowedCount > 0;
+  const needsAuthServer =
+    chan.id === "email" && !String(cfg.auth_serv_id ?? "").trim();
+  const ready = hasToken && allowedCount > 0 && !needsAuthServer;
 
   return (
     <div className="msg-root" data-testid="messaging-view">
@@ -389,6 +408,7 @@ export function MessagingView() {
                 <div className="msg-field" key={f.key}>
                   <div className="msg-field-meta">
                     <div className="msg-field-name">{f.label}</div>
+                    {f.hint && <div className="msg-field-desc">{f.hint}</div>}
                   </div>
                   <input
                     type="text"
@@ -422,11 +442,38 @@ export function MessagingView() {
                 />
               </div>
 
+              {chan.groups && (
+                <>
+                  <div className="msg-section">Group chats</div>
+                  <div className="msg-field">
+                    <div className="msg-field-meta">
+                      <div className="msg-field-name">Answer in group chats</div>
+                      <div className="msg-field-desc">
+                        Off by default: only direct messages from allowed senders
+                        are answered. When on, the bot also answers an allowed
+                        sender in a group, but only when they @mention it, and{" "}
+                        <strong>everyone in that room can read the reply</strong>,
+                        which may quote your local files.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={groupsDraft}
+                      onChange={(e) => setGroupsDraft(e.target.checked)}
+                      data-testid="messaging-groups"
+                    />
+                  </div>
+                </>
+              )}
+
               <div className="msg-section">Safety</div>
               <div className="msg-instr">
                 Remote (chat) runs are locked to <strong>read-only tools</strong> —
-                no shell, file writes, or desktop control. The gateway runs only
-                while Froglips is open.
+                no shell, file writes, web access, or desktop control. Links in
+                replies are defanged and link previews are switched off, and a
+                reply goes only to the conversation the allowed sender opened (the
+                whole room when group chats are on). The gateway runs
+                only while Froglips is open.
               </div>
 
               {validateMsg && <div className="msg-validate">{validateMsg}</div>}

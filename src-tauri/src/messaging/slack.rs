@@ -4,7 +4,7 @@
 //!   • app_token  (xapp-...) opens the Socket Mode connection.
 //!   • bot_token  (xoxb-...) calls the Web API (auth.test / chat.postMessage).
 
-use super::{accept, chunk, emit, set_error, GwCtx};
+use super::{accept, chunk, emit, net_err, room_allowed, set_error, GwCtx};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
@@ -29,14 +29,11 @@ fn split_tokens(token: &str) -> Result<(String, String), String> {
 }
 
 fn http_client(timeout: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout))
-        .build()
-        .map_err(|e| e.to_string())
+    super::transport::http_client(timeout)
 }
 
-/// Validate the bot token via auth.test; returns the bot user id on success.
-pub async fn validate(token: &str, _fields: &Value) -> Result<String, String> {
+/// auth.test: returns (bot user id, bot user name).
+async fn auth_test(token: &str) -> Result<(String, String), String> {
     if token.trim().is_empty() {
         return Err("no token stored".into());
     }
@@ -47,15 +44,21 @@ pub async fn validate(token: &str, _fields: &Value) -> Result<String, String> {
         .bearer_auth(&bot)
         .send()
         .await
-        .map_err(|e| format!("auth.test failed: {e}"))?
+        .map_err(|e| net_err("auth.test failed", e))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| net_err("auth.test decode", e))?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-        Ok(v.get("user")
-            .and_then(|s| s.as_str())
-            .unwrap_or("bot")
-            .to_string())
+        Ok((
+            v.get("user_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+            v.get("user")
+                .and_then(|s| s.as_str())
+                .unwrap_or("bot")
+                .to_string(),
+        ))
     } else {
         Err(v
             .get("error")
@@ -65,6 +68,11 @@ pub async fn validate(token: &str, _fields: &Value) -> Result<String, String> {
     }
 }
 
+/// Validate the bot token via auth.test; returns the bot user name on success.
+pub async fn validate(token: &str, _fields: &Value) -> Result<String, String> {
+    auth_test(token).await.map(|(_, name)| name)
+}
+
 /// Open a Socket Mode WebSocket URL using the app-level token.
 async fn open_connection(client: &reqwest::Client, app_token: &str) -> Result<String, String> {
     let v: Value = client
@@ -72,10 +80,10 @@ async fn open_connection(client: &reqwest::Client, app_token: &str) -> Result<St
         .bearer_auth(app_token)
         .send()
         .await
-        .map_err(|e| format!("apps.connections.open failed: {e}"))?
+        .map_err(|e| net_err("apps.connections.open failed", e))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| net_err("apps.connections.open decode", e))?;
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
         v.get("url")
             .and_then(|s| s.as_str())
@@ -91,9 +99,13 @@ async fn open_connection(client: &reqwest::Client, app_token: &str) -> Result<St
 }
 
 pub async fn run(ctx: GwCtx) {
-    if let Ok(name) = validate(&ctx.token, &ctx.fields).await {
-        super::set_username("slack", Some(name));
-    }
+    let bot_user_id = match auth_test(&ctx.token).await {
+        Ok((id, name)) => {
+            super::set_username("slack", Some(name));
+            id
+        }
+        Err(_) => String::new(),
+    };
     let (app_token, _bot_token) = match split_tokens(&ctx.token) {
         Ok(t) => t,
         Err(e) => {
@@ -109,7 +121,7 @@ pub async fn run(ctx: GwCtx) {
     let client = match http_client(20) {
         Ok(c) => c,
         Err(e) => {
-            set_error("slack", Some(format!("client build failed: {e}")));
+            set_error("slack", Some(e));
             return;
         }
     };
@@ -129,10 +141,10 @@ pub async fn run(ctx: GwCtx) {
         };
 
         // 2) Connect the WebSocket.
-        let ws = match tokio_tungstenite::connect_async(&url).await {
-            Ok((ws, _resp)) => ws,
+        let ws = match super::transport::ws_connect(&url).await {
+            Ok(ws) => ws,
             Err(e) => {
-                set_error("slack", Some(format!("ws connect failed: {e}")));
+                set_error("slack", Some(e));
                 backoff.sleep().await;
                 continue;
             }
@@ -189,7 +201,7 @@ pub async fn run(ctx: GwCtx) {
 
                     if typ == "events_api" {
                         if let Some(event) = v.pointer("/payload/event") {
-                            handle_event(&ctx, event);
+                            handle_event(&ctx, event, &bot_user_id);
                         }
                     } else if v.get("envelope_id").is_some() {
                         // Enveloped but not an Events API event (slash command /
@@ -217,30 +229,70 @@ pub async fn run(ctx: GwCtx) {
     }
 }
 
-/// Process a single Events API event object, emitting allowed user messages.
-fn handle_event(ctx: &GwCtx, event: &Value) {
+/// A user message that may reach the agent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Incoming {
+    pub channel: String,
+    pub user: String,
+    pub text: String,
+    pub is_direct: bool,
+    pub mentions_bot: bool,
+}
+
+/// Read an Events API event: only plain user posts (no bot, integration or
+/// subtype messages).
+pub(crate) fn read_event(event: &Value, bot_user_id: &str) -> Option<Incoming> {
     if event.get("type").and_then(|s| s.as_str()) != Some("message") {
-        return;
+        return None;
     }
-    // Never echo the bot's own messages (or any bot/integration message).
-    if event.get("bot_id").is_some() {
-        return;
+    if event.get("bot_id").is_some()
+        || event.get("bot_profile").is_some()
+        || event.get("subtype").and_then(|s| s.as_str()).is_some()
+    {
+        return None;
     }
-    // Skip message subtypes (edits, joins, deletes, etc.) — only plain user posts.
-    if event.get("subtype").and_then(|s| s.as_str()).is_some() {
-        return;
-    }
-    let Some(user) = event.get("user").and_then(|s| s.as_str()) else {
+    let user = event.get("user").and_then(|s| s.as_str())?.to_string();
+    let channel = event.get("channel").and_then(|s| s.as_str())?.to_string();
+    let raw = event.get("text").and_then(|s| s.as_str()).unwrap_or("");
+    let is_direct = event.get("channel_type").and_then(|s| s.as_str()) == Some("im");
+    let tag = format!("<@{bot_user_id}>");
+    let mentions_bot = !bot_user_id.is_empty() && raw.contains(&tag);
+    let text = if mentions_bot {
+        raw.replace(&tag, "").trim().to_string()
+    } else {
+        raw.to_string()
+    };
+    Some(Incoming {
+        channel,
+        user,
+        text,
+        is_direct,
+        mentions_bot,
+    })
+}
+
+/// Process a single Events API event object, emitting allowed user messages.
+fn handle_event(ctx: &GwCtx, event: &Value, bot_user_id: &str) {
+    let Some(m) = read_event(event, bot_user_id) else {
         return;
     };
-    let Some(channel) = event.get("channel").and_then(|s| s.as_str()) else {
-        return;
-    };
-    let text = event.get("text").and_then(|s| s.as_str()).unwrap_or("");
-    if !accept(ctx, user) {
+    if !room_allowed(ctx, m.is_direct, m.mentions_bot) {
         return;
     }
-    emit(ctx, channel, user, user, text);
+    if !accept(ctx, &m.user) {
+        return;
+    }
+    emit(ctx, &m.channel, &m.user, &m.user, &m.text);
+}
+
+/// chat.postMessage body with link and media unfurling off.
+pub(crate) fn send_payload(target: &str, part: &str) -> Value {
+    serde_json::json!({
+        "channel": target,
+        "text": part,
+        "unfurl_links": false,
+        "unfurl_media": false,
+    })
 }
 
 pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Result<(), String> {
@@ -250,13 +302,13 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
         let v: Value = client
             .post("https://slack.com/api/chat.postMessage")
             .bearer_auth(&bot)
-            .json(&serde_json::json!({ "channel": target, "text": part }))
+            .json(&send_payload(target, &part))
             .send()
             .await
-            .map_err(|e| format!("chat.postMessage failed: {e}"))?
+            .map_err(|e| net_err("chat.postMessage failed", e))?
             .json()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| net_err("chat.postMessage decode", e))?;
         if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
             return Err(v
                 .get("error")
@@ -266,4 +318,38 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn payload_turns_unfurling_off() {
+        let p = send_payload("C1", "hi");
+        assert_eq!(p["unfurl_links"], json!(false));
+        assert_eq!(p["unfurl_media"], json!(false));
+    }
+
+    #[test]
+    fn im_is_direct_and_channels_need_a_mention() {
+        let im = json!({ "type": "message", "user": "U1", "channel": "D1", "channel_type": "im", "text": "hi" });
+        assert!(read_event(&im, "UBOT").unwrap().is_direct);
+        let ch = json!({ "type": "message", "user": "U1", "channel": "C1", "channel_type": "channel", "text": "hi" });
+        let c = read_event(&ch, "UBOT").unwrap();
+        assert!(!c.is_direct && !c.mentions_bot);
+        let men = json!({ "type": "message", "user": "U1", "channel": "C1", "channel_type": "channel", "text": "<@UBOT> hi" });
+        let m = read_event(&men, "UBOT").unwrap();
+        assert!(m.mentions_bot);
+        assert_eq!(m.text, "hi");
+    }
+
+    #[test]
+    fn bot_and_subtype_messages_are_ignored() {
+        let bot = json!({ "type": "message", "user": "U1", "channel": "D1", "bot_id": "B1", "text": "x" });
+        assert!(read_event(&bot, "UBOT").is_none());
+        let sub = json!({ "type": "message", "user": "U1", "channel": "D1", "subtype": "bot_message", "text": "x" });
+        assert!(read_event(&sub, "UBOT").is_none());
+    }
 }

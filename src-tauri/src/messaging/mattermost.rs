@@ -1,11 +1,13 @@
 //! Mattermost connector — WebSocket event stream + REST posts (self-hosted).
 //!
 //! Connects to `{server}/api/v4/websocket` (wss/ws), authenticates with the bot
-//! access token, and listens for `posted` events. The bot's own posts are
-//! skipped (compared against `/users/me`). Replies go back via REST
+//! access token, and listens for `posted` events. The bot's own posts and any
+//! webhook, bot, plugin or system post are skipped. Replies go back via REST
 //! `POST /api/v4/posts`.
 
-use super::{accept, chunk, emit, set_error, set_username, GwCtx};
+use super::{
+    accept, chunk, emit, mentions_handle, net_err, room_allowed, set_error, set_username, GwCtx,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
@@ -44,22 +46,25 @@ async fn fetch_me(base: &str, token: &str) -> Result<Value, String> {
     if token.trim().is_empty() {
         return Err("no token stored".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = super::transport::http_client(15)?;
     let resp = client
         .get(format!("{base}/api/v4/users/me"))
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| format!("users/me failed: {e}"))?;
+        .map_err(|e| net_err("users/me failed", e))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect();
         return Err(format!("users/me {code}: {body}"));
     }
-    resp.json().await.map_err(|e| e.to_string())
+    resp.json().await.map_err(|e| net_err("users/me decode", e))
 }
 
 pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
@@ -71,6 +76,83 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("bot")
         .to_string())
+}
+
+fn prop_set(post: &Value, key: &str) -> bool {
+    match post.pointer(&format!("/props/{key}")) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// A post that may reach the agent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Incoming {
+    pub channel_id: String,
+    pub user_id: String,
+    pub text: String,
+    pub is_direct: bool,
+    pub mentions_bot: bool,
+}
+
+/// Read a `posted` event. Skips webhook/bot/plugin/app posts, system posts
+/// (non-empty `type`) and the bot's own posts.
+pub(crate) fn read_posted(
+    event: &Value,
+    bot_user_id: &str,
+    bot_username: &str,
+) -> Option<Incoming> {
+    if event.get("event").and_then(|s| s.as_str()) != Some("posted") {
+        return None;
+    }
+    // `data.post` is a JSON-encoded STRING — parse it.
+    let post_str = event.pointer("/data/post").and_then(|s| s.as_str())?;
+    let post: Value = serde_json::from_str(post_str).ok()?;
+    if ["from_webhook", "from_bot", "from_plugin", "from_oauth_app"]
+        .iter()
+        .any(|k| prop_set(&post, k))
+    {
+        return None;
+    }
+    if post
+        .get("type")
+        .and_then(|s| s.as_str())
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+    let user_id = post.get("user_id").and_then(|s| s.as_str()).unwrap_or("");
+    let channel_id = post
+        .get("channel_id")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let message = post.get("message").and_then(|s| s.as_str()).unwrap_or("");
+    if user_id.is_empty() || channel_id.is_empty() || message.is_empty() {
+        return None;
+    }
+    // Fail closed (review H2): without our own id an echo loop can't be ruled
+    // out, so don't act. Also skip own posts.
+    if bot_user_id.is_empty() || user_id == bot_user_id {
+        return None;
+    }
+    let is_direct = event.pointer("/data/channel_type").and_then(|s| s.as_str()) == Some("D");
+    // `data.mentions` is a JSON-encoded array of mentioned user ids.
+    let listed = event
+        .pointer("/data/mentions")
+        .and_then(|s| s.as_str())
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .is_some_and(|ids| ids.iter().any(|i| i == bot_user_id));
+    let mentions_bot =
+        listed || (!bot_username.is_empty() && mentions_handle(message, bot_username));
+    Some(Incoming {
+        channel_id: channel_id.to_string(),
+        user_id: user_id.to_string(),
+        text: message.to_string(),
+        is_direct,
+        mentions_bot,
+    })
 }
 
 pub async fn run(ctx: GwCtx) {
@@ -87,15 +169,18 @@ pub async fn run(ctx: GwCtx) {
 
     // One-time identity lookup so we can ignore the bot's own posts.
     let mut bot_user_id = String::new();
-    match fetch_me(&base, &ctx.token).await {
-        Ok(me) => {
-            if let Some(name) = me.get("username").and_then(|s| s.as_str()) {
-                set_username("mattermost", Some(name.to_string()));
-            }
-            if let Some(id) = me.get("id").and_then(|s| s.as_str()) {
-                bot_user_id = id.to_string();
-            }
+    let mut bot_username = String::new();
+    let learn = |me: &Value, id: &mut String, name: &mut String| {
+        if let Some(n) = me.get("username").and_then(|s| s.as_str()) {
+            set_username("mattermost", Some(n.to_string()));
+            *name = n.to_string();
         }
+        if let Some(i) = me.get("id").and_then(|s| s.as_str()) {
+            *id = i.to_string();
+        }
+    };
+    match fetch_me(&base, &ctx.token).await {
+        Ok(me) => learn(&me, &mut bot_user_id, &mut bot_username),
         Err(e) => {
             // Surface the error but still try to connect — re-fetch in loop.
             set_error("mattermost", Some(e));
@@ -112,17 +197,12 @@ pub async fn run(ctx: GwCtx) {
         // Refresh identity if we still don't have a bot id.
         if bot_user_id.is_empty() {
             if let Ok(me) = fetch_me(&base, &ctx.token).await {
-                if let Some(name) = me.get("username").and_then(|s| s.as_str()) {
-                    set_username("mattermost", Some(name.to_string()));
-                }
-                if let Some(id) = me.get("id").and_then(|s| s.as_str()) {
-                    bot_user_id = id.to_string();
-                }
+                learn(&me, &mut bot_user_id, &mut bot_username);
             }
         }
 
-        let mut stream = match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((s, _resp)) => s,
+        let mut stream = match super::transport::ws_connect(&ws_url).await {
+            Ok(s) => s,
             Err(e) => {
                 set_error("mattermost", Some(format!("connect failed: {e}")));
                 backoff.sleep().await;
@@ -188,44 +268,16 @@ pub async fn run(ctx: GwCtx) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-
-            if event.get("event").and_then(|s| s.as_str()) != Some("posted") {
-                continue;
-            }
-
-            // `data.post` is a JSON-encoded STRING — parse it.
-            let Some(post_str) = event.pointer("/data/post").and_then(|s| s.as_str()) else {
+            let Some(m) = read_posted(&event, &bot_user_id, &bot_username) else {
                 continue;
             };
-            let post: Value = match serde_json::from_str(post_str) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let user_id = post
-                .get("user_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let channel_id = post
-                .get("channel_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let message = post.get("message").and_then(|s| s.as_str()).unwrap_or("");
-
-            if user_id.is_empty() || channel_id.is_empty() || message.is_empty() {
+            if !room_allowed(&ctx, m.is_direct, m.mentions_bot) {
                 continue;
             }
-            // Fail closed (review H2): if we never resolved our own user id we
-            // can't rule out an echo loop, so don't act. Also skip own posts.
-            if bot_user_id.is_empty() || user_id == bot_user_id {
+            if !accept(&ctx, &m.user_id) {
                 continue;
             }
-            if !accept(&ctx, &user_id) {
-                continue;
-            }
-            emit(&ctx, &channel_id, &user_id, &user_id, message);
+            emit(&ctx, &m.channel_id, &m.user_id, &m.user_id, &m.text);
         }
 
         // Socket closed — back off (exponential, review M2) and reconnect.
@@ -235,10 +287,7 @@ pub async fn run(ctx: GwCtx) {
 
 pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
     let base = server_base(fields)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = super::transport::http_client(30)?;
     let url = format!("{base}/api/v4/posts");
     for part in chunk(text, MAX_CHARS) {
         let resp = client
@@ -247,14 +296,67 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
             .json(&serde_json::json!({ "channel_id": target, "message": part }))
             .send()
             .await
-            .map_err(|e| format!("create post failed: {e}"))?;
+            .map_err(|e| net_err("create post failed", e))?;
         if !resp.status().is_success() {
             let code = resp.status();
-            return Err(format!(
-                "create post {code}: {}",
-                resp.text().await.unwrap_or_default()
-            ));
+            let body: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect();
+            return Err(format!("create post {code}: {body}"));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn posted(post: Value, channel_type: &str, mentions: Option<&str>) -> Value {
+        let mut data = json!({ "post": post.to_string(), "channel_type": channel_type });
+        if let Some(m) = mentions {
+            data["mentions"] = json!(m);
+        }
+        json!({ "event": "posted", "data": data })
+    }
+
+    #[test]
+    fn webhook_bot_and_system_posts_are_ignored() {
+        let hook = json!({ "user_id": "u1", "channel_id": "c1", "message": "x", "props": { "from_webhook": "true" } });
+        assert!(read_posted(&posted(hook, "D", None), "bot", "frog").is_none());
+        let bot = json!({ "user_id": "u1", "channel_id": "c1", "message": "x", "props": { "from_bot": "true" } });
+        assert!(read_posted(&posted(bot, "D", None), "bot", "frog").is_none());
+        let sys = json!({ "user_id": "u1", "channel_id": "c1", "message": "x", "type": "system_join_channel" });
+        assert!(read_posted(&posted(sys, "D", None), "bot", "frog").is_none());
+        let own = json!({ "user_id": "bot", "channel_id": "c1", "message": "x" });
+        assert!(read_posted(&posted(own, "D", None), "bot", "frog").is_none());
+    }
+
+    #[test]
+    fn plain_user_posts_are_read() {
+        let p = json!({ "user_id": "u1", "channel_id": "c1", "message": "hello", "props": {} });
+        let m = read_posted(&posted(p, "D", None), "bot", "frog").unwrap();
+        assert!(m.is_direct);
+        assert_eq!(m.text, "hello");
+    }
+
+    #[test]
+    fn channel_posts_need_a_mention() {
+        let p = json!({ "user_id": "u1", "channel_id": "c1", "message": "hello" });
+        let m = read_posted(&posted(p.clone(), "O", None), "bot", "frog").unwrap();
+        assert!(!m.is_direct && !m.mentions_bot);
+        let m2 = read_posted(&posted(p, "O", Some("[\"bot\"]")), "bot", "frog").unwrap();
+        assert!(m2.mentions_bot);
+        let p3 = json!({ "user_id": "u1", "channel_id": "c1", "message": "@frog hi" });
+        assert!(
+            read_posted(&posted(p3, "P", None), "bot", "frog")
+                .unwrap()
+                .mentions_bot
+        );
+    }
 }

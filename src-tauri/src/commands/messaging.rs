@@ -62,9 +62,16 @@ pub fn messaging_status() -> Vec<messaging::ChannelStatus> {
 }
 
 /// Deliver an agent reply back to the originating platform. Called by the
-/// frontend gateway after a run completes.
+/// frontend gateway after a run completes. `sender` is the allowed user whose
+/// message opened the conversation; the reply is refused if that sender or
+/// the channel has since been removed or turned off.
 #[tauri::command]
-pub async fn messaging_send(channel: String, target: String, text: String) -> Result<(), String> {
+pub async fn messaging_send(
+    channel: String,
+    target: String,
+    sender: String,
+    text: String,
+) -> Result<(), String> {
     known(&channel)?;
-    messaging::send(&channel, &target, &text).await
+    messaging::send(&channel, &target, &sender, &text).await
 }

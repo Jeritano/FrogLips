@@ -1,6 +1,6 @@
 //! Messaging gateway — run the Froglips agent over chat platforms.
 //!
-//! Multi-channel: each enabled channel runs its own cancellable tokio task that
+//! Multi-channel: each enabled channel runs its own supervised tokio task that
 //! produces `messaging://inbound` events; the FRONTEND runs the agent (under a
 //! read-only safe-tools policy) and replies via `messaging_send`, which this
 //! module routes to the right platform. Connectors live in sibling files
@@ -8,22 +8,33 @@
 //!
 //! SAFETY (remote input -> local agent): every connector funnels inbound through
 //! `accept()` here, which enforces the per-channel allowed-sender allowlist + a
-//! per-sender rate limit before anything is emitted. The gateway refuses to
-//! start a channel with an empty allowlist (fail closed). Secrets (bot tokens /
-//! passwords) live in the Keychain (`messaging:<channel>`), never in events or
-//! settings.
+//! per-sender rate limit before anything is emitted, and `room_allowed()`,
+//! which admits direct messages only unless the channel opted in to groups
+//! (and then only when the bot is mentioned). The gateway refuses to start a
+//! channel with an empty allowlist (fail closed). Replies are sent only to a
+//! conversation an allowed sender opened, with links defanged. Secrets (bot
+//! tokens / passwords) live in the Keychain (`messaging:<channel>`), never in
+//! events or settings, and are scrubbed from every status and error string.
 
+mod defang;
 mod discord;
 mod email;
+mod mail_auth;
 mod matrix;
 mod mattermost;
 mod slack;
 mod telegram;
+mod transport;
+
+pub use defang::defang_reply;
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 
+use futures::FutureExt;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
+use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
@@ -31,6 +42,10 @@ use tokio::task::JoinHandle;
 
 const RATE_MAX: u32 = 20;
 const RATE_WINDOW_SECS: i64 = 60;
+/// Longest inbound text handed to the agent.
+const MAX_INBOUND_CHARS: usize = 20_000;
+/// How long a conversation stays eligible for replies after its last message.
+const SEEN_TTL_SECS: i64 = 24 * 3600;
 
 /// The channels the gateway knows how to run.
 pub const CHANNELS: &[&str] = &[
@@ -59,6 +74,10 @@ struct Registry {
     tasks: HashMap<String, JoinHandle<()>>,
     rate: HashMap<String, (i64, u32)>, // key "channel:sender" -> (window_start, count)
     cfg_fp: HashMap<String, String>,   // channel -> config fingerprint (for hot-reload)
+    /// channel -> secret strings to scrub from status text.
+    secrets: HashMap<String, Vec<String>>,
+    /// (channel, target, sender) conversations opened by an accepted message.
+    seen: HashMap<String, i64>,
 }
 
 static REG: Lazy<Mutex<Registry>> = Lazy::new(|| {
@@ -67,8 +86,17 @@ static REG: Lazy<Mutex<Registry>> = Lazy::new(|| {
         tasks: HashMap::new(),
         rate: HashMap::new(),
         cfg_fp: HashMap::new(),
+        secrets: HashMap::new(),
+        seen: HashMap::new(),
     })
 });
+
+/// Install the process-wide rustls provider once, before any networking, so
+/// libraries that use the process default get the same provider as the
+/// explicit messaging TLS configuration.
+pub fn install_tls_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 /// Exponential backoff with jitter for connector reconnect loops. Starts at 1s,
 /// doubles per failure up to a 60s cap, with ±20% jitter so connectors (or
@@ -142,10 +170,9 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
 }
 
 /// Fingerprint a channel's effective config (token + allowlist + non-secret
-/// fields) so `start()` can detect that a running channel's settings changed and
-/// respawn it with the new config instead of no-oping (review M1 — an edited
-/// allowlist must take effect without a manual stop/start). The token is
-/// SHA-256'd, never retained in the clear.
+/// fields + egress proxy) so `start()` can detect that a running channel's
+/// settings changed and respawn it with the new config instead of no-oping
+/// (review M1). The token is SHA-256'd, never retained in the clear.
 fn cfg_fingerprint(token: &str, allowed: &HashSet<String>, fields: &Value) -> String {
     use sha2::{Digest, Sha256};
     let mut ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
@@ -158,6 +185,8 @@ fn cfg_fingerprint(token: &str, allowed: &HashSet<String>, fields: &Value) -> St
         h.update([0u8]);
     }
     h.update(serde_json::to_vec(fields).unwrap_or_default());
+    h.update([0u8]);
+    h.update(crate::net::proxy_url().unwrap_or_default().as_bytes());
     format!("{:x}", h.finalize())
 }
 
@@ -203,8 +232,60 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+// ── Secret scrubbing ────────────────────────────────────────────────────────
+
+static SECRET_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
+    vec![
+        (Regex::new(r" for url \([^)]*\)").expect("regex"), ""),
+        (
+            Regex::new(r"(?i)bot\d{3,}:[A-Za-z0-9_-]{10,}").expect("regex"),
+            "bot<redacted>",
+        ),
+        (
+            Regex::new(r"xox[a-z]-[A-Za-z0-9-]{8,}").expect("regex"),
+            "<redacted>",
+        ),
+        (
+            Regex::new(r"xapp-[A-Za-z0-9-]{8,}").expect("regex"),
+            "<redacted>",
+        ),
+    ]
+});
+
+/// The pieces of a stored channel secret worth scrubbing (Slack stores two).
+fn secret_pieces(token: &str) -> Vec<String> {
+    token
+        .split('|')
+        .map(str::trim)
+        .filter(|s| s.len() >= 6)
+        .map(String::from)
+        .collect()
+}
+
+/// Remove secrets and request URLs from text bound for the UI, logs or errors.
+pub fn scrub(text: &str, secrets: &[String]) -> String {
+    let mut s = text.to_string();
+    for sec in secrets {
+        if sec.len() >= 6 {
+            s = s.replace(sec.as_str(), "<redacted>");
+        }
+    }
+    for (re, rep) in SECRET_PATTERNS.iter() {
+        s = re.replace_all(&s, *rep).into_owned();
+    }
+    s
+}
+
+/// Format a reqwest error without the request URL (which can embed a token).
+pub fn net_err(what: &str, e: reqwest::Error) -> String {
+    scrub(&format!("{what}: {}", e.without_url()), &[])
+}
+
+// ── Gateway context + gates ─────────────────────────────────────────────────
+
 /// Context handed to a connector's `run`: the platform secret, the allowlist,
 /// and the channel-specific non-secret config (urls/hosts) as JSON.
+#[derive(Clone)]
 pub struct GwCtx {
     pub app: AppHandle,
     pub channel: String,
@@ -256,32 +337,98 @@ pub fn accept(ctx: &GwCtx, sender: &str) -> bool {
     true
 }
 
-/// Emit an accepted inbound message + bump the accepted counter.
-pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &str) {
-    if let Some(s) = REG.lock().status.get_mut(&ctx.channel) {
-        s.messages_accepted += 1;
+/// True when the channel opted in to answering in group rooms.
+pub fn groups_allowed(fields: &Value) -> bool {
+    fields
+        .get("allow_groups")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Room gate. Direct messages pass; a group message passes only when the
+/// channel opted in to groups AND the message explicitly mentions the bot.
+/// Counts a block otherwise.
+pub fn room_allowed(ctx: &GwCtx, is_direct: bool, mentions_bot: bool) -> bool {
+    if is_direct || (groups_allowed(&ctx.fields) && mentions_bot) {
+        return true;
     }
+    bump_blocked(&ctx.channel);
+    false
+}
+
+/// True when `text` contains `@handle` as a whole word (case-insensitive).
+pub fn mentions_handle(text: &str, handle: &str) -> bool {
+    let handle = handle.trim().trim_start_matches('@');
+    if handle.is_empty() {
+        return false;
+    }
+    let needle = format!("@{}", handle.to_lowercase());
+    let hay = text.to_lowercase();
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(&needle) {
+        let end = from + rel + needle.len();
+        let after_ok = hay[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn seen_key(channel: &str, target: &str, sender: &str) -> String {
+    let sender = if channel == "email" {
+        sender.to_lowercase()
+    } else {
+        sender.to_string()
+    };
+    format!("{channel}\u{1f}{target}\u{1f}{sender}")
+}
+
+/// Emit an accepted inbound message + bump the accepted counter. Records the
+/// conversation so a reply to it is allowed while the sender stays allowed.
+pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &str) {
+    let now = now_unix();
+    {
+        let mut r = REG.lock();
+        if let Some(s) = r.status.get_mut(&ctx.channel) {
+            s.messages_accepted += 1;
+        }
+        if r.seen.len() > 1024 {
+            r.seen.retain(|_, ts| now - *ts < SEEN_TTL_SECS);
+            if r.seen.len() > 4096 {
+                r.seen.clear();
+            }
+        }
+        r.seen.insert(seen_key(&ctx.channel, target, sender), now);
+    }
+    let text: String = text.chars().take(MAX_INBOUND_CHARS).collect();
     let _ = ctx.app.emit(
         "messaging://inbound",
         Inbound {
             channel: ctx.channel.clone(),
             target: target.to_string(),
             sender: sender.to_string(),
-            sender_name: sender_name.to_string(),
-            text: text.to_string(),
+            sender_name: sender_name.chars().take(200).collect(),
+            text,
         },
     );
 }
 
-fn bump_blocked(channel: &str) {
+pub fn bump_blocked(channel: &str) {
     if let Some(s) = REG.lock().status.get_mut(channel) {
         s.messages_blocked += 1;
     }
 }
 
 pub fn set_error(channel: &str, err: Option<String>) {
-    if let Some(s) = REG.lock().status.get_mut(channel) {
-        s.last_error = err;
+    let mut r = REG.lock();
+    let secrets = r.secrets.get(channel).cloned().unwrap_or_default();
+    if let Some(s) = r.status.get_mut(channel) {
+        s.last_error = err.map(|e| scrub(&e, &secrets));
     }
 }
 
@@ -330,13 +477,81 @@ fn channel_config(channel: &str) -> Result<(String, HashSet<String>, Value), Str
     Ok((token, allowed, chan))
 }
 
-/// Start a channel's gateway. Fails closed on empty allowlist.
+fn channel_enabled(fields: &Value) -> bool {
+    fields
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn sender_in(channel: &str, allowed: &HashSet<String>, sender: &str) -> bool {
+    if channel == "email" {
+        let s = sender.to_lowercase();
+        allowed.iter().any(|a| a.to_lowercase() == s)
+    } else {
+        allowed.contains(sender)
+    }
+}
+
+/// Run one connector until it returns.
+async fn run_connector(ctx: GwCtx) {
+    match ctx.channel.as_str() {
+        "telegram" => telegram::run(ctx).await,
+        "matrix" => matrix::run(ctx).await,
+        "discord" => discord::run(ctx).await,
+        "slack" => slack::run(ctx).await,
+        "mattermost" => mattermost::run(ctx).await,
+        "email" => email::run(ctx).await,
+        _ => {}
+    }
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+/// Keep a connector running: a panic or unexpected return is reported in the
+/// channel status and the connector is restarted with backoff. Aborting this
+/// task (stop/restart) cancels the connector with it.
+async fn supervise(ctx: GwCtx) {
+    let mut backoff = Backoff::new();
+    loop {
+        let started = std::time::Instant::now();
+        let outcome = AssertUnwindSafe(run_connector(ctx.clone()))
+            .catch_unwind()
+            .await;
+        let why = match outcome {
+            Ok(()) => "stopped unexpectedly".to_string(),
+            Err(p) => format!("crashed ({})", panic_text(p.as_ref())),
+        };
+        tracing::warn!(target: "messaging", "{} connector {why}; restarting", ctx.channel);
+        set_error(
+            &ctx.channel,
+            Some(format!("{} connector {why}; restarting", ctx.channel)),
+        );
+        if started.elapsed() >= std::time::Duration::from_secs(120) {
+            backoff.reset();
+        }
+        backoff.sleep().await;
+    }
+}
+
+/// Start a channel's gateway. Fails closed on a disabled channel or an empty
+/// allowlist.
 pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     if !CHANNELS.contains(&channel) {
         return Err(format!("unknown channel: {channel}"));
     }
     // Read config + validate BEFORE taking the registry lock (no shared state).
     let (token, allowed, fields) = channel_config(channel)?;
+    if !channel_enabled(&fields) {
+        return Err(format!(
+            "Refusing to start {channel}: the channel is turned off."
+        ));
+    }
     if allowed.is_empty() {
         return Err(format!(
             "Refusing to start {channel}: the allowed-sender list is empty. Add at least one allowed sender first — an empty allowlist would let anyone who finds the bot control your agent."
@@ -344,6 +559,7 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     }
     let allowed_count = allowed.len();
     let fp = cfg_fingerprint(&token, &allowed, &fields);
+    let secrets = secret_pieces(&token);
     let ctx = GwCtx {
         app: app.clone(),
         channel: channel.to_string(),
@@ -351,7 +567,6 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
         allowed,
         fields,
     };
-    let ch = channel.to_string();
     // ATOMIC (review C1/M1): hold the registry lock ONCE across the
     // liveness re-check + status-insert + spawn + handle-insert, so two
     // concurrent start()s (UI double-click) can't both pass the check and
@@ -368,14 +583,14 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
         if r.cfg_fp.get(channel).map(|f| f == &fp).unwrap_or(false) {
             return Ok(()); // already running with the same config
         }
-        // Config changed (allowlist / token / fields edited) — abort the stale
-        // task so the new config takes effect (review M1). The frontend re-calls
-        // start() whenever settings change, so this is the hot-reload path.
+        // Config changed (allowlist / token / fields / proxy edited) — abort
+        // the stale task so the new config takes effect (review M1).
         if let Some(t) = r.tasks.remove(channel) {
             t.abort();
         }
     }
     r.cfg_fp.insert(channel.to_string(), fp);
+    r.secrets.insert(channel.to_string(), secrets);
     r.status.insert(
         channel.to_string(),
         ChannelStatus {
@@ -386,24 +601,14 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
             ..Default::default()
         },
     );
-    let handle = tokio::spawn(async move {
-        match ch.as_str() {
-            "telegram" => telegram::run(ctx).await,
-            "matrix" => matrix::run(ctx).await,
-            "discord" => discord::run(ctx).await,
-            "slack" => slack::run(ctx).await,
-            "mattermost" => mattermost::run(ctx).await,
-            "email" => email::run(ctx).await,
-            _ => {}
-        }
-    });
+    let handle = tokio::spawn(supervise(ctx));
     r.tasks.insert(channel.to_string(), handle);
     Ok(())
 }
 
-/// Persist/load a connector's poll cursor (Matrix `since`, Telegram `offset`)
-/// so a task restart doesn't replay old history or reset to the beginning
-/// (review M6). Stored next to settings; best-effort (errors ignored).
+/// Persist/load a connector's poll cursor (Matrix `since`, Telegram `offset`,
+/// Email UID) so a task restart doesn't replay old history or reset to the
+/// beginning (review M6). Stored next to settings; best-effort (errors ignored).
 pub fn cursor_path(channel: &str) -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join(format!("Froglips/messaging-{channel}.cursor")))
 }
@@ -423,12 +628,16 @@ pub fn save_cursor(channel: &str, cursor: &str) {
     }
 }
 
+/// Stop a channel and forget its open conversations, so replies still queued
+/// for it are refused.
 pub fn stop(channel: &str) {
     let mut r = REG.lock();
     if let Some(t) = r.tasks.remove(channel) {
         t.abort();
     }
     r.cfg_fp.remove(channel);
+    let prefix = format!("{channel}\u{1f}");
+    r.seen.retain(|k, _| !k.starts_with(&prefix));
     if let Some(s) = r.status.get_mut(channel) {
         s.running = false;
     }
@@ -448,7 +657,7 @@ pub fn stop_all() {
 /// username) on success.
 pub async fn validate(channel: &str) -> Result<String, String> {
     let (token, _allowed, fields) = channel_config(channel)?;
-    match channel {
+    let res = match channel {
         "telegram" => telegram::validate(&token).await,
         "matrix" => matrix::validate(&token, &fields).await,
         "discord" => discord::validate(&token).await,
@@ -456,21 +665,56 @@ pub async fn validate(channel: &str) -> Result<String, String> {
         "mattermost" => mattermost::validate(&token, &fields).await,
         "email" => email::validate(&token, &fields).await,
         _ => Err(format!("unknown channel: {channel}")),
-    }
+    };
+    let secrets = secret_pieces(&token);
+    res.map(|s| scrub(&s, &secrets))
+        .map_err(|e| scrub(&e, &secrets))
 }
 
-/// Route an agent reply back to the originating platform.
-pub async fn send(channel: &str, target: &str, text: &str) -> Result<(), String> {
-    let (token, _allowed, fields) = channel_config(channel)?;
-    match channel {
-        "telegram" => telegram::send(&token, &fields, target, text).await,
-        "matrix" => matrix::send(&token, &fields, target, text).await,
-        "discord" => discord::send(&token, &fields, target, text).await,
-        "slack" => slack::send(&token, &fields, target, text).await,
-        "mattermost" => mattermost::send(&token, &fields, target, text).await,
-        "email" => email::send(&token, &fields, target, text).await,
-        _ => Err(format!("unknown channel: {channel}")),
+/// Why a reply may not be delivered, if it may not. A reply goes only to a
+/// conversation an allowed sender opened on a channel that is still enabled.
+fn reply_refusal(
+    channel: &str,
+    target: &str,
+    sender: &str,
+    allowed: &HashSet<String>,
+    fields: &Value,
+) -> Option<String> {
+    if !channel_enabled(fields) {
+        return Some(format!("{channel} is turned off; the reply was not sent"));
     }
+    if !sender_in(channel, allowed, sender) {
+        return Some("the sender is no longer allowed; the reply was not sent".into());
+    }
+    let now = now_unix();
+    let opened = REG
+        .lock()
+        .seen
+        .get(&seen_key(channel, target, sender))
+        .is_some_and(|ts| now - *ts < SEEN_TTL_SECS);
+    if !opened {
+        return Some("no recent message from this sender here; the reply was not sent".into());
+    }
+    None
+}
+
+/// Route an agent reply back to the originating platform, defanged.
+pub async fn send(channel: &str, target: &str, sender: &str, text: &str) -> Result<(), String> {
+    let (token, allowed, fields) = channel_config(channel)?;
+    if let Some(why) = reply_refusal(channel, target, sender, &allowed, &fields) {
+        return Err(why);
+    }
+    let safe = defang_reply(text);
+    let res = match channel {
+        "telegram" => telegram::send(&token, &fields, target, &safe).await,
+        "matrix" => matrix::send(&token, &fields, target, &safe).await,
+        "discord" => discord::send(&token, &fields, target, &safe).await,
+        "slack" => slack::send(&token, &fields, target, &safe).await,
+        "mattermost" => mattermost::send(&token, &fields, target, &safe).await,
+        "email" => email::send(&token, &fields, target, &safe).await,
+        _ => Err(format!("unknown channel: {channel}")),
+    };
+    res.map_err(|e| scrub(&e, &secret_pieces(&token)))
 }
 
 #[cfg(test)]
@@ -524,5 +768,112 @@ mod tests {
         let parts = chunk(&s, 8);
         assert!(parts.iter().all(|p| p.chars().count() <= 8));
         assert_eq!(parts.concat(), s);
+    }
+
+    #[test]
+    fn scrub_removes_tokens_and_urls() {
+        let raw = "poll error: error sending request for url (https://api.telegram.org/bot123456:ABCdefGHIjklMNOpqr/getUpdates?offset=1)";
+        let s = scrub(raw, &[]);
+        assert!(!s.contains("ABCdefGHI"), "{s}");
+        assert!(!s.contains("api.telegram.org"), "{s}");
+        assert!(s.starts_with("poll error: error sending request"), "{s}");
+        // Bare token shapes and exact stored secrets.
+        let s2 = scrub("bad bot987654:ZYXwvuTSRqpoNMLkji token", &[]);
+        assert!(!s2.contains("ZYXwvu"), "{s2}");
+        let s3 = scrub(
+            "auth failed for hunter2-secret",
+            &["hunter2-secret".to_string()],
+        );
+        assert!(!s3.contains("hunter2"), "{s3}");
+        assert!(scrub(concat!("xoxb-", "1234-abcdEFGH-xyz"), &[]).contains("<redacted>"));
+        // Slack keeps two secrets in one stored value.
+        assert_eq!(
+            secret_pieces("xapp-aaaaaa|xoxb-bbbbbb"),
+            vec!["xapp-aaaaaa".to_string(), "xoxb-bbbbbb".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn net_err_drops_the_request_url() {
+        // A real connection failure: reqwest's message would end with the URL.
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:1/bot123456:AAEsecretTokenValue/getUpdates")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("AAEsecretTokenValue"));
+        let s = net_err("poll error", e);
+        assert!(!s.contains("AAEsecretTokenValue"), "{s}");
+        assert!(s.starts_with("poll error:"), "{s}");
+    }
+
+    #[test]
+    fn mention_detection_needs_a_whole_handle() {
+        assert!(mentions_handle("hey @FrogBot what's up", "frogbot"));
+        assert!(mentions_handle("@frogbot", "@FrogBot"));
+        assert!(!mentions_handle("hey @frogbot2", "frogbot"));
+        assert!(!mentions_handle("no mention", "frogbot"));
+        assert!(!mentions_handle("@", ""));
+    }
+
+    #[test]
+    fn group_gate_follows_the_opt_in() {
+        let fields_off = serde_json::json!({ "allow_groups": false });
+        let fields_on = serde_json::json!({ "allow_groups": true });
+        assert!(!groups_allowed(&fields_off));
+        assert!(groups_allowed(&fields_on));
+        assert!(!groups_allowed(&Value::Null));
+    }
+
+    #[test]
+    fn replies_go_only_to_open_conversations_of_allowed_senders() {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let on = serde_json::json!({ "enabled": true });
+        let off = serde_json::json!({ "enabled": false });
+        // Never opened: refused.
+        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
+        REG.lock()
+            .seen
+            .insert(seen_key("discord", "room-a", "u1"), now_unix());
+        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_none());
+        // Channel turned off, or sender removed: refused.
+        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &off).is_some());
+        let none: HashSet<String> = HashSet::new();
+        assert!(reply_refusal("discord", "room-a", "u1", &none, &on).is_some());
+        // Stopping the channel forgets the conversation.
+        stop("discord");
+        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
+    }
+
+    #[test]
+    fn connectors_only_use_the_shared_transport() {
+        // Every client and socket must come from transport.rs (proxy + TLS).
+        let files = [
+            ("telegram", include_str!("telegram.rs")),
+            ("discord", include_str!("discord.rs")),
+            ("slack", include_str!("slack.rs")),
+            ("mattermost", include_str!("mattermost.rs")),
+            ("matrix", include_str!("matrix.rs")),
+            ("email", include_str!("email.rs")),
+        ];
+        for (name, src) in files {
+            for bad in [
+                "reqwest::Client::builder",
+                "Client::new()",
+                "connect_async(",
+                "TcpStream::connect",
+                "AsyncSmtpTransport",
+                "install_default",
+            ] {
+                assert!(!src.contains(bad), "{name}.rs uses {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn email_senders_compare_case_insensitively() {
+        let allowed: HashSet<String> = ["Me@Example.com".to_string()].into_iter().collect();
+        assert!(sender_in("email", &allowed, "me@example.com"));
+        assert!(!sender_in("telegram", &allowed, "me@example.com"));
     }
 }

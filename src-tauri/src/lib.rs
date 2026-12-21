@@ -123,6 +123,8 @@ pub fn run() {
     // Install the process-global panic hook before anything else so panics
     // during startup are captured. Covers all threads, including Tokio workers.
     crash_log::install();
+    // One TLS crypto provider for the whole process, before any networking.
+    messaging::install_tls_provider();
 
     // Bring up the persistent rolling log next so every diagnostics emission
     // from here on is durably recorded at ~/.local-llm-app/app.log.

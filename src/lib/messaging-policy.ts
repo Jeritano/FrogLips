@@ -53,9 +53,15 @@ export const SAFE_REMOTE_TOOLS: readonly string[] = [
 // prompt-injection in the chat message (or in content the agent reads) could
 // read a local secret and exfiltrate it to an attacker URL with no human to
 // veto it (sec audit 2026-06 HIGH). Remote runs may read local context and reply
-// to the (allowlisted) requester over the chat channel, but have NO arbitrary
-// outbound channel. Re-enabling web tools for a remote channel must be a
-// deliberate, separately-gated decision — never the default.
+// to the (allowlisted) requester over the chat channel. The reply itself is the
+// one outbound path, so it is constrained in Rust (messaging::send): schemes,
+// hosts (named, punycode or numeric) and protocol-relative prefixes in the
+// reply are defanged, markdown link and image syntax is broken, and platform
+// link previews/unfurls are switched off, so posting a reply does not make a
+// server or client fetch a URL the model wrote; and a reply goes only to a
+// conversation an allowed sender opened on a channel that is still enabled. Runs also carry egressPolicy "deny". Re-enabling web tools
+// for a remote channel must be a deliberate, separately-gated decision — never
+// the default.
 
 /** System-prompt note prepended for remote runs so the model stays concise and
  *  knows it is operating over a chat platform with read-only tools. */
@@ -64,4 +70,5 @@ export const REMOTE_RUN_SYSTEM_NOTE =
   "Keep replies concise and plain-text friendly (no huge code dumps). " +
   "You have READ-ONLY LOCAL tools only (file/git reads, memory recall, knowledge search, calculate) — " +
   "you have NO web access and cannot write files, run shell/code, control the desktop, or take any action that changes state. " +
+  "Links in your replies are shown defanged (not clickable). " +
   "If the user asks for something requiring those, explain you can't do it over chat and suggest they use the Froglips app.";

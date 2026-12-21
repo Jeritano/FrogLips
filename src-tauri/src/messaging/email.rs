@@ -1,35 +1,81 @@
 //! Email connector — IMAP (receive) + SMTP (send) over TLS, all pure-Rust rustls.
 //!
-//! `run` polls IMAP `INBOX` for UNSEEN mail every ~20s, parses each message with
-//! `mail_parser`, runs it through the gateway `accept()` gate, then emits it to
-//! the agent. `send` relays an SMTP reply back to the originating address with
-//! `lettre`. Secrets: `ctx.token` / `token` is the account PASSWORD; the username
-//! + host/port config come from `ctx.fields` / `fields`.
+//! Receive: every ~20s INBOX is checked for messages newer than a persisted
+//! UID cursor tied to the account and mailbox generation (a first start, or a
+//! different account, only records the cursor, so old mail is never treated
+//! as new instructions). For each message only the size and headers
+//! are fetched first. The body is downloaded only for a message with exactly
+//! one From address that is allowlisted, whose domain the trusted receiving
+//! server authenticated (DMARC or aligned DKIM pass), and that is under the
+//! size cap. The body is parsed on a separate large-stack thread under a time
+//! budget, so malformed mail cannot crash or stall the app. Mail that is not
+//! accepted is left unread. Send: SMTP through the proxy-aware dialer, marked
+//! as an automatic reply. `ctx.token` / `token` is the account PASSWORD; the
+//! username + host/port config come from `ctx.fields` / `fields`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::TryStreamExt;
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde_json::Value;
 
+use lettre::message::header::{Header, HeaderName, HeaderValue};
 use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::AsyncSmtpTransport;
-use lettre::{AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::Message;
 
 use mail_parser::MessageParser;
 
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
-use super::{accept, chunk, emit, set_error, set_username, GwCtx};
+use super::mail_auth::{self, AuthVerdict};
+use super::{accept, bump_blocked, chunk, emit, set_error, set_username, GwCtx};
 
 /// SMTP bodies aren't hard-capped like chat platforms; keep parts large.
 const MAX_CHARS: usize = 50_000;
 /// How long to wait between IMAP polls.
 const POLL_SECS: u64 = 20;
+/// Largest message whose body is downloaded.
+const MAX_MESSAGE_BYTES: u32 = 2 * 1024 * 1024;
+/// Header bytes fetched per message; a header block this large is refused.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// New messages handled per poll; the rest wait for the next poll.
+const MAX_PER_POLL: usize = 25;
+/// Most `multipart` / `message/` markers accepted in one message.
+const MAX_MIME_MARKERS: usize = 64;
+/// Longest body text handed to the agent.
+const MAX_BODY_CHARS: usize = 20_000;
+/// Stack for the parse thread: deep MIME nesting is freed recursively.
+const PARSE_STACK_BYTES: usize = 256 * 1024 * 1024;
+/// Time allowed for one body parse.
+const PARSE_BUDGET: Duration = Duration::from_secs(30);
+/// Parse threads allowed to run at once (a timed-out parse keeps its thread).
+const MAX_PARSES_IN_FLIGHT: usize = 2;
+
+const SETUP_HINT: &str = "set “Trusted mail server” in the Email channel to the server name your provider writes first in the Authentication-Results header (Gmail: mx.google.com; Microsoft 365 and Outlook.com write no server name there and are not supported yet)";
+
+static PARSES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+const PARSER_BUSY: &str = "the mail parser is still busy with an earlier message";
+
+/// Tries for one message whose download or parse fails for a passing reason,
+/// before it is skipped with a notice.
+const MAX_TRIES: u32 = 3;
+
+/// The message currently being retried: (cursor prefix, UID, failed tries).
+static RETRY: Lazy<Mutex<Option<(String, u32, u32)>>> = Lazy::new(|| Mutex::new(None));
+
+/// Reply threading data per sender address (lowercase): (Message-ID, Subject).
+type ReplyCtx = HashMap<String, (Option<String>, String)>;
+static REPLY_CTX: Lazy<Mutex<ReplyCtx>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn field_str(fields: &Value, key: &str) -> Option<String> {
     fields
@@ -56,46 +102,21 @@ fn field_port(fields: &Value, key: &str, default: u16) -> u16 {
         .unwrap_or(default)
 }
 
-/// Build a rustls `ClientConfig` trusting the bundled Mozilla webpki roots.
-/// Installs the default crypto provider once (idempotent) so building the
-/// config never panics for lack of a process-level provider.
-fn tls_config() -> Arc<ClientConfig> {
-    // Idempotent: returns Err if one is already installed, which we ignore.
-    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Explicit provider (rustls >= 0.23.4x deprecates the process-default
-    // `ClientConfig::builder()`): this config no longer depends on which
-    // provider won the process-level install race.
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("aws-lc-rs default provider supports the safe default TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Arc::new(config)
-}
-
-/// Open a TLS-wrapped TCP stream to (host, port).
-async fn tls_connect(
+/// TLS handshake over an already-dialed stream with the shared configuration.
+async fn tls_handshake(
     host: &str,
-    port: u16,
+    tcp: TcpStream,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let config = tls_config();
-    let connector = TlsConnector::from(config);
+    let connector = TlsConnector::from(super::transport::tls_config());
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| format!("invalid hostname: {host}"))?;
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| format!("connect {host}:{port} timed out"))?
-        .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
-    let _ = tcp.set_nodelay(true);
     tokio::time::timeout(Duration::from_secs(10), connector.connect(server_name, tcp))
         .await
         .map_err(|_| format!("TLS handshake to {host} timed out"))?
         .map_err(|e| format!("TLS handshake to {host} failed: {e}"))
 }
+
+type ImapSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
 
 /// Log in to IMAP and return an authenticated session. The greeting is read
 /// before LOGIN (required by async-imap for a freshly-wrapped stream).
@@ -104,8 +125,9 @@ async fn imap_login(
     port: u16,
     username: &str,
     password: &str,
-) -> Result<async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>, String> {
-    let tls = tls_connect(host, port).await?;
+) -> Result<ImapSession, String> {
+    let tcp = super::transport::dial(host, port).await?;
+    let tls = tls_handshake(host, tcp).await?;
     let mut client = async_imap::Client::new(tls);
     // Consume the server greeting.
     let _greeting = client
@@ -134,6 +156,13 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
         .map_err(|_| "select INBOX timed out".to_string())?
         .map_err(|e| format!("select INBOX failed: {e}"))?;
     let _ = session.logout().await;
+    let trusted =
+        mail_auth::parse_trusted_ids(&field_str(fields, "auth_serv_id").unwrap_or_default());
+    if trusted.is_empty() {
+        return Err(format!(
+            "connected ({username}), but incoming mail will be ignored until you {SETUP_HINT}"
+        ));
+    }
     Ok(format!("connected ({username})"))
 }
 
@@ -201,46 +230,373 @@ fn local_part_token_match(local: &str, needle: &str) -> bool {
     false
 }
 
+/// Header facts read before any body is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Accepted {
+    pub from: String,
+    pub from_lc: String,
+    pub from_name: String,
+    pub subject: String,
+    pub message_id: Option<String>,
+}
+
+/// Verdict on a message from its size and headers alone.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Screen {
+    /// Own or machine-generated mail: ignore without counting.
+    Drop,
+    /// Refused; counts as blocked. The note explains a refusal of mail from an
+    /// allowed sender and is shown in the channel status.
+    Block(Option<String>),
+    Accept(Accepted),
+}
+
+struct HeaderInfo {
+    addr: String,
+    name: Option<String>,
+    subject: String,
+    message_id: Option<String>,
+    automated: bool,
+}
+
+fn read_header_info(header: &[u8]) -> Option<HeaderInfo> {
+    let m = MessageParser::default().parse_headers(header)?;
+    let list = m.from()?.as_list()?;
+    if list.len() != 1 {
+        return None;
+    }
+    let addr = list[0].address()?.trim().to_string();
+    let name = list[0]
+        .name()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let automated = is_automated(&m, &addr.to_lowercase());
+    Some(HeaderInfo {
+        subject: m.subject().unwrap_or("").trim().chars().take(200).collect(),
+        message_id: m.message_id().map(str::to_string),
+        addr,
+        name,
+        automated,
+    })
+}
+
+/// Decide from size + headers whether a message may be downloaded and run.
+pub(crate) fn screen_message(
+    header: &[u8],
+    size: Option<u32>,
+    own_lc: &str,
+    trusted: &[String],
+    allowed: impl Fn(&str) -> bool,
+) -> Screen {
+    if header.len() >= MAX_HEADER_BYTES {
+        return Screen::Block(None);
+    }
+    let fields = mail_auth::split_header_block(header);
+    // More than one From makes "who sent this" ambiguous between this check
+    // and the receiving server's.
+    if mail_auth::count_named(&fields, "From") != 1 {
+        return Screen::Block(None);
+    }
+    let info = std::panic::catch_unwind(|| read_header_info(header))
+        .ok()
+        .flatten();
+    let Some(info) = info else {
+        return Screen::Block(None);
+    };
+    let from_lc = info.addr.to_lowercase();
+    let Some((_, domain)) = from_lc.rsplit_once('@') else {
+        return Screen::Block(None);
+    };
+    if from_lc == own_lc || info.automated {
+        return Screen::Drop;
+    }
+    if !allowed(&from_lc) {
+        return Screen::Block(None);
+    }
+    let addr = &info.addr;
+    if size.is_none_or(|s| s > MAX_MESSAGE_BYTES) {
+        return Screen::Block(Some(format!(
+            "A message from {addr} was ignored: it is larger than 2 MB (attachments are not read)."
+        )));
+    }
+    match mail_auth::evaluate(&fields, trusted, domain) {
+        AuthVerdict::Pass => Screen::Accept(Accepted {
+            from: info.addr.clone(),
+            from_name: info.name.clone().unwrap_or_else(|| info.addr.clone()),
+            from_lc: from_lc.clone(),
+            subject: info.subject,
+            message_id: info.message_id,
+        }),
+        AuthVerdict::NotConfigured => Screen::Block(Some(format!(
+            "Mail from {addr} was ignored: {SETUP_HINT}."
+        ))),
+        AuthVerdict::NoTrustedResult => Screen::Block(Some(format!(
+            "Mail from {addr} was ignored: it carries no Authentication-Results header from your trusted mail server. Check the “Trusted mail server” setting (Microsoft 365 and Outlook.com write no server name there and are not supported yet)."
+        ))),
+        AuthVerdict::Fail => Screen::Block(Some(format!(
+            "Mail from {addr} was ignored: your mail server could not confirm it came from {domain} (no DMARC or aligned DKIM pass)."
+        ))),
+    }
+}
+
+fn count_ci(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// `multipart` + `message/` markers in the raw message (case-insensitive).
+fn mime_markers(raw: &[u8]) -> usize {
+    let lower = raw.to_ascii_lowercase();
+    count_ci(&lower, b"multipart") + count_ci(&lower, b"message/")
+}
+
+/// Plain-text body of a raw message. Runs on the parse thread; the parsed
+/// tree is also dropped there.
+fn body_text_of(raw: &[u8]) -> Option<String> {
+    let m = MessageParser::default().parse(raw)?;
+    let text = m
+        .body_text(0)
+        .map(|c| c.trim().chars().take(MAX_BODY_CHARS).collect::<String>())
+        .unwrap_or_default();
+    Some(text)
+}
+
+/// Parse a message body on a dedicated large-stack thread with a time budget.
+/// Panics, deep nesting and slow inputs become an error for this message only.
+async fn parse_body(raw: Vec<u8>) -> Result<String, String> {
+    if mime_markers(&raw) > MAX_MIME_MARKERS {
+        return Err("it has too many MIME parts".into());
+    }
+    if PARSES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_PARSES_IN_FLIGHT {
+        PARSES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return Err(PARSER_BUSY.into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<String>, ()>>();
+    let spawned = std::thread::Builder::new()
+        .name("email-parse".into())
+        .stack_size(PARSE_STACK_BYTES)
+        .spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    PARSES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _done = Done;
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| body_text_of(&raw)));
+            drop(raw);
+            let _ = tx.send(r.map_err(|_| ()));
+        });
+    if let Err(e) = spawned {
+        PARSES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return Err(format!("could not start the mail parser: {e}"));
+    }
+    match tokio::time::timeout(PARSE_BUDGET, rx).await {
+        Ok(Ok(Ok(Some(text)))) => Ok(text),
+        Ok(Ok(Ok(None))) => Err("it could not be parsed".into()),
+        Ok(Ok(Err(()))) => Err("the mail parser failed on it".into()),
+        Ok(Err(_)) => Err("the mail parser stopped".into()),
+        Err(_) => Err("it took too long to parse".into()),
+    }
+}
+
+/// Fetch one message's attributes; the stream is collected so the session's
+/// borrow ends before the next command.
+async fn fetch_uid(
+    session: &mut ImapSession,
+    uid: u32,
+    query: &str,
+) -> Result<Vec<async_imap::types::Fetch>, String> {
+    let stream = tokio::time::timeout(
+        Duration::from_secs(20),
+        session.uid_fetch(uid.to_string(), query),
+    )
+    .await
+    .map_err(|_| format!("fetch {uid} timed out"))?
+    .map_err(|e| format!("fetch {uid} failed: {e}"))?;
+    let all: Vec<async_imap::types::Fetch> =
+        tokio::time::timeout(Duration::from_secs(30), stream.try_collect())
+            .await
+            .map_err(|_| format!("fetch {uid} collect timed out"))?
+            .map_err(|e| format!("fetch {uid} collect failed: {e}"))?;
+    Ok(all.into_iter().filter(|f| f.uid == Some(uid)).collect())
+}
+
+/// What a UID FETCH returned for one message.
+#[derive(Debug, PartialEq)]
+enum Part<T> {
+    /// No response for this UID: the message has left the mailbox.
+    Gone,
+    /// Responses for this UID came back without the requested part.
+    Missing,
+    Found(T),
+}
+
+/// The first copy of a part among the responses that carry this UID;
+/// responses for other messages (or with no UID) never stand in for it.
+fn pick_part<F, T>(
+    replies: &[F],
+    uid: u32,
+    uid_of: impl Fn(&F) -> Option<u32>,
+    part: impl Fn(&F) -> Option<T>,
+) -> Part<T> {
+    let mut own = replies.iter().filter(|f| uid_of(f) == Some(uid)).peekable();
+    if own.peek().is_none() {
+        return Part::Gone;
+    }
+    own.find_map(part).map_or(Part::Missing, Part::Found)
+}
+
+/// After a failed read: `Err` to retry on a later poll, or `Ok(notice)` once
+/// the message has failed `MAX_TRIES` times and is skipped.
+fn read_failed(prefix: &str, uid: u32, from: &str, why: String) -> Result<String, String> {
+    if retry_exhausted(prefix, uid) {
+        Ok(format!(
+            "A message from {from} could not be read after {MAX_TRIES} tries and was skipped ({why})."
+        ))
+    } else {
+        Err(why)
+    }
+}
+
+/// Best-effort `UID STORE <uid> +FLAGS (\Seen)`; drains the response stream so
+/// the session stays in sync.
+async fn mark_seen<T>(session: &mut async_imap::Session<T>, uid: u32)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if let Ok(Ok(stream)) = tokio::time::timeout(
+        Duration::from_secs(20),
+        session.uid_store(uid.to_string(), "+FLAGS (\\Seen)"),
+    )
+    .await
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(20), stream.try_collect::<Vec<_>>()).await;
+    }
+}
+
+/// Short stable id of the mailbox a cursor belongs to.
+fn account_key(host: &str, port: u16, username: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!(
+        "{}\n{port}\n{}",
+        host.trim().to_ascii_lowercase(),
+        username.trim().to_lowercase()
+    ));
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cursor text `account:uidvalidity:last-uid`.
+fn format_cursor(account: &str, validity: u32, last: u32) -> String {
+    format!("{account}:{validity}:{last}")
+}
+
+/// The last handled UID, if the cursor belongs to this account and mailbox
+/// generation. Anything else counts as a first start.
+fn cursor_last(saved: &str, account: &str, validity: u32) -> Option<u32> {
+    let mut it = saved.trim().splitn(3, ':');
+    let (a, v, u) = (it.next()?, it.next()?, it.next()?);
+    (a == account && v.parse::<u32>().ok()? == validity).then_some(u.parse().ok()?)
+}
+
+/// Record a passing failure for `uid`; true once it has failed `MAX_TRIES`
+/// times, when the caller skips it.
+fn retry_exhausted(prefix: &str, uid: u32) -> bool {
+    let mut r = RETRY.lock();
+    let tries = match r.as_ref() {
+        Some((p, u, n)) if p == prefix && *u == uid => n + 1,
+        _ => 1,
+    };
+    if tries >= MAX_TRIES {
+        *r = None;
+        true
+    } else {
+        *r = Some((prefix.to_string(), uid, tries));
+        false
+    }
+}
+
+fn clear_retry() {
+    *RETRY.lock() = None;
+}
+
+fn remember_reply(from_lc: &str, message_id: Option<String>, subject: &str) {
+    let mut m = REPLY_CTX.lock();
+    if m.len() > 256 {
+        m.clear();
+    }
+    m.insert(from_lc.to_string(), (message_id, subject.to_string()));
+}
+
+struct Account {
+    host: String,
+    port: u16,
+    username: String,
+    own_lc: String,
+    trusted: Vec<String>,
+    key: String,
+}
+
+#[derive(Default)]
+struct PollOutcome {
+    notice: Option<String>,
+    accepted: usize,
+}
+
+/// The notice to show after a poll: a new one replaces the old, a quiet poll
+/// keeps it, and only a message that was run clears it.
+fn carry_notice(prev: Option<String>, out: PollOutcome) -> Option<String> {
+    match out.notice {
+        Some(n) => Some(n),
+        None if out.accepted > 0 => None,
+        None => prev,
+    }
+}
+
+/// Show a configuration problem and stay idle until the channel is restarted.
+async fn idle(msg: String) {
+    set_error("email", Some(msg));
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 pub async fn run(mut ctx: GwCtx) {
     // Email addresses are case-insensitive in practice; normalize the allowlist
     // so a case difference can't silently drop a permitted sender (review H4).
     ctx.allowed = ctx.allowed.iter().map(|s| s.to_lowercase()).collect();
-    let host = match field_str(&ctx.fields, "imap_host") {
-        Some(h) => h,
-        None => {
-            set_error("email", Some("imap_host not set".into()));
-            // Keep the task alive (aborted externally) rather than exiting.
-            loop {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-            }
-        }
+    let Some(host) = field_str(&ctx.fields, "imap_host") else {
+        return idle("imap_host not set".into()).await;
     };
     let port = field_port(&ctx.fields, "imap_port", 993);
-    let username = match field_str(&ctx.fields, "username") {
-        Some(u) => u,
-        None => {
-            set_error("email", Some("username not set".into()));
-            loop {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-            }
-        }
+    let Some(username) = field_str(&ctx.fields, "username") else {
+        return idle("username not set".into()).await;
     };
     if ctx.token.trim().is_empty() {
-        set_error("email", Some("no password stored".into()));
-        loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
+        return idle("no password stored".into()).await;
+    }
+    let trusted =
+        mail_auth::parse_trusted_ids(&field_str(&ctx.fields, "auth_serv_id").unwrap_or_default());
+    if trusted.is_empty() {
+        return idle(format!("Incoming mail is ignored: {SETUP_HINT}.")).await;
     }
 
     set_username("email", Some(username.clone()));
-    let username_lc = username.to_lowercase();
-    let parser = MessageParser::default();
+    let acct = Account {
+        key: account_key(&host, port, &username),
+        host,
+        port,
+        own_lc: username.to_lowercase(),
+        username,
+        trusted,
+    };
     let mut backoff = super::Backoff::new();
+    let mut notice: Option<String> = None;
 
     loop {
-        match poll_once(&ctx, &host, port, &username, &username_lc, &parser).await {
-            Ok(()) => {
-                set_error("email", None);
+        match poll_once(&ctx, &acct).await {
+            Ok(out) => {
+                notice = carry_notice(notice, out);
+                set_error("email", notice.clone());
                 backoff.reset();
                 tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             }
@@ -254,135 +610,348 @@ pub async fn run(mut ctx: GwCtx) {
     }
 }
 
-/// One IMAP poll cycle: login, select INBOX, fetch UNSEEN, emit + mark \Seen.
-async fn poll_once(
-    ctx: &GwCtx,
-    host: &str,
-    port: u16,
-    username: &str,
-    username_lc: &str,
-    parser: &MessageParser,
-) -> Result<(), String> {
-    let mut session = imap_login(host, port, username, &ctx.token).await?;
-    tokio::time::timeout(Duration::from_secs(20), session.select("INBOX"))
+/// One IMAP poll cycle.
+async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
+    let mut session = imap_login(&acct.host, acct.port, &acct.username, &ctx.token).await?;
+    let mailbox = tokio::time::timeout(Duration::from_secs(20), session.select("INBOX"))
         .await
         .map_err(|_| "select INBOX timed out".to_string())?
         .map_err(|e| format!("select INBOX failed: {e}"))?;
+    let validity = mailbox.uid_validity.unwrap_or(0);
+    let prefix = format!("{}:{validity}", acct.key);
+    let advance = |uid: u32| super::save_cursor("email", &format_cursor(&acct.key, validity, uid));
 
-    // UID search/fetch/store: UIDs are stable identifiers, whereas sequence
-    // numbers renumber when another client expunges mid-poll (review M6).
-    let unseen = tokio::time::timeout(Duration::from_secs(20), session.uid_search("UNSEEN"))
-        .await
-        .map_err(|_| "search UNSEEN timed out".to_string())?
-        .map_err(|e| format!("search UNSEEN failed: {e}"))?;
-    if unseen.is_empty() {
-        let _ = session.logout().await;
-        return Ok(());
-    }
-
-    // Ascending UID so we process oldest first.
-    let mut uids: Vec<u32> = unseen.into_iter().collect();
-    uids.sort_unstable();
-
-    for uid in uids {
-        // Fetch the raw RFC822 body. Collect the stream into owned Fetches inside
-        // an inner scope so the mutable borrow on `session` (held by the fetch
-        // stream) is fully released before we issue the STORE below.
-        let raw: Result<Option<Vec<u8>>, String> = async {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(20),
-                session.uid_fetch(uid.to_string(), "RFC822"),
-            )
-            .await
-            .map_err(|_| format!("fetch {uid} timed out"))?
-            .map_err(|e| format!("fetch {uid} failed: {e}"))?;
-            let fetches: Vec<_> =
-                tokio::time::timeout(Duration::from_secs(20), stream.try_collect())
+    let saved = super::load_cursor("email").unwrap_or_default();
+    let Some(last) = cursor_last(&saved, &acct.key, validity) else {
+        // First start, another account, or the mailbox was rebuilt: begin
+        // after the newest message so existing mail is never run as new
+        // instructions.
+        let newest = match mailbox.uid_next {
+            Some(n) => n.saturating_sub(1),
+            None => {
+                let all = tokio::time::timeout(Duration::from_secs(30), session.uid_search("ALL"))
                     .await
-                    .map_err(|_| format!("fetch {uid} collect timed out"))?
-                    .map_err(|e| format!("fetch {uid} collect failed: {e}"))?;
-            Ok(fetches.iter().find_map(|f| f.body().map(|b| b.to_vec())))
-        }
-        .await;
-        let raw = match raw {
-            Ok(v) => v,
-            Err(e) => return Err(e),
+                    .map_err(|_| "search timed out".to_string())?
+                    .map_err(|e| format!("search failed: {e}"))?;
+                all.into_iter().max().unwrap_or(0)
+            }
         };
+        advance(newest);
+        let _ = session.logout().await;
+        return Ok(PollOutcome::default());
+    };
 
-        // Mark \Seen BEFORE emitting so a crash/disconnect mid-handoff can't make
-        // us re-emit — and re-reply to — the same message on the next poll
-        // (review M6). At-most-once beats a duplicate-reply storm.
-        mark_seen(&mut session, uid).await;
-
-        let Some(bytes) = raw else { continue };
-        let Some(parsed) = parser.parse(&bytes[..]) else {
-            continue;
-        };
-
-        let from_addr = parsed
-            .from()
-            .and_then(|a| a.first())
-            .and_then(|addr| addr.address())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if from_addr.is_empty() {
-            continue;
-        }
-        let from_addr_lc = from_addr.to_lowercase();
-        let from_name = parsed
-            .from()
-            .and_then(|a| a.first())
-            .and_then(|addr| addr.name())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| from_addr.clone());
-
-        // Never act on our own mail (self-loop) or machine-generated mail
-        // (autoresponder / list / bounce — review H3): either can start an
-        // infinite reply loop.
-        if from_addr_lc == username_lc || is_automated(&parsed, &from_addr_lc) {
-            continue;
-        }
-        // Allowlist match is case-insensitive (review H4): the allowlist was
-        // lowercased at start, so compare the lowercased sender address.
-        if !accept(ctx, &from_addr_lc) {
-            continue;
-        }
-
-        let subject = parsed
-            .subject()
-            .unwrap_or("(no subject)")
-            .trim()
-            .to_string();
-        let body = parsed
-            .body_text(0)
-            .map(|c| c.into_owned())
-            .unwrap_or_default();
-        let body = body.trim();
-        let text = format!("Subject: {subject}\n\n{body}");
-        // target == original-case reply address so send() routes the answer back.
-        emit(ctx, &from_addr, &from_addr, &from_name, &text);
-    }
-
-    let _ = session.logout().await;
-    Ok(())
-}
-
-/// Best-effort `UID STORE <uid> +FLAGS (\Seen)`; drains the response stream so
-/// the session stays in sync. Errors are swallowed (next poll re-fetches if the
-/// flag didn't stick).
-async fn mark_seen<T>(session: &mut async_imap::Session<T>, uid: u32)
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
-{
-    if let Ok(Ok(stream)) = tokio::time::timeout(
+    // UIDs are stable identifiers, unlike sequence numbers (review M6).
+    let found = tokio::time::timeout(
         Duration::from_secs(20),
-        session.uid_store(uid.to_string(), "+FLAGS (\\Seen)"),
+        session.uid_search(format!("UID {}:*", last.saturating_add(1))),
     )
     .await
-    {
-        let _ = tokio::time::timeout(Duration::from_secs(20), stream.try_collect::<Vec<_>>()).await;
+    .map_err(|_| "search timed out".to_string())?
+    .map_err(|e| format!("search failed: {e}"))?;
+    let mut uids: Vec<u32> = found.into_iter().filter(|u| *u > last).collect();
+    uids.sort_unstable();
+    uids.truncate(MAX_PER_POLL);
+
+    // The cursor moves past a message only once it is screened out or about
+    // to be run, so a passing failure retries it on the next poll (at most
+    // MAX_TRIES times) and a run never repeats.
+    let mut out = PollOutcome::default();
+    // A read that fails ends this poll; the session may be out of step.
+    macro_rules! failed_read {
+        ($uid:expr, $from:expr, $why:expr) => {
+            match read_failed(&prefix, $uid, $from, $why) {
+                Ok(note) => {
+                    advance($uid);
+                    out.notice = Some(note);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        };
     }
+    for uid in uids {
+        let head = match fetch_uid(
+            &mut session,
+            uid,
+            &format!("(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"),
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => failed_read!(uid, "an unknown sender", e),
+        };
+        let uid_of = |f: &async_imap::types::Fetch| f.uid;
+        let header = match pick_part(&head, uid, uid_of, |f| f.header().map(<[u8]>::to_vec)) {
+            Part::Gone => {
+                advance(uid);
+                continue;
+            }
+            Part::Missing => {
+                failed_read!(
+                    uid,
+                    "an unknown sender",
+                    format!("no header came back for message {uid}")
+                )
+            }
+            Part::Found(h) => h,
+        };
+        let size = match pick_part(&head, uid, uid_of, |f| f.size) {
+            Part::Found(n) => Some(n),
+            _ => None,
+        };
+        let screen = screen_message(&header, size, &acct.own_lc, &acct.trusted, |a| {
+            ctx.allowed.contains(a)
+        });
+        let msg = match screen {
+            Screen::Drop => {
+                advance(uid);
+                continue;
+            }
+            Screen::Block(note) => {
+                advance(uid);
+                bump_blocked("email");
+                if note.is_some() {
+                    out.notice = note;
+                }
+                continue;
+            }
+            Screen::Accept(m) => m,
+        };
+        // Rate limit (also re-checks the allowlist).
+        if !accept(ctx, &msg.from_lc) {
+            out.notice = Some(format!(
+                "A message from {} was not run: too many messages from this sender in the last minute.",
+                msg.from
+            ));
+            advance(uid);
+            continue;
+        }
+        let body = match fetch_uid(&mut session, uid, "BODY.PEEK[]").await {
+            Ok(b) => b,
+            Err(e) => failed_read!(uid, &msg.from, e),
+        };
+        let raw = match pick_part(&body, uid, uid_of, |f| f.body().map(<[u8]>::to_vec)) {
+            Part::Gone => {
+                advance(uid);
+                continue;
+            }
+            Part::Missing => {
+                failed_read!(
+                    uid,
+                    &msg.from,
+                    format!("no body came back for message {uid}")
+                )
+            }
+            Part::Found(b) => b,
+        };
+        if raw.len() > MAX_MESSAGE_BYTES as usize {
+            advance(uid);
+            out.notice = Some(format!(
+                "A message from {} was ignored: it is larger than 2 MB.",
+                msg.from
+            ));
+            continue;
+        }
+        let text = match parse_body(raw).await {
+            Ok(t) => t,
+            Err(why) if why == PARSER_BUSY => match read_failed(&prefix, uid, &msg.from, why) {
+                Ok(note) => {
+                    advance(uid);
+                    out.notice = Some(note);
+                    continue;
+                }
+                Err(why) => {
+                    // Try again next poll; later messages wait behind it.
+                    out.notice = Some(format!("A message from {} is waiting: {why}.", msg.from));
+                    break;
+                }
+            },
+            Err(why) => {
+                advance(uid);
+                out.notice = Some(format!("A message from {} was skipped: {why}.", msg.from));
+                continue;
+            }
+        };
+        advance(uid);
+        clear_retry();
+        mark_seen(&mut session, uid).await;
+        remember_reply(&msg.from_lc, msg.message_id.clone(), &msg.subject);
+        let subject = if msg.subject.is_empty() {
+            "(no subject)"
+        } else {
+            msg.subject.as_str()
+        };
+        let text = format!("Subject: {subject}\n\n{text}");
+        // target == original-case reply address so send() routes the answer back.
+        emit(ctx, &msg.from, &msg.from, &msg.from_name, &text);
+        out.accepted += 1;
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(10), session.logout()).await;
+    Ok(out)
+}
+
+/// `Auto-Submitted: auto-replied` (RFC 3834): marks the reply as automatic so
+/// autoresponders and other bots don't answer it.
+#[derive(Clone)]
+struct AutoSubmitted;
+
+impl Header for AutoSubmitted {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("Auto-Submitted")
+    }
+    fn parse(_s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self)
+    }
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), "auto-replied".to_string())
+    }
+}
+
+/// `X-Auto-Response-Suppress: All`: asks Exchange-style responders not to reply.
+#[derive(Clone)]
+struct SuppressAutoResponse;
+
+impl Header for SuppressAutoResponse {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("X-Auto-Response-Suppress")
+    }
+    fn parse(_s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self)
+    }
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), "All".to_string())
+    }
+}
+
+fn valid_message_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 250
+        && id
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '<' && c != '>')
+}
+
+fn reply_subject(orig: &str) -> String {
+    let clean: String = orig.chars().filter(|c| !c.is_control()).take(200).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "Re: Froglips".to_string()
+    } else if clean.to_ascii_lowercase().starts_with("re:") {
+        clean.to_string()
+    } else {
+        format!("Re: {clean}")
+    }
+}
+
+/// Build the reply: threaded to the original and marked as automatic.
+pub(crate) fn build_reply(
+    from: Mailbox,
+    to: Mailbox,
+    orig_subject: &str,
+    orig_id: Option<&str>,
+    body: String,
+) -> Result<Message, String> {
+    let mut b = Message::builder()
+        .from(from)
+        .to(to)
+        .subject(reply_subject(orig_subject))
+        .header(AutoSubmitted)
+        .header(SuppressAutoResponse);
+    if let Some(id) = orig_id.filter(|id| valid_message_id(id)) {
+        b = b
+            .in_reply_to(format!("<{id}>"))
+            .references(format!("<{id}>"));
+    }
+    b.body(body)
+        .map_err(|e| format!("build message failed: {e}"))
+}
+
+/// Implicit-TLS stream handed to lettre as an already-connected transport.
+#[derive(Debug)]
+struct SmtpTls(tokio_rustls::client::TlsStream<TcpStream>);
+
+impl tokio::io::AsyncRead for SmtpTls {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SmtpTls {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl lettre::transport::smtp::client::AsyncTokioStream for SmtpTls {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.get_ref().0.peer_addr()
+    }
+}
+
+fn smtp_err(e: lettre::transport::smtp::Error) -> String {
+    format!("smtp: {e}")
+}
+
+/// Deliver over SMTP: port 465 = implicit TLS, anything else = STARTTLS
+/// (required; the password is never sent unencrypted). Dialed through the
+/// proxy-aware dialer; the greeting names no local host.
+async fn smtp_deliver(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    email: &Message,
+) -> Result<(), String> {
+    let hello = ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST);
+    let tcp = super::transport::dial(host, port).await?;
+    let mut conn = if port == 465 {
+        let tls = tls_handshake(host, tcp).await?;
+        AsyncSmtpConnection::connect_with_transport(Box::new(SmtpTls(tls)), &hello)
+            .await
+            .map_err(smtp_err)?
+    } else {
+        let mut c = AsyncSmtpConnection::connect_with_transport(Box::new(tcp), &hello)
+            .await
+            .map_err(smtp_err)?;
+        if !c.can_starttls() {
+            c.abort().await;
+            return Err("the SMTP server does not offer STARTTLS; refusing to send the password unencrypted".into());
+        }
+        let params = TlsParameters::new_rustls(host.to_string()).map_err(smtp_err)?;
+        c.starttls(params, &hello).await.map_err(smtp_err)?;
+        c
+    };
+    let creds = Credentials::new(username.to_string(), password.to_string());
+    conn.auth(&[Mechanism::Plain, Mechanism::Login], &creds)
+        .await
+        .map_err(smtp_err)?;
+    conn.send(email.envelope(), &email.formatted())
+        .await
+        .map_err(smtp_err)?;
+    let _ = conn.quit().await;
+    Ok(())
 }
 
 pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
@@ -400,35 +969,345 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
     // Email isn't chunked into separate messages — keep one body, but cap the
     // individual pieces so an enormous reply can't blow the line length.
     let body = chunk(text, MAX_CHARS).join("");
+    let (orig_id, orig_subject) = REPLY_CTX
+        .lock()
+        .get(&target.to_lowercase())
+        .cloned()
+        .unwrap_or((None, String::new()));
+    let email = build_reply(from, to, &orig_subject, orig_id.as_deref(), body)?;
 
-    let email = Message::builder()
-        .from(from)
-        .to(to)
-        .subject("Re: Froglips")
-        .body(body)
-        .map_err(|e| format!("build message failed: {e}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        smtp_deliver(&smtp_host, smtp_port, &username, token, &email),
+    )
+    .await
+    .map_err(|_| "smtp send timed out".to_string())?
+}
 
-    let creds = Credentials::new(username.clone(), token.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Port 465 = implicit TLS (SMTPS); anything else (587 etc.) = STARTTLS.
-    let builder = if smtp_port == 465 {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp_host)
-            .map_err(|e| format!("smtp relay setup failed: {e}"))?
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp_host)
-            .map_err(|e| format!("smtp starttls setup failed: {e}"))?
-    };
-    // Bound the SMTP handshake/transmit so a slow/half-open relay can't stall the
-    // reply path (review M5 — the IMAP side already times out every op).
-    let mailer: AsyncSmtpTransport<Tokio1Executor> = builder
-        .port(smtp_port)
-        .timeout(Some(Duration::from_secs(30)))
-        .credentials(creds)
-        .build();
+    const TRUSTED: &str = "mx.example.net";
 
-    tokio::time::timeout(Duration::from_secs(45), mailer.send(email))
-        .await
-        .map_err(|_| "smtp send timed out".to_string())?
-        .map_err(|e| format!("smtp send failed: {e}"))?;
-    Ok(())
+    fn hdr(extra: &str) -> Vec<u8> {
+        format!(
+            "Authentication-Results: mx.example.net; dmarc=pass header.from=example.org\r\n\
+             {extra}From: Owner <owner@example.org>\r\nSubject: hello\r\nMessage-ID: <abc@example.org>\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn allow_owner(a: &str) -> bool {
+        a == "owner@example.org"
+    }
+
+    #[test]
+    fn authenticated_allowed_sender_is_accepted() {
+        let s = screen_message(
+            &hdr(""),
+            Some(1000),
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        match s {
+            Screen::Accept(a) => {
+                assert_eq!(a.from_lc, "owner@example.org");
+                assert_eq!(a.subject, "hello");
+                assert_eq!(a.message_id.as_deref(), Some("abc@example.org"));
+            }
+            other => panic!("expected accept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forged_from_without_a_trusted_pass_is_refused() {
+        let forged =
+            b"Authentication-Results: mx.example.net; dmarc=fail header.from=example.org\r\n\
+            From: owner@example.org\r\n\r\n";
+        let s = screen_message(
+            forged,
+            Some(1000),
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert!(matches!(s, Screen::Block(Some(_))), "{s:?}");
+        // No trusted server configured: fail closed with a setup hint.
+        let s2 = screen_message(&hdr(""), Some(1000), "bot@example.net", &[], allow_owner);
+        assert!(
+            matches!(&s2, Screen::Block(Some(n)) if n.contains("Trusted mail server")),
+            "{s2:?}"
+        );
+    }
+
+    #[test]
+    fn two_from_headers_are_refused() {
+        let s = screen_message(
+            &hdr("From: second@other.example\r\n"),
+            Some(1000),
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert_eq!(s, Screen::Block(None));
+        let multi =
+            b"Authentication-Results: mx.example.net; dmarc=pass header.from=example.org\r\n\
+            From: owner@example.org, other@example.org\r\n\r\n";
+        assert_eq!(
+            screen_message(
+                multi,
+                Some(1000),
+                "bot@example.net",
+                &[TRUSTED.into()],
+                allow_owner
+            ),
+            Screen::Block(None)
+        );
+    }
+
+    #[test]
+    fn strangers_large_and_automated_mail_are_not_downloaded() {
+        let stranger = |_: &str| false;
+        assert_eq!(
+            screen_message(
+                &hdr(""),
+                Some(1000),
+                "bot@example.net",
+                &[TRUSTED.into()],
+                stranger
+            ),
+            Screen::Block(None)
+        );
+        let big = screen_message(
+            &hdr(""),
+            Some(MAX_MESSAGE_BYTES + 1),
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert!(matches!(big, Screen::Block(Some(_))));
+        let no_size = screen_message(
+            &hdr(""),
+            None,
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert!(matches!(no_size, Screen::Block(Some(_))));
+        let auto = screen_message(
+            &hdr("Auto-Submitted: auto-replied\r\n"),
+            Some(10),
+            "bot@example.net",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert_eq!(auto, Screen::Drop);
+        let own = screen_message(
+            &hdr(""),
+            Some(10),
+            "owner@example.org",
+            &[TRUSTED.into()],
+            allow_owner,
+        );
+        assert_eq!(own, Screen::Drop);
+    }
+
+    #[test]
+    fn oversized_header_block_is_refused() {
+        let mut h = hdr("");
+        h.extend(std::iter::repeat_n(b'x', MAX_HEADER_BYTES));
+        assert_eq!(
+            screen_message(
+                &h,
+                Some(10),
+                "bot@example.net",
+                &[TRUSTED.into()],
+                allow_owner
+            ),
+            Screen::Block(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_mail_is_refused_before_parsing() {
+        let mut raw = b"From: owner@example.org\r\nContent-Type: message/rfc822\r\n\r\n".to_vec();
+        for _ in 0..200 {
+            raw.extend_from_slice(b"Content-Type:message/rfc822\r\n\r\n");
+        }
+        let e = parse_body(raw).await.unwrap_err();
+        assert!(e.contains("MIME"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn deep_nesting_inside_the_cap_is_parsed_off_thread() {
+        // Nesting hidden in an encoded part escapes the marker count; the
+        // large-stack thread still frees it without overflowing.
+        use base64::Engine;
+        let mut inner = Vec::new();
+        for _ in 0..20_000 {
+            inner.extend_from_slice(b"Content-Type:message/rfc822\r\n\r\n");
+        }
+        inner.extend_from_slice(b"Subject: deep\r\n\r\nbottom\r\n");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&inner);
+        let mut raw = b"From: owner@example.org\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
+        for line in b64.as_bytes().chunks(76) {
+            raw.extend_from_slice(line);
+            raw.extend_from_slice(b"\r\n");
+        }
+        assert!(raw.len() < MAX_MESSAGE_BYTES as usize);
+        assert!(parse_body(raw).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn parser_panic_is_contained() {
+        // multipart/alternative with only text after an html-heavy sibling.
+        let raw = concat!(
+            "From: owner@example.org\r\nContent-Type: multipart/mixed; boundary=\"a\"\r\n\r\n",
+            "--a\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n",
+            "--b\r\nContent-Type: text/plain\r\n\r\nt\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<p>1</p>\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<p>2</p>\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<p>3</p>\r\n--b--\r\n",
+            "--a\r\nContent-Type: multipart/alternative; boundary=\"c\"\r\n\r\n",
+            "--c\r\nContent-Type: text/plain\r\n\r\nonly text\r\n--c--\r\n--a--\r\n"
+        );
+        // Either parsed or reported as a per-message error; never a crash.
+        let _ = parse_body(raw.as_bytes().to_vec()).await;
+        let ok = parse_body(b"From: a@b.c\r\nSubject: s\r\n\r\nhello there\r\n".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(ok, "hello there");
+    }
+
+    #[test]
+    fn reply_is_marked_automatic_and_threaded() {
+        let m = build_reply(
+            "bot@example.net".parse().unwrap(),
+            "owner@example.org".parse().unwrap(),
+            "status",
+            Some("abc@example.org"),
+            "body".into(),
+        )
+        .unwrap();
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        assert!(raw.contains("Auto-Submitted: auto-replied"), "{raw}");
+        assert!(raw.contains("X-Auto-Response-Suppress: All"), "{raw}");
+        assert!(raw.contains("In-Reply-To: <abc@example.org>"), "{raw}");
+        assert!(raw.contains("Subject: Re: status"), "{raw}");
+        // A malformed id is left out rather than injected.
+        let m2 = build_reply(
+            "bot@example.net".parse().unwrap(),
+            "owner@example.org".parse().unwrap(),
+            "",
+            Some("bad id\r\nBcc: x@y"),
+            "body".into(),
+        )
+        .unwrap();
+        let raw2 = String::from_utf8(m2.formatted()).unwrap();
+        assert!(!raw2.contains("In-Reply-To"), "{raw2}");
+        assert!(raw2.contains("Subject: Re: Froglips"), "{raw2}");
+    }
+
+    #[test]
+    fn cursor_round_trip() {
+        let a = account_key("imap.example.com", 993, "me@example.com");
+        assert_eq!(cursor_last(&format_cursor(&a, 12, 345), &a, 12), Some(345));
+        // Host and username case do not change the account.
+        assert_eq!(a, account_key("IMAP.example.com", 993, "Me@example.com"));
+        assert_eq!(cursor_last("junk", &a, 12), None);
+        // A rebuilt mailbox starts over.
+        assert_eq!(cursor_last(&format_cursor(&a, 12, 345), &a, 13), None);
+    }
+
+    #[test]
+    fn cursor_from_another_account_starts_over() {
+        let old = account_key("imap.example.com", 993, "me@example.com");
+        let saved = format_cursor(&old, 1, 900);
+        for new in [
+            account_key("imap.other.example", 993, "me@example.com"),
+            account_key("imap.example.com", 143, "me@example.com"),
+            account_key("imap.example.com", 993, "you@example.com"),
+        ] {
+            // Same UIDVALIDITY, different mailbox: never reuse the old cursor.
+            assert_eq!(cursor_last(&saved, &new, 1), None);
+        }
+        // The two-part form used before accounts were recorded starts over.
+        assert_eq!(cursor_last("1:900", &old, 1), None);
+    }
+
+    #[test]
+    fn passing_failures_retry_then_skip() {
+        assert!(!retry_exhausted("k:1", 7));
+        assert!(!retry_exhausted("k:1", 7));
+        assert!(retry_exhausted("k:1", 7));
+        // Another message starts its own count.
+        assert!(!retry_exhausted("k:1", 8));
+        clear_retry();
+        assert!(!retry_exhausted("k:1", 8));
+        clear_retry();
+        // A failed read retries twice, then gives up with a notice naming the sender.
+        assert_eq!(
+            read_failed("k:1", 9, "a@example.org", "x".into()),
+            Err("x".into())
+        );
+        assert_eq!(
+            read_failed("k:1", 9, "a@example.org", "x".into()),
+            Err("x".into())
+        );
+        let note = read_failed("k:1", 9, "a@example.org", "x".into()).unwrap();
+        assert!(note.contains("a@example.org") && note.contains("skipped"));
+        clear_retry();
+    }
+
+    type Reply = (Option<u32>, Option<&'static str>);
+
+    fn hdr_of(r: &Reply) -> Option<&'static str> {
+        r.1
+    }
+
+    #[test]
+    fn reply_for_another_message_never_stands_in() {
+        // A flags-only update with no UID, then one for another message, then the real one.
+        let replies: Vec<Reply> = vec![
+            (None, None),
+            (Some(4), Some("other")),
+            (Some(5), Some("real")),
+        ];
+        assert_eq!(pick_part(&replies, 5, |r| r.0, hdr_of), Part::Found("real"));
+        // Only unrelated responses: the message is gone, not empty.
+        assert_eq!(pick_part(&replies[..2], 5, |r| r.0, hdr_of), Part::Gone);
+        // A response for this message without the part is a failed read.
+        let bare: Vec<Reply> = vec![(Some(5), None)];
+        assert_eq!(pick_part(&bare, 5, |r| r.0, hdr_of), Part::Missing);
+    }
+
+    #[test]
+    fn plain_reply_is_picked() {
+        let replies: Vec<Reply> = vec![(Some(5), None), (Some(5), Some("hdr"))];
+        assert_eq!(pick_part(&replies, 5, |r| r.0, hdr_of), Part::Found("hdr"));
+    }
+
+    #[test]
+    fn skip_notice_survives_quiet_polls() {
+        let skipped = PollOutcome {
+            notice: Some("skipped".into()),
+            accepted: 0,
+        };
+        let n = carry_notice(None, skipped);
+        let n = carry_notice(n, PollOutcome::default());
+        assert_eq!(n.as_deref(), Some("skipped"));
+        let ran = PollOutcome {
+            notice: None,
+            accepted: 1,
+        };
+        assert_eq!(carry_notice(n, ran), None);
+    }
+
+    #[test]
+    fn local_part_matching_is_token_bounded() {
+        assert!(local_part_token_match("mailer-daemon", "daemon"));
+        assert!(!local_part_token_match("academon", "daemon"));
+    }
 }
