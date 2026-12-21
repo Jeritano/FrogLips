@@ -53,16 +53,19 @@ pub async fn add_message(
     content: String,
     model: Option<String>,
     images_json: Option<String>,
+    provenance_json: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<i64, String> {
     super::check_message(&role, &content, images_json.as_deref())?;
+    super::check_provenance(&role, provenance_json.as_deref())?;
     let id = blocking(move || {
-        history::add_message(
+        history::add_message_with_provenance(
             conversation_id,
             &role,
             &content,
             model.as_deref(),
             images_json.as_deref(),
+            provenance_json.as_deref(),
         )
     })
     .await?;
