@@ -1458,6 +1458,13 @@ button.cancel {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+/* Nothing inside the body scrolls on its own: every box grows to its full
+   content, so the body's end is the end of the request. */
+.agent-confirm-body .agent-confirm-args {
+  max-height: none;
+  overflow: visible;
 }
 
 .agent-confirm-origin {
@@ -1511,10 +1518,10 @@ button.cancel {
   font-size: 0.9em;
 }
 
+/* Long lines wrap, so no part of a line sits out of view to the side. */
 .agent-confirm-diff {
-  white-space: pre;
-  overflow-x: auto;
-  word-break: normal;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .agent-confirm-diff .diff-add {
   color: var(--green-fg);

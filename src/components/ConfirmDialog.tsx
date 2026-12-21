@@ -21,7 +21,6 @@ interface Props {
   autoFocus?: boolean;
   /** The scrolling area between the title and the actions. */
   bodyRef?: RefObject<HTMLDivElement | null>;
-  onBodyScroll?: () => void;
 }
 
 /**
@@ -40,7 +39,6 @@ export function ConfirmDialog({
   boxClassName,
   autoFocus,
   bodyRef,
-  onBodyScroll,
   ...rest
 }: Props) {
   // Audit H9 (2026-05-27): the four ConfirmDialog instances in ChatWindow
@@ -74,7 +72,7 @@ export function ConfirmDialog({
       >
         {/* Title and actions stay in view; only the body scrolls. */}
         <div className="agent-confirm-title">{title}</div>
-        <div className="agent-confirm-body" ref={bodyRef} onScroll={onBodyScroll}>
+        <div className="agent-confirm-body" ref={bodyRef}>
           {children}
         </div>
         <div className="agent-confirm-actions">{actions}</div>

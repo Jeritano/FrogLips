@@ -1,4 +1,12 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { Clock } from "lucide-react";
 import type { ConfirmDecision } from "../lib/agent-loop/types";
 import { rememberableCommand } from "../lib/agent-loop/approvals";
@@ -19,6 +27,87 @@ export const APPROVAL_ARM_MS = 700;
 
 /** Longest diff preview shown; the cut is marked. */
 const DIFF_PREVIEW_MAX = 64_000;
+
+/** Content past a box's edge by no more than this (pixels) counts as shown. */
+const EDGE_SLACK = 4;
+
+const SCROLLS = new Set(["auto", "scroll", "overlay"]);
+
+/** A box the user can scroll, and the directions its content runs past. */
+export interface ScrollBox {
+  el: HTMLElement;
+  down: boolean;
+  across: boolean;
+}
+
+/** Every box in `root`, `root` included, that the user can scroll and whose
+ *  content runs past its bottom or right edge. */
+export function scrollBoxes(root: HTMLElement): ScrollBox[] {
+  const out: ScrollBox[] = [];
+  for (const el of [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))]) {
+    const tall = el.scrollHeight > el.clientHeight + EDGE_SLACK;
+    const wide = el.scrollWidth > el.clientWidth + EDGE_SLACK;
+    if (!tall && !wide) continue;
+    const style = getComputedStyle(el);
+    const down = tall && SCROLLS.has(style.overflowY);
+    const across = wide && SCROLLS.has(style.overflowX);
+    if (down || across) out.push({ el, down, across });
+  }
+  return out;
+}
+
+/** True when the end of the box, in every direction it scrolls, is in view. */
+export function endInView({ el, down, across }: ScrollBox): boolean {
+  return (
+    (!down || el.scrollTop + el.clientHeight >= el.scrollHeight - EDGE_SLACK) &&
+    (!across || el.scrollLeft + el.clientWidth >= el.scrollWidth - EDGE_SLACK)
+  );
+}
+
+/**
+ * True while some scrolling box in `bodyRef` (the body or any box inside it:
+ * diff, address, arguments) has not yet been shown to its end. Measured when
+ * the window opens, whenever its size or content size changes, and on every
+ * scroll inside it.
+ */
+function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
+  const [unread, setUnread] = useState(false);
+  const boxes = useRef<ScrollBox[]>([]);
+  const seen = useRef(new WeakSet<HTMLElement>());
+
+  const recheck = useCallback(() => {
+    let left = 0;
+    for (const box of boxes.current) {
+      if (seen.current.has(box.el)) continue;
+      if (endInView(box)) seen.current.add(box.el);
+      else left += 1;
+    }
+    setUnread(left > 0);
+  }, []);
+
+  useLayoutEffect(() => {
+    const root = bodyRef.current;
+    if (!root) return;
+    const measure = () => {
+      boxes.current = scrollBoxes(root);
+      recheck();
+    };
+    measure();
+    root.addEventListener("scroll", recheck, { capture: true, passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measure);
+      observer.observe(root);
+      for (const child of Array.from(root.children)) observer.observe(child);
+    }
+    return () => {
+      root.removeEventListener("scroll", recheck, { capture: true });
+      observer?.disconnect();
+    };
+  }, [bodyRef, recheck]);
+
+  return unread;
+}
 
 /** Text with every hidden, bidi or control character shown by name. */
 export const Revealed = memo(function Revealed({ text }: { text: string }) {
@@ -75,9 +164,9 @@ interface Props {
 /**
  * The approval window for one tool call. It shows every argument the call
  * runs with, in full, with hidden characters named, and who asked. Allow
- * becomes active after a short delay, and only once a long body has been
- * scrolled to its end. Mount it with `key={request.id}` so each request
- * starts with fresh choices.
+ * becomes active after a short delay, and only once every scrolling part of
+ * the window has been scrolled to its end. Mount it with `key={request.id}`
+ * so each request starts with fresh choices.
  */
 export function ToolApprovalDialog({
   request,
@@ -93,26 +182,13 @@ export function ToolApprovalDialog({
   const [trustRun, setTrustRun] = useState(false);
   const [allowHost, setAllowHost] = useState(false);
   const [armed, setArmed] = useState(false);
-  const [mustScroll, setMustScroll] = useState(false);
-  const [seenEnd, setSeenEnd] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const unread = useUnreadContent(bodyRef);
 
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
     return () => clearTimeout(t);
   }, []);
-
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (el && el.scrollHeight > el.clientHeight + 4) setMustScroll(true);
-  }, []);
-
-  const onBodyScroll = () => {
-    const el = bodyRef.current;
-    if (el && el.scrollTop + el.clientHeight >= el.scrollHeight - 4) {
-      setSeenEnd(true);
-    }
-  };
 
   const fields = approvalFields(toolName, args, workspaceRoot);
   const diff = buildConfirmDiff(toolName, args, DIFF_PREVIEW_MAX);
@@ -124,8 +200,7 @@ export function ToolApprovalDialog({
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
     : null;
-  const blocked =
-    !armed || (risk === "destructive" && !destructiveAck) || (mustScroll && !seenEnd);
+  const blocked = !armed || (risk === "destructive" && !destructiveAck) || unread;
 
   const decide = (approve: boolean) => {
     if (approve && blocked) return;
@@ -147,7 +222,6 @@ export function ToolApprovalDialog({
       boxClassName={`risk-${risk}`}
       onDismiss={() => decide(false)}
       bodyRef={bodyRef}
-      onBodyScroll={onBodyScroll}
       title={
         <>
           Allow <code>{toolName}</code>?
@@ -162,11 +236,9 @@ export function ToolApprovalDialog({
       }
       actions={
         <>
-          {(!armed || (mustScroll && !seenEnd)) && (
+          {(!armed || unread) && (
             <span className="agent-confirm-hold" data-testid="agent-confirm-hold">
-              {mustScroll && !seenEnd
-                ? "Scroll to the end to enable Allow"
-                : "Read the request first"}
+              {unread ? "Scroll to the end to enable Allow" : "Read the request first"}
             </span>
           )}
           <button
