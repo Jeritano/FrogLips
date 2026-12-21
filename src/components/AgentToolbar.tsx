@@ -99,61 +99,85 @@ function AgentUndoButton() {
       document.removeEventListener("visibilitychange", onVisChange);
     };
   }, [refresh]);
-  if (!topEntry) {
-    return (
+  // Shown as text beside the button, whatever entry is on top now (the
+  // refused one may have been dropped), until dismissed or the next undo.
+  const failureNote = failure ? (
+    <span
+      className="agent-status-pill agent-undo-failure"
+      role="status"
+      data-testid="agent-undo-failure"
+      title={`Undo did not happen: ${failure}`}
+    >
+      Undo did not happen: {failure}
       <button
         type="button"
-        className="agent-settings-btn"
-        title="Nothing to undo — no agent writes captured yet"
-        disabled
+        className="agent-undo-failure-dismiss"
+        aria-label="Dismiss"
+        onClick={() => setFailure(null)}
       >
-        <RotateCcw size={16} /> Undo (none)
+        ×
       </button>
+    </span>
+  ) : null;
+  if (!topEntry) {
+    return (
+      <>
+        <button
+          type="button"
+          className="agent-settings-btn"
+          title="Nothing to undo — no agent writes captured yet"
+          disabled
+        >
+          <RotateCcw size={16} /> Undo (none)
+        </button>
+        {failureNote}
+      </>
     );
   }
   const base = topEntry.path.split("/").pop() ?? topEntry.path;
   const armed = confirmer.armed === "undo";
   return (
-    <button
-      type="button"
-      className={`agent-settings-btn${armed ? " armed" : ""}`}
-      title={
-        failure
-          ? `Undo did not happen: ${failure}`
-          : armed
+    <>
+      <button
+        type="button"
+        className={`agent-settings-btn${armed ? " armed" : ""}`}
+        title={
+          armed
             ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
             : `Revert ${topEntry.kind} of ${topEntry.path}`
-      }
-      data-testid="agent-undo-btn"
-      disabled={busy}
-      onClick={() => {
-        setFailure(null);
-        confirmer.request("undo", () => {
-          void (async () => {
-            setBusy(true);
-            try {
-              await api.agentUndoLast();
-            } catch (err) {
-              // The reason says whether the entry stays for another try.
-              setFailure(err instanceof Error ? err.message : String(err));
-            } finally {
-              await refresh();
-              setBusy(false);
-            }
-          })();
-        });
-      }}
-    >
-      {busy ? (
-        "Reverting…"
-      ) : armed ? (
-        "Click again to confirm"
-      ) : (
-        <>
-          <RotateCcw size={16} /> Undo {base}
-        </>
-      )}
-    </button>
+        }
+        data-testid="agent-undo-btn"
+        disabled={busy}
+        onClick={() => {
+          setFailure(null);
+          confirmer.request("undo", () => {
+            void (async () => {
+              setBusy(true);
+              try {
+                await api.agentUndoLast();
+              } catch (err) {
+                // The reason says whether the entry stays for another try.
+                setFailure(err instanceof Error ? err.message : String(err));
+              } finally {
+                await refresh();
+                setBusy(false);
+              }
+            })();
+          });
+        }}
+      >
+        {busy ? (
+          "Reverting…"
+        ) : armed ? (
+          "Click again to confirm"
+        ) : (
+          <>
+            <RotateCcw size={16} /> Undo {base}
+          </>
+        )}
+      </button>
+      {failureNote}
+    </>
   );
 }
 

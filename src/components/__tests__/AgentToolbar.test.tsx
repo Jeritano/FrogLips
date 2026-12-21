@@ -308,15 +308,37 @@ describe("AgentToolbar undo button", () => {
     return btn();
   }
 
+  const failureText = (container: HTMLElement) =>
+    container.querySelector('[data-testid="agent-undo-failure"]')
+      ?.textContent ?? null;
+
   it("says why an undo did not happen", async () => {
     agentUndoLastMock.mockRejectedValue(
       "undo refused: /work/proj exists again; move it away first; the snapshot is kept, so undo can be tried again",
     );
     const { container } = await mount(makeProps());
-    const btn = await clickTwice(container);
+    await clickTwice(container);
     expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
-    expect(btn.getAttribute("title")).toContain("Undo did not happen");
-    expect(btn.getAttribute("title")).toContain("exists again");
+    expect(failureText(container)).toContain("Undo did not happen");
+    expect(failureText(container)).toContain("exists again");
+  });
+
+  it("keeps the reason in view when the refused entry was the last one", async () => {
+    agentUndoLastMock.mockRejectedValue(
+      "undo refused: parent directory of /work/proj changed since snapshot; the snapshot was dropped",
+    );
+    const { container } = await mount(makeProps());
+    agentListUndoMock.mockResolvedValue([]);
+    await clickTwice(container);
+    expect(
+      container.querySelector('[data-testid="agent-undo-btn"]'),
+    ).toBeNull();
+    expect(failureText(container)).toContain("snapshot was dropped");
+    const dismiss = container.querySelector(
+      '[data-testid="agent-undo-failure"] button',
+    ) as HTMLElement;
+    await act(async () => dismiss.click());
+    expect(failureText(container)).toBeNull();
   });
 
   it("shows the next entry after an undo that worked", async () => {
