@@ -152,6 +152,28 @@ describe("Ollama Cloud chats while a proxy is set", () => {
     expect(asker).toHaveBeenCalledTimes(2);
   });
 
+  it("checks the setting in effect after the answer", async () => {
+    // The proxy setting changed while the question was open: asked again.
+    const asker = answerWith(async () => {
+      status.fn.mockResolvedValue(svc({ proxy_id: "corp" }));
+      return true;
+    });
+    await admitOllamaCloudChat("kimi-k2:cloud", { askPerson: true });
+    expect(asker).toHaveBeenCalledTimes(2);
+    // A hold began while the question was open: refused despite the yes.
+    forgetOllamaCloudApprovals();
+    status.fn.mockResolvedValue(svc());
+    answerWith(async () => {
+      status.fn.mockResolvedValue(
+        svc({ held: "settings could not be read", cloud_bypass: "nothing may leave" }),
+      );
+      return true;
+    });
+    await expect(
+      admitOllamaCloudChat("kimi-k2:cloud", { askPerson: true }),
+    ).rejects.toThrow("nothing may leave");
+  });
+
   it("a no is not remembered as a yes", async () => {
     const asker = answerWith(async () => false);
     await expect(
