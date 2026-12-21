@@ -827,6 +827,9 @@ mod tests {
         }
     }
 
+    /// The reason a launch is refused. `wait()` closes the child's stdin first,
+    /// as when the app goes away right after reading the reason: the exit code
+    /// must still say the launch was refused.
     async fn refusal(launch: Launch) -> String {
         let (mut child, _) = launch.spawn().await.unwrap();
         let GuardEvent::Failed { reason } = first_event(&mut child).await else {
@@ -1004,6 +1007,22 @@ mod tests {
         });
         let reason = refusal(f.launch("test/plain", None)).await;
         assert!(reason.contains("server_activate"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_its_exit_code_when_the_app_closes_the_pipe_meanwhile() {
+        let Some(f) = Fixture::new() else { return };
+        // The refused exit is slow, so the pipe closes (in `refusal`) after the
+        // reason is sent and before the guard has exited.
+        f.edit_server(|s| {
+            format!(
+                "import os as _os, time as _time\n_real_exit = _os._exit\n\n\
+                 def _slow_exit(code):\n    if code == {EXIT_REFUSED}:\n        _time.sleep(1)\n    \
+                 _real_exit(code)\n\n_os._exit = _slow_exit\n{s}"
+            )
+        });
+        let reason = refusal(f.launch("test/own-code", None)).await;
+        assert!(reason.contains("its own Python code"), "{reason}");
     }
 
     #[tokio::test]

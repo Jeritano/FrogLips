@@ -48,6 +48,10 @@ _null = os.open(os.devnull, os.O_RDWR)
 os.dup2(_null, 0)
 os.dup2(_null, 1)
 _events_lock = threading.Lock()
+# Held from the moment a refusal is being reported until the process exits, so
+# the app can rely on the exit code once it has read the reason, even if it
+# closes the pipe right away.
+_refusing = threading.Lock()
 
 
 def send(**event):
@@ -56,12 +60,20 @@ def send(**event):
 
 
 def fail(reason):
-    reason = " ".join(str(reason).split())[:600]
+    _refusing.acquire()
     try:
+        reason = " ".join(str(reason).split())[:600]
         os.write(2, ("error: " + reason + "\n").encode())
         send(event="failed", reason=reason)
     finally:
         os._exit(3)
+
+
+def _exit_ok():
+    # A refusal being reported decides the exit code. Waiting is bounded, so
+    # the server still ends with the app if that report were ever stuck.
+    _refusing.acquire(timeout=5)
+    os._exit(0)
 
 
 def _exit_with_app():
@@ -73,7 +85,7 @@ def _exit_with_app():
                 break
     except OSError:
         pass
-    os._exit(0)
+    _exit_ok()
 
 
 threading.Thread(target=_exit_with_app, daemon=True).start()
@@ -417,4 +429,4 @@ except SystemExit as e:
         fail("The installed mlx-lm (%s) did not accept its start options" % _version())
 except BaseException as e:  # noqa: B902
     fail(_explain(e))
-os._exit(0)
+_exit_ok()
