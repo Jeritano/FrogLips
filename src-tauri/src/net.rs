@@ -41,9 +41,12 @@
 //! proxy they were built with ([`SharedClient`], [`pinned_client`]), so a
 //! changed setting applies to the next request.
 //!
-//! Only the proxy set in the Privacy panel is used. A proxy in macOS network
-//! settings or in the environment is not, so a direct client connects where
-//! its checks said and requests to this Mac never leave it.
+//! Clients built here use only the proxy set in the Privacy panel. A proxy in
+//! macOS network settings or in the environment is not used, so a direct
+//! client connects where its checks said and requests to this Mac never leave
+//! it. While none is set here, programs the app starts and the Native engine's
+//! own downloader follow their own proxy settings; [`system_proxy`] names the
+//! macOS one for the Privacy panel.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -57,6 +60,7 @@ mod confine;
 mod hold;
 mod read;
 mod relay;
+mod system_proxy;
 #[cfg(test)]
 pub mod test_support;
 
@@ -66,6 +70,7 @@ pub use hold::*;
 pub use read::*;
 #[cfg_attr(not(feature = "browser-automation"), allow(unused_imports))]
 pub use relay::*;
+pub use system_proxy::*;
 
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.

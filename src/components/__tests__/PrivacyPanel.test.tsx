@@ -359,7 +359,11 @@ describe("PrivacyPanel proxy coverage", () => {
     vi.clearAllMocks();
   });
 
-  async function mount(held: string | null, notCovered: string[]) {
+  async function mount(
+    held: string | null,
+    notCovered: string[],
+    extra: Record<string, unknown> = {},
+  ) {
     apiMocks.settingsGet.mockResolvedValue({});
     apiMocks.webProxyStatus.mockResolvedValue({
       enabled: false,
@@ -369,6 +373,7 @@ describe("PrivacyPanel proxy coverage", () => {
       needs_confirmation: false,
       held,
       not_covered: notCovered,
+      ...extra,
     });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -433,6 +438,29 @@ describe("PrivacyPanel proxy coverage", () => {
     expect(container.textContent).toContain("Proxy disabled");
     expect(container.textContent).toContain("asks again at the next launch");
     expect(container.textContent).not.toContain("Couldn't save");
+  });
+
+  it("names a proxy from macOS settings that Froglips does not use", async () => {
+    await mount(null, [], {
+      system_proxy: {
+        label: "the HTTPS proxy proxy.corp.example:3128",
+        url: "http://proxy.corp.example:3128",
+      },
+    });
+    const hint = container.querySelector('[data-testid="proxy-system"]');
+    expect(hint?.textContent).toContain(
+      "macOS network settings use the HTTPS proxy proxy.corp.example:3128",
+    );
+    expect(hint?.textContent).toContain("go out directly");
+    expect(hint?.textContent).toContain("enter http://proxy.corp.example:3128");
+  });
+
+  it("shows no macOS proxy hint when macOS uses none", async () => {
+    await mount(null, [], { system_proxy: null });
+    expect(container.querySelector('[data-testid="proxy-system"]')).toBeNull();
+    expect(container.textContent).toContain(
+      "follow their own proxy settings",
+    );
   });
 
   it("does not resume anything when nothing is paused", async () => {

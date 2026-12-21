@@ -43,6 +43,9 @@ pub struct ProxyStatus {
     pub held: Option<String>,
     /// Outbound paths that do not use the proxy yet.
     pub not_covered: Vec<String>,
+    /// While none is set here: the proxy macOS network settings use, which
+    /// Froglips does not.
+    pub system_proxy: Option<super::SystemProxy>,
 }
 
 pub async fn proxy_status() -> ProxyStatus {
@@ -58,6 +61,7 @@ pub async fn proxy_status() -> ProxyStatus {
         reachable: kind.map(|k| k != ProxyKind::Down),
         remote_dns,
         needs_confirmation: remote_dns && kind == Some(ProxyKind::Other) && !confirmed(),
+        system_proxy: url.is_none().then(super::system_proxy).flatten(),
         url,
         held: outbound_hold(),
         not_covered,
