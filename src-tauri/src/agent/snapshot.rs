@@ -11,7 +11,8 @@
 //!
 //! Pre-existing files only — `write_file` against a brand-new path pushes
 //! an `Absent` marker so undo restores the "file didn't exist" state by
-//! deleting it.
+//! deleting it. A deleted folder is one entry holding its subfolders and
+//! files, so one undo recreates the whole folder where it was.
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -22,11 +23,157 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRIES: usize = 50;
 const MAX_PER_ENTRY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+/// Most bytes of file contents one folder snapshot holds.
+const MAX_FOLDER_BYTES: usize = 32 * 1024 * 1024;
+/// Most entries (files and subfolders) one folder snapshot holds.
+const MAX_FOLDER_ENTRIES: usize = 1000;
+/// Most bytes the whole stack holds; the oldest entries are dropped first.
+const MAX_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone)]
 enum PriorState {
     Bytes(Vec<u8>),
     Absent,
+    /// A folder that was deleted, recreated as a whole by undo.
+    Folder(FolderSnapshot),
+}
+
+/// One regular file inside a folder snapshot.
+#[derive(Clone)]
+struct FolderFile {
+    /// Path relative to the folder; every component is a plain name.
+    rel: PathBuf,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+/// The contents of a folder as read before it was deleted: its subfolders
+/// (each listed after its parent) and its regular files.
+#[derive(Clone, Default)]
+pub(crate) struct FolderSnapshot {
+    dirs: Vec<PathBuf>,
+    files: Vec<FolderFile>,
+    bytes: usize,
+}
+
+impl FolderSnapshot {
+    /// Read the folder at `root` (canonical, as the path gates return it).
+    /// Errs with the reason undo could not bring it back: too large, or it
+    /// holds a link or special file. Nothing is read through a symlink.
+    pub(crate) fn read(root: &Path) -> Result<FolderSnapshot, String> {
+        use super::safe_io::{Dir, Kind};
+        let mut snap = FolderSnapshot::default();
+        let mut entries = 0usize;
+        let mut pending = vec![PathBuf::new()];
+        while let Some(rel) = pending.pop() {
+            let dir = Dir::open(&root.join(&rel))
+                .map_err(|e| format!("{} could not be read: {e}", shown(&rel)))?;
+            let mut names = dir
+                .names(MAX_FOLDER_ENTRIES + 1)
+                .map_err(|e| format!("{} could not be listed: {e}", shown(&rel)))?;
+            names.sort();
+            for name in names {
+                entries += 1;
+                if entries > MAX_FOLDER_ENTRIES {
+                    return Err(format!("it holds more than {MAX_FOLDER_ENTRIES} entries"));
+                }
+                let child = rel.join(&name);
+                let meta = dir
+                    .meta(&name)
+                    .map_err(|e| format!("{} could not be read: {e}", child.display()))?;
+                match meta.kind {
+                    Kind::Dir => {
+                        snap.dirs.push(child.clone());
+                        pending.push(child);
+                    }
+                    Kind::File => {
+                        let too_big = || {
+                            format!(
+                                "{} is larger than {} MiB",
+                                child.display(),
+                                MAX_PER_ENTRY_BYTES >> 20
+                            )
+                        };
+                        if meta.size as usize > MAX_PER_ENTRY_BYTES {
+                            return Err(too_big());
+                        }
+                        let bytes = super::safe_io::read(&root.join(&child), MAX_PER_ENTRY_BYTES)
+                            .map_err(|e| {
+                            format!("{} could not be read: {e}", child.display())
+                        })?;
+                        if bytes.len() > MAX_PER_ENTRY_BYTES {
+                            return Err(too_big());
+                        }
+                        snap.bytes += bytes.len();
+                        if snap.bytes > MAX_FOLDER_BYTES {
+                            return Err(format!(
+                                "its files hold more than {} MiB",
+                                MAX_FOLDER_BYTES >> 20
+                            ));
+                        }
+                        snap.files.push(FolderFile {
+                            rel: child,
+                            bytes,
+                            mode: meta.mode,
+                        });
+                    }
+                    Kind::Symlink | Kind::Other => {
+                        return Err(format!(
+                            "{} is a link or special file, which undo cannot recreate",
+                            child.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    /// Recreate the folder at `root`, which must not exist. Everything made
+    /// here is removed again if any step fails. Returns the files written.
+    fn restore(&self, root: &Path) -> std::io::Result<usize> {
+        use super::safe_io::Entry;
+        let mut made_dirs: Vec<PathBuf> = Vec::new();
+        let mut made_files: Vec<PathBuf> = Vec::new();
+        let mut run = || -> std::io::Result<usize> {
+            for dir in
+                std::iter::once(root.to_path_buf()).chain(self.dirs.iter().map(|d| root.join(d)))
+            {
+                if !Entry::open(&dir)?.make_dir()? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("{} exists again", dir.display()),
+                    ));
+                }
+                made_dirs.push(dir);
+            }
+            for f in &self.files {
+                let path = root.join(&f.rel);
+                super::safe_io::write(&path, &f.bytes, true, f.mode)?;
+                made_files.push(path);
+            }
+            Ok(self.files.len())
+        };
+        let out = run();
+        if out.is_err() {
+            for p in made_files.iter().rev() {
+                let _ = Entry::open(p).and_then(|e| e.remove_file());
+            }
+            for p in made_dirs.iter().rev() {
+                let _ = Entry::open(p).and_then(|e| e.remove_empty_dir());
+            }
+        }
+        out
+    }
+}
+
+/// A relative path for messages; the folder itself is "the folder".
+fn shown(rel: &Path) -> String {
+    if rel.as_os_str().is_empty() {
+        "the folder".into()
+    } else {
+        rel.display().to_string()
+    }
 }
 
 #[derive(Clone)]
@@ -71,56 +218,21 @@ pub fn capture_with_bytes(path: &Path, prior_bytes: Vec<u8>, kind: &'static str)
     if prior_bytes.len() > MAX_PER_ENTRY_BYTES {
         return;
     }
-    let canonical_parent = canonical_parent_of(path);
-    let mut s = STACK.lock();
-    s.push_back(Entry {
-        path: path.to_path_buf(),
-        prior: PriorState::Bytes(prior_bytes),
-        canonical_parent,
-        taken_at_ms: now_ms(),
-        kind,
-    });
-    while s.len() > MAX_ENTRIES {
-        s.pop_front();
+    push(path, PriorState::Bytes(prior_bytes), kind);
+}
+
+/// Bytes an entry holds.
+fn entry_bytes(e: &Entry) -> usize {
+    match &e.prior {
+        PriorState::Bytes(b) => b.len(),
+        PriorState::Absent => 0,
+        PriorState::Folder(f) => f.bytes,
     }
 }
 
-/// Record that `path` did not exist before an operation that just created it,
-/// so undo removes it. Call only after the create succeeded.
-pub fn capture_created(path: &Path, kind: &'static str) {
-    let canonical_parent = canonical_parent_of(path);
-    let mut s = STACK.lock();
-    s.push_back(Entry {
-        path: path.to_path_buf(),
-        prior: PriorState::Absent,
-        canonical_parent,
-        taken_at_ms: now_ms(),
-        kind,
-    });
-    while s.len() > MAX_ENTRIES {
-        s.pop_front();
-    }
-}
-
-/// Snapshot the current contents of `path` (or mark it absent) before a
-/// mutating operation. Silently no-ops if the file is larger than the
-/// per-entry cap so we never block a legitimate large write — the user
-/// just loses undo coverage for that one file. `path` must be canonical, as the
-/// path gates return it.
-pub fn capture(path: &Path, kind: &'static str) {
-    let prior = match std::fs::metadata(path) {
-        Ok(md) if md.is_file() => {
-            if md.len() as usize > MAX_PER_ENTRY_BYTES {
-                return;
-            }
-            match super::safe_io::read(path, MAX_PER_ENTRY_BYTES) {
-                Ok(b) if b.len() <= MAX_PER_ENTRY_BYTES => PriorState::Bytes(b),
-                _ => return,
-            }
-        }
-        Ok(_) => return, // directory — not a write_file target
-        Err(_) => PriorState::Absent,
-    };
+/// Push a snapshot of `path`, then drop the oldest entries past the count
+/// and byte caps (never the one just pushed).
+fn push(path: &Path, prior: PriorState, kind: &'static str) {
     let canonical_parent = canonical_parent_of(path);
     let mut s = STACK.lock();
     s.push_back(Entry {
@@ -130,9 +242,52 @@ pub fn capture(path: &Path, kind: &'static str) {
         taken_at_ms: now_ms(),
         kind,
     });
-    while s.len() > MAX_ENTRIES {
-        s.pop_front();
+    let mut total: usize = s.iter().map(entry_bytes).sum();
+    while s.len() > 1 && (s.len() > MAX_ENTRIES || total > MAX_STACK_BYTES) {
+        if let Some(old) = s.pop_front() {
+            total -= entry_bytes(&old);
+        }
     }
+}
+
+/// Record a folder deleted from `path` so undo recreates it. Call only after
+/// the delete succeeded.
+pub fn capture_folder(path: &Path, snap: FolderSnapshot, kind: &'static str) {
+    push(path, PriorState::Folder(snap), kind);
+}
+
+/// Record that `path` did not exist before an operation that just created it,
+/// so undo removes it. Call only after the create succeeded.
+pub fn capture_created(path: &Path, kind: &'static str) {
+    push(path, PriorState::Absent, kind);
+}
+
+/// Snapshot the current contents of `path` (or mark it absent) before a
+/// mutating operation. Skips (returns false) a file larger than the
+/// per-entry cap so we never block a legitimate large write — the user
+/// just loses undo coverage for that one file. `path` must be canonical, as the
+/// path gates return it.
+pub fn capture(path: &Path, kind: &'static str) {
+    capture_file(path, kind);
+}
+
+/// [`capture`], returning whether a snapshot was recorded.
+pub fn capture_file(path: &Path, kind: &'static str) -> bool {
+    let prior = match std::fs::metadata(path) {
+        Ok(md) if md.is_file() => {
+            if md.len() as usize > MAX_PER_ENTRY_BYTES {
+                return false;
+            }
+            match super::safe_io::read(path, MAX_PER_ENTRY_BYTES) {
+                Ok(b) if b.len() <= MAX_PER_ENTRY_BYTES => PriorState::Bytes(b),
+                _ => return false,
+            }
+        }
+        Ok(_) => return false, // directory — not a write_file target
+        Err(_) => PriorState::Absent,
+    };
+    push(path, prior, kind);
+    true
 }
 
 #[derive(Serialize)]
@@ -142,6 +297,8 @@ pub struct UndoEntry {
     pub taken_at_ms: u64,
     pub size_bytes: usize,
     pub was_absent: bool,
+    /// The entry recreates a deleted folder with everything in it.
+    pub folder: bool,
 }
 
 /// List the current undo stack newest-first so the model (or a future UI)
@@ -154,11 +311,9 @@ pub fn list_undo() -> Vec<UndoEntry> {
             path: e.path.to_string_lossy().into_owned(),
             kind: e.kind,
             taken_at_ms: e.taken_at_ms,
-            size_bytes: match &e.prior {
-                PriorState::Bytes(b) => b.len(),
-                PriorState::Absent => 0,
-            },
+            size_bytes: entry_bytes(e),
             was_absent: matches!(e.prior, PriorState::Absent),
+            folder: matches!(e.prior, PriorState::Folder(_)),
         })
         .collect()
 }
@@ -169,28 +324,61 @@ pub struct UndoResult {
     pub kind: &'static str,
     pub restored_bytes: usize,
     pub was_absent: bool,
+    /// A deleted folder was recreated.
+    pub folder: bool,
+    /// Files written back (a folder's files, or the one file).
+    pub restored_files: usize,
 }
 
-/// Pop the most recent snapshot and restore the file (or delete it if the
-/// snapshot recorded the file as absent). Returns the entry that was
-/// restored so the caller can surface "Reverted X" to the user.
+/// Why an undo did not happen, and whether its snapshot stays on the stack.
+enum Refusal {
+    /// The snapshot can never be applied safely; it is dropped.
+    Drop(String),
+    /// The undo can be tried again once the cause is fixed; it is kept.
+    Keep(String),
+}
+
+/// Restore the most recent snapshot: write the file back, delete a file the
+/// change created, or recreate a deleted folder. The entry leaves the stack
+/// only when the restore happened or can never happen; otherwise it stays so
+/// the undo can be tried again. Returns the entry that was restored so the
+/// caller can surface "Reverted X" to the user.
 pub fn undo_last() -> Result<UndoResult, String> {
-    let Some(entry) = STACK.lock().pop_back() else {
+    // Held throughout, so no snapshot is pushed between the restore and the
+    // pop that follows it.
+    let mut stack = STACK.lock();
+    let Some(entry) = stack.back() else {
         return Err("nothing to undo".into());
     };
-    let path = entry.path.clone();
+    match restore(entry) {
+        Ok(done) => {
+            stack.pop_back();
+            Ok(done)
+        }
+        Err(Refusal::Drop(why)) => {
+            stack.pop_back();
+            Err(format!("{why}; the snapshot was dropped"))
+        }
+        Err(Refusal::Keep(why)) => Err(format!(
+            "{why}; the snapshot is kept, so undo can be tried again"
+        )),
+    }
+}
+
+fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
+    let path = &entry.path;
 
     // Audit C2-undo (2026-05-26): re-validate the parent directory canonical
     // matches what we saw at capture time. If the parent has been swapped
     // for a symlink (or replaced wholesale) between capture and undo, refuse
     // the restore.
     if let Some(captured_parent) = &entry.canonical_parent {
-        let now_parent = canonical_parent_of(&path);
+        let now_parent = canonical_parent_of(path);
         if now_parent.as_ref() != Some(captured_parent) {
-            return Err(format!(
+            return Err(Refusal::Drop(format!(
                 "undo refused: parent directory of {} changed since snapshot",
                 path.display()
-            ));
+            )));
         }
     }
 
@@ -200,40 +388,53 @@ pub fn undo_last() -> Result<UndoResult, String> {
     // mutation of STACK from a renderer-side IPC would bypass that gate. The
     // assertion here is a defense-in-depth backstop.
     // An unavailable workspace refuses the undo rather than skipping the check.
-    if let Some(ws) = crate::agent::workspace::chosen_root()? {
+    if let Some(ws) = crate::agent::workspace::chosen_root().map_err(Refusal::Keep)? {
         if !path.starts_with(&ws) {
-            return Err("undo refused: target is outside current workspace".into());
+            return Err(Refusal::Drop(
+                "undo refused: target is outside current workspace".into(),
+            ));
         }
     }
 
-    match entry.prior {
+    let done = |restored_bytes: usize, was_absent: bool, restored_files: usize| UndoResult {
+        path: path.to_string_lossy().into_owned(),
+        kind: entry.kind,
+        restored_bytes,
+        was_absent,
+        folder: matches!(entry.prior, PriorState::Folder(_)),
+        restored_files,
+    };
+    match &entry.prior {
         PriorState::Bytes(bytes) => {
             // `safe_io` refuses a symlink swapped in since the snapshot, so the
             // bytes can only go back to the file they came from.
-            super::safe_io::write(&path, &bytes, false, 0o666)
-                .map_err(|e| format!("restore write failed: {e}"))?;
-            Ok(UndoResult {
-                path: path.to_string_lossy().into_owned(),
-                kind: entry.kind,
-                restored_bytes: bytes.len(),
-                was_absent: false,
-            })
+            super::safe_io::write(path, bytes, false, 0o666)
+                .map_err(|e| Refusal::Keep(format!("restore write failed: {e}")))?;
+            Ok(done(bytes.len(), false, 1))
         }
         PriorState::Absent => {
             // File didn't exist before the captured edit — undoing the
             // create means deleting it. Ignore not-found in case the user
             // already removed it manually.
-            match super::safe_io::Entry::open(&path).and_then(|e| e.remove_file()) {
+            match super::safe_io::Entry::open(path).and_then(|e| e.remove_file()) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("restore delete failed: {e}")),
+                Err(e) => return Err(Refusal::Keep(format!("restore delete failed: {e}"))),
             }
-            Ok(UndoResult {
-                path: path.to_string_lossy().into_owned(),
-                kind: entry.kind,
-                restored_bytes: 0,
-                was_absent: true,
-            })
+            Ok(done(0, true, 0))
+        }
+        PriorState::Folder(snap) => {
+            // Never merged into, or put over, something made there since.
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(Refusal::Keep(format!(
+                    "undo refused: {} exists again; move it away first",
+                    path.display()
+                )));
+            }
+            let files = snap
+                .restore(path)
+                .map_err(|e| Refusal::Keep(format!("folder restore failed: {e}")))?;
+            Ok(done(snap.bytes, false, files))
         }
     }
 }
@@ -300,6 +501,37 @@ mod tests {
             capture(&p, "test");
         }
         assert_eq!(list_undo().len(), MAX_ENTRIES);
+    }
+
+    /// A folder with a file over the per-file cap is not recorded.
+    #[test]
+    fn folder_snapshot_refuses_what_it_cannot_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("small"), b"x").unwrap();
+        assert_eq!(FolderSnapshot::read(&root).unwrap().files.len(), 1);
+        std::fs::write(root.join("big"), vec![0u8; MAX_PER_ENTRY_BYTES + 1]).unwrap();
+        let e = FolderSnapshot::read(&root).err().unwrap();
+        assert!(e.contains("larger than"), "{e}");
+    }
+
+    /// A restore that fails part way removes what it made.
+    #[test]
+    fn a_failed_folder_restore_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("gone");
+        let file = |rel: &str| FolderFile {
+            rel: rel.into(),
+            bytes: b"x".to_vec(),
+            mode: 0o644,
+        };
+        let snap = FolderSnapshot {
+            dirs: vec!["sub".into()],
+            files: vec![file("a.txt"), file("sub/b.txt"), file("missing/c.txt")],
+            bytes: 3,
+        };
+        assert!(snap.restore(&root).is_err());
+        assert!(std::fs::symlink_metadata(&root).is_err());
     }
 
     #[test]

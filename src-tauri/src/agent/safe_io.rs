@@ -114,6 +114,8 @@ pub(crate) enum Kind {
 pub(crate) struct Meta {
     pub kind: Kind,
     pub size: u64,
+    /// Permission bits (`0o777`).
+    pub mode: u32,
 }
 
 fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
@@ -141,6 +143,7 @@ fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
     Ok(Meta {
         kind,
         size: st.st_size.max(0) as u64,
+        mode: u32::from(st.st_mode) & 0o777,
     })
 }
 

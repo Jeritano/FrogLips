@@ -919,7 +919,12 @@ export const api = {
       approval: await mintApproval("agent_copy_path", { from, to }),
     }),
   agentDeletePath: async (path: string, recursive?: boolean) =>
-    invoke<{ path: string; was_dir: boolean }>("agent_delete_path", {
+    invoke<{
+      path: string;
+      was_dir: boolean;
+      undo: boolean;
+      undo_note?: string;
+    }>("agent_delete_path", {
       path,
       recursive: recursive ?? null,
       approval: await mintApproval("agent_delete_path", { path }),
@@ -967,6 +972,7 @@ export const api = {
         taken_at_ms: number;
         size_bytes: number;
         was_absent: boolean;
+        folder: boolean;
       }>
     >("agent_list_undo"),
   agentUndoLast: async () =>
@@ -975,6 +981,8 @@ export const api = {
       kind: string;
       restored_bytes: number;
       was_absent: boolean;
+      folder: boolean;
+      restored_files: number;
     }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
   agentClearUndoStack: () => invoke<void>("agent_clear_undo_stack"),
   agentGitStatus: (path?: string) =>

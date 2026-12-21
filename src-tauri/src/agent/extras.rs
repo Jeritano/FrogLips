@@ -82,6 +82,11 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
         if !src_meta.file_type().is_symlink() {
             super::snapshot::capture(&src2, "move_path");
         }
+        // A file the move replaces is kept for undo too; undoing the move
+        // then puts back both.
+        if overwrite && std::fs::symlink_metadata(&dst2).is_ok_and(|m| m.is_file()) {
+            super::snapshot::capture(&dst2, "move_path");
+        }
         from.rename_to(&to, overwrite)
     })
     .await?;
@@ -145,6 +150,11 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
 pub struct DeleteResult {
     pub path: String,
     pub was_dir: bool,
+    /// Whether `agent_undo` can bring back what was deleted.
+    pub undo: bool,
+    /// Why it cannot, when `undo` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
 }
 
 /// Delete a file, link or empty directory; a link is removed, never what it
@@ -161,48 +171,44 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
     // Read without following: a link is removed as a link.
     let kind = blocking_io(move || probe.meta()).await?.kind;
     let was_dir = kind == Kind::Dir;
-    if was_dir {
+    let root = resolved.clone();
+    let undo: Result<(), String> = if was_dir {
         if !recursive {
             // Try non-recursive first — succeeds only for empty dirs.
-            blocking_io(move || entry.remove_empty_dir()).await?;
+            blocking_io(move || {
+                entry.remove_empty_dir()?;
+                super::snapshot::capture_folder(
+                    &root,
+                    super::snapshot::FolderSnapshot::default(),
+                    "delete_path",
+                );
+                Ok(Ok(()))
+            })
+            .await?
         } else {
             // Code re-review H-3: the previous shallow walk (top-level
             // + one nested level) was depth-2-bypassable. A tree shaped
             // root/a/b/<1M files> passed the cap because root had 1 dir
             // and a had 1 dir. Now we walk the FULL tree counting every
             // descendant before deleting anything.
-            // Code re-review M-NEW-2: walk the tree once, capturing each
-            // regular file's contents into the snapshot stack along the
-            // way. recursive delete now has the same undo coverage as
-            // single-file delete (modulo the per-entry size cap inside
-            // `snapshot::capture`).
             let walk_root = resolved.clone();
-            let (count, files_to_snapshot) = tokio::task::spawn_blocking(
-                move || -> Result<(usize, Vec<PathBuf>), std::io::Error> {
-                    let mut count: usize = 0;
-                    let mut files: Vec<PathBuf> = Vec::new();
-                    let mut stack: Vec<PathBuf> = vec![walk_root];
-                    while let Some(dir) = stack.pop() {
-                        let rd = std::fs::read_dir(&dir)?;
-                        for entry in rd.flatten() {
-                            count += 1;
-                            if count > 1000 {
-                                return Ok((count, files));
-                            }
-                            let ftype = match entry.file_type() {
-                                Ok(t) => t,
-                                Err(_) => continue,
-                            };
-                            if ftype.is_dir() {
-                                stack.push(entry.path());
-                            } else if ftype.is_file() {
-                                files.push(entry.path());
-                            }
+            let count = tokio::task::spawn_blocking(move || -> Result<usize, std::io::Error> {
+                let mut count: usize = 0;
+                let mut stack: Vec<PathBuf> = vec![walk_root];
+                while let Some(dir) = stack.pop() {
+                    let rd = std::fs::read_dir(&dir)?;
+                    for entry in rd.flatten() {
+                        count += 1;
+                        if count > 1000 {
+                            return Ok(count);
+                        }
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            stack.push(entry.path());
                         }
                     }
-                    Ok((count, files))
-                },
-            )
+                }
+                Ok(count)
+            })
             .await
             .map_err(|e| ok_err("io", e.to_string()))?
             .map_err(|e| ok_err("io", e.to_string()))?;
@@ -212,34 +218,42 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
                     "recursive delete refused: more than 1000 entries; use shell with approval",
                 ));
             }
-            // Capture each file's contents before the delete clobbers
-            // them. Snapshot stack itself is capped at MAX_ENTRIES (50)
-            // with FIFO eviction — anything beyond that limit loses undo
-            // coverage but the destructive op still proceeds.
+            // The whole folder is read before it is deleted and recorded as
+            // one undo entry once the delete succeeded, so one agent_undo
+            // recreates it. A folder undo cannot hold is still deleted, and
+            // the result says why it cannot be undone.
             blocking_io(move || {
-                for path in files_to_snapshot {
-                    super::snapshot::capture(&path, "delete_path");
-                }
-                entry.remove_tree()
+                let snap = super::snapshot::FolderSnapshot::read(&root);
+                entry.remove_tree()?;
+                Ok(snap.map(|snap| super::snapshot::capture_folder(&root, snap, "delete_path")))
             })
-            .await?;
+            .await?
         }
     } else {
         // Code re-review H-2: capture the file bytes before delete so
-        // agent_undo can restore. Best-effort; large files (>MAX_PER_ENTRY
-        // _BYTES) silently skip the snapshot and lose undo coverage.
-        let snap_path = resolved.clone();
+        // agent_undo can restore. Large files (>MAX_PER_ENTRY_BYTES) skip
+        // the snapshot and lose undo coverage; the result says so.
         blocking_io(move || {
-            if kind == Kind::File {
-                super::snapshot::capture(&snap_path, "delete_path");
-            }
-            entry.remove_file()
+            let captured =
+                kind == Kind::File && super::snapshot::capture_file(&root, "delete_path");
+            entry.remove_file()?;
+            Ok(if captured {
+                Ok(())
+            } else if kind == Kind::File {
+                Err("the file is larger than 4 MiB or could not be read".to_string())
+            } else {
+                Err("a link or special file is not recorded for undo".to_string())
+            })
         })
-        .await?;
-    }
+        .await?
+    };
     Ok(DeleteResult {
         path: resolved.to_string_lossy().into_owned(),
         was_dir,
+        undo: undo.is_ok(),
+        undo_note: undo
+            .err()
+            .map(|why| format!("agent_undo cannot bring this back: {why}")),
     })
 }
 
@@ -704,6 +718,127 @@ mod tests {
             let ignore = root.join("repo/.gitignore");
             block_on(copy_path(s(&src), s(&ignore), false)).unwrap();
             assert!(ignore.exists());
+        });
+    }
+
+    fn undo() -> Result<crate::agent::snapshot::UndoResult, String> {
+        crate::agent::snapshot::undo_last()
+    }
+
+    /// A recursive delete is one undo entry, and undoing it recreates the
+    /// folder: subfolders (empty ones too), file contents and permissions.
+    #[test]
+    fn a_recursive_delete_can_be_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("sub/deeper")).unwrap();
+            std::fs::create_dir_all(proj.join("empty")).unwrap();
+            std::fs::write(proj.join("a.txt"), "alpha").unwrap();
+            std::fs::write(proj.join("sub/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(
+                proj.join("sub/run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(proj.join("sub/deeper/c.bin"), [0u8, 1, 2, 255]).unwrap();
+
+            let r = block_on(delete_path(s(&proj), true)).unwrap();
+            assert!(r.was_dir && r.undo, "{:?}", r.undo_note);
+            assert!(!proj.exists());
+            let rows = crate::agent::snapshot::list_undo();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].folder);
+
+            let done = undo().unwrap();
+            assert!(done.folder);
+            assert_eq!(done.restored_files, 3);
+            assert_eq!(
+                std::fs::read_to_string(proj.join("a.txt")).unwrap(),
+                "alpha"
+            );
+            assert_eq!(
+                std::fs::read(proj.join("sub/deeper/c.bin")).unwrap(),
+                [0u8, 1, 2, 255]
+            );
+            let mode = std::fs::metadata(proj.join("sub/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+            assert!(proj.join("empty").is_dir());
+            assert!(crate::agent::snapshot::list_undo().is_empty());
+        });
+    }
+
+    /// Undo never writes into a folder made at the same place since; the
+    /// entry stays and works once the new folder is moved away.
+    #[test]
+    fn a_folder_undo_waits_for_a_recreated_folder_to_go() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("keep.txt"), "old").unwrap();
+            block_on(delete_path(s(&proj), true)).unwrap();
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("new.txt"), "new").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("exists again") && e.contains("kept"), "{e}");
+            assert_eq!(
+                std::fs::read_to_string(proj.join("new.txt")).unwrap(),
+                "new"
+            );
+            assert!(!proj.join("keep.txt").exists());
+            assert_eq!(crate::agent::snapshot::list_undo().len(), 1);
+            std::fs::rename(&proj, root.join("moved")).unwrap();
+            undo().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
+                "old"
+            );
+        });
+    }
+
+    /// A folder undo cannot hold is still deleted, records nothing, and the
+    /// result says why it cannot be undone.
+    #[test]
+    fn a_folder_undo_cannot_hold_is_reported() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("a.txt"), "a").unwrap();
+            std::os::unix::fs::symlink(proj.join("a.txt"), proj.join("ln")).unwrap();
+            let r = block_on(delete_path(s(&proj), true)).unwrap();
+            assert!(!proj.exists());
+            assert!(!r.undo);
+            assert!(r.undo_note.unwrap().contains("link"));
+            assert!(crate::agent::snapshot::list_undo().is_empty());
+        });
+    }
+
+    /// An empty folder removed without `recursive` comes back with undo, and
+    /// a file a move replaced comes back along with the moved file.
+    #[test]
+    fn empty_folder_deletes_and_replacing_moves_can_be_undone() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let empty = root.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            assert!(block_on(delete_path(s(&empty), false)).unwrap().undo);
+            undo().unwrap();
+            assert!(empty.is_dir());
+
+            let (from, to) = (root.join("from.txt"), root.join("to.txt"));
+            std::fs::write(&from, "moved").unwrap();
+            std::fs::write(&to, "replaced").unwrap();
+            block_on(move_path(s(&from), s(&to), true)).unwrap();
+            undo().unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "moved");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "replaced");
         });
     }
 
