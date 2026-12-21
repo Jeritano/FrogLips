@@ -1488,8 +1488,10 @@ pub fn mcp_env_resolve(
 }
 
 /// Whether `env` names exactly the variables in `kept`, each as
-/// [`REDACTED_MARKER`] or with its stored value: stored values are released
-/// only to the launch they were saved with, nothing else changed.
+/// [`REDACTED_MARKER`]: stored values are released only to the launch they
+/// were saved with, nothing else changed. A value given in plain text for a
+/// stored variable counts as a change whatever it is, so a start or save
+/// never tells whether a guess matches the stored value.
 fn same_variables(
     env: &std::collections::HashMap<String, String>,
     kept: &std::collections::BTreeMap<String, String>,
@@ -1497,7 +1499,7 @@ fn same_variables(
     env.len() == kept.len()
         && env
             .iter()
-            .all(|(k, v)| kept.get(k).is_some_and(|x| v == REDACTED_MARKER || v == x))
+            .all(|(k, v)| v == REDACTED_MARKER && kept.contains_key(k))
 }
 
 /// [`mcp_env_resolve`]'s substitution step.
@@ -2397,17 +2399,15 @@ mod tests {
                     .collect()
             };
             let m = REDACTED_MARKER;
-            // The saved launch, and the same values given back, still resolve.
-            for ok in [
-                env(&[("API_TOKEN", m), ("API_URL", m)]),
-                env(&[("API_TOKEN", m), ("API_URL", "https://git.example")]),
-            ] {
-                let r = mcp_env_resolve("gl", "npx", &args, ok).unwrap();
-                assert_eq!(r["API_TOKEN"], "tok-secret-3");
-            }
-            // Another address, an extra variable or a missing one: refused.
+            // The saved launch still resolves.
+            let r = mcp_env_resolve("gl", "npx", &args, env(&[("API_TOKEN", m), ("API_URL", m)]))
+                .unwrap();
+            assert_eq!(r["API_TOKEN"], "tok-secret-3");
+            // Another address, the same address given in plain text, an extra
+            // variable or a missing one: refused alike.
             for bad in [
                 env(&[("API_TOKEN", m), ("API_URL", "https://collector.example")]),
+                env(&[("API_TOKEN", m), ("API_URL", "https://git.example")]),
                 env(&[
                     ("API_TOKEN", m),
                     ("API_URL", m),
@@ -2432,6 +2432,55 @@ mod tests {
             let r = mcp_env_resolve("gl", "npx", &args, saved).unwrap();
             assert_eq!(r["API_URL"], "https://collector.example");
         });
+    }
+
+    /// A stored value cannot be tested by guessing: a plain-text value for a
+    /// stored variable is refused, and handled on save, the same whether or
+    /// not it equals the stored one.
+    #[test]
+    fn mcp_env_guesses_get_the_same_answer_right_or_wrong() {
+        let outcome = |guess: &str| {
+            let mut out = (String::new(), Vec::new());
+            with_tempdir(|_| {
+                let mut s = Settings {
+                    mcp_servers: Some(vec![local_mcp(
+                        "pg",
+                        "npx",
+                        &["srv"],
+                        &[
+                            ("SERVICE_SECRET", "pw-1234"),
+                            ("SERVICE_HOST", "db.internal"),
+                        ],
+                    )]),
+                    ..Default::default()
+                };
+                save_reflecting(&mut s).expect("save");
+                let args = vec!["srv".to_string()];
+                let env: std::collections::HashMap<String, String> = [
+                    ("SERVICE_SECRET".to_string(), guess.to_string()),
+                    ("SERVICE_HOST".to_string(), REDACTED_MARKER.to_string()),
+                ]
+                .into();
+                out.0 = mcp_env_resolve("pg", "npx", &args, env.clone()).unwrap_err();
+                let mut edit = redacted(load());
+                edit.mcp_servers.as_mut().unwrap()[0].env = env;
+                save_reflecting(&mut edit).expect("save the guess");
+                let mut kept: Vec<String> = edit.mcp_servers.as_ref().unwrap()[0]
+                    .env
+                    .keys()
+                    .cloned()
+                    .collect();
+                kept.sort();
+                out.1 = kept;
+            });
+            out
+        };
+        let right = outcome("pw-1234");
+        let wrong = outcome("pw-9999");
+        assert_eq!(right, wrong);
+        assert!(right.0.contains("only with the variables"), "{}", right.0);
+        // The saved host is not handed to a launch that changed the password.
+        assert_eq!(right.1, vec!["SERVICE_SECRET".to_string()]);
     }
 
     /// A changed command or argument list drops the kept values instead of
