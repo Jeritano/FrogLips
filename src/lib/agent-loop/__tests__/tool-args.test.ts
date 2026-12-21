@@ -92,6 +92,10 @@ describe("ordinary arguments", () => {
       ok: true,
       args: { path: "a", recursive: true },
     });
+    expect(normalizeToolArgs("edit_file", { path: "a", replace_all: " False " })).toEqual({
+      ok: true,
+      args: { path: "a", replace_all: false },
+    });
     expect(refused("delete_path", { path: "a", recursive: "yes" })).toBe(true);
     expect(refused("kill_process", { pid: "abc" })).toBe(true);
   });

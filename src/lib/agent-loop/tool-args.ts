@@ -54,8 +54,11 @@ export function coerceValue(schema: unknown, v: unknown, where: string): CoerceR
     }
     case "boolean":
       if (typeof v === "boolean") return { ok: true, value: v };
-      if (v === "true" || v === "false") return { ok: true, value: v === "true" };
-      if (v === "") return { ok: true, drop: true };
+      if (typeof v === "string") {
+        const t = v.trim().toLowerCase();
+        if (t === "true" || t === "false") return { ok: true, value: t === "true" };
+        if (t === "") return { ok: true, drop: true };
+      }
       return { ok: false, err: `Argument "${where}" must be true or false, not ${describe(v)}.` };
     case "array": {
       if (!Array.isArray(v)) {
