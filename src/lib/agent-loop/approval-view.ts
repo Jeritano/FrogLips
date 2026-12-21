@@ -84,6 +84,7 @@ const LABELS: Record<string, string> = {
   value: "Value",
   selector: "Element",
   content: "Content",
+  files: "File entries",
   prompt: "Task",
   preset: "Preset",
   mode: "Mode",
@@ -179,8 +180,9 @@ export function approvalFields(
   const out: ApprovalField[] = [];
   const paths = targetPaths(name, args);
   if (paths.length) {
+    // Its own key: the raw `files` argument may be listed as well.
     out.push({
-      key: "files",
+      key: "targets",
       label: `Files (${paths.length})`,
       value: paths.join("\n"),
       block: true,
