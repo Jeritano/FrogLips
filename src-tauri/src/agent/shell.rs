@@ -188,6 +188,7 @@ pub async fn run_code(
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
 
     let run_path = path.clone();
+    let proxy_confined = sandboxed && crate::net::proxy_enabled();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
@@ -224,7 +225,11 @@ pub async fn run_code(
             };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: fence_output(&String::from_utf8_lossy(&err)),
+            stderr: note_proxy_confinement(
+                fence_output(&String::from_utf8_lossy(&err)),
+                exit_code,
+                proxy_confined,
+            ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: false,
@@ -324,6 +329,7 @@ pub async fn run_shell(
         command.clone()
     };
 
+    let proxy_confined = sandboxed && crate::net::proxy_enabled();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let git_overrides = if read_only_git {
@@ -368,7 +374,11 @@ pub async fn run_shell(
             };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: fence_output(&String::from_utf8_lossy(&err)),
+            stderr: note_proxy_confinement(
+                fence_output(&String::from_utf8_lossy(&err)),
+                exit_code,
+                proxy_confined,
+            ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
             timed_out: false,
@@ -437,7 +447,72 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
     let home = dirs::home_dir()?;
-    Some(compose_profile("", &cage_rules_for(&home, true)))
+    let mut p = compose_profile("", &cage_rules_for(&home, true));
+    p.push_str(&proxy_network_rules(crate::net::proxy_url().as_deref()));
+    Some(p)
+}
+
+/// The system resolver's socket. Connecting to it looks a name up on this Mac.
+const RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
+
+/// Network rules for shell and code children while `proxy` is set (none
+/// without one): connections may go to this Mac only, where the proxy
+/// listens. A proxy on another machine also opens its port, on any host,
+/// because Seatbelt can name a port but not a host. When the proxy looks names
+/// up and is reached by address or as `localhost`, the system resolver is
+/// closed too, so no name is looked up here.
+///
+/// These rules must come last in the profile. Seatbelt reads a path rule for
+/// `network-outbound` placed after them as covering loopback too, which would
+/// refuse the proxy itself.
+fn proxy_network_rules(proxy: Option<&str>) -> String {
+    let Some(proxy) = proxy else {
+        return String::new();
+    };
+    let parsed = url::Url::parse(proxy).ok();
+    // Proxy schemes are not "special" URL schemes, so an IPv4 host comes back
+    // as a name; read the text instead.
+    let by_address = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(crate::net::bare_host)
+        .is_none_or(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok());
+    let mut r = String::new();
+    if crate::net::resolves_names(proxy) && by_address {
+        r.push_str(&format!(
+            "(deny network-outbound (literal {}))\n",
+            sbpl_quote(RESOLVER_SOCKET)
+        ));
+    }
+    r.push_str("(deny network-outbound (remote ip \"*:*\"))\n");
+    r.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+    if !crate::net::proxy_on_this_mac(proxy) {
+        if let Some(port) = parsed.as_ref().and_then(|u| u.port_or_known_default()) {
+            r.push_str(&format!(
+                "(allow network-outbound (remote ip \"*:{port}\"))\n"
+            ));
+        }
+    }
+    r
+}
+
+/// Added to the error output of a failed shell or code command while the
+/// proxy confines it, so the reason for a refused connection is plain.
+const PROXY_CONFINED_NOTE: &str = "[Froglips: a proxy is set in the Privacy panel, so this \
+     command may reach the network only through it. ALL_PROXY, HTTPS_PROXY and HTTP_PROXY \
+     point to it; direct connections are refused (\"Operation not permitted\").]";
+
+/// `stderr` with [`PROXY_CONFINED_NOTE`] when the command failed inside the
+/// sandbox while a proxy was set.
+fn note_proxy_confinement(stderr: String, exit_code: i32, confined: bool) -> String {
+    if !confined || exit_code == 0 {
+        return stderr;
+    }
+    if stderr.is_empty() {
+        PROXY_CONFINED_NOTE.to_string()
+    } else {
+        format!("{stderr}\n{PROXY_CONFINED_NOTE}")
+    }
 }
 
 /// Quote a path for a Seatbelt string literal.
@@ -929,15 +1004,32 @@ fn sensitive_env_keys() -> &'static [String] {
     })
 }
 
+/// Remove the sensitive keys, then add `user_env`. While a proxy is set, the
+/// child gets it through [`crate::net::proxy_env`],
+/// and neither the app's inherited environment nor `user_env` may replace or
+/// unset it (any spelling of the proxy names). The shell and code profile also
+/// refuses direct connections then (see [`proxy_network_rules`]).
 pub(super) fn harden_env(cmd: &mut tokio::process::Command, user_env: Option<&[(String, String)]>) {
     for k in sensitive_env_keys() {
         cmd.env_remove(k);
     }
+    let proxy = crate::net::proxy_env();
+    if !proxy.is_empty() {
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(crate::net::is_proxy_env_key) {
+                cmd.env_remove(k);
+            }
+        }
+    }
     if let Some(env) = user_env {
         for (k, v) in env {
+            if !proxy.is_empty() && crate::net::is_proxy_env_key(k) {
+                continue;
+            }
             cmd.env(k, v);
         }
     }
+    cmd.envs(proxy);
 }
 
 /// On Drop, SIGKILL the whole process GROUP (audit A06). With `setsid` the
@@ -2206,6 +2298,154 @@ curl -s http://127.0.0.1:{port}/
         ] {
             assert!(out.contains(want), "missing {want}:\n{out}");
         }
+    }
+
+    /// The environment `harden_env` leaves for a child, by name.
+    fn hardened_env(user: &[(&str, &str)]) -> HashMap<String, Option<String>> {
+        let user: Vec<(String, String)> = user
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut cmd = tokio::process::Command::new("/usr/bin/true");
+        harden_env(&mut cmd, Some(&user));
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shell_children_get_the_proxy_and_cannot_replace_it() {
+        let tor = "socks5h://127.0.0.1:9050";
+        crate::net::set_proxy(Some(tor.into()));
+        let env = hardened_env(&[
+            ("https_proxy", "http://198.51.100.7:8080"),
+            ("All_Proxy", "socks5://198.51.100.7:1080"),
+            ("NO_PROXY", "*"),
+            ("PROJECT_MODE", "dev"),
+        ]);
+        crate::net::set_proxy(None);
+        for k in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+        ] {
+            assert_eq!(env.get(k), Some(&Some(tor.to_string())), "{k}");
+        }
+        assert!(!env.contains_key("All_Proxy"), "{env:?}");
+        assert_eq!(
+            env.get("NO_PROXY").cloned().flatten().as_deref(),
+            Some("localhost,127.0.0.1,::1,0.0.0.0")
+        );
+        // The child's other settings still apply.
+        assert_eq!(env.get("PROJECT_MODE"), Some(&Some("dev".into())));
+    }
+
+    #[test]
+    fn without_a_proxy_a_childs_own_proxy_settings_are_kept() {
+        crate::net::set_proxy(None);
+        let env = hardened_env(&[("HTTPS_PROXY", "http://127.0.0.1:3128")]);
+        assert_eq!(
+            env.get("HTTPS_PROXY"),
+            Some(&Some("http://127.0.0.1:3128".into()))
+        );
+        assert!(!env.contains_key("ALL_PROXY"));
+        assert_eq!(proxy_network_rules(None), "");
+    }
+
+    #[test]
+    fn proxy_rules_allow_this_mac_and_only_the_port_of_a_remote_proxy() {
+        let deny_all = "(deny network-outbound (remote ip \"*:*\"))";
+        let local = "(allow network-outbound (remote ip \"localhost:*\"))";
+        let resolver = "mDNSResponder";
+        let r = proxy_network_rules(Some("socks5h://127.0.0.1:9050"));
+        assert!(
+            r.contains(deny_all) && r.contains(local) && r.contains(resolver),
+            "{r}"
+        );
+        assert!(!r.contains("*:9050"), "{r}");
+        // The resolver rule comes before the address rules (see the function).
+        assert!(r.find(resolver) < r.find(deny_all), "{r}");
+        let r = proxy_network_rules(Some("socks5h://localhost:9050"));
+        assert!(r.contains(resolver), "{r}");
+        // A socks5 proxy is given addresses, so names are looked up here.
+        let r = proxy_network_rules(Some("socks5://127.0.0.1:9050"));
+        assert!(r.contains(deny_all) && !r.contains(resolver), "{r}");
+        // A proxy elsewhere: its port is open, and its name must be looked up.
+        let r = proxy_network_rules(Some("http://proxy.corp.example:3128"));
+        assert!(r.contains(deny_all) && !r.contains(resolver), "{r}");
+        assert!(r.contains("(remote ip \"*:3128\")"), "{r}");
+        let r = proxy_network_rules(Some("socks5h://10.0.0.5:1080"));
+        assert!(r.contains(resolver) && r.contains("*:1080"), "{r}");
+        // An unreadable URL leaves only this Mac.
+        let r = proxy_network_rules(Some("not a url"));
+        assert!(r.contains(deny_all) && r.contains(resolver), "{r}");
+        assert_eq!(r.matches("(allow ").count(), 1, "{r}");
+    }
+
+    #[test]
+    fn with_a_proxy_caged_children_connect_through_it_and_not_around_it() {
+        use std::io::{Read, Write};
+        // A stand-in for an HTTP proxy on this Mac.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in proxy.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).contains("example.com");
+                let body = if asked { "via proxy\n" } else { "?\n" };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let (d, home) = dummy_home();
+        let mut profile = dummy_profile(&home, None, true);
+        profile.push_str(&proxy_network_rules(Some(&format!(
+            "http://127.0.0.1:{port}"
+        ))));
+        let script = format!(
+            r#"http_proxy=http://127.0.0.1:{port} /usr/bin/curl -s -m 5 http://example.com/
+/usr/bin/curl -v -m 3 -o /dev/null http://192.0.2.1/ 2>&1 | grep -i "immediate connect fail"
+/usr/bin/nc -w 1 -U {resolver} </dev/null >/dev/null 2>&1; echo "resolver $?"
+"#,
+            resolver = RESOLVER_SOCKET
+        );
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        assert!(out.contains("via proxy"), "{out}");
+        assert!(out.contains("Operation not permitted"), "{out}");
+        assert!(out.contains("resolver 1"), "{out}");
+        // Without a proxy the same child may use the resolver as before.
+        let open = dummy_profile(&home, None, true);
+        let script = format!(
+            "/usr/bin/nc -w 1 -U {RESOLVER_SOCKET} </dev/null >/dev/null 2>&1; echo \"resolver $?\""
+        );
+        let out = run_caged(&open, &script, &home).unwrap();
+        assert!(out.contains("resolver 0"), "{out}");
+        drop(d);
+    }
+
+    #[test]
+    fn a_failed_command_says_when_the_proxy_confined_it() {
+        let s = note_proxy_confinement("curl: (7) Failed".into(), 7, true);
+        assert!(
+            s.starts_with("curl: (7) Failed\n[Froglips: a proxy is set"),
+            "{s}"
+        );
+        assert_eq!(note_proxy_confinement("x".into(), 0, true), "x");
+        assert_eq!(note_proxy_confinement("x".into(), 7, false), "x");
     }
 
     #[test]

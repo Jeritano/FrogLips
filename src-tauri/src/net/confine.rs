@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::{
-    configured_proxy, outbound_hold, proxy_label, proxy_resolves_names, proxy_url,
-    with_proxy_state, NOT_PROXIED,
+    configured_proxy, not_proxied_for, outbound_hold, proxy_label, proxy_resolves_names, proxy_url,
+    with_proxy_state,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -52,6 +52,7 @@ pub async fn proxy_status() -> ProxyStatus {
         None => None,
     };
     let remote_dns = url.as_deref().is_some_and(super::resolves_names);
+    let not_covered = not_proxied_for(url.as_deref());
     ProxyStatus {
         enabled: url.is_some(),
         reachable: kind.map(|k| k != ProxyKind::Down),
@@ -59,7 +60,7 @@ pub async fn proxy_status() -> ProxyStatus {
         needs_confirmation: remote_dns && kind == Some(ProxyKind::Other) && !confirmed(),
         url,
         held: outbound_hold(),
-        not_covered: NOT_PROXIED.iter().map(|s| s.to_string()).collect(),
+        not_covered,
     }
 }
 

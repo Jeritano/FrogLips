@@ -930,13 +930,6 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "XDG_DATA_HOME",
 ];
 
-fn is_proxy_env_key(k: &str) -> bool {
-    matches!(
-        k.to_ascii_uppercase().as_str(),
-        "ALL_PROXY" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
-    )
-}
-
 /// The complete environment of a local server: the allowlisted app variables
 /// (`inherited` reads them), then the server's own `env` map (validated), then
 /// the proxy variables. With a proxy, the server's map can't change or unset
@@ -964,7 +957,7 @@ fn child_env(
             if v.contains('\0') {
                 bail!("MCP env value for '{k}' contains NUL byte");
             }
-            if !proxy.is_empty() && is_proxy_env_key(k) {
+            if !proxy.is_empty() && crate::net::is_proxy_env_key(k) {
                 continue;
             }
             out.push((k.clone(), v.clone()));

@@ -11,11 +11,13 @@
 //! [`loopback_client_builder`]. A test at the bottom of this file fails if
 //! code elsewhere opens connections of its own, except the files it lists.
 //!
-//! Not covered yet: [`NOT_PROXIED`] names what still connects directly. The
+//! Not covered yet: [`not_proxied_for`] names what still connects directly. The
 //! Privacy panel shows that list. Programs the app starts (the Ollama service,
 //! the Hugging Face downloader, llmpm installs) get the proxy through
 //! [`proxy_env`] when they start, use it only if they support it, and keep what
-//! they started with. The MLX server and llmpm serve always run offline.
+//! they started with. The agent's shell and code children get it too, and
+//! their sandbox refuses direct connections while a proxy is set
+//! (`agent/shell.rs`). The MLX server and llmpm serve always run offline.
 //!
 //! What a proxy does and does not give: it hides the IP address. Cloud APIs
 //! still see the account and the content, and timing or browser fingerprints
@@ -62,10 +64,34 @@ pub use relay::*;
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.
 pub const NOT_PROXIED: &[&str] = &[
-    "commands the agent runs in a shell or as code",
     "model downloads and cloud models through an Ollama service Froglips did not start, \
      such as the Ollama app",
 ];
+
+/// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell
+/// and code children then reach this Mac and the proxy's port only, and the
+/// sandbox can name a port but not a host.
+pub const SHELL_VIA_REMOTE_PROXY: &str = "commands the agent runs in a shell or as code, to \
+     servers on the proxy's port, while the proxy runs on another machine";
+
+/// What the Privacy panel lists as not covered while `proxy` is the active
+/// proxy.
+pub fn not_proxied_for(proxy: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = NOT_PROXIED.iter().map(|s| s.to_string()).collect();
+    if proxy.is_some_and(|p| !proxy_on_this_mac(p)) {
+        out.push(SHELL_VIA_REMOTE_PROXY.to_string());
+    }
+    out
+}
+
+/// True when the proxy listens on this Mac. A URL that cannot be read counts
+/// as on this Mac: requests through it fail, so nothing else may be reached.
+pub fn proxy_on_this_mac(proxy: &str) -> bool {
+    match url::Url::parse(proxy) {
+        Ok(u) => u.host_str().is_none_or(is_loopback_host),
+        Err(_) => true,
+    }
+}
 
 /// Generic, non-identifying User-Agent. Replaces the old "Froglips/0.x" strings
 /// on the egress paths so a request doesn't advertise the app (a fingerprint).
@@ -188,7 +214,7 @@ pub fn proxy_resolves_names() -> bool {
     proxy_url().as_deref().is_some_and(resolves_names)
 }
 
-fn resolves_names(proxy: &str) -> bool {
+pub(crate) fn resolves_names(proxy: &str) -> bool {
     !matches!(url::Url::parse(proxy), Ok(p) if p.scheme() == "socks5")
 }
 
@@ -453,6 +479,7 @@ pub fn proxy_env() -> Vec<(&'static str, String)> {
             ("ALL_PROXY", url.clone()),
             ("HTTPS_PROXY", url.clone()),
             ("HTTP_PROXY", url.clone()),
+            ("all_proxy", url.clone()),
             ("https_proxy", url.clone()),
             ("http_proxy", url.clone()),
             // Never send loopback through the proxy (local backends/daemon).
@@ -460,6 +487,16 @@ pub fn proxy_env() -> Vec<(&'static str, String)> {
             ("no_proxy", NO_PROXY_HOSTS.to_string()),
         ],
     }
+}
+
+/// Names a program reads its proxy from, in any case. While a proxy is set,
+/// a child's own settings may not replace or unset the ones from
+/// [`proxy_env`].
+pub fn is_proxy_env_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_uppercase().as_str(),
+        "ALL_PROXY" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+    )
 }
 
 #[cfg(test)]
@@ -477,6 +514,42 @@ mod tests {
         assert!(validate_proxy_url("socks5h://127.0.0.1").is_err());
         // bogus scheme
         assert!(validate_proxy_url("ftp://x:1").is_err());
+    }
+
+    #[test]
+    fn shell_commands_are_listed_as_not_covered_only_with_a_proxy_elsewhere() {
+        let shell = |p: Option<&str>| {
+            not_proxied_for(p)
+                .iter()
+                .any(|e| e == SHELL_VIA_REMOTE_PROXY)
+        };
+        assert!(!NOT_PROXIED.iter().any(|e| e.contains("shell")));
+        assert!(!shell(None));
+        assert!(!shell(Some("socks5h://127.0.0.1:9050")));
+        assert!(!shell(Some("socks5h://localhost:9050")));
+        assert!(!shell(Some("http://[::1]:3128")));
+        assert!(shell(Some("http://proxy.corp.example:3128")));
+        assert!(shell(Some("socks5h://10.0.0.5:1080")));
+        assert_eq!(not_proxied_for(None).len(), NOT_PROXIED.len());
+    }
+
+    #[test]
+    fn proxy_names_are_recognised_in_any_case() {
+        for k in [
+            "ALL_PROXY",
+            "all_proxy",
+            "Https_Proxy",
+            "http_proxy",
+            "no_proxy",
+        ] {
+            assert!(is_proxy_env_key(k), "{k}");
+        }
+        for k in ["PROXY", "HTTP_PROXY_USER", "PATH"] {
+            assert!(!is_proxy_env_key(k), "{k}");
+        }
+        set_proxy(Some("socks5h://127.0.0.1:9050".into()));
+        assert!(proxy_env().iter().all(|(k, _)| is_proxy_env_key(k)));
+        set_proxy(None);
     }
 
     #[test]
