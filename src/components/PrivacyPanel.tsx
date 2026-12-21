@@ -406,7 +406,9 @@ export function PrivacyPanel({
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
             proxy look up site names, so this Mac never does. With plain{" "}
             <code>socks5://</code> names are looked up here. Loopback is never
-            proxied, so local Ollama/MLX keep working.
+            proxied, so local Ollama/MLX keep working. Only the proxy set here
+            is used: one set in macOS network settings is ignored, and blank
+            means direct.
           </p>
           <div className="privacy-proxy-row">
             <input
