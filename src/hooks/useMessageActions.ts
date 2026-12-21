@@ -47,7 +47,11 @@ export function useMessageActions(deps: {
   messages: Message[];
   conversation: Conversation | null;
   isWorking: boolean;
-  resend: (text: string, base: Message[]) => Promise<void>;
+  resend: (
+    text: string,
+    base: Message[],
+    provenance?: Message["provenance"],
+  ) => Promise<void>;
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setErr: Dispatch<SetStateAction<string | null>>;
   onForked?: (newConvId: number) => void;
@@ -86,6 +90,7 @@ export function useMessageActions(deps: {
     }
     if (lastUserIdx === -1 || lastAsstIdx === -1) return;
     const userText = messages[lastUserIdx].content;
+    const userRecord = messages[lastUserIdx].provenance;
     for (let i = lastUserIdx; i <= lastAsstIdx; i++) {
       const id = messages[i]?.id;
       if (id != null) {
@@ -105,7 +110,7 @@ export function useMessageActions(deps: {
       .slice(0, lastUserIdx)
       .concat(messages.slice(lastAsstIdx + 1));
     setMessages(truncated);
-    await resend(userText, truncated);
+    await resend(userText, truncated, userRecord);
   });
 
   // Edit-and-retry. Opens a small editor seeded with the user message's
@@ -146,7 +151,8 @@ export function useMessageActions(deps: {
     }
     const truncated = messages.slice(0, editIdx);
     setMessages(truncated);
-    await resend(newText, truncated);
+    // The edited text keeps the original's record of pasted and attached text.
+    await resend(newText, truncated, messages[editIdx].provenance);
   });
 
   // One-click retry after a send failure (item 3). Re-runs the LAST user turn:
@@ -165,6 +171,7 @@ export function useMessageActions(deps: {
     }
     if (lastUserIdx === -1) return false;
     const userText = messages[lastUserIdx].content;
+    const userRecord = messages[lastUserIdx].provenance;
     // Delete the user turn and everything after it from the DB (the resend
     // re-persists the user turn). Mirrors submitEdit's deletion loop.
     for (let i = lastUserIdx; i < messages.length; i++) {
@@ -184,7 +191,7 @@ export function useMessageActions(deps: {
     }
     const truncated = messages.slice(0, lastUserIdx);
     setMessages(truncated);
-    await resend(userText, truncated);
+    await resend(userText, truncated, userRecord);
     return true;
   });
 

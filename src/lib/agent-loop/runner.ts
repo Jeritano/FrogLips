@@ -77,6 +77,7 @@ import { api, type CheckpointTurn } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { WireMessages } from "./wire-messages";
+import { isFileTool } from "./tool-targets";
 import { withRunLease } from "../run-lease";
 import { answerLooksSensitive } from "./ask-user";
 
@@ -1223,6 +1224,9 @@ async function runLeasedAgentLoop(
   // Commands the user approved for the session while this run was going; the
   // caller's list only reaches the next run.
   const rememberedThisRun = new Set<string>();
+  // Set once this run changes files with nobody approving that change; from
+  // then on commands that run project code ask again.
+  let filesChangedUnasked = false;
 
   // Per-run turn budget: the setting (opts.maxIterations) overrides the
   // default, clamped so a bad value can't spin forever or stall instantly.
@@ -1249,15 +1253,19 @@ async function runLeasedAgentLoop(
       if (drainSteeringMessages) {
         const steer = drainSteeringMessages();
         if (steer.length > 0) {
-          for (const text of steer) {
+          for (const item of steer) {
+            const text = typeof item === "string" ? item : item?.text;
+            const provenance =
+              typeof item === "string" ? undefined : item?.provenance;
             if (typeof text === "string" && text.trim()) {
               msgs.push({
                 _tmpKey: makeTmpKey(),
                 conversation_id: opts.conversationId,
                 role: "user",
                 content: text,
+                ...(provenance ? { provenance } : {}),
               });
-              noteUserText(egressState, text);
+              noteUserText(egressState, text, false, provenance);
             }
           }
           onUpdate([...msgs]);
@@ -1807,6 +1815,7 @@ async function runLeasedAgentLoop(
             args,
             risk,
             workspaceRoot,
+            filesChangedUnasked,
           );
           if (policyVerdict === "denied") {
             refuse(
@@ -1829,6 +1838,7 @@ async function runLeasedAgentLoop(
                   ...rememberedThisRun,
                 ],
                 trustRun,
+                filesChangedUnasked,
               },
               workspaceRoot,
             )
@@ -1896,6 +1906,9 @@ async function runLeasedAgentLoop(
             rememberedThisRun.add(routine);
             onApproveShellPrefix?.(routine);
           }
+        }
+        if (!dryRun && isFileTool(fnName) && auditApproval !== "user_allowed") {
+          filesChangedUnasked = true;
         }
 
         // Re-check abort AFTER the (possibly long) confirmation wait. If the user

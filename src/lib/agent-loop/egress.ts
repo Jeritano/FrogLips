@@ -1,14 +1,17 @@
 /* Once a run holds local, private or untrusted content, a request to a host
  * the user did not name needs that user's answer; with nobody to ask it is refused.
- * Once it holds an answer the user typed for the model, every request asks. */
+ * Once it holds local or private content, a named host asks too, except for the
+ * exact address the user typed. Once it holds an answer the user typed for the
+ * model, every request asks, and sites allowed earlier in the run ask again. */
 
-import type { Message } from "../../types";
+import type { Message, MessageProvenance } from "../../types";
 import { api } from "../tauri-api";
 import { USER_PROFILE_LEAD } from "../user-profile";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { isMcpToolName } from "./mcp-tools";
 import { canonicalHost, hostsIn } from "./hosts";
-import { holdsPastedText, isPastedHost } from "./pasted-text";
+import { holdsOutsideBlocks, splitUserText } from "./outside-text";
+import { isPastedHost, userMessageHoldsPaste } from "./pasted-text";
 import type { AgentRunOptions, ConfirmDecision, Risk } from "./types";
 
 /**
@@ -28,6 +31,8 @@ export interface EgressState {
   carries: Set<Exclude<ContentOrigin, "none"> | "answer">;
   /** Hosts that appear in text the user wrote. */
   namedHosts: Set<string>;
+  /** Full web addresses the user wrote. */
+  namedUrls: Set<string>;
   /** Destinations the user allowed for the rest of the run. */
   approved: Set<string>;
 }
@@ -43,6 +48,8 @@ export interface EgressTarget {
 }
 
 const SEARCH_HOST = "html.duckduckgo.com";
+/** Tools whose request is the address and nothing else. */
+const ADDRESS_ONLY: ReadonlySet<string> = new Set(["web_fetch", "browser_navigate"]);
 const ASK_USER_TOOL = "ask_user";
 
 /** Tools that send a request to an address taken from their arguments. */
@@ -56,57 +63,103 @@ export const SENDS_REQUESTS: ReadonlySet<string> = new Set([
 
 /* ── Hosts named by the user ── */
 
-/** Cut from the first `open` to the last `close`, or to the end without one. */
-function cutBlock(text: string, open: RegExp, close: RegExp): string {
-  const start = text.search(open);
-  if (start < 0) return text;
-  const closers = [...text.slice(start).matchAll(close)];
-  const last = closers[closers.length - 1];
-  const tail = last ? text.slice(start + last.index + last[0].length) : "";
-  return `${text.slice(0, start)} ${tail}`;
-}
-
-/**
- * Remove the parts of a user message the user did not write: fenced data,
- * dropped files, code blocks and quotes.
- */
-function userWrittenText(text: string): string {
-  let out = cutBlock(
-    text,
-    /<\s*untrusted-data\b/i,
-    /<\s*\/\s*untrusted-data\b[^>]*>/gi,
-  );
-  out = cutBlock(out, /^--- file: /m, /^--- end file ---$/gm);
-  return out
+/** Code blocks and quoted lines are material the user is showing, not asking for. */
+function withoutCodeAndQuotes(text: string): string {
+  return text
     .replace(/```[\s\S]*?(?:```|$)/g, " ")
     .replace(/^\s*>.*$/gm, " ");
 }
 
 /**
- * Hosts the user wrote in `text`, either in a link or on their own. Hosts that
- * appeared inside text pasted this session do not count.
+ * The part of a user message the user wrote, or null when its file and data
+ * markers do not pair up (then nothing in it can be shown to be typed).
  */
-export function hostsNamedIn(text: string, savedPrompt = false): string[] {
-  const hosts = hostsIn(userWrittenText(text));
-  return savedPrompt ? hosts : hosts.filter((h) => !isPastedHost(h));
+function userWrittenText(text: string): string | null {
+  const parts = splitUserText(text);
+  return parts.intact ? withoutCodeAndQuotes(parts.typed) : null;
+}
+
+/** True when a host in this message came from pasted or attached text. */
+function outsideHost(
+  host: string,
+  provenance: MessageProvenance | undefined,
+): boolean {
+  return (
+    provenance?.allOutside === true ||
+    (provenance?.outsideHosts ?? []).includes(host) ||
+    isPastedHost(host)
+  );
+}
+
+/**
+ * Hosts the user wrote in `text`, either in a link or on their own. Hosts that
+ * appeared inside pasted or attached text do not count; `provenance` is the
+ * record stored with the message when it was sent.
+ */
+export function hostsNamedIn(
+  text: string,
+  savedPrompt = false,
+  provenance?: MessageProvenance,
+): string[] {
+  const own = userWrittenText(text);
+  if (own == null) return [];
+  const hosts = hostsIn(own);
+  return savedPrompt ? hosts : hosts.filter((h) => !outsideHost(h, provenance));
+}
+
+const TYPED_LINK = /https?:\/\/[^\s<>"'`)\]]+/gi;
+
+/** Web addresses the user wrote in full, in the form `URL.href` gives. */
+function urlsNamedIn(
+  text: string,
+  savedPrompt: boolean,
+  provenance: MessageProvenance | undefined,
+): string[] {
+  const own = userWrittenText(text);
+  if (own == null) return [];
+  const out: string[] = [];
+  for (const raw of own.match(TYPED_LINK) ?? []) {
+    try {
+      const u = new URL(raw);
+      const host = canonicalHost(u.hostname);
+      if (savedPrompt || !outsideHost(host, provenance)) out.push(u.href);
+    } catch {
+      /* not a usable address */
+    }
+  }
+  return out;
 }
 
 /* ── State ── */
 
 export function createEgressState(): EgressState {
-  return { carries: new Set(), namedHosts: new Set(), approved: new Set() };
+  return {
+    carries: new Set(),
+    namedHosts: new Set(),
+    namedUrls: new Set(),
+    approved: new Set(),
+  };
 }
 
 /** Record a message the user sent. Only this can name a host; pasted text in
  *  it counts as outside content. A `savedPrompt` (a Flow card's own prompt,
- *  reviewed when the card is armed) is judged the same in every app session. */
+ *  reviewed when the card is armed) is judged the same in every app session.
+ *  `provenance` is what the message held when it was sent. */
 export function noteUserText(
   state: EgressState,
   text: string,
   savedPrompt = false,
+  provenance?: MessageProvenance,
 ): void {
-  for (const h of hostsNamedIn(text, savedPrompt)) state.namedHosts.add(h);
-  if (!savedPrompt && holdsPastedText(text)) state.carries.add("untrusted");
+  for (const h of hostsNamedIn(text, savedPrompt, provenance)) {
+    state.namedHosts.add(h);
+  }
+  for (const u of urlsNamedIn(text, savedPrompt, provenance)) {
+    state.namedUrls.add(u);
+  }
+  if (!savedPrompt && userMessageHoldsPaste(text, provenance)) {
+    state.carries.add("untrusted");
+  }
 }
 
 export function noteContent(state: EgressState, origin: ContentOrigin): void {
@@ -119,9 +172,10 @@ export function contentOriginOf(name: string): ContentOrigin {
   return REGISTRY_BY_NAME.get(name)?.contentOrigin ?? "untrusted";
 }
 
-/** Markers the app puts around content that did not come from the user. */
-const UNTRUSTED_MARKER =
-  /<\s*untrusted-data\b|^--- file: |\bUNTRUSTED CONTENT\b/im;
+/** True when a message holds content that did not come from the user. */
+function holdsUntrustedMarker(text: string): boolean {
+  return holdsOutsideBlocks(text) || /\bUNTRUSTED CONTENT\b/i.test(text);
+}
 const MEMORY_MARKER = /<recalled_memories\b/i;
 
 /**
@@ -130,7 +184,12 @@ const MEMORY_MARKER = /<recalled_memories\b/i;
  */
 const conversationContent = new Map<
   number,
-  { answers: number; carries: EgressState["carries"]; namedHosts: Set<string> }
+  {
+    answers: number;
+    carries: EgressState["carries"];
+    namedHosts: Set<string>;
+    namedUrls: Set<string>;
+  }
 >();
 
 function countAnswers(messages: readonly Message[]): number {
@@ -172,7 +231,7 @@ export function openEgressState(
       m.role === "tool" ||
       m.tool_calls?.length ||
       m.images?.length ||
-      UNTRUSTED_MARKER.test(text)
+      holdsUntrustedMarker(text)
     ) {
       state.carries.add("untrusted");
     }
@@ -183,12 +242,17 @@ export function openEgressState(
     if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
       state.carries.add("answer");
     }
-    if (m.role === "user" && !savedPrompt && holdsPastedText(text)) {
+    if (m.role === "user" && !savedPrompt && userMessageHoldsPaste(text, m.provenance)) {
       state.carries.add("untrusted");
     }
-    if (fresh && i === latestUser) noteUserText(state, text, savedPrompt);
+    if (fresh && i === latestUser) {
+      noteUserText(state, text, savedPrompt, m.provenance);
+    }
   });
-  if (known) for (const h of known.namedHosts) state.namedHosts.add(h);
+  if (known) {
+    for (const h of known.namedHosts) state.namedHosts.add(h);
+    for (const u of known.namedUrls) state.namedUrls.add(u);
+  }
   const answers = countAnswers(messages);
   if (fresh && answers > 0) {
     if (known && known.answers >= answers) {
@@ -211,6 +275,7 @@ export function rememberConversationContent(
     answers: countAnswers(messages),
     carries: new Set(state.carries),
     namedHosts: new Set(state.namedHosts),
+    namedUrls: new Set(state.namedUrls),
   });
 }
 
@@ -338,10 +403,41 @@ export class EgressGuard {
     return this.policy?.mode !== "allow" && this.state.carries.size > 0;
   }
 
-  /** Record what a finished call brought into the run. */
+  /** Record what a finished call brought into the run. An answer the user
+   *  typed takes back every site allowed for the run so far. */
   noteResult(name: string): void {
     noteContent(this.state, contentOriginOf(name));
-    if (name === ASK_USER_TOOL) this.state.carries.add("answer");
+    if (name === ASK_USER_TOOL) {
+      this.state.carries.add("answer");
+      this.state.approved.clear();
+      this.#once.clear();
+    }
+  }
+
+  /**
+   * True when the user's own words cover this request. A host the user named
+   * is free while the run holds only outside content. Once it holds local or
+   * private content, only a page load of the exact address the user typed (or
+   * the bare front page of a named host) is, since it can carry nothing from
+   * the run. Once it holds an answer, nothing is.
+   */
+  #namedByUser(name: string, target: EgressTarget): boolean {
+    const c = this.state.carries;
+    if (c.has("answer") || !this.state.namedHosts.has(target.host)) return false;
+    if (!c.has("local") && !c.has("private")) return true;
+    // Tools that send more than the address (method, headers, body) ask.
+    if (!ADDRESS_ONLY.has(name)) return false;
+    let href: string;
+    try {
+      const u = new URL(target.url);
+      href = u.href;
+      if (u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return this.state.namedUrls.has(href);
   }
 
   async check(
@@ -353,11 +449,9 @@ export class EgressGuard {
       !target ||
       this.policy?.mode === "allow" ||
       this.state.carries.size === 0 ||
-      // Once the run holds an answer the user typed, a named host is no
-      // longer a reason to skip asking.
-      (!this.state.carries.has("answer") &&
-        this.state.namedHosts.has(target.host)) ||
+      this.#namedByUser(name, target) ||
       this.state.approved.has(target.key) ||
+      // Hosts the run's owner listed in advance (a Flow card's own prompt).
       hostListed(target.host, this.policy?.allowedHosts)
     ) {
       return { verdict: "allow" };

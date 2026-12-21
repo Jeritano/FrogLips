@@ -28,6 +28,7 @@ import { embed } from "./memory-client";
 import { logDiag } from "./diagnostics";
 import { isCloudModel } from "./model-locality";
 import { admitOllamaCloudChat } from "./inference-gate";
+import { splitUserText } from "./agent-loop/outside-text";
 
 export interface ChatRoute {
   id: string;
@@ -287,12 +288,10 @@ function parseIndex(text: string, n: number): number | null {
   return i >= 0 && i < n ? i : null;
 }
 
-/** Remove file contents the composer inlined (`--- file: … --- … --- end file ---`)
- *  so only what the user typed can steer routing. */
+/** Remove file contents the composer inlined and fenced data, so only what
+ *  the user typed can steer routing. */
 export function typedTextOnly(text: string): string {
-  return text
-    .replace(/(^|\n)--- file: [^\n]*---\n[\s\S]*?\n--- end file ---\n?/g, "$1")
-    .replace(/(^|\n)--- file: [^\n]*\(skipped[^\n]*---\n?/g, "$1");
+  return splitUserText(text).typed;
 }
 
 /** Whole-word, case-insensitive keyword test ("error" does not match "terror"). */

@@ -1,11 +1,18 @@
 import type {
   McpServerConfig,
   Message,
+  MessageProvenance,
   ProjectPolicy,
   ServerStatus,
 } from "../../types";
 import type { CheckpointTurn } from "../tauri-api";
 import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
+
+/** A message the user sent to a running agent, with what it held that the
+ *  user did not type. */
+export type SteeringMessage =
+  | string
+  | { text: string; provenance?: MessageProvenance };
 
 export type AgentStatus = "idle" | "thinking" | "tool" | "done" | "error";
 
@@ -223,7 +230,7 @@ export interface AgentRunOptions {
    * byte-identical to its prior behaviour. The caller owns the queue and is
    * responsible for clearing it as it drains.
    */
-  drainSteeringMessages?: () => string[];
+  drainSteeringMessages?: () => SteeringMessage[];
   requestConfirmation: (
     toolName: string,
     args: Record<string, unknown>,

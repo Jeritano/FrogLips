@@ -1,16 +1,27 @@
-import { typedTextOnly } from "./chat-router";
+import { holdsOutsideBlocks } from "./agent-loop/outside-text";
+import { userMessageHoldsPaste } from "./agent-loop/pasted-text";
 import type { ChatImage, Message } from "../types";
+
+/** True when a user message holds text the user did not type: pasted text,
+ *  file bodies or fenced data. The same rule the site guard uses. */
+export function userTextHoldsOutside(
+  text: string,
+  provenance?: Message["provenance"],
+): boolean {
+  return userMessageHoldsPaste(text, provenance) || holdsOutsideBlocks(text);
+}
 
 /** True when a user row carries anything besides the text the user typed. */
 function userRowHasExternal(m: Message): boolean {
   if ((m.images?.length ?? 0) > 0) return true;
-  return typeof m.content === "string" && typedTextOnly(m.content) !== m.content;
+  return typeof m.content === "string" && userTextHoldsOutside(m.content, m.provenance);
 }
 
 /**
  * Whether a turn's context held content the user did not type: attached
- * images, file bodies, document excerpts, or tool output (this turn or earlier
- * in the chat). Auto memory saves facts from such a turn as pending, never active.
+ * images, file bodies, pasted text, document excerpts, or tool output (this
+ * turn or earlier in the chat). Auto memory saves facts from such a turn as
+ * pending, never active.
  */
 export function turnHasExternalContent(opts: {
   text: string;
@@ -21,7 +32,7 @@ export function turnHasExternalContent(opts: {
 }): boolean {
   if (opts.toolOutputSeen || opts.ragUsed) return true;
   if ((opts.images?.length ?? 0) > 0) return true;
-  if (typedTextOnly(opts.text) !== opts.text) return true;
+  if (userTextHoldsOutside(opts.text)) return true;
   return opts.history.some(
     (m) =>
       m.role === "tool" ||

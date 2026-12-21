@@ -142,7 +142,8 @@ describe("useChatSend", () => {
       await captured!.send("hi");
     });
     // user turn + assistant turn both persisted.
-    expect(addMessage).toHaveBeenCalledWith(7, "user", "hi", null, undefined);
+    // The user turn is saved with its record of pasted text (none here).
+    expect(addMessage).toHaveBeenCalledWith(7, "user", "hi", null, undefined, {});
     expect(addMessage).toHaveBeenCalledWith(
       7,
       "assistant",

@@ -37,9 +37,15 @@ import type {
   ConversationParams,
   Memory,
   Message,
+  MessageProvenance,
   RagHit,
   ServerStatus,
 } from "../types";
+import {
+  UNKNOWN_PROVENANCE,
+  captureProvenance,
+} from "../lib/agent-loop/pasted-text";
+import type { SteeringMessage } from "../lib/agent-loop/types";
 import {
   getMemoryMode,
   recall,
@@ -256,8 +262,13 @@ export interface CloudSendRequest {
 export interface ChatSend {
   /** Normal send from the composer — optional pasted/attached images. */
   send: (text: string, images?: ChatImage[]) => Promise<void>;
-  /** Regenerate / edit-and-retry resend with an explicit truncated history. */
-  resend: (text: string, priorHistory: Message[]) => Promise<void>;
+  /** Regenerate / edit-and-retry resend with an explicit truncated history.
+   *  `base` is the stored record of the message being re-sent or edited. */
+  resend: (
+    text: string,
+    priorHistory: Message[],
+    base?: MessageProvenance,
+  ) => Promise<void>;
   /**
    * RESUME: continue an interrupted agent run from its durable checkpoint. The
    * caller (ChatWindow) has already reviewed the checkpoint with the user and
@@ -303,7 +314,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
   // flight, drained by the runner at each turn boundary. `agentRunActiveRef`
   // gates the composer affordance — steering only makes sense during an agent
   // run (plain streaming has no turn boundary to inject at).
-  const steeringQueueRef = useRef<string[]>([]);
+  const steeringQueueRef = useRef<SteeringMessage[]>([]);
   const agentRunActiveRef = useRef<boolean>(false);
 
   /**
@@ -328,6 +339,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // prompt (used for recall only); `priorHistory` is the loaded visible
       // history. Resume is gated to local backends by the caller.
       resume?: { runId: string; turns: CheckpointTurn[] },
+      // Stored record of the message this send re-sends or edits.
+      base?: MessageProvenance,
     ): Promise<void> => {
       const {
         status,
@@ -383,17 +396,36 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       let baseHistory: Message[];
       if (resume) {
         baseHistory = [...(priorHistory ?? messages)];
+        // A prompt saved without a record cannot show what was typed.
+        for (let i = baseHistory.length - 1; i >= 0; i--) {
+          if (baseHistory[i].role !== "user") continue;
+          if (!baseHistory[i].provenance) {
+            baseHistory[i] = { ...baseHistory[i], provenance: UNKNOWN_PROVENANCE };
+          }
+          break;
+        }
       } else {
+        // What the message holds that the user did not type, kept with it so
+        // a resend after a restart is judged the same way.
+        const provenance = captureProvenance(text, base);
         const userMsg: Message = {
           _tmpKey: tmpKey(),
           conversation_id: conv.id,
           role: "user",
           content: text,
           images,
+          provenance,
         };
         let userId: number;
         try {
-          userId = await api.addMessage(conv.id, "user", text, null, images);
+          userId = await api.addMessage(
+            conv.id,
+            "user",
+            text,
+            null,
+            images,
+            provenance,
+          );
         } catch (e) {
           setErr(`Failed to save message: ${e}`);
           return;
@@ -1549,8 +1581,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
     [runSend],
   );
   const resend = useCallback(
-    (text: string, priorHistory: Message[]) =>
-      runSend(text, undefined, priorHistory),
+    (text: string, priorHistory: Message[], base?: MessageProvenance) =>
+      runSend(text, undefined, priorHistory, undefined, base ?? UNKNOWN_PROVENANCE),
     [runSend],
   );
   const resumeRun = useCallback(
@@ -1580,7 +1612,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
     if (!agentRunActiveRef.current) return false;
     const trimmed = text.trim();
     if (!trimmed) return false;
-    steeringQueueRef.current.push(trimmed);
+    steeringQueueRef.current.push({
+      text: trimmed,
+      provenance: captureProvenance(trimmed),
+    });
     return true;
   }, []);
 
