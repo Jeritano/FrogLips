@@ -612,7 +612,7 @@ export async function extractFacts(
   }
 }
 
-/* ── Format recalled memories as a system block ── */
+/* ── Format recalled memories as a reference block ── */
 
 // Bidi / zero-width characters that can rearrange visible text and mask
 // prompt injection. Built from explicit code points so the source is readable
@@ -654,8 +654,8 @@ export function formatRecallBlock(memories: Memory[]): string | null {
 
 /* ── Auto-retrieve indexed RAG corpora in plain chat ──────────────────────
    W4-SEND item 2: before a plain-chat send, optionally pull the top-K most
-   relevant chunks from the user's indexed RAG corpora and inject them as a
-   reference system block — the same affordance agent mode gets via the
+   relevant chunks from the user's indexed RAG corpora and attach them to the
+   user's turn as fenced reference data — the same affordance agent mode gets via the
    `search_project_knowledge` tool, but automatic for normal chat. Behind a
    per-machine toggle (default OFF: it touches every send + only helps users
    who have actually ingested a corpus). */
@@ -721,7 +721,7 @@ export async function retrieveRagContext(
 }
 
 /**
- * Format retrieved RAG chunks as a reference system block, mirroring
+ * Format retrieved RAG chunks as a reference block, mirroring
  * `formatRecallBlock`. Snippets are sanitized (bidi/control strip + HTML
  * escape) so an injected document can't smuggle instructions or rearrange
  * visible text. Returns null when there is nothing to inject.

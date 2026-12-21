@@ -53,6 +53,7 @@ import {
 import { logDiag } from "../lib/diagnostics";
 import { buildReplyStat, setReplyStat } from "../lib/reply-stats";
 import { formatUserProfile } from "../lib/user-profile";
+import { attachReferenceData } from "../lib/reference-data";
 import {
   loadRoutes,
   routeChatMessage,
@@ -680,28 +681,23 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           });
         }
       }
-      if (recallBlock) {
-        systemPreamble.push({
-          _tmpKey: tmpKey(),
-          conversation_id: conv.id,
-          role: "system",
-          content: recallBlock,
-        });
-      }
-      // Item 2: prepend retrieved RAG context (plain chat only; ragHits is
-      // empty when the toggle is off, in agent mode, or no corpus matched).
+      // Item 2: retrieved RAG context (plain chat only; ragHits is empty when
+      // the toggle is off, in agent mode, or no corpus matched).
       const ragBlock = allowCtx.documents
         ? formatRagContextBlock(ragHits)
         : null;
-      if (ragBlock) {
-        systemPreamble.push({
-          _tmpKey: tmpKey(),
-          conversation_id: conv.id,
-          role: "system",
-          content: ragBlock,
-        });
-      }
-      const historyForApi: Message[] = [...systemPreamble, ...baseHistory];
+      // Recalled memories and document excerpts are stored or indexed text, so
+      // they go out as fenced data in the user's turn, not as system messages.
+      const reference = attachReferenceData(
+        [...systemPreamble, ...baseHistory],
+        [
+          recallBlock ? { source: "recalled-memories", text: recallBlock } : null,
+          ragBlock ? { source: "indexed-documents", text: ragBlock } : null,
+        ],
+        conv.id,
+        tmpKey,
+      );
+      const historyForApi: Message[] = reference.messages;
 
       // 2026-05-25 user-reported "model doesn't see history across a stop/start"
       // verification log. Records the full message manifest sent to the model
@@ -834,8 +830,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             if (snap && isStreamConvActive()) {
               // Drop this send's preamble and the runner's own system notes;
               // keep stored system rows (a continued chat's summary).
+              // The user's turn shows their own words, without the attached
+              // memories or document excerpts.
               setMessages(
-                snap.filter((m) => m.role !== "system" || m.id != null),
+                reference
+                  .restore(snap)
+                  .filter((m) => m.role !== "system" || m.id != null),
               );
               // Retire the in-flight bubble unless a new iteration already
               // started streaming into the accumulator (cleared synchronously

@@ -93,7 +93,7 @@ Froglips remembers things across conversations. There are four modes (set via th
 
 ### How recall works
 
-Before each turn, Froglips embeds your message using `nomic-embed-text`, looks for memories with cosine similarity > 0.55, and injects up to 5 into the system prompt as a `<memory>…</memory>` block.
+Before each turn, Froglips embeds your message using `nomic-embed-text`, looks for memories with cosine similarity > 0.55, and attaches up to 5 to your message as a `<memory>…</memory>` block, marked as reference data rather than instructions. The chat shows only what you typed.
 
 If vector search returns nothing, it falls back to keyword search.
 
