@@ -314,10 +314,12 @@ fn without_non_finite(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether transformers or diffusers read the file `name` (lowercased) as
-/// settings that can name model code: any `*config.json`, transformers'
-/// versioned `config.<version>.json` (chosen through `configuration_files`),
-/// and diffusers' `model_index.json` and `modular_model_index.json`.
+/// Whether transformers or diffusers read the file `name` (folded with
+/// [`crate::security_manifest::fold_name`], so every spelling macOS opens
+/// under the same name matches) as settings that can name model code: any
+/// `*config.json`, transformers' versioned `config.<version>.json` (chosen
+/// through `configuration_files`), and diffusers' `model_index.json` and
+/// `modular_model_index.json`.
 fn is_settings_file(name: &str) -> bool {
     name.ends_with("config.json")
         || name.ends_with("model_index.json")
@@ -335,7 +337,19 @@ fn is_module_name(s: &str) -> bool {
         })
 }
 
-/// The setting in a model's settings file `name` (lowercased) that makes
+/// The versioned settings files `value` makes transformers load in its place:
+/// the `configuration_files` names it would pick (`config.<version>.json`).
+fn listed_settings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .get("configuration_files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|n| n.starts_with("config.") && n.ends_with(".json") && *n != "config.json")
+}
+
+/// The setting in a model's settings file `name` (folded) that makes
 /// transformers, diffusers or mlx-lm load Python code that came with the
 /// model or lies outside its folder.
 fn code_setting(value: &Value, name: &str) -> Option<&'static str> {
@@ -386,6 +400,21 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
     let unchecked = |why: String| {
         format!("\"{repo}\" could not be checked ({why}), so Froglips will not serve it")
     };
+    // Read one settings file; errs when it names code.
+    let check_settings = |path: &Path, shown: &str, name: &str| -> Result<Value, String> {
+        let bytes = crate::util::read_capped(path, CONFIG_CAP).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                unchecked(format!("{shown} is too large"))
+            } else {
+                unchecked(e.to_string())
+            }
+        })?;
+        let value = parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
+        if let Some(setting) = code_setting(&value, name) {
+            return Err(ships_code(&format!("{shown}: {setting}")));
+        }
+        Ok(value)
+    };
     let mut entries = 0usize;
     let mut folders = vec![(dir.to_path_buf(), 0usize)];
     while let Some((folder, depth)) = folders.pop() {
@@ -413,7 +442,9 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
                 folders.push((path, depth + 1));
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            // Folded as macOS compares names, so `conﬁg.json` counts as the
+            // `config.json` the loader opens.
+            let name = crate::security_manifest::fold_name(&entry.file_name().to_string_lossy());
             if [".py", ".pyc", ".pyo", ".pyw"]
                 .iter()
                 .any(|ext| name.ends_with(ext))
@@ -421,17 +452,24 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
                 return Err(ships_code(&shown));
             }
             if is_settings_file(&name) {
-                let bytes = crate::util::read_capped(&path, CONFIG_CAP).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::FileTooLarge {
-                        unchecked(format!("{shown} is too large"))
-                    } else {
-                        unchecked(e.to_string())
+                let value = check_settings(&path, &shown, &name)?;
+                // A listed versioned file is also read under the name the
+                // loader opens, so the file system picks the same file for both.
+                for listed in listed_settings(&value) {
+                    let shown_listed = format!("{shown}: {listed}");
+                    if listed.contains(['/', '\0']) {
+                        return Err(unchecked(format!(
+                            "{shown_listed} is not a plain file name"
+                        )));
                     }
-                })?;
-                let value =
-                    parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
-                if let Some(setting) = code_setting(&value, &name) {
-                    return Err(ships_code(&format!("{shown}: {setting}")));
+                    let listed_path = folder.join(listed);
+                    if std::fs::metadata(&listed_path).is_ok_and(|m| m.is_file()) {
+                        check_settings(
+                            &listed_path,
+                            &shown_listed,
+                            &crate::security_manifest::fold_name(listed),
+                        )?;
+                    }
                 }
             }
         }
@@ -963,6 +1001,24 @@ mod tests {
                 ),
             ],
             vec![("CONFIG.4.0.0.JSON", r#"{"auto_map": {}}"#)],
+            // Spellings macOS opens under the plain name.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                (
+                    "config.4.0.0.j\u{17F}on",
+                    r#"{"auto_map": {"AutoConfig": "/elsewhere/code--mod.Cfg"}}"#,
+                ),
+            ],
+            vec![("con\u{FB01}g.json", r#"{"auto_map": {}}"#)],
+            vec![("tokenizer_con\u{FB01}g.json", r#"{"auto_map": {}}"#)],
+            vec![("model_index.j\u{17F}on", r#"{"auto_map": {}}"#)],
+            vec![(
+                "preprocessor_con\u{FB01}g.j\u{17F}on",
+                r#"{"auto_map": {}}"#,
+            )],
             vec![("modular_model_index.json", r#"{"auto_map": {}}"#)],
             // diffusers code from a custom pipeline or a component path.
             vec![(
@@ -984,6 +1040,11 @@ mod tests {
         for files in [
             vec![("config.json", "{not json")],
             vec![("config.json", r#"{"x": "\ud800"}"#)],
+            vec![("con\u{FB01}g.json", "{not json")],
+            vec![(
+                "config.json",
+                r#"{"configuration_files": ["config.1/../../x.json"]}"#,
+            )],
         ] {
             let dir = model(&files);
             let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
@@ -1021,6 +1082,17 @@ mod tests {
                 ),
                 ("config.4.0.0.json", r#"{"model_type": "llama"}"#),
                 ("tokenizer.4.0.0.json", r#"{"auto_map": "tokenizer data"}"#),
+            ],
+            // A listed file that is not there loads nothing; other names
+            // with non-ASCII letters are ordinary files.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.9.9.9.json", "x.json", 3]}"#,
+                ),
+                ("con\u{FB01}g.4.0.0.json", r#"{"model_type": "llama"}"#),
+                ("Stra\u{DF}e.md", "notes"),
+                ("caf\u{E9}.json", r#"{"auto_map": "not a settings file"}"#),
             ],
             vec![
                 (
