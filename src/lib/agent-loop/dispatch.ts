@@ -20,6 +20,7 @@ import {
 } from "./permissions";
 import { toolTargets } from "./tool-targets";
 import { restoreCopiedText } from "./wire-messages";
+import { maskAllHeld } from "./held-answers";
 import { argText, coerceFields, requestMethod } from "./tool-args";
 
 // Re-exported for importers that resolve them from `./dispatch`.
@@ -650,7 +651,8 @@ export function recordAuditSafe(input: AuditInput): void {
     void api
       .agentAuditRecord({
         tool_name: input.toolName,
-        args_json: redactArgsForAudit(input.toolName, input.args),
+        // A sensitive ask_user answer repeated in the arguments is masked too.
+        args_json: redactArgsForAudit(input.toolName, maskAllHeld(input.args)),
         result_body: input.resultBody,
         duration_ms: Math.max(0, Math.round(input.durationMs)),
         approval: input.approval,

@@ -454,4 +454,130 @@ describe("checkpointed answers in other spellings", () => {
     expect(turns[3].content).toBe("Connected to build01.example.com");
     expectRoundTrip(msgs);
   });
+
+  it("holds the value after a phrase written with both 'is' and ':'", () => {
+    const secret = ["Fluffy", "2024"].join("");
+    for (const answer of [`password is: ${secret}`, `My password : '${secret}'`, `the password is: "${secret}".`]) {
+      const msgs = run(answer, [["run_shell", { command: `mysql -u app -p${secret} db` }]]);
+      expect(stored(msgs)).not.toContain(secret);
+      expectRoundTrip(msgs);
+    }
+  });
+
+  it("hides a password in other URL encoders' spellings", () => {
+    const a = ["S3cure!", "Pass#2024"].join("");
+    const b = ["p@ss/", "w0rd+Xy12"].join("");
+    const strict = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    const cases: Array<[string, string]> = [
+      [a, strict(a)], // curl, RFC 3986
+      [a, new URLSearchParams({ pw: a }).toString().slice(3)], // HTML form encoding
+      [b, strict(b).replace(/%2F/g, "/")], // Python quote
+      [a, strict(a).replace(/%[0-9A-F]{2}/g, (h) => (h === "%21" ? "%21" : h.toLowerCase()))], // mixed case
+      [a, encodeURIComponent(encodeURIComponent(a))], // encoded twice
+    ];
+    for (const [secret, enc] of cases) {
+      expect(enc).not.toContain(secret);
+      const msgs = run(`password: ${secret}`, [["web_fetch", { url: `https://a.example/login?u=x&pw=${enc}` }]], `fetched pw=${enc}`);
+      const text = stored(msgs);
+      expect(text).not.toContain(enc);
+      expect(text).toContain("https://a.example/login?u=x&pw=");
+      expectRoundTrip(msgs);
+    }
+  });
+
+  it("hides the answer where a later ordinary ask_user answer repeats it", () => {
+    const secret = ["Fluffy", "2024x"].join("");
+    const msgs = run(`password is ${secret}`, [["run_shell", { command: "true" }]]);
+    msgs.push(
+      {
+        conversation_id: CONV,
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "later-q", type: "function", function: { name: "ask_user", arguments: { question: "Staging?" } } }],
+      },
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: JSON.stringify({ ok: true, answer: `yes use ${secret} for staging too` }),
+        tool_call_id: "later-q",
+        tool_name: "ask_user",
+      },
+    );
+    const turns = checkpointTurnsFrom(msgs);
+    expect(turns.map((t) => t.content).join("\n")).not.toContain(secret);
+    expect(JSON.parse(turns[5].content).answer).toMatch(/^yes use <withheld/);
+    const out = rehydrateCheckpointTurns(turns, CONV);
+    expect(out[5].content).toBe(msgs[5].content);
+  });
+
+  it("hides a code typed with a dash where it is used as plain digits", () => {
+    for (const answer of ["123-456", "123 456"]) {
+      const msgs = run(answer, [["browser_fill", { selector: "#otp", value: "123456" }]], '{"ok":true,"code":123456}');
+      const text = stored(msgs);
+      expect(text).not.toContain("123456");
+      expectRoundTrip(msgs);
+    }
+  });
+
+  it("hides SQL-quoted and hex spellings and header pairs with a short password", () => {
+    const secret = ["it's-", "Secr3t99"].join("");
+    const hex = Array.from(new TextEncoder().encode(secret), (x) => x.toString(16).padStart(2, "0")).join("");
+    const msgs = run(`password is ${secret}`, [
+      ["run_shell", { command: `psql -c "ALTER USER app PASSWORD '${secret.replace(/'/g, "''")}'"` }],
+      ["run_shell", { command: `echo ${hex} | xxd -r -p` }],
+      ["run_shell", { command: `echo 0x${hex.toUpperCase()}` }],
+    ]);
+    const text = stored(msgs);
+    expect(text).not.toContain("s-Secr3t99");
+    expect(text).not.toContain(hex);
+    expect(text).not.toContain(hex.toUpperCase());
+    expectRoundTrip(msgs);
+
+    const short = "pw9!";
+    const basic = `Basic ${b64(`bob:${short}`)}`;
+    const pairs = run(`password: ${short}`, [
+      ["http_request", JSON.stringify({ url: "https://a.example", headers: [["Authorization", basic]] })],
+      ["http_request", { url: "https://a.example", headers: [["authorization", basic]] }],
+      ["write_file", { path: "c.py", content: `requests.get(u, headers={'Authorization': '${basic}'})` }],
+    ]);
+    expect(stored(pairs)).not.toContain(b64(`bob:${short}`));
+    expectRoundTrip(pairs);
+  });
+
+  it("still masks a cookie header value written out in text", () => {
+    const secret = ["Fluffy", "2024x"].join("");
+    const msgs = run(`password is ${secret}`, [
+      ["run_shell", { command: "curl -H 'Cookie: sid=abc123; theme=dark' https://a.example" }],
+    ]);
+    const text = stored(msgs);
+    expect(text).not.toContain("sid=abc123");
+    expect(text).toContain("Cookie: <withheld");
+    expectRoundTrip(msgs);
+  });
+
+  it("masks a large text with many cookie headers in linear time", () => {
+    const secret = ["Fluffy", "2024x"].join("");
+    const big = JSON.stringify({ ok: true, body: "cookie:".repeat(45_000), last: "cookie: a=b" });
+    const msgs = run(`password is ${secret}`, [["web_fetch", { url: "https://a.example" }]], big);
+    const t0 = performance.now();
+    const turns = checkpointTurnsFrom(msgs);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(turns[3].content).not.toContain("a=b");
+    expectRoundTrip(msgs);
+  });
+
+  it("keeps a JSON result's other bytes when a held code is a number in it", () => {
+    const result = '{\n  "id": 12345678901234567890,\n  "code": 482913,\n  "limit": -482913,\n  "ratio": 482913.5\n}';
+    const msgs = run("482913", [["read_file", { path: "a" }]], result);
+    const turns = checkpointTurnsFrom(msgs);
+    const stored3 = turns[3].content;
+    expect(stored3).toContain('"id": 12345678901234567890');
+    expect(stored3).toContain('"limit": -482913');
+    expect(stored3).toContain('"ratio": 482913.5');
+    expect(stored3).toMatch(/\n {2}"code": "<withheld-num:held-[0-9a-f]{24}:\d+>",\n/);
+    const parsed = JSON.parse(stored3);
+    expect(parsed.limit).toBe(-482913);
+    expect(parsed.ratio).toBe(482913.5);
+    expectRoundTrip(msgs);
+  });
 });

@@ -122,6 +122,43 @@ describe("runAgentLoop integration", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  it("keeps a sensitive ask_user answer out of later audit rows", async () => {
+    const secret = ["Fluffy", "2024x"].join("");
+    vi.stubGlobal(
+      "fetch",
+      scriptedFetch([
+        ollamaToolCall("tc-2", "list_dir", { path: `/tmp/work/${secret}` }),
+        ollamaToolCall("tc-3", "list_dir", { path: "/tmp/work/plain" }),
+        ollamaFinal("ok"),
+      ]),
+    );
+    const opts = baseOpts([], { last: null });
+    opts.messages = [
+      { conversation_id: 1, role: "user", content: "list the dir" },
+      {
+        conversation_id: 1,
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "q-1", type: "function", function: { name: "ask_user", arguments: { question: "?" } } }],
+      },
+      {
+        conversation_id: 1,
+        role: "tool",
+        content: JSON.stringify({ ok: true, answer: `password is ${secret}` }),
+        tool_call_id: "q-1",
+        tool_name: "ask_user",
+      },
+    ];
+    await runAgentLoop(opts);
+    // The tool itself still got the real path.
+    expect(listDirMock).toHaveBeenCalledWith(`/tmp/work/${secret}`);
+    const rows = auditMock.mock.calls.map((c) => String((c[0] as Record<string, unknown>).args_json));
+    expect(rows.length).toBe(2);
+    expect(rows[0]).not.toContain(secret);
+    expect(rows[0]).toContain("/tmp/work/<withheld");
+    expect(rows[1]).toContain("/tmp/work/plain");
+  });
+
   it("drives a full tool-call → result → final-text cycle", async () => {
     const fetchMock = scriptedFetch([
       // Iteration 1: model asks to run list_dir.

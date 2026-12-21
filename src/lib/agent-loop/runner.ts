@@ -97,6 +97,17 @@ export {
 
 const ASK_USER_TOOL = "ask_user";
 
+/** Hold every sensitive `ask_user` answer in `msgs`; their references. */
+function holdRunAnswers(msgs: readonly Message[]): string[] {
+  const held: string[] = [];
+  for (const m of msgs) {
+    if (m.role !== "tool" || m.tool_name !== ASK_USER_TOOL) continue;
+    const ref = heldRefFor(m.tool_call_id ?? "", m.content ?? "");
+    if (ref) held.push(ref);
+  }
+  return held;
+}
+
 /**
  * Map the runner's in-memory message array to durable checkpoint turns (item
  * 4A). System and user turns are excluded — only the agent's own assistant +
@@ -113,18 +124,17 @@ export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
   const turns: CheckpointTurn[] = [];
   let turnIndex = 0;
   // A sensitive answer is also hidden where a later call or result repeats it.
-  const held: string[] = [];
-  for (const m of msgs) {
-    if (m.role !== "tool" || m.tool_name !== ASK_USER_TOOL) continue;
-    const ref = heldRefFor(m.tool_call_id ?? "", m.content ?? "");
-    if (ref) held.push(ref);
-  }
+  const held = holdRunAnswers(msgs);
   const masker = held.length > 0 ? heldMasker(held) : null;
   const mask = (t: string) => (masker ? masker.text(t) : t);
   for (const m of msgs) {
     if (m.role !== "assistant" && m.role !== "tool") continue;
     let content = mask(m.content ?? "");
-    if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
+    if (
+      m.role === "tool" &&
+      m.tool_name === ASK_USER_TOOL &&
+      heldRefFor(m.tool_call_id ?? "", m.content ?? "") !== null
+    ) {
       content = maskSensitiveAnswer(m.tool_call_id ?? "", m.content ?? "");
     }
     if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
@@ -211,7 +221,7 @@ export function rehydrateCheckpointTurns(
         role: "tool",
         content:
           t.tool_name === ASK_USER_TOOL
-            ? restoreHeldAnswer(t.tool_call_id ?? "", raw)
+            ? restoreHeldText(restoreHeldAnswer(t.tool_call_id ?? "", raw))
             : restoreHeldText(raw),
         ...(t.tool_call_id ? { tool_call_id: t.tool_call_id } : {}),
         ...(t.tool_name ? { tool_name: t.tool_name } : {}),
@@ -534,6 +544,8 @@ function pushToolResult(
     tool_call_id: tc.id,
     tool_name: fnName,
   });
+  // Held before the audit row is written, which masks every held answer.
+  holdRunAnswers(msgs);
   recordAuditSafe({
     toolName: fnName,
     args: o.args ?? {},
