@@ -1634,20 +1634,10 @@ pub(crate) async fn server_reach(raw: &str) -> ServerReach {
     reach_from_addrs(host, addrs)
 }
 
-/// How a request to host `bare` is made under the proxy setting `proxy`.
-#[derive(Debug, PartialEq, Eq)]
-struct ConnectPlan {
-    /// Sent through the proxy (loopback never is).
-    proxied: bool,
-    /// The app resolves the name itself (no proxy, or a `socks5://` proxy,
-    /// which expects local resolution). Otherwise the proxy resolves it and
-    /// the name never reaches the local resolver.
-    resolve_locally: bool,
-}
-
-/// Refuses a local-network target while a proxy is on: the proxy cannot reach
-/// it, and connecting directly would bypass the proxy.
-fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<ConnectPlan> {
+/// Whether a request to host `bare` goes through `proxy` (loopback never
+/// does). Refuses a local-network target while a proxy is on: the proxy
+/// cannot reach it, and connecting directly would bypass the proxy.
+fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<bool> {
     let proxied = proxy.is_some() && !is_loopback_host(bare);
     if proxied {
         let local_target = match bare.parse::<std::net::IpAddr>() {
@@ -1662,12 +1652,7 @@ fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<ConnectPlan> {
             );
         }
     }
-    let resolve_locally =
-        !proxied || proxy.is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("socks5://"));
-    Ok(ConnectPlan {
-        proxied,
-        resolve_locally,
-    })
+    Ok(proxied)
 }
 
 /// Build an SSRF-hardened HTTP client for a URL the user typed (loopback and
@@ -1676,12 +1661,12 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
     build_client(url, AddrScope::AllowLocal).await
 }
 
-/// Build an SSRF-hardened HTTP client for ONE url from the app's proxy-aware
-/// factory. Without a proxy: resolve, reject blocked (and out-of-scope)
-/// addresses and pin the connection to them. With a proxy: never resolve a
-/// remote-DNS proxy's destination locally, and refuse local-network targets
-/// the proxy cannot reach, so traffic never silently goes direct. Redirects
-/// are never followed.
+/// Build an SSRF-hardened HTTP client for ONE url on the shared route
+/// ([`crate::net::route_to`]). A name looked up on this Mac (no proxy, or a
+/// `socks5://` proxy) has every address checked and the client pinned to
+/// them; a proxy that resolves names gets the name and nothing is looked up
+/// here. Local-network targets the proxy cannot reach are refused, so traffic
+/// never silently goes direct. Redirects are never followed.
 pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest::Client> {
     build_client_pinned(url, scope, None).await
 }
@@ -1700,42 +1685,37 @@ pub(crate) async fn build_client_pinned(
     if !is_loopback_host(&bare) {
         crate::net::check_not_held().map_err(|e| anyhow!("{e}"))?;
     }
-    let plan = connect_plan(&bare, proxy_now().as_deref())?;
-    let mut builder = crate::net::client_builder()
+    let proxied = connect_plan(&bare, crate::net::proxy_url().as_deref())?;
+    // Through a proxy only public addresses can be meant: a local one would be
+    // the proxy's own network.
+    let reach = if scope == AddrScope::PublicOnly || proxied {
+        crate::net::Reach::Public
+    } else {
+        crate::net::Reach::Lan
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("url has no port"))?;
+    // The shared route: names looked up here are checked and the client is
+    // pinned to them, with or without a proxy; a proxy that resolves names
+    // gets the name instead.
+    let route = match pin.filter(|p| p.host.eq_ignore_ascii_case(&host)) {
+        Some(p) => crate::net::route_over(&host, port, reach, p.addrs.clone()).await,
+        None => crate::net::route_to(&host, port, reach).await,
+    }
+    .map_err(|e| anyhow!("{e}"))?;
+    crate::net::pinned_client_builder(&host, &route)
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let same_host_pin = pin.filter(|p| p.host.eq_ignore_ascii_case(&host));
-    if let (Some(p), false) = (same_host_pin, plan.proxied) {
-        for a in &p.addrs {
-            if is_blocked_ip(a.ip()) || (scope == AddrScope::PublicOnly && is_local_ip(a.ip())) {
-                bail!("host {host} resolves to an address outside what this request may reach");
-            }
-        }
-        if p.addrs.is_empty() {
-            bail!("host {host} did not resolve to any address");
-        }
-        builder = builder.resolve_to_addrs(&p.host, &p.addrs);
-    } else if plan.resolve_locally {
-        let url_owned = url.to_string();
-        let (pin_host, pin_addrs) =
-            tokio::task::spawn_blocking(move || resolve_pinned_addrs(&url_owned, scope))
-                .await
-                .map_err(|e| anyhow!("dns resolve task failed: {e}"))??;
-        if !plan.proxied && !pin_addrs.is_empty() {
-            builder = builder.resolve_to_addrs(&pin_host, &pin_addrs);
-        }
-    }
-    builder
         .build()
         .map_err(|e| anyhow!("build http client: {e}"))
 }
 
 /// Cheap, network-free pre-validation of a remote MCP URL: scheme + literal-IP
 /// block + metadata-hostname block. This is the first gate; the authoritative
-/// SSRF defense is [`resolve_pinned_addrs`], which resolves the hostname and
-/// rechecks every resolved IP (and pins the connection to them).
+/// check is the route in [`build_client_pinned`], which checks every address
+/// the name resolves to and pins the connection to them.
 pub(crate) fn validate_remote_url(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
     match url.scheme() {
@@ -1777,56 +1757,6 @@ fn require_secure_for_token(raw: &str) -> Result<()> {
         }
         s => bail!("unsupported url scheme '{s}' (http/https only)"),
     }
-}
-
-/// Resolve the URL's host and return `(host, addrs)` — the validated socket
-/// addresses the HTTP client must pin its DNS to. Rejects if ANY resolved
-/// address is in SSRF-blocked space. This is the DNS-rebinding defense the
-/// string-only [`validate_remote_url`] cannot provide: a hostname whose A
-/// record points at `169.254.169.254` is caught here, and pinning the client to
-/// these exact addresses (see `start_remote_server`) closes the TOCTOU window
-/// between this check and the actual connect. Performs blocking DNS — call from
-/// `spawn_blocking`.
-fn resolve_pinned_addrs(
-    raw: &str,
-    scope: AddrScope,
-) -> Result<(String, Vec<std::net::SocketAddr>)> {
-    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-    let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("url has no host"))?
-        .to_string();
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("url has no port"))?;
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        // Literal IP — no DNS; reqwest connects directly, so pinning is a
-        // belt-and-suspenders no-op, but we still validate it.
-        if is_blocked_ip(ip) {
-            bail!("host {host} is not an allowed address");
-        }
-        return Ok((host, vec![SocketAddr::new(ip, port)]));
-    }
-    let addrs: Vec<SocketAddr> = (bare, port)
-        .to_socket_addrs()
-        .map_err(|e| anyhow!("could not resolve host {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("host {host} did not resolve to any address");
-    }
-    for a in &addrs {
-        if is_blocked_ip(a.ip()) {
-            bail!("host {host} resolves to a disallowed address ({})", a.ip());
-        }
-        if scope == AddrScope::PublicOnly && is_local_ip(a.ip()) {
-            bail!(
-                "host {host} resolves to a local address, which a remote server may not send us to"
-            );
-        }
-    }
-    Ok((host, addrs))
 }
 
 /// Display copy of an endpoint URL that is safe to log: userinfo, query
@@ -2578,42 +2508,18 @@ mod tests {
     }
 
     #[test]
-    fn proxy_plan_never_resolves_or_bypasses_silently() {
-        // No proxy: resolve and pin locally.
-        assert_eq!(
-            connect_plan("mcp.example.com", None).unwrap(),
-            ConnectPlan {
-                proxied: false,
-                resolve_locally: true
-            }
-        );
-        // Remote-DNS proxy: the name is left to the proxy.
-        for p in ["socks5h://127.0.0.1:9050", "http://10.0.0.2:3128"] {
-            assert_eq!(
-                connect_plan("mcp.example.com", Some(p)).unwrap(),
-                ConnectPlan {
-                    proxied: true,
-                    resolve_locally: false
-                }
-            );
+    fn proxy_plan_never_bypasses_silently() {
+        assert!(!connect_plan("mcp.example.com", None).unwrap());
+        for p in [
+            "socks5h://127.0.0.1:9050",
+            "socks5://127.0.0.1:1080",
+            "http://10.0.0.2:3128",
+        ] {
+            assert!(connect_plan("mcp.example.com", Some(p)).unwrap(), "{p}");
         }
-        // socks5:// expects the client to resolve.
-        assert!(
-            connect_plan("mcp.example.com", Some("socks5://127.0.0.1:1080"))
-                .unwrap()
-                .resolve_locally
-        );
         // Loopback stays direct under a proxy.
-        assert!(
-            !connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050"))
-                .unwrap()
-                .proxied
-        );
-        assert!(
-            !connect_plan("localhost", Some("socks5h://127.0.0.1:9050"))
-                .unwrap()
-                .proxied
-        );
+        assert!(!connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050")).unwrap());
+        assert!(!connect_plan("localhost", Some("socks5h://127.0.0.1:9050")).unwrap());
         // A LAN server under the proxy is refused with a clear message.
         let err = connect_plan("192.168.1.20", Some("socks5h://127.0.0.1:9050"))
             .unwrap_err()
@@ -3017,6 +2923,54 @@ done
             AddrScope::PublicOnly
         );
         assert_eq!(server_reach("not a url").await.scope, AddrScope::PublicOnly);
+    }
+
+    #[tokio::test]
+    async fn a_socks5_client_connects_only_to_the_checked_addresses() {
+        let (socks, asked) = crate::net::test_support::fake_socks().await;
+        let local_dns = socks.replacen("socks5h://", "socks5://", 1);
+        crate::net::set_proxy(Some(local_dns.clone()));
+        let _proxy = TestProxy::set(Some(&local_dns));
+        let pin = |ip: &str| HostPin {
+            host: "mcp.invalid".into(),
+            addrs: vec![sa(ip)],
+        };
+        let url = "http://mcp.invalid/mcp";
+        let client =
+            build_client_pinned(url, AddrScope::AllowLocal, Some(&pin("93.184.216.34:80")))
+                .await
+                .unwrap();
+        // The name does not exist: only the checked address can reach the proxy.
+        let _ = client.post(url).send().await;
+        let _ = client.post(url).send().await;
+        // A blocked address, or one on the proxy's own network, is refused.
+        for bad in ["169.254.169.254:80", "10.0.0.5:80", "127.0.0.1:80"] {
+            let r = build_client_pinned(url, AddrScope::AllowLocal, Some(&pin(bad))).await;
+            assert!(r.is_err(), "{bad}");
+        }
+        crate::net::set_proxy(None);
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["93.184.216.34", "93.184.216.34"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_resolves_names_is_given_the_name() {
+        let (socks, asked) = crate::net::test_support::fake_socks().await;
+        crate::net::set_proxy(Some(socks.clone()));
+        let _proxy = TestProxy::set(Some(&socks));
+        let pin = HostPin {
+            host: "mcp.invalid".into(),
+            addrs: vec![sa("93.184.216.34:80")],
+        };
+        let url = "http://mcp.invalid/mcp";
+        let client = build_client_pinned(url, AddrScope::AllowLocal, Some(&pin))
+            .await
+            .unwrap();
+        let _ = client.post(url).send().await;
+        crate::net::set_proxy(None);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["mcp.invalid"]);
     }
 
     #[tokio::test]
