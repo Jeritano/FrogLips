@@ -224,6 +224,7 @@ import type {
   HttpResp,
   McpServerInfo,
   McpToolDescriptor,
+  McpToolReview,
   McpRegistryEntry,
   McpTokenStatus,
   Memory,
@@ -1385,6 +1386,13 @@ export const api = {
   mcpListServers: () => invoke<McpServerInfo[]>("mcp_list_servers"),
   mcpListTools: (name: string) =>
     invoke<McpToolDescriptor[]>("mcp_list_tools", { name }),
+  // A server's full current tool list (descriptions + schemas) and whether it
+  // is the list the user accepted.
+  mcpReviewTools: (name: string) =>
+    invoke<McpToolReview>("mcp_review_tools", { name }),
+  // Accept the reviewed list; `hash` must still match the server's list.
+  mcpAcceptTools: (name: string, hash: string) =>
+    invoke<void>("mcp_accept_tools", { name, hash }),
   mcpCallTool: async (
     server: string,
     tool: string,

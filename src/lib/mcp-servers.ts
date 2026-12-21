@@ -8,7 +8,11 @@ import { logDiag } from "./diagnostics";
 
 /* ── MCP server config: settings.json is the source of truth ───────────────
  *
- * `settings.json` (the Rust `Settings`) is authoritative. `localStorage` only
+ * `settings.json` (the Rust `Settings`) is authoritative. Saved env values
+ * are kept in the Keychain: settings_get returns each one as "__keychain__",
+ * and that marker is sent back unchanged on save and on start, where Rust
+ * fills in the value for the same command and arguments only.
+ * `localStorage` only
  * holds a pre-paint index — name, transport and enabled, never a command,
  * args, env values or URL — so the Installed list isn't empty for the one
  * frame before `settings_get` resolves. Entries read from that index are
@@ -199,7 +203,11 @@ export async function persistConfigs(
   removeLegacy();
 }
 
-/** Start (or restart) a configured server with its saved settings. */
+/**
+ * Start (or restart) a configured server with its saved settings. Env values
+ * stay as the Keychain marker; the first start of a launch asks in a native
+ * dialog, which is what lets the app start it again at the next launch.
+ */
 export async function startMcpConfig(
   cfg: McpServerConfig,
 ): Promise<McpToolDescriptor[]> {

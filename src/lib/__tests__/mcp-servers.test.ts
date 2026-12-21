@@ -300,6 +300,25 @@ describe("shared server actions", () => {
     expect(api.mcpStartServer).toHaveBeenCalledWith("l", "node", ["s.js"], { A: "1" });
   });
 
+  it("saved env values travel as the Keychain marker on start and save", async () => {
+    const saved: McpServerConfig = {
+      name: "gh",
+      command: "npx",
+      args: ["-y", "server-github"],
+      env: { GITHUB_TOKEN: "__keychain__" },
+    };
+    await startMcpConfig(saved);
+    expect(api.mcpStartServer).toHaveBeenCalledWith(
+      "gh",
+      "npx",
+      ["-y", "server-github"],
+      { GITHUB_TOKEN: "__keychain__" },
+    );
+    const update = ok();
+    await persistConfigs([saved], update);
+    expect(update).toHaveBeenCalledWith({ mcp_servers: [saved] });
+  });
+
   it("startMcpConfig refuses a placeholder", async () => {
     await expect(
       startMcpConfig({ name: "p", command: "", placeholder: true }),

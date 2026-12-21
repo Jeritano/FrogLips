@@ -594,6 +594,9 @@ export interface McpServerConfig {
   name: string;
   command: string;
   args?: string[];
+  /** Variables. A saved value comes back as "__keychain__": the value itself
+   *  stays in the Keychain and Rust fills it in when this same command and
+   *  arguments start. A new value is sent in plaintext once, then stored. */
   env?: Record<string, string>;
   enabled?: boolean;
   /** Remote (streamable-HTTP) endpoint. When set, this is a remote server and
@@ -622,6 +625,21 @@ export interface McpServerInfo {
   last_error?: string | null;
   /** "stdio" or "remote". */
   transport?: string;
+  /** The tool list against the one you accepted: "new" on the first connect
+   *  (shown for review), "changed" when it differs (its tools are off until
+   *  you review and accept the new list). */
+  tools_state?: McpToolsState;
+  /** Hash of the current tool list (what accepting it accepts). */
+  tools_hash?: string;
+}
+
+export type McpToolsState = "accepted" | "new" | "changed";
+
+/** A running server's current tool list in full, for review. */
+export interface McpToolReview {
+  state: McpToolsState;
+  hash: string;
+  tools: McpToolDescriptor[];
 }
 
 /** A normalized MCP registry listing (official registry or PulseMCP). */

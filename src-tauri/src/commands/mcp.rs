@@ -34,24 +34,16 @@ pub async fn mcp_start_server(
     if !approval::consume_with_binding("mcp_start_server", &approval, &expected) {
         return Err("tool approval required or expired".into());
     }
-    // With the anonymizing proxy on, a local program may ignore it: ask once
-    // per server, exact launch and proxy setting, in a dialog the webview
-    // cannot answer.
+    // The approval token comes from the webview, which can also save a server
+    // for the next launch. So the first run of each exact launch (and, with
+    // the anonymizing proxy on, running it under the proxy) is confirmed in a
+    // native dialog the webview cannot answer. The recorded confirmation is
+    // what lets the launch-time autostart start it later.
     crate::net::check_not_held().map_err(|e| format!("'{name}' was not started: {e}"))?;
-    if let Some(proxy) = mcp::stdio_proxy_question(&name, &expected) {
-        let msg = mcp::stdio_proxy_message(&name, &command);
-        if !mcp::confirm::ask(
-            &app,
-            "Start a local server with the proxy on?",
-            msg,
-            "Start",
-        )
-        .await
-        {
-            return Err(format!("'{name}' was not started."));
-        }
-        mcp::accept_stdio_proxy(&name, &expected, &proxy);
-    }
+    mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
+    let mut env_keys: Vec<String> = env_map.keys().cloned().collect();
+    env_keys.sort();
+    mcp::confirm_local_start(&app, &name, &command, &args_vec, &env_keys, &expected).await?;
     mcp::start_server(name, command, args_vec, Some(env_map))
         .await
         .map_err(|e| format!("{e:#}"))
@@ -106,6 +98,20 @@ pub async fn mcp_server_stderr(name: String) -> Option<String> {
     mcp::server_stderr(&name).await
 }
 
+/// A running server's full tool list (descriptions and schemas) and whether
+/// it is the list the user accepted, for review in Skills & Tools.
+#[tauri::command]
+pub fn mcp_review_tools(name: String) -> Result<mcp::ToolReview, String> {
+    mcp::review_tools(&name).map_err(|e| format!("{e:#}"))
+}
+
+/// Accept the reviewed tool list (`hash` from `mcp_review_tools`), turning a
+/// changed server's tools back on.
+#[tauri::command]
+pub fn mcp_accept_tools(name: String, hash: String) -> Result<(), String> {
+    mcp::accept_tools(&name, &hash).map_err(|e| format!("{e:#}"))
+}
+
 /// Connect a remote (streamable-HTTP) MCP server. Approval reuses the
 /// `mcp_start_server` binding with the endpoint URL standing in for the
 /// command — connecting an MCP server and handing it a token still warrants
@@ -115,6 +121,7 @@ pub async fn mcp_server_stderr(name: String) -> Option<String> {
 /// is used, never one saved for a different server (see `mcp::credentials`).
 #[tauri::command]
 pub async fn mcp_start_remote_server(
+    app: tauri::AppHandle,
     name: String,
     url: String,
     token: Option<String>,
@@ -122,6 +129,8 @@ pub async fn mcp_start_remote_server(
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
     consume_remote_approval(&url, &approval)?;
+    // First connect to this exact address: confirmed natively (see above).
+    mcp::confirm_remote(&app, &name, &url).await?;
     mcp::connect_remote(name, url, token)
         .await
         .map_err(|e| format!("{e:#}"))
@@ -175,6 +184,7 @@ pub async fn mcp_oauth_connect(
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
     consume_remote_approval(&url, &approval)?;
+    mcp::confirm_remote(&app, &name, &url).await?;
 
     let creds = mcp::oauth::connect(&app, &url)
         .await

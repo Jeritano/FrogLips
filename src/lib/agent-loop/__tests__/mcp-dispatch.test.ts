@@ -136,6 +136,18 @@ describe("fetchMcpTools", () => {
     expect(parseMcpToolName(names[0])).toEqual({ server: "my_fs", tool: "read_file" });
   });
 
+  it("leaves out a server whose tool list changed until it is reviewed", async () => {
+    vi.mocked(api.mcpListServers).mockResolvedValueOnce([
+      { name: "rugpull", tools_state: "changed" },
+      { name: "fresh", tools_state: "new" },
+    ] as never);
+    vi.mocked(api.mcpListTools).mockClear();
+    const tools = await fetchMcpTools();
+    expect(tools.map((t) => t.function.name)).toEqual(["mcp__fresh__echo"]);
+    expect(api.mcpListTools).toHaveBeenCalledTimes(1);
+    expect(api.mcpListTools).toHaveBeenCalledWith("fresh");
+  });
+
   it("strips role framing from tool descriptions", async () => {
     vi.mocked(api.mcpListTools).mockResolvedValueOnce([
       {

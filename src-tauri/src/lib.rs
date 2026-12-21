@@ -234,28 +234,25 @@ pub fn run() {
                             return;
                         };
                         let name = cfg.name.clone();
-                        // Remote (streamable-HTTP) server: only a credential
-                        // saved for this URL's origin is attached (never one
-                        // from settings.json or for another server).
+                        // Only a launch the user confirmed in the native
+                        // dialog starts by itself; settings.json alone (which
+                        // the webview can write) is not enough.
+                        if !mcp::autostart_confirmed(&cfg) {
+                            let note = mcp::autostart_skipped_note(&name);
+                            diagnostics::warn_with(
+                                "mcp",
+                                &note,
+                                serde_json::json!({ "server": name, "reason": "not confirmed" }),
+                            );
+                            health::set("mcp", health::HealthState::Degraded, &note);
+                            return;
+                        }
+                        // Remote: only a credential saved for this URL's origin
+                        // is attached. Local: saved variable values come from
+                        // the Keychain for this same launch.
                         let start_res =
-                            if let Some(url) = cfg.url.clone().filter(|u| !u.trim().is_empty()) {
-                                tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    mcp::connect_remote(cfg.name, url, None),
-                                )
-                                .await
-                            } else {
-                                let env_opt = if cfg.env.is_empty() {
-                                    None
-                                } else {
-                                    Some(cfg.env)
-                                };
-                                tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    mcp::start_server(cfg.name, cfg.command, cfg.args, env_opt),
-                                )
-                                .await
-                            };
+                            tokio::time::timeout(Duration::from_secs(15), mcp::autostart(cfg))
+                                .await;
                         match start_res {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
@@ -849,6 +846,8 @@ pub fn run() {
             commands::mcp::mcp_call_tool,
             commands::mcp::mcp_server_stderr,
             commands::mcp::mcp_start_remote_server,
+            commands::mcp::mcp_review_tools,
+            commands::mcp::mcp_accept_tools,
             commands::mcp::mcp_oauth_connect,
             commands::mcp::mcp_remote_token_status,
             commands::mcp::mcp_remove_server,

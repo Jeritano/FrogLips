@@ -242,7 +242,7 @@ export function mcpToolName(server: string, tool: string): string {
  * Errors are swallowed per-server so one broken server can't kill the loop.
  */
 export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
-  let servers: { name: string }[] = [];
+  let servers: { name: string; tools_state?: string }[] = [];
   try {
     servers = await api.mcpListServers();
   } catch {
@@ -267,6 +267,17 @@ export async function fetchMcpTools(): Promise<OpenAIToolDef[]> {
         message:
           `Skipping MCP server '${s.name}': server names may use letters, digits, '-' ` +
           `and single '_' between them (never '__', which separates the tool name).`,
+      });
+      continue;
+    }
+    // A server whose tool list changed since the user accepted it is left
+    // out, like a switched-off server, until the new list is reviewed in
+    // Skills & Tools (Rust also refuses to list or call its tools).
+    if (s.tools_state === "changed") {
+      logDiag({
+        level: "warn",
+        source: "mcp-tools",
+        message: `Skipping MCP server '${s.name}': its tool list changed and has not been reviewed`,
       });
       continue;
     }

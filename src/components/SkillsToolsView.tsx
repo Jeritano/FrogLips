@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -33,11 +34,13 @@ import {
 import { TOOL_REGISTRY, type ToolCategory } from "../lib/agent-loop/tool-registry";
 import { EmptyState } from "./EmptyState";
 import { McpView } from "./McpView";
+import { McpToolReviewPanel } from "./McpToolReview";
 import type {
   ClaudeSkillRow,
   ClaudeSkillSummary,
   McpServerConfig,
   McpServerInfo,
+  McpToolReview,
 } from "../types";
 import "../styles/skills-tools.css";
 
@@ -764,6 +767,47 @@ function ToolsetsTab({
     [refreshServers, onError],
   );
 
+  // Tool-list review: the full descriptions and schemas of one server.
+  const [review, setReview] = useState<{
+    name: string;
+    data: McpToolReview;
+  } | null>(null);
+
+  const openReview = useCallback(
+    async (name: string) => {
+      if (review?.name === name) {
+        setReview(null);
+        return;
+      }
+      try {
+        setReview({ name, data: await api.mcpReviewTools(name) });
+      } catch (e) {
+        onError(`Couldn't read the tools of '${name}': ${errorText(e)}`);
+      }
+    },
+    [review, onError],
+  );
+
+  const acceptReview = useCallback(async () => {
+    if (!review) return;
+    setBusy(review.name);
+    try {
+      await api.mcpAcceptTools(review.name, review.data.hash);
+      announce(`Accepted the tool list of MCP server ${review.name}`);
+      setReview(null);
+      await refreshServers();
+    } catch (e) {
+      onError(`Couldn't accept the tools of '${review.name}': ${errorText(e)}`);
+      // The list may have changed again: show what the server has now.
+      api
+        .mcpReviewTools(review.name)
+        .then((data) => setReview({ name: review.name, data }))
+        .catch(() => setReview(null));
+    } finally {
+      setBusy(null);
+    }
+  }, [review, refreshServers, onError]);
+
   const stopServer = useCallback(
     async (name: string) => {
       setBusy(name);
@@ -913,62 +957,102 @@ function ToolsetsTab({
                 const status = info?.status ?? "stopped";
                 const running = status === "running";
                 const on = mcpEnabled(cfg);
+                const toolsChanged =
+                  running && info?.tools_state === "changed";
+                const toolsNew = running && info?.tools_state === "new";
                 return (
-                  <div
-                    className="st-row"
-                    key={cfg.name}
-                    data-testid={`st-mcp-row-${cfg.name}`}
-                  >
-                    <div className="st-row-main">
-                      <div className="st-row-title">
-                        <span className="st-row-name">{cfg.name}</span>
-                        <span
-                          className={`st-badge st-badge-status${
-                            running ? " running" : ""
-                          }`}
-                        >
-                          {status}
-                        </span>
-                        {running && info && (
-                          <span className="st-badge st-badge-status">
-                            {info.tool_count} tools
+                  <Fragment key={cfg.name}>
+                    <div
+                      className="st-row"
+                      data-testid={`st-mcp-row-${cfg.name}`}
+                    >
+                      <div className="st-row-main">
+                        <div className="st-row-title">
+                          <span className="st-row-name">{cfg.name}</span>
+                          <span
+                            className={`st-badge st-badge-status${
+                              running ? " running" : ""
+                            }`}
+                          >
+                            {status}
                           </span>
+                          {running && info && (
+                            <span className="st-badge st-badge-status">
+                              {info.tool_count} tools
+                            </span>
+                          )}
+                          {toolsChanged && (
+                            <span
+                              className="st-badge st-badge-status danger"
+                              data-testid={`st-mcp-changed-${cfg.name}`}
+                            >
+                              tool list changed
+                            </span>
+                          )}
+                          {toolsNew && (
+                            <span className="st-badge st-badge-status">
+                              new — review tools
+                            </span>
+                          )}
+                        </div>
+                        <div className="st-row-desc">
+                          {cfg.url ??
+                            `${cfg.command} ${(cfg.args ?? []).join(" ")}`.trim()}
+                          {info?.last_error ? ` — ${info.last_error}` : ""}
+                          {toolsChanged
+                            ? " — its tools are off until you review the new list"
+                            : ""}
+                        </div>
+                      </div>
+                      <div className="st-row-actions">
+                        {running && (
+                          <button
+                            type="button"
+                            className="st-browse-btn"
+                            onClick={() => void openReview(cfg.name)}
+                            aria-expanded={review?.name === cfg.name}
+                            data-testid={`st-mcp-review-btn-${cfg.name}`}
+                          >
+                            {toolsChanged || toolsNew ? "Review tools" : "Tools"}
+                          </button>
                         )}
-                      </div>
-                      <div className="st-row-desc">
-                        {cfg.url ??
-                          `${cfg.command} ${(cfg.args ?? []).join(" ")}`.trim()}
-                        {info?.last_error ? ` — ${info.last_error}` : ""}
+                        {running ? (
+                          <button
+                            type="button"
+                            className="st-browse-btn"
+                            onClick={() => void stopServer(cfg.name)}
+                            disabled={busy === cfg.name}
+                          >
+                            Stop
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="st-browse-btn"
+                            onClick={() => void startServer(cfg)}
+                            disabled={busy === cfg.name}
+                          >
+                            {busy === cfg.name ? "Starting…" : "Start"}
+                          </button>
+                        )}
+                        <Switch
+                          on={on}
+                          onToggle={() => toggleMcpEnabled(cfg)}
+                          label={`${on ? "Disable" : "Enable"} MCP server ${cfg.name}`}
+                          testid={`st-mcp-toggle-${cfg.name}`}
+                        />
                       </div>
                     </div>
-                    <div className="st-row-actions">
-                      {running ? (
-                        <button
-                          type="button"
-                          className="st-browse-btn"
-                          onClick={() => void stopServer(cfg.name)}
-                          disabled={busy === cfg.name}
-                        >
-                          Stop
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="st-browse-btn"
-                          onClick={() => void startServer(cfg)}
-                          disabled={busy === cfg.name}
-                        >
-                          {busy === cfg.name ? "Starting…" : "Start"}
-                        </button>
-                      )}
-                      <Switch
-                        on={on}
-                        onToggle={() => toggleMcpEnabled(cfg)}
-                        label={`${on ? "Disable" : "Enable"} MCP server ${cfg.name}`}
-                        testid={`st-mcp-toggle-${cfg.name}`}
+                    {review?.name === cfg.name && running && (
+                      <McpToolReviewPanel
+                        name={cfg.name}
+                        review={review.data}
+                        busy={busy === cfg.name}
+                        onAccept={() => void acceptReview()}
+                        onClose={() => setReview(null)}
                       />
-                    </div>
-                  </div>
+                    )}
+                  </Fragment>
                 );
               })
             )}

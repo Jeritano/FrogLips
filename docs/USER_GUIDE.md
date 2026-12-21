@@ -494,8 +494,11 @@ On **Installed**, click **+ Add manually** and choose a type:
 - **Local (stdio)** — a **name**, a **command** (e.g. `npx`), space-separated
   **args** (e.g. `-y @modelcontextprotocol/server-filesystem ~/dir`), and an
   optional **env JSON** field. Local servers run with your full user
-  privileges — only add commands you trust. The command, args and env are
-  saved in Froglips's settings file, not in the app's web storage.
+  privileges — only add commands you trust. The command and args are saved in
+  Froglips's settings file; the env values are stored in the **macOS
+  Keychain** (the settings file only notes that a value is set). Saved values
+  are given only to the same command and arguments: if those change, the
+  values are dropped and you enter them again.
 - **Remote (URL)** — a **name** and a streamable-HTTP endpoint URL
   (`https://…/mcp`). An optional **bearer token** is stored in the **macOS
   Keychain** (with a `0600`-file fallback), never in plaintext settings. A
@@ -511,13 +514,22 @@ On **Installed**, click **+ Add manually** and choose a type:
   to an address on your own machine or local network. A pasted token is used
   as given: an earlier browser sign-in is never quietly used in its place.
 
+The first time a server starts or connects, Froglips asks in a separate
+window whether to allow it, showing the program, its arguments and variable
+names (or the server's address). **Cancel** is the default. Only a server you
+allowed this way is started automatically when Froglips opens; one you have
+not allowed yet (for example a server saved by an older version) is skipped
+with a note in Health until you start it once from Skills & Tools. You are
+asked again if its program, arguments, variable names or address change.
+
 Server names use letters, digits, `-` and single `_` between them; other
 characters are replaced with `-`. With the anonymizing proxy on (Privacy
 settings), remote servers and sign-in go through the proxy; a server on your
 local network can't be reached that way, so Froglips says so instead of
 connecting directly. A local (stdio) server is a separate program: Froglips
 gives it the proxy settings, but it could ignore them. So with the proxy on,
-starting a local server first asks you to confirm (**Cancel** is the default;
+starting a local server first asks you to confirm (in the same window when it
+is the server's first start; **Cancel** is the default;
 it asks again if the server's command, arguments or variable names change, or
 after the server is removed), local servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
@@ -533,6 +545,13 @@ tool count + tool chips, and **Remove** it (two-click confirm). Removing a
 server — from the Tools hub or from Agent settings — stops it and deletes every
 token or sign-in stored for it. A failed start shows its error inline, and if
 a change can't be saved Froglips says so and leaves the list as it was.
+
+In **Skills & Tools**, **Tools** (or **Review tools**) on a running server
+shows each of its tools with its full description and argument schema, as the
+agent receives them. Froglips remembers the list from the first connection.
+If the server later describes its tools differently, its row shows **tool
+list changed** and its tools are off — not offered to the agent and refused if
+called — until you review the new list and click **Accept and turn on**.
 
 Turning a server **off** (the switch on its row) also stops it, so its tools
 disappear right away; turning it back on lets it start at the next launch or

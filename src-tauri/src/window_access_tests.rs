@@ -44,6 +44,7 @@ const MAIN_ONLY: &[&str] = &[
     "mcp_stop_server",
     "mcp_start_remote_server",
     "mcp_remove_server",
+    "mcp_accept_tools",
     "openrouter_set_key",
     "agent_audit_purge",
     "delete_mlx_model",
