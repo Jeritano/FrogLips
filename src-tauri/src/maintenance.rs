@@ -585,6 +585,9 @@ pub struct RefreshReport {
     pub checked: usize,
     /// Chunks re-created across all refreshed corpora.
     pub chunks: usize,
+    /// Corpora left alone because their folder is no longer the one recorded
+    /// or is outside the workspace now.
+    pub skipped: usize,
 }
 
 /// Re-ingest every corpus whose source folder has drifted since its last
@@ -619,6 +622,21 @@ pub fn refresh_stale_corpora() -> RefreshReport {
         if !c.filter_known {
             continue;
         }
+        // A folder that is gone has nothing to refresh; one that is now a link,
+        // or outside the workspace, is never read without the user.
+        let root = std::path::Path::new(&c.root_path);
+        if std::fs::symlink_metadata(root).is_err() {
+            continue;
+        }
+        if let Err(e) = crate::rag::checked_root(root, crate::rag::RootRule::Stored) {
+            report.skipped += 1;
+            crate::diagnostics::warn_with(
+                "maintenance",
+                "stale-refresh: corpus folder failed its checks — corpus skipped",
+                serde_json::json!({ "corpus": c.name, "error": e.to_string() }),
+            );
+            continue;
+        }
         let stale = match crate::rag::corpus_stale(&c.name) {
             Ok(s) => s,
             Err(e) => {
@@ -633,7 +651,7 @@ pub fn refresh_stale_corpora() -> RefreshReport {
         if !stale {
             continue;
         }
-        match crate::rag::ingest_folder(crate::rag::IngestOpts {
+        match crate::rag::refresh_corpus(crate::rag::IngestOpts {
             name: c.name.clone(),
             root: c.root_path.clone(),
             glob: c.glob.clone(),
@@ -1436,13 +1454,117 @@ mod tests {
     /// W2-RAG (2026-06-15): the stale-corpus sweep re-ingests a corpus whose
     /// source folder drifted, and leaves a fresh one untouched. Uses a unique
     /// corpus name + temp dir so it coexists with the shared dev DB.
+    /// A workspace folder for the duration of a test; cleared on drop.
+    struct TestWorkspace {
+        _lock: parking_lot::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+    }
+
+    impl TestWorkspace {
+        fn new() -> Self {
+            let lock = crate::agent::workspace::WS_TEST_LOCK.lock();
+            let dir = tempfile::tempdir().unwrap();
+            let canon = std::fs::canonicalize(dir.path()).unwrap();
+            crate::agent::workspace::set_root_for_tests(Some(canon.to_string_lossy().into_owned()))
+                .unwrap();
+            Self { _lock: lock, dir }
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            std::fs::canonicalize(self.dir.path()).unwrap()
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            crate::agent::workspace::reset_for_tests();
+        }
+    }
+
+    #[test]
+    fn refresh_skips_a_corpus_whose_folder_became_a_link_or_left_the_workspace() {
+        let _guard = maint_test_lock();
+        let ws = TestWorkspace::new();
+        let tag = format!("{}_link", std::process::id());
+        let name = format!("__test_refresh_{tag}");
+        let dir = ws.path().join("docs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.txt"), "linkcheck original body text").unwrap();
+        crate::rag::ingest_folder(crate::rag::IngestOpts {
+            name: name.clone(),
+            root: dir.to_string_lossy().into_owned(),
+            glob: None,
+        })
+        .expect("seed ingest");
+        let recorded = |n: &str| {
+            crate::rag::list_corpora()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.name == n)
+                .unwrap()
+                .root_path
+        };
+        let root_before = recorded(&name);
+
+        // The folder is replaced by a link to another folder full of new files.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(
+            elsewhere.path().join("note.txt"),
+            "linkedsecretword should never be indexed",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+
+        let report = refresh_stale_corpora();
+        assert!(report.skipped >= 1, "{report:?}");
+        assert_eq!(
+            recorded(&name),
+            root_before,
+            "recorded folder must not move"
+        );
+        let hits = crate::rag::search(&name, "linkedsecretword", 5).unwrap();
+        assert!(
+            !hits.iter().any(|h| h.snippet.contains("linkedsecretword")),
+            "linked folder must not be indexed: {hits:?}"
+        );
+        assert!(crate::rag::refresh_corpus(crate::rag::IngestOpts {
+            name: name.clone(),
+            root: root_before.clone(),
+            glob: None,
+        })
+        .is_err());
+
+        // A real folder again, but the workspace is now somewhere else.
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.txt"), "linkcheck a longer changed body text").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(
+            std::fs::canonicalize(other.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ))
+        .unwrap();
+        let report = refresh_stale_corpora();
+        assert!(report.skipped >= 1, "{report:?}");
+        let hits = crate::rag::search(&name, "longer", 5).unwrap();
+        assert!(
+            !hits.iter().any(|h| h.snippet.contains("longer")),
+            "{hits:?}"
+        );
+
+        let _ = crate::rag::delete_corpus(&name);
+    }
+
     #[test]
     fn refresh_stale_corpora_reingests_drifted_corpus() {
         let _guard = maint_test_lock();
+        let ws = TestWorkspace::new();
         let tag = format!("{}_refr", std::process::id());
         let name = format!("__test_refresh_{tag}");
-        let dir = std::env::temp_dir().join(format!("maint_refresh_{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = ws.path().join(format!("maint_refresh_{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("doc.txt");
         std::fs::write(&file, "refreshcheck refreshcheck original body text").unwrap();
@@ -1481,6 +1603,5 @@ mod tests {
 
         // Cleanup.
         let _ = crate::rag::delete_corpus(&name);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -172,8 +172,8 @@ pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), S
             .map(|c| c.root_path)
             .ok_or_else(|| anyhow::anyhow!("corpus '{corpus_name}' not found"))?;
 
-        let root_canon = std::fs::canonicalize(&root_path)
-            .map_err(|e| anyhow::anyhow!("corpus root '{root_path}' not accessible: {e}"))?;
+        // The folder that was indexed, not whatever a link there leads to now.
+        let root_canon = crate::rag::stored_root_unchanged(std::path::Path::new(&root_path))?;
 
         // Join the RAG-stored relative path, then canonicalize the result so
         // any `..` segment or intermediate symlink is collapsed before the
