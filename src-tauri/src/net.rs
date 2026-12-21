@@ -74,6 +74,9 @@ pub const NOT_PROXIED: &[&str] = &[
      app (Ollama Cloud chats through it ask first, or are refused when nobody can answer)",
     "apps an AppleScript from the agent tells to open a page or connect, such as a browser \
      (every AppleScript call asks first)",
+    "voice dictation on a Mac that cannot recognise speech by itself, which sends the audio \
+     to Apple's speech service (it asks first while a proxy is set, and does not start while \
+     outbound is held)",
 ];
 
 /// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell

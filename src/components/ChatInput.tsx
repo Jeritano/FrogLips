@@ -545,6 +545,9 @@ function ChatInputImpl({
       return "Speech Recognition permission denied. Grant access in System Settings → Privacy & Security → Speech Recognition.";
     if (msg.startsWith("speech-unavailable"))
       return "Speech recognition unavailable — enable Dictation in System Settings → Keyboard.";
+    // Recognition off this Mac would go to Apple past the proxy.
+    if (msg.startsWith("speech-held") || msg.startsWith("speech-declined"))
+      return msg.replace(/^speech-[a-z]+:\s*/, "Dictation: ");
     return `Voice error: ${msg}`;
   }
 

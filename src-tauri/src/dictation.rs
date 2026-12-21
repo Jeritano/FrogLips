@@ -17,7 +17,10 @@
 //! Recognition is on-device when the recognizer supports it (Apple Silicon
 //! with downloaded dictation assets) — audio never leaves the machine, which
 //! matches the local-first posture of the app. Otherwise Apple's speech
-//! service is used, same as system dictation.
+//! service is used, same as system dictation. That traffic is made by the
+//! system, not this app, so the app's proxy cannot carry it: while a proxy is
+//! set the user is asked first (once per session and proxy), and while
+//! outbound is held it is refused ([`server_recognition`]).
 
 #![cfg(target_os = "macos")]
 
@@ -115,10 +118,104 @@ fn ensure_speech_access() -> Result<(), String> {
     }
 }
 
+/// Whether dictation may use Apple's speech service, which gets the audio
+/// over the user's own connection whatever proxy the app uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerRecognition {
+    /// No proxy is set, or the user agreed for this one.
+    Allowed,
+    /// A proxy is set: ask the user first. Holds that proxy.
+    Ask(String),
+    /// Outbound is held: never, whatever was agreed. Holds the message.
+    Refused(String),
+}
+
+/// Prefix of the error when the user did not agree to Apple's speech service.
+pub const DECLINED: &str = "speech-declined";
+/// Prefix of the error while outbound connections are held.
+pub const HELD: &str = "speech-held";
+
+/// The rule for Apple's speech service: `held` is why outbound is held, if it
+/// is, `proxy` the proxy in effect, and `agreed` the proxy the user already
+/// agreed to bypass this session.
+pub fn server_recognition(
+    held: Option<String>,
+    proxy: Option<String>,
+    agreed: Option<&str>,
+) -> ServerRecognition {
+    if let Some(reason) = held {
+        return ServerRecognition::Refused(format!(
+            "{HELD}: this Mac cannot recognise speech by itself, so dictation would send \
+             the audio to Apple directly, and outbound connections are held: {reason}"
+        ));
+    }
+    match proxy {
+        None => ServerRecognition::Allowed,
+        Some(p) if agreed == Some(p.as_str()) => ServerRecognition::Allowed,
+        Some(p) => ServerRecognition::Ask(p),
+    }
+}
+
+/// The proxy for which the user agreed to Apple's speech service this session.
+static AGREED: Mutex<Option<String>> = Mutex::new(None);
+
+/// True when this Mac can recognise speech without Apple's speech service.
+fn on_device_available() -> bool {
+    unsafe { SFSpeechRecognizer::new().supportsOnDeviceRecognition() }
+}
+
+/// Start dictation, asking first when it would send the audio to Apple's
+/// speech service past the proxy. Refused while outbound is held.
+pub async fn start_checked(app: AppHandle) -> Result<(), String> {
+    let on_device = tauri::async_runtime::spawn_blocking(on_device_available)
+        .await
+        .map_err(|e| e.to_string())?;
+    let allow_server = !on_device && admit_server(&app).await?;
+    tauri::async_runtime::spawn_blocking(move || start(app, allow_server))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Apply [`server_recognition`]: Ok when Apple's speech service may be used.
+async fn admit_server(app: &AppHandle) -> Result<bool, String> {
+    let agreed = AGREED.lock().clone();
+    let rule = server_recognition(
+        crate::net::outbound_hold(),
+        crate::net::proxy_url(),
+        agreed.as_deref(),
+    );
+    match rule {
+        ServerRecognition::Allowed => Ok(true),
+        ServerRecognition::Refused(message) => Err(message),
+        ServerRecognition::Ask(proxy) => {
+            let message = "This Mac cannot recognise speech by itself, so dictation sends \
+                 your voice to Apple's speech service. That connection is made by macOS, \
+                 directly over your network, not through the proxy set in the Privacy \
+                 panel."
+                .to_string();
+            let yes = crate::mcp::confirm::ask(
+                app,
+                "Send dictation past the proxy?",
+                message,
+                "Dictate Anyway",
+            )
+            .await;
+            if !yes {
+                return Err(format!(
+                    "{DECLINED}: dictation was not started, because it would bypass the proxy"
+                ));
+            }
+            *AGREED.lock() = Some(proxy);
+            Ok(true)
+        }
+    }
+}
+
 /// Start a dictation session. Idempotent-ish: a second start while one is
 /// live tears the old one down first (the frontend toggle should prevent
-/// this, but a stale session must never wedge the mic).
-pub fn start(app: AppHandle) -> Result<(), String> {
+/// this, but a stale session must never wedge the mic). Without
+/// `allow_server`, only on-device recognition may run.
+fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
     stop_internal(false);
     ensure_mic_access()?;
     ensure_speech_access()?;
@@ -137,6 +234,11 @@ pub fn start(app: AppHandle) -> Result<(), String> {
         request.setShouldReportPartialResults(true);
         if recognizer.supportsOnDeviceRecognition() {
             request.setRequiresOnDeviceRecognition(true);
+        } else if !allow_server {
+            return Err(format!(
+                "{DECLINED}: on-device recognition is not available right now; start \
+                 dictation again"
+            ));
         }
 
         let engine = AVAudioEngine::new();
@@ -225,5 +327,48 @@ fn stop_internal(graceful: bool) {
         } else {
             s.task.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apples_speech_service_asks_past_a_proxy_and_never_runs_while_held() {
+        let tor = || Some("socks5h://127.0.0.1:9050".to_string());
+        assert_eq!(
+            server_recognition(None, None, None),
+            ServerRecognition::Allowed
+        );
+        assert_eq!(
+            server_recognition(None, tor(), None),
+            ServerRecognition::Ask(tor().unwrap())
+        );
+        assert_eq!(
+            server_recognition(None, tor(), tor().as_deref()),
+            ServerRecognition::Allowed
+        );
+        // Agreeing for one proxy does not cover another.
+        assert_eq!(
+            server_recognition(None, tor(), Some("http://10.0.0.5:3128")),
+            ServerRecognition::Ask(tor().unwrap())
+        );
+        let held = server_recognition(
+            Some("the settings file could not be read".into()),
+            tor(),
+            tor().as_deref(),
+        );
+        assert!(
+            matches!(&held, ServerRecognition::Refused(m) if m.starts_with(HELD)),
+            "{held:?}"
+        );
+    }
+
+    #[test]
+    fn dictation_is_listed_as_not_covered() {
+        assert!(crate::net::NOT_PROXIED
+            .iter()
+            .any(|e| e.contains("dictation")));
     }
 }

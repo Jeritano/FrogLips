@@ -701,7 +701,9 @@ Shift+Enter) to step through hits; Esc closes the bar.
 
 ## 13. Voice input
 
-Click the microphone icon next to the chat input. Uses Web Speech API. Speak, then click again to stop. Manual edits while listening are preserved — the transcript rebases around them. Recognized speech segments are joined with proper spacing.
+Click the microphone icon next to the chat input. Speech is recognised by macOS (the first use asks for microphone and speech recognition access). Speak, then click again to stop. Manual edits while listening are preserved — the transcript rebases around them. Recognized speech segments are joined with proper spacing.
+
+When this Mac can recognise speech by itself, the audio stays on the Mac. Otherwise it goes to Apple's speech service, as with system dictation. macOS makes that connection itself, so it does not go through the proxy set in the Privacy panel: while a proxy is set, Froglips asks before the first such dictation (once per session for each proxy), and while outbound connections are paused waiting for your proxy choice, dictation that needs Apple's service does not start.
 
 ## 14. File drag-drop
 
