@@ -285,10 +285,50 @@ describe("routine commands", () => {
     ]) {
       expect(routineCommand(c, WS)).toBeNull();
     }
+    for (const c of [
+      "git log -p --full-diff",
+      "git log -p --full-diff -- notes.md",
+      "git show --full-diff HEAD",
+      "git log --follow -p -- .",
+      "git show --tags",
+      "git show --all",
+      "git show --branches=x",
+      "git show --indexed-objects",
+      "git diff --indexed-objects",
+      "git log -L1,1:notes.md -L1,1:.env",
+      "git diff -- 'src/*.rs'",
+    ]) {
+      expect(routineCommand(c, WS)).toBeNull();
+    }
+    // Pattern characters in an option's value are not paths.
+    for (const c of [
+      "git log --grep='fix*'",
+      "git log --format='%h [%an]'",
+      "git diff --word-diff-regex='[a-z]+'",
+      "git log --all -p",
+    ]) {
+      expect(routineCommand(c, WS)?.program).toBe("git");
+    }
     // Line history of an ordinary file, and plain logs, stay routine.
     expect(routineCommand("git log -L1,5:src/a.rs", WS)?.key).toBe("git log");
     expect(routineCommand("git log -p -n 3 -- src", WS)?.key).toBe("git log");
     expect(routineCommand("git remote -v", WS)?.key).toBe("git remote");
+  });
+
+  it("searches that follow links while walking folders are not routine", () => {
+    for (const c of [
+      "grep -R API .",
+      "grep -rnS API .",
+      "grep -rO API .",
+      "grep --dereference-recursive API .",
+      "rg -L API",
+      "rg --follow API",
+    ]) {
+      expect(routineCommand(c, WS)).toBeNull();
+    }
+    expect(routineCommand("grep -rn API src", WS)?.key).toBe("grep");
+    expect(routineCommand("grep -rn --include='*.ts' API src", WS)?.key).toBe("grep");
+    expect(routineCommand("rg -n API src", WS)?.key).toBe("rg");
   });
 
   it("quoted and prefixed git spellings are not routine and not remembered", () => {

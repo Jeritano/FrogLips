@@ -225,6 +225,8 @@ Returns:
 }
 ```
 
+Plain reading commands print no file the read tools refuse. `git diff`, `git show` and `git log` get pathspecs that leave such files out; a git line that would show one anyway is refused (a file object by id, through a set of refs or the index, `HEAD:.env`, `blame` or `-L` of one, `--full-diff`, `--follow` with diffs, files or folders compared outside a repository). Two file objects are compared as typed. `rg`, recursive `grep` and `diff` skip credential files by name, with those rules after the command's own options so none of them can bring the files back, and `diff` compares links as links. A file handed to a program that prints or copies it (`cat`, `head`, `grep`, `cp`, …) through a link is judged by where the link leads, and refused when that is a protected file.
+
 If `op_id` is provided, the frontend can call `agent_cancel_shell(op_id)` to abort. `cancelActiveShell()` is wired into the chat abort button so a single user "stop" kills the in-flight shell too.
 
 **Cancel reaches every in-flight tool, not just shell.** The agent loop wraps each tool call in `abortableToolResult`, which races it against the run's `AbortSignal` — a user Stop returns control to the loop immediately instead of blocking on the tool's own timeout (`http_request`, `web_fetch`, `browser_*`). A tool that supports active backend cancellation can additionally terminate its op via `opts.signal` so the backend work actually stops rather than running to completion in the background. After an aborted tool the loop pairs an `aborted` tool result and ends, so the assistant `tool_calls` message is never left unpaired. Without a Stop, `executeTool` still bounds every call at `TOOL_CALL_CEILING_MS` (15 min, above every native tool limit; the clock starts after any outbound-request question the user is answering). A call whose reply never arrives then comes back as `{ok: false, kind: "timeout"}` and the run continues. A saved-skill replay (`workflow_invoke_skill`) is not bounded as a whole; each of its steps is.
@@ -599,7 +601,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   `PATH`, `HOME`, `XDG_CONFIG_HOME` or `GIT_*` variables. The user's own
   signing setup is kept. Options that enter submodules make a command
   non-routine, and so do `git describe --dirty`/`--broken`, which check each
-  submodule with its own config. `git_commit` runs under the same
+  submodule with its own config, `git log --full-diff`/`--follow`, `git show`
+  and `git diff` with options that add every ref or the index (`--all`,
+  `--tags`, `--indexed-objects`, …), pattern characters in a git path (not in
+  an option's value), and searches that follow links while walking folders
+  (`rg -L`, `grep -R`/`-S`/`-O`). `git_commit` runs under the same
   overrides. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, irreversible tools or

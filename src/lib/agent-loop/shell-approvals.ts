@@ -140,6 +140,25 @@ const GIT_OUTPUT = [
   ...GIT_SUBMODULES,
 ];
 
+/** Options that add every object a set of refs, the reflog or the index
+ *  names. `git show` prints a file object among them whole. */
+const GIT_ALL_OBJECTS = [
+  "--all",
+  "--branches",
+  "--tags",
+  "--remotes",
+  "--glob",
+  "--bisect",
+  "--alternate-refs",
+  "--indexed-objects",
+  "--reflog",
+  "--stdin",
+  "--default",
+];
+/** Log options that show changes outside the paths given: whole commits, or
+ *  a file under its earlier names. */
+const GIT_PAST_PATHSPECS = ["--full-diff", "--follow"];
+
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
   pwd: { only: [] },
@@ -151,9 +170,11 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   wc: { deny: ["--files0-from"] },
   stat: {},
   diff: {},
-  grep: {},
+  // Options that follow links while walking folders: a link's name says
+  // nothing about the file it leads to.
+  grep: { deny: ["-R", "-S", "-O", "--dereference-recursive"] },
   rg: {
-    deny: ["--pre", "--pre-glob", "--hostname-bin", "--search-zip", "-z"],
+    deny: ["--pre", "--pre-glob", "--hostname-bin", "--search-zip", "-z", "-L", "--follow"],
   },
   find: {
     singleDashNames: true,
@@ -173,9 +194,9 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   },
   // -v and -vv add the staged and unstaged changes in full.
   "git status": { deny: [...GIT_SUBMODULES, "-v", "--verbose"] },
-  "git log": { deny: GIT_OUTPUT },
-  "git diff": { deny: GIT_OUTPUT },
-  "git show": { deny: GIT_OUTPUT },
+  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS] },
+  "git diff": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS] },
+  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, "--full-diff"] },
   "git blame": { deny: ["--contents"] },
   "git ls-files": {},
   "git rev-parse": {},
@@ -279,12 +300,19 @@ function rawWords(command: string): string[] {
 }
 
 /**
- * A git argument git may read as a pattern rather than as a name: a glob or
- * escape (git matches pathspecs itself, quoted or not), or pathspec magic and
- * index paths (`:(icase)…`, `:!…`, `:.env`).
+ * A git path argument git may read as a pattern rather than as a name: a glob
+ * or escape (git matches pathspecs itself, quoted or not), or pathspec magic
+ * and index paths (`:(icase)…`, `:!…`, `:.env`).
  */
 function gitPattern(word: string): boolean {
   return /[*?[\]\\]/.test(word) || word.startsWith(":");
+}
+
+/** The words git may read as revisions or paths: every word that is not an
+ *  option, and every word after `--`. Option values are checked as paths. */
+function gitPathWords(rest: string[]): string[] {
+  const end = rest.indexOf("--");
+  return rest.filter((w, i) => (end >= 0 && i > end) || !w.startsWith("-"));
 }
 
 /**
@@ -327,7 +355,7 @@ export function routineCommand(
   const { key, rule, rest } = hit;
   if (program === "git") {
     if (!headSpelledPlainly(command, key)) return null;
-    if (rest.some(gitPattern)) return null;
+    if (gitPathWords(rest).some(gitPattern)) return null;
     // A fixed argument list is checked as typed: the native side matches
     // `git remote -v` by its spelling, quotes included.
     if (rule.only) {

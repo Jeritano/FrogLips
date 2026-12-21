@@ -1238,6 +1238,43 @@ fn refuses_reading(what: &str) -> String {
     ))
 }
 
+/// True when the file `word` names in `cwd` is one the read tools refuse,
+/// by its own name or by where a link leads.
+pub(super) fn names_refused_file(cwd: &Path, word: &str) -> bool {
+    let p = cwd.join(word);
+    super::fs::is_protected_read_path(&p)
+        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::is_protected_read_path(&real))
+}
+
+/// `show` and `diff` options that add every object a set of refs, the
+/// reflog or the index names; `show` prints a file object among them whole.
+fn adds_named_objects(opt: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--all",
+        "--bisect",
+        "--alternate-refs",
+        "--indexed-objects",
+        "--reflog",
+        "--stdin",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--default",
+    ];
+    const WITH_VALUE: &[&str] = &[
+        "--branches=",
+        "--tags=",
+        "--remotes=",
+        "--glob=",
+        "--default=",
+    ];
+    EXACT.contains(&opt) || WITH_VALUE.iter().any(|w| opt.starts_with(w))
+}
+
+/// Log options that make git show changes outside the pathspecs given:
+/// whole commits (`--full-diff`) or a file's earlier names (`--follow`).
+const PAST_THE_PATHSPECS: &[&str] = &["--full-diff", "--follow"];
+
 /// The type of the object `name` names (`blob`, `tree`, `commit`), tags
 /// peeled; None when it names none.
 async fn object_type(cwd: &Path, name: &str, overrides: &[(String, String)]) -> Option<String> {
@@ -1294,8 +1331,9 @@ fn revision_ends(word: &str) -> Vec<&str> {
 /// the flags of [`without_external_programs`] in place), the line to run so
 /// that it prints no file the read tools refuse: such files are left out of
 /// every diff by pathspec, and a command that would print one anyway (a file
-/// object by id, `HEAD:.env`, `blame .env`, `-L…:.env`, two such files
-/// compared outside a repository) is refused. Other lines are returned as
+/// object by id or through every ref, `HEAD:.env`, `blame .env`, `-L…:.env`,
+/// a diff past its pathspecs, files or folders compared outside a
+/// repository, a link to such a file) is refused. Other lines are returned as
 /// they are.
 pub(super) async fn guard_reading_output(
     line: String,
@@ -1349,46 +1387,73 @@ pub(super) async fn guard_reading_output(
             == 0;
 
     // Words that may name a file in the folder the command runs in.
-    let named_files = || {
-        args.iter()
-            .filter(|w| **w != "--")
-            .map(|w| match w.split_once('=') {
-                Some((o, v)) if o.starts_with('-') => v,
-                _ => w,
-            })
-            .filter(|w| !w.is_empty() && !w.starts_with('-'))
-            .any(|w| super::fs::is_protected_read_path(&cwd.join(w)))
-    };
-    let line_log = options.iter().position(|o| o.starts_with("-L"));
+    let named: Vec<&str> = args
+        .iter()
+        .filter(|w| **w != "--")
+        .map(|w| match w.split_once('=') {
+            Some((o, v)) if o.starts_with('-') => v,
+            _ => w,
+        })
+        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+        .collect();
+    let named_files = || named.iter().any(|w| names_refused_file(cwd, w));
     let no_index = sub == "diff" && (options.contains(&"--no-index") || !in_repo);
-    let follows = sub == "log" && options.contains(&"--follow");
-    if sub == "blame" || no_index || follows {
+    if sub == "blame" || no_index {
         if named_files() {
             return Err(refuses_reading("it names a file"));
         }
+        // Outside a repository git compares two folders file by file, with
+        // no pathspec to leave a file out.
+        if no_index && named.iter().any(|w| cwd.join(w).is_dir()) {
+            return Err(refuses_reading(
+                "it compares folders outside a repository, which may hold files",
+            ));
+        }
         return Ok(line);
     }
-    if let Some(i) = line_log {
-        let opt = options[i];
-        let value = if opt.len() > 2 {
-            Some(&opt[2..])
-        } else {
-            before
-                .iter()
-                .position(|w| *w == opt)
-                .and_then(|j| before.get(j + 1).copied())
-        };
-        let file = value.and_then(|v| v.rsplit(':').next()).unwrap_or("");
-        if file.is_empty() || super::fs::is_protected_read_path(&cwd.join(file)) {
+    if matches!(sub, "show" | "diff") && options.iter().any(|o| adds_named_objects(o)) {
+        return Err(refuses_reading(
+            "it shows every object a set of refs or the index names, any of which may be a file",
+        ));
+    }
+    let names_only = sub == "log"
+        && options
+            .iter()
+            .all(|o| log_option_prints_names_only(o) || PAST_THE_PATHSPECS.contains(o));
+    if !names_only && options.iter().any(|o| PAST_THE_PATHSPECS.contains(o)) {
+        return Err(refuses_reading(
+            "it shows changes outside the paths it names (whole commits, or a file under its \
+             earlier names), which may include a file",
+        ));
+    }
+    // Every `-L<range>:<file>`, with its value attached or in the next word.
+    let mut line_files = Vec::new();
+    for (j, w) in before.iter().enumerate() {
+        if let Some(rest) = w.strip_prefix("-L") {
+            let value = if rest.is_empty() {
+                before.get(j + 1).copied()
+            } else {
+                Some(rest)
+            };
+            line_files.push(value.and_then(|v| v.rsplit(':').next()).unwrap_or(""));
+        }
+    }
+    if !line_files.is_empty() {
+        if line_files
+            .iter()
+            .any(|f| f.is_empty() || names_refused_file(cwd, f))
+        {
             return Err(refuses_reading("it follows the lines of a file"));
         }
         return Ok(line);
     }
 
     // A file object prints its content with no name to leave out.
+    let mut all_checked_blobs = dashdash.is_none() && !positional.is_empty();
     for word in &positional {
         for end in revision_ends(word) {
             if object_type(cwd, end, overrides).await.as_deref() != Some("blob") {
+                all_checked_blobs = false;
                 continue;
             }
             let Some((_, path)) = end.split_once(':') else {
@@ -1413,7 +1478,9 @@ pub(super) async fn guard_reading_output(
         }
     }
 
-    if sub == "log" && options.iter().all(|o| log_option_prints_names_only(o)) {
+    // Pathspecs next to two file objects are a usage error, and each was
+    // checked above.
+    if names_only || all_checked_blobs {
         return Ok(line);
     }
     let specs: Vec<String> = refused_file_specs(work_tree.as_deref())
@@ -2328,6 +2395,7 @@ mod tests {
             .trim()
             .to_string();
         git(&dir, &["tag", "file-tag", &blob]);
+        std::os::unix::fs::symlink(".env", dir.join("conf")).unwrap();
         let run = |c: &str| lab.with_tools(guarded(&dir, c));
         for c in [
             "git log -p",
@@ -2360,10 +2428,40 @@ mod tests {
             "git blame .env".to_string(),
             "git blame --contents=.env f.txt".to_string(),
             "git diff --no-index notes.md .env".to_string(),
+            "git diff --no-index -- . sub".to_string(),
+            "git log -p --full-diff".to_string(),
+            "git log -p --full-diff -- notes.md".to_string(),
+            format!("git show --full-diff {added}"),
+            "git log --follow -p -- .".to_string(),
+            "git log --follow -p -- sub".to_string(),
+            "git show --tags".to_string(),
+            "git show --all".to_string(),
+            "git show --glob='refs/tags/*'".to_string(),
+            "git show --indexed-objects".to_string(),
+            "git diff --indexed-objects".to_string(),
+            "git log -L1,1:notes.md -L1,1:.env".to_string(),
+            "git log -L1,1:notes.md -L 1,1:sub/.npmrc".to_string(),
+            "git blame --contents=conf f.txt".to_string(),
+            "git log -L1,1:conf".to_string(),
         ] {
             let r = run(&c);
             assert!(r.is_err(), "{c}: {r:?}");
         }
+        // Outside a repository, folders are not compared and links are judged
+        // by where they lead.
+        let plain = lab.root.join("plain");
+        write(plain.join("a/.env"), "API_KEY=sk-dummy-a\n");
+        write(plain.join("b/.env"), "API_KEY=sk-dummy-b\n");
+        write(plain.join("a/x.txt"), "left\n");
+        write(plain.join("b/x.txt"), "right\n");
+        std::os::unix::fs::symlink(".env", plain.join("a/conf")).unwrap();
+        let outside = |c: &str| lab.with_tools(guarded(&plain, c));
+        for c in ["git diff a b", "git diff x a", "git diff a/conf b/x.txt"] {
+            let r = outside(c);
+            assert!(r.is_err(), "{c}: {r:?}");
+        }
+        let two_files = outside("git diff a/x.txt b/x.txt").unwrap();
+        assert!(two_files.contains("+right"), "{two_files}");
         // Everything else reads as before.
         let show = run(&format!("git show {added}")).unwrap();
         assert!(
@@ -2383,6 +2481,14 @@ mod tests {
         assert!(run("git blame notes.md").unwrap().contains("plain notes"));
         assert!(run("git log -L1,1:f.txt").unwrap().contains("+two"));
         assert!(run("git show HEAD:sub").unwrap().contains(".npmrc"));
+        // Two file objects are compared as before, with nothing appended.
+        let blobs = run("git diff HEAD~3:f.txt HEAD~2:f.txt").unwrap();
+        assert!(blobs.contains("-one") && blobs.contains("+two"), "{blobs}");
+        // Logs that print names only may still follow a file.
+        let names = run("git log --follow --oneline -- f.txt").unwrap();
+        assert!(names.contains("second commit"), "{names}");
+        let all = run("git log --all -p").unwrap();
+        assert!(!all.contains("sk-dummy") && all.contains("+two"), "{all}");
     }
 }
 

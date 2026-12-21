@@ -353,7 +353,7 @@ pub async fn run_shell(
             .unwrap_or_else(|| PathBuf::from("/"));
         let cmd_str = match &git_overrides {
             Some(o) => super::git::guard_reading_output(cmd_str, &here, o).await?,
-            None => without_credential_files(cmd_str),
+            None => guard_plain_readers(cmd_str, &here)?,
         };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let mut cmd = base_command(&["/bin/sh", "-c", &cmd_str]);
@@ -427,21 +427,58 @@ pub async fn run_shell(
     }
 }
 
-/// A plain `rg`, recursive `grep` or `diff` command line with options that
-/// skip credential files by name while it walks folders, as the read tools
-/// do; a file named on the line itself is still read. Other lines are
-/// returned as they are.
-fn without_credential_files(line: String) -> String {
+/// Programs that print or copy what is in the files they are given. A file
+/// named to one of them through a link is judged by where the link leads.
+const CONTENT_READERS: &[&str] = &[
+    "cat", "head", "tail", "less", "more", "bat", "nl", "od", "xxd", "hexdump", "strings", "grep",
+    "egrep", "fgrep", "rg", "diff", "cmp", "sort", "uniq", "cut", "base64", "cp",
+];
+
+/// For a plain command line run in `cwd`: refused when it gives a program of
+/// [`CONTENT_READERS`] a link to a file the read tools refuse (the user saw
+/// only the link's name). A plain `rg`, recursive `grep` or `diff` gets
+/// options that skip credential files by name while it walks folders, as the
+/// read tools do, placed so that no option of the line can bring them back
+/// (`rg` and `grep` let the last matching rule win); a recursive `diff`
+/// compares links as links. A file named on the line itself is still read.
+/// Other lines are returned as they are.
+fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
     let Some(words) = super::git::plain_words(&line) else {
-        return line;
+        return Ok(line);
     };
+    let program = words[0].text.as_str();
+    let dashdash = words[1..]
+        .iter()
+        .position(|w| w.text == "--")
+        .map(|i| i + 1);
     let options = || {
-        words[1..]
+        words[1..dashdash.unwrap_or(words.len())]
             .iter()
             .map(|w| w.text.as_str())
-            .take_while(|w| *w != "--")
             .filter(|w| w.starts_with('-'))
     };
+    if CONTENT_READERS.contains(&program) {
+        let through_link = words[1..]
+            .iter()
+            .map(|w| match w.text.split_once('=') {
+                Some((o, v)) if o.starts_with('-') => v,
+                _ => w.text.as_str(),
+            })
+            .filter(|w| !w.is_empty() && *w != "--")
+            .find(|w| {
+                let p = cwd.join(w);
+                !super::fs::is_protected_read_path(&p) && super::git::names_refused_file(cwd, w)
+            });
+        if let Some(w) = through_link {
+            return Err(err_string(ToolError::Protected {
+                message: format!(
+                    "{w} leads to a file the file tools may not read, so this command was not \
+                     run. Name that file itself, so the user is asked, or the user can run it \
+                     in their own terminal."
+                ),
+            }));
+        }
+    }
     let recursive = || {
         options().any(|o| match o.strip_prefix("--") {
             Some(long) => {
@@ -453,28 +490,62 @@ fn without_credential_files(line: String) -> String {
         })
     };
     let m = crate::security_manifest::manifest();
-    let flags: Vec<String> = match words[0].text.as_str() {
+    let (mut flags, at_end): (Vec<String>, bool) = match program {
         // ripgrep matches `--iglob` without regard to case.
-        "rg" => m
-            .credential_name_globs(false)
-            .iter()
-            .map(|g| format!("--iglob=!{g}"))
-            .collect(),
-        "grep" if recursive() => m
-            .credential_name_globs(true)
-            .iter()
-            .map(|g| format!("--exclude={g}"))
-            .collect(),
-        "diff" => m
-            .credential_name_globs(true)
-            .iter()
-            .map(|g| format!("--exclude={g}"))
-            .collect(),
-        _ => return line,
+        "rg" => (
+            m.credential_name_globs(false)
+                .iter()
+                .map(|g| format!("--iglob=!{g}"))
+                .collect(),
+            true,
+        ),
+        "grep" if recursive() => (
+            m.credential_name_globs(true)
+                .iter()
+                .map(|g| format!("--exclude={g}"))
+                .collect(),
+            true,
+        ),
+        "diff" => (
+            std::iter::once("--no-dereference".to_string())
+                .chain(
+                    m.credential_name_globs(true)
+                        .iter()
+                        .map(|g| format!("--exclude={g}")),
+                )
+                .collect(),
+            false,
+        ),
+        _ => return Ok(line),
     };
-    let quoted: Vec<String> = flags.iter().map(|f| super::git::sh_quote(f)).collect();
-    let head = words[0].end;
-    format!("{} {}{}", &line[..head], quoted.join(" "), &line[head..])
+    let quoted = |flags: &[String]| -> String {
+        flags
+            .iter()
+            .map(|f| super::git::sh_quote(f))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if !at_end {
+        let head = words[0].end;
+        return Ok(format!(
+            "{} {}{}",
+            &line[..head],
+            quoted(&flags),
+            &line[head..]
+        ));
+    }
+    // Last among the options, before any `--`. An option left without its
+    // value can take one word, so the first rule is given twice.
+    if let Some(first) = flags.first().cloned() {
+        flags.insert(0, first);
+    }
+    Ok(match dashdash {
+        Some(i) => {
+            let at = words[i - 1].end;
+            format!("{} {}{}", &line[..at], quoted(&flags), &line[at..])
+        }
+        None => format!("{} {}", line.trim_end(), quoted(&flags)),
+    })
 }
 
 /// Read an async reader into a buffer with a hard byte cap so a process
@@ -1656,7 +1727,7 @@ mod tests {
     #[test]
     fn searches_through_folders_skip_credential_files() {
         let t = tempfile::tempdir().unwrap();
-        let d = t.path();
+        let d = &std::fs::canonicalize(t.path()).unwrap();
         for (name, text) in [
             ("a/.env", "API_KEY=sk-dummy-1\n"),
             ("a/sub/.ENV.local", "API_KEY=sk-dummy-2\n"),
@@ -1664,12 +1735,16 @@ mod tests {
             ("a/notes.md", "API_KEY is read from the environment\n"),
             ("b/.env", "API_KEY=sk-dummy-4\n"),
             ("b/notes.md", "other\n"),
+            ("b/conf", "API_KEY=other\n"),
         ] {
             std::fs::create_dir_all(d.join(name).parent().unwrap()).unwrap();
             std::fs::write(d.join(name), text).unwrap();
         }
+        // A link with an ordinary name that leads to a credential file.
+        std::os::unix::fs::symlink(".env", d.join("a/conf")).unwrap();
+        let guard = |c: &str| guard_plain_readers(c.to_string(), d);
         let run = |c: &str| {
-            let line = without_credential_files(c.to_string());
+            let line = guard(c).unwrap();
             let out = std::process::Command::new("/bin/sh")
                 .args(["-c", &line])
                 .current_dir(d)
@@ -1677,25 +1752,57 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        let mut searches = vec!["grep -rn API_KEY a", "grep -Rn API_KEY .", "diff -r a b"];
+        let mut searches = vec![
+            "grep -rn API_KEY a",
+            "grep -Rn API_KEY .",
+            "grep -rn API_KEY -- a",
+            "grep -r '--include=.en?' API_KEY .",
+            "grep -rn '--include=.e*' API_KEY .",
+            "grep -rn --include '.e*' API_KEY .",
+            "grep -r API_KEY . --include",
+            "diff -r a b",
+        ];
         if find_program("rg").is_some() {
-            searches.extend(["rg -n API_KEY", "rg -n --hidden -uu API_KEY a"]);
+            searches.extend([
+                "rg -n API_KEY",
+                "rg -n --hidden -uu API_KEY a",
+                "rg -uu --iglob .env API_KEY .",
+                "rg -uu --iglob '.e*' API_KEY .",
+                "rg -g.env -uu API_KEY .",
+                "rg -uu API_KEY -- .",
+                "rg -uu API_KEY . -g",
+            ]);
         }
         for c in searches {
             let out = run(c);
             assert!(!out.contains("sk-dummy"), "{c}: {out}");
-            if c.contains("API_KEY") {
+            let narrowed = ["include", "glob", "-g"].iter().any(|o| c.contains(o));
+            if c.contains("API_KEY") && !narrowed {
                 assert!(out.contains("read from the environment"), "{c}: {out}");
             }
         }
+        // Includes of ordinary files still work.
+        assert!(run("grep -rn --include=*.md API_KEY a").contains("read from the environment"));
         // A file named on the line is read as before.
         assert!(run("grep -n API_KEY a/.env").contains("sk-dummy-1"));
-        assert_eq!(without_credential_files("cat a/.env".into()), "cat a/.env");
-        assert_eq!(
-            without_credential_files("grep -n x f".into()),
-            "grep -n x f"
-        );
-        assert!(without_credential_files("rg x | head".into()) == "rg x | head");
+        assert_eq!(guard("cat a/.env").unwrap(), "cat a/.env");
+        assert_eq!(guard("cat a/notes.md").unwrap(), "cat a/notes.md");
+        assert!(run("head -1 b/conf").contains("API_KEY=other"));
+        assert_eq!(guard("grep -n x f").unwrap(), "grep -n x f");
+        assert_eq!(guard("rg x | head").unwrap(), "rg x | head");
+        // A link to one is refused, however it is named.
+        for c in [
+            "cat a/conf",
+            "head -n 1 a/conf",
+            "tail a/./conf",
+            "grep API_KEY a/conf",
+            "rg API_KEY a/conf",
+            "diff a/conf b/conf",
+            "cp a/conf b/x",
+            "grep --file=a/conf a/notes.md",
+        ] {
+            assert!(guard(c).is_err(), "{c}");
+        }
     }
 
     #[test]
