@@ -135,7 +135,9 @@
 
 /* A reply paints only inside its own box: anything it draws above or below
    it (such as smashed or shifted math) is cut at its edges, so it cannot cover
-   other messages. `clip` keeps layout and margins as they are. */
+   other messages. Reply markup carries no class of the app's (see
+   markdown.ts), so nothing in it is positioned outside the box. `clip` keeps
+   layout and margins as they are. */
 .content.markdown,
 .rt-bubble-body.markdown {
   overflow-y: clip;
