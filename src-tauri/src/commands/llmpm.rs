@@ -556,12 +556,14 @@ fn mark_ready(state: &LlmpmState, pid: u32, port: u16) -> bool {
         return false;
     }
     p.port = Some(port);
+    crate::agent::shell::set_model_server_port("llmpm", Some(port));
     true
 }
 
 fn stop_if_current(state: &LlmpmState, pid: u32) {
     let mut guard = state.lock();
     if guard.as_ref().is_some_and(|p| p.pid == pid) {
+        crate::agent::shell::set_model_server_port("llmpm", None);
         if let Some(mut p) = guard.take() {
             let _ = p.child.start_kill();
         }
@@ -716,6 +718,7 @@ pub fn llmpm_serve_status(state: tauri::State<'_, LlmpmState>) -> LlmpmServeStat
 }
 
 pub(crate) fn stop_inner(state: &LlmpmState) {
+    crate::agent::shell::set_model_server_port("llmpm", None);
     if let Some(mut p) = state.lock().take() {
         // SIGKILL now; `kill_on_drop` reaps when `p` drops at end of scope.
         let _ = p.child.start_kill();

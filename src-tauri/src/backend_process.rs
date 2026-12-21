@@ -196,6 +196,7 @@ impl ServerState {
     fn invalidate(&self) -> u64 {
         let mut endpoint = self.endpoint.lock();
         *endpoint = None;
+        crate::agent::shell::set_model_server_port("mlx", None);
         self.ready.store(false, Ordering::Release);
         self.unresponsive_streak.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
@@ -207,6 +208,7 @@ impl ServerState {
         if self.generation.load(Ordering::Acquire) != generation {
             return false;
         }
+        crate::agent::shell::set_model_server_port("mlx", Some(server.port));
         *endpoint = Some(server);
         self.ready.store(true, Ordering::Release);
         true

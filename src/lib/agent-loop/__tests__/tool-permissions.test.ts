@@ -169,6 +169,51 @@ describe("isSensitivePath", () => {
     (p) => expect(isSensitivePath(p)).toBe(false),
   );
 
+  it("asks for home's startup and version files, not a project's own", () => {
+    const names = [
+      ".python-version",
+      ".nvmrc",
+      ".node-version",
+      ".ruby-version",
+      ".tool-versions",
+      ".mise.toml",
+      ".bundle/config",
+      ".bazelrc",
+      ".R/Makevars",
+      ".erlang",
+      ".pythonrc",
+      ".inputrc",
+      "docs/.terraformrc",
+      ".lein/profiles.clj",
+      "library/scripts/build.sh",
+      "packages/library/node_modules/x/index.js",
+    ];
+    for (const n of names) {
+      expect(isSensitivePath(`/Users/me/proj/${n}`), n).toBe(false);
+      expect(isSensitivePath(`proj/${n}`), n).toBe(false);
+    }
+    for (const n of [".python-version", ".inputrc", ".erlang", ".bazelrc"]) {
+      expect(isSensitivePath(`/Users/me/${n}`), n).toBe(true);
+      expect(isSensitivePath(`~/${n}`), n).toBe(true);
+    }
+    // Files tools pick up from any folder they start in still ask.
+    for (const n of [".envrc", ".claude/settings.json", ".pdbrc", ".Rprofile"]) {
+      expect(isSensitivePath(`/Users/me/proj/${n}`), n).toBe(true);
+    }
+  });
+
+  it("asks for zsh's compiled files wherever they are", () => {
+    for (const p of [
+      "~/.zshrc.zwc",
+      "/Users/me/.p10k.zsh.zwc",
+      "/Users/me/dotfiles/aliases.zsh.ZWC",
+      "proj/functions.zwc",
+    ]) {
+      expect(isSensitivePath(p), p).toBe(true);
+    }
+    expect(isSensitivePath("proj/zwc-notes.md")).toBe(false);
+  });
+
   it("uses the manifest's name rules and the chosen workspace", () => {
     expect(isSensitivePath("/Users/me/.config/app/x.json")).toBe(true);
     expect(isSensitivePath("/Users/me/proj/.NPMRC")).toBe(true);
@@ -236,6 +281,25 @@ describe("classifyToolRisk", () => {
     const w = { path: "src/a.ts", content: "x" };
     const risk = await classifyToolRisk("write_file", w, { workspaceRoot: "/p" });
     expect(coveredByAdvanceApproval("write_file", w, risk, { trustRun: true })).toBe(true);
+  });
+
+  it("launching an app always asks: it runs that app's code outside the sandbox", async () => {
+    const args = { name: "Safari" };
+    const risk = await classifyToolRisk("open_app", args);
+    expect(risk).toBe("privileged");
+    for (const given of [
+      { trustRun: true },
+      { trustRun: true, approveAllWrite: true, approveAllShell: true },
+    ]) {
+      expect(coveredByAdvanceApproval("open_app", args, risk, given)).toBe(false);
+      // Even were it classed routine, no advance approval covers it.
+      expect(coveredByAdvanceApproval("open_app", args, "normal", given)).toBe(false);
+    }
+    const policy = { auto_approve_dangerous_tools: ["open_app", "clipboard_set"] };
+    expect(policyDecisionFor(policy, "open_app", args, "normal")).toBe("needs-confirm");
+    expect(policyDecisionFor(policy, "clipboard_set", { text: "x" }, "normal")).toBe("auto");
+    // What it starts may change project files.
+    expect(mayChangeProjectFiles("open_app", args, null, false)).toBe(true);
   });
 });
 

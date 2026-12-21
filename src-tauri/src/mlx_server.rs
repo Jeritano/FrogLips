@@ -394,8 +394,10 @@ fn sandbox_profile(home: &Path) -> String {
         ));
     }
     p.push_str(")\n");
-    // Nor may it start work outside the cage (other apps, schedulers).
+    // Nor may it start work outside the cage (other apps, schedulers), or
+    // look a name up through the resolver's lookup service.
     p.push_str(crate::agent::shell::ESCAPE_RULES);
+    p.push_str(crate::agent::shell::NAME_LOOKUP_SERVICE_RULE);
     p
 }
 

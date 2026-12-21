@@ -33,10 +33,13 @@ describe("protected-paths", () => {
       "/users/u/.config",
       "/users/u/.config/",
       "/users/u/library/application support/google",
-      "/applications",
+      "/opt",
     ]) {
       expect(holdsProtectedPath(p), p).toBe(true);
     }
+    // The app folders are protected entries themselves.
+    expect(matchesProtectedPath("/applications/x.app")).toBe(true);
+    expect(matchesProtectedPath("/users/u/applications")).toBe(true);
     for (const p of [
       "/users/u/projects",
       "/users/u/.config/gh/hosts.yml",
@@ -46,37 +49,52 @@ describe("protected-paths", () => {
     }
   });
 
-  it("protects code-on-start entries in startup folders, not packages", () => {
+  it("protects code-on-start entries and the whole Python user site", () => {
     for (const p of [
       "/Users/u/Library/Python/3.9/lib/python/site-packages/evil.pth",
       "/Users/u/Library/Python/3.12/lib/python/site-packages/usercustomize.py",
       "~/Library/Python/3.9/lib/python/site-packages/sitecustomize/__init__.py",
       "/Users/u/.local/lib/python3.12/site-packages/x.PTH",
+      "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/api.py",
+      "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
       "/Users/u/.jupyter/jupyter_server_config.py",
+      "/Users/u/.jupyter/custom/custom.js",
+      "/Users/u/Library/Jupyter/labextensions/x/package.json",
       "/Users/u/.psqlrc",
       "/Users/u/.zshrc.d/path.zsh",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
     }
     for (const p of [
-      "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/api.py",
-      "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
       "/Users/u/.jupyter/lab/user-settings/x.json",
       "/Users/u/project/site-packages/x.pth",
+      "/Users/u/project/.venv/lib/python3.12/site-packages/a/b.py",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
     }
-    expect(
-      holdsProtectedPath(
-        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages"),
-      ),
-    ).toBe(true);
-    expect(holdsProtectedPath(foldPath("/Users/u/.local/lib"))).toBe(true);
-    expect(
-      holdsProtectedPath(
-        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages/requests"),
-      ),
-    ).toBe(false);
+    expect(holdsProtectedPath(foldPath("/Users/u/Library"))).toBe(true);
+    expect(holdsProtectedPath(foldPath("/Users/u/project/.venv"))).toBe(false);
+  });
+
+  it("protects zsh's startup names in every folder", () => {
+    for (const p of [
+      "/Users/u/projects/app/.zshrc",
+      "/Users/u/dots/zsh/.ZPROFILE",
+      "/tmp/x/.zlogin",
+      "/Users/u/a/.zshenv",
+      "/Users/u/a/.zlogout",
+      "/Users/u/a/.zcompdump-host-5.9",
+      "/Users/u/a/.zsh_history",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/projects/app/zshrc",
+      "/Users/u/projects/app/.zshrc.sample",
+      "/Users/u/projects/app/.bashrc",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
   });
 
   it("protects Node's fallback module folders in home, not in projects", () => {
@@ -102,6 +120,78 @@ describe("protected-paths", () => {
       true,
     );
     expect(holdsProtectedPath(foldPath("/Users/u/proj"))).toBe(false);
+  });
+
+  it("protects what programs outside the sandbox run later, from the same inventory", () => {
+    for (const p of [
+      "/Users/u/.zcompdump-host-5.9",
+      "/Users/u/.cache/p10k-instant-prompt-u.zsh",
+      "/Users/u/.config/zsh/.zshrc",
+      "/Users/u/.gradle/init.gradle.kts",
+      "/Users/u/.sbt/1.0/global.sbt",
+      "/Users/u/.rustup/toolchains/stable/bin/rustc",
+      "/Users/u/.nvm/versions/node/v20/bin/node",
+      "/Users/u/go/bin/gopls",
+      "/Users/u/.ollama/models/manifests/x",
+      "/Users/u/.cache/huggingface/hub/x",
+      "/opt/homebrew/bin/git",
+      "/opt/homebrew/Cellar/git/1/bin/git",
+      "/Applications/Evil.app",
+      "~/Applications/Evil.app",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/opt/homebrew/var/log/x",
+      "/Users/u/.cargo/registry/cache/x",
+      "/Users/u/proj/go/bin/x",
+      "/Users/u/proj/applications/x",
+      "/Users/u/.cache/pip/x",
+      "/Users/u/Library/pnpm/store/x",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
+  });
+
+  it("counts inventory rows in home and its anyDepth names anywhere", () => {
+    for (const p of [
+      "/Users/u/.tool-versions",
+      "/Users/u/.config/vim/vimrc",
+      "/Users/u/.homebrew/brew.env",
+      "/Users/u/Library/Jupyter/kernels/k/kernel.json",
+      "/Users/u/.vscode-oss/extensions/x",
+      "/Users/u/Library/Application Support/Google/AndroidStudio2024.1/plugins/x",
+      "/Users/u/.zfunc/_x",
+      "/Users/u/bin/git",
+      "/Users/u/.rvm/scripts/rvm",
+      "/Users/u/sdk/go1.22.0/bin/go",
+      "../.bashrc",
+      "../../.zshrc",
+      "/Users/u/proj/.envrc",
+      "/Users/u/proj/.claude/settings.json",
+      "/Users/u/proj/.yarnrc",
+      "/Users/u/proj/.huskyrc",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/proj/.tool-versions",
+      "/Users/u/proj/.config/vim/vimrc",
+      "/Users/u/proj/bin/build.sh",
+      "/Users/u/.rvm/log/x",
+      "/Users/u/flutter/bin/cache/artifacts/x",
+      "/Users/u/.dotnet/TelemetryStorageService/x",
+      "proj/.bashrc",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
+  });
+
+  it("protects names with a protected ending anywhere", () => {
+    for (const p of ["/Users/u/.zshrc.zwc", "/Users/u/x/y.ZWC/z", "/tmp/a.zwc"]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    expect(matchesProtectedPath(foldPath("/Users/u/proj/a.zwc.txt"))).toBe(false);
   });
 
   it("reads the data volume's spelling of home as home", () => {

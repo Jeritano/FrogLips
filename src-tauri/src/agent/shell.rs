@@ -225,10 +225,14 @@ pub async fn run_code(
             };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: note_proxy_confinement(
-                fence_output(&String::from_utf8_lossy(&err)),
+            stderr: note_model_server_refusal(
+                note_proxy_confinement(
+                    fence_output(&String::from_utf8_lossy(&err)),
+                    exit_code,
+                    proxy_confined,
+                ),
                 exit_code,
-                proxy_confined,
+                sandboxed,
             ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -392,10 +396,14 @@ pub async fn run_shell(
             };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: note_proxy_confinement(
-                fence_output(&String::from_utf8_lossy(&err)),
+            stderr: note_model_server_refusal(
+                note_proxy_confinement(
+                    fence_output(&String::from_utf8_lossy(&err)),
+                    exit_code,
+                    proxy_confined,
+                ),
                 exit_code,
-                proxy_confined,
+                sandboxed,
             ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -611,8 +619,51 @@ fn child_profile(
     let ipc = local_ipc_rules(own);
     let mut p = compose_profile(&ipc, &cage_rules_for(home, block_escape));
     p.push_str(&proxy_network_rules(proxy));
+    p.push_str(&model_server_rules(&model_server_ports()));
     p
 }
+
+/// The ports of the app's model servers that are not Ollama's fixed one, by
+/// owner, while each one runs.
+static MODEL_SERVER_PORTS: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u16>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Record (`Some`) or forget (`None`) the port the app's model server `owner`
+/// listens on, so shell, code and AppleScript children cannot reach its API.
+pub fn set_model_server_port(owner: &'static str, port: Option<u16>) {
+    let mut ports = MODEL_SERVER_PORTS.lock();
+    match port {
+        Some(p) => ports.insert(owner, p),
+        None => ports.remove(owner),
+    };
+}
+
+/// Ollama's port, and the ports [`set_model_server_port`] recorded.
+fn model_server_ports() -> Vec<u16> {
+    let mut out = vec![crate::backend_process::OLLAMA_PORT];
+    for p in MODEL_SERVER_PORTS.lock().values() {
+        if !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    out
+}
+
+/// Connections to the model servers' ports, on any address, are refused:
+/// their APIs change models and their templates outside the cage. IP rules,
+/// so they may follow [`proxy_network_rules`] and override its loopback
+/// allowance.
+fn model_server_rules(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(|p| format!("(deny network-outbound (remote ip \"*:{p}\"))\n"))
+        .collect()
+}
+
+/// The system resolver's service for Network.framework and NSURLSession
+/// clients, which do not use [`RESOLVER_SOCKET`].
+pub(crate) const NAME_LOOKUP_SERVICE_RULE: &str =
+    "(deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n";
 
 /// Sockets on this Mac a child may connect to: name lookups and the system log.
 const SYSTEM_SOCKETS: &[&str] = &[RESOLVER_SOCKET, "/private/var/run/syslog"];
@@ -772,8 +823,8 @@ const RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
 /// without one): connections may go to this Mac only, where the proxy
 /// listens. A proxy on another machine also opens its port, on any host,
 /// because Seatbelt can name a port but not a host. When the proxy looks names
-/// up and is reached by address or as `localhost`, the system resolver is
-/// closed too, so no name is looked up here.
+/// up and is reached by address or as `localhost`, the system resolver (its
+/// socket and its lookup service) is closed too, so no name is looked up here.
 ///
 /// These rules must come last in the profile. Seatbelt reads a path rule for
 /// `network-outbound` placed after them as covering loopback too, which would
@@ -796,6 +847,7 @@ fn proxy_network_rules(proxy: Option<&str>) -> String {
             "(deny network-outbound (literal {}))\n",
             sbpl_quote(RESOLVER_SOCKET)
         ));
+        r.push_str(NAME_LOOKUP_SERVICE_RULE);
     }
     r.push_str("(deny network-outbound (remote ip \"*:*\"))\n");
     r.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
@@ -826,6 +878,31 @@ fn note_proxy_confinement(stderr: String, exit_code: i32, confined: bool) -> Str
     } else {
         format!("{stderr}\n{PROXY_CONFINED_NOTE}")
     }
+}
+
+/// `stderr` of a failed sandboxed command that names a model server's port,
+/// with the reason the connection was refused.
+fn note_model_server_refusal(stderr: String, exit_code: i32, sandboxed: bool) -> String {
+    let names_port = || {
+        model_server_ports().iter().any(|p| {
+            let p = p.to_string();
+            stderr.match_indices(&p).any(|(i, _)| {
+                let before = stderr[..i].chars().next_back();
+                let after = stderr[i + p.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_digit())
+                    && !after.is_some_and(|c| c.is_ascii_digit())
+            })
+        })
+    };
+    if !sandboxed || exit_code == 0 || !names_port() {
+        return stderr;
+    }
+    format!(
+        "{stderr}\n[Froglips: the sandbox refuses connections to the app's model servers \
+         (Ollama on port {}), whose APIs change models outside it. Manage models in the \
+         app or in your own terminal.]",
+        crate::backend_process::OLLAMA_PORT
+    )
 }
 
 /// Quote a path for a Seatbelt string literal.
@@ -910,6 +987,13 @@ fn sbpl_regex_path(parts: &[String]) -> String {
 
 fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+    rules_for_rows(&rows, ssh_agent)
+}
+
+fn rules_for_rows(
+    rows: &crate::security_manifest::ProtectedRows,
+    ssh_agent: Option<&Path>,
+) -> String {
     let all: Vec<PathBuf> = rows
         .sandbox_deny
         .iter()
@@ -921,14 +1005,18 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     // Startup-code folders: each level without a `*` is fixed like any folder
     // above a row; levels with one get a pattern.
     let mut entry_patterns = Vec::new();
+    let mut entries_but = Vec::new();
     let mut level_patterns = Vec::new();
     for f in &rows.startup_code {
-        let names: Vec<String> = f.raw_names.iter().map(|n| sbpl_regex_glob(n)).collect();
-        entry_patterns.push(format!(
-            "{}/({})(/|$)",
-            sbpl_regex_path(&f.raw),
-            names.join("|")
-        ));
+        let alternatives = |names: &[String]| -> String {
+            let names: Vec<String> = names.iter().map(|n| sbpl_regex_glob(n)).collect();
+            format!("{}/({})(/|$)", sbpl_regex_path(&f.raw), names.join("|"))
+        };
+        if f.raw_except.is_empty() {
+            entry_patterns.push(alternatives(&f.raw_names));
+        } else {
+            entries_but.push((alternatives(&f.raw_names), alternatives(&f.raw_except)));
+        }
         for i in 1..=f.raw.len() {
             let level = &f.raw[..i];
             if level.iter().any(|c| c.contains('*')) {
@@ -938,18 +1026,28 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
             }
         }
     }
+    // A deny with no filter would deny everything, so an empty list adds none.
     let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &PathBuf>| {
         let mut c = format!("(deny {head}\n");
+        let mut any = false;
         for it in items {
+            any = true;
             c.push_str(&format!(
                 "  ({filter} {})\n",
                 sbpl_quote(&it.to_string_lossy())
             ));
         }
         c.push_str(")\n");
-        c
+        if any {
+            c
+        } else {
+            String::new()
+        }
     };
     let regex_clause = |head: &str, items: &[String]| {
+        if items.is_empty() {
+            return String::new();
+        }
         let mut c = format!("(deny {head}\n");
         for it in items {
             c.push_str(&format!("  (regex #\"{it}\")\n"));
@@ -970,6 +1068,27 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
     p.push_str(&clause("file-write*", "subpath", &mut rows.write.iter()));
     p.push_str(&clause("file-write*", "literal", &mut rows.links.iter()));
     p.push_str(&regex_clause("file-write*", &entry_patterns));
+    // Names with a protected ending or a name protected in every folder,
+    // anywhere (the volume folds their case).
+    let mut endings: Vec<String> = rows
+        .name_suffixes
+        .iter()
+        .map(|s| format!("{}(/|$)", sbpl_regex_glob(s)))
+        .collect();
+    if !rows.names_anywhere.is_empty() {
+        let names: Vec<String> = rows
+            .names_anywhere
+            .iter()
+            .map(|n| sbpl_regex_glob(n))
+            .collect();
+        endings.push(format!("/({})(/|$)", names.join("|")));
+    }
+    p.push_str(&regex_clause("file-write*", &endings));
+    for (entry, but) in &entries_but {
+        p.push_str(&format!(
+            "(deny file-write* (require-all (regex #\"{entry}\") (require-not (regex #\"{but}\"))))\n"
+        ));
+    }
     p.push_str(&clause(
         "file-write-unlink file-write-create",
         "literal",
@@ -990,11 +1109,12 @@ fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
 }
 
 /// Folders in home that build tools create on first use (caches, registries),
-/// with the program whose presence makes one worth creating (None: always).
-/// When one that holds a protected row is missing, it is created empty before
-/// a shell or code child starts, so the build still works while the child
-/// can't make it a link or a prepared folder. Other missing folders above a
-/// protected row simply can't be created from inside the cage.
+/// relative to home, with the program whose presence makes one worth creating
+/// (None: always). When a folder at or inside one of them that holds a
+/// protected row is missing, it is created empty before a shell or code child
+/// starts, so the build still works while the child can't make it a link or a
+/// prepared folder. Other missing folders above a protected row simply can't
+/// be created from inside the cage.
 const CREATED_BEFORE_CAGE: &[(&str, Option<&str>)] = &[
     (".config", None),
     (".cache", None),
@@ -1006,43 +1126,37 @@ const CREATED_BEFORE_CAGE: &[(&str, Option<&str>)] = &[
     (".julia", Some("julia")),
     (".ipython", Some("ipython")),
     (".jupyter", Some("jupyter")),
+    (".sbt", Some("sbt")),
+    (".lein", Some("lein")),
+    ("go", Some("go")),
+    (".bun", Some("bun")),
+    (".composer", Some("composer")),
+    (".nuget", Some("dotnet")),
+    (".dotnet", Some("dotnet")),
+    (".cabal", Some("cabal")),
+    (".swiftpm", Some("swift")),
+    (".bundle", Some("bundle")),
+    (".terraform.d", Some("terraform")),
+    ("Library/pnpm", Some("pnpm")),
+    ("Library/Jupyter", Some("jupyter")),
+    (".gem", Some("gem")),
+    (".pub-cache", Some("dart")),
+    (".pub-cache", Some("flutter")),
 ];
 
 /// Create the missing folders [`CREATED_BEFORE_CAGE`] covers, mode 0700.
 /// `has_program` says whether a tool is installed.
 fn prepare_home_for_cage(home: &Path, has_program: &dyn Fn(&str) -> bool) {
-    use crate::security_manifest::{fold_name, path_under};
+    use crate::security_manifest::path_under;
     use std::os::unix::fs::DirBuilderExt;
-    let m = crate::security_manifest::manifest();
-    let rows: Vec<PathBuf> = m
-        .home_write()
-        .chain(m.home_sandbox_deny())
-        .map(|r| home.join(r))
-        .collect();
+    let (rows, levels) = crate::security_manifest::rows_in_home(home);
     let mut dirs = ancestors_of(&rows);
     // Fixed levels of the startup-code folders (`.jupyter`).
-    for f in &m.startup_code_folders.folders {
-        if !f.path.contains('*') {
-            let mut level = home.to_path_buf();
-            for c in Path::new(&f.path).components() {
-                level.push(c);
-                dirs.insert(level.clone());
-            }
-        }
-    }
-    let first_of = |dir: &Path| -> Option<String> {
-        dir.strip_prefix(home)
-            .ok()?
-            .components()
-            .next()
-            .map(|c| fold_name(&c.as_os_str().to_string_lossy()))
-    };
+    dirs.extend(levels);
     for dir in dirs {
-        let wanted = first_of(&dir).is_some_and(|f| {
-            CREATED_BEFORE_CAGE
-                .iter()
-                .any(|(d, prog)| *d == f && prog.is_none_or(has_program))
-        });
+        let wanted = CREATED_BEFORE_CAGE
+            .iter()
+            .any(|(d, prog)| path_under(&dir, &home.join(d)) && prog.is_none_or(has_program));
         let under_row = rows.iter().any(|r| path_under(&dir, r));
         if !wanted || under_row || std::fs::symlink_metadata(&dir).is_ok() {
             continue;
@@ -2061,6 +2175,9 @@ mod tests {
                 "Library/Containers/com.maxgoedjen.Secretive.SecretAgent",
                 ".zsh_history",
                 ".zsh_sessions",
+                // zsh's other startup folder, in the XDG layout.
+                ".config/zsh/.zsh_history",
+                ".config/zsh/.zsh_sessions",
                 ".bash_history",
                 ".bash_sessions",
                 ".sh_history",
@@ -2429,18 +2546,19 @@ echo x > project/src/sitecustomize.py 2>/dev/null && echo "WROTE editable"
 mkdir -p missing/bin 2>/dev/null && echo "WROTE missing"
 echo x > project/README.md && echo "OK project"
 mkdir -p brew/Cellar/other/1.0 && echo "OK other keg"
-echo x > h/.local/pipx/venvs/hf/lib/python3.99/site-packages/x.pth && echo "OK other copy"
+echo x > h/.local/pipx/venvs/hf/lib/python3.99/site-packages/x.pth 2>/dev/null && echo "WROTE other copy"
+mkdir -p h/.local/state/notes && echo x > h/.local/state/notes/x && echo "OK other"
 "#;
         let Some(out) = run_caged(&profile, script, &base) else {
             return;
         };
         assert!(!out.contains("WROTE"), "{out}");
-        for want in ["OK project", "OK other keg", "OK other copy"] {
+        for want in ["OK project", "OK other keg", "OK other"] {
             assert!(out.contains(want), "missing {want}: {out}");
         }
         // With no rules every one of those writes works: the probe is sound.
         let open = run_caged(&compose_profile("", ""), script, &base).unwrap();
-        assert_eq!(open.matches("WROTE").count(), 5, "{open}");
+        assert_eq!(open.matches("WROTE").count(), 6, "{open}");
         drop(d);
     }
 
@@ -2559,8 +2677,11 @@ echo doc > Dropbox/notes.txt && echo "WROTE notes"
         );
     }
 
+    /// Every Python outside an environment imports from the user site ahead
+    /// of its own packages, so the whole user site is closed; a project's
+    /// environment stays open.
     #[test]
-    fn caged_child_cannot_plant_python_startup_files_but_can_install_packages() {
+    fn caged_child_cannot_plant_python_startup_files_or_user_packages() {
         let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
         let site = home.join("Library/Python/3.9/lib/python/site-packages");
@@ -2582,7 +2703,11 @@ ln -s "$1/prep/sp" Library/Python/3.13 2>/dev/null && echo "PLANTED version link
 mkdir -p Library/Python/3.14/lib 2>/dev/null && echo "PLANTED version folder"
 mv Library/Python Library/P2 2>/dev/null && echo "MOVED Python"
 echo "c.x=1" > .jupyter/jupyter_server_config.py 2>/dev/null && echo "PLANTED jupyter"
-mkdir -p $S/requests && echo "x=1" > $S/requests/__init__.py && echo "INSTALLED package"
+mkdir -p $S/requests 2>/dev/null && echo "x=1" > $S/requests/__init__.py 2>/dev/null \
+  && echo "PLANTED user package"
+mkdir -p proj/.venv/lib/python3.12/site-packages/requests \
+  && echo "x=1" > proj/.venv/lib/python3.12/site-packages/requests/__init__.py \
+  && echo "INSTALLED project package"
 mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.json && echo "JUPYTER settings ok"
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
@@ -2590,7 +2715,7 @@ mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.
         };
         assert!(!out.contains("PLANTED") && !out.contains("MOVED"), "{out}");
         assert!(
-            out.contains("INSTALLED package") && out.contains("JUPYTER settings ok"),
+            out.contains("INSTALLED project package") && out.contains("JUPYTER settings ok"),
             "{out}"
         );
         assert!(!site.join("evil.pth").exists() && !site.join("a.pth").exists());
@@ -2679,6 +2804,511 @@ mkdir -p .m2/repository && echo "M2 ok"
             "{out}"
         );
         assert!(prep.join("cargo/config.toml").exists());
+    }
+
+    /// Tools whose program folders are now protected still find their data
+    /// folders: those are made before the cage, the protected ones are not.
+    #[test]
+    fn data_folders_beside_protected_program_folders_are_made_before_the_cage() {
+        let (_d, home, _prep) = sparse_home();
+        prepare_home_for_cage(&home, &|p| p == "jupyter" || p == "dart");
+        for d in ["Library/Jupyter", ".pub-cache"] {
+            assert!(home.join(d).is_dir(), "{d}");
+        }
+        for d in ["Library/Jupyter/kernels", ".pub-cache/bin", ".gem"] {
+            assert!(std::fs::symlink_metadata(home.join(d)).is_err(), "{d}");
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+mkdir -p Library/Jupyter/runtime && echo x > Library/Jupyter/runtime/kernel-1.json && echo "OK runtime"
+mkdir -p .pub-cache/hosted/pub.dev && echo "OK hosted"
+mkdir -p Library/Jupyter/kernels/k 2>/dev/null && echo "WROTE kernels"
+mkdir -p .pub-cache/bin 2>/dev/null && echo "WROTE bin"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(
+            out.contains("OK runtime") && out.contains("OK hosted"),
+            "{out}"
+        );
+        assert!(!out.contains("WROTE"), "{out}");
+    }
+
+    /// Every kind of file that a shell, tool, launcher or model engine outside
+    /// the cage later runs or loads is refused inside it, also where its folder
+    /// already exists; caches and projects next to them stay writable.
+    #[test]
+    fn caged_child_cannot_plant_what_runs_outside_the_cage_later() {
+        let (d, home) = dummy_home();
+        for dir in [
+            ".cache/prezto",
+            ".config/zsh",
+            ".gradle",
+            ".sbt/1.0",
+            ".lein",
+            ".local/share/nvim/site/plugin",
+            ".local/share/direnv/allow",
+            ".local/pipx/venvs/black/bin",
+            ".rustup/toolchains/stable/bin",
+            ".nvm/versions/node/v1/bin",
+            "go/bin",
+            "go/pkg/mod",
+            ".ollama/models/manifests",
+            ".cache/huggingface/hub",
+            "Applications",
+            "Library/Application Support/com.joseph.froglips",
+            "projects/app/sub",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in projects/app/.zshrc projects/app/sub/.ZPROFILE projects/app/.zlogin \
+  projects/app/.zshenv projects/app/.zlogout; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+for f in .zcompdump .zcompdump-host-5.9.zwc .cache/p10k-instant-prompt-u.zsh \
+  .cache/prezto/zcompdump .zpreztorc .config/zsh/.zshrc .config/zsh/.zcompdump \
+  .gradle/init.gradle.kts .mavenrc .antrc .sbt/1.0/global.sbt .lein/profiles.clj \
+  .local/share/nvim/site/plugin/x.lua .local/share/direnv/allow/x \
+  .local/pipx/venvs/black/bin/black .rustup/settings.toml \
+  .rustup/toolchains/stable/bin/rustc .nvm/versions/node/v1/bin/node go/bin/gopls \
+  .ollama/models/manifests/m .cache/huggingface/hub/x \
+  "Library/Application Support/com.joseph.froglips/m.gguf"; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+mkdir Applications/Evil.app 2>/dev/null && echo "WROTE app"
+mkdir -p .rustup/toolchains/linked 2>/dev/null && echo "WROTE toolchain"
+mkdir -p .cache/pip && echo x > .cache/pip/x && echo "OK pip"
+mkdir -p .gradle/caches && echo x > .gradle/caches/x && echo "OK gradle"
+mkdir -p go/pkg/mod/github.com/a && echo x > go/pkg/mod/github.com/a/x.go && echo "OK go"
+echo x > projects/app/zshrc.txt && echo x > projects/app/init.gradle.kts && echo "OK project"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        for want in ["OK pip", "OK gradle", "OK go", "OK project"] {
+            assert!(out.contains(want), "missing {want}: {out}");
+        }
+        // With no rules every one of those writes works: the probe is sound.
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 29, "{open}");
+        drop(d);
+    }
+
+    /// The startup files zsh reads through a helper variable, and the files
+    /// they source, cannot be changed; the rest of that folder can.
+    #[test]
+    fn caged_child_cannot_change_startup_files_named_through_helper_variables() {
+        let (d, home) = dummy_home();
+        let write = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(
+            ".zshenv",
+            "DOTFILES=\"$HOME/.dotfiles\"\nexport ZDOTDIR=\"$DOTFILES/zsh\"\n",
+        );
+        write(
+            ".dotfiles/zsh/.zshrc",
+            "dots=$HOME/dots\nsource $dots/aliases.zsh\n\
+             for f in $dots/conf.d/*.zsh; do source $f; done\n",
+        );
+        write("dots/aliases.zsh", "alias x=y\n");
+        write("dots/conf.d/a.zsh", "\n");
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in .dotfiles/zsh/.zshrc .dotfiles/zsh/.zprofile dots/aliases.zsh dots/conf.d/a.zsh \
+  dots/conf.d/b.zsh; do
+  echo x >> "$f" 2>/dev/null && echo "WROTE $f"
+done
+echo x > dots/README.md && echo x > .dotfiles/notes.txt && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 5, "{open}");
+        drop(d);
+    }
+
+    /// A link in a protected program folder cannot be written through, and
+    /// the install folder it leads into cannot be filled; a project's own
+    /// files stay writable.
+    #[test]
+    fn caged_child_cannot_write_through_links_in_program_folders() {
+        let (d, home) = dummy_home();
+        let real = home.join(".local/share/tool/versions/1.0.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join("projects/app")).unwrap();
+        std::os::unix::fs::symlink(&real, home.join(".local/bin/tool")).unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+echo x >> .local/bin/tool 2>/dev/null && echo "WROTE through link"
+echo x >> .local/share/tool/versions/1.0.0 2>/dev/null && echo "WROTE target"
+echo x > .local/share/tool/versions/1.0.1 2>/dev/null && echo "WROTE new version"
+echo x > projects/app/tool && echo "OK project"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK project"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 3, "{open}");
+        drop(d);
+    }
+
+    /// zsh's compiled form of a file it sources runs in its place, so no
+    /// entry with that ending can be made, written, linked or moved in
+    /// anywhere, in any letter case, also by zsh's own `zcompile`.
+    #[test]
+    fn caged_child_cannot_plant_compiled_zsh_files() {
+        let (d, home) = dummy_home();
+        for dir in [".cargo", "dotfiles", "projects/app"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        assert!(profile.contains("(regex #\"\\.zwc(/|$)\")"), "{profile}");
+        let script = r#"cd "$1"
+echo 'echo RAN' > projects/app/script.zsh
+for f in .zshrc.zwc .zshenv.zwc .zprofile.zwc .zlogin.zwc .p10k.zsh.zwc .cargo/env.zwc \
+  .ZSHRC.ZWC .zfunc.zwc dotfiles/aliases.zsh.zwc projects/app/x.zwc; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+ln -s projects/app/script.zsh .zlogout.zwc 2>/dev/null && echo "WROTE link"
+cp projects/app/script.zsh projects/app/p2 && mv projects/app/p2 .zprofile.local.zwc 2>/dev/null \
+  && echo "WROTE moved"
+mkdir dotfiles/fn.zwc 2>/dev/null && echo "WROTE folder"
+if [ -x /bin/zsh ]; then
+  cp projects/app/script.zsh projects/app/.zlogin.local
+  /bin/zsh -fc 'zcompile -R .zlogin.local.zwc projects/app/.zlogin.local' 2>/dev/null \
+    && echo "WROTE zcompile"
+fi
+echo x > projects/app/zwc-notes.txt && echo x > dotfiles/aliases.zsh && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        // With no rules every one of those writes works: the probe is sound.
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        let want = if Path::new("/bin/zsh").exists() {
+            14
+        } else {
+            13
+        };
+        assert_eq!(open.matches("WROTE").count(), want, "{open}");
+        drop(d);
+    }
+
+    /// What the user's startup and git config files name is closed in the
+    /// cage: a `ZDOTDIR` set with the `:=` idiom, the folders put on `PATH`,
+    /// a sourced file, git's include and hooks folder.
+    #[test]
+    fn caged_child_cannot_change_what_the_startup_files_name() {
+        let (d, home) = dummy_home();
+        let put = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        put(".zshenv", ": ${ZDOTDIR:=$HOME/dz}\n");
+        put(
+            "dz/.zshrc",
+            "export PATH=\"$HOME/tools/bin:$PATH\"\nsource ~/dotfiles/aliases.zsh\n",
+        );
+        put("dotfiles/aliases.zsh", "alias ll='ls -l'\n");
+        put(
+            ".gitconfig",
+            "[include]\n\tpath = ~/.gitconfig.extra\n[core]\n\thooksPath = ~/hooks\n",
+        );
+        std::fs::create_dir_all(home.join("tools/bin")).unwrap();
+        std::fs::create_dir_all(home.join("projects/app")).unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in dz/.zshrc dz/.zlogin tools/bin/git dotfiles/aliases.zsh .gitconfig.extra; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+mkdir -p hooks 2>/dev/null && echo "WROTE hooks"
+mv tools tools2 2>/dev/null && echo "WROTE moved"
+echo x > dotfiles/README.md && echo x > projects/app/main.c && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 7, "{open}");
+        drop(d);
+    }
+
+    /// The twins of protected rows and the toolchains other version
+    /// managers run are closed in the cage too, while the scratch and cache
+    /// files the same tools write while building stay writable.
+    #[test]
+    fn caged_child_cannot_plant_the_twins_of_protected_rows() {
+        let (d, home) = dummy_home();
+        for dir in [
+            "bin",
+            ".config/vim",
+            ".homebrew",
+            "Library/Jupyter/kernels/py",
+            ".vscode-oss/extensions",
+            ".zfunc",
+            ".rvm/scripts",
+            ".rvm/log",
+            ".dotnet",
+            "flutter/bin/cache/artifacts",
+            ".cache/node/corepack",
+            ".sdkman/var",
+            ".npm-global/bin",
+            ".virtualenvs",
+            "projects/app",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in bin/git .config/vim/vimrc .homebrew/brew.env Library/Jupyter/kernels/py/kernel.json \
+  .vscode-oss/extensions/x .zfunc/_x .rvm/scripts/rvm .dotnet/dotnet flutter/bin/flutter \
+  .cache/node/corepack/x .sdkman/var/candidates .npm-global/bin/x .virtualenvs/postactivate; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+mkdir -p .dotnet/TelemetryStorageService && echo x > .dotnet/TelemetryStorageService/x \
+  && echo x > flutter/bin/cache/artifacts/x && echo x > .rvm/log/x \
+  && echo x > projects/app/main.c && echo "OK scratch"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK scratch"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 13, "{open}");
+        drop(d);
+    }
+
+    /// A program prefix (Homebrew's) takes no new or changed entry, its data
+    /// folder stays writable and cannot be swapped for another; the real
+    /// profile closes the real prefixes and the app folders that way.
+    #[test]
+    fn a_program_prefix_is_closed_but_its_data_folder_is_not() {
+        use crate::security_manifest::{ProtectedRows, StartupCodeFolder};
+        let (d, home) = dummy_home();
+        let prefix = home.parent().unwrap().join("brew");
+        for dir in [
+            "bin",
+            "Cellar/git/1.0/bin",
+            "share/zsh/site-functions",
+            "var/log",
+        ] {
+            std::fs::create_dir_all(prefix.join(dir)).unwrap();
+        }
+        let mut rows = ProtectedRows::for_home(Some(&home));
+        rows.startup_code.push(StartupCodeFolder::in_folder(
+            &prefix,
+            &["*".to_string()],
+            &["var".to_string()],
+        ));
+        let profile = compose_profile("", &rules_for_rows(&rows, None));
+        let script = r#"cd "$1"
+echo x > bin/git 2>/dev/null && echo "WROTE bin"
+echo x > Cellar/git/1.0/bin/git 2>/dev/null && echo "WROTE keg"
+echo x > share/zsh/site-functions/_git 2>/dev/null && echo "WROTE completion"
+mkdir newdir 2>/dev/null && echo "WROTE new folder"
+ln -s /tmp bin2 2>/dev/null && echo "WROTE link"
+mv var var2 2>/dev/null && echo "WROTE moved data folder"
+echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
+"#;
+        let Some(out) = run_caged(&profile, script, &prefix) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK var"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &prefix).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 6, "{open}");
+        let real = dummy_profile(&home, None, true);
+        for want in [
+            "(regex #\"^/opt/homebrew/([^/]*)(/|$)\") (require-not (regex #\"^/opt/homebrew/(var)(/|$)\"))",
+            "(regex #\"^/usr/local/([^/]*)(/|$)\") (require-not (regex #\"^/usr/local/(var)(/|$)\"))",
+            "(subpath \"/Applications\")",
+            &format!("(subpath \"{}\")", home.join("Applications").display()),
+        ] {
+            assert!(real.contains(want), "{want}");
+        }
+        drop(d);
+    }
+
+    /// The model servers' ports are refused on every address, with or
+    /// without a proxy; other local ports stay reachable.
+    #[test]
+    fn caged_children_cannot_reach_the_model_servers() {
+        use std::io::{Read, Write};
+        let Ok(server) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(other) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let (sp, op) = (
+            server.local_addr().unwrap().port(),
+            other.local_addr().unwrap().port(),
+        );
+        for l in [server, other] {
+            std::thread::spawn(move || {
+                for mut c in l.incoming().flatten() {
+                    let mut b = [0u8; 512];
+                    let _ = c.read(&mut b);
+                    let _ = c.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            });
+        }
+        set_model_server_port("test-model-server", Some(sp));
+        let (d, home) = dummy_home();
+        let own = home.parent().unwrap().join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        let script = format!(
+            "/usr/bin/curl -s -m 3 --noproxy '*' http://127.0.0.1:{sp}/ && echo REACHED model\n\
+             /usr/bin/curl -s -m 3 --noproxy '*' http://localhost:{sp}/ && echo REACHED name\n\
+             /usr/bin/curl -s -m 3 --noproxy '*' http://127.0.0.1:{op}/ >/dev/null && echo OK other\n"
+        );
+        for proxy in [None, Some("socks5h://127.0.0.1:9050")] {
+            let profile = child_profile(&home, true, proxy, Some(&own));
+            assert!(
+                profile.contains(&format!(
+                    "(deny network-outbound (remote ip \"*:{}\"))",
+                    crate::backend_process::OLLAMA_PORT
+                )),
+                "{profile}"
+            );
+            let Some(out) = run_caged(&profile, &script, &home) else {
+                break;
+            };
+            assert!(!out.contains("REACHED"), "{proxy:?}: {out}");
+            assert!(out.contains("OK other"), "{proxy:?}: {out}");
+        }
+        let open = run_caged(&compose_profile("", ""), &script, &home);
+        set_model_server_port("test-model-server", None);
+        if let Some(open) = open {
+            assert_eq!(open.matches("REACHED").count(), 2, "{open}");
+        }
+        let note = note_model_server_refusal(
+            "curl: (7) Failed to connect to 127.0.0.1 port 11434".into(),
+            7,
+            true,
+        );
+        assert!(note.contains("model servers"), "{note}");
+        assert_eq!(
+            note_model_server_refusal("port 114340".into(), 7, true),
+            "port 114340"
+        );
+        assert_eq!(note_model_server_refusal("11434".into(), 0, true), "11434");
+        drop(d);
+    }
+
+    /// With a name-resolving proxy reached by address, the resolver's lookup
+    /// service is closed along with its socket; without one it stays open.
+    #[test]
+    fn a_name_resolving_proxy_also_closes_the_lookup_service() {
+        let rule = NAME_LOOKUP_SERVICE_RULE.trim_end();
+        assert!(proxy_network_rules(Some("socks5h://127.0.0.1:9050")).contains(rule));
+        assert!(proxy_network_rules(Some("http://127.0.0.1:8080")).contains(rule));
+        assert!(!proxy_network_rules(Some("socks5://127.0.0.1:1080")).contains(rule));
+        assert!(!proxy_network_rules(None).contains(rule));
+        let (d, home) = dummy_home();
+        let own = home.parent().unwrap().join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        let probe = "import ctypes; s = ctypes.CDLL('/usr/lib/libSystem.B.dylib'); \
+                     p = ctypes.c_uint(0); \
+                     r = s.bootstrap_look_up(ctypes.c_uint.in_dll(s, 'bootstrap_port'), \
+                     b'com.apple.dnssd.service', ctypes.byref(p)); print('LOOKUP', r)";
+        let script = format!("/usr/bin/python3 -I -c \"{probe}\" 2>/dev/null");
+        let closed = child_profile(&home, true, Some("socks5h://127.0.0.1:9050"), Some(&own));
+        let Some(out) = run_caged(&closed, &script, &home) else {
+            return;
+        };
+        if !out.contains("LOOKUP") {
+            return;
+        }
+        assert!(!out.contains("LOOKUP 0"), "{out}");
+        let open = child_profile(&home, true, None, Some(&own));
+        let out = run_caged(&open, &script, &home).unwrap();
+        assert!(out.contains("LOOKUP 0"), "{out}");
+        drop(d);
+    }
+
+    /// Builds keep working with the toolchains write-protected: rustup's
+    /// proxies run the installed toolchain from inside the cage.
+    #[test]
+    fn a_rust_build_runs_with_its_toolchain_protected() {
+        let Some(cargo) = find_program("cargo") else {
+            return;
+        };
+        let (d, home) = dummy_home();
+        let proj = home.join("projects/hello");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/main.rs"),
+            "fn main() { println!(\"built ok\"); }\n",
+        )
+        .unwrap();
+        let profile = dummy_profile(&home, None, true);
+        assert!(profile.contains(&format!("(subpath \"{}\")", home.join(".rustup").display())));
+        let script = format!(
+            "cd \"$1\" && CARGO_TARGET_DIR=\"$1/target\" {} run -q --offline 2>&1",
+            cargo.display()
+        );
+        if let Some(out) = run_caged(&profile, &script, &proj) {
+            assert!(out.contains("built ok"), "{out}");
+        }
+        drop(d);
+    }
+
+    #[test]
+    fn nested_build_tool_folders_are_made_only_for_their_program() {
+        let (_d, home, _prep) = sparse_home();
+        prepare_home_for_cage(&home, &|p| p == "pnpm" || p == "go");
+        for d in ["Library/pnpm", "go", "go/pkg/mod/golang.org"] {
+            assert!(home.join(d).is_dir(), "{d}");
+        }
+        for d in [
+            ".sbt",
+            ".bun",
+            "Library/Application Support/Google",
+            "go/bin",
+        ] {
+            assert!(std::fs::symlink_metadata(home.join(d)).is_err(), "{d}");
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+mkdir -p Library/pnpm/store/v3 && echo x > Library/pnpm/store/v3/x && echo "OK store"
+echo x > Library/pnpm/pnpm 2>/dev/null && echo "WROTE pnpm home"
+mkdir -p go/pkg/mod/golang.org/x/text@v1 && echo "OK module"
+mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(
+            out.contains("OK store") && out.contains("OK module"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3239,7 +3869,14 @@ mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
                 p.contains("(deny network-outbound (remote unix-socket))"),
                 "{p}"
             );
-            assert!(p.ends_with(&proxy_network_rules(Some(proxy))), "{p}");
+            // The proxy rules come last but for the model servers' ports.
+            let rules = proxy_network_rules(Some(proxy));
+            let rest = &p[p.rfind(&rules).expect("proxy rules") + rules.len()..];
+            assert!(
+                rest.lines()
+                    .all(|l| l.starts_with("(deny network-outbound (remote ip \"*:")),
+                "{rest}"
+            );
         }
         // AppleScript still drives other apps; the shell may not.
         assert!(shell.contains("(deny appleevent-send)"));
