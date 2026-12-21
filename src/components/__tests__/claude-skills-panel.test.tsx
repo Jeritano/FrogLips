@@ -36,7 +36,7 @@ const fixtures: ClaudeSkillSummary[] = [
     name: "pdf-fill",
     description:
       "Fill an Anthropic-format PDF skill. Drives a small Python script in the bundled folder; chat agents call load_claude_skill to mount it.",
-    source_path: "/Users/joseph/skills/pdf-fill",
+    source_path: "/Users/someone/skills/pdf-fill",
     enabled: true,
     pinned: true,
     category: "Documents",
@@ -45,7 +45,7 @@ const fixtures: ClaudeSkillSummary[] = [
     id: 2,
     name: "docx-report",
     description: "Generate a Word document from a structured spec.",
-    source_path: "/Users/joseph/skills/docx-report",
+    source_path: "/Users/someone/skills/docx-report",
     enabled: false,
     pinned: false,
     category: "General",
@@ -58,7 +58,7 @@ const newPreview: ClaudeSkillPreview = {
   body_md: "# New\n\nBody text\n",
   allowed_tools: ["Read"],
   category: "General",
-  source_path: "/Users/joseph/skills/new-one",
+  source_path: "/Users/someone/skills/new-one",
   content_sha256: "abc123",
   existing: null,
 };
@@ -73,7 +73,7 @@ const fullFixture: ClaudeSkillRow = {
 
 // Track the value returned from the next folder-picker call. Reset per test.
 let dialogOpenResult: string | string[] | null =
-  "/Users/joseph/skills/pdf-fill";
+  "/Users/someone/skills/pdf-fill";
 const dialogOpenSpy = vi.fn(async () => dialogOpenResult);
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -148,7 +148,7 @@ async function mount(
 describe("ClaudeSkillsPanel", () => {
   beforeEach(async () => {
     const { api } = await import("../../lib/tauri-api");
-    dialogOpenResult = "/Users/joseph/skills/pdf-fill";
+    dialogOpenResult = "/Users/someone/skills/pdf-fill";
     dialogOpenSpy.mockClear();
     (api.claudeSkillList as ReturnType<typeof vi.fn>).mockClear();
     (api.claudeSkillList as ReturnType<typeof vi.fn>).mockResolvedValue(
@@ -212,13 +212,13 @@ describe("ClaudeSkillsPanel", () => {
     const path1 = h.container.querySelector(
       '[data-testid="claude-skills-path-pdf-fill"]',
     );
-    expect(path1?.textContent).toBe("/Users/joseph/skills/pdf-fill");
+    expect(path1?.textContent).toBe("/Users/someone/skills/pdf-fill");
 
     expect(row2.textContent).toContain("docx-report");
     const path2 = h.container.querySelector(
       '[data-testid="claude-skills-path-docx-report"]',
     );
-    expect(path2?.textContent).toBe("/Users/joseph/skills/docx-report");
+    expect(path2?.textContent).toBe("/Users/someone/skills/docx-report");
 
     // Status chips reflect the fixture state.
     const enabled1 = h.container.querySelector(
@@ -243,7 +243,7 @@ describe("ClaudeSkillsPanel", () => {
 
   it("shows the skill for review and imports only after confirming", async () => {
     const { api } = await import("../../lib/tauri-api");
-    dialogOpenResult = "/Users/joseph/skills/new-one";
+    dialogOpenResult = "/Users/someone/skills/new-one";
 
     const h = await mount();
     const importBtn = h.container.querySelector(
@@ -256,7 +256,7 @@ describe("ClaudeSkillsPanel", () => {
 
     expect(dialogOpenSpy).toHaveBeenCalledTimes(1);
     expect(api.claudeSkillPreview).toHaveBeenCalledWith(
-      "/Users/joseph/skills/new-one",
+      "/Users/someone/skills/new-one",
     );
     // Nothing is written before the user confirms.
     expect(api.claudeSkillImport).not.toHaveBeenCalled();
@@ -275,7 +275,7 @@ describe("ClaudeSkillsPanel", () => {
     });
     await flush();
     expect(api.claudeSkillImport).toHaveBeenCalledWith(
-      "/Users/joseph/skills/new-one",
+      "/Users/someone/skills/new-one",
       false,
       { sha256: "abc123", name: undefined },
     );
@@ -285,7 +285,7 @@ describe("ClaudeSkillsPanel", () => {
 
   it("does not flag the line endings of a CRLF skill as hidden characters", async () => {
     const { api } = await import("../../lib/tauri-api");
-    dialogOpenResult = "/Users/joseph/skills/new-one";
+    dialogOpenResult = "/Users/someone/skills/new-one";
     const showReview = async (body_md: string) => {
       (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
         ...newPreview,
@@ -313,7 +313,7 @@ describe("ClaudeSkillsPanel", () => {
 
   it("shows what changed before replacing an existing skill", async () => {
     const { api } = await import("../../lib/tauri-api");
-    dialogOpenResult = "/Users/joseph/skills/pdf-fill-v2";
+    dialogOpenResult = "/Users/someone/skills/pdf-fill-v2";
     (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
       ...newPreview,
       name: "pdf-fill",
@@ -346,7 +346,7 @@ describe("ClaudeSkillsPanel", () => {
     });
     await flush();
     expect(api.claudeSkillImport).toHaveBeenLastCalledWith(
-      "/Users/joseph/skills/pdf-fill-v2",
+      "/Users/someone/skills/pdf-fill-v2",
       true,
       { sha256: "abc123", name: "pdf-fill" },
     );
@@ -485,7 +485,7 @@ describe("ClaudeSkillsPanel", () => {
     await flush();
 
     expect(api.claudeSkillPreview).toHaveBeenCalledWith(
-      "/Users/joseph/skills/pdf-fill",
+      "/Users/someone/skills/pdf-fill",
     );
     const review = h.container.querySelector(
       '[data-testid="claude-skills-import-review"]',
