@@ -1415,7 +1415,7 @@ button.cancel {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 200;
+  z-index: var(--z-approval);
   animation: fadeIn var(--dur-fast) var(--ease-out);
 }
 /* Drop the behind-modal blur when the OS requests reduced transparency; the
