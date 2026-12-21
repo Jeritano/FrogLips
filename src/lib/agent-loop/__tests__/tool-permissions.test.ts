@@ -357,9 +357,45 @@ describe("coveredByAdvanceApproval", () => {
       ),
     ).toBe(true);
   });
+
+  it("after an unasked file change, remembered project commands ask again", () => {
+    const given = {
+      ...none,
+      approvedShellPrefixes: ["npm test", "cargo build", "make check", "git status"],
+    };
+    const run = (command: string, filesChangedUnasked: boolean) =>
+      coveredByAdvanceApproval(
+        "run_shell",
+        { command },
+        "normal",
+        { ...given, filesChangedUnasked },
+        WS,
+      );
+    for (const c of ["npm test", "cargo build", "make check"]) {
+      expect(run(c, false), c).toBe(true);
+      expect(run(c, true), c).toBe(false);
+    }
+    // Reading commands stay covered.
+    expect(run("git status", true)).toBe(true);
+    const all = { ...none, approveAllShell: true, filesChangedUnasked: true };
+    expect(
+      coveredByAdvanceApproval("run_shell", { command: "npm test" }, "normal", all, WS),
+    ).toBe(false);
+    expect(
+      coveredByAdvanceApproval("run_shell", { command: "git status" }, "normal", all, WS),
+    ).toBe(true);
+  });
 });
 
 describe("policyDecisionFor", () => {
+  it("a policy-approved project command asks once the run changed files unasked", () => {
+    const policy = { allowed_shell_prefixes: ["npm test"] } as ProjectPolicy;
+    const decide = (unasked: boolean) =>
+      policyDecisionFor(policy, "run_shell", { command: "npm test" }, "normal", WS, unasked);
+    expect(decide(false)).toBe("auto");
+    expect(decide(true)).toBe("needs-confirm");
+  });
+
   const user = (p: Partial<ProjectPolicy>): ProjectPolicy => ({
     source_path: "/Users/me/.config/froglips/policy.json",
     ...p,
