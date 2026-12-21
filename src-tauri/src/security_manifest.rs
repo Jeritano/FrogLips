@@ -30,9 +30,9 @@ fn is_ignorable(c: char) -> bool {
 
 /// A file name folded so that every spelling macOS treats as the same name
 /// folds to the same string: canonical decomposition, full case folding
-/// (`ſ`→`s`, `K`→`k`, `ﬁ`→`fi`) and the HFS+-ignored characters removed. It errs
-/// toward calling names equal, so use it for deny checks only, never to decide
-/// that a path is allowed.
+/// (`ſ`→`s`, `K`→`k`, `ﬁ`→`fi`, `ẞ`→`ss`) and the HFS+-ignored characters
+/// removed. It errs toward calling names equal, so use it for deny checks only,
+/// never to decide that a path is allowed.
 pub fn fold_name(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
@@ -40,6 +40,8 @@ pub fn fold_name(s: &str) -> String {
     let folded: String = s
         .nfd()
         .filter(|c| !is_ignorable(*c))
+        // Capital sharp s lowercases to `ß`, whose fold is `ss`.
+        .map(|c| if c == '\u{1E9E}' { '\u{DF}' } else { c })
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect();
@@ -671,6 +673,8 @@ mod tests {
             (".g\u{200C}it", ".git"),
             ("Stra\u{DF}e", "strasse"),
             ("Cafe\u{301}", "caf\u{E9}"),
+            (".pgpa\u{1E9E}", ".pgpass"),
+            (".\u{1E9E}h", ".ssh"),
         ] {
             assert_eq!(fold_name(a), fold_name(b), "{a} vs {b}");
         }
@@ -705,7 +709,13 @@ mod tests {
 
     #[test]
     fn lookalike_hidden_names_are_flagged_and_ordinary_names_are_not() {
-        for n in [".zſhenv", ".ba\u{17F}hrc", ".\u{212A}ube", ".zsh\u{200D}rc"] {
+        for n in [
+            ".zſhenv",
+            ".ba\u{17F}hrc",
+            ".\u{212A}ube",
+            ".zsh\u{200D}rc",
+            ".pgpa\u{1E9E}",
+        ] {
             assert!(is_lookalike_hidden_name(n), "{n}");
         }
         for n in [
