@@ -276,7 +276,10 @@ const ROOM_WIDE_MENTIONS: &[&str] = &["channel", "here", "everyone", "all", "roo
 
 /// Put a zero-width space after the `@` of every room-wide mention (`@here`,
 /// `@channel`, `@everyone`, `@all`, `@room`, any case), so no platform reads
-/// it as one. An `@` inside a word, as in an e-mail address, is left alone.
+/// it as one. Punctuation after the word does not hide it (Mattermost trims
+/// `.`, `_`, `:` and `-` before it looks), so `@channel_` and `@here-now` are
+/// broken; only a longer name joined by `_`, such as `@all_hands`, is kept.
+/// An `@` inside a word, as in an e-mail address, is left alone.
 pub(crate) fn break_room_mentions(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 8);
@@ -288,14 +291,20 @@ pub(crate) fn break_room_mentions(text: &str) -> String {
         let rest = &chars[i + 1..];
         let hit = ROOM_WIDE_MENTIONS.iter().any(|w| {
             let n = w.chars().count();
-            rest.len() >= n
-                && rest[..n]
+            if rest.len() < n
+                || !rest[..n]
                     .iter()
                     .zip(w.chars())
                     .all(|(a, b)| a.to_ascii_lowercase() == b)
-                && rest
-                    .get(n)
-                    .is_none_or(|c| !(c.is_alphanumeric() || *c == '_'))
+            {
+                return false;
+            }
+            let tail = rest[n..]
+                .iter()
+                .take_while(|c| matches!(c, '.' | '_' | ':' | '-'))
+                .count();
+            rest[n..n + tail].iter().any(|c| *c != '_')
+                || rest.get(n + tail).is_none_or(|c| !c.is_alphanumeric())
         });
         if hit {
             out.push('\u{200B}');
@@ -333,6 +342,12 @@ mod tests {
             "ping @room.",
             "@here.example",
             "@ALL, please",
+            "@channel_",
+            "@here__.",
+            "@all_ now",
+            "@everyone-:",
+            "x.@channel go",
+            "@here-and-now and @channel.name",
         ] {
             let d = break_room_mentions(s);
             for w in ROOM_WIDE_MENTIONS {
@@ -346,6 +361,7 @@ mod tests {
             "Mail bob@here.com or ann@all.example",
             "@alice and @allison and @heresy",
             "@all_hands is a group name",
+            "@here_x and @channel__ops",
             "no mentions",
         ] {
             assert_eq!(break_room_mentions(s), s);
