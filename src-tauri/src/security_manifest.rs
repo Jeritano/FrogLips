@@ -328,7 +328,17 @@ impl ProtectedRows {
         let m = manifest();
         let mut links = Vec::new();
         let read = rows_and_real_locations(m.absolute_read(), m.home_read(), home, &mut links);
-        let write = rows_and_real_locations(m.absolute_write(), m.home_write(), home, &mut links);
+        // Folders the programs the app runs outside the sandbox load code from.
+        let runtime: Vec<String> = crate::programs::runtime_folders(home)
+            .into_iter()
+            .filter_map(|p| p.to_str().map(str::to_string))
+            .collect();
+        let write = rows_and_real_locations(
+            m.absolute_write().chain(runtime.iter().map(String::as_str)),
+            m.home_write(),
+            home,
+            &mut links,
+        );
         let sandbox_deny = rows_and_real_locations(
             m.absolute_sandbox_deny(),
             m.home_sandbox_deny(),

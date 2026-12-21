@@ -421,7 +421,9 @@ export const api = {
   // ── llmpm (LLM package manager: install + serve HF models locally) ─────
   /** Whether the `llmpm` CLI is on the machine + its resolved path. */
   llmpmAvailable: () =>
-    invoke<{ available: boolean; bin: string | null }>("llmpm_available"),
+    invoke<{ available: boolean; bin: string | null; reason: string | null }>(
+      "llmpm_available",
+    ),
   /** Installed llmpm models (scanned from ~/.llmpm/models). */
   llmpmInstalledModels: () =>
     invoke<{ repo: string; backend: string }[]>("llmpm_installed_models"),

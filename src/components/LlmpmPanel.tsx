@@ -123,6 +123,7 @@ export function LlmpmPanel({
   onBackendsChanged?: () => void;
 }) {
   const [available, setAvailable] = useState<boolean | null>(null);
+  const [missingReason, setMissingReason] = useState<string | null>(null);
   const [installed, setInstalled] = useState<
     { repo: string; backend: string }[]
   >([]);
@@ -160,7 +161,10 @@ export function LlmpmPanel({
   useEffect(() => {
     api
       .llmpmAvailable()
-      .then((a) => setAvailable(a.available))
+      .then((a) => {
+        setAvailable(a.available);
+        setMissingReason(a.reason ?? null);
+      })
       .catch(() => setAvailable(false));
     void refreshInstalled();
     void refreshServe();
@@ -300,11 +304,18 @@ export function LlmpmPanel({
           <strong>llmpm not found.</strong> Install it, then reopen:
         </p>
         <pre className="ui-input" style={{ padding: "var(--space-3)" }}>
-          pip install llmpm # or: npm install -g llmpm
+          python3 -m venv ~/.llmpm/venv && ~/.llmpm/venv/bin/pip install llmpm
         </pre>
+        {missingReason && (
+          <p style={{ color: "var(--text-3)", fontSize: "var(--fs-xs)" }}>
+            {missingReason}
+          </p>
+        )}
         <p style={{ color: "var(--text-3)", fontSize: "var(--fs-xs)" }}>
-          Installed but not detected? Set the <code>LLMPM_BIN</code> env var to
-          its path.
+          pipx, uv tool and Homebrew installs work too. Froglips runs llmpm
+          only where the agent sandbox cannot change it or the code it loads;
+          to use another copy, set the <code>LLMPM_BIN</code> env var to its
+          path, and the sandbox is kept out of that copy too.
         </p>
       </div>
     );

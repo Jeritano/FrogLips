@@ -16,8 +16,9 @@
 //!     from a web page, and the server exits with the app.
 //!   * The server counts as ready only once that child itself listens on
 //!     127.0.0.1 and answers there, and chats reach it only while it runs.
-//!   * Binary discovery: `LLMPM_BIN` env → PATH (`which`) → common venv/user
-//!     locations. Configurable later via settings if needed.
+//!   * Binary discovery: `LLMPM_BIN` env → `~/.llmpm/venv` → the system and
+//!     app folders of `programs.rs`, each only where the agent sandbox cannot
+//!     change the program or the code it loads.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -88,6 +89,8 @@ impl ServeProc {
 pub struct LlmpmAvailability {
     pub available: bool,
     pub bin: Option<String>,
+    /// Why llmpm cannot be used, when it cannot.
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -107,20 +110,35 @@ pub struct LlmpmServeStatus {
     pub base_url: Option<String>,
 }
 
-/// Resolve the `llmpm` executable. Order: `LLMPM_BIN` env (the user's own
-/// choice), then llmpm's own environment, then the folders `programs.rs`
-/// trusts. Only paths the agent sandbox cannot replace are used.
+/// Where llmpm is looked for first: `LLMPM_BIN` (the user's own choice, an
+/// absolute path), then llmpm's own environment.
+fn llmpm_preferred() -> Vec<PathBuf> {
+    std::env::var_os("LLMPM_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .into_iter()
+        .chain(dirs::home_dir().map(|h| h.join(".llmpm/venv/bin/llmpm")))
+        .collect()
+}
+
+/// Resolve the `llmpm` executable: [`llmpm_preferred`], then the folders
+/// `programs.rs` trusts. Only paths the agent sandbox cannot change are used.
 fn llmpm_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("LLMPM_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    dirs::home_dir()
-        .map(|h| h.join(".llmpm/venv/bin/llmpm"))
-        .filter(|p| crate::programs::trusted(p))
+    llmpm_preferred()
+        .into_iter()
+        .find(|p| crate::programs::trusted(p))
         .or_else(|| crate::programs::find("llmpm"))
+}
+
+/// Why [`llmpm_bin`] found nothing, and how to install llmpm where it does.
+fn llmpm_missing() -> String {
+    let tried = llmpm_preferred().into_iter().find(|p| p.is_file());
+    crate::programs::not_found_message(
+        "llmpm",
+        tried.as_deref(),
+        "Install it into its own environment with: python3 -m venv ~/.llmpm/venv && \
+         ~/.llmpm/venv/bin/pip install llmpm (pipx install llmpm and Homebrew also work).",
+    )
 }
 
 /// llmpm's home: `LLMPM_HOME` when set to an absolute path, else `~/.llmpm`.
@@ -139,10 +157,12 @@ pub fn llmpm_available() -> LlmpmAvailability {
         Some(p) => LlmpmAvailability {
             available: true,
             bin: Some(p.display().to_string()),
+            reason: None,
         },
         None => LlmpmAvailability {
             available: false,
             bin: None,
+            reason: Some(llmpm_missing()),
         },
     }
 }
@@ -214,7 +234,7 @@ pub async fn llmpm_install(
     validate_repo(&repo)?;
     // Downloads wait while the proxy choice is unknown.
     crate::net::check_not_held()?;
-    let bin = llmpm_bin().ok_or("llmpm not found on PATH (install: pip install llmpm)")?;
+    let bin = llmpm_bin().ok_or_else(llmpm_missing)?;
     let home = llmpm_home().ok_or("cannot resolve home directory")?;
     let mut cmd = Command::new(&bin);
     cmd.arg("install").arg(&repo);
@@ -651,7 +671,7 @@ pub async fn llmpm_serve(
 ) -> Result<LlmpmServeStatus, String> {
     let repo = repo.trim().to_string();
     validate_repo(&repo)?;
-    let bin = llmpm_bin().ok_or("llmpm not found on PATH")?;
+    let bin = llmpm_bin().ok_or_else(llmpm_missing)?;
     let home = llmpm_home().ok_or("cannot resolve home directory")?;
     check_no_shipped_code(&installed_dir(&home, &repo)?, &repo)?;
     let serve = serve_command(&bin, dirs::home_dir().as_deref())?;

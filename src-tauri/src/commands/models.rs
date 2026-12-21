@@ -560,7 +560,11 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     .flatten()
     .map(|bin| (bin, "download"))
     .collect();
-    let mut last_err = String::from("no huggingface CLI found");
+    let mut last_err = crate::programs::not_found_message(
+        "hf",
+        Some(&home.join(".venvs/mlx/bin/hf")),
+        "Install it with: ~/.venvs/mlx/bin/pip install -U huggingface_hub",
+    );
     for (bin, sub) in candidates {
         if !crate::programs::trusted(&bin) {
             continue;

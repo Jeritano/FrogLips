@@ -948,10 +948,11 @@ fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
 /// The `ollama` program the app runs, by absolute path (see `programs.rs`).
 pub(crate) fn ollama_program() -> Result<std::path::PathBuf> {
     crate::programs::find("ollama").ok_or_else(|| {
-        anyhow!(
-            "ollama was not found in /usr/local/bin, /opt/homebrew/bin or the other folders \
-             Froglips trusts (is ollama installed?)"
-        )
+        anyhow!(crate::programs::not_found_message(
+            "ollama",
+            None,
+            "Install it with Homebrew (brew install ollama) or from ollama.com.",
+        ))
     })
 }
 
