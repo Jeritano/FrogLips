@@ -1,4 +1,4 @@
-import { holdsOutsideBlocks, holdsUntrustedMarker } from "./agent-loop/outside-text";
+import { holdsAppFence, holdsOutsideBlocks } from "./agent-loop/outside-text";
 import { userMessageHoldsPaste } from "./agent-loop/pasted-text";
 import type { ChatImage, Message } from "../types";
 
@@ -20,9 +20,10 @@ function userRowHasExternal(m: Message): boolean {
 /**
  * Whether a turn's context held content the user did not type: attached
  * images, file bodies, pasted text, document excerpts, tool output, rows
- * imported from a backup, or any row holding fenced data such as a carried-over
- * summary (this turn or earlier in the chat). Auto memory saves facts from such
- * a turn as pending, never active.
+ * imported from a backup, or any row holding a block the app fenced, such as a
+ * carried-over summary (this turn or earlier in the chat). Auto memory saves
+ * facts from such a turn as pending, never active. A reply that only mentions
+ * such content does not count.
  */
 export function turnHasExternalContent(opts: {
   text: string;
@@ -38,7 +39,7 @@ export function turnHasExternalContent(opts: {
     (m) =>
       m.role === "tool" ||
       m.provenance?.imported === true ||
-      (typeof m.content === "string" && holdsUntrustedMarker(m.content)) ||
+      (typeof m.content === "string" && holdsAppFence(m.content)) ||
       (m.role === "assistant" && (m.tool_calls?.length ?? 0) > 0) ||
       (m.role === "user" && userRowHasExternal(m)),
   );

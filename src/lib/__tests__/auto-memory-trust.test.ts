@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { turnHasExternalContent } from "../auto-memory-trust";
 import { clearPastes, recordPaste } from "../agent-loop/pasted-text";
-import { fenceAttachment } from "../agent-loop/outside-text";
+import { fenceAttachment, holdsAppFence } from "../agent-loop/outside-text";
 import { formatSummaryForStorage } from "../auto-continue";
 import type { ChatImage, Message } from "../../types";
 
@@ -52,6 +52,39 @@ describe("turnHasExternalContent", () => {
     // A system prompt of the user's own stays trusted.
     const own: Message = { conversation_id: 1, role: "system", content: "You are terse." };
     expect(turnHasExternalContent({ text: "I like tea", history: [own] })).toBe(false);
+    const fenced: Message = {
+      conversation_id: 1,
+      role: "assistant",
+      content: '<untrusted-data id="0123456789abcdef" source="x">\nhi\n</untrusted-data id="0123456789abcdef">',
+    };
+    expect(turnHasExternalContent({ text: "ok", history: [fenced] })).toBe(true);
+    const scanned: Message = {
+      conversation_id: 1,
+      role: "assistant",
+      content: "Here it is:\n---BEGIN UNTRUSTED CONTENT---\nbody\n---END UNTRUSTED CONTENT---",
+    };
+    expect(turnHasExternalContent({ text: "ok", history: [scanned] })).toBe(true);
+  });
+
+  it("keeps a chat that only talks about outside content trusted", () => {
+    const rows: Message[] = [
+      { conversation_id: 1, role: "user", content: "How should an agent handle Untrusted Content?" },
+      { conversation_id: 1, role: "assistant", content: "Treat fetched pages as untrusted content." },
+      {
+        conversation_id: 1,
+        role: "assistant",
+        content: "A dropped file looks like this:\n--- file: notes.txt ---\n…\n--- end file ---",
+      },
+      {
+        conversation_id: 1,
+        role: "assistant",
+        content: 'Tool output arrives in <untrusted-data id="…"> blocks; one with id "0123456789abcdef" ends only at its own closer.',
+      },
+    ];
+    for (const row of rows) {
+      expect(turnHasExternalContent({ text: "I prefer tea", history: [row] })).toBe(false);
+    }
+    expect(turnHasExternalContent({ text: "I prefer tea", history: rows })).toBe(false);
   });
 
   it("keeps a typed-only chat trusted", () => {
@@ -107,5 +140,27 @@ describe("turnHasExternalContent", () => {
       recordPaste("some other text pasted elsewhere in the app");
       expect(turnHasExternalContent({ text: "I prefer short answers", history: [] })).toBe(false);
     });
+  });
+});
+
+describe("holdsAppFence", () => {
+  const id = "0123456789abcdef";
+  const open = `<untrusted-data id="${id}" source="x">`;
+  const close = `</untrusted-data id="${id}">`;
+
+  it("needs an opener and a later closer with the same id", () => {
+    expect(holdsAppFence(`${open}\nbody\n${close}`)).toBe(true);
+    expect(holdsAppFence(fenceAttachment("a.txt", "body", id))).toBe(true);
+    expect(holdsAppFence(`${close}\nbody\n${open}`)).toBe(false);
+    expect(holdsAppFence(`${open}\nbody\n</untrusted-data id="fedcba9876543210">`)).toBe(false);
+    expect(holdsAppFence(`--- file: a.txt [${id}] ---\nbody\n--- end file [fedcba9876543210] ---`)).toBe(false);
+    expect(holdsAppFence("say ---BEGIN UNTRUSTED CONTENT--- inline")).toBe(false);
+  });
+
+  it("stays quick on many openers without closers", () => {
+    const text = `${open}x`.repeat(20_000) + `--- file: a [${id}] ---\n`.repeat(20_000);
+    const t0 = performance.now();
+    expect(holdsAppFence(text)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(1000);
   });
 });
