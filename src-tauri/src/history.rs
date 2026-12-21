@@ -4028,6 +4028,15 @@ mod tests {
         assert_eq!(mem_n, 1, "vec_memories backfilled");
     }
 
+    /// Each rung is one above the last, starting at 1, so no rung is skipped
+    /// on a database already past a repeated number.
+    #[test]
+    fn migration_rungs_rise_one_at_a_time() {
+        for (i, m) in MIGRATIONS.iter().enumerate() {
+            assert_eq!(m.version, i as i64 + 1, "rung {i}");
+        }
+    }
+
     fn user_version(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
