@@ -852,8 +852,11 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
 pub fn save(s: &Settings) -> std::io::Result<()> {
     // Applies to the next request; cached clients are tied to their proxy.
     // Settings without a proxy keep the active one (see net::proxy_for_save).
+    let proxy_before = crate::net::proxy_url();
     let (proxy, confirmed) =
         crate::net::proxy_for_save(s.web_proxy.clone(), s.web_proxy_confirmed.clone());
+    // Local MCP servers started under another proxy setting may go direct.
+    crate::mcp::after_proxy_change(proxy_before);
     let Some(p) = settings_path() else {
         return Ok(());
     };

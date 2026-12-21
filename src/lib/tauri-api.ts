@@ -210,6 +210,7 @@ import type {
   McpServerInfo,
   McpToolDescriptor,
   McpRegistryEntry,
+  McpTokenStatus,
   Memory,
   Message,
   MessageSearchHit,
@@ -1312,7 +1313,8 @@ export const api = {
   },
   // Connect a remote (streamable-HTTP) MCP server. Reuses the
   // `mcp_start_server` approval binding with the endpoint URL standing in for
-  // the command (empty args/env). The token is stored in the Keychain by Rust.
+  // the command (empty args/env). A pasted token is stored in the Keychain by
+  // Rust, bound to the URL's origin, once the connection succeeds.
   mcpStartRemoteServer: async (name: string, url: string, token?: string) => {
     const approval = await mintApproval("mcp_start_server", {
       mcp_command: url,
@@ -1340,10 +1342,13 @@ export const api = {
       approval,
     });
   },
-  mcpRemoteHasToken: (name: string) =>
-    invoke<boolean>("mcp_remote_has_token", { name }),
-  mcpDeleteRemoteToken: (name: string) =>
-    invoke<void>("mcp_delete_remote_token", { name }),
+  // What a saved token would do when connecting `name` to `url` (a token is
+  // only ever sent to the server it was saved for).
+  mcpRemoteTokenStatus: (name: string, url: string) =>
+    invoke<McpTokenStatus>("mcp_remote_token_status", { name, url }),
+  // Stop a server and delete every credential stored for it.
+  mcpRemoveServer: (name: string) =>
+    invoke<void>("mcp_remove_server", { name }),
   mcpRegistrySearch: (source: string, query?: string) =>
     invoke<McpRegistryEntry[]>("mcp_registry_search", {
       source,

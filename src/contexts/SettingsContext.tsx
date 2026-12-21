@@ -12,6 +12,7 @@ import { api } from "../lib/tauri-api";
 import { registerCustomBackendHosts } from "../lib/inference-gate";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { logDiag } from "../lib/diagnostics";
+import { migrateLegacyMcpCache } from "../lib/mcp-servers";
 import type { AppSettings } from "../types";
 
 /* ── Central settings store ───────────────────────────────────────────────
@@ -123,10 +124,19 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     [store],
   );
 
-  // Single initial fetch on mount.
+  // Single initial fetch on mount; then retire the legacy MCP cache.
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void refresh().then((s) =>
+      migrateLegacyMcpCache(s, updateSettings).catch((err) =>
+        logDiag({
+          level: "warn",
+          source: "mcp",
+          message: "legacy MCP server cache migration failed",
+          detail: err,
+        }),
+      ),
+    );
+  }, [refresh, updateSettings]);
 
   // Single `settings-changed` listener for the whole app: any save anywhere
   // (this window or another) re-fetches and refreshes the store.

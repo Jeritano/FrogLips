@@ -99,6 +99,32 @@ describe("SettingsProvider", () => {
     expect(gets).toHaveLength(1);
   });
 
+  it("drops the legacy MCP server cache at start, without opening any MCP view", async () => {
+    store = { mcp_servers: [{ name: "gh", command: "npx" }] };
+    const mem = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => void mem.set(k, String(v)),
+        removeItem: (k: string) => void mem.delete(k),
+        clear: () => mem.clear(),
+        key: (i: number) => Array.from(mem.keys())[i] ?? null,
+        get length() {
+          return mem.size;
+        },
+      } satisfies Storage,
+    });
+    localStorage.setItem(
+      "mcp.servers",
+      JSON.stringify([{ name: "gh", command: "npx", env: { T: "ghp_SECRET" } }]),
+    );
+    mount(null);
+    await flush();
+    await flush();
+    expect(localStorage.getItem("mcp.servers")).toBeNull();
+  });
+
   it("subscribes to settings-changed exactly once", async () => {
     function Probe() {
       useSettings();

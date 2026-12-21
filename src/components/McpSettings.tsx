@@ -6,6 +6,12 @@ import {
   readCachedConfigs,
   reconcileConfigs,
   persistConfigs,
+  startMcpConfig,
+  removeMcpConfig,
+  saveStartedConfig,
+  normalizeServerName,
+  isRemoteConfig,
+  errorText,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -109,7 +115,10 @@ export function McpSettings({ onConfigsChanged }: Props) {
         if (cancelled) return;
         const { configs: reconciled, migrated } = reconcileConfigs(s);
         setConfigs(reconciled);
-        if (migrated) void persistConfigs(reconciled, updateSettings);
+        if (migrated)
+          persistConfigs(reconciled, updateSettings).catch((e) =>
+            setErr(`Couldn't save MCP servers: ${errorText(e)}`),
+          );
       })
       .catch(() => {
         /* keep the cached list — settings_get unavailable this session */
@@ -119,21 +128,17 @@ export function McpSettings({ onConfigsChanged }: Props) {
     };
   }, [getSettings, updateSettings]);
 
-  function persist(next: McpServerConfig[]) {
-    setConfigs(next);
-    // Mirror to backend so auto-start works next launch. Failures are
-    // non-fatal — the user can still operate the servers this session.
-    void persistConfigs(next, updateSettings);
-    onConfigsChanged?.();
-  }
-
-  async function startConfig(cfg: McpServerConfig) {
+  // Starts local and remote servers alike (a remote restart reuses only a
+  // token saved for that server's address).
+  async function startConfig(cfg: McpServerConfig): Promise<boolean> {
     setErr(null);
     try {
-      await api.mcpStartServer(cfg.name, cfg.command, cfg.args, cfg.env);
+      await startMcpConfig(cfg);
       refresh();
+      return true;
     } catch (e) {
-      setErr(`Start '${cfg.name}': ${e}`);
+      setErr(`Start '${cfg.name}': ${errorText(e)}`);
+      return false;
     }
   }
 
@@ -159,26 +164,28 @@ export function McpSettings({ onConfigsChanged }: Props) {
     await startConfig(cfg);
   }
 
+  // Same removal path as the Tools hub: save the list without the server,
+  // then stop it and delete every credential stored for it.
   async function removeConfig(name: string) {
-    await stopServer(name).catch((err) =>
-      logDiag({
-        level: "warn",
-        source: "mcp",
-        message: `removeConfig: stop '${name}' threw before removal`,
-        detail: err,
-      }),
-    );
-    persist(configs.filter((c) => c.name !== name));
+    setErr(null);
+    try {
+      setConfigs(await removeMcpConfig(configs, name, updateSettings));
+      onConfigsChanged?.();
+    } catch (e) {
+      setErr(`Couldn't remove '${name}': ${errorText(e)}`);
+    }
+    refresh();
   }
 
-  function addServer() {
+  async function addServer() {
     setErr(null);
-    const name = draftName.trim();
+    const rawName = draftName.trim();
     const command = draftCommand.trim();
-    if (!name || !command) {
+    if (!rawName || !command) {
       setErr("Name and command are required.");
       return;
     }
+    const name = normalizeServerName(rawName);
     if (configs.some((c) => c.name === name)) {
       setErr(`A server named '${name}' already exists.`);
       return;
@@ -202,13 +209,23 @@ export function McpSettings({ onConfigsChanged }: Props) {
       }
     }
     const cfg: McpServerConfig = { name, command, args, env, enabled: true };
-    persist([...configs, cfg]);
+    // Start first and save only a server that actually connected, so a broken
+    // command is never relaunched at every app start. The draft stays open on
+    // failure so nothing typed is lost.
+    if (!(await startConfig(cfg))) return;
+    try {
+      setConfigs(await saveStartedConfig(configs, cfg, updateSettings));
+      onConfigsChanged?.();
+    } catch (e) {
+      setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
+      refresh();
+      return;
+    }
     setDraftName("");
     setDraftCommand("");
     setDraftArgs("");
     setDraftEnv("");
     setAdding(false);
-    startConfig(cfg);
   }
 
   async function showStderr(name: string) {
@@ -325,8 +342,9 @@ export function McpSettings({ onConfigsChanged }: Props) {
               }}
             >
               <code>
-                {cfg.command}
-                {cfg.args && cfg.args.length ? " " + cfg.args.join(" ") : ""}
+                {isRemoteConfig(cfg)
+                  ? (cfg.url ?? "remote")
+                  : `${cfg.command}${cfg.args && cfg.args.length ? " " + cfg.args.join(" ") : ""}`}
               </code>
             </div>
             {live?.last_error && (
@@ -382,7 +400,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
           }}
         >
           <input
-            placeholder="name (letters, digits, _ or -)"
+            placeholder="name (letters, digits, - or a single _)"
             aria-label="MCP server name"
             value={draftName}
             onChange={(e) => setDraftName(e.target.value)}
@@ -414,7 +432,10 @@ export function McpSettings({ onConfigsChanged }: Props) {
             trust.
           </div>
           <div style={{ display: "flex", gap: 4 }}>
-            <button className="agent-settings-btn" onClick={addServer}>
+            <button
+              className="agent-settings-btn"
+              onClick={() => void addServer()}
+            >
               Add & start
             </button>
             <button

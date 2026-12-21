@@ -355,15 +355,77 @@ pub(crate) fn value_looks_secret(s: &str) -> bool {
     false
 }
 
-/// Mask the userinfo (`user:pass@`) of a URL token, keeping scheme+host.
-pub(crate) fn mask_url_userinfo(tok: &str) -> String {
-    if let Some(i) = tok.find("://") {
-        let (scheme, rest) = tok.split_at(i + 3);
-        if let Some(at) = rest.find('@') {
-            return format!("{scheme}<redacted>@{}", &rest[at + 1..]);
-        }
+/// A URL path segment that looks like a key: a known credential shape, a
+/// UUID, or a long run of mixed letters and digits.
+fn path_segment_looks_secret(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
     }
-    tok.to_string()
+    if value_looks_secret(seg) {
+        return true;
+    }
+    let uuid = seg.len() == 36
+        && seg.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if uuid {
+        return true;
+    }
+    seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        run.len() >= 20
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// Mask the secret-bearing parts of a URL token: userinfo (`user:pass@`),
+/// every query value (`?api_key=…` → `?api_key=<redacted>`), key-like path
+/// segments and the fragment. Scheme, host, other path segments and query
+/// parameter names are kept.
+pub(crate) fn mask_url_userinfo(tok: &str) -> String {
+    let Some(i) = tok.find("://") else {
+        return tok.to_string();
+    };
+    let (scheme, rest) = tok.split_at(i + 3);
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let authority = match authority.rfind('@') {
+        Some(at) => format!("<redacted>@{}", &authority[at + 1..]),
+        None => authority.to_string(),
+    };
+    let (path, after) = tail.split_at(tail.find(['?', '#']).unwrap_or(tail.len()));
+    let path: String = path
+        .split('/')
+        .map(|seg| {
+            if path_segment_looks_secret(seg) {
+                "<redacted>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let query = after
+        .strip_prefix('?')
+        .map(|q| q.split('#').next().unwrap_or(""))
+        .unwrap_or("");
+    let params: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, _)) => format!("{k}=<redacted>"),
+            None => "<redacted>".to_string(),
+        })
+        .collect();
+    if params.is_empty() {
+        format!("{scheme}{authority}{path}")
+    } else {
+        format!("{scheme}{authority}{path}?{}", params.join("&"))
+    }
 }
 
 /// Best-effort redaction of secret-looking tokens from a PLAIN-TEXT log before it
@@ -391,6 +453,16 @@ fn redact_log_text(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// A URL string with its userinfo, query values and key-like path segments masked (keys in a query
+/// string are as secret as a token); `None` when there is nothing to mask.
+fn mask_url_value(s: &str) -> Option<String> {
+    if !s.contains("://") {
+        return None;
+    }
+    let masked = mask_url_userinfo(s);
+    (masked != s).then_some(masked)
 }
 
 /// Recursively mask secret-bearing values for the shareable diagnostics
@@ -425,6 +497,8 @@ fn redact_secrets_inner(value: &mut serde_json::Value, redact_all_strings: bool)
                         || value_looks_secret(v.as_str().unwrap_or("")));
                 if redact_this {
                     *v = serde_json::Value::String("__redacted__".into());
+                } else if let Some(masked) = v.as_str().and_then(mask_url_value) {
+                    *v = serde_json::Value::String(masked);
                 } else {
                     redact_secrets_inner(v, child_redact_all);
                 }
@@ -440,6 +514,10 @@ fn redact_secrets_inner(value: &mut serde_json::Value, redact_all_strings: bool)
                 if let serde_json::Value::String(s) = v {
                     if redact_all_strings || value_looks_secret(s) {
                         *v = serde_json::Value::String("__redacted__".into());
+                        continue;
+                    }
+                    if let Some(masked) = mask_url_value(s) {
+                        *v = serde_json::Value::String(masked);
                         continue;
                     }
                 }
@@ -662,10 +740,28 @@ fn validate_settings_patch(
                     .ok_or_else(|| format!("mcp_servers[{i}] missing string 'name'"))?;
                 crate::mcp::validate_name(name)
                     .map_err(|e| format!("mcp_servers[{i}] name: {e}"))?;
+                // A remote server is identified by a non-empty `url` (its
+                // `command` is ignored and may be empty); a local server needs
+                // a command.
+                let remote = match o.get("url") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::String(u)) if u.trim().is_empty() => false,
+                    Some(serde_json::Value::String(u)) => {
+                        if u.len() > 2048 || u.contains('\0') {
+                            return Err(format!("mcp_servers[{i}] 'url' invalid"));
+                        }
+                        crate::mcp::validate_remote_url(u)
+                            .map_err(|e| format!("mcp_servers[{i}] url: {e}"))?;
+                        true
+                    }
+                    Some(_) => return Err(format!("mcp_servers[{i}] 'url' must be a string")),
+                };
                 match o.get("command").and_then(|v| v.as_str()) {
                     // NUL would silently truncate the C string the kernel
                     // sees on exec, smuggling a hidden suffix past the UI.
                     Some(c) if !c.trim().is_empty() && c.len() <= 1024 && !c.contains('\0') => {}
+                    Some(c) if remote && c.trim().is_empty() => {}
+                    None if remote => {}
                     _ => return Err(format!("mcp_servers[{i}] 'command' invalid")),
                 }
                 if let Some(args) = o.get("args") {
@@ -1304,6 +1400,38 @@ mod settings_validation_tests {
     }
 
     #[test]
+    fn accepts_a_mixed_list_of_local_and_remote_servers() {
+        // A remote entry has an empty command and a url; saving it next to a
+        // local server must work (it used to reject the whole list).
+        assert!(validate_settings_patch(&obj(
+            r#"{"mcp_servers":[{"name":"fs","command":"node","args":["x"]},{"name":"notes","command":"","url":"https://mcp.example.com/mcp","enabled":false}]}"#
+        ))
+        .is_ok());
+        // `command` may be absent for a remote entry.
+        assert!(validate_settings_patch(&obj(
+            r#"{"mcp_servers":[{"name":"r","url":"http://127.0.0.1:9000/mcp"}]}"#
+        ))
+        .is_ok());
+        // The url is validated like a typed remote endpoint.
+        for bad in [
+            r#"{"mcp_servers":[{"name":"r","command":"","url":"ftp://x/y"}]}"#,
+            r#"{"mcp_servers":[{"name":"r","command":"","url":"https://169.254.169.254/"}]}"#,
+            r#"{"mcp_servers":[{"name":"r","command":"","url":"not a url"}]}"#,
+            r#"{"mcp_servers":[{"name":"r","command":"","url":5}]}"#,
+        ] {
+            assert!(
+                validate_settings_patch(&obj(bad)).is_err(),
+                "accepted: {bad}"
+            );
+        }
+        // An empty url does not make an entry remote: a command is required.
+        assert!(validate_settings_patch(&obj(
+            r#"{"mcp_servers":[{"name":"r","command":"","url":""}]}"#
+        ))
+        .is_err());
+    }
+
+    #[test]
     fn rejects_nul_in_mcp_command_args_env() {
         // JSON `\x00` escape parses to a string containing an embedded NUL.
         let cmd_nul = "{\"mcp_servers\":[{\"name\":\"ok\",\"command\":\"node\\u0000evil\"}]}";
@@ -1425,6 +1553,85 @@ mod multi_window_tests {
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn settings_redaction_masks_query_keys_in_urls() {
+        let mut v = serde_json::json!({
+            "mcp_servers": [
+                {"name": "r", "command": "", "url": "https://h.example/mcp?api_key=SECRET"},
+                {"name": "l", "command": "node", "args": ["--endpoint", "https://h.example/?k=S2"]}
+            ],
+            "ollama_url": "http://127.0.0.1:11434"
+        });
+        redact_secrets(&mut v);
+        let out = v.to_string();
+        assert!(!out.contains("SECRET") && !out.contains("S2"), "{out}");
+        assert!(
+            out.contains("https://h.example/mcp?api_key=<redacted>"),
+            "{out}"
+        );
+        // Plain URLs are kept readable.
+        assert_eq!(v["ollama_url"], "http://127.0.0.1:11434");
+    }
+
+    #[test]
+    fn mask_url_userinfo_masks_query_values_and_fragment() {
+        assert_eq!(
+            mask_url_userinfo("https://host.example/mcp?api_key=SECRET&v=2#frag"),
+            "https://host.example/mcp?api_key=<redacted>&v=<redacted>"
+        );
+        assert_eq!(
+            mask_url_userinfo("https://user:pw@host.example/mcp?token=T"),
+            "https://<redacted>@host.example/mcp?token=<redacted>"
+        );
+        assert_eq!(
+            mask_url_userinfo("https://host.example?SECRET"),
+            "https://host.example?<redacted>"
+        );
+        // An '@' in the query is not userinfo; the host is kept.
+        assert_eq!(
+            mask_url_userinfo("https://host.example/p?email=a@b.example"),
+            "https://host.example/p?email=<redacted>"
+        );
+        // Plain URLs and non-URLs are unchanged.
+        assert_eq!(
+            mask_url_userinfo("https://host.example/mcp"),
+            "https://host.example/mcp"
+        );
+        assert_eq!(mask_url_userinfo("plain-token"), "plain-token");
+        // The log-text redactor uses the same rule.
+        assert_eq!(
+            redact_log_text("starting https://h.example/mcp?key=abc now"),
+            "starting https://h.example/mcp?key=<redacted> now"
+        );
+    }
+
+    #[test]
+    fn mask_url_userinfo_masks_keys_in_the_path() {
+        let key = concat!("a8F3kQ9z", "Lm2Xv7Pq4Rt6Wy1B");
+        let masked = mask_url_userinfo(&format!("https://mcp.example/s/{key}/sse"));
+        assert_eq!(masked, "https://mcp.example/s/<redacted>/sse");
+        assert_eq!(
+            mask_url_userinfo("https://mcp.example/mcp/sk-ak-abc/sse"),
+            "https://mcp.example/mcp/<redacted>/sse"
+        );
+        assert_eq!(
+            mask_url_userinfo(
+                "https://mcp.example/server/0f8fad5b-d9cb-469f-a165-70867728950e/mcp"
+            ),
+            "https://mcp.example/server/<redacted>/mcp"
+        );
+        let logged = redact_log_text(&format!("connect https://mcp.example/{key}/mcp ok"));
+        assert!(!logged.contains(key), "{logged}");
+        // Ordinary paths, model names and versions stay readable.
+        for url in [
+            "https://mcp.example/v1/mcp",
+            "https://huggingface.co/mlx-community/Qwen2.5-7B-Instruct-4bit",
+            "https://registry.example/v0/servers/io.github.user/server-filesystem",
+        ] {
+            assert_eq!(mask_url_userinfo(url), url);
+        }
+    }
 
     #[test]
     fn diagnostics_bundle_redacts_secrets() {
