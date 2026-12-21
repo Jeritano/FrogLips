@@ -221,6 +221,31 @@ describe("project commands after an unasked file change", () => {
     expect(m.runShell).toHaveBeenCalledTimes(2);
   });
 
+  it("a policy entry asks again in another run of the project, such as a subagent's", async () => {
+    const policy = {
+      allowed_shell_prefixes: ["npm test"],
+      source_path: "/Users/me/.config/froglips/policy.json",
+    };
+    // Before any unasked change the policy entry runs the command.
+    backend([toolCall("t1", "run_shell", { command: "npm test" }), final("done")]);
+    const quiet = deny();
+    await runAgentLoop(opts("test", quiet, { projectPolicy: policy }));
+    expect(quiet).not.toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+
+    // The parent run rewrites package.json under approve-all ...
+    backend([editPackage("t2"), final("edited")]);
+    await runAgentLoop(opts("tidy", deny(), { approveAllWrite: true }));
+    // ... and a run of its own (a subagent's) asks before running it.
+    backend([toolCall("t3", "run_shell", { command: "npm test" }), final("done")]);
+    const asks = deny();
+    await runAgentLoop(
+      opts("child task", asks, { conversationId: 3, projectPolicy: policy }),
+    );
+    expect(asks).toHaveBeenCalledTimes(1);
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+  });
+
   it("an approval callback that is not a person leaves the change unasked", async () => {
     backend([editPackage("t1"), final("edited")]);
     await runAgentLoop(
