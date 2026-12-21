@@ -1058,6 +1058,7 @@ pub fn settings_set(
     // Hold the update lock across load→patch→save so a concurrent settings
     // write can't clobber this one (lost update). MED (2026-05-29).
     let _guard = settings::lock_for_update();
+    let proxy_before = crate::net::proxy_url();
     let mut current = serde_json::to_value(settings::load()).map_err(|e| e.to_string())?;
     if let Some(c) = current.as_object_mut() {
         for (k, v) in patch_obj {
@@ -1073,6 +1074,8 @@ pub fn settings_set(
         crate::net::set_confirmed_proxy(updated.web_proxy_confirmed.clone());
     }
     settings::save(&updated).map_err(|e| e.to_string())?;
+    // Local MCP servers started under another proxy setting may go direct.
+    crate::mcp::after_proxy_change(proxy_before);
     // Code review M5: notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
     // is non-fatal.
@@ -1115,7 +1118,11 @@ pub async fn web_proxy_status() -> crate::net::ProxyStatus {
 #[tauri::command]
 pub fn web_proxy_resume() -> Result<(), String> {
     crate::health::clear("network");
-    crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref())
+    let proxy_before = crate::net::proxy_url();
+    let resumed =
+        crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref());
+    crate::mcp::after_proxy_change(proxy_before);
+    resumed
 }
 
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */

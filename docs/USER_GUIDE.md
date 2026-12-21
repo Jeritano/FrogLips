@@ -517,7 +517,9 @@ starting a local server first asks you to confirm (**Cancel** is the default;
 it asks again if the server's command, arguments or variable names change, or
 after the server is removed), local servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
-it again to use it.
+it again to use it. While Froglips waits for you to save a proxy choice in
+Privacy settings, local servers don't start and only remote servers on this
+Mac are reached.
 
 ### Managing installed servers
 

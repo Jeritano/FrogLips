@@ -469,8 +469,9 @@ export function PrivacyPanel({
           )}
           <p className="privacy-muted">
             Programs Froglips starts (the Ollama service, the Hugging Face
-            downloader and llmpm installs) get the proxy when they start and use
-            it only if they support it. Whether or not a proxy is set, the MLX
+            downloader, llmpm installs and local MCP servers) get the proxy when
+            they start and use it only if they support it; a local MCP server
+            starts with the proxy on only after you confirm it. Whether or not a proxy is set, the MLX
             server looks nothing up online and loads only models already
             downloaded, and llmpm serve runs offline too. A
             program that was already running keeps the setting it started with

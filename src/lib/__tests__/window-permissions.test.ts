@@ -18,6 +18,8 @@ const PERMISSIONS = path.resolve(SRC, "../src-tauri/permissions");
 const MAIN_ONLY = new Set([
   "mcp_start_server",
   "mcp_stop_server",
+  "mcp_start_remote_server",
+  "mcp_remove_server",
   "openrouter_set_key",
   "agent_audit_purge",
   "delete_mlx_model",

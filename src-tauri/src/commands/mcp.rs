@@ -37,6 +37,7 @@ pub async fn mcp_start_server(
     // With the anonymizing proxy on, a local program may ignore it: ask once
     // per server, exact launch and proxy setting, in a dialog the webview
     // cannot answer.
+    crate::net::check_not_held().map_err(|e| format!("'{name}' was not started: {e}"))?;
     if let Some(proxy) = mcp::stdio_proxy_question(&name, &expected) {
         let msg = mcp::stdio_proxy_message(&name, &command);
         if !mcp::confirm::ask(

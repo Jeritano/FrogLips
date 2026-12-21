@@ -62,8 +62,6 @@ pub use relay::*;
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.
 pub const NOT_PROXIED: &[&str] = &[
-    "remote MCP servers and their sign-in",
-    "MCP servers that run as programs on this Mac",
     "chat connectors (Telegram, Discord, Slack, Matrix, Mattermost, email)",
     "commands the agent runs in a shell or as code",
     "model downloads and cloud models through an Ollama service Froglips did not start, \
@@ -712,8 +710,12 @@ mod tests {
             "TcpStream::connect(&addr)",
             "probes of the local Ollama service",
         ),
-        ("src/mcp/mod.rs", "", NOT_PROXIED[0]),
-        ("src/messaging/", "", NOT_PROXIED[2]),
+        (
+            "src/mcp/mod.rs",
+            ".to_socket_addrs()",
+            "MCP address checks, only when no proxy looks names up",
+        ),
+        ("src/messaging/", "", NOT_PROXIED[0]),
     ];
 
     /// The lines of `text` that are not inside a `#[cfg(test)] mod … { … }`
