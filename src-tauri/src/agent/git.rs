@@ -381,12 +381,34 @@ fn finish(cwd: &Path, out: Output, note: Option<String>) -> GitResult {
     }
 }
 
-/// True when `<work_tree>/.git` is, or points to, `git_dir`. Holds for a normal
-/// clone, a linked worktree and a submodule. It does not hold when the config
+/// What `<work_tree>/.git` is, judged without following a link.
+#[derive(Clone, Copy, PartialEq)]
+enum DotGit {
+    /// A real folder: the work tree's own git folder.
+    Folder,
+    /// A `gitdir:` file, as a linked worktree or a submodule has.
+    File,
+    /// A link, which can lead to any git folder.
+    Link,
+    Missing,
+}
+
+fn dot_git_kind(work_tree: &Path) -> DotGit {
+    match std::fs::symlink_metadata(work_tree.join(".git")) {
+        Ok(m) if m.file_type().is_symlink() => DotGit::Link,
+        Ok(m) if m.is_dir() => DotGit::Folder,
+        Ok(m) if m.is_file() => DotGit::File,
+        _ => DotGit::Missing,
+    }
+}
+
+/// True when `<work_tree>/.git` is, or points to, `git_dir` (a link or a
+/// `gitdir:` file followed as git follows it). Holds for a normal clone, a
+/// linked worktree and a submodule. It does not hold when the config
 /// (`core.worktree`) aims git at some other folder, whose files a diff would
-/// then show.
+/// then show. Whether such a git folder is the work tree's own is for
+/// [`owns_git_folder`].
 fn work_tree_owns_git_dir(work_tree: &Path, git_dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let dot_git = work_tree.join(".git");
     let linked = match std::fs::metadata(&dot_git) {
         Ok(m) if m.is_dir() => dot_git,
@@ -401,10 +423,7 @@ fn work_tree_owns_git_dir(work_tree: &Path, git_dir: &Path) -> bool {
         }
         _ => return false,
     };
-    match (std::fs::metadata(linked), std::fs::metadata(git_dir)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    }
+    same_entry(&linked, git_dir)
 }
 
 /// The `rev-parse` arguments that print the work tree, git folder and shared
@@ -435,14 +454,17 @@ fn resolved_from(dir: &Path, value: &str) -> PathBuf {
 }
 
 /// True when the git folder `git_dir` is the work tree's own, wherever it
-/// is: `<work_tree>/.git`, the git folder of a linked worktree whose `gitdir`
-/// file names `<work_tree>/.git`, or a submodule's git folder whose
-/// `core.worktree` names `work_tree`. A repository's `.git` file can point at
-/// any git folder; only these point back.
+/// is: `<work_tree>/.git` as a real folder, the git folder of a linked
+/// worktree whose `gitdir` file names the `<work_tree>/.git` file, or a
+/// submodule's git folder whose `core.worktree` names `work_tree`. A
+/// repository's `.git` file or link can point at any git folder; only these
+/// point back, and a `.git` link is never the work tree's own.
 async fn owns_git_folder(work_tree: &Path, git_dir: &Path) -> Result<bool, String> {
     let dot_git = work_tree.join(".git");
-    if same_entry(git_dir, &dot_git) {
-        return Ok(true);
+    match dot_git_kind(work_tree) {
+        DotGit::Folder => return Ok(same_entry(git_dir, &dot_git)),
+        DotGit::Link | DotGit::Missing => return Ok(false),
+        DotGit::File => {}
     }
     let named_back = super::safe_io::read(&git_dir.join("gitdir"), 8192)
         .ok()
@@ -2446,6 +2468,95 @@ mod tests {
                     assert!(!r.stdout.contains("private"), "{i} {tool}: {}", r.stdout);
                 }
             }
+        }
+        std::fs::remove_dir_all(&area).unwrap();
+        std::fs::remove_dir_all(&docs).unwrap();
+    }
+
+    /// `command` through `run_shell`, as the agent runs it, in `dir`.
+    fn shell_run(lab: &Lab, dir: &Path, command: &str) -> Result<String, String> {
+        let opts = super::super::shell::ShellOpts {
+            cwd: Some(dir.to_string_lossy().into()),
+            env: None,
+            timeout_secs: Some(30),
+            allow_unsandboxed: None,
+            asked: None,
+        };
+        lab.with_tools(super::super::shell::run_shell(
+            command.into(),
+            Some(opts),
+            None,
+        ))
+        .map(|r| format!("{}{}", r.stdout, r.stderr))
+    }
+
+    #[test]
+    fn a_git_link_naming_a_git_folder_elsewhere_is_refused() {
+        let lab = Lab::new();
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let tag = format!("link-{}", std::process::id());
+        let area = home.join(".config").join(&tag);
+        let docs = home.join("Documents").join(&tag);
+        let mut targets = Vec::new();
+        for base in [&area, &docs] {
+            let src = base.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            git(&src, &["init", "-q", "-b", "main"]);
+            write(src.join("p.txt"), "private history\n");
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", "private commit"]);
+            let wt = base.join("wt");
+            git(
+                &src,
+                &["worktree", "add", "-q", "-b", "side", &wt.to_string_lossy()],
+            );
+            // An ordinary git folder, a linked worktree's git folder and the
+            // `.git` file of that worktree.
+            targets.extend([
+                src.join(".git"),
+                src.join(".git/worktrees/wt"),
+                wt.join(".git"),
+            ]);
+        }
+        for (i, target) in targets.iter().enumerate() {
+            let w = lab.root.join(format!("w{i}"));
+            std::fs::create_dir_all(&w).unwrap();
+            std::os::unix::fs::symlink(target, w.join(".git")).unwrap();
+            assert!(git(&w, &["log", "-p"]).contains("private history"), "{i}");
+            for c in [
+                "git log -p",
+                "git show HEAD:p.txt",
+                "git diff",
+                "git log --oneline",
+            ] {
+                let err = lab.with_tools(guarded(&w, c)).expect_err(c);
+                assert!(err.contains("git folder is elsewhere"), "{i} {c}: {err}");
+                if super::super::shell::sandbox_active() {
+                    let err = shell_run(&lab, &w, c).expect_err(c);
+                    assert!(err.contains("git folder is elsewhere"), "{i} {c}: {err}");
+                }
+            }
+            for (tool, result) in lab.all_tools(&w) {
+                if let Ok(r) = result {
+                    assert_ne!(r.exit_code, 0, "{i} {tool}");
+                    assert!(!r.stdout.contains("private"), "{i} {tool}: {}", r.stdout);
+                }
+            }
+        }
+        // A `.git` link to a git folder inside the workspace still works.
+        let kept = lab.repo("kept");
+        std::fs::rename(kept.join(".git"), lab.root.join("kept.git")).unwrap();
+        std::os::unix::fs::symlink(lab.root.join("kept.git"), kept.join(".git")).unwrap();
+        let log = lab.with_tools(guarded(&kept, "git log -p")).unwrap();
+        assert!(log.contains("+two"), "{log}");
+        for (tool, result) in lab.all_tools(&kept) {
+            let r = result.unwrap();
+            let expected = i32::from(tool == "commit, nothing staged");
+            assert_eq!(r.exit_code, expected, "{tool}: {}", r.stderr);
+        }
+        if super::super::shell::sandbox_active() {
+            let shown = shell_run(&lab, &kept, "git show HEAD:f.txt").unwrap();
+            assert!(shown.contains("six"), "{shown}");
         }
         std::fs::remove_dir_all(&area).unwrap();
         std::fs::remove_dir_all(&docs).unwrap();
