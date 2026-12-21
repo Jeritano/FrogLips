@@ -112,8 +112,11 @@ After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fall
 Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
 
 In **Auto** mode, facts from a turn whose context held attached files, images,
-document excerpts or tool output (in this turn or earlier in the chat) go to the
-**pending** queue instead, so you approve them first.
+pasted text, document excerpts, tool output, messages imported from a backup or
+the summary a continued chat starts with (in this turn or earlier in the chat)
+go to the **pending** queue instead, so you approve them first. The extractor
+reads your message and the reply as separate, labelled turns, so text in a
+reply cannot pass for something you said.
 
 ### Memories panel
 
@@ -645,8 +648,9 @@ appears above the composer:
 - After the 5-second countdown (or **Continue now**) Froglips asks the same
   model you are chatting with to summarize the prior turns, creates a fresh
   conversation titled **"Continued: <previous title>"**, seeds it with the
-  summary as both a system message and the conversation's `system_prompt`
-  parameter, and switches you to the new thread. Your next message lands in
+  summary once, as reference data rather than instructions (the previous
+  conversation's settings, including its system prompt, carry over), and
+  switches you to the new thread. Your next message lands in
   the new conversation with a clean context budget.
 - **Not yet** dismisses the banner for the current conversation; it will
   re-arm the next time you open it fresh.
