@@ -1071,6 +1071,7 @@ pub fn web_proxy_resume() -> Result<(), String> {
     let resumed =
         crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref());
     crate::mcp::after_proxy_change(proxy_before);
+    crate::messaging::after_proxy_change();
     resumed
 }
 

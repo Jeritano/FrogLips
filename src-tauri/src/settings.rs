@@ -1265,6 +1265,8 @@ fn save_inner_with(
         crate::net::proxy_for_save(s.web_proxy.clone(), s.web_proxy_confirmed.clone());
     // Local MCP servers started under another proxy setting may go direct.
     crate::mcp::after_proxy_change(proxy_before);
+    // Open chat connections keep the route they were dialed on.
+    crate::messaging::after_proxy_change();
     let mut dropped = std::collections::BTreeSet::new();
     let Some(p) = settings_path() else {
         return Ok(dropped);

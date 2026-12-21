@@ -69,6 +69,7 @@ pub struct ChannelStatus {
     pub allowed_count: usize,
 }
 
+#[derive(Default)]
 struct Registry {
     status: HashMap<String, ChannelStatus>,
     tasks: HashMap<String, JoinHandle<()>>,
@@ -78,18 +79,14 @@ struct Registry {
     secrets: HashMap<String, Vec<String>>,
     /// (channel, target, sender) conversations opened by an accepted message.
     seen: HashMap<String, i64>,
+    /// channel -> the proxy its connections were opened under (`None` = direct).
+    proxy_at: HashMap<String, Option<String>>,
+    /// The app the channels were started for, to start them again after a
+    /// proxy change.
+    app: Option<AppHandle>,
 }
 
-static REG: Lazy<Mutex<Registry>> = Lazy::new(|| {
-    Mutex::new(Registry {
-        status: HashMap::new(),
-        tasks: HashMap::new(),
-        rate: HashMap::new(),
-        cfg_fp: HashMap::new(),
-        secrets: HashMap::new(),
-        seen: HashMap::new(),
-    })
-});
+static REG: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
 
 /// Install the process-wide rustls provider once, before any networking, so
 /// libraries that use the process default get the same provider as the
@@ -172,8 +169,14 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
 /// Fingerprint a channel's effective config (token + allowlist + non-secret
 /// fields + egress proxy) so `start()` can detect that a running channel's
 /// settings changed and respawn it with the new config instead of no-oping
-/// (review M1). The token is SHA-256'd, never retained in the clear.
-fn cfg_fingerprint(token: &str, allowed: &HashSet<String>, fields: &Value) -> String {
+/// (review M1). The token is SHA-256'd, never retained in the clear. `proxy`
+/// is the route the connections will use ([`crate::net::proxy_url`]).
+fn cfg_fingerprint(
+    token: &str,
+    allowed: &HashSet<String>,
+    fields: &Value,
+    proxy: Option<&str>,
+) -> String {
     use sha2::{Digest, Sha256};
     let mut ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
     ids.sort_unstable();
@@ -186,7 +189,7 @@ fn cfg_fingerprint(token: &str, allowed: &HashSet<String>, fields: &Value) -> St
     }
     h.update(serde_json::to_vec(fields).unwrap_or_default());
     h.update([0u8]);
-    h.update(crate::net::proxy_url().unwrap_or_default().as_bytes());
+    h.update(proxy.unwrap_or_default().as_bytes());
     format!("{:x}", h.finalize())
 }
 
@@ -558,15 +561,8 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
         ));
     }
     let allowed_count = allowed.len();
-    let fp = cfg_fingerprint(&token, &allowed, &fields);
     let secrets = secret_pieces(&token);
-    let ctx = GwCtx {
-        app: app.clone(),
-        channel: channel.to_string(),
-        token,
-        allowed,
-        fields,
-    };
+    let fp_for = |proxy: Option<&str>| cfg_fingerprint(&token, &allowed, &fields, proxy);
     // ATOMIC (review C1/M1): hold the registry lock ONCE across the
     // liveness re-check + status-insert + spawn + handle-insert, so two
     // concurrent start()s (UI double-click) can't both pass the check and
@@ -574,6 +570,34 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     // tokio::spawn is synchronous (schedules, doesn't await), so holding the
     // parking_lot lock across it is safe — no await under the lock.
     let mut r = REG.lock();
+    r.app = Some(app.clone());
+    install(&mut r, channel, fp_for, secrets, allowed_count, || {
+        tokio::spawn(supervise(GwCtx {
+            app: app.clone(),
+            channel: channel.to_string(),
+            token: token.clone(),
+            allowed: allowed.clone(),
+            fields: fields.clone(),
+        }))
+    });
+    Ok(())
+}
+
+/// The part of [`start`] done under the registry lock: keep a live task whose
+/// config is unchanged, otherwise replace it with a new one from `spawn`.
+/// The proxy is read here, under the lock, so a proxy change that lands
+/// after it finds this channel in the registry ([`after_proxy_change`]).
+/// True when a task was spawned.
+fn install(
+    r: &mut Registry,
+    channel: &str,
+    fp_for: impl Fn(Option<&str>) -> String,
+    secrets: Vec<String>,
+    allowed_count: usize,
+    spawn: impl FnOnce() -> JoinHandle<()>,
+) -> bool {
+    let proxy = crate::net::proxy_url();
+    let fp = fp_for(proxy.as_deref());
     let alive = r
         .tasks
         .get(channel)
@@ -581,7 +605,7 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
         .unwrap_or(false);
     if alive {
         if r.cfg_fp.get(channel).map(|f| f == &fp).unwrap_or(false) {
-            return Ok(()); // already running with the same config
+            return false; // already running with the same config
         }
         // Config changed (allowlist / token / fields / proxy edited) — abort
         // the stale task so the new config takes effect (review M1).
@@ -591,6 +615,7 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     }
     r.cfg_fp.insert(channel.to_string(), fp);
     r.secrets.insert(channel.to_string(), secrets);
+    r.proxy_at.insert(channel.to_string(), proxy);
     r.status.insert(
         channel.to_string(),
         ChannelStatus {
@@ -601,9 +626,79 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
             ..Default::default()
         },
     );
-    let handle = tokio::spawn(supervise(ctx));
+    let handle = spawn();
     r.tasks.insert(channel.to_string(), handle);
-    Ok(())
+    true
+}
+
+/// Restart every running channel whose connections were opened under another
+/// route than the current one: the proxy was turned on, off or changed, or an
+/// outbound hold started or ended. HTTP requests pick up a new proxy on their
+/// own, but an open WebSocket, IMAP session or long poll keeps the route it
+/// was dialed on, so those tasks are stopped now and started again through
+/// [`start`]. A channel that cannot start again stays stopped, with the
+/// reason in its status; it never keeps the old route. Call after every
+/// change to the proxy setting or the hold.
+pub fn after_proxy_change() {
+    let now = crate::net::proxy_url();
+    let (stale, app) = {
+        let mut r = REG.lock();
+        (take_channels_off_proxy(&mut r, &now), r.app.clone())
+    };
+    if stale.is_empty() {
+        return;
+    }
+    let Some(app) = app else {
+        for c in &stale {
+            stop(c);
+        }
+        return;
+    };
+    tauri::async_runtime::spawn(restart_channels(stale, move |c| {
+        let app = app.clone();
+        async move { start(app, &c).await }
+    }));
+}
+
+/// Stop the live tasks of channels opened under a route other than `now`, and
+/// return their names. Their conversations stay open for the restart.
+fn take_channels_off_proxy(r: &mut Registry, now: &Option<String>) -> Vec<String> {
+    let stale: Vec<String> = r
+        .tasks
+        .iter()
+        .filter(|(c, t)| !t.is_finished() && r.proxy_at.get(*c).unwrap_or(&None) != now)
+        .map(|(c, _)| c.clone())
+        .collect();
+    for c in &stale {
+        if let Some(t) = r.tasks.remove(c) {
+            t.abort();
+        }
+        r.cfg_fp.remove(c);
+        if let Some(s) = r.status.get_mut(c) {
+            s.running = false;
+        }
+    }
+    stale
+}
+
+/// Start each channel again with `start_one`; one that fails is stopped and
+/// says why in its status.
+async fn restart_channels<F, Fut>(channels: Vec<String>, start_one: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    for c in channels {
+        if let Err(e) = start_one(c.clone()).await {
+            stop(&c);
+            set_error(
+                &c,
+                Some(format!(
+                    "{c} stopped: the proxy setting changed and it could not start again: {e}"
+                )),
+            );
+        }
+    }
 }
 
 /// Persist/load a connector's poll cursor (Matrix `since`, Telegram `offset`,
@@ -638,6 +733,7 @@ pub fn stop(channel: &str) {
         t.abort();
     }
     r.cfg_fp.remove(channel);
+    r.proxy_at.remove(channel);
     let prefix = format!("{channel}\u{1f}");
     r.seen.retain(|k, _| !k.starts_with(&prefix));
     if let Some(s) = r.status.get_mut(channel) {
@@ -748,17 +844,17 @@ mod tests {
         let fields = Value::Null;
         let a: HashSet<String> = ["123".to_string()].into_iter().collect();
         let b: HashSet<String> = ["123".to_string(), "456".to_string()].into_iter().collect();
-        let fp_a = cfg_fingerprint("tok", &a, &fields);
-        let fp_b = cfg_fingerprint("tok", &b, &fields);
+        let fp_a = cfg_fingerprint("tok", &a, &fields, None);
+        let fp_b = cfg_fingerprint("tok", &b, &fields, None);
         assert_ne!(
             fp_a, fp_b,
             "adding an allowed sender must change the fingerprint"
         );
         // Stable across set ordering / re-computation.
         let a2: HashSet<String> = ["123".to_string()].into_iter().collect();
-        assert_eq!(fp_a, cfg_fingerprint("tok", &a2, &fields));
+        assert_eq!(fp_a, cfg_fingerprint("tok", &a2, &fields, None));
         // Token change is detected too.
-        assert_ne!(fp_a, cfg_fingerprint("tok2", &a, &fields));
+        assert_ne!(fp_a, cfg_fingerprint("tok2", &a, &fields, None));
     }
 
     #[test]
@@ -870,6 +966,156 @@ mod tests {
                 assert!(!src.contains(bad), "{name}.rs uses {bad}");
             }
         }
+    }
+
+    /// A task that runs until aborted; the receiver resolves when it is dropped.
+    fn parked() -> (
+        impl FnOnce() -> JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn = move || {
+            tokio::spawn(async move {
+                let _tx = tx;
+                std::future::pending::<()>().await;
+            })
+        };
+        (spawn, rx)
+    }
+
+    fn fp(proxy: Option<&str>) -> String {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        cfg_fingerprint("tok", &allowed, &Value::Null, proxy)
+    }
+
+    const TOR: &str = "socks5h://127.0.0.1:9050";
+
+    #[tokio::test]
+    async fn a_proxy_change_stops_channels_dialed_on_the_old_route() {
+        let mut r = Registry::default();
+        crate::net::set_proxy(None);
+        let (spawn_direct, direct_gone) = parked();
+        assert!(install(&mut r, "discord", fp, vec![], 1, spawn_direct));
+        r.seen.insert(seen_key("discord", "room", "u1"), now_unix());
+
+        // Turning the proxy on: the open connection must not stay direct.
+        crate::net::set_proxy(Some(TOR.into()));
+        let (spawn_tor, mut tor_gone) = parked();
+        assert!(install(&mut r, "slack", fp, vec![], 1, spawn_tor));
+        let now = crate::net::proxy_url();
+        assert_eq!(take_channels_off_proxy(&mut r, &now), vec!["discord"]);
+        assert!(direct_gone.await.is_err(), "the direct task was aborted");
+        assert!(!r.tasks.contains_key("discord"));
+        assert!(!r.cfg_fp.contains_key("discord"));
+        assert!(!r.status["discord"].running);
+        // Its conversations stay open so replies still reach them after the restart.
+        assert!(r.seen.contains_key(&seen_key("discord", "room", "u1")));
+        // The channel opened through the proxy keeps running.
+        assert!(tor_gone
+            .try_recv()
+            .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
+        assert!(r.status["slack"].running);
+
+        // A hold sends everything to a dead proxy, so open sockets go too;
+        // ending it restarts what was dialed during the hold.
+        crate::net::hold_outbound("test hold");
+        let held = crate::net::proxy_url();
+        assert_eq!(take_channels_off_proxy(&mut r, &held), vec!["slack"]);
+        assert!(tor_gone.await.is_err());
+        let (spawn_held, held_gone) = parked();
+        assert!(install(&mut r, "slack", fp, vec![], 1, spawn_held));
+        crate::net::resume_outbound();
+        let now = crate::net::proxy_url();
+        assert_eq!(take_channels_off_proxy(&mut r, &now), vec!["slack"]);
+        assert!(held_gone.await.is_err());
+        crate::net::set_proxy(None);
+    }
+
+    #[tokio::test]
+    async fn channels_on_the_current_route_keep_running() {
+        let mut r = Registry::default();
+        crate::net::set_proxy(Some(TOR.into()));
+        let (spawn, mut gone) = parked();
+        assert!(install(&mut r, "matrix", fp, vec![], 1, spawn));
+        assert_eq!(r.proxy_at["matrix"].as_deref(), Some(TOR));
+        // Saving settings without a proxy change touches nothing.
+        let now = crate::net::proxy_url();
+        assert!(take_channels_off_proxy(&mut r, &now).is_empty());
+        // Starting it again with the same config and route is a no-op.
+        let (again, _unused) = parked();
+        assert!(!install(&mut r, "matrix", fp, vec![], 1, again));
+        tokio::task::yield_now().await;
+        assert!(gone
+            .try_recv()
+            .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
+        // Under a new route the restart replaces the task.
+        crate::net::set_proxy(None);
+        let (fresh, _fresh_gone) = parked();
+        assert!(install(&mut r, "matrix", fp, vec![], 1, fresh));
+        assert!(gone.await.is_err());
+        assert_eq!(r.proxy_at["matrix"], None);
+        // A finished task has no open connection to restart.
+        r.tasks.get("matrix").unwrap().abort();
+        while !r.tasks["matrix"].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        crate::net::set_proxy(Some(TOR.into()));
+        let now = crate::net::proxy_url();
+        assert!(take_channels_off_proxy(&mut r, &now).is_empty());
+        crate::net::set_proxy(None);
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_cannot_restart_stays_stopped_and_says_why() {
+        let (ok, bad) = ("test-restart-ok", "test-restart-bad");
+        {
+            let mut r = REG.lock();
+            for c in [ok, bad] {
+                r.status.insert(
+                    c.to_string(),
+                    ChannelStatus {
+                        channel: c.to_string(),
+                        ..Default::default()
+                    },
+                );
+                r.seen.insert(seen_key(c, "room", "u1"), now_unix());
+            }
+        }
+        let started = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = started.clone();
+        restart_channels(vec![ok.to_string(), bad.to_string()], move |c| {
+            let log = log.clone();
+            async move {
+                log.lock().push(c.clone());
+                if c == "test-restart-bad" {
+                    Err("the channel is turned off".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(*started.lock(), vec![ok.to_string(), bad.to_string()]);
+        let r = REG.lock();
+        assert_eq!(r.status[ok].last_error, None);
+        assert!(r.seen.contains_key(&seen_key(ok, "room", "u1")));
+        let err = r.status[bad].last_error.clone().unwrap_or_default();
+        assert!(err.contains("could not start again"), "{err}");
+        assert!(!r.status[bad].running);
+        assert!(!r.seen.contains_key(&seen_key(bad, "room", "u1")));
+    }
+
+    #[test]
+    fn every_proxy_change_restarts_chat_connections() {
+        // Settings saves (proxy set, changed or cleared) and the end of a hold.
+        let settings = include_str!("../settings.rs");
+        let save = &settings[settings.find("fn save_inner_with(").unwrap()..];
+        let save = &save[..save.find("\n}\n").unwrap()];
+        assert!(save.contains("crate::messaging::after_proxy_change();"));
+        let misc = include_str!("../commands/misc.rs");
+        let resume = &misc[misc.find("pub fn web_proxy_resume(").unwrap()..];
+        let resume = &resume[..resume.find("\n}\n").unwrap()];
+        assert!(resume.contains("crate::messaging::after_proxy_change();"));
     }
 
     #[test]
