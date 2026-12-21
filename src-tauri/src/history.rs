@@ -1365,9 +1365,14 @@ const MIGRATIONS: &[Migration] = &[
     // indexed agent checkpoint rows, whose words then stayed in the index after
     // the rows were blanked or deleted; the index is rebuilt from visible rows.
     // Both keyword indexes now drop a deleted row's terms at once.
+    // A database an earlier development build stamped 34 may lack
+    // messages.provenance, so the column is added here when it is missing.
     Migration {
         version: 35,
         apply: |conn| {
+            if !column_exists(conn, "messages", "provenance")? {
+                conn.execute("ALTER TABLE messages ADD COLUMN provenance TEXT", [])?;
+            }
             reindex_visible_messages(conn)?;
             fts_erase_on_delete(conn, "messages_fts")?;
             if table_exists(conn, crate::rag::RAG_FTS)? {
@@ -4215,6 +4220,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(erase, 1);
+    }
+
+    /// A database an earlier development build stamped 34 without
+    /// `messages.provenance` gets the column from the v35 rung and ends in the
+    /// final shape, its rows kept.
+    #[test]
+    fn v35_rung_adds_provenance_to_a_db_stamped_34_without_it() {
+        let conn = test_open_in_memory_with_vec();
+        run_migrations(&conn).expect("build full schema");
+        conn.execute_batch(
+            "INSERT INTO conversations (id, title, created_at) VALUES (1, 't', 0);
+             INSERT INTO messages (conversation_id, role, content, created_at)
+               VALUES (1, 'user', 'kept row', 0);
+             ALTER TABLE messages DROP COLUMN provenance;
+             PRAGMA user_version = 34;",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "messages", "provenance").unwrap());
+
+        run_migrations(&conn).expect("upgrade across v35");
+        assert_eq!(user_version(&conn), latest_version());
+        assert_final_schema(&conn);
+        let (content, provenance): (String, Option<String>) = conn
+            .query_row(
+                "SELECT content, provenance FROM messages WHERE conversation_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(content, "kept row");
+        assert_eq!(provenance, None);
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "the row stays searchable");
     }
 
     fn file_has(path: &Path, marker: &str) -> bool {
