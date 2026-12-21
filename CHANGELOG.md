@@ -4,6 +4,299 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 ## [Unreleased]
 
+## [0.14.37] — 2026-12-21
+
+Security hardening release. The agent, its tools, the network path, MCP
+servers, chat connectors and Flows are held to tighter rules, and several of
+them now ask you first where they used to act on their own. Read "What you
+will notice" before updating: the conversation database is upgraded on first
+start and older versions cannot open it afterwards.
+
+### What is safer now
+
+#### Agent shell and git
+- Commands from `run_shell` and `run_code` run only inside the macOS
+  sandbox. It keeps them away from your keys, token stores, password managers,
+  shell histories, browser data and Froglips' own data; stops them changing
+  shell, editor and tool startup files (also where a linked dotfile really
+  lives) or adding Python startup code; and blocks your SSH agent, other
+  programs' local sockets (tmux, screen, Docker), Apple Events, launching apps
+  and scheduling cron or `at` jobs. If the sandbox cannot start, these tools
+  stay off instead of running unprotected.
+- Programs Froglips starts itself (Ollama, the MLX server, the Hugging Face
+  CLI, llmpm, editors) are found by verified absolute path, never through a
+  `PATH` entry the agent can change, and the agent's commands cannot change
+  them or the code they load. They start with OpenSSL's config file and
+  modules switched off.
+- The git tools, and reading git commands run through the shell, never start
+  programs a repository names (hooks, filters, external diff, text conversion,
+  fsmonitor, signing or credential helpers). The git tools run git with no
+  network and no other programs, and refuse a bare repository nested inside a
+  project.
+- Reading commands (`git diff`/`show`/`log`, `rg`, recursive `grep`, `diff`)
+  leave out credential files such as `.env` and `.npmrc`.
+- `format_code` never runs project code: it reads project settings only as
+  data, in its own sandbox with no network.
+
+#### File tools
+- Many more locations are protected: release signing keys, plaintext token
+  stores (git, cargo, Hugging Face, cloud and database CLIs), password-manager
+  data, shell histories, every common browser profile, and a long list of
+  shell, editor, terminal and tool startup files. Anything inside a `.git`
+  folder or a project's `.froglips` folder is write-protected.
+- File names are compared the way macOS compares them (letter case, Unicode
+  normalization, ignored characters), so another spelling of a protected name
+  is protected too. A protected file reached through a link is protected where
+  it really lives, and the links on the way to it are protected as well.
+- File tools change exactly the file that was checked and approved. A change
+  through a linked folder inside the workspace is refused and has to name the
+  real place, so the approval shows where it lands. Folders that hold
+  protected files cannot be moved or removed.
+- With no workspace chosen (or your home folder as the workspace), file tools,
+  search, folder watches and document ingest leave out hidden folders in your
+  home folder and `~/Library`. If the chosen workspace is unavailable at
+  startup, file and shell tools are refused instead of falling back to your
+  home folder, and the workspace cannot change while a run is using it.
+- Web pages and PDFs are parsed in a short-lived helper process with memory,
+  time and output limits and no file or network access.
+- Citation chips show the real file they point to, ask once per file, and open
+  only text and source files, in your text editor.
+
+#### Approvals and confirmations
+- One permission check covers every tool call in chat, subagents, replayed
+  skills, Flow cards and remote messages. Tools and MCP servers switched off in
+  Skills & Tools are never offered or run, whatever a preset or caller asks.
+- The approval window shows everything a call runs with, in full: the whole
+  command or script with its working folder, request headers and bodies, every
+  MCP argument, and every file a multi-file write or patch touches. Hidden and
+  text-direction characters are named, the window says which chat, Flow card
+  or subagent asked, and requests queue one at a time.
+- **Approve all → shell** and **Also approve this command** cover routine
+  commands only (`git status`, `ls`, `cargo test`, `npm run <script>`, …) run
+  in the workspace, and remember that command form rather than every command
+  with the same first word. After files in a project change without you
+  approving each change, commands that run project code (`npm test`,
+  `cargo build`, `make`) ask again in that project. This is remembered across
+  restarts and in every window.
+- Reading the clipboard now asks. Setting it and saving a memory ask every
+  time, and no blanket approval covers them. Clipboard content a password
+  manager marks as concealed is never read.
+- `http_request` and `call_api` calls with `PUT`, `PATCH` or `DELETE` always
+  ask, even with session approvals on.
+- Computer Use clicks, drags, scrolls, typing and key presses ask every time.
+- Built-in tools receive only the arguments their schema declares, and every
+  tool call has a time limit.
+- Agent questions (`ask_user`) open in their own dialog in the window that
+  asked, with a notice not to type passwords, keys or codes there. Answers that
+  look like a secret are masked in saved run state and the activity log.
+
+#### Web and network egress
+- Once a task has read your files, the clipboard, memories, search results or
+  any web or tool output, a request to a site you did not name asks first and
+  shows the full address. You can allow that site for the rest of the run.
+  Unattended Flow cards and remote messages refuse such requests unless you
+  allowed it for that card.
+- After a task holds content, a redirect to another site is reported to the
+  agent instead of followed, and the browser tool stops a page from moving to
+  another site before that site is contacted.
+- One checked, proxy-aware route carries outbound traffic: web tools, the
+  browser tool (every connection Chrome makes is checked inside the app),
+  cloud APIs, custom backends, remote MCP servers, model catalogs and
+  downloads, chat connectors and the updater. The address check also covers
+  short and hexadecimal IPv4 spellings, IPv4 inside IPv6, carrier-grade NAT
+  and reserved ranges. The app window itself can connect only to this Mac.
+- With a proxy set, shell and code commands get the proxy and the sandbox
+  refuses their direct connections. If the proxy choice cannot be read at
+  startup, requests that would use it wait until you save a choice in the
+  Privacy panel. The panel lists what the proxy does not cover yet.
+- Stored API keys and remote MCP tokens are tied to the address they were
+  entered for and are never sent anywhere else. A saved API key is masked in
+  redirect addresses and error messages.
+
+#### MCP servers
+- A server starts or connects only after you allow it in a native macOS dialog
+  (Cancel is the default). The dialog shows the program, every argument and
+  every variable, or the server's full address, with hidden and look-alike
+  characters shown as codes and a value that is a single credential shown by
+  kind, length and last four characters. You are asked again when any of these
+  change.
+- Variable values (tokens, keys) are kept in the macOS Keychain, tied to the
+  server's program, arguments and variables.
+- The tool list a server sends is recorded at the first connection; if it
+  changes later, its tools stay off until you review and accept the new list.
+  Tool descriptions are kept out of the system prompt.
+- A local server starts only from a copy of its program that the agent's
+  commands cannot change. `npx`, `uvx`, `bunx` and `deno` keep the packages
+  they fetch in Froglips' own data folder.
+- Remote sign-in checks the authorization server, asks before signing in on a
+  different site, and refuses a public server's sign-in addresses on your own
+  machine or local network. Removing a server deletes every token and sign-in
+  stored for it.
+
+#### Messaging
+- Chat connectors answer direct messages from allowed senders only, unless
+  you turn on group chats for a channel.
+- A reply goes only to the conversation an allowed sender opened. Links in
+  replies are defanged, link previews are switched off and room-wide mentions
+  are broken.
+- Turning a channel off or removing a sender stops its running work and drops
+  its queued messages. Connectors use the proxy and reconnect when it changes,
+  and reads from chat servers are size-capped.
+- Email is accepted only when your trusted mail server confirms the sender's
+  domain, the message names your mailbox, it arrived within 30 minutes of
+  being written, and it has not been run before. Mail that is not accepted is
+  left unread.
+
+#### Flows and subagents
+- An imported Flow arrives switched off (no schedule, no auto-approve), and a
+  card imported or written by the assistant does not run, and its model is not
+  loaded, until you arm it.
+- Auto-approved and scheduled cards run only in the folder they were approved
+  for. An auto-approved card still refuses irreversible tools and calls the
+  risk check marks destructive or piped from the network.
+- A card's web requests stay with the sites its instructions name unless you
+  allow any site for it. A card's verify command must be one line of visible
+  text, is shown in full before you arm the card, and is checked like
+  `run_shell`.
+- Text passed between cards, stored for later cards or saved in skills reaches
+  the model marked as data. A Flow's scratchpad and saved-skill tools act only
+  on their own run.
+- A subagent gets only the tools both it and its parent may use, and stops when
+  the run that started it ends.
+- Importing a Claude Skill shows you the skill (and what changed, for a
+  re-import) before anything is saved. Hidden characters are removed before the
+  model reads it, and a skill's `allowed-tools` limits the run.
+
+#### Models
+- An Ollama model counts as a cloud model unless Ollama or its stored model
+  files show it runs on this Mac. A custom backend on another machine in your
+  network counts as leaving the Mac.
+- With a cloud model, your About You profile, recalled memories and indexed
+  document excerpts are sent only if you switch them on in **Privacy →
+  Sharing with cloud models** (all off by default).
+- Auto-route asks before moving a conversation that has stayed on this Mac to
+  a cloud model, and does not send your message to the cloud just to pick a
+  route. Compare sends only your prompt unless you tick to include the chat.
+- The MLX server and `llmpm serve` run behind a per-launch guard on this Mac
+  only, offline and inside the sandbox when it is available, and refuse models
+  that ship their own Python code.
+- Recalled memories, document excerpts, dropped files and tool results reach
+  the model marked as data, with chat-template control tokens made inert. This
+  helps the model; the approval rules are what stop an action.
+
+#### Storage
+- Deleted text is cleared from the database file, its search indexes and its
+  write-ahead log. The search index holds visible messages only. Deleting a
+  conversation also deletes its conversation-scoped memories and any archived
+  copy of its messages.
+- Backups are compacted and readable only by your account. Exports hold only
+  what you can see in each chat. On import, memories wait for your approval and
+  an imported system prompt waits in the conversation's **Params** panel.
+- Settings are written readable only by your account. A damaged settings file
+  is kept aside and recovered field by field instead of silently resetting.
+- The diagnostics bundle carries only a summary of non-sensitive settings, and
+  credential-shaped text is masked in logs and the activity log.
+
+#### Release signing and updates
+- Each updater signature records the release version. The updater refuses an
+  update whose announced version differs from the signed one, or whose
+  signature carries none.
+- Release builds are made only from a clean, committed tree with the locked
+  dependency list, and stop on any dependency audit failure. CI builds the app
+  unsigned, signing material is given only to the steps that sign, and every
+  workflow action is pinned to an exact commit.
+
+### What you will notice
+- **The database upgrade is one-way.** The first start upgrades the
+  conversation database; Froglips 0.14.36 and earlier refuse to open it
+  afterwards. If you may need to go back, use **Back up database** in
+  Diagnostics before updating. The upgrade also clears the saved state of
+  finished agent runs, removes memories left over from conversations you
+  already deleted, and rebuilds the message search index once.
+- **New confirmations:** requests to sites you did not name once a task has
+  read local content (tick **Allow <site> for this run** to stop repeats);
+  clipboard reads; commands that run project code after unasked changes;
+  moving a conversation to a cloud route; and Ollama Cloud chats while a proxy
+  is set, unless the Ollama service Froglips started uses it. Memory saves,
+  clipboard writes and Computer Use clicks and typing now ask every time, even
+  with approve-all or the per-task option.
+- **Allow** stays inactive for a moment after a request appears, and on a long
+  request until you have scrolled to its end. "Allow all remaining actions for
+  this task" is now **Allow remaining routine actions for this task** and
+  covers routine calls only.
+- **MCP servers ask once more.** Each server shows the new macOS dialog the
+  first time it starts or connects. Servers saved by an older version are not
+  started at launch until you start them once from Skills & Tools and allow
+  them; Health shows a note meanwhile.
+- **MCP packages download again.** Servers started through `npx`, `uvx`, `bunx`
+  or `deno` keep their packages in Froglips' own folder, so the first start
+  downloads them again (for `uvx`, also a Python), even if you have them
+  installed.
+- **Some MCP commands are refused.** A command that resolves to a copy the
+  agent could change, such as `npx` installed with nvm, is refused with a
+  message naming the file it found. Use a copy from Homebrew, the system
+  folders or `~/.local/bin`.
+- **MCP secrets live in the Keychain.** Variable values move out of
+  settings.json on first start. They are used only with the same program,
+  arguments and variables; change those and you enter the values again.
+- When a server's tool list changes, its row shows **tool list changed** and
+  its tools stay off until you click **Accept and turn on**.
+- Changing a custom backend's or remote MCP server's address drops its stored
+  key or token; enter it again.
+- Shell, code and AppleScript tools stay off if the sandbox cannot start (the
+  reason is in Diagnostics). Installers that create a new hidden folder in your
+  home folder (for example nvm or Oh My Zsh) need your own terminal.
+- Without a chosen workspace (or with your home folder as the workspace), the
+  agent skips hidden folders in your home folder and `~/Library`; choose such a
+  folder as the workspace to work in it.
+- `git_commit` does not run hooks and refuses when commits must be signed. Git
+  results carry a note when a filter such as Git LFS was not run.
+- `format_code` refuses Prettier configs written in JavaScript or using
+  plugins; run prettier through `run_shell` instead.
+- MLX and llmpm models that ship their own Python code are refused; pick
+  another build of the model (a GGUF build for llmpm). After quitting Froglips
+  or stopping the server, press **Serve** again before chatting with an llmpm
+  model.
+- Detached conversation windows can chat, run the agent and pick models; MCP
+  servers, keys, other settings, llmpm installs, model deletions and updates
+  are managed from the main window.
+- With a cloud model, your profile, memories and document excerpts are no
+  longer sent until you switch them on in Privacy. Ollama models Froglips
+  cannot place are marked ☁ "unconfirmed".
+- Web tools use a proxy that looks names up (`socks5h://`, `http://`,
+  `https://`) only if it is Tor or you confirm in the Privacy panel that it
+  cannot reach your local network. Saving a proxy restarts the Ollama service
+  Froglips started and stops local MCP servers started before the change.
+- **Flows:** imported Flows must be armed card by card. Cards with
+  auto-approve or a schedule saved by an older version need one manual run (or
+  **Approve for this folder**) before their schedule fires. An auto-approved
+  card that runs shell commands or MCP tools runs only once you tick **Let it
+  send requests to any site** for it. Verify commands must be a single line.
+- **Email channel:** fill in the new **Trusted mail server** field (Gmail:
+  `mx.google.com`); until then all incoming mail is ignored. Add aliases under
+  **Also addressed as**. Outlook.com and Microsoft 365 are not supported yet,
+  either as the sender's provider or as your mailbox.
+- **Group chats are off by default** for Telegram, Matrix, Discord, Slack and
+  Mattermost. Turn on **Answer in group chats** per channel; the bot then
+  answers an allowed sender only when they @mention it, and everyone in the
+  room can read the reply. Slack apps need `im:history` and the `message.im`
+  event.
+- Knowledge corpora indexed before filters were recorded show **filter not
+  recorded** and are not refreshed automatically; ↻ asks which filter to use.
+- A message saved by an older version names no site when you regenerate, retry
+  or edit it, so a request from it may ask once.
+
+### Notes
+- An Unattended Flow card still runs its shell commands and MCP tools without
+  asking, as in earlier versions (apart from the calls it now refuses); the
+  user guide now describes this correctly. Give unattended cards only the tools
+  they need.
+- The per-call approval remains the main safeguard; the sandbox and the
+  request rules are a second layer behind it.
+- Updates after this one must carry their version in the updater signature;
+  the release script checks this before publishing.
+- Still macOS on Apple Silicon only.
+
 ## [0.14.36] — 2026-12-20
 
 Dependency security refresh. No feature changes. Six months of upstream
