@@ -373,51 +373,51 @@ fn addressed_to(addr: &str, own_lc: &str) -> bool {
     domain == own_domain && !own_local.contains('+') && base(local) == own_local
 }
 
-/// Why a message that passed sender authentication may still be a copy of
+/// Refuse a message that passed sender authentication but may be a copy of
 /// other mail sent again: a DKIM signature stays valid when a message is
 /// redelivered byte for byte, so the message must name this mailbox, be
-/// fresh when it arrives, and sign the lines these checks read and the body.
-fn replay_refusal(
+/// fresh when it arrives, and every signature that may vouch for its sender
+/// must sign the lines these checks read and the whole body. Returns those
+/// signatures.
+fn replay_check(
     fields: &[mail_auth::RawHeader],
     info: &HeaderInfo,
     arrived: Option<i64>,
     own: &OwnAddresses,
+    trusted: &[String],
     from_domain: &str,
-) -> Option<String> {
+) -> Result<Vec<mail_auth::DkimSignature>, String> {
     for name in ["To", "Cc", "Date", "Message-ID"] {
         if mail_auth::count_named(fields, name) > 1 {
-            return Some(format!("it has more than one {name} line"));
+            return Err(format!("it has more than one {name} line"));
         }
     }
     if info.message_id.is_none() {
-        return Some("it has no Message-ID line".into());
+        return Err("it has no Message-ID line".into());
     }
     let Some(date) = info.date else {
-        return Some("it has no readable Date line".into());
+        return Err("it has no readable Date line".into());
     };
     let in_to = info.to.iter().any(|a| own.named_by(a));
     let in_cc = info.cc.iter().any(|a| own.named_by(a));
     if !in_to && !in_cc {
-        return Some(format!(
+        return Err(format!(
             "it is not addressed to {} in its To or Cc line (copies of mail sent to others are refused; list other addresses of this mailbox under “Also addressed as”)",
             own.primary()
         ));
     }
     let Some(arrived) = arrived else {
-        return Some("the mail server did not say when it arrived".into());
+        return Err("the mail server did not say when it arrived".into());
     };
     if arrived - date > MAX_AGE_SECS || date - arrived > MAX_SKEW_SECS {
-        return Some(format!(
+        return Err(format!(
             "its Date is not within {} minutes of when it reached the mailbox (old mail sent again is refused)",
             MAX_AGE_SECS / 60
         ));
     }
-    let aligned: Vec<_> = mail_auth::dkim_signatures(fields)
-        .into_iter()
-        .filter(|s| mail_auth::dkim_aligned(&s.domain, from_domain))
-        .collect();
-    if aligned.iter().any(|s| s.partial_body) {
-        return Some(
+    let vouching = mail_auth::vouching_signatures(fields, trusted, from_domain)?;
+    if vouching.iter().any(|s| s.partial_body) {
+        return Err(
             "its DKIM signature covers only the start of the body (an l= tag), so text could have been added after it".into(),
         );
     }
@@ -425,16 +425,16 @@ fn replay_refusal(
     // a copy is caught by its Message-ID or its signature (see replay_keys).
     let recipient = if in_to { "to" } else { "cc" };
     let needed = ["from", recipient, "date"];
-    let uncovered = aligned
+    let uncovered = vouching
         .iter()
         .any(|s| !needed.iter().all(|n| s.signed.iter().any(|f| f == n)));
     if uncovered {
-        return Some(format!(
+        return Err(format!(
             "its DKIM signature does not sign its From, {} and Date lines, so a copy could be readdressed to this mailbox. Mail from providers that leave these lines unsigned (Outlook.com and Microsoft 365 usually leave To unsigned) cannot be accepted",
             if in_to { "To" } else { "Cc" }
         ));
     }
-    None
+    Ok(vouching)
 }
 
 /// Short hash of one replay key.
@@ -451,17 +451,11 @@ fn handled_key(kind: &str, value: &[u8]) -> String {
 }
 
 /// The keys a copy of this message would share with it: its Message-ID and
-/// each aligned DKIM signature as a verifier decodes it.
-fn replay_keys(
-    message_id: &str,
-    fields: &[mail_auth::RawHeader],
-    from_domain: &str,
-) -> Vec<String> {
+/// each signature that may vouch for its sender, as a verifier decodes it.
+fn replay_keys(message_id: &str, vouching: &[mail_auth::DkimSignature]) -> Vec<String> {
     let mut keys = vec![handled_key("id", message_id.to_lowercase().as_bytes())];
-    for s in mail_auth::dkim_signatures(fields) {
-        if !s.signature.is_empty() && mail_auth::dkim_aligned(&s.domain, from_domain) {
-            keys.push(handled_key("sig", &s.signature));
-        }
+    for s in vouching.iter().filter(|s| !s.signature.is_empty()) {
+        keys.push(handled_key("sig", &s.signature));
     }
     keys
 }
@@ -577,16 +571,19 @@ pub(crate) fn screen_message(
             "Mail from {addr} was ignored: your mail server could not confirm it came from {domain} (no DMARC or aligned DKIM pass)."
         ))),
     }
-    if let Some(why) = replay_refusal(&fields, &info, arrived, own, domain) {
-        return Screen::Block(Some(format!("A message from {addr} was ignored: {why}.")));
-    }
+    let vouching = match replay_check(&fields, &info, arrived, own, trusted, domain) {
+        Ok(v) => v,
+        Err(why) => {
+            return Screen::Block(Some(format!("A message from {addr} was ignored: {why}.")))
+        }
+    };
     let message_id = info.message_id.clone().unwrap_or_default();
     Screen::Accept(Accepted {
         from: info.addr.clone(),
         from_name: info.name.clone().unwrap_or_else(|| info.addr.clone()),
         from_lc: from_lc.clone(),
         subject: info.subject,
-        replay_keys: replay_keys(&message_id, &fields, domain),
+        replay_keys: replay_keys(&message_id, &vouching),
         message_id: info.message_id,
     })
 }
@@ -1427,10 +1424,21 @@ mod tests {
     }
 
     /// A header from the owner with the given To/Cc block, DKIM line and Date.
+    /// The trusted server reports the signature as passing when there is one.
     fn mail(rcpt: &str, dkim: &str, date: &str) -> Vec<u8> {
+        let results = if dkim.is_empty() {
+            "dmarc=pass header.from=example.org"
+        } else {
+            "dkim=pass header.d=example.org; dmarc=pass header.from=example.org"
+        };
+        mail_with(results, "owner@example.org", rcpt, dkim, date)
+    }
+
+    /// As [`mail`], with the trusted server's results and the From address given.
+    fn mail_with(results: &str, from: &str, rcpt: &str, dkim: &str, date: &str) -> Vec<u8> {
         format!(
-            "Authentication-Results: mx.example.net; dkim=pass header.d=example.org; dmarc=pass header.from=example.org\r\n\
-             {dkim}From: Owner <owner@example.org>\r\n{rcpt}Date: {date}\r\n\
+            "Authentication-Results: mx.example.net; {results}\r\n\
+             {dkim}From: Owner <{from}>\r\n{rcpt}Date: {date}\r\n\
              Subject: hello\r\nMessage-ID: <m1@example.org>\r\n\r\n"
         )
         .into_bytes()
@@ -1496,6 +1504,100 @@ mod tests {
             DATE,
         );
         assert!(note(&at(&partial, Some(SENT))).contains("l= tag"));
+        // A signature from a sibling subdomain of the From domain vouches
+        // under relaxed alignment, so it must sign To as well; an extra
+        // signature that does sign To does not stand in for it.
+        let own = OwnAddresses::new("bot@example.net", "");
+        let sib = |h: &[u8]| {
+            screen_message(h, Some(10), Some(SENT), &own, &trusted(), |a| {
+                a == "owner@a.example.org"
+            })
+        };
+        let sibling_results =
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org";
+        let sibling = |dkim: &str| {
+            mail_with(
+                sibling_results,
+                "owner@a.example.org",
+                "To: bot@example.net\r\n",
+                dkim,
+                DATE,
+            )
+        };
+        let loose_sib =
+            "DKIM-Signature: v=1; d=b.example.org; s=s; h=from:date:message-id:subject; b=QUJD\r\n";
+        assert!(note(&sib(&sibling(loose_sib))).contains("does not sign"));
+        let decoy = format!(
+            "DKIM-Signature: v=1; d=a.example.org; s=s; h=from:to:date; b=RUZH\r\n{loose_sib}"
+        );
+        assert!(note(&sib(&sibling(&decoy))).contains("does not sign"));
+    }
+
+    #[test]
+    fn signatures_the_server_checked_must_be_visible() {
+        let own = OwnAddresses::new("bot@example.net", "");
+        let sib = |h: &[u8]| {
+            screen_message(h, Some(10), Some(SENT), &own, &trusted(), |a| {
+                a == "owner@a.example.org"
+            })
+        };
+        // The server verified a signature this header shows no trace of.
+        let hidden = mail_with(
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org",
+            "owner@a.example.org",
+            "To: bot@example.net\r\n",
+            "",
+            DATE,
+        );
+        assert!(note(&sib(&hidden)).contains("not among its DKIM-Signature lines"));
+        // A sibling-domain signature over From, To and Date is accepted, and
+        // a copy of it is recognised by that signature.
+        let good = mail_with(
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org",
+            "owner@a.example.org",
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=b.example.org; s=s; h=from:to:date; b=QUJD\r\n",
+            DATE,
+        );
+        match sib(&good) {
+            Screen::Accept(a) => assert_eq!(a.replay_keys.len(), 2),
+            other => panic!("expected accept, got {other:?}"),
+        }
+        // A signature identified only by its i= domain is matched to its d=,
+        // and a sending service's own signature (not aligned) need not sign To.
+        let esp = mail_with(
+            "dkim=pass header.i=@mail.example.org; dkim=pass header.d=esp.example; dmarc=pass header.from=example.org",
+            "owner@example.org",
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date; b=QUJD\r\n\
+             DKIM-Signature: v=1; d=esp.example; s=s; h=from:subject; b=RUZH\r\n",
+            DATE,
+        );
+        match screen_at(&esp, Some(SENT)) {
+            Screen::Accept(a) => assert_eq!(a.replay_keys.len(), 2),
+            other => panic!("expected accept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_cut_short_by_a_mixed_line_ending_is_refused() {
+        // A field after a bare-LF blank line inside the header the server sent.
+        let ok = String::from_utf8(mail(
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date; b=QUJD\r\n",
+            DATE,
+        ))
+        .unwrap();
+        assert!(matches!(
+            screen_at(ok.as_bytes(), Some(SENT)),
+            Screen::Accept(_)
+        ));
+        let cut = ok.replacen(
+            "\r\n\r\n",
+            "\r\n\nDKIM-Signature: v=1; d=example.org; s=t; h=from:date; b=RUZH\r\n\r\n",
+            1,
+        );
+        assert!(note(&screen_at(cut.as_bytes(), Some(SENT))).contains("more than one way"));
     }
 
     #[test]
