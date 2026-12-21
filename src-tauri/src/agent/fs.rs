@@ -183,7 +183,11 @@ pub(super) fn excluded_from_home_wide_root(root: &Path, p: &Path) -> bool {
 fn outside_workspace(p: &Path) -> ToolError {
     let root = match chosen_root() {
         Ok(root) => root,
-        Err(unavailable) => return ToolError::OutsideWorkspace { message: unavailable },
+        Err(unavailable) => {
+            return ToolError::OutsideWorkspace {
+                message: unavailable,
+            }
+        }
     };
     let home_wide = root
         .clone()
@@ -362,7 +366,84 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
             }
         }
     }
+    check_project_policy(p, &resolved, false)?;
     Ok(resolved)
+}
+
+/// `path` relative to `base` with `/` between names, when it is inside it.
+fn relative_to(path: &Path, base: &Path) -> Option<String> {
+    if !path_starts_with_ci(path, base) {
+        return None;
+    }
+    let names: Vec<String> = path
+        .components()
+        .skip(base.components().count())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(names.join("/"))
+}
+
+/// The ways a project policy rule may name a write target: as the call gave
+/// it, the checked path and the place it really is, each also relative to the
+/// workspace and with the home folder as `~`. Mirrors the renderer's forms.
+fn policy_forms(p: &str, resolved: &Path, root: &Path) -> Vec<String> {
+    let mut paths = vec![resolved.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(resolved) {
+        paths.push(real);
+    }
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(root) {
+        roots.push(real);
+    }
+    let homes = home_dirs();
+    let mut forms = vec![p.to_string()];
+    if let Ok(expanded) = expand_home(p) {
+        forms.push(expanded.to_string_lossy().into_owned());
+    }
+    for path in &paths {
+        forms.push(path.to_string_lossy().into_owned());
+        forms.extend(
+            roots
+                .iter()
+                .filter_map(|r| relative_to(path, r))
+                .filter(|rel| !rel.is_empty()),
+        );
+        forms.extend(homes.iter().filter_map(|h| {
+            relative_to(path, h).map(|rel| {
+                if rel.is_empty() {
+                    "~".to_string()
+                } else {
+                    format!("~/{rel}")
+                }
+            })
+        }));
+    }
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// Refuse a change the active workspace's project policy denies
+/// (`denied_write_paths`). The policy can only refuse here; whether a call
+/// still needs approval is decided before it reaches this layer.
+fn check_project_policy(p: &str, resolved: &Path, removes: bool) -> Result<(), ToolError> {
+    let Ok(Some(root)) = chosen_root() else {
+        return Ok(());
+    };
+    let Some(policy) = crate::policy::load_for_root_cached(&root) else {
+        return Ok(());
+    };
+    if crate::policy::denies_write(&policy_forms(p, resolved, &root), &policy, removes) {
+        let source = policy
+            .source_path
+            .as_deref()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        return Err(ToolError::PermissionDenied {
+            message: format!("the project policy{source} does not allow changes to this path"),
+        });
+    }
+    Ok(())
 }
 
 /// Like [`validate_for_write`], for an operation that removes `p` from where it
@@ -371,6 +452,7 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
 /// path the gates do not cover.
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
     let resolved = validate_for_write(p)?;
+    check_project_policy(p, &resolved, true)?;
     let rows = crate::security_manifest::protected_rows();
     let holds_protected = rows.holds_startup_code(&resolved)
         || rows
@@ -2624,6 +2706,64 @@ mod tests {
             write_block: false,
         },
     ];
+
+    /// A workspace with a trusted project policy that denies `deny`.
+    fn workspace_with_policy(deny: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        for d in [".froglips", "secrets", "src", "infra/prod", "config"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        write_policy(&root, deny);
+        std::fs::write(root.join(".froglips/.trusted"), b"").unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
+        (t, root)
+    }
+
+    fn write_policy(root: &Path, deny: &[&str]) {
+        let body = serde_json::json!({ "denied_write_paths": deny }).to_string();
+        std::fs::write(root.join(".froglips/policy.json"), body).unwrap();
+    }
+
+    fn denied(r: Result<PathBuf, ToolError>) -> bool {
+        matches!(r, Err(ToolError::PermissionDenied { ref message }) if message.contains("project policy"))
+    }
+
+    #[test]
+    fn project_policy_deny_rules_refuse_writes_in_the_native_layer() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = workspace_with_policy(&["secrets/", "*.key", "infra/prod/"]);
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        assert!(denied(validate_for_write(&at("secrets/db.json"))));
+        assert!(denied(validate_for_write(&at("Secrets/new.json"))));
+        assert!(denied(validate_for_write(&at("config/prod.KEY"))));
+        assert!(denied(validate_for_write(&at("infra/prod/main.tf"))));
+        // A link elsewhere in the workspace is judged where it really leads.
+        std::os::unix::fs::symlink(root.join("secrets"), root.join("src/vault")).unwrap();
+        assert!(denied(validate_for_write(&at("src/vault/x.json"))));
+        // Taking away a folder that holds a denied one is refused too.
+        assert!(denied(validate_for_removal(&at("infra"))));
+        // Ordinary work in the same workspace is unaffected.
+        assert!(validate_for_write(&at("src/main.rs")).is_ok());
+        assert!(validate_for_write(&at("config/app.toml")).is_ok());
+        assert!(validate_for_removal(&at("src/main.rs")).is_ok());
+        assert!(validate_for_placement(&at("config/moved.toml")).is_ok());
+        // An edited policy applies to the next write.
+        write_policy(&root, &["*.key"]);
+        assert!(validate_for_write(&at("secrets/db.json")).is_ok());
+        assert!(denied(validate_for_write(&at("config/prod.key"))));
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn an_untrusted_project_policy_is_not_applied_natively() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = workspace_with_policy(&["secrets/"]);
+        std::fs::remove_file(root.join(".froglips/.trusted")).unwrap();
+        let p = root.join("secrets/db.json").to_string_lossy().into_owned();
+        assert!(validate_for_write(&p).is_ok());
+        set_root_for_tests(None).unwrap();
+    }
 
     #[test]
     fn writes_into_git_folders_are_refused_with_a_reason() {

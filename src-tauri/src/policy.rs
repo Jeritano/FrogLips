@@ -261,6 +261,113 @@ pub fn evaluate_write(path: &Path, policy: &ProjectPolicy) -> WriteDecision {
     Decision::NeedsConfirm
 }
 
+/// Whether the policy's deny rules refuse a write to a target spelled any of
+/// the ways in `forms` (absolute, relative to the workspace, with `~`). When
+/// the call takes the target away (`removes`: a delete, or the source of a
+/// move), a rule for something inside it counts too. Same rules as the
+/// renderer's `policyDecisionFor`. Never allows anything.
+pub fn denies_write(forms: &[String], policy: &ProjectPolicy, removes: bool) -> bool {
+    let Some(deny) = policy.denied_write_paths.as_ref().filter(|d| !d.is_empty()) else {
+        return false;
+    };
+    if forms
+        .iter()
+        .any(|f| evaluate_write(Path::new(f), policy) == Decision::Denied)
+    {
+        return true;
+    }
+    if !removes {
+        return false;
+    }
+    forms.iter().any(|f| {
+        let normalized = lexically_normalize(Path::new(f));
+        let lower = normalized.to_string_lossy().to_ascii_lowercase();
+        let segs: Vec<&str> = lower.split('/').collect();
+        (0..segs.len()).any(|i| {
+            let tail = segs[i..].join("/");
+            !tail.is_empty()
+                && deny.iter().any(|pat| {
+                    let pat = pat.strip_prefix("./").unwrap_or(pat).to_ascii_lowercase();
+                    let pat = pat.strip_suffix('*').unwrap_or(&pat);
+                    let target = pat.strip_suffix('/').unwrap_or(pat);
+                    target.starts_with(&format!("{tail}/"))
+                })
+        })
+    })
+}
+
+/// One file's identity and change times, as far as the cache cares.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    uid: u32,
+    is_file: bool,
+}
+
+/// What decides whether a cached policy is still current: the policy file
+/// candidates [`load_for_cwd`] looks at, up to the first one that exists,
+/// and that one's trust marker.
+type Stamp = Vec<Option<FileStamp>>;
+
+fn file_stamp(p: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some(FileStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.size(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        uid: m.uid(),
+        is_file: m.is_file(),
+    })
+}
+
+fn policy_stamp(root: &Path) -> Stamp {
+    let mut out = Vec::new();
+    let mut current = Some(root);
+    while let Some(dir) = current {
+        let candidate = dir.join(POLICY_DIR).join(POLICY_FILE);
+        let st = file_stamp(&candidate);
+        let found = st.as_ref().is_some_and(|s| s.is_file);
+        out.push(st);
+        if found {
+            out.push(file_stamp(&dir.join(POLICY_DIR).join(".trusted")));
+            break;
+        }
+        current = dir.parent();
+    }
+    out
+}
+
+type PolicyCache =
+    std::collections::HashMap<PathBuf, (Stamp, Option<std::sync::Arc<ProjectPolicy>>)>;
+
+static POLICY_CACHE: once_cell::sync::Lazy<parking_lot::Mutex<PolicyCache>> =
+    once_cell::sync::Lazy::new(Default::default);
+
+/// [`load_for_cwd`] for a workspace root, read again only when a policy file
+/// or trust marker it depends on changed.
+pub fn load_for_root_cached(root: &Path) -> Option<std::sync::Arc<ProjectPolicy>> {
+    let stamp = policy_stamp(root);
+    if let Some((s, p)) = POLICY_CACHE.lock().get(root) {
+        if *s == stamp {
+            return p.clone();
+        }
+    }
+    let policy = load_for_cwd(root).map(std::sync::Arc::new);
+    let mut cache = POLICY_CACHE.lock();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(root.to_path_buf(), (stamp, policy.clone()));
+    policy
+}
+
 /// Very small glob matcher purpose-built for policy paths.
 ///
 /// Supports:
@@ -578,6 +685,62 @@ mod tests {
             evaluate_write(Path::new("public/index.html"), &p),
             Decision::NeedsConfirm
         );
+    }
+
+    #[test]
+    fn denies_write_checks_every_spelling_and_folders_being_removed() {
+        let p = ProjectPolicy {
+            denied_write_paths: Some(vec!["infra/prod/".into(), "./secrets/*".into()]),
+            allowed_write_paths: Some(vec!["*".into()]),
+            ..Default::default()
+        };
+        let forms = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(denies_write(&forms(&["/w/x/infra/prod/a.tf"]), &p, false));
+        assert!(denies_write(
+            &forms(&["src/ok.rs", "~/w/Infra/Prod/a"]),
+            &p,
+            false
+        ));
+        assert!(!denies_write(&forms(&["/w/infra/dev/a.tf"]), &p, false));
+        // Removing a folder above a denied one.
+        assert!(denies_write(&forms(&["/w/infra"]), &p, true));
+        assert!(!denies_write(&forms(&["/w/infra"]), &p, false));
+        assert!(!denies_write(&forms(&["/w/src"]), &p, true));
+        // An allow-everything rule never turns into a native allow or deny.
+        let open = ProjectPolicy {
+            allowed_write_paths: Some(vec!["*".into()]),
+            ..Default::default()
+        };
+        assert!(!denies_write(&forms(&["/w/secrets/x"]), &open, true));
+    }
+
+    #[test]
+    fn the_cached_policy_follows_edits_and_the_trust_marker() {
+        let dir = tempdir();
+        let policy_dir = dir.join(POLICY_DIR);
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::write(
+            policy_dir.join(POLICY_FILE),
+            r#"{"denied_write_paths":["a/"]}"#,
+        )
+        .unwrap();
+        assert!(load_for_root_cached(&dir).is_none(), "not trusted yet");
+        std::fs::write(policy_dir.join(".trusted"), b"").unwrap();
+        let p = load_for_root_cached(&dir).expect("trusted now");
+        assert_eq!(
+            p.denied_write_paths.as_deref(),
+            Some(["a/".to_string()].as_slice())
+        );
+        std::fs::write(
+            policy_dir.join(POLICY_FILE),
+            r#"{"denied_write_paths":["a/","bb/"]}"#,
+        )
+        .unwrap();
+        let p = load_for_root_cached(&dir).unwrap();
+        assert_eq!(p.denied_write_paths.as_ref().map(Vec::len), Some(2));
+        std::fs::remove_file(policy_dir.join(POLICY_FILE)).unwrap();
+        assert!(load_for_root_cached(&dir).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /* helpers */
