@@ -251,10 +251,14 @@ fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> 
 /* ── Finding Python ───────────────────────────────────────────────────── */
 
 fn server_script() -> Result<PathBuf> {
-    server_program().context(
-        "mlx_lm.server not found in ~/.venvs/mlx/bin or the other folders Froglips trusts. \
-         Install it with: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
-    )
+    server_program().ok_or_else(|| {
+        let own = dirs::home_dir().map(|h| h.join(".venvs/mlx/bin/mlx_lm.server"));
+        anyhow!(crate::programs::not_found_message(
+            "mlx_lm.server",
+            own.as_deref(),
+            "Install it with: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
+        ))
+    })
 }
 
 /// `mlx_lm.server`, the app's own environment first (see `programs.rs`).
@@ -305,28 +309,7 @@ pub(crate) fn python_for(script: &Path) -> Result<PathBuf> {
         })
 }
 
-/// Parse the interpreter out of a script head: a plain `#!/path/python`, an
-/// `env` line, or the `sh` form pip writes when the path is long or has spaces.
-fn interpreter_in(head: &str) -> Option<PathBuf> {
-    let mut lines = head.lines();
-    let first = lines.next()?.strip_prefix("#!")?.trim();
-    if first.starts_with("/bin/sh") {
-        let exec = lines.next()?.trim().strip_prefix("'''exec'")?.trim_start();
-        let path = match exec.strip_prefix('"') {
-            Some(rest) => rest.split('"').next()?,
-            None => exec.split_whitespace().next()?,
-        };
-        return Some(PathBuf::from(path));
-    }
-    let mut words = first.split_whitespace();
-    let program = words.next()?;
-    if program.ends_with("/env") {
-        return words
-            .find(|w| !w.starts_with('-') && !w.contains('='))
-            .map(PathBuf::from);
-    }
-    Some(PathBuf::from(program))
-}
+use crate::programs::interpreter_in;
 
 /* ── Child process ────────────────────────────────────────────────────── */
 
@@ -373,6 +356,8 @@ fn sandbox_profile(home: &Path) -> String {
         ));
     }
     p.push_str(")\n");
+    // Nor may it start work outside the cage (other apps, schedulers).
+    p.push_str(crate::agent::shell::ESCAPE_RULES);
     p
 }
 
@@ -1106,6 +1091,19 @@ mod tests {
         // The real folder behind a linked credential store is denied too.
         let real = std::fs::canonicalize(elsewhere.path()).unwrap();
         assert!(profile.contains(&format!("(subpath \"{}\")", real.display())));
+        // No other app may be opened or scripted from inside it.
+        for rule in [
+            "(deny appleevent-send)",
+            "(deny lsopen)",
+            "/usr/bin/osascript",
+        ] {
+            assert!(profile.contains(rule), "missing {rule}");
+        }
+        let accepted = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(accepted || !Path::new("/usr/bin/sandbox-exec").exists());
     }
 
     #[test]

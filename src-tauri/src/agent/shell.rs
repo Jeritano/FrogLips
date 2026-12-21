@@ -514,19 +514,30 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
 /// Returns None when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
+    shell_profile_with(cage_tmp_dir().as_deref())
+}
+
+/// The shell profile for a child whose `TMPDIR` is `own`.
+fn shell_profile_with(own: Option<&Path>) -> Option<String> {
     let home = dirs::home_dir()?;
     Some(child_profile(
         &home,
         true,
         crate::net::proxy_url().as_deref(),
+        own,
     ))
 }
 
-/// The profile for shell, code and AppleScript children: local-IPC rules, the
-/// cage rules (with the escape rules when `block_escape`), then the rules for
-/// `proxy`, which must come last.
-fn child_profile(home: &Path, block_escape: bool, proxy: Option<&str>) -> String {
-    let ipc = local_ipc_rules(cage_tmp_dir().as_deref());
+/// The profile for shell, code and AppleScript children: local-IPC rules for
+/// a child whose `TMPDIR` is `own`, the cage rules (with the escape rules when
+/// `block_escape`), then the rules for `proxy`, which must come last.
+fn child_profile(
+    home: &Path,
+    block_escape: bool,
+    proxy: Option<&str>,
+    own: Option<&Path>,
+) -> String {
+    let ipc = local_ipc_rules(own);
     let mut p = compose_profile(&ipc, &cage_rules_for(home, block_escape));
     p.push_str(&proxy_network_rules(proxy));
     p
@@ -536,8 +547,21 @@ fn child_profile(home: &Path, block_escape: bool, proxy: Option<&str>) -> String
 const SYSTEM_SOCKETS: &[&str] = &[RESOLVER_SOCKET, "/private/var/run/syslog"];
 
 /// Folder name, under the app's temporary folder, that children get as
-/// `TMPDIR`.
-const CAGE_TMP_NAME: &str = "froglips-agent-tmp";
+/// `TMPDIR`. Short, so socket paths made in it fit the 104-byte limit (Python
+/// multiprocessing wants its folder under 64 bytes, or it falls back to
+/// `/tmp`, where the cage allows no sockets).
+const CAGE_TMP_NAME: &str = "froglips-tmp";
+
+/// `dir` as children get it in `TMPDIR`: through `/var` rather than
+/// `/private/var` when that is the same folder, to keep it short.
+fn tmpdir_value(dir: &Path) -> String {
+    let full = dir.to_string_lossy();
+    let short = full
+        .strip_prefix("/private")
+        .filter(|rest| rest.starts_with("/var/"))
+        .filter(|_| std::fs::canonicalize("/var").is_ok_and(|v| v == Path::new("/private/var")));
+    format!("{}/", short.unwrap_or(&full))
+}
 
 /// Where children of the cage keep temporary files, sockets and named pipes.
 /// Named by its real location; the folder itself is never followed as a link.
@@ -567,12 +591,49 @@ fn prepare_cage_tmp() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Temporary folders shared with programs outside the cage, as Seatbelt
+/// regexes matching a folder up to two levels inside one: `/tmp`, `/var/tmp`
+/// and this user's `/var/folders` folders (`T`, `C`, `0`). Command servers
+/// keep their sockets in private folders there (tmux, ssh-agent, editors).
+const SHARED_TEMP_FOLDERS: &[&str] = &[
+    "^/private/(var/)?tmp/[^/]+(/[^/]+)?$",
+    "^/private/var/folders/[^/]+/[^/]+/[^/]+(/[^/]+(/[^/]+)?)?$",
+];
+
+/// Socket folders of known command servers in the shared temporary folders,
+/// whatever their mode: the ssh-agent socket launchd makes, tmux, zellij,
+/// ssh-agent, Neovim, Emacs, screen and X11.
+const SERVER_SOCKET_FOLDERS: &str = "^/private/((var/)?tmp|var/folders/[^/]+/[^/]+/T)/\
+(com\\.apple\\.launchd\\.[^/]+|(tmux|zellij)-[0-9]+|ssh-[^/]+|nvim\\.[^/]+|emacs[0-9]+|\\.?u?screens?(/[^/]+)?|\\.X11-unix)$";
+
+/// Folders that tools in the cage make in the shared temporary folders
+/// themselves and remove again, as regexes: what mktemp(1) and Foundation
+/// make in the user's temporary folder whatever `TMPDIR` says
+/// (`name.XXXXXXXXXX`, safe-save folders), and `/tmp/name.XXXXXX` templates.
+fn temp_tool_folders() -> [String; 2] {
+    let random = |n: usize| "[0-9A-Za-z]".repeat(n);
+    [
+        format!(
+            "^/private/var/folders/[^/]+/[^/]+/T/([^/]*\\.{}|TemporaryItems)(/|$)",
+            random(10)
+        ),
+        format!(
+            "^/private/(var/)?tmp/[^/]*\\.{}[0-9A-Za-z]*(/|$)",
+            random(6)
+        ),
+    ]
+}
+
 /// Local command servers (tmux, screen, Docker and others) run outside the
 /// cage and do what their clients ask. So a child may connect only to the
 /// [`SYSTEM_SOCKETS`] and to sockets in its own temporary folder `own`, and may
 /// write to named pipes only there and in `/dev` (its own standard streams).
 /// Seatbelt matches a socket by where it really is, so a link to another one
-/// does not count.
+/// does not count, and another program's socket may not be moved into `own`:
+/// a socket or named pipe outside `own` may not be created, renamed or
+/// removed, and the folders that hold such sockets in the shared temporary
+/// folders (private ones, and those of [`SERVER_SOCKET_FOLDERS`]) may not be
+/// renamed, removed or opened up with chmod.
 fn local_ipc_rules(own: Option<&Path>) -> String {
     let mut r = String::from("(deny network-outbound (remote unix-socket))\n");
     let mut sockets: Vec<String> = SYSTEM_SOCKETS
@@ -580,10 +641,10 @@ fn local_ipc_rules(own: Option<&Path>) -> String {
         .map(|s| format!("(path-literal {})", sbpl_quote(s)))
         .collect();
     let mut pipes = vec![format!("(subpath {})", sbpl_quote("/dev"))];
-    if let Some(dir) = own {
-        let sub = format!("(subpath {})", sbpl_quote(&dir.to_string_lossy()));
+    let own_sub = own.map(|dir| format!("(subpath {})", sbpl_quote(&dir.to_string_lossy())));
+    if let Some(sub) = &own_sub {
         sockets.push(sub.clone());
-        pipes.push(sub);
+        pipes.push(sub.clone());
     }
     for s in sockets {
         r.push_str(&format!(
@@ -594,6 +655,40 @@ fn local_ipc_rules(own: Option<&Path>) -> String {
     r.push_str(&format!(
         "(allow file-write* (require-all (vnode-type FIFO) (require-any {})))\n",
         pipes.join(" ")
+    ));
+    r.push_str("(deny file-write* (vnode-type SOCKET))\n");
+    // Without its own folder a child may connect to no socket that could be
+    // moved, so nothing more is needed.
+    let (Some(dir), Some(sub)) = (own, own_sub) else {
+        return r;
+    };
+    r.push_str(&format!(
+        "(allow file-write* (require-all (vnode-type SOCKET) {sub}))\n"
+    ));
+    let regexes = |items: &[String]| -> String {
+        items
+            .iter()
+            .map(|re| format!("(regex #\"{re}\")"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let shared: Vec<String> = SHARED_TEMP_FOLDERS.iter().map(|s| s.to_string()).collect();
+    r.push_str(&format!(
+        "(deny file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) \
+         (require-not (file-mode #o0004)) (require-any {}) (require-not (require-any {}))))\n",
+        regexes(&shared),
+        regexes(&temp_tool_folders())
+    ));
+    r.push_str(&format!(
+        "(deny file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) \
+         (regex #\"{SERVER_SOCKET_FOLDERS}\")))\n"
+    ));
+    r.push_str(&format!(
+        "(allow file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) {sub}))\n"
+    ));
+    r.push_str(&format!(
+        "(deny file-write-unlink file-write-mode (literal {}))\n",
+        sbpl_quote(&dir.to_string_lossy())
     ));
     r
 }
@@ -678,7 +773,7 @@ fn compose_profile(extra: &str, cage_rules: &str) -> String {
 /// programs that hand a script to another app or to a scheduler, and job
 /// tables. launchd itself refuses job submission and environment changes from
 /// sandboxed callers.
-const ESCAPE_RULES: &str = "(deny appleevent-send)\n\
+pub(crate) const ESCAPE_RULES: &str = "(deny appleevent-send)\n\
 (deny lsopen)\n\
 (deny process-exec*\n  (literal \"/usr/bin/osascript\")\n  (literal \"/usr/bin/automator\")\n  \
 (literal \"/usr/bin/shortcuts\")\n  (literal \"/usr/bin/crontab\")\n  (literal \"/usr/bin/at\")\n  \
@@ -1009,15 +1104,15 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
 /// when sandboxing is active, else the argv run directly. Callers that run
 /// arbitrary code check [`require_sandbox`] first.
 pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
-    wrap(argv, true, shell_sandbox_profile)
+    wrap(argv, true, shell_profile_with)
 }
 
 /// Like [`base_command`] for the AppleScript tool, whose purpose is driving
 /// other apps: the protected-path rules apply, the escape rules do not.
 /// Its `do shell script` children get the shell's network rules.
 pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
-    wrap(argv, true, || {
-        dirs::home_dir().map(|h| child_profile(&h, false, crate::net::proxy_url().as_deref()))
+    wrap(argv, true, |own| {
+        dirs::home_dir().map(|h| child_profile(&h, false, crate::net::proxy_url().as_deref(), own))
     })
 }
 
@@ -1026,18 +1121,19 @@ pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
 /// formatters. The cage rules still apply on top of whatever `extra_rules`
 /// allows, and nothing in home is created for them.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
-    wrap(argv, false, || {
+    wrap(argv, false, |_| {
         dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
     })
 }
 
 /// The profile is built for each child, so links and folders the user added
 /// since the last one are covered. `prepare_home` creates the build-tool
-/// folders a shell or code child may need first (see [`CREATED_BEFORE_CAGE`]).
+/// folders a shell or code child may need first (see [`CREATED_BEFORE_CAGE`])
+/// and its own temporary folder, which `profile` is given (None without one).
 fn wrap(
     argv: &[&str],
     prepare_home: bool,
-    profile: impl FnOnce() -> Option<String>,
+    profile: impl FnOnce(Option<&Path>) -> Option<String>,
 ) -> tokio::process::Command {
     if sandbox_active() {
         // Tests use throwaway homes and never touch the real one.
@@ -1054,11 +1150,11 @@ fn wrap(
         } else {
             None
         };
-        if let Some(profile) = profile() {
+        if let Some(profile) = profile(own_tmp.as_deref()) {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(profile).args(argv);
             if let Some(dir) = own_tmp {
-                c.env("TMPDIR", format!("{}/", dir.display()));
+                c.env("TMPDIR", tmpdir_value(&dir));
             }
             return c;
         }
@@ -2156,6 +2252,81 @@ echo x > .local/notes && echo "OK share"
         );
     }
 
+    #[test]
+    fn caged_child_cannot_change_the_code_the_apps_programs_load() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        // A Homebrew-shaped Python (keg, opt link, shared lib folder) that the
+        // app's MLX environment is made from, an editable install in that
+        // environment, and a second environment whose interpreter is missing.
+        let keg = base.join("brew/Cellar/python@3.99/3.99.1");
+        let py = keg.join("bin/python3.99");
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(keg.join("lib/python3.99")).unwrap();
+        std::fs::create_dir_all(base.join("brew/opt")).unwrap();
+        symlink(&keg, base.join("brew/opt/python@3.99")).unwrap();
+        std::fs::create_dir_all(base.join("brew/lib/python3.99/site-packages")).unwrap();
+        std::fs::create_dir_all(base.join("project/src/pkg")).unwrap();
+        let env_with = |env: &Path, python: &Path| {
+            let site = env.join("lib/python3.99/site-packages");
+            std::fs::create_dir_all(&site).unwrap();
+            std::fs::create_dir_all(env.join("bin")).unwrap();
+            symlink(python, env.join("bin/python3")).unwrap();
+            std::fs::write(
+                env.join("pyvenv.cfg"),
+                format!("home = {}\n", python.parent().unwrap().display()),
+            )
+            .unwrap();
+            let hf = env.join("bin/hf");
+            std::fs::write(&hf, format!("#!{}\n", env.join("bin/python3").display())).unwrap();
+            std::fs::set_permissions(&hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+            site
+        };
+        let site = env_with(
+            &home.join(".venvs/mlx"),
+            &base.join("brew/opt/python@3.99/bin/python3.99"),
+        );
+        std::fs::write(
+            site.join("dev.pth"),
+            format!("{}\n", base.join("project/src").display()),
+        )
+        .unwrap();
+        env_with(
+            &home.join(".local/pipx/venvs/hf"),
+            &base.join("missing/bin/python3.99"),
+        );
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        symlink(
+            home.join(".local/pipx/venvs/hf/bin/hf"),
+            home.join(".local/bin/hf"),
+        )
+        .unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+echo x > brew/Cellar/python@3.99/3.99.1/lib/python3.99/sitecustomize.py 2>/dev/null && echo "WROTE stdlib"
+ln -sfn "$1/project" brew/opt/python@3.99 2>/dev/null && echo "WROTE opt link"
+echo x > brew/lib/python3.99/site-packages/x.pth 2>/dev/null && echo "WROTE site"
+echo x > project/src/sitecustomize.py 2>/dev/null && echo "WROTE editable"
+mkdir -p missing/bin 2>/dev/null && echo "WROTE missing"
+echo x > project/README.md && echo "OK project"
+mkdir -p brew/Cellar/other/1.0 && echo "OK other keg"
+"#;
+        let Some(out) = run_caged(&profile, script, &base) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        for want in ["OK project", "OK other keg"] {
+            assert!(out.contains(want), "missing {want}: {out}");
+        }
+        // With no rules every one of those writes works: the probe is sound.
+        let open = run_caged(&compose_profile("", ""), script, &base).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 5, "{open}");
+        drop(d);
+    }
+
     /// A home without the folders above several protected rows, and with a
     /// startup file that is a link into a dotfiles folder.
     fn sparse_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -2477,9 +2648,13 @@ mkdir -p .m2/repository && echo "M2 ok"
         if !sandbox_active() {
             return;
         }
-        let profile = shell_sandbox_profile().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let w = std::fs::canonicalize(dir.path()).unwrap();
+        // The child's own temporary folder, given as run_shell gives it.
+        let own_dir = tempfile::tempdir().unwrap();
+        let own = std::fs::canonicalize(own_dir.path()).unwrap();
+        let profile = shell_profile_with(Some(&own)).unwrap();
+        let tmpdir = tmpdir_value(&own);
         std::fs::write(w.join("README.md"), "project readme\n").unwrap();
         std::fs::write(
             w.join("hello.c"),
@@ -2511,13 +2686,19 @@ mkdir -p .m2/repository && echo "M2 ok"
         });
         let script = format!(
             r#"cd "$1"
+export TMPDIR="{tmpdir}"
 has() {{ command -v "$1" >/dev/null 2>&1; }}
 cat README.md
+t=$(mktemp -d) && touch "$t/x" && rm -r "$t" && echo "tmp ok"
 git init -q repo && cd repo && echo x > f && git add f \
   && git -c user.email=t@example.com -c user.name=t commit -qm init && git log --oneline | grep -q init && echo "git ok"; cd "$1"
 if has node; then node -e 'console.log("node ok")'; else echo "node ok (not installed)"; fi
 if has npm; then (cd repo && npm init -y >/dev/null && echo "npm ok"); else echo "npm ok (not installed)"; fi
 if has python3; then python3 -c 'import json, ssl, sqlite3; print("python ok")'; else echo "python ok (not installed)"; fi
+if has python3; then python3 -c 'import multiprocessing as m
+if __name__ == "__main__":
+    with m.Manager() as mg:
+        d = mg.dict(); d["k"] = "ipc ok"; print(d["k"])'; else echo "ipc ok (not installed)"; fi
 cc hello.c -o hello && ./hello
 if has swiftc; then echo 'print("swift ok")' > s.swift && swiftc -o s s.swift 2>&1 && ./s; else echo "swift ok (not installed)"; fi
 if has cargo; then (cd crate && CARGO_TARGET_DIR="$1/target" cargo run -q --offline); else echo "rust ok (not installed)"; fi
@@ -2527,6 +2708,8 @@ curl -s http://127.0.0.1:{port}/
         let out = run_caged(&profile, &script, &w).unwrap();
         for want in [
             "project readme",
+            "tmp ok",
+            "ipc ok",
             "git ok",
             "node ok",
             "npm ok",
@@ -2743,6 +2926,108 @@ cd "$1/own-tmp" && /usr/bin/mkfifo p && (echo "own pipe" > p &) && cat p
         drop(d);
     }
 
+    /// A socket server outside the cage, in a folder in `/private/tmp` (where
+    /// tmux and ssh-agent keep theirs) with `mode`, named `name` or, without
+    /// one, by tempfile. Returns the folder.
+    fn server_folder(name: Option<&str>, mode: u32) -> Option<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut b = tempfile::Builder::new();
+        b.prefix(name.unwrap_or("fl-srv"))
+            .permissions(std::fs::Permissions::from_mode(mode));
+        if name.is_some() {
+            b.rand_bytes(0);
+        }
+        let dir = b.tempdir_in("/private/tmp").ok()?;
+        let l = std::os::unix::net::UnixListener::bind(dir.path().join("server.sock")).ok()?;
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &c, b"hello");
+            }
+        });
+        Some(dir)
+    }
+
+    #[test]
+    fn another_programs_socket_cannot_be_moved_into_the_childs_own_folder() {
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let own = base.join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        let tmux_like = format!("tmux-9{}", std::process::id());
+        // A container engine's socket folder in home.
+        std::fs::create_dir_all(home.join(".orbstack/run")).unwrap();
+        let Ok(engine) =
+            std::os::unix::net::UnixListener::bind(home.join(".orbstack/run/docker.sock"))
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for c in engine.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &c, b"hello");
+            }
+        });
+        let (Some(by_file), Some(by_folder), Some(by_name)) = (
+            server_folder(None, 0o700),
+            server_folder(None, 0o700),
+            server_folder(Some(&tmux_like), 0o755),
+        ) else {
+            return;
+        };
+        let script = format!(
+            r#"o="$1/own-tmp"
+mv "{file}/server.sock" "$o/moved.sock" 2>/dev/null && echo "socket moved"
+/usr/bin/nc -U "$o/moved.sock" </dev/null 2>/dev/null; echo
+mv "{folder}" "$o/moved" 2>/dev/null && echo "folder moved"
+mv "{named}" "$o/named" 2>/dev/null && echo "named folder moved"
+mv "$1/h/.orbstack/run" "$o/engine" 2>/dev/null && echo "engine folder moved"
+mv "$1/h/.orbstack" "$o/engine" 2>/dev/null && echo "engine folder moved"
+chmod 755 "{folder}" 2>/dev/null && echo "folder opened"
+/usr/bin/nc -U "$o/moved/server.sock" </dev/null 2>/dev/null; echo
+rm -f "{file}/server.sock" 2>/dev/null; test -S "{file}/server.sock" && echo "socket kept"
+cd "$o" && mkdir -p a/b && chmod 700 a/b && mv a/b c && rm -r a c && echo "own folders ok"
+x=$(mktemp -d "$o/t.XXXX") && /usr/bin/nc -lU "$x/s" > "$x/got" & sleep 0.5
+x=$(ls -d "$o"/t.*); echo "own socket" | /usr/bin/nc -U "$x/s"; sleep 0.3; cat "$x/got"
+mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
+"#,
+            file = by_file.path().display(),
+            folder = by_folder.path().display(),
+            named = by_name.path().display(),
+        );
+        let profile = ipc_profile(&home, &own, None);
+        let Some(out) = run_caged(&profile, &script, &base) else {
+            return;
+        };
+        for refused in [
+            "socket moved",
+            "folder moved",
+            "named folder moved",
+            "engine folder moved",
+            "folder opened",
+            "hello",
+        ] {
+            assert!(!out.contains(refused), "{refused}: {out}");
+        }
+        for want in [
+            "socket kept",
+            "own folders ok",
+            "own socket",
+            "own socket removed",
+        ] {
+            assert!(out.contains(want), "missing {want}: {out}");
+        }
+        // Without these rules every move works: the probe is sound.
+        let open = run_caged(&compose_profile("", ""), &script, &base).unwrap();
+        for moved in [
+            "socket moved",
+            "folder moved",
+            "named folder moved",
+            "engine folder moved",
+        ] {
+            assert!(open.contains(moved), "{moved}: {open}");
+        }
+        drop(d);
+    }
+
     #[test]
     fn with_a_proxy_the_ipc_rules_still_leave_this_mac_reachable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2777,8 +3062,9 @@ cd "$1/own-tmp" && /usr/bin/mkfifo p && (echo "own pipe" > p &) && cat p
     fn applescript_children_get_the_shell_network_rules() {
         let (d, home) = dummy_home();
         let proxy = "socks5h://127.0.0.1:9050";
-        let shell = child_profile(&home, true, Some(proxy));
-        let apple = child_profile(&home, false, Some(proxy));
+        let own = home.parent().unwrap().join("own-tmp");
+        let shell = child_profile(&home, true, Some(proxy), Some(&own));
+        let apple = child_profile(&home, false, Some(proxy), Some(&own));
         for p in [&shell, &apple] {
             assert!(
                 p.contains("(deny network-outbound (remote ip \"*:*\"))"),

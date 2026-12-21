@@ -32,7 +32,10 @@
       { "path": "/opt/homebrew/bin/huggingface-cli", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/opt/homebrew/bin/llmpm", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/opt/homebrew/bin/code", "read": false, "write": true, "sandboxDeny": false },
-      { "path": "/opt/homebrew/bin/cursor", "read": false, "write": true, "sandboxDeny": false }
+      { "path": "/opt/homebrew/bin/cursor", "read": false, "write": true, "sandboxDeny": false },
+      { "_note": "Watchman keeps the socket it takes commands (triggers) on here.",
+        "path": "/opt/homebrew/var/run/watchman", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/var/run/watchman", "read": false, "write": true, "sandboxDeny": false }
     ],
 
     "homeRelative": [
@@ -100,6 +103,16 @@
       { "path": ".cargo/bin", "read": false, "write": true, "sandboxDeny": false },
       { "path": ".venvs", "read": false, "write": true, "sandboxDeny": false },
       { "path": ".llmpm/venv", "read": false, "write": true, "sandboxDeny": false },
+      { "_note": "Folders where local command servers (container engines, terminals) keep the sockets they take commands on. Moved into a shell child's own temporary folder, one would be reachable from the cage.",
+        "path": ".docker/run", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".orbstack", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".colima", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".config/colima", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".lima", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".rd", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".local/share/containers", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".local/share/wezterm", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "Library/Containers/com.docker.docker", "read": false, "write": true, "sandboxDeny": false },
 
       { "_note": "Sourced or loaded as code by shells and their plugin managers, prompts, terminals, window managers, editors, debuggers, REPLs and package managers (a registry or index setting decides what code the next install runs).",
         "path": ".cargo/env", "read": false, "write": true, "sandboxDeny": false },
