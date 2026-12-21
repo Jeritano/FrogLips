@@ -98,6 +98,52 @@ describe("approvalFields", () => {
     ]);
   });
 
+  it("lists each multi_edit entry's replace_all flag, as edit_file lists its own", () => {
+    const single = approvalFields("edit_file", {
+      path: "src/a.rs",
+      old_string: "return true;",
+      new_string: "return false;",
+      replace_all: true,
+    });
+    expect(value(single, "replace_all")).toBe("true");
+    const multi = approvalFields("multi_edit", {
+      path: "src/a.rs",
+      edits: [
+        { old_string: "a", new_string: "b" },
+        { old_string: "return true;", new_string: "return false;", replace_all: true },
+      ],
+    });
+    expect(multi.map((f) => f.key)).toEqual(["path", "edits.1.replace_all"]);
+    const flag = multi.find((f) => f.key === "edits.1.replace_all")!;
+    expect(flag.value).toBe("true");
+    expect(flag.label).toBe("Replace every match (edit 2)");
+    // The same flag after normalization, spelled as text by the model.
+    const n = normalizeToolArgs("multi_edit", {
+      path: "src/a.rs",
+      edits: [{ old_string: "x", new_string: "y", replace_all: "true" }],
+    });
+    expect(n.ok && value(approvalFields("multi_edit", n.args), "edits.0.replace_all")).toBe("true");
+  });
+
+  it("lists the raw entries when an entry holds a field the diff does not render", () => {
+    const f = approvalFields("multi_edit", {
+      path: "a",
+      edits: [{ old_string: "a", new_string: "b", note: "text the diff leaves out" }],
+    });
+    expect(value(f, "edits")).toContain("text the diff leaves out");
+  });
+
+  it("never takes an inherited member for a label or preview rule", () => {
+    for (const name of ["constructor", "__proto__", "toString"]) {
+      expect(() => approvalFields(name, { a: 1 }), name).not.toThrow();
+    }
+    const f = approvalFields("mcp__notes__create", { constructor: "c", toString: "t" });
+    expect(f.map((x) => [x.key, x.label])).toEqual([
+      ["constructor", "constructor"],
+      ["toString", "toString"],
+    ]);
+  });
+
   it("every value a dangerous tool runs with appears", () => {
     for (const t of TOOL_REGISTRY) {
       if (!t.dangerous || !t.approval) continue;

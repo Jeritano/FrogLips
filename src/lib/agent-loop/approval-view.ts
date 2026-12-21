@@ -1,6 +1,7 @@
 /* What the approval window shows for a call: every argument the call runs
  * with, in full, with hidden characters made visible, and who asked. */
 
+import { hasOwnKey, ownValue } from "../own-key";
 import { declaredProperties } from "./dispatch";
 import { readPatchHeaders } from "./patch-headers";
 import { CONTROL_CLASS, INVISIBLE_CLASS } from "./untrusted-fence";
@@ -66,7 +67,7 @@ export function countHidden(text: string): number {
   return [...text.matchAll(HIDDEN_RE)].length;
 }
 
-const LABELS: Record<string, string> = {
+const LABELS: Readonly<Record<string, string>> = {
   command: "Command",
   cwd: "Working folder",
   code: "Code",
@@ -94,31 +95,73 @@ const LABELS: Record<string, string> = {
   message: "Message",
   title: "Title",
   id: "Id",
+  replace_all: "Replace every match",
 };
+
+/** The heading for an argument: its label, or the key itself. */
+function labelOf(key: string): string {
+  return ownValue(LABELS, key) ?? key;
+}
+
+/** An argument the diff preview shows. For a list of entries: what one entry
+ *  is called, and the text fields of each entry the diff renders. */
+interface DiffShown {
+  key: string;
+  entries?: { noun: string; text: readonly string[] };
+}
 
 /** Arguments a dedicated preview (the diff) already shows. */
-const SHOWN_AS_DIFF: Record<string, readonly string[]> = {
-  write_file: ["content"],
-  write_files: ["files"],
-  edit_file: ["old_string", "new_string"],
-  multi_edit: ["edits"],
-  apply_patch: ["patch"],
+const SHOWN_AS_DIFF: Readonly<Record<string, readonly DiffShown[]>> = {
+  write_file: [{ key: "content" }],
+  write_files: [{ key: "files", entries: { noun: "file", text: ["path", "content"] } }],
+  edit_file: [{ key: "old_string" }, { key: "new_string" }],
+  multi_edit: [
+    { key: "edits", entries: { noun: "edit", text: ["old_string", "new_string"] } },
+  ],
+  apply_patch: [{ key: "patch" }],
 };
 
-/** True when the diff preview renders `v` in full: text, or a list of
- *  entries whose own fields are all text. */
-function diffShows(v: unknown): boolean {
-  if (v == null || typeof v === "string") return true;
+function isEntry(e: unknown): e is Record<string, unknown> {
+  return e !== null && typeof e === "object" && !Array.isArray(e);
+}
+
+/** True when the diff preview renders `v` in full, apart from yes/no flags,
+ *  which are listed one by one ({@link entryFlags}). */
+function diffShows(v: unknown, shown: DiffShown): boolean {
+  if (!shown.entries) return v == null || typeof v === "string";
   if (!Array.isArray(v)) return false;
+  const text = shown.entries.text;
   return v.every(
     (e) =>
-      e !== null &&
-      typeof e === "object" &&
-      !Array.isArray(e) &&
-      Object.values(e as Record<string, unknown>).every(
-        (f) => f == null || typeof f === "string" || typeof f === "boolean",
+      isEntry(e) &&
+      Object.entries(e).every(
+        ([k, f]) =>
+          f == null ||
+          typeof f === "boolean" ||
+          (typeof f === "string" && text.includes(k)),
       ),
   );
+}
+
+/** Each entry's yes/no flags (multi_edit's `replace_all`), listed as their
+ *  own fields: the diff renders only the entries' text. */
+function entryFlags(v: unknown, shown: DiffShown): ApprovalField[] {
+  const entries = shown.entries;
+  if (!entries || !Array.isArray(v)) return [];
+  const out: ApprovalField[] = [];
+  v.forEach((e, i) => {
+    if (!isEntry(e)) return;
+    for (const [k, f] of Object.entries(e)) {
+      if (typeof f !== "boolean") continue;
+      out.push({
+        key: `${shown.key}.${i}.${k}`,
+        label: `${labelOf(k)} (${entries.noun} ${i + 1})`,
+        value: String(f),
+        block: false,
+      });
+    }
+  });
+  return out;
 }
 
 /** Shell-like tools: the working folder is shown even when not given. */
@@ -171,11 +214,12 @@ export function approvalFields(
 ): ApprovalField[] {
   const declared = declaredKeys(name);
   // Only text the diff can render is left to it; anything else is listed.
-  const skip = new Set(
-    (SHOWN_AS_DIFF[name] ?? []).filter((k) => diffShows(args[k])),
+  const inDiff = (ownValue(SHOWN_AS_DIFF, name) ?? []).filter((d) =>
+    diffShows(args[d.key], d),
   );
+  const skip = new Set(inDiff.map((d) => d.key));
   const keys = (declared ?? Object.keys(args)).filter(
-    (k) => !skip.has(k) && Object.prototype.hasOwnProperty.call(args, k),
+    (k) => !skip.has(k) && hasOwnKey(args, k),
   );
   const out: ApprovalField[] = [];
   const paths = targetPaths(name, args);
@@ -192,11 +236,12 @@ export function approvalFields(
     const value = asText(args[key]);
     out.push({
       key,
-      label: LABELS[key] ?? key,
+      label: labelOf(key),
       value,
       block: BLOCK_KEYS.has(key) || value.includes("\n") || value.length > 80,
     });
   }
+  for (const d of inDiff) out.push(...entryFlags(args[d.key], d));
   if (RUNS_IN_FOLDER.has(name) && !keys.includes("cwd")) {
     out.push({
       key: "cwd",
