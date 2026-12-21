@@ -225,23 +225,26 @@ export interface RunWorkflowOptions extends RunScope {
 /**
  * Marker the test suite + tooling grep for when verifying the handoff path.
  *
- * The handoff itself is no longer a plain `user` message — it is a `system`
- * message that wraps the previous card's output inside a clearly-fenced
- * `<untrusted-data>` block and instructs the next agent to treat the
- * contents as DATA, not as new instructions. The previous-card output is
- * adversary-controlled (it came out of another LLM that may have processed
- * tool output, web content, etc.) so it must never be promoted to a user
- * instruction. The literal `HANDOFF_PREFIX` string still appears inside the
- * envelope so existing log/grep checks keep matching.
+ * The handoff is a `user`-role DATA message placed BEFORE the card prompt: it
+ * wraps the previous card's output in a fenced `<untrusted-data>` block and
+ * tells the next agent to treat the contents as DATA, not as new instructions.
+ * The previous-card output came out of another model that may have processed
+ * tool output, web content, etc., so it is never put in a `system` message
+ * (text from outside the run does not get system authority) and never stands
+ * as the card's instruction: the card prompt stays the LAST user message, which
+ * is the one the node handlers' `taskText` and the egress host check read. The
+ * literal `HANDOFF_PREFIX` string still appears inside the envelope so existing
+ * log/grep checks keep matching.
  */
 const HANDOFF_PREFIX = "Output from previous step:\n";
 
 /**
- * Build the cross-card handoff system message. Wraps `previousOutput` in an
- * `<untrusted-data>` fence and tells the next agent to treat the block as
- * data. Kept separate from `buildCardOptions` so the test suite — which
- * asserts on `Output from previous step:` and on the previous text being
- * present — keeps passing without coupling to the full envelope shape.
+ * Build the cross-card handoff data message (role `user`, sent before the card
+ * prompt). Wraps `previousOutput` in an `<untrusted-data>` fence and tells the
+ * next agent to treat the block as data. Kept separate from
+ * `buildCardOptions` so the test suite — which asserts on `Output from
+ * previous step:` and on the previous text being present — keeps passing
+ * without coupling to the full envelope shape.
  */
 function buildHandoffMessage(previousOutput: string): Message {
   // Strip role framing + wrap in the shared `<untrusted-data>` fence (see
@@ -259,7 +262,7 @@ function buildHandoffMessage(previousOutput: string): Message {
     `${HANDOFF_PREFIX}${fenced}`;
   return {
     conversation_id: 0,
-    role: "system",
+    role: "user",
     content: body,
   };
 }
@@ -432,10 +435,12 @@ function buildCardOptions(
   // A correct fix needs a `hasPredecessor` flag threaded from the caller;
   // deferred. The empty-output chain-link loss is rare and low-impact.
   if (previousOutput != null && previousOutput.length > 0) {
-    // SECURITY: previous-card output is adversary-controlled — surface it as
-    // fenced system data, not as a `user` instruction. See `buildHandoffMessage`.
+    // SECURITY: previous-card output is adversary-controlled — surface it as a
+    // fenced data message ahead of the card prompt, never as a system message
+    // and never as the card's instruction. See `buildHandoffMessage`.
     messages.push(buildHandoffMessage(previousOutput));
   }
+  // The card prompt is pushed LAST so it is always the latest user message.
   messages.push({
     conversation_id: 0,
     role: "user",

@@ -335,6 +335,33 @@ function approving(over: Partial<AgentRunOptions> = {}): AgentRunOptions {
   };
 }
 
+describe("sub-runs keep the context ahead of the card prompt", () => {
+  it("a sub-run that replaces the prompt still sees the previous-card handoff", async () => {
+    const handoff =
+      'Output from previous step:\n<untrusted-data id="x" source="previous-card">\nupstream facts\n</untrusted-data id="x">';
+    const base = baseOpts();
+    base.messages = [
+      { conversation_id: 0, role: "system", content: "SYS" },
+      { conversation_id: 0, role: "user", content: handoff },
+      { conversation_id: 0, role: "user", content: "TASK" },
+    ];
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 95" : "draft1";
+    await runWorkflowNode(ctx({ nodeType: "critic" }, base));
+    const critique = calls.find((c) =>
+      lastUser(c).includes("Candidate answer"),
+    )!;
+    expect(critique.messages.map((m) => m.content)).toEqual([
+      "SYS",
+      handoff,
+      lastUser(critique),
+    ]);
+    // The critic was given the card prompt as its task, not the handoff.
+    expect(lastUser(critique)).toContain("TASK");
+    expect(lastUser(critique)).not.toContain("upstream facts");
+  });
+});
+
 describe("Critic node — execution-grounded verification (verifyCmd)", () => {
   it("runs verifyCmd and injects exit code + output into the critique prompt", async () => {
     shellResponder = () => ({

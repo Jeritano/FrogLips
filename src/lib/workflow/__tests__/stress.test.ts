@@ -270,7 +270,10 @@ describe("runner — concurrent runs do not cross-talk", () => {
     let runACalls = 0;
     let runBCalls = 0;
     runAgentLoopMock.mockImplementation(async (opts) => {
-      const userMsg = opts.messages.find((m) => m.role === "user");
+      // The card prompt is the LAST user message (a handoff sits before it).
+      const userMsg = [...opts.messages]
+        .reverse()
+        .find((m) => m.role === "user");
       const isB = userMsg?.content === "prompt b";
       // Tiny artificial delay to force interleave through the event loop.
       await new Promise((r) => setTimeout(r, 0));
@@ -282,7 +285,7 @@ describe("runner — concurrent runs do not cross-talk", () => {
         runBCalls++;
         const handoff = opts.messages.find(
           (m) =>
-            m.role === "system" &&
+            m.role === "user" &&
             m.content.includes("Output from previous step:"),
         );
         return `card-b-final::${handoff?.content ?? "MISSING"}`;
@@ -385,7 +388,10 @@ describe("runner — abort timing", () => {
   it("aborts mid-card-2 — card 1 ok, card 2 aborted, card 3 skipped", async () => {
     const controller = new AbortController();
     runAgentLoopMock.mockImplementation(async (opts) => {
-      const userMsg = opts.messages.find((m) => m.role === "user");
+      // The card prompt is the LAST user message (a handoff sits before it).
+      const userMsg = [...opts.messages]
+        .reverse()
+        .find((m) => m.role === "user");
       if (userMsg?.content === "prompt b") {
         controller.abort();
         return "b-final-but-aborted";

@@ -47,7 +47,7 @@ export {
   structuredKey,
   sampleTemperature,
   taskText,
-  systemMessages,
+  contextMessages,
   errMsg,
   runSub,
   withBudgetCeiling,

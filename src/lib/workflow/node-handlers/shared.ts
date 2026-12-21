@@ -43,9 +43,15 @@ export function fanoutCount(
   return Math.max(1, Math.min(WORKFLOW_MAX_FANOUT, Math.floor(configured)));
 }
 
-/** The leading system messages (handoff envelope etc.) preserved across sub-runs. */
-export function systemMessages(base: AgentRunOptions): Message[] {
-  return base.messages.filter((m) => m.role === "system");
+/** Every message ahead of the card's prompt (system messages, the fenced
+ *  previous-card handoff, …), preserved when a sub-run replaces the prompt.
+ *  The card prompt is the last user message, so this is everything before it. */
+export function contextMessages(base: AgentRunOptions): Message[] {
+  let last = -1;
+  base.messages.forEach((m, i) => {
+    if (m.role === "user") last = i;
+  });
+  return last < 0 ? base.messages.slice() : base.messages.slice(0, last);
 }
 
 /** Agent-loop backends a flow sub-run may target. `ollama | mlx | native` are
@@ -155,7 +161,7 @@ export function majorityVote(
 }
 
 export interface SubOpts {
-  /** Replace the user message (system/handoff messages are preserved). Omit to reuse the card prompt verbatim. */
+  /** Replace the card prompt (the messages ahead of it, handoff included, are preserved). Omit to reuse the card prompt verbatim. */
   userContent?: string;
   model?: string | null;
   backend?: AgentBackend;
@@ -180,7 +186,7 @@ export async function runSub(ctx: NodeRunContext, o: SubOpts): Promise<string> {
   const messages: Message[] =
     o.userContent != null
       ? [
-          ...systemMessages(ctx.base),
+          ...contextMessages(ctx.base),
           { conversation_id: 0, role: "user", content: o.userContent },
         ]
       : ctx.base.messages;

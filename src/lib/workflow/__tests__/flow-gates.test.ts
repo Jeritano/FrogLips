@@ -73,7 +73,8 @@ function chain(...cards: WorkflowCard[]): WorkflowGraph {
 
 const ranCards = () =>
   h.runAgentLoop.mock.calls.map((c) =>
-    c[0].messages.find((m) => m.role === "user")?.content,
+    // The card prompt is the LAST user message (a handoff sits before it).
+    [...c[0].messages].reverse().find((m) => m.role === "user")?.content,
   );
 
 beforeEach(() => {

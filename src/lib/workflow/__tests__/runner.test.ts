@@ -29,6 +29,7 @@ vi.mock("../../agent-presets", () => ({
 import { runWorkflow } from "../runner";
 import { isUnattendedRun } from "../../agent-loop/permissions";
 import { clearPastes, recordPaste } from "../../agent-loop/pasted-text";
+import { openEgressState } from "../../agent-loop/egress";
 // Real (unmocked) scratchpad — the same module instance the runner drives, so
 // a mocked card run can write entries the haltWhen gate then reads.
 import { __resetForTests as resetScratchpad, setEntry } from "../scratchpad";
@@ -99,6 +100,48 @@ describe("runWorkflow — handoff", () => {
       "ok",
       expect.any(String),
     );
+  });
+
+  it("sends the handoff as a data message before the card prompt, never as a system message", async () => {
+    const seenMessages: AgentRunOptions["messages"][] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seenMessages.push(opts.messages);
+      return opts.messages.some((m) => m.content.includes("prompt a"))
+        ? "summary that mentions https://upstream.example.net/page"
+        : "card-b-final";
+    });
+    const graph: WorkflowGraph = {
+      cards: [
+        card("a"),
+        { ...card("b"), prompt: "prompt b: fetch https://docs.example.org/" },
+      ],
+      edges: [{ from: "a", to: "b" }],
+    };
+
+    await runWorkflow(graph, {}, { model: "m" });
+
+    const msgs = seenMessages[1];
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0].role).toBe("user");
+    expect(msgs[0].content).toContain("Output from previous step:");
+    expect(msgs[0].content).toContain('source="previous-card"');
+    // No system message carries the previous card's text.
+    expect(
+      msgs.some((m) => m.role === "system" && m.content.includes("upstream")),
+    ).toBe(false);
+    // The card prompt is still the latest user message.
+    expect(msgs[msgs.length - 1]).toMatchObject({
+      role: "user",
+      content: "prompt b: fetch https://docs.example.org/",
+    });
+    // The network check reads hosts from the card prompt only, and the fenced
+    // handoff still marks the run as holding outside content.
+    const state = openEgressState({ conversationId: 0 }, msgs, {
+      savedPrompt: true,
+    });
+    expect(state.namedHosts.has("docs.example.org")).toBe(true);
+    expect(state.namedHosts.has("upstream.example.net")).toBe(false);
+    expect(state.carries.has("untrusted")).toBe(true);
   });
 
   it("emits per-card lifecycle hooks", async () => {
