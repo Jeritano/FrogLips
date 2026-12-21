@@ -149,12 +149,13 @@ Only the text you type steers routing; the contents of attached files are
 ignored. The first stages are near-instant; the classifier only runs when the
 faster stages are unsure, and it can answer "none of these". If nothing routes,
 the active model answers (no failure). When the active model is a cloud model
-and any route is local, the classifier is skipped so your message is not sent
-to the cloud just to pick a route.
+(or one Froglips cannot confirm runs on this Mac) and any route is local (or
+not yet confirmed to be cloud), the classifier is skipped so your message is
+not sent to the cloud just to pick a route.
 
 **Cloud routes:** cloud models are marked ☁ in the route editor and on the route
 chip. The first time a route would move a conversation that has stayed on this
-Mac to a cloud model, Froglips asks first and names the provider. A custom
+Mac (or may have) to a cloud model, Froglips asks first and names the provider. A custom
 backend on another machine (LAN, VPN or tailnet address) counts as leaving this
 Mac for this check. If a message
 matches a local route whose model is not loaded while a cloud model is active,

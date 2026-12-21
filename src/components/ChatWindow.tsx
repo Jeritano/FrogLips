@@ -1477,7 +1477,11 @@ export function ChatWindow({
         >
           <div className="cs-confirm-body">
             {cloudConfirm.reason === "route"
-              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which runs on ${cloudConfirm.provider}. So far this conversation has stayed on this Mac.`
+              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which runs on ${cloudConfirm.provider}. ${
+                  isCloudModel(status?.backend, status?.model)
+                    ? "Froglips could not confirm that the model used so far runs on this Mac."
+                    : "So far this conversation has stayed on this Mac."
+                }`
               : `This message matched the local route "${cloudConfirm.routeLabel}", but its model isn't loaded. The active model, ${cloudConfirm.model}, runs on ${cloudConfirm.provider}.`}{" "}
             It would receive: {cloudConfirm.includes.join(", ")}.
           </div>

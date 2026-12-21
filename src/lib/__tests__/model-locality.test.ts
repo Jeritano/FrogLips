@@ -8,6 +8,7 @@ import {
   isCloudModel,
   isOllamaCloudModel,
   isOllamaCloudTag,
+  mayRunOnThisMac,
   modelLocation,
   registerCustomBackendHosts,
   registerRemoteOllamaModels,
@@ -141,6 +142,79 @@ describe("model locality", () => {
     expect(loc.isOllamaCloudModel("kimi")).toBe(true);
     expect(loc.isCloudModel("ollama", "llama3:8b")).toBe(false);
     vi.doUnmock("../tauri-api");
+  });
+
+  it("a window with an older copy never writes another window's newer answer away", async () => {
+    registerRemoteOllamaModels([{ id: "alias", remote: false }]);
+    vi.resetModules();
+    const other = await import("../model-locality");
+    expect(other.isCloudModel("ollama", "alias")).toBe(false);
+    // This window then learns the name now points at a cloud model; the other
+    // window has not heard yet and records answers of its own.
+    registerRemoteOllamaModels([{ id: "alias", remote: true }]);
+    other.registerRemoteOllamaModels([{ id: "coder", remote: false }]);
+    other.forgetOllamaLocal("alias");
+    expect(other.isOllamaCloudModel("alias")).toBe(true);
+    vi.resetModules();
+    const later = await import("../model-locality");
+    expect(later.isOllamaCloudModel("alias")).toBe(true);
+    expect(later.isCloudModel("ollama", "coder")).toBe(false);
+  });
+
+  it("a fresh answer from any window still replaces an older one", async () => {
+    registerRemoteOllamaModels([{ id: "alias", remote: true }]);
+    vi.resetModules();
+    const other = await import("../model-locality");
+    expect(other.isOllamaCloudModel("alias")).toBe(true);
+    other.recordOllamaLocality("alias", false);
+    expect(other.isCloudModel("ollama", "alias")).toBe(false);
+    vi.resetModules();
+    const later = await import("../model-locality");
+    expect(later.isCloudModel("ollama", "alias")).toBe(false);
+  });
+
+  it("a fresh answer is asked again once the record no longer matches it", async () => {
+    const meta = vi.fn(async () => ({
+      context_length: null,
+      vision: null,
+      remote: true,
+      source: "ollama",
+    }));
+    vi.doMock("../tauri-api", () => ({ api: { modelMetadata: meta } }));
+    vi.resetModules();
+    const loc = await import("../model-locality");
+    const { resolveModelLocality } = await import("../model-locality-resolve");
+    loc.__resetOllamaLocalityForTests();
+    await resolveModelLocality("ollama", "alias");
+    await resolveModelLocality("ollama", "alias");
+    expect(meta).toHaveBeenCalledTimes(1);
+    // Another window wrote an older answer back: it is not trusted as fresh.
+    loc.registerRemoteOllamaModels([{ id: "alias", remote: false }]);
+    await resolveModelLocality("ollama", "alias");
+    expect(meta).toHaveBeenCalledTimes(2);
+    expect(loc.isOllamaCloudModel("alias")).toBe(true);
+    vi.doUnmock("../tauri-api");
+  });
+
+  it("guards that keep content here treat an unplaced model as possibly local", () => {
+    registerRemoteOllamaModels([
+      { id: "here:8b", remote: false },
+      { id: "renamed", remote: true },
+    ]);
+    registerCustomBackendHosts([
+      { id: "lan", base_url: "http://192.168.1.20:8000/v1" },
+      { id: "loop", base_url: "http://127.0.0.1:1234/v1" },
+    ]);
+    expect(mayRunOnThisMac("ollama", "not-listed:7b")).toBe(true);
+    expect(mayRunOnThisMac(undefined, "not-listed:7b")).toBe(true);
+    expect(mayRunOnThisMac("ollama", "here:8b")).toBe(true);
+    expect(mayRunOnThisMac("mlx", "org/model")).toBe(true);
+    expect(mayRunOnThisMac("custom", "loop")).toBe(true);
+    expect(mayRunOnThisMac("custom", "missing")).toBe(true);
+    expect(mayRunOnThisMac("ollama", "renamed")).toBe(false);
+    expect(mayRunOnThisMac("ollama", "kimi-k2:cloud")).toBe(false);
+    expect(mayRunOnThisMac("openrouter", "any")).toBe(false);
+    expect(mayRunOnThisMac("custom", "lan")).toBe(false);
   });
 
   it("uses the daemon's remote flag for renamed cloud copies", () => {

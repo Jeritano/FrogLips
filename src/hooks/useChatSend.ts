@@ -16,6 +16,7 @@ import {
   cloudProviderLabel,
   isCloudModel,
   isOllamaCloudModel,
+  mayRunOnThisMac,
 } from "../lib/model-locality";
 import { resolveModelLocality } from "../lib/model-locality-resolve";
 // Perf review M29 (2026-06-09): the agent-loop package (runner + dispatch +
@@ -520,6 +521,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // Learn where the models run before deciding what may leave this Mac.
       await resolveModelLocality(status.backend, status.model);
       const activeIsCloud = isCloudModel(status.backend, status.model);
+      const activeMayBeLocal = mayRunOnThisMac(status.backend, status.model);
       if (routes.length > 0) {
         const decision = routeDecision;
         if (decision && !ctrl.signal.aborted) {
@@ -534,9 +536,11 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           await resolveModelLocality(decision.backend, decision.model);
           const routeIsCloud = isCloudModel(decision.backend, decision.model);
           let honor = loadFree || decision.model === status.model;
-          if (honor && routeIsCloud && !activeIsCloud) {
-            // A so-far-local conversation moves to the cloud only after the
-            // user agrees, once per conversation and target model.
+          const sameTarget =
+            decision.model === status.model && decision.backend === effBackend;
+          if (honor && routeIsCloud && activeMayBeLocal && !sameTarget) {
+            // A conversation that may have stayed on this Mac moves to the
+            // cloud only after the user agrees, once per conversation and model.
             const key = `${conv.id}\u0000${decision.backend}\u0000${decision.model}`;
             if (!cloudApprovedRef.current.has(key)) {
               const ok =

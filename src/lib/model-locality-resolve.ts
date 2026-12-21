@@ -6,12 +6,13 @@ import {
   forgetOllamaLocal,
   isOllamaCloudTag,
   normalizeOllamaName,
+  ollamaLocality,
   recordOllamaLocality,
 } from "./model-locality";
 
-/** Freshly asked answers are reused for this long. */
+/** Freshly asked answers are reused for this long, while still on record. */
 const LOCALITY_FRESH_MS = 5_000;
-const askedAt = new Map<string, number>();
+const asked = new Map<string, { at: number; remote: boolean }>();
 const inFlight = new Map<string, Promise<void>>();
 
 /**
@@ -27,8 +28,14 @@ export async function resolveModelLocality(
   if (backend && backend !== "ollama") return;
   if (typeof model !== "string" || !model.trim() || isOllamaCloudTag(model)) return;
   const k = normalizeOllamaName(model);
-  const at = askedAt.get(k);
-  if (at !== undefined && Date.now() - at < LOCALITY_FRESH_MS) return;
+  const prev = asked.get(k);
+  if (
+    prev &&
+    Date.now() - prev.at < LOCALITY_FRESH_MS &&
+    ollamaLocality(model) === (prev.remote ? "remote" : "local")
+  ) {
+    return;
+  }
   const pending = inFlight.get(k);
   if (pending) return pending;
   const p = (async () => {
@@ -36,11 +43,13 @@ export async function resolveModelLocality(
       const meta = await api.modelMetadata(model, "ollama");
       if (typeof meta?.remote === "boolean") {
         recordOllamaLocality(model, meta.remote);
-        askedAt.set(k, Date.now());
+        asked.set(k, { at: Date.now(), remote: meta.remote });
       } else {
+        asked.delete(k);
         forgetOllamaLocal(model);
       }
     } catch {
+      asked.delete(k);
       forgetOllamaLocal(model);
     } finally {
       inFlight.delete(k);
@@ -52,6 +61,6 @@ export async function resolveModelLocality(
 
 /** Test-only: forget when each model was last asked about. */
 export function __resetLocalityAsksForTests(): void {
-  askedAt.clear();
+  asked.clear();
   inFlight.clear();
 }

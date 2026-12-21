@@ -399,7 +399,7 @@ function RouteTester({
         {status?.model
           ? `The classifier step runs on ${status.model}${
               isCloudModel(status.backend, status.model)
-                ? ` (cloud: ${cloudProviderLabel(status.backend, status.model)}); skipped when any route is local`
+                ? ` (cloud: ${cloudProviderLabel(status.backend, status.model)}); skipped when any route may run on this Mac`
                 : " on this Mac"
             }.`
           : "No model is running, so only keywords and example messages are tested."}

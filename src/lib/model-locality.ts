@@ -132,10 +132,16 @@ export function normalizeOllamaName(model: string): string {
 let ollamaRemote: Map<string, boolean> | null = null;
 const localityListeners = new Set<() => void>();
 
-function loadOllamaRemote(): Map<string, boolean> {
+/** The answers storage holds now; null when storage cannot be read at all. */
+function readStoredOllamaRemote(): Map<string, boolean> | null {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(OLLAMA_REMOTE_KEY);
+  } catch {
+    return null;
+  }
   const map = new Map<string, boolean>();
   try {
-    const raw = localStorage.getItem(OLLAMA_REMOTE_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -143,9 +149,13 @@ function loadOllamaRemote(): Map<string, boolean> {
       }
     }
   } catch {
-    /* unreadable: every unlisted model stays unknown */
+    /* damaged record: every unlisted model stays unknown */
   }
   return map;
+}
+
+function loadOllamaRemote(): Map<string, boolean> {
+  return readStoredOllamaRemote() ?? new Map();
 }
 
 function ollamaRemoteMap(): Map<string, boolean> {
@@ -192,28 +202,45 @@ export function onLocalityChange(cb: () => void): () => void {
   };
 }
 
-/** Record answers; returns true when any changed. Unknown answers are skipped. */
+function sameAnswers(a: Map<string, boolean>, b: Map<string, boolean>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+
+/**
+ * Apply one change to the shared answers. The change is made to what storage
+ * holds now rather than to this window's copy, so a window that has not yet
+ * seen another window's newer answer never writes its older one back.
+ */
+function updateOllamaRemote(change: (map: Map<string, boolean>) => void): void {
+  const mine = ollamaRemoteMap();
+  const stored = readStoredOllamaRemote();
+  const next = new Map(stored ?? mine);
+  change(next);
+  while (next.size > OLLAMA_REMOTE_MAX) {
+    const oldest = next.keys().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  ollamaRemote = next;
+  if (stored === null || !sameAnswers(next, stored)) saveOllamaRemote(next);
+  if (!sameAnswers(next, mine)) notifyLocality();
+}
+
+/** Record fresh answers (true = remote). */
 function noteOllamaRemote(
   answers: ReadonlyArray<readonly [string, boolean]>,
-): boolean {
-  const map = ollamaRemoteMap();
-  let changed = false;
-  for (const [id, remote] of answers) {
-    const k = normalizeOllamaName(id);
-    if (!k || map.get(k) === remote) continue;
-    map.delete(k);
-    map.set(k, remote);
-    changed = true;
-  }
-  if (!changed) return false;
-  while (map.size > OLLAMA_REMOTE_MAX) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-  saveOllamaRemote(map);
-  notifyLocality();
-  return true;
+): void {
+  if (answers.length === 0) return;
+  updateOllamaRemote((map) => {
+    for (const [id, remote] of answers) {
+      const k = normalizeOllamaName(id);
+      if (!k || map.get(k) === remote) continue;
+      map.delete(k);
+      map.set(k, remote);
+    }
+  });
 }
 
 function saveOllamaRemote(map: Map<string, boolean>): void {
@@ -268,12 +295,10 @@ export function recordOllamaLocality(model: string, remote: boolean): void {
  *  as unknown (cloud for privacy) until it is reported again. A "remote"
  *  answer is kept. */
 export function forgetOllamaLocal(model: string): void {
-  const map = ollamaRemoteMap();
   const k = normalizeOllamaName(model);
-  if (map.get(k) !== false) return;
-  map.delete(k);
-  saveOllamaRemote(map);
-  notifyLocality();
+  updateOllamaRemote((map) => {
+    if (map.get(k) === false) map.delete(k);
+  });
 }
 
 /** Test-only: forget every answer. */
@@ -322,6 +347,20 @@ export function isCloudModel(
   baseUrl?: string | null,
 ): boolean {
   return modelLocation(backend, model, baseUrl) !== "local";
+}
+
+/**
+ * True unless the model is known to run off this Mac ("unknown" counts as
+ * possibly here). For guards that keep content on this Mac when a model might
+ * be local; whether content may be sent to a model is {@link isCloudModel}.
+ */
+export function mayRunOnThisMac(
+  backend: string | null | undefined,
+  model: string | null | undefined,
+  baseUrl?: string | null,
+): boolean {
+  const where = modelLocation(backend, model, baseUrl);
+  return where === "local" || where === "unknown";
 }
 
 /** Short human label for who receives a request ("ollama.com", "OpenRouter"…). */
