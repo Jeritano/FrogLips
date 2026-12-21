@@ -768,7 +768,13 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
     // redirect that carries the key.
     .map_err(|e| redactor.apply(e))?;
     let status = resp.status().as_u16();
-    let redirect_to = stopped_redirect(&resp);
+    let redirect_to = redactor.redirect_target(
+        resp.status(),
+        resp.url(),
+        resp.headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+    );
     let mut hdrs = std::collections::HashMap::new();
     for (k, v) in resp.headers() {
         if let Ok(s) = v.to_str() {
@@ -800,9 +806,23 @@ struct KeyRedactor<'a> {
 }
 
 impl KeyRedactor<'_> {
-    /// `s` with the key, its base64 forms and the auth header value masked,
-    /// also where they appear percent-encoded. Values under 8 bytes are left
-    /// alone so short common strings are not masked.
+    /// Where a redirect that was not followed points. The key is masked in the
+    /// Location before it is read as an address, and again after, so no form
+    /// of it survives parsing (host names come out lower-cased); a Location
+    /// whose host held the key no longer parses and gives no address.
+    fn redirect_target(
+        &self,
+        status: reqwest::StatusCode,
+        base: &url::Url,
+        location: Option<&str>,
+    ) -> Option<String> {
+        let masked = location.map(|l| self.apply(l.to_string()));
+        redirect_target(status, base, masked.as_deref()).map(|u| self.apply(u))
+    }
+
+    /// `s` with the key, its base64 forms and the auth header value masked
+    /// in any letter case, also where they appear percent-encoded. Values
+    /// under 8 bytes are left alone so short common strings are not masked.
     fn apply(&self, s: String) -> String {
         let masked = self.mask(&s);
         if masked.contains('%') {
@@ -819,7 +839,7 @@ impl KeyRedactor<'_> {
         use base64::Engine;
         let mut out = s.to_string();
         if let Some(av) = self.auth_value.filter(|v| v.len() >= 8) {
-            out = out.replace(av, "<redacted>");
+            out = replace_any_case(&out, av, "<redacted>");
         }
         if let Some(key) = self.key.filter(|k| k.len() >= 8) {
             for rep in [
@@ -827,11 +847,30 @@ impl KeyRedactor<'_> {
                 base64::engine::general_purpose::STANDARD.encode(key),
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
             ] {
-                out = out.replace(&rep, "<redacted>");
+                out = replace_any_case(&out, &rep, "<redacted>");
             }
         }
         out
     }
+}
+
+/// `s` with every occurrence of `needle`, in any ASCII letter case, replaced
+/// by `with`.
+fn replace_any_case(s: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return s.to_string();
+    }
+    // ASCII case folding keeps every byte where it was, so offsets carry over.
+    let (hay, pat) = (s.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in hay.match_indices(&pat) {
+        out.push_str(&s[last..i]);
+        out.push_str(with);
+        last = i + pat.len();
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// What a saved API answered, before it is shown to the model.
@@ -1297,6 +1336,56 @@ mod tests {
             assert!(!shown.contains("abc%64ef"), "{shown}");
             assert!(got.redirect_to.unwrap().contains("<redacted>"));
         }
+    }
+
+    #[test]
+    fn a_saved_api_key_in_a_redirect_host_is_masked_in_any_case() {
+        const MIXED: &str = "SavedKeyQwErTy9876543210";
+        let r = KeyRedactor {
+            auth_value: None,
+            key: Some(MIXED),
+        };
+        let base = url::Url::parse("https://api.example.com/v1/x").unwrap();
+        let found = reqwest::StatusCode::FOUND;
+        for loc in [
+            format!("https://{MIXED}.elsewhere.example.org/cb"),
+            format!("//{MIXED}.elsewhere.example.org/cb"),
+            format!(
+                "https://{}.elsewhere.example.org/cb",
+                MIXED.to_ascii_uppercase()
+            ),
+            // Full-width letters become the plain key when the host is read.
+            format!(
+                "https://{}.elsewhere.example.org/cb",
+                MIXED
+                    .chars()
+                    .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+                    .collect::<String>()
+            ),
+        ] {
+            let to = r.redirect_target(found, &base, Some(&loc));
+            let shown = format!("{to:?}").to_ascii_lowercase();
+            assert!(
+                !shown.contains(&MIXED.to_ascii_lowercase()),
+                "{loc}: {shown}"
+            );
+            let got = api_response(&r, reply_with(&[("location", &loc)], to.as_deref(), ""));
+            let all = serde_json::to_string(&got).unwrap().to_ascii_lowercase();
+            assert!(!all.contains(&MIXED.to_ascii_lowercase()), "{all}");
+        }
+        // A transport error names the address as parsed, lower-cased.
+        let e = format!(
+            "error sending request for url (https://{}.elsewhere.example.org/cb)",
+            MIXED.to_ascii_lowercase()
+        );
+        assert!(r
+            .apply(e)
+            .contains("https://<redacted>.elsewhere.example.org/cb"));
+        // A redirect elsewhere without the key keeps its address.
+        assert_eq!(
+            r.redirect_target(found, &base, Some("/v2/next?page=2")),
+            Some("https://api.example.com/v2/next?page=2".to_string())
+        );
     }
 
     #[test]
