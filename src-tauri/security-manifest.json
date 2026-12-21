@@ -316,8 +316,8 @@
   },
 
   "writeProtectedDirNames": {
-    "_doc": "Folder names (lowercase, matched without case) whose contents the agent write gate AND the renderer IPC write gate refuse at any depth. `.git` holds config, attributes and hooks that name programs git runs; changes there go through git itself. Reads are not affected, and neither are .gitignore / .gitattributes / .github.",
-    "names": [".git"]
+    "_doc": "Folder names (lowercase, matched without case) whose contents the agent write gate AND the renderer IPC write gate refuse at any depth. `.git` holds config, attributes and hooks that name programs git runs; changes there go through git itself. `.froglips` holds a project's policy and its trust marker, which the user edits in an editor. Reads are not affected, and neither are .gitignore / .gitattributes / .github.",
+    "names": [".git", ".froglips"]
   },
 
   "credentialBasenames": {

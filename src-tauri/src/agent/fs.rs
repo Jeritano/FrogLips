@@ -2601,6 +2601,35 @@ mod tests {
     }
 
     #[test]
+    fn a_project_policy_folder_is_not_changed_by_the_file_tools() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        for d in [".froglips", "sub/.Froglips", "docs/froglips"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join(".froglips/policy.json"), "{}").unwrap();
+        let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+        for p in [
+            ".froglips/policy.json",
+            ".froglips/.trusted",
+            "sub/.Froglips/policy.json",
+        ] {
+            assert!(validate_for_write(&at(p)).is_err(), "{p}");
+        }
+        assert!(run(write_file(at(".froglips/policy.json"), "{\"x\":1}".into())).is_err());
+        assert!(run(super::super::extras::delete_path(at(".froglips"), true)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".froglips/policy.json")).unwrap(),
+            "{}"
+        );
+        // Names that only look alike stay writable.
+        for p in [".froglips-notes.md", "docs/froglips/policy.json"] {
+            assert!(validate_for_write(&at(p)).is_ok(), "{p}");
+        }
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
     fn a_link_to_a_folder_on_the_way_is_not_followed_by_any_change() {
         let _g = WS_TEST_LOCK.lock();
         let (_t, root) = patch_workspace();

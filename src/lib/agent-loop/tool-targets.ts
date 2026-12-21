@@ -142,8 +142,8 @@ const HOME_TOKENS: readonly string[] =
 const ABSOLUTE_TOKENS: readonly string[] =
   securityManifest.protectedPaths.absolute.map((e) => e.path.toLowerCase());
 
-/** Locations outside the native manifest whose content shells or build tools
- *  run, or that hold credentials. */
+/** Locations the manifest's protected paths do not list whose content shells
+ *  or build tools run, that hold credentials, or that hold project policy. */
 const EXTRA_TOKENS: readonly string[] = [
   ".bash_login",
   ".bash_logout",

@@ -676,6 +676,26 @@ mod tests {
     }
 
     #[test]
+    fn project_policy_folders_are_write_protected_at_any_depth() {
+        let m = manifest();
+        let hit = |p: &str| m.in_write_protected_dir(std::path::Path::new(p));
+        for p in [
+            "/w/repo/.froglips",
+            "/w/repo/.froglips/policy.json",
+            "/w/a/b/.FROGLIPS/.trusted",
+        ] {
+            assert!(hit(p), "{p}");
+        }
+        for p in [
+            "/w/repo/.froglips-notes.md",
+            "/w/repo/froglips/policy.json",
+            "/w/repo/.froglipsrc",
+        ] {
+            assert!(!hit(p), "{p}");
+        }
+    }
+
+    #[test]
     fn git_folders_are_write_protected_at_any_depth() {
         let m = manifest();
         let hit = |p: &str| m.in_write_protected_dir(std::path::Path::new(p));
