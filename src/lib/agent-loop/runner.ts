@@ -79,6 +79,7 @@ import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { WireMessages } from "./wire-messages";
 import { withRunLease } from "../run-lease";
 import { answerLooksSensitive } from "./ask-user";
+import { looksLikeSecret } from "../memory-client";
 
 // Re-exported for importers that resolve them from `./runner`.
 export {
@@ -99,11 +100,14 @@ const HELD_ANSWER_CAP = 64;
  * so resuming in the same session gets it back and a resume after a restart
  * does not. Keyed by a random reference written into the masked copy.
  */
-const heldAnswers = new Map<string, { callId: string; content: string }>();
+const heldAnswers = new Map<
+  string,
+  { callId: string; content: string; secrets: string[] }
+>();
 /** `callId + content` → reference, so re-checkpointing the same turn reuses it. */
 const heldAnswerRefs = new Map<string, string>();
 
-function holdAnswer(callId: string, content: string): string {
+function holdAnswer(callId: string, content: string, secrets: string[]): string {
   const key = `${callId}\u0000${content}`;
   const known = heldAnswerRefs.get(key);
   if (known) return known;
@@ -111,7 +115,7 @@ function holdAnswer(callId: string, content: string): string {
   crypto.getRandomValues(b);
   const ref = `held-${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
   heldAnswerRefs.set(key, ref);
-  heldAnswers.set(ref, { callId, content });
+  heldAnswers.set(ref, { callId, content, secrets });
   while (heldAnswerRefs.size > HELD_ANSWER_CAP) {
     const [oldKey, oldRef] = heldAnswerRefs.entries().next().value as [string, string];
     heldAnswerRefs.delete(oldKey);
@@ -120,19 +124,51 @@ function holdAnswer(callId: string, content: string): string {
   return ref;
 }
 
-/** The checkpoint copy of an `ask_user` result: unchanged unless the answer
- *  looks sensitive, else masked with a reference to the copy held in memory. */
-function maskSensitiveAnswer(callId: string, content: string): string {
-  let answer: string | null = null;
+/** The typed answer of an `ask_user` result when it looks sensitive. */
+function sensitiveAnswerOf(content: string): string | null {
+  let answer: string;
   try {
     const r = JSON.parse(content) as { ok?: unknown; answer?: unknown } | null;
     if (r && r.ok === true && typeof r.answer === "string") answer = r.answer;
-    else return content; // declined / stopped / limit: no typed text
+    else return null; // declined / stopped / limit: no typed text
   } catch {
     // Not the usual shape: judge the whole body.
     answer = content;
   }
-  if (!answerLooksSensitive(answer)) return content;
+  return answerLooksSensitive(answer) ? answer : null;
+}
+
+/** Shortest piece of an answer that is hidden wherever it appears. */
+const MIN_SECRET_LEN = 4;
+
+/**
+ * The pieces of a sensitive answer a later call may repeat: the whole answer,
+ * the value after "password is" / "token:", and any key-like word in it.
+ * Longest first, so a whole answer is replaced before a word inside it.
+ */
+function secretPieces(answer: string): string[] {
+  const out = new Set<string>();
+  const add = (t: string) => {
+    const v = t.trim().replace(/^["'`]+|["'`.,;]+$/g, "");
+    if (v.length >= MIN_SECRET_LEN) out.add(v);
+  };
+  add(answer);
+  const after = /\b(?:password|passcode|passphrase|api[\s_-]?key|secret|token)\b\s*(?:is|=|:)\s*(.+)$/i.exec(answer);
+  if (after) add(after[1]);
+  for (const w of answer.split(/\s+/)) {
+    const v = w.replace(/^["'`(]+|["'`).,;]+$/g, "");
+    if (looksLikeSecret(v) || answerLooksSensitive(v) || (v.length >= 8 && /\d/.test(v) && /[A-Za-z]/.test(v))) {
+      add(v);
+    }
+  }
+  return [...out].sort((a, b) => b.length - a.length);
+}
+
+/** The checkpoint copy of an `ask_user` result: unchanged unless the answer
+ *  looks sensitive, else masked with a reference to the copy held in memory. */
+function maskSensitiveAnswer(callId: string, content: string): string {
+  const ref = heldRefFor(callId, content);
+  if (ref === null) return content;
   return JSON.stringify({
     ok: true,
     answer: "<withheld>",
@@ -140,8 +176,66 @@ function maskSensitiveAnswer(callId: string, content: string): string {
     note:
       "The user answered, but the answer looked like a password, key or code, so it was not saved with this run. " +
       "Ask again only if you still need it.",
-    held_ref: holdAnswer(callId, content),
+    held_ref: ref,
   });
+}
+
+/** The memory reference of a sensitive answer, held on first sight. */
+function heldRefFor(callId: string, content: string): string | null {
+  const answer = sensitiveAnswerOf(content);
+  return answer === null ? null : holdAnswer(callId, content, secretPieces(answer));
+}
+
+/** Placeholder for a held secret in any other checkpointed text; the `json`
+ *  form stands in for its JSON-escaped spelling. */
+const HELD_TEXT_RE = /<withheld(-json)?:(held-[0-9a-f]{24}):(\d+)>/g;
+
+function jsonEscaped(s: string): string {
+  return JSON.stringify(s).slice(1, -1);
+}
+
+/** Replace every held secret in `text` with its placeholder, in one pass so a
+ *  placeholder is never itself rewritten. */
+function maskHeldText(text: string, refs: readonly string[]): string {
+  const swap = new Map<string, string>();
+  for (const ref of refs) {
+    (heldAnswers.get(ref)?.secrets ?? []).forEach((secret, i) => {
+      const esc = jsonEscaped(secret);
+      if (esc !== secret && !swap.has(esc)) swap.set(esc, `<withheld-json:${ref}:${i}>`);
+      if (!swap.has(secret)) swap.set(secret, `<withheld:${ref}:${i}>`);
+    });
+  }
+  if (swap.size === 0) return text;
+  const re = new RegExp(
+    [...swap.keys()]
+      .sort((a, b) => b.length - a.length)
+      .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|"),
+    "g",
+  );
+  return text.replace(re, (m) => swap.get(m) ?? m);
+}
+
+/** Inverse of {@link maskHeldText} while this window still holds the secret. */
+function restoreHeldText(text: string): string {
+  if (!text.includes("<withheld")) return text;
+  return text.replace(HELD_TEXT_RE, (whole, json: string | undefined, ref: string, i: string) => {
+    const secret = heldAnswers.get(ref)?.secrets[Number(i)];
+    if (secret === undefined) return whole;
+    return json ? jsonEscaped(secret) : secret;
+  });
+}
+
+/** Apply `f` to every string inside a JSON-like value. */
+function mapStrings<T>(v: T, f: (s: string) => string): T {
+  if (typeof v === "string") return f(v) as T;
+  if (Array.isArray(v)) return v.map((e) => mapStrings(e, f)) as T;
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).map(([k, e]) => [k, mapStrings(e, f)]),
+    ) as T;
+  }
+  return v;
 }
 
 /** Inverse of {@link maskSensitiveAnswer} for a resume in the same session:
@@ -173,19 +267,27 @@ function restoreHeldAnswer(callId: string, content: string): string {
 export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
   const turns: CheckpointTurn[] = [];
   let turnIndex = 0;
+  // A sensitive answer is also hidden where a later call or result repeats it.
+  const held: string[] = [];
+  for (const m of msgs) {
+    if (m.role !== "tool" || m.tool_name !== ASK_USER_TOOL) continue;
+    const ref = heldRefFor(m.tool_call_id ?? "", m.content ?? "");
+    if (ref) held.push(ref);
+  }
+  const mask = (t: string) => (held.length > 0 ? maskHeldText(t, held) : t);
   for (const m of msgs) {
     if (m.role !== "assistant" && m.role !== "tool") continue;
-    let content = m.content ?? "";
+    let content = mask(m.content ?? "");
     if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
-      content = maskSensitiveAnswer(m.tool_call_id ?? "", content);
+      content = maskSensitiveAnswer(m.tool_call_id ?? "", m.content ?? "");
     }
     if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
       // Encode the structured calls alongside the prelude so the shadow record
       // is lossless. Recovery (deferred) parses this back; the normal view never
       // sees checkpoint rows (run_id IS NOT NULL filtered out in list_messages).
       content = JSON.stringify({
-        content: m.content ?? "",
-        tool_calls: m.tool_calls,
+        content: mask(m.content ?? ""),
+        tool_calls: held.length > 0 ? mapStrings(m.tool_calls, mask) : m.tool_calls,
       });
     }
     turns.push({
@@ -241,7 +343,7 @@ export function rehydrateCheckpointTurns(
           };
           if (Array.isArray(env.tool_calls) && env.tool_calls.length > 0) {
             content = typeof env.content === "string" ? env.content : "";
-            toolCalls = env.tool_calls as ToolCall[];
+            toolCalls = mapStrings(env.tool_calls as ToolCall[], restoreHeldText);
           }
         } catch {
           // Not an envelope (or corrupt) — keep the raw content as plain text.
@@ -251,7 +353,7 @@ export function rehydrateCheckpointTurns(
         _tmpKey: makeTmpKey(),
         conversation_id: conversationId,
         role: "assistant",
-        content,
+        content: restoreHeldText(content),
         ...(toolCalls ? { tool_calls: toolCalls } : {}),
         ...(t.model ? { model: t.model } : {}),
       });
@@ -264,7 +366,7 @@ export function rehydrateCheckpointTurns(
         content:
           t.tool_name === ASK_USER_TOOL
             ? restoreHeldAnswer(t.tool_call_id ?? "", raw)
-            : raw,
+            : restoreHeldText(raw),
         ...(t.tool_call_id ? { tool_call_id: t.tool_call_id } : {}),
         ...(t.tool_name ? { tool_name: t.tool_name } : {}),
       });

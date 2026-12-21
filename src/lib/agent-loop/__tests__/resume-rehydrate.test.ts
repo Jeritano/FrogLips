@@ -217,4 +217,75 @@ describe("checkpointed ask_user answers", () => {
     ]);
     expect(turns[0].content).toContain(KEY);
   });
+
+  function usedLater(id: string, answer: string, secret: string): Message[] {
+    return [
+      ...answerTurn(id, answer),
+      {
+        conversation_id: CONV,
+        role: "assistant",
+        content: `Using ${secret} now.`,
+        tool_calls: [
+          {
+            id: `${id}-use`,
+            type: "function",
+            function: {
+              name: "http_request",
+              arguments: JSON.stringify({
+                url: "https://api.example/x",
+                headers: { Authorization: `Bearer ${secret}` },
+              }),
+            },
+          },
+          {
+            id: `${id}-env`,
+            type: "function",
+            function: { name: "run_shell", arguments: { command: `export T=${secret}` } },
+          },
+        ],
+      },
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: JSON.stringify({ ok: true, stdout: `token=${secret}` }),
+        tool_call_id: `${id}-env`,
+        tool_name: "run_shell",
+      },
+    ];
+  }
+
+  it("hides the answer where a later call or result repeats it", () => {
+    const turns = checkpointTurnsFrom(usedLater("q6", `the key is ${KEY}`, KEY));
+    for (const t of turns) expect(t.content).not.toContain(KEY);
+    // The stored envelope stays valid and readable.
+    const env = JSON.parse(turns[2].content);
+    expect(JSON.parse(env.tool_calls[0].function.arguments).url).toBe("https://api.example/x");
+  });
+
+  it("puts the answer back into later turns on a resume in the same session", () => {
+    const msgs = usedLater("q7", KEY, KEY);
+    const out = rehydrateCheckpointTurns(checkpointTurnsFrom(msgs), CONV);
+    const asst = out[2];
+    expect(asst.content).toBe(`Using ${KEY} now.`);
+    expect(asst.tool_calls).toEqual(msgs[2].tool_calls);
+    expect(out[3].content).toBe(msgs[3].content);
+  });
+
+  it("hides a secret holding quote characters in JSON-encoded arguments", () => {
+    const secret = 'pa"ss\\w0rd-9f8e7d6c5b4a';
+    const msgs = usedLater("q8", `password: ${secret}`, secret);
+    const turns = checkpointTurnsFrom(msgs);
+    for (const t of turns) {
+      expect(t.content).not.toContain(secret);
+      expect(t.content).not.toContain(JSON.stringify(secret).slice(1, -1));
+    }
+    const out = rehydrateCheckpointTurns(turns, CONV);
+    expect(out[2].tool_calls).toEqual(msgs[2].tool_calls);
+  });
+
+  it("leaves later turns alone when the answer was ordinary", () => {
+    const msgs = usedLater("q9", "the blue one, please", "blue");
+    const turns = checkpointTurnsFrom(msgs);
+    expect(turns[2].content).toContain("Bearer blue");
+  });
 });
