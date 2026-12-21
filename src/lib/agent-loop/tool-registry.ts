@@ -3024,7 +3024,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. ALWAYS requires user approval. Cheaper than run_shell mv.",
+        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot. ALWAYS requires user approval. Cheaper than run_shell mv.",
       parameters: {
         type: "object",
         properties: {
@@ -3378,7 +3378,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, or recreates a deleted file or folder with everything in it. Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
+        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, recreates a deleted file or folder with everything in it, or moves a moved entry back and puts back what it replaced. Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "irreversible",
@@ -3413,7 +3413,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "List the in-memory undo stack newest-first so you can see what agent_undo would revert. Returns rows of {path, kind, taken_at_ms, size_bytes, was_absent}. Read-only.",
+        "List the in-memory undo stack newest-first so you can see what agent_undo would revert. Returns rows of {path, kind, taken_at_ms, size_bytes, was_absent, folder, moved_from?}. Read-only.",
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "read",

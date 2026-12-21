@@ -1721,24 +1721,33 @@ pub async fn agent_kill_process(
 
 /* ── snapshot / undo ───────────────────────────────────────────────────────── */
 
+// The undo commands run on the blocking pool, never on the main thread: an
+// undo can write a whole folder, and the others wait for the stack it holds.
+
 #[tauri::command]
-pub fn agent_list_undo() -> Vec<agent::snapshot::UndoEntry> {
-    agent::snapshot::list_undo()
+pub async fn agent_list_undo() -> Result<Vec<agent::snapshot::UndoEntry>, String> {
+    tokio::task::spawn_blocking(agent::snapshot::list_undo)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn agent_undo_last(approval: String) -> Result<agent::snapshot::UndoResult, String> {
+pub async fn agent_undo_last(approval: String) -> Result<agent::snapshot::UndoResult, String> {
     // Undo touches the filesystem so we route it through the dangerous-tool
     // gate. The frontend mints the token after a confirmation modal. Bound
     // to a synthetic "undo_last" marker so a token from another family
     // can't be replayed here.
     verify_bound("agent_undo_last", &approval, ApprovalPayload::default())?;
-    agent::snapshot::undo_last()
+    tokio::task::spawn_blocking(agent::snapshot::undo_last)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn agent_clear_undo_stack() {
-    agent::snapshot::clear();
+pub async fn agent_clear_undo_stack() -> Result<(), String> {
+    tokio::task::spawn_blocking(agent::snapshot::clear)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

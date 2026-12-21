@@ -396,6 +396,13 @@ export interface RunLease extends WorkspaceStatus {
   token: string;
 }
 
+/** Result of an agent move or copy; `undo_note` says what undo cannot put back. */
+export interface AgentFileOpResult {
+  from: string;
+  to: string;
+  undo_note?: string;
+}
+
 export const api = {
   listAllModels: async () => {
     const all = await invoke<AllModels>("list_all_models");
@@ -905,14 +912,14 @@ export const api = {
   // existing dangerous tools. Read-only ones (hash_file, diff_files,
   // list_processes, list_undo) don't need a token.
   agentMovePath: async (from: string, to: string, overwrite?: boolean) =>
-    invoke<{ from: string; to: string }>("agent_move_path", {
+    invoke<AgentFileOpResult>("agent_move_path", {
       from,
       to,
       overwrite: overwrite ?? null,
       approval: await mintApproval("agent_move_path", { from, to }),
     }),
   agentCopyPath: async (from: string, to: string, overwrite?: boolean) =>
-    invoke<{ from: string; to: string }>("agent_copy_path", {
+    invoke<AgentFileOpResult>("agent_copy_path", {
       from,
       to,
       overwrite: overwrite ?? null,
@@ -973,6 +980,7 @@ export const api = {
         size_bytes: number;
         was_absent: boolean;
         folder: boolean;
+        moved_from?: string;
       }>
     >("agent_list_undo"),
   agentUndoLast: async () =>
@@ -983,6 +991,7 @@ export const api = {
       was_absent: boolean;
       folder: boolean;
       restored_files: number;
+      moved_from?: string;
     }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
   agentClearUndoStack: () => invoke<void>("agent_clear_undo_stack"),
   agentGitStatus: (path?: string) =>

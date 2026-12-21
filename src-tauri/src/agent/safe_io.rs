@@ -101,6 +101,24 @@ pub(crate) fn write(path: &Path, bytes: &[u8], must_be_new: bool, mode: u32) -> 
     f.sync_all()
 }
 
+/// Create the new file `path` holding `bytes`, handed to the drive but not
+/// flushed from its cache: one of a batch that [`flush_batch`] makes durable.
+pub(crate) fn write_new_in_batch(path: &Path, bytes: &[u8], mode: u32) -> Result<File> {
+    let mut f = open_write(path, true, mode)?;
+    f.write_all(bytes)?;
+    // SAFETY: `f` is an open file descriptor for the duration of the call.
+    if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(f)
+}
+
+/// Make every file of a batch durable: a full flush (`F_FULLFSYNC` on macOS)
+/// through the last one written empties the drive cache for all of them.
+pub(crate) fn flush_batch(last: &File) -> Result<()> {
+    last.sync_all()
+}
+
 /// What an entry is, read without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -116,6 +134,8 @@ pub(crate) struct Meta {
     pub size: u64,
     /// Permission bits (`0o777`).
     pub mode: u32,
+    /// Device and inode: the same pair is the same file, under any name.
+    pub id: (u64, u64),
 }
 
 fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
@@ -144,6 +164,8 @@ fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
         kind,
         size: st.st_size.max(0) as u64,
         mode: u32::from(st.st_mode) & 0o777,
+        #[allow(clippy::unnecessary_cast)]
+        id: (st.st_dev as u64, st.st_ino as u64),
     })
 }
 
@@ -255,6 +277,23 @@ impl Entry {
 
     pub(crate) fn remove_file(&self) -> Result<()> {
         unlink_at(self.dir(), &self.name, 0)
+    }
+
+    /// Set the permission bits of this entry; a symlink here is never followed.
+    pub(crate) fn set_mode(&self, mode: u32) -> Result<()> {
+        // SAFETY: `name` is NUL-terminated.
+        let rc = unsafe {
+            libc::fchmodat(
+                self.dir(),
+                self.name.as_ptr(),
+                (mode & 0o7777) as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub(crate) fn remove_empty_dir(&self) -> Result<()> {

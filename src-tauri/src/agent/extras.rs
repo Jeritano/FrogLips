@@ -53,19 +53,25 @@ const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap on copy size
 pub struct FileOpResult {
     pub from: String,
     pub to: String,
+    /// Why `agent_undo` cannot put back what the operation replaced, when it
+    /// cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
 }
 
 /// Rename / move a file or directory within the workspace. Both source and
 /// destination are workspace-confined; refuses to clobber an existing
 /// destination unless `overwrite=true`. A link at either end is moved or
-/// replaced as a link; what it points to is not touched.
+/// replaced as a link; what it points to is not touched. The move is one undo
+/// entry: undo moves the entry back and puts back a file or empty folder it
+/// replaced.
 pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<FileOpResult, String> {
     let src = validate_for_removal(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let dst = validate_for_placement(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     // Both ends are entries: a link is moved or replaced, never followed.
-    let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+    if std::fs::symlink_metadata(&src).is_err() {
         return Err(ok_err("not_found", format!("source not found: {from}")));
-    };
+    }
     if std::fs::symlink_metadata(&dst).is_ok() && !overwrite {
         return Err(ok_err(
             "invalid_argument",
@@ -73,26 +79,31 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
         ));
     }
     let (src2, dst2) = (src.clone(), dst.clone());
-    blocking_io(move || {
+    let undo_note = blocking_io(move || {
         let (from, to) = (Entry::open(&src2)?, Entry::open(&dst2)?);
-        // Code re-review H-2: capture source contents BEFORE the rename so
-        // agent_undo can put the file back at its old path. We can't restore
-        // the directory shape of a moved tree, but we can at least save the
-        // single-file move (the common case).
-        if !src_meta.file_type().is_symlink() {
-            super::snapshot::capture(&src2, "move_path");
-        }
-        // A file the move replaces is kept for undo too; undoing the move
-        // then puts back both.
-        if overwrite && std::fs::symlink_metadata(&dst2).is_ok_and(|m| m.is_file()) {
-            super::snapshot::capture(&dst2, "move_path");
-        }
-        from.rename_to(&to, overwrite)
+        let moved = from.meta()?.id;
+        // What the move replaces is read before it is gone.
+        let replaced = if overwrite {
+            super::snapshot::Replaced::read(&to, &dst2, moved)
+        } else {
+            super::snapshot::Replaced::Nothing
+        };
+        from.rename_to(&to, overwrite)?;
+        Ok(super::snapshot::capture_move(
+            &src2,
+            &dst2,
+            moved,
+            replaced,
+            "move_path",
+        ))
     })
     .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
+        undo_note: undo_note.map(|why| {
+            format!("agent_undo moves the entry back but cannot put back what it replaced: {why}")
+        }),
     })
 }
 
@@ -124,25 +135,30 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
         ));
     }
     let (src2, dst2) = (src.clone(), dst.clone());
-    blocking_io(move || {
+    let recorded = blocking_io(move || {
         // The source is opened before the destination is touched, and its size
         // is bounded again while copying in case it grew.
         let mut reader = std::io::Read::take(safe_io::open_read(&src2)?, MAX_COPY_BYTES);
         // Undo puts back a replaced destination, or removes a new one. The
         // source is unchanged by copy and doesn't need a snapshot.
-        let mut writer = if overwrite {
-            super::snapshot::capture(&dst2, "copy_path");
-            safe_io::open_write(&dst2, false, 0o666)?
+        let (mut writer, recorded) = if overwrite {
+            let recorded = super::snapshot::capture_file(&dst2, "copy_path");
+            (safe_io::open_write(&dst2, false, 0o666)?, recorded)
         } else {
-            super::fs::create_new_for_undo(&dst2, "copy_path")?
+            (super::fs::create_new_for_undo(&dst2, "copy_path")?, true)
         };
         std::io::copy(&mut reader, &mut writer)?;
-        Ok(())
+        Ok(recorded)
     })
     .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
+        undo_note: (!recorded).then(|| {
+            "agent_undo cannot put back the file it replaced: it is larger than 4 MiB or \
+             could not be read"
+                .to_string()
+        }),
     })
 }
 
@@ -169,7 +185,8 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
     let entry = std::sync::Arc::new(blocking_io(move || Entry::open(&target)).await?);
     let probe = entry.clone();
     // Read without following: a link is removed as a link.
-    let kind = blocking_io(move || probe.meta()).await?.kind;
+    let meta = blocking_io(move || probe.meta()).await?;
+    let kind = meta.kind;
     let was_dir = kind == Kind::Dir;
     let root = resolved.clone();
     let undo: Result<(), String> = if was_dir {
@@ -179,7 +196,7 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
                 entry.remove_empty_dir()?;
                 super::snapshot::capture_folder(
                     &root,
-                    super::snapshot::FolderSnapshot::default(),
+                    super::snapshot::FolderSnapshot::empty(meta.mode),
                     "delete_path",
                 );
                 Ok(Ok(()))
@@ -827,26 +844,193 @@ mod tests {
         });
     }
 
-    /// An empty folder removed without `recursive` comes back with undo, and
-    /// a file a move replaced comes back along with the moved file.
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Folders come back with their own permission bits, the deleted folder
+    /// itself included.
     #[test]
-    fn empty_folder_deletes_and_replacing_moves_can_be_undone() {
+    fn a_folder_undo_restores_folder_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
         workspace(|root| {
             crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("private/inner")).unwrap();
+            std::fs::create_dir_all(proj.join("shared/read-only")).unwrap();
+            std::fs::write(proj.join("private/inner/k.txt"), "k").unwrap();
+            for (rel, mode) in [
+                ("private/inner", 0o750),
+                ("private", 0o700),
+                ("shared/read-only", 0o555),
+                ("shared", 0o755),
+                ("", 0o750),
+            ] {
+                std::fs::set_permissions(proj.join(rel), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+            assert!(block_on(delete_path(s(&proj), true)).unwrap().undo);
+            undo().unwrap();
+            assert_eq!(mode_of(&proj), 0o750);
+            assert_eq!(mode_of(&proj.join("private")), 0o700);
+            assert_eq!(mode_of(&proj.join("private/inner")), 0o750);
+            assert_eq!(mode_of(&proj.join("shared/read-only")), 0o555);
+            assert_eq!(mode_of(&proj.join("shared")), 0o755);
+            assert_eq!(
+                std::fs::read_to_string(proj.join("private/inner/k.txt")).unwrap(),
+                "k"
+            );
             let empty = root.join("empty");
             std::fs::create_dir(&empty).unwrap();
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(block_on(delete_path(s(&empty), false)).unwrap().undo);
             undo().unwrap();
             assert!(empty.is_dir());
+            assert_eq!(mode_of(&empty), 0o700);
+        });
+    }
 
+    /// One undo of a replacing move puts the moved file back and the replaced
+    /// file back, whatever the moved file's size, and leaves no entry behind.
+    #[test]
+    fn one_undo_reverses_a_replacing_move() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (from, to) = (root.join("from.bin"), root.join("to.txt"));
+            let big: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&from, &big).unwrap();
+            std::fs::write(&to, "small").unwrap();
+            let r = block_on(move_path(s(&from), s(&to), true)).unwrap();
+            assert!(r.undo_note.is_none(), "{:?}", r.undo_note);
+            assert_eq!(recorded(&to).len(), 1);
+            assert_eq!(
+                recorded(&to)[0].moved_from.as_deref(),
+                Some(s(&from).as_str())
+            );
+            let done = undo().unwrap();
+            assert_eq!(done.moved_from.as_deref(), Some(s(&from).as_str()));
+            assert_eq!(std::fs::read(&from).unwrap(), big);
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "small");
+            assert!(recorded(&to).is_empty() && recorded(&from).is_empty());
+        });
+    }
+
+    /// A moved link, folder or plain file goes back as itself; an empty folder
+    /// the move replaced comes back too.
+    #[test]
+    fn undo_moves_links_and_folders_back() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let target = root.join("target.txt");
+            std::fs::write(&target, "target").unwrap();
+            let (link, over) = (root.join("ln"), root.join("over.txt"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            std::fs::write(&over, "over").unwrap();
+            block_on(move_path(s(&link), s(&over), true)).unwrap();
+            undo().unwrap();
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&over).unwrap(), "over");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");
+
+            let (dir, empty) = (root.join("dir"), root.join("empty"));
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub/f.txt"), "f").unwrap();
+            std::fs::create_dir(&empty).unwrap();
+            block_on(move_path(s(&dir), s(&empty), true)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(empty.join("sub/f.txt")).unwrap(),
+                "f"
+            );
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("sub/f.txt")).unwrap(), "f");
+            assert!(empty.is_dir());
+            assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+
+            let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+            std::fs::write(&a, "a").unwrap();
+            block_on(move_path(s(&a), s(&b), false)).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+            assert!(!b.exists());
+        });
+    }
+
+    /// A rename to another spelling of the same name (on a volume that
+    /// ignores case) is undone back to the old spelling.
+    #[test]
+    fn undo_reverses_a_case_only_rename() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (old, new) = (root.join("Name.txt"), root.join("name.txt"));
+            std::fs::write(&old, "x").unwrap();
+            if !new.exists() {
+                return; // case-sensitive volume: nothing to check
+            }
+            block_on(move_path(s(&old), s(&new), true)).unwrap();
+            let names = || -> Vec<String> {
+                std::fs::read_dir(root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            assert_eq!(names(), ["name.txt"]);
+            undo().unwrap();
+            assert_eq!(names(), ["Name.txt"]);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "x");
+        });
+    }
+
+    /// A move undo never replaces something new at the old place (the entry
+    /// stays), and is dropped once the moved entry is gone.
+    #[test]
+    fn a_move_undo_refuses_what_changed_since() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
             let (from, to) = (root.join("from.txt"), root.join("to.txt"));
             std::fs::write(&from, "moved").unwrap();
-            std::fs::write(&to, "replaced").unwrap();
+            std::fs::write(&to, "old").unwrap();
             block_on(move_path(s(&from), s(&to), true)).unwrap();
-            undo().unwrap();
+            std::fs::write(&from, "new").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("exists again") && e.contains("kept"), "{e}");
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "new");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "moved");
+            std::fs::remove_file(&from).unwrap();
             undo().unwrap();
             assert_eq!(std::fs::read_to_string(&from).unwrap(), "moved");
-            assert_eq!(std::fs::read_to_string(&to).unwrap(), "replaced");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+
+            let (c, d) = (root.join("c.txt"), root.join("d.txt"));
+            std::fs::write(&c, "c").unwrap();
+            block_on(move_path(s(&c), s(&d), false)).unwrap();
+            std::fs::remove_file(&d).unwrap();
+            std::fs::write(&d, "other").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("no longer") && e.contains("dropped"), "{e}");
+            assert!(!c.exists());
+            assert_eq!(std::fs::read_to_string(&d).unwrap(), "other");
+            assert!(recorded(&d).is_empty());
+        });
+    }
+
+    /// A move over a file undo cannot hold still happens, says so, and its
+    /// undo still moves the entry back.
+    #[test]
+    fn a_replaced_file_undo_cannot_hold_is_reported() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (from, to) = (root.join("from.txt"), root.join("to.bin"));
+            std::fs::write(&from, "moved").unwrap();
+            std::fs::write(&to, vec![1u8; 5 * 1024 * 1024]).unwrap();
+            let r = block_on(move_path(s(&from), s(&to), true)).unwrap();
+            assert!(r.undo_note.unwrap().contains("larger than 4 MiB"));
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "moved");
+            assert!(!to.exists());
         });
     }
 

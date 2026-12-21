@@ -12,7 +12,8 @@
 //! Pre-existing files only — `write_file` against a brand-new path pushes
 //! an `Absent` marker so undo restores the "file didn't exist" state by
 //! deleting it. A deleted folder is one entry holding its subfolders and
-//! files, so one undo recreates the whole folder where it was.
+//! files, so one undo recreates the whole folder where it was. A move is one
+//! entry too: undo moves the entry back and puts back what the move replaced.
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -36,6 +37,80 @@ enum PriorState {
     Absent,
     /// A folder that was deleted, recreated as a whole by undo.
     Folder(FolderSnapshot),
+    /// An entry moved here, which undo moves back.
+    Moved(Move),
+}
+
+/// A move from `from` to the entry's path.
+#[derive(Clone)]
+struct Move {
+    from: PathBuf,
+    /// Canonical parent of `from` when the move happened.
+    from_parent: Option<PathBuf>,
+    /// Device and inode of what was moved; undo moves back only that entry.
+    id: (u64, u64),
+    replaced: Replaced,
+}
+
+/// What a move put its entry over.
+#[derive(Clone)]
+pub(crate) enum Replaced {
+    Nothing,
+    File {
+        bytes: Vec<u8>,
+        mode: u32,
+    },
+    /// An empty folder (the only folder a move can replace).
+    EmptyDir {
+        mode: u32,
+    },
+    /// Something undo cannot put back, and why.
+    Lost(String),
+}
+
+impl Replaced {
+    /// Read what `to` (the entry at canonical `path`) holds before a move
+    /// replaces it. `moved` is the source's file id: a destination that is the
+    /// source itself (another spelling of its name, or a hard link to it) is
+    /// not replaced by the move.
+    pub(crate) fn read(to: &super::safe_io::Entry, path: &Path, moved: (u64, u64)) -> Replaced {
+        use super::safe_io::Kind;
+        let meta = match to.meta() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Replaced::Nothing,
+            Err(e) => return Replaced::Lost(format!("it could not be read: {e}")),
+        };
+        if meta.id == moved {
+            return Replaced::Nothing;
+        }
+        let too_big = || {
+            Replaced::Lost(format!(
+                "it is a file larger than {} MiB or could not be read",
+                MAX_PER_ENTRY_BYTES >> 20
+            ))
+        };
+        match meta.kind {
+            Kind::File if meta.size as usize <= MAX_PER_ENTRY_BYTES => {
+                match super::safe_io::read(path, MAX_PER_ENTRY_BYTES) {
+                    Ok(bytes) if bytes.len() <= MAX_PER_ENTRY_BYTES => Replaced::File {
+                        bytes,
+                        mode: meta.mode,
+                    },
+                    _ => too_big(),
+                }
+            }
+            Kind::File => too_big(),
+            Kind::Dir => Replaced::EmptyDir { mode: meta.mode },
+            Kind::Symlink | Kind::Other => Replaced::Lost("it is a link or special file".into()),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Replaced::File { bytes, .. } => bytes.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// One regular file inside a folder snapshot.
@@ -48,12 +123,26 @@ struct FolderFile {
 }
 
 /// The contents of a folder as read before it was deleted: its subfolders
-/// (each listed after its parent) and its regular files.
-#[derive(Clone, Default)]
+/// (each listed after its parent, with its permission bits), its regular
+/// files, and the folder's own permission bits.
+#[derive(Clone)]
 pub(crate) struct FolderSnapshot {
-    dirs: Vec<PathBuf>,
+    mode: u32,
+    dirs: Vec<(PathBuf, u32)>,
     files: Vec<FolderFile>,
     bytes: usize,
+}
+
+impl FolderSnapshot {
+    /// An empty folder with permission bits `mode`.
+    pub(crate) fn empty(mode: u32) -> FolderSnapshot {
+        FolderSnapshot {
+            mode,
+            dirs: Vec::new(),
+            files: Vec::new(),
+            bytes: 0,
+        }
+    }
 }
 
 impl FolderSnapshot {
@@ -61,8 +150,12 @@ impl FolderSnapshot {
     /// Errs with the reason undo could not bring it back: too large, or it
     /// holds a link or special file. Nothing is read through a symlink.
     pub(crate) fn read(root: &Path) -> Result<FolderSnapshot, String> {
-        use super::safe_io::{Dir, Kind};
-        let mut snap = FolderSnapshot::default();
+        use super::safe_io::{Dir, Entry, Kind};
+        let mode = Entry::open(root)
+            .and_then(|e| e.meta())
+            .map_err(|e| format!("the folder could not be read: {e}"))?
+            .mode;
+        let mut snap = FolderSnapshot::empty(mode);
         let mut entries = 0usize;
         let mut pending = vec![PathBuf::new()];
         while let Some(rel) = pending.pop() {
@@ -83,7 +176,7 @@ impl FolderSnapshot {
                     .map_err(|e| format!("{} could not be read: {e}", child.display()))?;
                 match meta.kind {
                     Kind::Dir => {
-                        snap.dirs.push(child.clone());
+                        snap.dirs.push((child.clone(), meta.mode));
                         pending.push(child);
                     }
                     Kind::File => {
@@ -129,33 +222,47 @@ impl FolderSnapshot {
         Ok(snap)
     }
 
-    /// Recreate the folder at `root`, which must not exist. Everything made
-    /// here is removed again if any step fails. Returns the files written.
+    /// Recreate the folder at `root`, which must not exist, with every
+    /// folder's and file's permission bits. Everything made here is removed
+    /// again if any step fails. Returns the files written.
     fn restore(&self, root: &Path) -> std::io::Result<usize> {
         use super::safe_io::Entry;
         let mut made_dirs: Vec<PathBuf> = Vec::new();
         let mut made_files: Vec<PathBuf> = Vec::new();
+        let dirs: Vec<(PathBuf, u32)> = std::iter::once((root.to_path_buf(), self.mode))
+            .chain(self.dirs.iter().map(|(d, m)| (root.join(d), *m)))
+            .collect();
         let mut run = || -> std::io::Result<usize> {
-            for dir in
-                std::iter::once(root.to_path_buf()).chain(self.dirs.iter().map(|d| root.join(d)))
-            {
-                if !Entry::open(&dir)?.make_dir()? {
+            for (dir, _) in &dirs {
+                if !Entry::open(dir)?.make_dir()? {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         format!("{} exists again", dir.display()),
                     ));
                 }
-                made_dirs.push(dir);
+                made_dirs.push(dir.clone());
             }
+            let mut last = None;
             for f in &self.files {
                 let path = root.join(&f.rel);
-                super::safe_io::write(&path, &f.bytes, true, f.mode)?;
+                last = Some(super::safe_io::write_new_in_batch(&path, &f.bytes, f.mode)?);
                 made_files.push(path);
+            }
+            if let Some(last) = &last {
+                super::safe_io::flush_batch(last)?;
+            }
+            // Folder bits last, deepest first, so a read-only folder is
+            // filled before it becomes read-only.
+            for (dir, mode) in dirs.iter().rev() {
+                Entry::open(dir)?.set_mode(*mode)?;
             }
             Ok(self.files.len())
         };
         let out = run();
         if out.is_err() {
+            for p in &made_dirs {
+                let _ = Entry::open(p).and_then(|e| e.set_mode(0o700));
+            }
             for p in made_files.iter().rev() {
                 let _ = Entry::open(p).and_then(|e| e.remove_file());
             }
@@ -227,6 +334,7 @@ fn entry_bytes(e: &Entry) -> usize {
         PriorState::Bytes(b) => b.len(),
         PriorState::Absent => 0,
         PriorState::Folder(f) => f.bytes,
+        PriorState::Moved(m) => m.replaced.bytes(),
     }
 }
 
@@ -254,6 +362,33 @@ fn push(path: &Path, prior: PriorState, kind: &'static str) {
 /// the delete succeeded.
 pub fn capture_folder(path: &Path, snap: FolderSnapshot, kind: &'static str) {
     push(path, PriorState::Folder(snap), kind);
+}
+
+/// Record a move of the entry with file id `id` from `from` to `to` (both
+/// canonical), which replaced `replaced`. Call only after the move succeeded.
+/// Returns why undo cannot put back what the move replaced, if it cannot.
+pub fn capture_move(
+    from: &Path,
+    to: &Path,
+    id: (u64, u64),
+    replaced: Replaced,
+    kind: &'static str,
+) -> Option<String> {
+    let note = match &replaced {
+        Replaced::Lost(why) => Some(why.clone()),
+        _ => None,
+    };
+    push(
+        to,
+        PriorState::Moved(Move {
+            from: from.to_path_buf(),
+            from_parent: canonical_parent_of(from),
+            id,
+            replaced,
+        }),
+        kind,
+    );
+    note
 }
 
 /// Record that `path` did not exist before an operation that just created it,
@@ -299,6 +434,9 @@ pub struct UndoEntry {
     pub was_absent: bool,
     /// The entry recreates a deleted folder with everything in it.
     pub folder: bool,
+    /// The entry moves `path` back here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 /// List the current undo stack newest-first so the model (or a future UI)
@@ -314,8 +452,16 @@ pub fn list_undo() -> Vec<UndoEntry> {
             size_bytes: entry_bytes(e),
             was_absent: matches!(e.prior, PriorState::Absent),
             folder: matches!(e.prior, PriorState::Folder(_)),
+            moved_from: moved_from(e),
         })
         .collect()
+}
+
+fn moved_from(e: &Entry) -> Option<String> {
+    match &e.prior {
+        PriorState::Moved(m) => Some(m.from.to_string_lossy().into_owned()),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -328,6 +474,9 @@ pub struct UndoResult {
     pub folder: bool,
     /// Files written back (a folder's files, or the one file).
     pub restored_files: usize,
+    /// Where a moved entry was moved back to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 /// Why an undo did not happen, and whether its snapshot stays on the stack.
@@ -389,7 +538,9 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
     // assertion here is a defense-in-depth backstop.
     // An unavailable workspace refuses the undo rather than skipping the check.
     if let Some(ws) = crate::agent::workspace::chosen_root().map_err(Refusal::Keep)? {
-        if !path.starts_with(&ws) {
+        let moved_from_outside =
+            matches!(&entry.prior, PriorState::Moved(m) if !m.from.starts_with(&ws));
+        if !path.starts_with(&ws) || moved_from_outside {
             return Err(Refusal::Drop(
                 "undo refused: target is outside current workspace".into(),
             ));
@@ -403,6 +554,7 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
         was_absent,
         folder: matches!(entry.prior, PriorState::Folder(_)),
         restored_files,
+        moved_from: moved_from(entry),
     };
     match &entry.prior {
         PriorState::Bytes(bytes) => {
@@ -436,7 +588,101 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
                 .map_err(|e| Refusal::Keep(format!("folder restore failed: {e}")))?;
             Ok(done(snap.bytes, false, files))
         }
+        PriorState::Moved(m) => {
+            let files = restore_move(path, m)?;
+            Ok(done(m.replaced.bytes(), false, files))
+        }
     }
+}
+
+/// Move the entry at `path` back to `m.from`, then put back what the move
+/// replaced. All or nothing: when that cannot be put back, the entry returns
+/// to `path`. Returns the files written.
+fn restore_move(path: &Path, m: &Move) -> Result<usize, Refusal> {
+    use super::safe_io::Entry as At;
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    use std::io::Write as _;
+    if m.from_parent.is_some() && canonical_parent_of(&m.from) != m.from_parent {
+        return Err(Refusal::Drop(format!(
+            "undo refused: parent directory of {} changed since snapshot",
+            m.from.display()
+        )));
+    }
+    let failed =
+        |p: &Path, e: std::io::Error| Refusal::Keep(format!("undo failed: {}: {e}", p.display()));
+    let here = At::open(path).map_err(|e| failed(path, e))?;
+    let there = At::open(&m.from).map_err(|e| failed(&m.from, e))?;
+    match here.meta() {
+        Ok(meta) if meta.id == m.id => {}
+        Ok(_) => {
+            return Err(Refusal::Drop(format!(
+                "undo refused: {} is no longer the entry that was moved there",
+                path.display()
+            )))
+        }
+        Err(e) if e.kind() == NotFound => {
+            return Err(Refusal::Drop(format!(
+                "undo refused: the entry moved to {} is gone",
+                path.display()
+            )))
+        }
+        Err(e) => return Err(failed(path, e)),
+    }
+    // The old name may still lead to the moved entry itself (another spelling
+    // of it, or a hard link); anything else there is never replaced.
+    let same = match there.meta() {
+        Ok(meta) if meta.id == m.id => true,
+        Ok(_) => {
+            return Err(Refusal::Keep(format!(
+                "undo refused: {} exists again; move it away first",
+                m.from.display()
+            )))
+        }
+        Err(e) if e.kind() == NotFound => false,
+        Err(e) => return Err(failed(&m.from, e)),
+    };
+    here.rename_to(&there, same)
+        .map_err(|e| Refusal::Keep(format!("moving {} back failed: {e}", path.display())))?;
+    // Whatever this makes is removed again when a later step fails.
+    let put_back = || -> std::io::Result<usize> {
+        match &m.replaced {
+            Replaced::File { bytes, mode } => {
+                let mut f = super::safe_io::open_write(path, true, *mode)?;
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    let _ = At::open(path).and_then(|e| e.remove_file());
+                    return Err(e);
+                }
+                Ok(1)
+            }
+            Replaced::EmptyDir { mode } => {
+                let dir = At::open(path)?;
+                if !dir.make_dir()? {
+                    return Err(std::io::Error::new(
+                        AlreadyExists,
+                        "a folder is there again",
+                    ));
+                }
+                if let Err(e) = dir.set_mode(*mode) {
+                    let _ = dir.remove_empty_dir();
+                    return Err(e);
+                }
+                Ok(0)
+            }
+            Replaced::Nothing | Replaced::Lost(_) => Ok(0),
+        }
+    };
+    put_back().map_err(|e| match there.rename_to(&here, false) {
+        Ok(()) => Refusal::Keep(format!(
+            "putting back what the move replaced at {} failed: {e}",
+            path.display()
+        )),
+        Err(back) => Refusal::Drop(format!(
+            "the entry is back at {}, but what the move replaced at {} could not be put \
+             back ({e}) and the move could not be redone ({back})",
+            m.from.display(),
+            path.display()
+        )),
+    })
 }
 
 /// Empty the stack — used by the IPC layer when the workspace root
@@ -526,7 +772,8 @@ mod tests {
             mode: 0o644,
         };
         let snap = FolderSnapshot {
-            dirs: vec!["sub".into()],
+            mode: 0o755,
+            dirs: vec![("sub".into(), 0o755)],
             files: vec![file("a.txt"), file("sub/b.txt"), file("missing/c.txt")],
             bytes: 3,
         };
