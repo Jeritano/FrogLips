@@ -1043,22 +1043,21 @@ pub fn is_ollama_cloud_tag(model: &str) -> bool {
     m.contains(":cloud") || m.ends_with("-cloud")
 }
 
-/// Whether `model` runs on ollama.com (see [`crate::models::ollama_model_remote`]).
-/// A model whose location cannot be learned counts as remote.
-pub async fn ollama_model_is_remote(model: &str) -> Result<bool> {
+/// Whether `model` runs on ollama.com (see [`crate::models::ollama_model_remote`]);
+/// None when that cannot be learned.
+pub async fn ollama_model_is_remote(model: &str) -> Result<Option<bool>> {
     if is_ollama_cloud_tag(model) {
-        return Ok(true);
+        return Ok(Some(true));
     }
     let name = model.to_string();
-    let known = tokio::task::spawn_blocking(move || crate::models::ollama_model_remote(&name))
+    tokio::task::spawn_blocking(move || crate::models::ollama_model_remote(&name))
         .await
-        .context("check where the Ollama model runs")?;
-    Ok(known.unwrap_or(true))
+        .context("check where the Ollama model runs")
 }
 
 /// Refuse an Ollama chat that would reach ollama.com without the proxy: the
-/// model runs on Ollama Cloud and [`ollama_cloud_bypass`] names a reason. For
-/// chats that nobody can be asked about.
+/// model runs on Ollama Cloud, or cannot be confirmed to run on this Mac, and
+/// [`ollama_cloud_bypass`] names a reason. For chats nobody can be asked about.
 pub async fn check_ollama_cloud_route(model: &str) -> Result<()> {
     let Some(reason) = ollama_cloud_bypass().await else {
         return Ok(());
@@ -1066,12 +1065,24 @@ pub async fn check_ollama_cloud_route(model: &str) -> Result<()> {
     let remote = ollama_model_is_remote(model).await.with_context(|| {
         format!("Not sent: could not check whether \"{model}\" runs on Ollama Cloud")
     })?;
-    if remote {
-        return Err(anyhow!(
-            "Not sent: \"{model}\" runs on Ollama Cloud, and {reason}"
-        ));
+    match cloud_route_refusal(model, remote, &reason) {
+        Some(msg) => Err(anyhow!(msg)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why a chat with `model` is not sent while the route bypasses the proxy for
+/// `reason`; None only for a model known to run on this Mac.
+fn cloud_route_refusal(model: &str, remote: Option<bool>, reason: &str) -> Option<String> {
+    match remote {
+        Some(false) => None,
+        Some(true) => Some(format!(
+            "Not sent: \"{model}\" runs on Ollama Cloud, and {reason}"
+        )),
+        None => Some(format!(
+            "Not sent: \"{model}\" may run on Ollama Cloud (Froglips could not confirm it runs on this Mac), and {reason}"
+        )),
+    }
 }
 
 /// After the proxy setting or the outbound hold changed (`before` is the
@@ -1173,6 +1184,20 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("a proxy is set"), "{err}");
+    }
+
+    #[test]
+    fn a_model_not_known_to_run_here_is_held_like_a_cloud_model() {
+        let reason = "a proxy is set";
+        assert!(cloud_route_refusal("llama3:8b", Some(false), reason).is_none());
+        let cloud = cloud_route_refusal("gpt", Some(true), reason).unwrap();
+        assert!(
+            cloud.starts_with("Not sent: \"gpt\" runs on Ollama Cloud"),
+            "{cloud}"
+        );
+        let unknown = cloud_route_refusal("gpt", None, reason).unwrap();
+        assert!(unknown.contains("may run on Ollama Cloud"), "{unknown}");
+        assert!(unknown.ends_with(reason), "{unknown}");
     }
 
     #[tokio::test]

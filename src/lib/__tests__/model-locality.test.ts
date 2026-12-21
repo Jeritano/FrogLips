@@ -108,6 +108,41 @@ describe("model locality", () => {
     vi.doUnmock("../tauri-api");
   });
 
+  it("an earlier 'runs here' answer does not stand in when the app cannot tell", async () => {
+    const answers = new Map<string, boolean | null | "fail">([
+      ["gpt", null],
+      ["coder", "fail"],
+      ["kimi", null],
+      ["llama3:8b", false],
+    ]);
+    const meta = vi.fn(async (model: string) => {
+      const a = answers.get(model);
+      if (a === "fail") throw new Error("no answer");
+      return { context_length: null, vision: null, remote: a ?? null, source: "" };
+    });
+    vi.doMock("../tauri-api", () => ({ api: { modelMetadata: meta } }));
+    vi.resetModules();
+    const loc = await import("../model-locality");
+    const { resolveModelLocality } = await import("../model-locality-resolve");
+    loc.__resetOllamaLocalityForTests();
+    // Earlier answers: the names may since have been given to other models.
+    loc.registerRemoteOllamaModels([
+      { id: "gpt", remote: false },
+      { id: "coder", remote: false },
+      { id: "kimi", remote: true },
+      { id: "llama3:8b", remote: false },
+    ]);
+    for (const m of ["gpt", "coder", "kimi", "llama3:8b"]) {
+      await resolveModelLocality("ollama", m);
+    }
+    expect(loc.isCloudModel("ollama", "gpt")).toBe(true);
+    expect(loc.isCloudModel("ollama", "coder")).toBe(true);
+    // A remote answer is kept, and a fresh local answer still counts.
+    expect(loc.isOllamaCloudModel("kimi")).toBe(true);
+    expect(loc.isCloudModel("ollama", "llama3:8b")).toBe(false);
+    vi.doUnmock("../tauri-api");
+  });
+
   it("uses the daemon's remote flag for renamed cloud copies", () => {
     registerRemoteOllamaModels([{ id: "my-alias:latest", remote: false }]);
     expect(isOllamaCloudModel("my-alias:latest")).toBe(false);

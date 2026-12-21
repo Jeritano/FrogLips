@@ -211,13 +211,17 @@ function noteOllamaRemote(
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+  saveOllamaRemote(map);
+  notifyLocality();
+  return true;
+}
+
+function saveOllamaRemote(map: Map<string, boolean>): void {
   try {
     localStorage.setItem(OLLAMA_REMOTE_KEY, JSON.stringify(Object.fromEntries(map)));
   } catch {
     /* storage unavailable: the answer still holds in this window */
   }
-  notifyLocality();
-  return true;
 }
 
 /** Record what a model listing says about each Ollama model. Entries that do
@@ -258,6 +262,18 @@ export function isOllamaCloudModel(model: string | null | undefined): boolean {
 /** Record where one Ollama model runs, as the app reported it. */
 export function recordOllamaLocality(model: string, remote: boolean): void {
   noteOllamaRemote([[model, remote]]);
+}
+
+/** Drop an earlier "runs on this Mac" answer for one Ollama model, so it counts
+ *  as unknown (cloud for privacy) until it is reported again. A "remote"
+ *  answer is kept. */
+export function forgetOllamaLocal(model: string): void {
+  const map = ollamaRemoteMap();
+  const k = normalizeOllamaName(model);
+  if (map.get(k) !== false) return;
+  map.delete(k);
+  saveOllamaRemote(map);
+  notifyLocality();
 }
 
 /** Test-only: forget every answer. */

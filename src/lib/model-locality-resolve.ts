@@ -3,6 +3,7 @@
 
 import { api } from "./tauri-api";
 import {
+  forgetOllamaLocal,
   isOllamaCloudTag,
   normalizeOllamaName,
   recordOllamaLocality,
@@ -16,7 +17,8 @@ const inFlight = new Map<string, Promise<void>>();
 /**
  * Ask the app where an Ollama model runs (the daemon, else its stored
  * manifest) and record the answer. Other backends need no asking. Never
- * throws; when nothing can tell, the model stays unknown (counted as cloud).
+ * throws; when nothing can tell, an earlier "runs on this Mac" answer is
+ * dropped (the name may now be another model), so the model counts as cloud.
  */
 export async function resolveModelLocality(
   backend: string | null | undefined,
@@ -35,9 +37,11 @@ export async function resolveModelLocality(
       if (typeof meta?.remote === "boolean") {
         recordOllamaLocality(model, meta.remote);
         askedAt.set(k, Date.now());
+      } else {
+        forgetOllamaLocal(model);
       }
     } catch {
-      /* unknown stays unknown */
+      forgetOllamaLocal(model);
     } finally {
       inFlight.delete(k);
     }
