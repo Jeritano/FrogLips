@@ -1120,23 +1120,44 @@ pub(crate) fn checked_root(root: &Path, rule: RootRule) -> Result<PathBuf> {
 /// A recorded corpus root is still the folder that was recorded: it is not a
 /// link now, and it resolves to itself.
 pub(crate) fn stored_root_unchanged(root: &Path) -> Result<PathBuf> {
+    // Without a trailing `/`, which would make the lookup follow a final link.
+    let root: PathBuf = root.components().collect();
+    let root = root.as_path();
     let shown = root.display();
     let meta = std::fs::symlink_metadata(root)
         .with_context(|| format!("corpus folder '{shown}' is not accessible"))?;
-    if meta.file_type().is_symlink() {
-        anyhow::bail!(
-            "corpus folder '{shown}' has been replaced by a link; add the folder again to index it"
-        );
-    }
     let canon = std::fs::canonicalize(root)
         .with_context(|| format!("corpus folder '{shown}' is not accessible"))?;
-    if canon != root {
+    if meta.file_type().is_symlink() || canon != root {
+        let how = if meta.file_type().is_symlink() {
+            "has been replaced by a link to"
+        } else {
+            "now leads to"
+        };
         anyhow::bail!(
-            "corpus folder '{shown}' now leads to '{}'; add the folder again to index it",
+            "corpus folder '{shown}' {how} '{}', so it was not read. To index that folder, add it by its own path",
             canon.display()
         );
     }
     Ok(canon)
+}
+
+/// The rule for a request to index `root` as corpus `name`: the corpus's
+/// recorded folder, spelled as recorded, is a re-index of that folder and is
+/// held to [`RootRule::Stored`], so it is never followed to somewhere else.
+fn rule_for_request(name: &str, root: &Path, rule: RootRule) -> Result<RootRule> {
+    if rule != RootRule::Chosen {
+        return Ok(rule);
+    }
+    let recorded: Option<String> = get_db()?
+        .query_row(
+            "SELECT root_path FROM rag_corpora WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let same = recorded.is_some_and(|r| Path::new(&r).components().eq(root.components()));
+    Ok(if same { RootRule::Stored } else { rule })
 }
 
 /// Index the folder the user picked (see [`RootRule::Chosen`]).
@@ -1168,6 +1189,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     if !root.is_dir() {
         anyhow::bail!("root '{}' is not a directory", opts.root);
     }
+    let rule = rule_for_request(&opts.name, &root, rule)?;
     let root_canon = checked_root(&root, rule)?;
 
     let glob_norm: Option<String> = opts
@@ -2020,7 +2042,8 @@ pub fn list_corpora() -> Result<Vec<CorpusInfo>> {
 /// any tracked file changed/disappeared, or a new ingestable file appeared.
 /// Pure read + `stat` (no embedding, no DB writes), so it is cheap enough to
 /// poll. A missing root, or a corpus that produced zero fingerprints, is
-/// reported as NOT stale (nothing actionable / can't compare).
+/// reported as NOT stale (nothing actionable / can't compare). A root that
+/// became a link or now resolves elsewhere is an error, not walked.
 pub fn corpus_stale(name: &str) -> Result<bool> {
     validate_name(name)?;
     let conn = get_db()?;
@@ -2041,6 +2064,9 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
         // flag it as stale (a delete is a separate, explicit user action).
         return Ok(false);
     }
+    // A folder that became a link, or moved, is not walked and not offered
+    // for a re-index: the error says where it leads now.
+    let root_canon = stored_root_unchanged(&root)?;
 
     // Last-ingest fingerprints keyed by the same relative path ingest stores.
     let mut fingerprints: HashMap<String, (i64, i64)> = HashMap::new();
@@ -2063,7 +2089,6 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
     let matcher = match glob.as_deref() {
         Some(g) => Some(
             globset::Glob::new(g)

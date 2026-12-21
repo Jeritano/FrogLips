@@ -1506,15 +1506,23 @@ mod tests {
         };
         let root_before = recorded(&name);
 
-        // The folder is replaced by a link to another folder full of new files.
-        let elsewhere = tempfile::tempdir().unwrap();
+        // The folder is replaced by a link to another folder of the same
+        // workspace, so only the link rule can keep it from being read.
+        let elsewhere = ws.path().join("other");
+        std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(
-            elsewhere.path().join("note.txt"),
+            elsewhere.join("note.txt"),
             "linkedsecretword should never be indexed",
         )
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let linked_hits = || {
+            crate::rag::search(&name, "linkedsecretword", 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.snippet.contains("linkedsecretword"))
+        };
 
         let report = refresh_stale_corpora();
         assert!(report.skipped >= 1, "{report:?}");
@@ -1523,22 +1531,37 @@ mod tests {
             root_before,
             "recorded folder must not move"
         );
-        let hits = crate::rag::search(&name, "linkedsecretword", 5).unwrap();
-        assert!(
-            !hits.iter().any(|h| h.snippet.contains("linkedsecretword")),
-            "linked folder must not be indexed: {hits:?}"
-        );
-        assert!(crate::rag::refresh_corpus(crate::rag::IngestOpts {
+        assert!(!linked_hits(), "linked folder must not be indexed");
+        let opts = |root: &str| crate::rag::IngestOpts {
             name: name.clone(),
-            root: root_before.clone(),
+            root: root.to_string(),
             glob: None,
-        })
-        .is_err());
+        };
+        assert!(crate::rag::refresh_corpus(opts(&root_before)).is_err());
+        // The staleness badge does not invite a re-index of the link, and the
+        // re-index button (which sends the recorded folder back) refuses it,
+        // however the recorded path is spelled.
+        assert!(crate::rag::corpus_stale(&name).is_err());
+        for spelling in [root_before.clone(), format!("{root_before}/")] {
+            let e = crate::rag::ingest_folder(opts(&spelling)).unwrap_err();
+            assert!(e.to_string().contains("link"), "{e}");
+        }
+        assert_eq!(recorded(&name), root_before);
+        assert!(!linked_hits());
 
-        // A real folder again, but the workspace is now somewhere else.
-        std::fs::remove_file(&dir).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("doc.txt"), "linkcheck a longer changed body text").unwrap();
+        // Adding the folder the link leads to, by its own path, is the user's
+        // choice and indexes it.
+        let target = std::fs::canonicalize(&elsewhere).unwrap();
+        crate::rag::ingest_folder(opts(&target.to_string_lossy())).expect("chosen folder");
+        assert_eq!(recorded(&name), target.to_string_lossy());
+        assert!(linked_hits());
+
+        // A real folder, but the workspace is now somewhere else.
+        std::fs::write(
+            target.join("doc.txt"),
+            "linkcheck a longer changed body text",
+        )
+        .unwrap();
         let other = tempfile::tempdir().unwrap();
         crate::agent::workspace::set_root_for_tests(Some(
             std::fs::canonicalize(other.path())

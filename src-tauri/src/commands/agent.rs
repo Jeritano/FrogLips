@@ -1493,8 +1493,9 @@ pub async fn rag_ingest_folder(
     // refuse protected roots so the agent can't index credential/system dirs
     // (~/.ssh, ~/.aws, the Keychain dir) and exfiltrate them via rag_search.
     // The per-file walk additionally skips protected paths (see rag.rs).
-    let confined = agent::confine_ingest_root(std::path::Path::new(&root))?;
-    let root = confined.to_string_lossy().into_owned();
+    // The path goes on as given: a corpus's recorded folder, sent back as
+    // recorded, is re-indexed only while it is still that very folder.
+    agent::confine_ingest_root(std::path::Path::new(&root))?;
     blocking(move || {
         rag::ingest_folder(rag::IngestOpts {
             name: trimmed,
