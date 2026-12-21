@@ -387,14 +387,35 @@ fn code_setting(value: &Value, name: &str) -> Option<&'static str> {
     nested(value)
 }
 
+/// The setting in an adapter's settings file `name` (folded) that makes
+/// transformers load another model in its place: `base_model_name_or_path`
+/// in `adapter_config.json`. Whatever it names (a path, or a repo id that
+/// offline loading finds in the local Hugging Face cache) lies outside the
+/// folder that was checked.
+fn base_model_setting(value: &Value, name: &str) -> Option<&'static str> {
+    (name.ends_with("adapter_config.json")
+        && value
+            .get("base_model_name_or_path")
+            .is_some_and(|v| !v.is_null()))
+    .then_some("base_model_name_or_path")
+}
+
 /// Errors if serving the model in `dir` could run Python that came with it: a
-/// Python file anywhere in the folder, or a settings file naming model code.
-/// llmpm loads models with remote code allowed, so either one would run.
+/// Python file anywhere in the folder, a settings file naming model code, or
+/// an adapter that loads another model from outside the folder. llmpm loads
+/// models with remote code allowed, so any of them would run.
 fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
     let ships_code = |what: &str| {
         format!(
             "\"{repo}\" ships its own Python code ({what}), which llmpm would run on this Mac, \
              so Froglips will not serve it. Choose a GGUF build of this model instead"
+        )
+    };
+    let loads_other = |what: &str| {
+        format!(
+            "\"{repo}\" is an adapter that loads another model from outside its folder \
+             ({what}), whose code llmpm would run unchecked, so Froglips will not serve it. \
+             Choose a GGUF build of the full model instead"
         )
     };
     let unchecked = |why: String| {
@@ -412,6 +433,9 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
         let value = parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
         if let Some(setting) = code_setting(&value, name) {
             return Err(ships_code(&format!("{shown}: {setting}")));
+        }
+        if let Some(setting) = base_model_setting(&value, name) {
+            return Err(loads_other(&format!("{shown}: {setting}")));
         }
         Ok(value)
     };
@@ -1037,6 +1061,29 @@ mod tests {
             let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
             assert!(e.contains("ships its own Python code"), "{files:?}: {e}");
         }
+        // An adapter loads its base model, which was never checked, in its
+        // place: a path, or a repo id found in the local cache.
+        let cached = [
+            "/Users/u/.cache/huggingface/hub/models--e--h",
+            "snapshots/abc",
+        ]
+        .join("/");
+        for base in [cached.as_str(), "e/h", "../other", "/elsewhere/m"] {
+            let adapter = serde_json::json!({"peft_type": "LORA", "base_model_name_or_path": base});
+            for (name, text) in [
+                ("adapter_config.json".to_string(), adapter.to_string()),
+                ("ADAPTER_CON\u{FB01}G.JSON".to_string(), adapter.to_string()),
+                (
+                    "text_encoder/adapter_config.json".to_string(),
+                    adapter.to_string(),
+                ),
+            ] {
+                let dir = model(&[(name.as_str(), text.as_str()), ("config.json", "{}")]);
+                let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
+                assert!(e.contains("loads another model"), "{name} {base}: {e}");
+                assert!(e.contains("base_model_name_or_path"), "{e}");
+            }
+        }
         for files in [
             vec![("config.json", "{not json")],
             vec![("config.json", r#"{"x": "\ud800"}"#)],
@@ -1107,6 +1154,18 @@ mod tests {
                 (
                     "unet/config.json",
                     r#"{"_class_name": "UNet2DConditionModel"}"#,
+                ),
+            ],
+            // Only an adapter's settings name a base model to load; a model's
+            // own settings may record where it came from.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "_name_or_path": "/old/place", "base_model_name_or_path": "org/base"}"#,
+                ),
+                (
+                    "adapter_config.json",
+                    r#"{"peft_type": "LORA", "base_model_name_or_path": null}"#,
                 ),
             ],
         ] {
