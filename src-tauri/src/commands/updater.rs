@@ -15,7 +15,8 @@ pub struct AppUpdate {
 }
 
 /// The configured proxy, or an error when it cannot be used: updates never fall
-/// back to a direct connection.
+/// back to a direct connection. With none, updates connect directly and ignore
+/// any system or environment proxy, like every other client in the app.
 fn updater_proxy() -> Result<Option<url::Url>, String> {
     crate::net::proxy_url()
         .map(|u| url::Url::parse(&u).map_err(|_| "the proxy URL is not valid".to_string()))
@@ -25,10 +26,10 @@ fn updater_proxy() -> Result<Option<url::Url>, String> {
 /// Look for a newer version. `None` means up to date.
 #[tauri::command]
 pub async fn app_update_check(app: tauri::AppHandle) -> Result<Option<AppUpdate>, String> {
-    let mut builder = app.updater_builder();
-    if let Some(proxy) = updater_proxy()? {
-        builder = builder.proxy(proxy);
-    }
+    let builder = match updater_proxy()? {
+        Some(proxy) => app.updater_builder().proxy(proxy),
+        None => app.updater_builder().no_proxy(),
+    };
     let found = builder
         .build()
         .map_err(|e| e.to_string())?
@@ -51,6 +52,7 @@ pub async fn app_update_install(version: String) -> Result<(), String> {
         .filter(|u| u.version == version)
         .ok_or("check for updates again before installing")?;
     update.proxy = updater_proxy()?;
+    update.no_proxy = update.proxy.is_none();
     update
         .download_and_install(|_, _| {}, || {})
         .await

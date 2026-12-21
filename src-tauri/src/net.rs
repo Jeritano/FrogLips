@@ -40,6 +40,10 @@
 //! Clients read the proxy when they are built. Cached ones are tied to the
 //! proxy they were built with ([`SharedClient`], [`pinned_client`]), so a
 //! changed setting applies to the next request.
+//!
+//! Only the proxy set in the Privacy panel is used. A proxy in macOS network
+//! settings or in the environment is not, so a direct client connects where
+//! its checks said and requests to this Mac never leave it.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -255,11 +259,15 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_via(proxy_url().as_deref())
 }
 
+/// Every client this module builds starts here. Without the app's proxy it is
+/// really direct: the system proxy and proxy variables in the environment are
+/// ignored, so pinned addresses are where it connects and local traffic stays
+/// on this Mac.
 fn client_builder_via(proxy: Option<&str>) -> reqwest::ClientBuilder {
     let b = reqwest::Client::builder().user_agent(GENERIC_UA);
     match proxy {
         Some(url) => b.proxy(proxy_for(url)),
-        None => b,
+        None => b.no_proxy(),
     }
 }
 
@@ -695,6 +703,71 @@ mod tests {
         let proxy = FakeServer::as_proxy(|_| response("200 OK", b"")).await;
         assert!(get().await.is_ok());
         assert!(proxy.requests()[0].starts_with("GET http://example.invalid/x "));
+    }
+
+    const DIRECT_CHILD: &str = "net::tests::direct_clients_in_a_proxied_environment";
+
+    /// Runs only as the child of the test below, whose environment names a
+    /// proxy: every client built without the app's proxy must connect to the
+    /// site itself, never to that proxy.
+    #[tokio::test]
+    async fn direct_clients_in_a_proxied_environment() {
+        use test_support::{response, FakeServer};
+        if std::env::var("FROGLIPS_DIRECT_CHILD").is_err() {
+            return;
+        }
+        let site = FakeServer::start(|_| response("200 OK", b"site")).await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], site.port));
+        let url = format!("http://site.invalid:{}/", site.port);
+        let route = Route {
+            proxy: None,
+            addrs: vec![addr],
+        };
+        static SHARED: SharedClient = SharedClient::new(|b| b.timeout(Duration::from_secs(5)));
+        let shared = SHARED
+            .get()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{}/", site.port));
+        let clients = [
+            client_builder()
+                .resolve("site.invalid", addr)
+                .build()
+                .unwrap(),
+            pinned_client("site.invalid", &route, Duration::from_secs(5)).unwrap(),
+        ];
+        for client in clients {
+            let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert_eq!(body, "site");
+        }
+        let body = shared.send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "site");
+        assert_eq!(site.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn proxies_from_outside_the_app_are_not_used() {
+        use test_support::{response, FakeServer};
+        let proxy = FakeServer::start(|_| response("200 OK", b"proxy")).await;
+        let via = format!("http://127.0.0.1:{}", proxy.port);
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", DIRECT_CHILD, "--nocapture", "--test-threads=1"])
+            .env("FROGLIPS_DIRECT_CHILD", "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, &via);
+        }
+        let out = cmd.output().await.unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("1 passed"), "{log}");
+        assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
     }
 
     #[tokio::test]
