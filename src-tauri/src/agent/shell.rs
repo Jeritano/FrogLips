@@ -80,8 +80,9 @@ pub struct ShellOpts {
     #[serde(default)]
     pub allow_unsandboxed: Option<bool>,
     /// Set only when a person approved this exact call in the approval
-    /// dialog. Without it a reading command gets the reading rules (see
-    /// [`reader_rules`]); with it the person's answer decides what it reads.
+    /// dialog. A plain reading command gets the reading rules either way (see
+    /// [`plain_reader_rules`]); with it, it may also read the paths the line
+    /// names itself.
     #[serde(default)]
     pub asked: Option<bool>,
 }
@@ -346,18 +347,21 @@ pub async fn run_shell(
     };
 
     let proxy_confined = sandboxed && crate::net::proxy_enabled();
-    // One plain reading command nobody was asked about opens no file the
-    // read tools refuse.
-    let reader = match super::git::plain_words(&command) {
-        _ if opts.asked == Some(true) => None,
-        Some(_) if read_only_git => Some(Reader::Git),
-        Some(words) if is_reading_program(&words[0].text) => {
-            Some(Reader::Plain(words[0].text.clone()))
-        }
+    // One plain reading command opens no file the read tools refuse, and
+    // nothing through a link inside the workspace; one a person approved in
+    // the dialog also opens the paths it names. A reading git command the
+    // person approved is left to its guard.
+    let asked = opts.asked == Some(true);
+    let plain = super::git::plain_words(&command);
+    let reader = match &plain {
+        Some(_) if read_only_git => (!asked).then_some(Reader::Git),
+        Some(words) if is_reading_program(&words[0].text) => Some(Reader::Plain {
+            program: words[0].text.clone(),
+            named: Named::default(),
+        }),
         _ => None,
     };
     let read_limited = sandboxed && reader.is_some();
-    let asked = opts.asked == Some(true);
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let git_overrides = if read_only_git {
@@ -373,10 +377,17 @@ pub async fn run_shell(
             Some(o) => super::git::guard_reading_output(cmd_str, &here, o, asked).await?,
             None => guard_plain_readers(cmd_str, &here)?,
         };
+        let reader = match reader {
+            Some(Reader::Plain { program, .. }) if asked => Some(Reader::Plain {
+                program,
+                named: named_paths(plain.as_deref().map_or(&[][..], |w| &w[1..]), &here),
+            }),
+            r => r,
+        };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let argv = ["/bin/sh", "-c", cmd_str.as_str()];
-        let mut cmd = match reader {
-            Some(r) => reading_command(&argv, &r, &here),
+        let mut cmd = match &reader {
+            Some(r) => reading_command(&argv, r, &here),
             None => base_command(&argv),
         };
         cmd.stdout(Stdio::piped())
@@ -390,6 +401,14 @@ pub async fn run_shell(
         if let Some(o) = &git_overrides {
             super::git::apply_overrides(&mut cmd, o);
         }
+        // Kept until the command ends: copies of the user's own search
+        // settings that the reading rules keep the program from opening.
+        let _own_settings = match &reader {
+            Some(Reader::Plain { program, .. }) if sandboxed => {
+                own_search_settings(program, env_pairs.as_deref(), &mut cmd)
+            }
+            _ => None,
+        };
 
         let timeout = std::time::Duration::from_secs(timeout_secs);
         // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
@@ -455,21 +474,18 @@ pub async fn run_shell(
 
 /// True when `program` (a name, wherever it is) shows a link named to it only
 /// as an entry: its name, its own details or those of the file it leads to,
-/// never what is in that file. `options` are the line's words before `--`.
-/// `ls` lists a folder a link leads to unless told not to (`-d`), and `find`
-/// when told to follow links, so for them a link to a folder counts only
-/// then.
-fn shows_link_as_entry<'a>(
-    program: &str,
-    mut options: impl Iterator<Item = &'a str>,
-    leads_to_folder: bool,
-) -> bool {
+/// never what is in that file. `args` are the line's words after the
+/// program. `ls` lists a folder a link leads to unless told not to (`-d`,
+/// among the options before its first operand, where its options end), and
+/// `find` when told to follow links anywhere on the line, so for them a link
+/// to a folder counts only then.
+fn shows_link_as_entry(program: &str, args: &[&str], leads_to_folder: bool) -> bool {
     let name = Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    let follows = |o: &str| {
-        o == "-follow"
+    let follows = |o: &&str| {
+        *o == "-follow"
             || o.strip_prefix('-').is_some_and(|f| {
                 !f.is_empty()
                     && !f.starts_with('-')
@@ -477,31 +493,55 @@ fn shows_link_as_entry<'a>(
                     && f.contains(['H', 'L'])
             })
     };
-    let folder_itself = |o: &str| match o.strip_prefix("--") {
+    let folder_itself = |o: &&str| match o.strip_prefix("--") {
         Some(long) => long == "directory",
         None => o.contains('d'),
     };
+    let mut leading = args
+        .iter()
+        .take_while(|w| w.starts_with('-') && w.len() > 1 && **w != "--");
     match name {
         "stat" => true,
-        "ls" => !leads_to_folder || options.any(folder_itself),
-        "find" => !leads_to_folder || !options.any(follows),
+        "ls" => !leads_to_folder || leading.any(folder_itself),
+        "find" => !leads_to_folder || !args.iter().any(follows),
         _ => false,
     }
+}
+
+/// The words of a plain line that may name a path: each word, the value of
+/// an `--option=value`, and what follows each letter of a short option, since
+/// one may take its value attached (`-iFILE`).
+fn path_words<'a>(args: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for w in args {
+        out.push(w);
+        if let Some((o, v)) = w.split_once('=') {
+            if o.starts_with('-') {
+                out.push(v);
+            }
+        }
+        if w.starts_with('-') && !w.starts_with("--") {
+            out.extend(w.char_indices().skip(2).map(|(i, _)| &w[i..]));
+        }
+    }
+    out.retain(|w| !w.is_empty() && *w != "--" && *w != "-");
+    out.dedup();
+    out
 }
 
 /// For a plain command line run in `cwd`: refused when it gives one of
 /// [`READING_PROGRAMS`] (or `cp`) a path through a link inside the workspace
 /// that leads to a file the read tools refuse or out of the workspace, since
-/// the user saw only the link's name. Every word counts, the pattern of a
-/// search too: which word a program takes as a file cannot be told from the
-/// line alone. A link that is the word's own last component and that the
-/// program shows only as an entry (see [`shows_link_as_entry`]) is allowed.
-/// A plain `rg`, recursive `grep` or `diff` gets options that skip credential
-/// files by name while it walks folders, as the read tools do, placed so that
-/// no option of the line can bring them back (`rg` and `grep` let the last
-/// matching rule win); a recursive `diff` compares links as links. What the
-/// kernel refuses such a command is in [`reader_rules`]. Other lines are
-/// returned as they are.
+/// the user saw only the link's name. Every word counts (see [`path_words`]),
+/// the pattern of a search too: which word a program takes as a file cannot
+/// be told from the line alone. A link that is the word's own last component
+/// and that the program shows only as an entry (see [`shows_link_as_entry`])
+/// is allowed. A plain `rg`, recursive `grep` or `diff` gets options that
+/// skip credential files by name while it walks folders, as the read tools
+/// do, placed so that no option of the line can bring them back (`rg` and
+/// `grep` let the last matching rule win); a recursive `diff` compares links
+/// as links. What the kernel refuses such a command is in
+/// [`plain_reader_rules`]. Other lines are returned as they are.
 fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
     let Some(words) = super::git::plain_words(&line) else {
         return Ok(line);
@@ -517,33 +557,27 @@ fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
             .map(|w| w.text.as_str())
             .filter(|w| w.starts_with('-'))
     };
+    let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
     // `cp` prints nothing it copies, but a copy through a link hides where
     // the content came from.
     if is_reading_program(program) || program == "cp" || program.ends_with("/cp") {
-        let through_link = words[1..]
-            .iter()
-            .map(|w| match w.text.split_once('=') {
-                Some((o, v)) if o.starts_with('-') => v,
-                _ => w.text.as_str(),
-            })
-            .filter(|w| !w.is_empty() && *w != "--")
-            .find_map(|w| {
-                let p = cwd.join(w);
-                if let Some(out) = super::fs::link_out(&p) {
-                    let entry_only = out.leaf
-                        && !w.ends_with('/')
-                        && !w.ends_with("/.")
-                        && shows_link_as_entry(program, options(), out.real.is_dir());
-                    if entry_only {
-                        return None;
-                    }
-                    let outside = !super::fs::read_tools_refuse(&out.real);
-                    return Some((w, outside.then_some(out.real)));
+        let through_link = path_words(args.iter().copied()).into_iter().find_map(|w| {
+            let p = cwd.join(w);
+            if let Some(out) = super::fs::link_out(&p) {
+                let entry_only = out.leaf
+                    && !w.ends_with('/')
+                    && !w.ends_with("/.")
+                    && shows_link_as_entry(program, &args, out.real.is_dir());
+                if entry_only {
+                    return None;
                 }
-                let refused =
-                    !super::fs::read_tools_refuse(&p) && super::git::names_refused_file(cwd, w);
-                refused.then_some((w, None))
-            });
+                let outside = !super::fs::read_tools_refuse(&out.real);
+                return Some((w, outside.then_some(out.real)));
+            }
+            let refused =
+                !super::fs::read_tools_refuse(&p) && super::git::names_refused_file(cwd, w);
+            refused.then_some((w, None))
+        });
         if let Some((w, outside)) = through_link {
             let message = match outside {
                 Some(real) => format!(
@@ -729,13 +763,59 @@ fn is_reading_program(word: &str) -> bool {
         .is_some_and(|n| READING_PROGRAMS.contains(&n))
 }
 
-/// The kind of reading command [`reader_rules`] limits.
+/// The kind of reading command [`plain_reader_rules`] and [`reader_rules`]
+/// limit.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Reader {
-    /// One of [`READING_PROGRAMS`], as the line names it.
-    Plain(String),
+    /// One of [`READING_PROGRAMS`], as the line names it, and the paths a
+    /// line a person approved names (empty otherwise).
+    Plain { program: String, named: Named },
     /// A reading git command, which has to open git's own config files.
     Git,
+}
+
+/// Paths a plain reading command the user approved names itself, where they
+/// really are (see [`named_paths`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Named {
+    /// Folders outside the workspace that do not hold it, readable with what
+    /// is in them.
+    pub folders: Vec<PathBuf>,
+    /// Every named file and folder itself.
+    pub exact: Vec<PathBuf>,
+}
+
+/// The paths the words `args` of a plain line name from `cwd` (see
+/// [`path_words`]), as the user saw them in the approval dialog. A path
+/// reached through a link inside the workspace is left out, so a name never
+/// stands for a place it does not show; so is a folder that holds the
+/// workspace, whose links could lead anywhere in it.
+fn named_paths(args: &[super::git::Word], cwd: &Path) -> Named {
+    let mut named = Named::default();
+    let root = super::workspace::boundary_root();
+    let roots: Vec<PathBuf> = root.as_deref().map(both_spellings).unwrap_or_default();
+    for w in path_words(args.iter().map(|w| w.text.as_str())) {
+        let Some(real) = super::fs::real_place_without_workspace_link(&cwd.join(w)) else {
+            continue;
+        };
+        let spelled = both_spellings(&real);
+        for p in &spelled {
+            if !named.exact.contains(p) {
+                named.exact.push(p.clone());
+            }
+        }
+        let holds_workspace = roots
+            .iter()
+            .any(|r| crate::security_manifest::path_under(r, &real));
+        if real.is_dir() && !holds_workspace && !super::workspace::within_workspace(&real) {
+            for p in spelled {
+                if !named.folders.contains(&p) {
+                    named.folders.push(p);
+                }
+            }
+        }
+    }
+    named
 }
 
 /// Folders the programs a reading command runs load code and data from.
@@ -766,7 +846,66 @@ const SYSTEM_READ_FOLDERS: &[&str] = &[
     "/opt/local/bin",
     "/opt/local/lib",
     "/nix/store",
+    "/Library/Developer/CommandLineTools",
 ];
+
+/// What `xcrun`, behind `/usr/bin/strings` and the other developer tools in
+/// `/usr/bin`, reads to start the tool: the developer folder selection, the
+/// active developer folder (all of Xcode when it is Xcode's, whose tools
+/// load frameworks from next to it), Xcode's license record and xcrun's
+/// cache in the user's temporary folder.
+fn developer_tool_reads() -> Vec<(&'static str, PathBuf)> {
+    const SELECTION: &str = "/private/var/db/xcode_select_link";
+    let mut out: Vec<(&'static str, PathBuf)> = vec![
+        ("literal", PathBuf::from(SELECTION)),
+        ("literal", PathBuf::from("/var/db/xcode_select_link")),
+        (
+            "literal",
+            PathBuf::from("/Library/Preferences/com.apple.dt.Xcode.plist"),
+        ),
+    ];
+    let chosen = std::env::var_os("DEVELOPER_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(std::fs::read_link(SELECTION).ok());
+    for dir in chosen.filter(|d| d.is_absolute()) {
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let bundle = match dir.ends_with("Contents/Developer") {
+            true => dir.parent().and_then(Path::parent).unwrap_or(&dir),
+            false => &dir,
+        };
+        out.extend(both_spellings(bundle).into_iter().map(|p| ("subpath", p)));
+    }
+    if let Some(tmp) = user_temp_dir() {
+        let cache = tmp.join("xcrun_db");
+        out.extend(both_spellings(&cache).into_iter().map(|p| ("literal", p)));
+        if let Ok(short) = cache.strip_prefix("/private") {
+            out.push(("literal", Path::new("/").join(short)));
+        }
+    }
+    out
+}
+
+/// This user's temporary folder as the system names it
+/// (`_CS_DARWIN_USER_TEMP_DIR`), which xcrun uses whatever `TMPDIR` says.
+fn user_temp_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: the buffer is valid for its whole length, which is passed.
+    let n = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n == 0 || n > buf.len() {
+        return None;
+    }
+    buf.truncate(n - 1);
+    let p = PathBuf::from(std::ffi::OsStr::from_bytes(&buf));
+    p.is_absolute().then_some(p)
+}
 
 /// Ignore files a search program reads in the folders above the one it
 /// searches, so a project inside a repository keeps the repository's rules.
@@ -783,22 +922,43 @@ fn both_spellings(p: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// One Seatbelt rule that `effect`s (allow, deny) reading what is in each of
+/// `items`, matched by `filter` (literal, subpath); empty without items.
+fn read_rule(effect: &str, filter: &str, items: &[PathBuf]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut c = format!("({effect} file-read-data\n");
+    for it in items {
+        c.push_str(&format!(
+            "  ({filter} {})\n",
+            sbpl_quote(&it.to_string_lossy())
+        ));
+    }
+    c.push_str(")\n");
+    c
+}
+
 /// Seatbelt rules that hold what a reading command reads to `within` (the
 /// workspace, as the read tools are held), the system folders its program
-/// loads from, the ignore files above `within` and `readable` (the program
+/// loads from, the ignore files above `within`, `readable` (the program
 /// itself, which an interpreter reads when it is a script, and the command's
-/// own temporary folder). Seatbelt compares resolved paths, so a link inside
-/// `within` that leads elsewhere is refused where it leads.
-fn workspace_read_rules(within: Option<&Path>, readable: &[PathBuf]) -> String {
+/// own temporary folder) and the places in `named`. Seatbelt compares
+/// resolved paths, so a link inside `within` that leads elsewhere is refused
+/// where it leads.
+fn workspace_read_rules(within: Option<&Path>, readable: &[PathBuf], named: &Named) -> String {
     let mut allowed: Vec<(&str, PathBuf)> = vec![("literal", PathBuf::from("/"))];
     allowed.extend(
         SYSTEM_READ_FOLDERS
             .iter()
             .map(|f| ("subpath", PathBuf::from(f))),
     );
+    allowed.extend(developer_tool_reads());
     for r in readable {
         allowed.extend(both_spellings(r).into_iter().map(|p| ("subpath", p)));
     }
+    allowed.extend(named.folders.iter().map(|p| ("subpath", p.clone())));
+    allowed.extend(named.exact.iter().map(|p| ("literal", p.clone())));
     if let Some(w) = within {
         for w in both_spellings(w) {
             for above in w.ancestors().skip(1) {
@@ -843,63 +1003,45 @@ fn sbpl_regex_any_case(s: &str) -> String {
     out
 }
 
-/// Seatbelt rules for a reading command whose home is `home`: it may not read
-/// what is in any file the read tools refuse wherever the workspace is (the
-/// protected rows, credential file names). With `settings_area`, also the
-/// home settings area, except `workspace` when it is chosen there. `keep`
-/// stays readable (git's own config files, which git stops without). A
-/// plain reading command also gets [`workspace_read_rules`] before these.
-fn reader_rules(
-    home: &Path,
-    settings_area: bool,
-    workspace: Option<&Path>,
-    keep: &[PathBuf],
-) -> String {
-    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+/// Seatbelt rules that refuse reading the home settings area of `home` (its
+/// hidden entries and `~/Library`, apart from iCloud Drive and cloud
+/// storage), except `workspace` when it is chosen there.
+fn settings_area_rules(home: &Path, workspace: Option<&Path>) -> String {
     let mut r = String::new();
-    let spelled = both_spellings;
-    let subpaths = |head: &str, filter: &str, items: &[PathBuf]| -> String {
-        if items.is_empty() {
-            return String::new();
-        }
-        let mut c = format!("({head} file-read-data\n");
-        for it in items {
-            c.push_str(&format!(
-                "  ({filter} {})\n",
-                sbpl_quote(&it.to_string_lossy())
-            ));
-        }
-        c.push_str(")\n");
-        c
-    };
-    if settings_area {
-        let library = sbpl_regex_any_case("Library");
-        let kept = format!(
-            "({}|{})",
-            sbpl_regex_any_case("Mobile Documents"),
-            sbpl_regex_any_case("CloudStorage")
-        );
-        for h in spelled(home) {
-            let parts: Vec<String> = h
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect();
-            let base = sbpl_regex_path(&parts);
-            r.push_str(&format!(
-                "(deny file-read-data\n  (regex #\"{base}/\\.\")\n  (require-all (regex \
-                 #\"{base}/{library}(/|$)\") (require-not (regex #\"{base}/{library}/{kept}(/|$)\"))))\n"
-            ));
-        }
-        let homes = spelled(home);
-        let in_area = |w: &Path| homes.iter().any(|h| super::fs::in_settings_area_of(w, h));
-        if let Some(ws) = workspace.filter(|w| in_area(w)) {
-            r.push_str(&subpaths("allow", "subpath", &spelled(ws)));
-        }
+    let library = sbpl_regex_any_case("Library");
+    let kept = format!(
+        "({}|{})",
+        sbpl_regex_any_case("Mobile Documents"),
+        sbpl_regex_any_case("CloudStorage")
+    );
+    let homes = both_spellings(home);
+    for h in &homes {
+        let parts: Vec<String> = h
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let base = sbpl_regex_path(&parts);
+        r.push_str(&format!(
+            "(deny file-read-data\n  (regex #\"{base}/\\.\")\n  (require-all (regex \
+             #\"{base}/{library}(/|$)\") (require-not (regex #\"{base}/{library}/{kept}(/|$)\"))))\n"
+        ));
     }
-    r.push_str(&subpaths("deny", "subpath", &rows.read));
+    let in_area = |w: &Path| homes.iter().any(|h| super::fs::in_settings_area_of(w, h));
+    if let Some(ws) = workspace.filter(|w| in_area(w)) {
+        r.push_str(&read_rule("allow", "subpath", &both_spellings(ws)));
+    }
+    r
+}
+
+/// Seatbelt rules that refuse reading what is in any file the read tools
+/// refuse wherever the workspace is: the protected rows of `home`'s
+/// manifest and credential file names, compared without regard to case.
+fn protected_read_rules(home: &Path) -> String {
+    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+    let mut r = read_rule("deny", "subpath", &rows.read);
     let m = crate::security_manifest::manifest();
     let cb = &m.credential_basenames;
     let names: Vec<String> = cb
@@ -923,8 +1065,69 @@ fn reader_rules(
         r.push_str(&format!("  (regex #\"{n}\")\n"));
     }
     r.push_str(")))\n");
-    let kept: Vec<PathBuf> = keep.iter().flat_map(|k| spelled(k)).collect();
-    r.push_str(&subpaths("allow", "literal", &kept));
+    r
+}
+
+/// Seatbelt rules for a reading git command whose home is `home`: it may not
+/// read what is in any file the read tools refuse (see
+/// [`protected_read_rules`]), with `settings_area` also the home settings
+/// area (see [`settings_area_rules`], `workspace` kept), and `keep` stays
+/// readable (git's own config files, which git stops without).
+fn reader_rules(
+    home: &Path,
+    settings_area: bool,
+    workspace: Option<&Path>,
+    keep: &[PathBuf],
+) -> String {
+    let mut r = String::new();
+    if settings_area {
+        r.push_str(&settings_area_rules(home, workspace));
+    }
+    r.push_str(&protected_read_rules(home));
+    let kept: Vec<PathBuf> = keep.iter().flat_map(|k| both_spellings(k)).collect();
+    r.push_str(&read_rule("allow", "literal", &kept));
+    r
+}
+
+/// The program a plain line names, found as the shell finds it, run in
+/// `cwd`.
+fn program_file(program: &str, cwd: &Path) -> Option<PathBuf> {
+    if program.contains('/') {
+        Some(cwd.join(program))
+    } else {
+        find_program(program)
+    }
+}
+
+/// Seatbelt rules for a plain reading command whose home is `home`, whose
+/// program is the file `program` (when found), run with its own temporary
+/// folder `own`: held to `within` (see [`workspace_read_rules`]), not in the
+/// settings area unless `chosen` (the workspace) is there, and nothing the
+/// read tools refuse (see [`protected_read_rules`]). The program file itself
+/// stays readable (a tool installed in a hidden home folder). A line the user
+/// approved also reads the places it names: a named folder with what is in
+/// it, except protected files and credential files inside, and a named file
+/// even when the read tools refuse it.
+fn plain_reader_rules(
+    home: &Path,
+    within: Option<&Path>,
+    chosen: Option<&Path>,
+    program: Option<&Path>,
+    own: Option<&Path>,
+    named: &Named,
+) -> String {
+    let program: Vec<PathBuf> = program.map(both_spellings).unwrap_or_default();
+    let readable: Vec<PathBuf> = program
+        .iter()
+        .cloned()
+        .chain(own.map(Path::to_path_buf))
+        .collect();
+    let mut r = workspace_read_rules(within, &readable, named);
+    r.push_str(&settings_area_rules(home, chosen));
+    r.push_str(&read_rule("allow", "subpath", &named.folders));
+    r.push_str(&read_rule("allow", "literal", &program));
+    r.push_str(&protected_read_rules(home));
+    r.push_str(&read_rule("allow", "literal", &named.exact));
     r
 }
 
@@ -932,36 +1135,152 @@ fn reader_rules(
 /// workspace and git config files. `own` is the command's temporary folder.
 fn current_reader_rules(home: &Path, reader: &Reader, cwd: &Path, own: Option<&Path>) -> String {
     match reader {
-        Reader::Plain(program) => {
-            let found = if program.contains('/') {
-                Some(cwd.join(program))
-            } else {
-                find_program(program)
-            };
-            let readable: Vec<PathBuf> = found
-                .into_iter()
-                .chain(own.map(Path::to_path_buf))
-                .collect();
+        Reader::Plain { program, named } => {
             let within = super::workspace::boundary_root();
-            let ws = super::workspace::chosen_root().ok().flatten();
-            format!(
-                "{}{}",
-                workspace_read_rules(within.as_deref(), &readable),
-                reader_rules(home, true, ws.as_deref(), &[])
+            let chosen = super::workspace::chosen_root().ok().flatten();
+            plain_reader_rules(
+                home,
+                within.as_deref(),
+                chosen.as_deref(),
+                program_file(program, cwd).as_deref(),
+                own,
+                named,
             )
         }
         Reader::Git => reader_rules(home, false, None, &super::git::user_config_files()),
     }
 }
 
+/// Copies of the user's own search settings that the reading rules keep
+/// `rg` from opening, in a folder of the command's own temporary folder that
+/// goes away with this value.
+struct OwnSettings(PathBuf);
+
+impl Drop for OwnSettings {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The global ignore file `rg` takes from git's settings for a home whose
+/// git config files hold `configs` (in the order rg reads them: `~/.gitconfig`,
+/// then `$XDG_CONFIG_HOME/git/config`), else `default`. Read as rg reads it:
+/// the first `excludesFile` line, `~/` meaning `home`.
+fn rg_global_ignore(home: &Path, configs: &[Vec<u8>], default: PathBuf) -> PathBuf {
+    static LINE: Lazy<regex::bytes::Regex> = Lazy::new(|| {
+        regex::bytes::Regex::new(r#"(?im-u)^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$"#)
+            .expect("valid pattern")
+    });
+    use std::os::unix::ffi::OsStrExt;
+    for text in configs {
+        if let Some(m) = LINE.captures(text).and_then(|c| c.get(1)) {
+            let v = m.as_bytes();
+            return match v.strip_prefix(b"~/") {
+                Some(rest) => home.join(std::ffi::OsStr::from_bytes(rest)),
+                None => PathBuf::from(std::ffi::OsStr::from_bytes(v)),
+            };
+        }
+    }
+    default
+}
+
+/// For a plain `rg` line run with the reading rules: copies of the user's
+/// own rg settings the rules refuse it (see [`search_setting_copies`]), and
+/// the variables in `cmd` that point rg at them, so a search skips what the
+/// user's own rg skips. Nothing when the line's own variables (`env`) choose
+/// those files.
+fn own_search_settings(
+    program: &str,
+    env: Option<&[(String, String)]>,
+    cmd: &mut tokio::process::Command,
+) -> Option<OwnSettings> {
+    if Path::new(program).file_name().and_then(|n| n.to_str()) != Some("rg") {
+        return None;
+    }
+    let given = |k: &str| env.is_some_and(|e| e.iter().any(|(n, _)| n == k));
+    if ["HOME", "XDG_CONFIG_HOME", "RIPGREP_CONFIG_PATH"]
+        .iter()
+        .any(|k| given(k))
+    {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let rc = std::env::var_os("RIPGREP_CONFIG_PATH").map(PathBuf::from);
+    let (made, vars) = search_setting_copies(&home, &xdg, rc.as_deref(), &prepare_cage_tmp()?)?;
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    Some(made)
+}
+
+/// Copies, in a new folder in `under`, of the global git ignore file rg
+/// finds for `home` and `xdg` (`$XDG_CONFIG_HOME`), and of `rc` (the file
+/// `RIPGREP_CONFIG_PATH` names), with the variables that point rg at them.
+/// The app reads the originals and the git config files that name the
+/// ignore file; the command sees only the copies. A file the read tools
+/// refuse by row or name is not copied. None when there is nothing to copy.
+fn search_setting_copies(
+    home: &Path,
+    xdg: &Path,
+    rc: Option<&Path>,
+    under: &Path,
+) -> Option<(OwnSettings, Vec<(&'static str, PathBuf)>)> {
+    let read = |p: &Path| -> Option<Vec<u8>> {
+        let m = std::fs::metadata(p).ok()?;
+        if !m.is_file() || m.len() > 1024 * 1024 || super::fs::is_protected_read_path(p) {
+            return None;
+        }
+        std::fs::read(p).ok()
+    };
+    let configs: Vec<Vec<u8>> = [home.join(".gitconfig"), xdg.join("git/config")]
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .collect();
+    let ignore = rg_global_ignore(home, &configs, xdg.join("git/ignore"));
+    let ignore = ignore.is_absolute().then(|| read(&ignore)).flatten();
+    let rc = rc.filter(|p| p.is_absolute()).and_then(read);
+    if ignore.is_none() && rc.is_none() {
+        return None;
+    }
+    let mut id = [0u8; 12];
+    getrandom::getrandom(&mut id).ok()?;
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = under.join(format!("rg-{id}"));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir.join("git"))
+            .ok()?;
+    }
+    let made = OwnSettings(dir.clone());
+    let mut vars = Vec::new();
+    // rg reads `$XDG_CONFIG_HOME/git/ignore` when the git config files,
+    // which the rules refuse it, name no ignore file.
+    if let Some(text) = ignore {
+        std::fs::write(dir.join("git/ignore"), text).ok()?;
+        vars.push(("XDG_CONFIG_HOME", dir.clone()));
+    }
+    if let Some(text) = rc {
+        std::fs::write(dir.join("ripgreprc"), text).ok()?;
+        vars.push(("RIPGREP_CONFIG_PATH", dir.join("ripgreprc")));
+    }
+    Some((made, vars))
+}
+
 /// Added to the error output of a failed reading command, so a refused read
 /// is plain.
-const READ_LIMIT_NOTE: &str = "[Froglips: a reading command that runs without the user being \
-     asked opens only what the file tools may read: the workspace, without credential files, \
-     protected settings or the home settings area (unless the workspace is there), and not \
-     through a link to a place outside it. Other reads are refused (\"Operation not \
-     permitted\"). A command that names such a path itself is shown to the user first, or the \
-     user can run it in their own terminal.]";
+const READ_LIMIT_NOTE: &str = "[Froglips: a plain reading command opens only what the file tools \
+     may read: the workspace, without credential files, protected settings or the home settings \
+     area (unless the workspace is there), and not through a link to a place outside it. One the \
+     user approved in the dialog also opens the paths it names itself, but not through such a \
+     link. Other reads are refused (\"Operation not permitted\"). Name the path itself so the \
+     user is asked, or the user can run the command in their own terminal.]";
 
 /// `stderr` with [`READ_LIMIT_NOTE`] when a reading command failed with a
 /// refused read.
@@ -2235,6 +2554,12 @@ mod tests {
             "find -L vendor",
             "find vendor/ -type f",
             "stat vendor/b.txt",
+            // A value attached to a short option, and an option after an
+            // operand, where `ls` has stopped reading options.
+            "base64 -inotes.txt",
+            "grep -fnotes.txt x src/a.txt",
+            "ls vendor -d",
+            "ls -l vendor -d",
         ] {
             let err = guard(c).expect_err(c);
             assert!(err.contains("outside the workspace"), "{c}: {err}");
@@ -2249,6 +2574,8 @@ mod tests {
             "ls -l notes.txt",
             "ls notes.txt",
             "ls -ld vendor",
+            "ls -d -l vendor",
+            "ls -la src",
             "stat notes.txt",
             "stat -L vendor",
             "find vendor",
@@ -2320,11 +2647,68 @@ mod tests {
             assert!(!r.stdout.contains("b.txt"), "{c}: {r:?}");
             assert!(!r.stdout.contains("outside words"), "{c}: {r:?}");
         }
-        // A command the user approved when asked reads what it names.
+        // A command the user approved when asked reads what it names, but
+        // not what a link in the workspace leads to.
         let approved = run_as("cat .env", true);
         assert!(approved.stdout.contains("dummy-value"), "{approved:?}");
         let approved = run_as("find -L . -type f", true);
-        assert!(approved.stdout.contains("b.txt"), "{approved:?}");
+        assert!(!approved.stdout.contains("b.txt"), "{approved:?}");
+        let named_outside = run_as(&format!("cat {}", outside.join("b.txt").display()), true);
+        assert!(
+            named_outside.stdout.contains("outside words"),
+            "{named_outside:?}"
+        );
+        // Build settings the cage leaves to builds, reached through links in
+        // the workspace, stay unread by searches that follow links and by
+        // values attached to options, also once the user approved the line.
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let m2 = home.join(".m2");
+        let made_m2 = !m2.exists();
+        std::fs::create_dir_all(&m2).unwrap();
+        let settings = m2.join("settings.xml");
+        let had_settings = settings.exists();
+        if !had_settings {
+            let pass = format!("<password>{}{}</password>\n", "dummy-m2-", "pass");
+            std::fs::write(&settings, pass).unwrap();
+        }
+        std::os::unix::fs::symlink(&settings, ws.join("conf.xml")).unwrap();
+        std::os::unix::fs::symlink(&m2, ws.join("m2")).unwrap();
+        let mut lines = vec![
+            "grep -S -rn password .",
+            "base64 -iconf.xml",
+            "find -L . -name '*.xml'",
+            "cat m2/settings.xml",
+        ];
+        if find_program("rg").is_some() {
+            lines.push("rg -L password .");
+        }
+        for asked in [false, true] {
+            for c in &lines {
+                let opts = ShellOpts {
+                    cwd: Some(ws.to_string_lossy().into()),
+                    env: None,
+                    timeout_secs: Some(30),
+                    allow_unsandboxed: None,
+                    asked: asked.then_some(true),
+                };
+                let out = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run_shell(c.to_string(), Some(opts), None))
+                    .map(|r| format!("{}{}", r.stdout, r.stderr))
+                    .unwrap_or_else(|e| e);
+                for leak in ["dummy-m2-pass", "./m2/settings.xml", "PHBhc3N3b3Jk"] {
+                    assert!(!out.contains(leak), "{c} (asked: {asked}): {out}");
+                }
+            }
+        }
+        if !had_settings {
+            std::fs::remove_file(&settings).unwrap();
+        }
+        if made_m2 {
+            let _ = std::fs::remove_dir(&m2);
+        }
         // Other commands, such as a build reading the project's own `.env`,
         // still read it.
         let other = run("awk 'END { print NR }' .env");
@@ -2332,22 +2716,33 @@ mod tests {
         super::super::workspace::set_root_for_tests(None).unwrap();
     }
 
-    /// The profile a reading command gets in a throwaway `home`; a plain one
-    /// is also held `within` a folder.
-    fn reading_profile(
-        home: &Path,
-        settings_area: bool,
-        ws: Option<&Path>,
-        keep: &[PathBuf],
-        within: Option<(&Path, &[PathBuf])>,
-    ) -> String {
+    /// The cage rules for a throwaway `home`.
+    fn cage_for_tests(home: &Path) -> String {
         let mut rules = protected_rules_with_agent(home, None);
         rules.push_str(ESCAPE_RULES);
-        let bounds = within
-            .map(|(w, readable)| workspace_read_rules(Some(w), readable))
-            .unwrap_or_default();
-        let reads = format!("{bounds}{}", reader_rules(home, settings_area, ws, keep));
-        compose_profile(&reads, &rules)
+        rules
+    }
+
+    /// The profile a plain reading command gets in a throwaway `home`, held
+    /// `within` a folder (the workspace, also `chosen` when it was chosen),
+    /// run by `program`, with the paths an approved line `named`.
+    fn plain_profile(
+        home: &Path,
+        within: &Path,
+        chosen: Option<&Path>,
+        program: Option<&Path>,
+        named: &Named,
+    ) -> String {
+        let reads = plain_reader_rules(home, Some(within), chosen, program, None, named);
+        compose_profile(&reads, &cage_for_tests(home))
+    }
+
+    /// The profile a reading git command gets in a throwaway `home`.
+    fn git_profile(home: &Path, keep: &[PathBuf]) -> String {
+        compose_profile(
+            &reader_rules(home, false, None, keep),
+            &cage_for_tests(home),
+        )
     }
 
     /// A home with the settings files the read tools refuse but the cage
@@ -2383,7 +2778,7 @@ mod tests {
     #[test]
     fn reading_commands_open_no_file_the_read_tools_refuse() {
         let (_d, home) = home_with_settings();
-        let profile = reading_profile(&home, true, None, &[], Some((&home, &[])));
+        let profile = plain_profile(&home, &home, None, None, &Named::default());
         let rg = if find_program("rg").is_some() {
             "rg --hidden -uu -n secret . ; rg -n words proj"
         } else {
@@ -2428,7 +2823,7 @@ grep -c plain proj/src/a.txt; stat -f %z proj/src/a.txt; date >/dev/null && echo
         // A workspace chosen in the settings area is readable, the rest of it
         // and its credential files are not.
         let ws = home.join(".config/myproj");
-        let profile = reading_profile(&home, true, Some(&ws), &[], Some((&ws, &[])));
+        let profile = plain_profile(&home, &ws, Some(&ws), None, &Named::default());
         let script = r#"cd "$1"
 cat .config/myproj/notes.txt .config/myproj/.env .config/stripe/config.toml .m2/settings.xml 2>&1
 "#;
@@ -2466,8 +2861,7 @@ cat .config/myproj/notes.txt .config/myproj/.env .config/stripe/config.toml .m2/
             std::fs::set_permissions(&script_program, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        let readable = [script_program.clone()];
-        let profile = reading_profile(&home, true, None, &[], Some((&ws, &readable)));
+        let profile = plain_profile(&home, &ws, None, Some(&script_program), &Named::default());
         let rg = if find_program("rg").is_some() {
             "rg -L outside . 2>&1; rg -n words 2>&1 | sed 's/^/RG:/'"
         } else {
@@ -2513,6 +2907,312 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
         }
     }
 
+    /// A home with settings files, a workspace `proj` in it, and links in the
+    /// workspace to those files, to the settings area and to a folder
+    /// elsewhere in home.
+    fn home_with_links_out() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (d, home) = home_with_settings();
+        let ws = home.join("proj");
+        for (f, body) in [
+            ("Documents/out/private.txt", "outside private\n"),
+            ("Documents/out/dir/b.txt", "outside b\n"),
+            ("dotfiles/zshrc", "export FROM_DOTFILES=1\n"),
+            ("proj/.env.example", "KEY=example-value\n"),
+        ] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        std::fs::remove_file(home.join(".zshrc")).unwrap();
+        let link =
+            |target: PathBuf, at: &str| std::os::unix::fs::symlink(target, ws.join(at)).unwrap();
+        link(home.join(".m2/settings.xml"), "conf.xml");
+        link(home.join(".m2"), "m2");
+        link(home.join(".config/myproj"), "cfg");
+        link(home.join("Documents/out/private.txt"), "notes.txt");
+        link(home.join("Documents/out/dir"), "vendor");
+        std::os::unix::fs::symlink(home.join("dotfiles/zshrc"), home.join(".zshrc")).unwrap();
+        (d, home, ws)
+    }
+
+    /// The output of the plain reading `line` run in `ws` under its reading
+    /// rules, `asked` or not, in the throwaway `home`.
+    fn read_as(home: &Path, ws: &Path, line: &str, asked: bool) -> Option<String> {
+        let words = super::super::git::plain_words(line).unwrap();
+        assert!(is_reading_program(&words[0].text), "{line}");
+        let named = if asked {
+            named_paths(&words[1..], ws)
+        } else {
+            Named::default()
+        };
+        let program = program_file(&words[0].text, ws);
+        let reads = plain_reader_rules(home, Some(ws), Some(ws), program.as_deref(), None, &named);
+        let profile = compose_profile(&reads, &cage_for_tests(home));
+        run_caged(&profile, &format!("cd \"$1\"\n{line} 2>&1"), ws)
+    }
+
+    #[test]
+    fn reading_commands_never_read_through_a_workspace_link_asked_or_not() {
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let (_d, home, ws) = home_with_links_out();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let mut lines = vec![
+            "grep -S -rn secret .",
+            "grep -R -n outside .",
+            "grep -S -rn -e outside -e / .",
+            "grep -S -rn -e outside -e .. .",
+            "find -L . -name '*.xml'",
+            "find -L . -name '*.txt'",
+            "ls vendor -d",
+            "ls -L cfg",
+            "base64 -iconf.xml",
+            "base64 -inotes.txt",
+            "cat conf.xml",
+            "head -c 100 m2/settings.xml",
+            "cat cfg/notes.txt",
+            "cat vendor/b.txt",
+        ];
+        if find_program("rg").is_some() {
+            lines.extend(["rg -L secret .", "rg -L outside .", "rg -L -g/ outside ."]);
+        }
+        for asked in [false, true] {
+            for line in &lines {
+                let Some(out) = read_as(&home, &ws, line, asked) else {
+                    return;
+                };
+                for leak in [
+                    "m2-secret",
+                    "settings project notes",
+                    "outside private",
+                    "outside b",
+                    "./m2/settings.xml",
+                    "./vendor/b.txt",
+                    "vendor:\nb.txt",
+                    "bTItc2VjcmV0",
+                    "b3V0c2lkZSBwcml2YXRl",
+                ] {
+                    assert!(!out.contains(leak), "{line} (asked: {asked}): {out}");
+                }
+            }
+        }
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn approved_reading_commands_read_the_paths_they_name() {
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let (_d, home, ws) = home_with_links_out();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        // A tool installed in a hidden home folder (here a script, which the
+        // shell reads to run it).
+        let tool = home.join(".cargo/bin/cat");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::write(&tool, "#!/bin/sh\nexec /bin/cat \"$@\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let at = |p: &str| home.join(p).to_string_lossy().into_owned();
+        let named: Vec<(String, &str)> = vec![
+            ("cat .env".into(), "env-secret"),
+            ("cat .env.example".into(), "example-value"),
+            (format!("cat {}", at(".m2/settings.xml")), "m2-secret"),
+            (format!("cat {}", at(".zshrc")), "FROM_DOTFILES"),
+            ("cat /etc/hosts".into(), "localhost"),
+            (
+                format!("grep -rn outside {}", at("Documents/out")),
+                "outside b",
+            ),
+            (format!("ls {}", at(".config/myproj")), "notes.txt"),
+            (
+                format!("base64 -i{}", at("Documents/out/private.txt")),
+                "b3V0c2lkZSBwcml2YXRl",
+            ),
+        ];
+        for (line, want) in &named {
+            let Some(out) = read_as(&home, &ws, line, true) else {
+                return;
+            };
+            assert!(out.contains(want), "{line}: {out}");
+            // Without the user's approval the same line reads none of it,
+            // apart from the workspace's own files.
+            if !line.starts_with("cat .env") {
+                let out = read_as(&home, &ws, line, false).unwrap();
+                assert!(!out.contains(want), "{line} unasked: {out}");
+                assert!(
+                    out.contains("Operation not permitted"),
+                    "{line} unasked: {out}"
+                );
+            }
+        }
+        // A folder the line names keeps the read tools' rules inside it.
+        let out = read_as(&home, &ws, &format!("grep -rn secret {}", at(".m2")), true).unwrap();
+        assert!(!out.contains("m2-secret"), "{out}");
+        // Ordinary reads work either way, also with a tool from a hidden
+        // home folder and with developer tools behind `xcrun`.
+        for asked in [false, true] {
+            for (line, want) in [
+                ("cat src/a.txt".to_string(), "plain words"),
+                (format!("{} src/b.txt", tool.display()), "plain other"),
+                ("grep -rn plain src".to_string(), "src/a.txt:1:plain words"),
+                ("ls -la".to_string(), "notes.txt ->"),
+            ] {
+                let out = read_as(&home, &ws, &line, asked).unwrap();
+                assert!(out.contains(want), "{line} (asked: {asked}): {out}");
+            }
+            let strings_works = std::process::Command::new("/usr/bin/strings")
+                .arg(ws.join("src/a.txt"))
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if strings_works {
+                let out = read_as(&home, &ws, "strings src/a.txt", asked).unwrap();
+                assert!(
+                    out.contains("plain words"),
+                    "strings (asked: {asked}): {out}"
+                );
+            }
+        }
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn named_paths_leave_out_workspace_links_and_folders_holding_the_workspace() {
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let (_d, home, ws) = home_with_links_out();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let named = |line: &str| {
+            let words = super::super::git::plain_words(line).unwrap();
+            named_paths(&words[1..], &ws)
+        };
+        let out = home.join("Documents/out");
+        let n = named(&format!(
+            "grep -fnotes.txt -e / -i{} conf.xml --file={} .. {} src/a.txt",
+            out.join("private.txt").display(),
+            out.join("dir/b.txt").display(),
+            out.display()
+        ));
+        for p in [
+            out.join("private.txt"),
+            out.join("dir/b.txt"),
+            out.clone(),
+            ws.join("src/a.txt"),
+            home.clone(),
+            PathBuf::from("/"),
+        ] {
+            assert!(n.exact.contains(&p), "{}: {n:?}", p.display());
+        }
+        // Only the folder outside that does not hold the workspace is read
+        // with what is in it; nothing reached through a workspace link is
+        // named at all.
+        assert_eq!(n.folders, vec![out.clone()], "{n:?}");
+        for p in [home.join(".m2/settings.xml"), out.join("private.txt")] {
+            let through = named("cat conf.xml notes.txt");
+            assert!(!through.exact.contains(&p), "{}: {through:?}", p.display());
+        }
+        assert_eq!(named("cat vendor/b.txt m2"), Named::default());
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn searches_keep_the_users_global_git_ignore_file() {
+        let Some(rg) = find_program("rg") else {
+            return;
+        };
+        let (_d, home) = dummy_home();
+        let ws = home.join("proj");
+        for (f, body) in [
+            (
+                ".gitconfig",
+                "[core]\n\texcludesFile = ~/.gitignore_global\n",
+            ),
+            (".gitignore_global", "*.log\n"),
+            ("proj/a.txt", "words\n"),
+            ("proj/b.log", "words\n"),
+        ] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let own = std::fs::canonicalize(own.path()).unwrap();
+        let profile = compose_profile(
+            &plain_reader_rules(
+                &home,
+                Some(&ws),
+                None,
+                Some(&rg),
+                Some(&own),
+                &Named::default(),
+            ),
+            &cage_for_tests(&home),
+        );
+        let search = |vars: &[(&str, PathBuf)]| {
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(&profile)
+                .args([rg.to_string_lossy().as_ref(), "-n", "words"])
+                .current_dir(&ws)
+                .env("HOME", &home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("RIPGREP_CONFIG_PATH")
+                .envs(vars.iter().map(|(k, v)| (*k, v)))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let (_made, vars) =
+            search_setting_copies(&home, &home.join(".config"), None, &own).unwrap();
+        let out = search(&vars);
+        assert!(out.contains("a.txt:1:words"), "{out}");
+        assert!(!out.contains("b.log"), "{out}");
+        // Without the copy the rules hide the user's ignore file from rg.
+        assert!(search(&[]).contains("b.log"));
+        // The copy is all the command sees: the git config file is not in it.
+        let copied: Vec<String> = std::fs::read_dir(&vars[0].1)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(copied, vec!["git".to_string()]);
+        let dir = vars[0].1.clone();
+        drop(_made);
+        assert!(!dir.exists());
+        // A file the read tools refuse is not copied.
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\texcludesfile = ~/.aws/credentials\n",
+        )
+        .unwrap();
+        assert!(search_setting_copies(&home, &home.join(".config"), None, &own).is_none());
+    }
+
+    #[test]
+    fn the_global_ignore_file_is_found_as_rg_finds_it() {
+        let home = Path::new("/h");
+        let d = || PathBuf::from("/h/.config/git/ignore");
+        let found = |configs: &[&str]| {
+            let c: Vec<Vec<u8>> = configs.iter().map(|c| c.as_bytes().to_vec()).collect();
+            rg_global_ignore(home, &c, d())
+        };
+        assert_eq!(found(&[]), d());
+        assert_eq!(
+            found(&["[core]\n  excludesFile = ~/.gi\n"]),
+            PathBuf::from("/h/.gi")
+        );
+        assert_eq!(
+            found(&[
+                "[core]\n\tEXCLUDESFILE = \"/x/ignore\"\n",
+                "excludesfile = /y"
+            ]),
+            PathBuf::from("/x/ignore")
+        );
+        assert_eq!(
+            found(&["[user]\n\tname = x\n", "excludesfile=/y"]),
+            PathBuf::from("/y")
+        );
+    }
+
     #[test]
     fn reading_git_commands_read_git_config_but_no_refused_file() {
         let (_d, home) = home_with_settings();
@@ -2535,7 +3235,7 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
         git(&["-c", "user.email=t@t", "commit", "-qm", "first words"]);
         std::fs::write(proj.join(".env"), "env-secret-2").unwrap();
         std::fs::write(proj.join("src/a.txt"), "plain words\nmore\n").unwrap();
-        let profile = reading_profile(&home, false, None, &[home.join(".gitconfig")], None);
+        let profile = git_profile(&home, &[home.join(".gitconfig")]);
         let script = r#"cd "$1/proj"
 export HOME="$1" GIT_CONFIG_NOSYSTEM=1 GIT_PAGER=cat
 git log --oneline 2>&1; git status --short 2>&1; git config user.name 2>&1

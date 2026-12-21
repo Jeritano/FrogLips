@@ -284,6 +284,82 @@ pub(super) fn link_out(p: &Path) -> Option<LinkOut> {
     })
 }
 
+/// Where an existing `p` really is, its links followed as the kernel follows
+/// them, or None when it does not exist or a link inside the workspace is on
+/// the way: such a name does not show the place it reaches. Links elsewhere
+/// (`/tmp`, a dotfile linked from a dotfiles folder) are the user's own and
+/// are followed.
+pub(super) fn real_place_without_workspace_link(p: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+    enum Part {
+        Root,
+        Up,
+        Name(OsString),
+    }
+    fn parts(p: &Path) -> impl DoubleEndedIterator<Item = Part> + '_ {
+        p.components().filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Part::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Part::Up),
+            Component::Normal(n) => Some(Part::Name(n.to_os_string())),
+        })
+    }
+    let norm = crate::security_manifest::without_data_volume_prefix;
+    let roots: Vec<PathBuf> = boundary_root()
+        .map(|r| {
+            let real = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+            vec![norm(&r), norm(&real)]
+        })
+        .unwrap_or_default();
+    // Inside the workspace any link counts; the fold errs toward inside. The
+    // settings area of a home-wide workspace is not the file tools' to write.
+    let inside = |at: &Path| {
+        let at = norm(at);
+        roots.iter().any(|r| {
+            crate::security_manifest::path_under(&at, r) && !excluded_from_home_wide_root(r, &at)
+        })
+    };
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    let mut todo: VecDeque<Part> = parts(&abs).collect();
+    let mut real = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        let name = match part {
+            Part::Root => {
+                real = PathBuf::from("/");
+                continue;
+            }
+            Part::Up => {
+                real.pop();
+                continue;
+            }
+            Part::Name(n) => n,
+        };
+        let next = real.join(&name);
+        let md = std::fs::symlink_metadata(&next).ok()?;
+        if !md.file_type().is_symlink() {
+            real = next;
+            continue;
+        }
+        hops += 1;
+        if inside(&next) || hops > 40 {
+            return None;
+        }
+        // A relative target goes on from the folder the link is in.
+        let target = std::fs::read_link(&next).ok()?;
+        for part in parts(&target).rev() {
+            todo.push_front(part);
+        }
+    }
+    Some(real)
+}
+
 /// The checks a file put back by an undo gets before it is written or
 /// removed: the gates of any change the file tools make at `path`.
 pub(crate) fn check_restore(path: &Path, removes: bool) -> Result<(), String> {
