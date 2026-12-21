@@ -34,6 +34,7 @@ import {
 import {
   coveredByAdvanceApproval,
   isRepoLocalPolicy,
+  mayChangeProjectFiles,
   policyDecisionFor,
   rememberableCommand,
 } from "./approvals";
@@ -77,6 +78,11 @@ import { api, type CheckpointTurn } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { WireMessages } from "./wire-messages";
+import {
+  changedSinceApproved,
+  noteCommandApproved,
+  noteUnaskedChange,
+} from "./project-changes";
 import { withRunLease } from "../run-lease";
 import { answerLooksSensitive } from "./ask-user";
 
@@ -1223,6 +1229,12 @@ async function runLeasedAgentLoop(
   // Commands the user approved for the session while this run was going; the
   // caller's list only reaches the next run.
   const rememberedThisRun = new Set<string>();
+  // Once files in the project change with nobody approving that change (in
+  // any run, subagent or Flow card), commands that run project code ask again
+  // until the user approves them (project-changes.ts).
+  const changedUnaskedFor = (name: string, a: Record<string, unknown>) =>
+    name === "run_shell" &&
+    changedSinceApproved(workspaceRoot, String(a.command ?? ""));
 
   // Per-run turn budget: the setting (opts.maxIterations) overrides the
   // default, clamped so a bad value can't spin forever or stall instantly.
@@ -1249,15 +1261,19 @@ async function runLeasedAgentLoop(
       if (drainSteeringMessages) {
         const steer = drainSteeringMessages();
         if (steer.length > 0) {
-          for (const text of steer) {
+          for (const item of steer) {
+            const text = typeof item === "string" ? item : item?.text;
+            const provenance =
+              typeof item === "string" ? undefined : item?.provenance;
             if (typeof text === "string" && text.trim()) {
               msgs.push({
                 _tmpKey: makeTmpKey(),
                 conversation_id: opts.conversationId,
                 role: "user",
                 content: text,
+                ...(provenance ? { provenance } : {}),
               });
-              noteUserText(egressState, text);
+              noteUserText(egressState, text, false, provenance);
             }
           }
           onUpdate([...msgs]);
@@ -1774,6 +1790,7 @@ async function runLeasedAgentLoop(
         // Track which approval branch authorised this call — used in the
         // audit row so we can later distinguish auto/session/user approvals.
         let auditApproval: AuditApproval = "auto";
+        let personApproved = false;
 
         // Refuse this call and move on to the next one.
         const refuse = (kind: string, message: string, auditKind = kind) =>
@@ -1807,6 +1824,7 @@ async function runLeasedAgentLoop(
             args,
             risk,
             workspaceRoot,
+            changedUnaskedFor(fnName, args),
           );
           if (policyVerdict === "denied") {
             refuse(
@@ -1829,6 +1847,7 @@ async function runLeasedAgentLoop(
                   ...rememberedThisRun,
                 ],
                 trustRun,
+                filesChangedUnasked: changedUnaskedFor(fnName, args),
               },
               workspaceRoot,
             )
@@ -1887,6 +1906,7 @@ async function runLeasedAgentLoop(
             }
           }
           auditApproval = "user_allowed";
+          personApproved = decision.reason === "user_allow";
           // Run-scoped; never persisted.
           if (decision.trustRun && risk === "normal") trustRun = true;
           const routine = decision.remember
@@ -1896,6 +1916,18 @@ async function runLeasedAgentLoop(
             rememberedThisRun.add(routine);
             onApproveShellPrefix?.(routine);
           }
+          if (fnName === "run_shell" && decision.reason === "user_allow") {
+            noteCommandApproved(workspaceRoot, String(args.command ?? ""));
+          }
+        }
+        // A change counts as asked only when a person approved it; an approval
+        // callback (an unattended Flow card) does not.
+        if (
+          !dryRun &&
+          !personApproved &&
+          mayChangeProjectFiles(fnName, args, workspaceRoot, isMcp)
+        ) {
+          noteUnaskedChange(workspaceRoot);
         }
 
         // Re-check abort AFTER the (possibly long) confirmation wait. If the user

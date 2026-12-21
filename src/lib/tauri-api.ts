@@ -1,5 +1,9 @@
 import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { registerRemoteOllamaModels } from "./model-locality";
+import {
+  UNKNOWN_PROVENANCE,
+  parseProvenance,
+} from "./agent-loop/outside-text";
 
 /** Message for a command this window is not allowed to call. */
 export const MAIN_WINDOW_ONLY =
@@ -256,6 +260,7 @@ import type {
   McpTokenStatus,
   Memory,
   Message,
+  MessageProvenance,
   MessageSearchHit,
   MultiEditResult,
   ApplyPatchResult,
@@ -594,27 +599,31 @@ export const api = {
   searchMessages: (query: string) =>
     invoke<MessageSearchHit[]>("search_messages", { query }),
   listMessages: async (conversationId: number) => {
-    // Backend returns `images` as a JSON-encoded string (the literal SQLite
-    // column). Parse here so callers see the typed `ChatImage[]` shape
+    // Backend returns `images` and `provenance` as JSON-encoded strings (the
+    // literal SQLite columns). Parse here so callers see the typed shapes
     // declared on `Message`. Bad JSON → drop the field rather than throw,
     // mirroring the way we treat other recoverable persistence quirks.
-    type RawMsg = Omit<Message, "images"> & { images?: string | null };
+    type RawMsg = Omit<Message, "images" | "provenance"> & {
+      images?: string | null;
+      provenance?: string | null;
+    };
     const raw = await invoke<RawMsg[]>("list_messages", { conversationId });
     return raw.map((m) => {
-      if (typeof m.images !== "string" || m.images.length === 0) {
-        const { images: _drop, ...rest } = m;
-        return rest as Message;
-      }
-      try {
-        const parsed = JSON.parse(m.images) as ChatImage[];
-        if (Array.isArray(parsed)) {
-          return { ...m, images: parsed } as Message;
+      const { images: rawImages, provenance: rawRecord, ...rest } = m;
+      const out: Message = { ...rest };
+      if (typeof rawImages === "string" && rawImages.length > 0) {
+        try {
+          const parsed = JSON.parse(rawImages) as ChatImage[];
+          if (Array.isArray(parsed)) out.images = parsed;
+        } catch {
+          /* drop */
         }
-      } catch {
-        /* fall through */
       }
-      const { images: _drop, ...rest } = m;
-      return rest as Message;
+      if (typeof rawRecord === "string" && rawRecord.length > 0) {
+        // A record that cannot be read names no sites.
+        out.provenance = parseProvenance(rawRecord) ?? UNKNOWN_PROVENANCE;
+      }
+      return out;
     });
   },
   addMessage: (
@@ -623,6 +632,7 @@ export const api = {
     content: string,
     model?: string | null,
     images?: ChatImage[] | null,
+    provenance?: MessageProvenance | null,
   ) =>
     invoke<number>("add_message", {
       conversationId,
@@ -632,6 +642,7 @@ export const api = {
       // Persist as a JSON string in the messages.images TEXT column. Skipping
       // when there are no attachments keeps the column NULL for the common case.
       imagesJson: images && images.length > 0 ? JSON.stringify(images) : null,
+      provenanceJson: provenance ? JSON.stringify(provenance) : null,
     }),
   /** Durable per-iteration agent checkpoint (item 4A). Writes the run's turns
    *  atomically; idempotent on (runId, turnIndex). Checkpoint rows are invisible

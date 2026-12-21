@@ -188,6 +188,18 @@ export interface Message {
   tool_name?: string;
   /** Image attachments (vision-capable models only). Persisted as JSON. */
   images?: ChatImage[];
+  /** User messages: what in the text the user did not type. Persisted as JSON. */
+  provenance?: MessageProvenance;
+}
+
+/** What a user message held that the user did not type, recorded at send. */
+export interface MessageProvenance {
+  /** The message holds text pasted or dropped into a chat box. */
+  pasted?: boolean;
+  /** Sites that appeared in pasted or attached text; they are not named by the user. */
+  outsideHosts?: string[];
+  /** No site in the message counts as named (too many to list, or unknown). */
+  allOutside?: boolean;
 }
 
 export interface DirEntry {

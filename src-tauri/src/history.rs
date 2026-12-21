@@ -1229,6 +1229,17 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    // v34 — messages.provenance: JSON record of what a user message held that
+    // the user did not type (pasted or attached text), written at send time.
+    Migration {
+        version: 34,
+        apply: |conn| {
+            if !column_exists(conn, "messages", "provenance")? {
+                conn.execute("ALTER TABLE messages ADD COLUMN provenance TEXT", [])?;
+            }
+            Ok(())
+        },
+    },
 ];
 
 /// Add the additive `conv_id INTEGER` sibling column to `table`, preferring an
@@ -1904,6 +1915,9 @@ pub struct Message {
     /// Frontend `JSON.parse`s this back into the `images` field on `Message`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<String>,
+    /// JSON record of pasted or attached text in a user message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 pub fn create_conversation(title: &str, model: Option<&str>) -> Result<i64> {
@@ -2304,6 +2318,7 @@ fn title_is_placeholder(title: &str) -> bool {
 // writer on the send path and add_message started losing replies. IMMEDIATE
 // takes the write lock at BEGIN, where busy_timeout (5000ms) queues us
 // properly behind the other writer.
+#[cfg(test)]
 pub fn add_message(
     conv_id: i64,
     role: &str,
@@ -2313,7 +2328,29 @@ pub fn add_message(
 ) -> Result<i64> {
     // WS3: route through the single-writer gate. The auto-title read+update runs
     // on the same serialized IMMEDIATE transaction.
-    with_write(|tx| add_message_in(tx, conv_id, role, content, model, images_json))
+    add_message_with_provenance(conv_id, role, content, model, images_json, None)
+}
+
+/// `add_message` plus the record of pasted or attached text, stored in the
+/// same row so a later resend of the message is judged the same way.
+pub fn add_message_with_provenance(
+    conv_id: i64,
+    role: &str,
+    content: &str,
+    model: Option<&str>,
+    images_json: Option<&str>,
+    provenance_json: Option<&str>,
+) -> Result<i64> {
+    with_write(|tx| {
+        let id = add_message_in(tx, conv_id, role, content, model, images_json)?;
+        if provenance_json.is_some() {
+            tx.execute(
+                "UPDATE messages SET provenance = ?1 WHERE id = ?2",
+                params![provenance_json, id],
+            )?;
+        }
+        Ok(id)
+    })
 }
 
 /// Connection-scoped `add_message` body. Pulled out so the `#[cfg(test)]`
@@ -2710,8 +2747,8 @@ pub fn list_messages(conv_id: i64) -> Result<Vec<Message>> {
     // run_id column, but setup_schema runs the v28 migration on every boot
     // before any read, so the column is always present here.)
     let mut stmt = conn.prepare(
-        "SELECT id, conversation_id, role, content, created_at, model, images FROM (
-            SELECT id, conversation_id, role, content, created_at, model, images
+        "SELECT id, conversation_id, role, content, created_at, model, images, provenance FROM (
+            SELECT id, conversation_id, role, content, created_at, model, images, provenance
             FROM messages WHERE conversation_id = ?1 AND run_id IS NULL
             ORDER BY id DESC LIMIT ?2
          ) ORDER BY id ASC",
@@ -2726,6 +2763,7 @@ pub fn list_messages(conv_id: i64) -> Result<Vec<Message>> {
                 created_at: Some(r.get(4)?),
                 model: r.get(5)?,
                 images: r.get(6)?,
+                provenance: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2832,8 +2870,8 @@ fn fork_conversation_tx(
     // v28 DBs lack run_id, but setup_schema runs the v28 rung before any read,
     // so the column is always present here.)
     tx.execute(
-        "INSERT INTO messages (conversation_id, role, content, created_at, model, images)
-         SELECT ?1, role, content, created_at, model, images
+        "INSERT INTO messages (conversation_id, role, content, created_at, model, images, provenance)
+         SELECT ?1, role, content, created_at, model, images, provenance
          FROM messages
          WHERE conversation_id = ?2 AND id <= ?3 AND run_id IS NULL
          ORDER BY id ASC",
@@ -3093,7 +3131,9 @@ mod tests {
                 images TEXT,
                 -- v28 checkpoint columns: the fork copy now filters on `run_id
                 -- IS NULL`, so this minimal hand-rolled schema needs the column.
-                run_id TEXT
+                run_id TEXT,
+                -- v34: the fork copy carries each message's provenance record.
+                provenance TEXT
             );",
         )
         .unwrap();
@@ -3259,6 +3299,28 @@ mod tests {
             "parent rows must be identical after fork mutation"
         );
         assert_eq!(message_count(&conn, src), 4, "parent count untouched");
+    }
+
+    /// A user message's record of pasted or attached text is stored with it,
+    /// read back by `list_messages`, and carried into a fork; a message saved
+    /// without one reads back with none.
+    #[test]
+    fn provenance_is_stored_listed_and_forked() {
+        let conv =
+            create_conversation(&format!("__test_prov_{}", std::process::id()), None).unwrap();
+        let record = r#"{"pasted":true,"outsideHosts":["collect.example"]}"#;
+        let with =
+            add_message_with_provenance(conv, "user", "look at this", None, None, Some(record))
+                .unwrap();
+        let plain = add_message(conv, "assistant", "ok", None, None).unwrap();
+        let listed = list_messages(conv).unwrap();
+        let by_id = |id: i64| listed.iter().find(|m| m.id == Some(id)).unwrap();
+        assert_eq!(by_id(with).provenance.as_deref(), Some(record));
+        assert_eq!(by_id(plain).provenance, None);
+        let fork_id = fork_conversation(conv, plain).unwrap();
+        let forked = list_messages(fork_id).unwrap();
+        assert_eq!(forked[0].provenance.as_deref(), Some(record));
+        assert_eq!(forked[1].provenance, None);
     }
 
     /// REGRESSION: forking a conversation that has v28 agent checkpoint shadow
@@ -3595,6 +3657,8 @@ mod tests {
             "created_at",
             "model",
             "images",
+            // v34 — record of pasted or attached text.
+            "provenance",
             // v28 — agent checkpoint columns.
             "tool_call_id",
             "tool_name",

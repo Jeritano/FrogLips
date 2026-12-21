@@ -1,4 +1,11 @@
-import { chatComposerProps } from "../lib/agent-loop/pasted-text";
+import {
+  chatComposerProps,
+  recordAttachment,
+} from "../lib/agent-loop/pasted-text";
+import {
+  fenceAttachment,
+  skippedAttachment,
+} from "../lib/agent-loop/outside-text";
 import {
   lazy,
   memo,
@@ -438,19 +445,22 @@ function ChatInputImpl({
     let usedBytes = enc.encode(text).length;
     let added = "";
     for (const f of otherFiles) {
-      const headerEst = f.name.length + 64;
+      const headerEst = f.name.length + 96;
       if (usedBytes + f.size + headerEst > MAX_TOTAL_BYTES) {
-        added += `\n\n--- file: ${f.name} (skipped, would exceed 1 MB combined limit) ---\n`;
+        added += skippedAttachment(f.name);
         continue;
       }
       try {
         const content = await f.text();
-        const chunk = `\n\n--- file: ${f.name} ---\n${content}\n--- end file ---\n`;
+        // Each file gets its own random block id, so text inside it cannot
+        // end the block; its sites are recorded as not named by the user.
+        const chunk = fenceAttachment(f.name, content);
         const chunkBytes = enc.encode(chunk).length;
         if (usedBytes + chunkBytes > MAX_TOTAL_BYTES) {
-          added += `\n\n--- file: ${f.name} (skipped, would exceed 1 MB combined limit) ---\n`;
+          added += skippedAttachment(f.name);
           continue;
         }
+        recordAttachment(content);
         added += chunk;
         usedBytes += chunkBytes;
       } catch {

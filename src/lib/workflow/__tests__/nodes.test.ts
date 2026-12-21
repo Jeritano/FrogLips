@@ -629,6 +629,38 @@ describe("Critic node — the verify command is gated like run_shell", () => {
     expect(shellCalls.map((c) => c.command)).toEqual(["npm test"]);
   });
 
+  it("a policy entry does not cover it after an unasked change in the project", async () => {
+    const { clearProjectChanges, noteUnaskedChange } = await import(
+      "../../agent-loop/project-changes"
+    );
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    const policy = {
+      allowed_shell_prefixes: ["npm test"],
+    } as AgentRunOptions["projectPolicy"];
+    const asked: string[] = [];
+    const base = {
+      ...baseOpts(),
+      workspaceRoot: "/tmp/verify-proj",
+      projectPolicy: policy,
+      requestConfirmation: async (tool: string) => {
+        asked.push(tool);
+        return { approve: false, reason: "user_deny" as const };
+      },
+    };
+    try {
+      await runWorkflowNode(ctx(critic, base));
+      expect(asked).toEqual([]);
+      expect(shellCalls).toHaveLength(1);
+      noteUnaskedChange("/tmp/verify-proj");
+      await expect(runWorkflowNode(ctx(critic, base))).rejects.toThrow(/not approved/);
+      expect(asked).toEqual(["run_shell"]);
+      expect(shellCalls).toHaveLength(1);
+    } finally {
+      clearProjectChanges();
+    }
+  });
+
   it("runs and is audited once approved", async () => {
     const { api } = await import("../../tauri-api");
     const audit = vi.spyOn(api, "agentAuditRecord");

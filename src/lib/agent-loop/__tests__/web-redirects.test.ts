@@ -49,7 +49,7 @@ const guard = () =>
 describe("redirects to another host", () => {
   it("are not followed once the run holds content, and the model is told", async () => {
     const g = guard();
-    g.noteResult("read_file");
+    g.noteResult("web_search");
     g.state.namedHosts.add("short.test");
     const out = JSON.parse(
       await executeTool("web_fetch", { url: "https://short.test/x" }, { egress: g }),
@@ -66,7 +66,7 @@ describe("redirects to another host", () => {
 
   it("http_request asks the native side to stay on the host too", async () => {
     const g = guard();
-    g.noteResult("read_file");
+    g.noteResult("web_search");
     g.state.namedHosts.add("api.example.com");
     const out = JSON.parse(
       await executeTool(
@@ -85,7 +85,7 @@ describe("redirects to another host", () => {
 describe("browser visits", () => {
   it("are held to their site once the run holds content, and the model is told", async () => {
     const g = guard();
-    g.noteResult("read_file");
+    g.noteResult("web_search");
     g.state.namedHosts.add("short.test");
     const out = JSON.parse(
       await executeTool("browser_navigate", { url: "https://short.test/x" }, { egress: g }),

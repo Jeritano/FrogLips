@@ -165,6 +165,7 @@ export function policyDecisionFor(
   args: Record<string, unknown>,
   risk: Risk = "normal",
   workspaceRoot: string | null = null,
+  filesChangedUnasked = false,
 ): PolicyVerdict {
   if (!policy) return "needs-confirm";
   const { writes, complete } = toolTargets(fnName, args);
@@ -185,11 +186,11 @@ export function policyDecisionFor(
     return "needs-confirm";
   }
   if (fnName === SHELL_TOOL) {
-    return approvedByList(
-      String(args.command ?? ""),
-      policy.allowed_shell_prefixes,
-      workspaceRoot,
-    )
+    const command = String(args.command ?? "");
+    if (mayRunRewrittenCode(command, workspaceRoot, filesChangedUnasked)) {
+      return "needs-confirm";
+    }
+    return approvedByList(command, policy.allowed_shell_prefixes, workspaceRoot)
       ? "auto"
       : "needs-confirm";
   }
@@ -218,6 +219,41 @@ export interface AdvanceApprovals {
   approvedShellPrefixes?: readonly string[];
   /** "Allow remaining actions for this task", this run only. */
   trustRun?: boolean;
+  /** This run has already changed files with nobody approving that change. */
+  filesChangedUnasked?: boolean;
+}
+
+/**
+ * True when a run that changed files with no prompt may not run this command
+ * without asking: it runs project code (tests, builds, scripts), which the run
+ * may just have rewritten. Approvals given ahead of time, remembered commands
+ * and policy entries were given for the project as it was.
+ */
+export function mayRunRewrittenCode(
+  command: string,
+  workspaceRoot: string | null,
+  filesChangedUnasked: boolean | undefined,
+): boolean {
+  if (!filesChangedUnasked) return false;
+  return routineCommand(command, workspaceRoot)?.runsProjectCode !== false;
+}
+
+/**
+ * True when this call may change files in the project with content nobody
+ * reviewed: file tools, code, MCP tools and non-routine commands. A routine
+ * command runs the project's code as it already is.
+ */
+export function mayChangeProjectFiles(
+  fnName: string,
+  args: Record<string, unknown>,
+  workspaceRoot: string | null,
+  isMcp: boolean,
+): boolean {
+  if (isMcp || isFileTool(fnName)) return true;
+  if (fnName === SHELL_TOOL) {
+    return routineCommand(String(args.command ?? ""), workspaceRoot) == null;
+  }
+  return RUNS_ARBITRARY_CODE.has(fnName);
 }
 
 /**
@@ -238,6 +274,9 @@ export function coveredByAdvanceApproval(
     if (!routine) return false;
     // A routine command run in another folder reads, or builds, another project.
     if (args.cwd != null && !cwdStaysInProject(String(args.cwd), workspaceRoot)) {
+      return false;
+    }
+    if (mayRunRewrittenCode(command, workspaceRoot, given.filesChangedUnasked)) {
       return false;
     }
     return (

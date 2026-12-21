@@ -19,6 +19,8 @@
 
 import type { Message } from "../../types";
 import { stripRoleFraming } from "./untrusted-fence";
+import { splitUserText } from "./outside-text";
+import { userMessageHoldsPaste } from "./pasted-text";
 
 /** Conservative default context window when the model is unknown. */
 export const DEFAULT_CONTEXT_TOKENS = 8192;
@@ -183,9 +185,6 @@ function truncateToolBody(body: string, headBytes: number): string {
  * It is a heuristic textual digest only — flagged as such so a reader (human
  * or model) knows it is lossy and not an actual assistant statement.
  */
-/** Where a user message stops being the user's own words: fenced data or a
- *  dropped file. */
-const NOT_USER_WRITTEN = /<\s*untrusted-data\b|^--- file: /im;
 
 /**
  * One line of the digest. The digest is a system message, so it holds only
@@ -207,8 +206,12 @@ function digestLine(m: Message): string | null {
       : null;
   }
   if (m.role !== "user") return null;
-  const cut = raw.search(NOT_USER_WRITTEN);
-  const own = stripRoleFraming(cut >= 0 ? raw.slice(0, cut) : raw)
+  // Pasted text is outside content: only its size goes into the digest.
+  if (userMessageHoldsPaste(raw, m.provenance)) {
+    return `User: (message with pasted text, ${raw.length} characters, content omitted)`;
+  }
+  // Files and fenced data are not the user's own words either.
+  const own = stripRoleFraming(splitUserText(raw).typed)
     .replace(/\s+/g, " ")
     .trim();
   const snippet = own.length > 200 ? own.slice(0, 200) + "…" : own;

@@ -13,6 +13,10 @@ import {
   SHELL_TOOL,
 } from "../../agent-loop/dispatch";
 import { policyDecisionFor } from "../../agent-loop/runner";
+import {
+  changedSinceApproved,
+  noteCommandApproved,
+} from "../../agent-loop/project-changes";
 import { api } from "../../tauri-api";
 import { verifyCommandProblem } from "../command-text";
 import { errMsg } from "./shared";
@@ -63,12 +67,16 @@ async function refusal(
     args,
     risk,
     workspaceRoot,
+    changedSinceApproved(workspaceRoot, cmd),
   );
   if (verdict === "denied") {
     return { kind: "policy_denied", message: "denied by the project policy" };
   }
   if (verdict === "auto") return null;
   const decision = await base.requestConfirmation(SHELL_TOOL, args, risk);
+  if (decision.approve && decision.reason === "user_allow") {
+    noteCommandApproved(workspaceRoot, cmd);
+  }
   if (decision.approve) return null;
   return {
     kind: decision.reason ?? "user_deny",

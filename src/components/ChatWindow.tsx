@@ -1385,6 +1385,7 @@ export function ChatWindow({
               type="text"
               className="steering-input"
               data-testid="steering-input"
+              {...chatComposerProps}
               value={steerText}
               onChange={(e) => setSteerText(e.target.value)}
               onKeyDown={(e) => {

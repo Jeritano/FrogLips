@@ -66,6 +66,28 @@ pub(crate) fn check_message(role: &str, content: &str, images: Option<&str>) -> 
     Ok(())
 }
 
+/// Cap on a user message's record of pasted or attached text.
+pub const MAX_MESSAGE_PROVENANCE_BYTES: usize = 64 * 1024;
+
+/// A record of pasted or attached text: a JSON object, on user messages only.
+pub(crate) fn check_provenance(role: &str, provenance: Option<&str>) -> Result<(), String> {
+    let Some(j) = provenance else {
+        return Ok(());
+    };
+    if role != "user" {
+        return Err("only user messages carry a provenance record".into());
+    }
+    if j.len() > MAX_MESSAGE_PROVENANCE_BYTES {
+        return Err(format!(
+            "provenance record exceeds {MAX_MESSAGE_PROVENANCE_BYTES} bytes"
+        ));
+    }
+    match serde_json::from_str::<serde_json::Value>(j) {
+        Ok(serde_json::Value::Object(_)) => Ok(()),
+        _ => Err("provenance record must be a JSON object".into()),
+    }
+}
+
 /// A memory as accepted by `add_memory`; returns the trimmed content.
 /// `has_conversation` says whether a conversation id accompanies it.
 pub(crate) fn check_memory(
@@ -187,4 +209,24 @@ pub fn validate_hf_repo(id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn provenance_record_rules() {
+        assert!(check_provenance("user", None).is_ok());
+        assert!(check_provenance("assistant", None).is_ok());
+        assert!(check_provenance("user", Some(r#"{"pasted":true}"#)).is_ok());
+        assert!(check_provenance("assistant", Some(r#"{"pasted":true}"#)).is_err());
+        assert!(check_provenance("user", Some("[1,2]")).is_err());
+        assert!(check_provenance("user", Some("not json")).is_err());
+        let big = format!(
+            r#"{{"outsideHosts":["{}"]}}"#,
+            "a".repeat(MAX_MESSAGE_PROVENANCE_BYTES)
+        );
+        assert!(check_provenance("user", Some(&big)).is_err());
+    }
 }
