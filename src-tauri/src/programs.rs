@@ -548,6 +548,10 @@ fn collect_code_folders(
         collect_code_folders(&base, home, out, depth + 1, true);
     }
     if let Some(interpreter) = script_interpreter(&real, home) {
+        // The file the script runs on, as found: a link there is code too.
+        if !out.contains(&interpreter) {
+            out.push(interpreter.clone());
+        }
         collect_code_folders(&interpreter, home, out, depth + 1, isolated);
     }
 }
@@ -1139,6 +1143,45 @@ mod tests {
         let js = root.join("lib/node_modules/@acme/tool/bin/tool.js");
         script(&js, Path::new("/usr/bin/true"));
         assert!(code_folders(&js, None).contains(&root.join("lib/node_modules/@acme/tool")));
+    }
+
+    /// Uses `dirs` as the system folders until dropped.
+    struct SystemDirs;
+    impl SystemDirs {
+        fn new(dirs: Vec<PathBuf>) -> Self {
+            SYSTEM_FOR_TESTS.with(|s| *s.borrow_mut() = Some(dirs));
+            SystemDirs
+        }
+    }
+    impl Drop for SystemDirs {
+        fn drop(&mut self) {
+            SYSTEM_FOR_TESTS.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn the_interpreter_a_script_names_is_part_of_its_code() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("home");
+        let tool = home.join(".local/bin/tool");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::write(&tool, "#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rows = rows_for(&home);
+        // Found in a folder the sandbox can write: the script is not trusted.
+        let loose = root.join("bin/node");
+        exe(&loose, 0o755);
+        {
+            let _system = SystemDirs::new(vec![root.join("bin")]);
+            assert!(code_folders(&tool, Some(&home)).contains(&loose));
+            assert!(!trusted_in(&tool, Some(&home), &rows));
+        }
+        // Found where it is protected: trusted.
+        let kept = home.join(".cargo/bin/node");
+        exe(&kept, 0o755);
+        let _system = SystemDirs::new(vec![home.join(".cargo/bin")]);
+        assert!(trusted_in(&tool, Some(&home), &rows));
     }
 
     #[test]
