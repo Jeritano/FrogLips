@@ -1637,24 +1637,27 @@ fn revision_ends(word: &str) -> Vec<&str> {
     parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-/// For a plain reading `git diff/show/log/blame` command line (`line`, with
-/// the flags of [`without_external_programs`] in place), the line to run so
-/// that it prints no file the read tools refuse: such files are left out of
-/// every diff by pathspec, and a command that would print one anyway (a file
-/// object by id or through every ref, `HEAD:.env`, `blame .env`, `-L…:.env`,
-/// a diff past its pathspecs, files or folders compared outside a
-/// repository, a link to such a file) is refused. Other lines are returned as
-/// they are.
+/// For a plain reading `git diff/show/log/blame` or `git status --verbose`
+/// command line (`line`, with the flags of [`without_external_programs`] in
+/// place), the line to run so that it prints no file the read tools refuse:
+/// such files are left out of every diff by pathspec, and a command that
+/// would print one anyway (a file object by id or through every ref,
+/// `HEAD:.env`, `blame .env`, `-L…:.env`, a diff past its pathspecs, files or
+/// folders compared outside a repository, a link to such a file, a verbose
+/// status of changes to such a file) is refused. When the user approved this
+/// exact line (`asked`), a file it names itself is not refused; a link to one
+/// still is. Other lines are returned as they are.
 pub(super) async fn guard_reading_output(
     line: String,
     cwd: &Path,
     overrides: &[(String, String)],
+    asked: bool,
 ) -> Result<String, String> {
     let Some(words) = plain_words(&line) else {
         return Ok(line);
     };
     let sub = match words.get(1).map(|w| w.text.as_str()) {
-        Some(s @ ("diff" | "show" | "log" | "blame")) if words[0].text == "git" => s,
+        Some(s @ ("diff" | "show" | "log" | "blame" | "status")) if words[0].text == "git" => s,
         _ => return Ok(line),
     };
     let args: Vec<&str> = words[2..].iter().map(|w| w.text.as_str()).collect();
@@ -1665,6 +1668,14 @@ pub(super) async fn guard_reading_output(
         .copied()
         .filter(|w| w.starts_with('-'))
         .collect();
+    // `status` prints changes only with `--verbose`, as a diff.
+    let verbose = |o: &&str| match o.strip_prefix("--") {
+        Some(long) => long.starts_with('v'),
+        None => o.contains('v'),
+    };
+    if sub == "status" && !options.iter().any(verbose) {
+        return Ok(line);
+    }
     let positional: Vec<&str> = before
         .iter()
         .copied()
@@ -1696,6 +1707,17 @@ pub(super) async fn guard_reading_output(
         .code
             == 0;
 
+    // `status --verbose` prints its diffs whatever pathspecs it is given.
+    if sub == "status" {
+        if changes_a_refused_file(cwd, work_tree.as_deref(), overrides).await? {
+            return Err(refuses_reading(
+                "it prints the changes of a file in full (git diff and git diff --cached leave \
+                 such files out)",
+            ));
+        }
+        return Ok(line);
+    }
+
     // Words that may name a file in the folder the command runs in.
     let named: Vec<&str> = args
         .iter()
@@ -1706,7 +1728,19 @@ pub(super) async fn guard_reading_output(
         })
         .filter(|w| !w.is_empty() && !w.starts_with('-'))
         .collect();
-    let named_files = || named.iter().any(|w| names_refused_file(cwd, w));
+    // A file the user saw named in the command they approved may be read;
+    // a link, whose name does not show where it leads, may not. Otherwise
+    // only files the read tools may read, which are in the workspace.
+    let refused_name = |w: &str| {
+        let p = cwd.join(w);
+        if asked {
+            !super::fs::read_tools_refuse(&p) && names_refused_file(cwd, w)
+        } else {
+            let real = std::fs::canonicalize(&p).unwrap_or(p);
+            names_refused_file(cwd, w) || !super::fs::within_workspace(&real)
+        }
+    };
+    let named_files = || named.iter().any(|w| refused_name(w));
     let no_index = sub == "diff" && (options.contains(&"--no-index") || !in_repo);
     if sub == "blame" || no_index {
         if named_files() {
@@ -1749,10 +1783,7 @@ pub(super) async fn guard_reading_output(
         }
     }
     if !line_files.is_empty() {
-        if line_files
-            .iter()
-            .any(|f| f.is_empty() || names_refused_file(cwd, f))
-        {
+        if line_files.iter().any(|f| f.is_empty() || refused_name(f)) {
             return Err(refuses_reading("it follows the lines of a file"));
         }
         return Ok(line);
@@ -1782,7 +1813,7 @@ pub(super) async fn guard_reading_output(
                 work_tree.clone()
             };
             let protected = base.is_none_or(|b| super::fs::read_tools_refuse(&b.join(path)));
-            if protected {
+            if protected && !asked {
                 return Err(refuses_reading("it shows a file"));
             }
         }
@@ -1799,6 +1830,37 @@ pub(super) async fn guard_reading_output(
         .map(|s| sh_quote(s))
         .collect();
     Ok(format!("{} {}", line.trim_end(), specs.join(" ")))
+}
+
+/// True when the staged or unstaged changes of the repository at `cwd`
+/// (whose work tree is `work_tree`) include a file the read tools refuse, or
+/// cannot be listed.
+async fn changes_a_refused_file(
+    cwd: &Path,
+    work_tree: Option<&Path>,
+    overrides: &[(String, String)],
+) -> Result<bool, String> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+        "--no-renames",
+    ];
+    let out = run_git(cwd, &args, overrides, Access::Read, MAX_SHELL_OUTPUT).await?;
+    if out.code != 0 || out.stdout.len() >= MAX_SHELL_OUTPUT {
+        return Ok(true);
+    }
+    let base = work_tree.unwrap_or(cwd);
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| e.len() > 3)
+        .any(|e| {
+            let name = String::from_utf8_lossy(&e[3..]);
+            super::fs::read_tools_refuse(&base.join(name.as_ref()))
+        }))
 }
 
 #[cfg(test)]
@@ -2859,9 +2921,14 @@ mod tests {
 
     /// Run `command` the way run_shell runs a reading git command.
     async fn guarded(dir: &Path, command: &str) -> Result<String, String> {
+        guarded_as(dir, command, false).await
+    }
+
+    /// [`guarded`], for a command the user approved as written when `asked`.
+    async fn guarded_as(dir: &Path, command: &str, asked: bool) -> Result<String, String> {
         let overrides = read_only_overrides(Some(dir)).await?;
-        let line =
-            guard_reading_output(without_external_programs(command), dir, &overrides).await?;
+        let line = guard_reading_output(without_external_programs(command), dir, &overrides, asked)
+            .await?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &line]).current_dir(dir);
         apply_overrides(&mut cmd, &overrides);
@@ -2892,6 +2959,9 @@ mod tests {
             .to_string();
         git(&dir, &["tag", "file-tag", &blob]);
         std::os::unix::fs::symlink(".env", dir.join("conf")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = std::fs::canonicalize(other.path()).unwrap().join("x.txt");
+        write(elsewhere.clone(), "elsewhere words\n");
         let run = |c: &str| lab.with_tools(guarded(&dir, c));
         for c in [
             "git log -p",
@@ -2908,6 +2978,8 @@ mod tests {
             "git diff HEAD~2",
             &format!("git diff {added}~1 {added}"),
             "git diff --stat -p HEAD~2",
+            "git status",
+            "git status -s",
         ] {
             let out = run(c).unwrap();
             assert!(!out.contains("sk-dummy"), "{c}: {out}");
@@ -2939,6 +3011,12 @@ mod tests {
             "git log -L1,1:notes.md -L 1,1:sub/.npmrc".to_string(),
             "git blame --contents=conf f.txt".to_string(),
             "git log -L1,1:conf".to_string(),
+            "git status -vv".to_string(),
+            "git status -v -- notes.md".to_string(),
+            "git status --verb".to_string(),
+            "git status -sbv".to_string(),
+            format!("git diff --no-index notes.md {}", elsewhere.display()),
+            format!("git blame --contents={} f.txt", elsewhere.display()),
         ] {
             let r = run(&c);
             assert!(r.is_err(), "{c}: {r:?}");
@@ -2965,6 +3043,25 @@ mod tests {
             "{show}"
         );
         assert!(run("git diff").unwrap().contains("+seven"));
+        // A verbose status of other changes still works.
+        let clean = lab.repo("clean");
+        let status = lab.with_tools(guarded(&clean, "git status -vv")).unwrap();
+        assert!(status.contains("+six"), "{status}");
+        // A command the user approved as written reads the files it names,
+        // but not one behind a link.
+        let asked = |c: &str| lab.with_tools(guarded_as(&dir, c, true));
+        let named = asked(&format!("git show {added}:.env")).unwrap();
+        assert!(named.contains("sk-dummy-123"), "{named}");
+        assert!(asked("git blame .env").unwrap().contains("sk-dummy-789"));
+        assert!(asked("git log -L1,1:conf").is_err());
+        assert!(asked("git blame --contents=conf f.txt").is_err());
+        let compared = asked(&format!(
+            "git diff --no-index notes.md {}",
+            elsewhere.display()
+        ));
+        assert!(compared.unwrap().contains("+elsewhere words"));
+        let log = asked("git log -p").unwrap();
+        assert!(!log.contains("sk-dummy"), "{log}");
         let log = run("git log --oneline").unwrap();
         assert!(
             log.contains("env only") && log.contains("first commit"),

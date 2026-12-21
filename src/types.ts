@@ -734,6 +734,10 @@ export interface ShellOpts {
   /** Set only when a person approved this exact call after being told the
    * sandbox is off. Without it nothing runs while the sandbox is unavailable. */
   allow_unsandboxed?: boolean;
+  /** Set only when a person approved this exact command in the approval
+   * dialog. Without it a plain reading command reads only what the file tools
+   * may read. */
+  asked?: boolean;
 }
 
 export type MemoryScope = "global" | "project" | "conversation";

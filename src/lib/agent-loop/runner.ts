@@ -2018,6 +2018,7 @@ async function runLeasedAgentLoop(
                   dryRun,
                   shellTrackKey: signal,
                   signal,
+                  personApproved,
                   // Surfaced for tools that tag their output to a conversation.
                   // The runner already carries the active conversation id in
                   // opts; pass it down unmodified.

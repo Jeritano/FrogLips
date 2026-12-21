@@ -667,9 +667,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           rawTimeout > 0
             ? Math.floor(rawTimeout)
             : undefined;
+        // A command a person approved in the dialog may read what it names;
+        // others read only what the file tools may read.
+        const asked = options.personApproved === true || undefined;
         const shellOpts =
-          cwd || timeoutSecs !== undefined
-            ? { cwd, timeout_secs: timeoutSecs }
+          cwd || timeoutSecs !== undefined || asked
+            ? { cwd, timeout_secs: timeoutSecs, asked }
             : undefined;
         const opId = `shell-${crypto.randomUUID()}`;
         const key = options.shellTrackKey ?? null;

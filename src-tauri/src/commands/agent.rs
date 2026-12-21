@@ -50,6 +50,8 @@ pub struct ApprovalPayload {
     /// Shell, code and AppleScript: the person approved running this call
     /// without the shell sandbox.
     pub unsandboxed: Option<bool>,
+    /// Shell: a person approved this exact command in the approval dialog.
+    pub asked: Option<bool>,
 }
 
 /// Mint a single-use approval token bound to `tool`. Wired from the frontend's
@@ -339,6 +341,9 @@ fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
     if p.unsandboxed == Some(true) {
         pairs.push(("unsandboxed", "1"));
     }
+    if p.asked == Some(true) {
+        pairs.push(("asked", "1"));
+    }
     sha256_hex(&kv(&pairs))
 }
 
@@ -422,6 +427,7 @@ pub async fn agent_run_shell(
         ApprovalPayload {
             command: Some(command.clone()),
             unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
+            asked: opts.as_ref().and_then(|o| o.asked),
             ..Default::default()
         },
     )?;
@@ -1785,6 +1791,7 @@ mod binding_tests {
             headers: None,
             query: None,
             unsandboxed: None,
+            asked: None,
         };
         for t in [
             "agent_run_shell",
@@ -1970,6 +1977,27 @@ mod binding_tests {
             ),
             Some(sha256_hex(&kv(&[("command", "ls")])))
         );
+    }
+
+    /// A token for a command nobody was asked about can't be spent on a run
+    /// marked as asked, and the other way round.
+    #[test]
+    fn being_asked_is_part_of_the_shell_binding() {
+        let plain = ApprovalPayload {
+            command: Some("cat notes.md".into()),
+            ..Default::default()
+        };
+        let asked = ApprovalPayload {
+            asked: Some(true),
+            ..caged_clone(&plain)
+        };
+        let a = binding_for("agent_run_shell", &plain).unwrap();
+        assert_ne!(a, binding_for("agent_run_shell", &asked).unwrap());
+        let not_set = ApprovalPayload {
+            asked: Some(false),
+            ..caged_clone(&plain)
+        };
+        assert_eq!(a, binding_for("agent_run_shell", &not_set).unwrap());
     }
 
     fn caged_clone(p: &ApprovalPayload) -> ApprovalPayload {

@@ -150,6 +150,7 @@ pub fn create(command: String, cwd: Option<String>) -> Result<TaskInfo, String> 
             env: None,
             timeout_secs: None,
             allow_unsandboxed: None,
+            asked: None,
         };
         let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
         tokio::select! {

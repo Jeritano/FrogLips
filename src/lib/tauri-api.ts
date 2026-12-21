@@ -135,6 +135,9 @@ export interface ApprovalPayload {
   /** Shell, code and AppleScript: a person approved running this one call
    *  without the shell sandbox. Bound into the token. */
   unsandboxed?: boolean;
+  /** Shell: a person approved this exact command in the approval dialog.
+   *  Bound into the token. */
+  asked?: boolean;
 }
 
 /**
@@ -803,6 +806,7 @@ export const api = {
       approval: await mintApproval("agent_run_shell", {
         command,
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
+        asked: opts?.asked === true || undefined,
       }),
     }),
   agentCancelShell: (opId: string) =>

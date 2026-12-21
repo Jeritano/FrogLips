@@ -353,7 +353,7 @@ describe("routine commands", () => {
     expect(routineCommand("git remote -v", WS)?.key).toBe("git remote");
   });
 
-  it("searches that follow links while walking folders are not routine", () => {
+  it("searches and listings that follow links are not routine", () => {
     for (const c of [
       "grep -R API .",
       "grep -rnS API .",
@@ -361,9 +361,21 @@ describe("routine commands", () => {
       "grep --dereference-recursive API .",
       "rg -L API",
       "rg --follow API",
+      "find -L . -type f",
+      "find -H src -name x",
+      "find -sL . -type f",
+      "find . -follow -type f",
+      "ls -LR .",
+      "ls -laL src",
+      "ls --dereference src",
     ]) {
       expect(routineCommand(c, WS)).toBeNull();
     }
+    expect(routineCommand("find . -name '*.ts'", WS)?.key).toBe("find");
+    expect(routineCommand("find -s . -type f", WS)?.key).toBe("find");
+    expect(routineCommand("find src -iname Lib", WS)?.key).toBe("find");
+    expect(routineCommand("ls -la src", WS)?.key).toBe("ls");
+    expect(routineCommand("ls -R src", WS)?.key).toBe("ls");
     expect(routineCommand("grep -rn API src", WS)?.key).toBe("grep");
     expect(routineCommand("grep -rn --include='*.ts' API src", WS)?.key).toBe("grep");
     expect(routineCommand("rg -n API src", WS)?.key).toBe("rg");

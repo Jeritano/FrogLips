@@ -263,12 +263,24 @@ pub(super) fn read_tools_open(p: &Path) -> bool {
 /// nothing about where it leads. Links above the workspace that lead to it
 /// (`/tmp`) do not count.
 pub(super) fn leads_out_through_link(p: &Path) -> bool {
-    if !link_on_route(p, true).is_some_and(|l| l.inside) {
-        return false;
-    }
-    std::fs::canonicalize(p).is_ok_and(|real| {
-        let real = crate::security_manifest::without_data_volume_prefix(&real);
-        read_tools_refuse(&real) || !within_workspace(&real)
+    link_out(p).is_some()
+}
+
+/// Where a path that [`leads_out_through_link`] really is.
+pub(super) struct LinkOut {
+    pub real: PathBuf,
+    /// The first link on the way is the path's own last component.
+    pub leaf: bool,
+}
+
+/// The place `p` reaches when it [`leads_out_through_link`], else None.
+pub(super) fn link_out(p: &Path) -> Option<LinkOut> {
+    let link = link_on_route(p, true).filter(|l| l.inside)?;
+    let real = std::fs::canonicalize(p).ok()?;
+    let real = crate::security_manifest::without_data_volume_prefix(&real);
+    (read_tools_refuse(&real) || !within_workspace(&real)).then_some(LinkOut {
+        real,
+        leaf: link.is_leaf,
     })
 }
 

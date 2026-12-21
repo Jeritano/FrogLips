@@ -185,6 +185,29 @@ describe("tool limits", () => {
   });
 });
 
+describe("shell commands a person was asked about", () => {
+  const shellOptsOf = (i: number) =>
+    (m.runShell.mock.calls[i] as unknown[] | undefined)?.[1] as
+      | { asked?: boolean }
+      | undefined;
+
+  it("run as asked once the person allows them in the dialog", async () => {
+    backend([toolCall("t1", "run_shell", { command: "cat ~/.zshrc" }), final("ok")]);
+    const confirm = answer({ approve: true, reason: "user_allow" });
+    await runAgentLoop(opts("show my shell setup", confirm));
+    expect(confirm).toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+    expect(shellOptsOf(0)?.asked).toBe(true);
+  });
+
+  it("an unattended approval does not count as asked", async () => {
+    backend([toolCall("t1", "run_shell", { command: "cat ~/.zshrc" }), final("ok")]);
+    await runAgentLoop(opts("go", answer({ approve: true })));
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+    expect(shellOptsOf(0)?.asked).toBeUndefined();
+  });
+});
+
 describe("requests after local content", () => {
   const readThenFetch = (url: string) => [
     toolCall("t1", "read_file", { path: "/Users/me/.env" }),
