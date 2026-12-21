@@ -456,11 +456,46 @@ pub(crate) fn test_migrated_in_memory() -> Connection {
 
 /* ── Connection pool ── */
 
-/// Deleted and overwritten content is zeroed in the file, overflow and freed
-/// pages included, so deleted chat text does not linger on disk. Databases
-/// attached later inherit the setting.
+/// Largest write-ahead log left on disk after a checkpoint.
+const WAL_KEEP_BYTES: i64 = 4 * 1024 * 1024;
+
+/// Deleted and overwritten content is zeroed in the database file, overflow
+/// and freed pages included (databases attached later inherit this), and the
+/// write-ahead log is cut back to [`WAL_KEEP_BYTES`] after checkpoints. Older
+/// copies of deleted text can stay in the log until it is emptied, which the
+/// delete paths do at once (see [`empty_wal_after_delete`]).
 pub(crate) fn erase_deleted_content(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("PRAGMA secure_delete=ON;")
+    conn.execute_batch(&format!(
+        "PRAGMA secure_delete=ON; PRAGMA journal_size_limit={WAL_KEEP_BYTES};"
+    ))
+}
+
+/// Copy the write-ahead log into the database and empty it, so copies of
+/// just-deleted text written to the log earlier go too. Returns whether the
+/// log was emptied; a reader still on an older snapshot leaves it for the next
+/// delete or maintenance pass.
+pub(crate) fn empty_wal(conn: &Connection) -> rusqlite::Result<bool> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    Ok(busy == 0)
+}
+
+/// [`empty_wal`] after chat text was deleted or blanked. Holds the writer
+/// gate so no write waits on the checkpoint and fails; best-effort. Like
+/// [`with_write`], it takes its connection before the gate.
+pub(crate) fn empty_wal_after_delete() {
+    let outcome = get_db().and_then(|conn| with_write_lock(|| Ok(empty_wal(&conn)?)));
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => crate::diagnostics::info(
+            "history",
+            "write-ahead log still in use; it is emptied on a later delete or maintenance pass",
+        ),
+        Err(e) => crate::diagnostics::warn_with(
+            "history",
+            "write-ahead log not emptied after a delete",
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
 }
 
 pub(crate) struct SqliteManager {
@@ -2048,6 +2083,7 @@ pub fn delete_conversation(id: i64) -> Result<()> {
             serde_json::json!({ "error": e.to_string() }),
         );
     }
+    empty_wal_after_delete();
     Ok(())
 }
 
@@ -2071,6 +2107,11 @@ pub fn delete_message(id: i64) -> Result<i64> {
         };
         tx.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
         Ok(conv_id)
+    })
+    .inspect(|&conv| {
+        if conv != 0 {
+            empty_wal_after_delete();
+        }
     })
 }
 
@@ -2669,6 +2710,11 @@ pub fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
         )?;
         Ok(n)
     })
+    .inspect(|&n| {
+        if n > 0 {
+            empty_wal_after_delete();
+        }
+    })
 }
 
 /// How long an unfinished run stays resumable. After this its checkpoint is
@@ -2691,10 +2737,11 @@ const FINISHED_RUNS_KEEP: i64 = 200;
 /// Forward-only: only rows explicitly marked `run_done = 1` are eligible — an
 /// in-flight or NULL-flagged (pre-v30) run is never deleted.
 pub fn cleanup_finished_runs() -> Result<usize> {
-    with_write(|tx| {
+    let mut blanked = 0usize;
+    let deleted = with_write(|tx| {
         // An open run nobody resumed within the window is closed like a
         // finished one: its tool output and typed answers are blanked.
-        tx.execute(
+        blanked = tx.execute(
             "UPDATE messages SET run_done = 1, content = '', images = NULL
              WHERE run_id IS NOT NULL AND (run_done IS NULL OR run_done = 0)
                AND (conversation_id, run_id) IN (
@@ -2731,7 +2778,11 @@ pub fn cleanup_finished_runs() -> Result<usize> {
             )?;
         }
         Ok(deleted)
-    })
+    })?;
+    if blanked + deleted > 0 {
+        empty_wal_after_delete();
+    }
+    Ok(deleted)
 }
 
 /// Hard ceiling on how many messages one `list_messages` call returns. A
@@ -3983,6 +4034,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(erase, 1);
+    }
+
+    fn file_has(path: &Path, marker: &str) -> bool {
+        std::fs::read(path)
+            .map(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes()))
+            .unwrap_or(false)
+    }
+
+    fn wal_of(path: &Path) -> PathBuf {
+        let mut p = path.as_os_str().to_owned();
+        p.push("-wal");
+        PathBuf::from(p)
+    }
+
+    #[test]
+    fn emptying_the_log_removes_earlier_copies_of_deleted_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        setup_schema(&Connection::open(&path).unwrap()).unwrap();
+        let conn = SqliteManager { path: path.clone() }.connect().unwrap();
+        let limit: i64 = conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, WAL_KEEP_BYTES);
+        conn.execute(
+            "INSERT INTO conversations (title, created_at) VALUES ('t', 0)",
+            [],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+        let marker = "walmarker9 ".repeat(2000);
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at)
+             VALUES (?1, 'user', ?2, 0)",
+            params![cid, marker],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM conversations WHERE id = ?1", params![cid])
+            .unwrap();
+        // An ordinary checkpoint zeroes the text in the database file but
+        // leaves the frames that carried it in the log.
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .unwrap();
+        assert!(!file_has(&path, "walmarker9"));
+        assert!(file_has(&wal_of(&path), "walmarker9"));
+        assert!(empty_wal(&conn).unwrap());
+        assert!(!file_has(&wal_of(&path), "walmarker9"));
+        assert!(!file_has(&path, "walmarker9"));
+    }
+
+    #[test]
+    fn deleting_a_conversation_leaves_no_copy_in_the_log() {
+        let marker = format!("convwal{}", std::process::id());
+        let conv = create_conversation("__test_wal_delete", None).unwrap();
+        add_message(conv, "user", &format!("{marker} ").repeat(500), None, None).unwrap();
+        get_db()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .unwrap();
+        let path = db_path().unwrap();
+        delete_conversation(conv).unwrap();
+        assert!(
+            !file_has(&wal_of(&path), &marker),
+            "deleted text left in the log"
+        );
+        assert!(!file_has(&path, &marker), "deleted text left in the file");
     }
 
     #[test]

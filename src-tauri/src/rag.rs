@@ -2208,7 +2208,9 @@ pub fn delete_corpus(name: &str) -> Result<()> {
         }
         tx.execute("DELETE FROM rag_corpora WHERE name = ?1", params![name])?;
         Ok(())
-    })
+    })?;
+    crate::history::empty_wal_after_delete();
+    Ok(())
 }
 
 /* ─────────────────────────── Tests ──────────────────────────────────── */
