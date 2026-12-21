@@ -314,10 +314,19 @@ fn consent_message(server: &str, authorize: &str, register: &str, token: &str) -
     ))
 }
 
+const SIGN_IN_TITLE: &str = "Sign in with another service?";
+
 /// Ask the user, in a native dialog the webview cannot answer, whether to
-/// continue. Cancel is the default; closing the dialog counts as Cancel.
-async fn confirm_sign_in(app: &tauri::AppHandle, message: String) -> bool {
-    super::confirm::ask(app, "Sign in with another service?", message, "Continue").await
+/// continue. Cancel is the default; closing the dialog counts as Cancel. A
+/// question too long to show whole is refused.
+async fn confirm_sign_in(app: &tauri::AppHandle, message: String) -> Result<()> {
+    if !super::confirm::fits(SIGN_IN_TITLE, &message) {
+        bail!("sign-in stopped: the sites involved are too long to show for confirmation");
+    }
+    if !super::confirm::ask(app, SIGN_IN_TITLE, message, "Continue").await {
+        bail!("sign-in cancelled");
+    }
+    Ok(())
 }
 
 /// Text taken from an error response, made safe to show: control characters
@@ -405,9 +414,7 @@ pub async fn connect(app: &tauri::AppHandle, server_url: &str) -> Result<OauthCr
         &reg_ep,
         &d.meta.token_endpoint,
     ) {
-        if !confirm_sign_in(app, msg).await {
-            bail!("sign-in cancelled");
-        }
+        confirm_sign_in(app, msg).await?;
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

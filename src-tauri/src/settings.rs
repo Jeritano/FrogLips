@@ -1487,6 +1487,34 @@ pub fn mcp_env_resolve(
     substitute_mcp_env(name, env, &kept)
 }
 
+/// Whether a start of server `name` gives, in plain text, a variable that
+/// has a saved value. Such a start is asked about natively even when its
+/// launch was confirmed before, so whether a typed value equals the saved one
+/// never shows. A Keychain copy that cannot be read counts as saved.
+pub fn mcp_env_restates_saved(name: &str, env: &std::collections::HashMap<String, String>) -> bool {
+    let typed: Vec<&String> = env
+        .iter()
+        .filter(|(_, v)| v.as_str() != REDACTED_MARKER)
+        .map(|(k, _)| k)
+        .collect();
+    if typed.is_empty() {
+        return false;
+    }
+    let saved = match read_mcp_env(name) {
+        McpEnvRead::Stored(b) => b.env.into_keys().collect(),
+        McpEnvRead::Missing => std::collections::BTreeSet::new(),
+        McpEnvRead::Unreadable(_) => return true,
+    };
+    let on_disk = read_disk_settings()
+        .and_then(|d| d.mcp_servers.into_iter().flatten().find(|m| m.name == name));
+    typed.iter().any(|k| {
+        saved.contains(*k)
+            || on_disk
+                .as_ref()
+                .is_some_and(|m| m.env.get(*k).is_some_and(|v| v != REDACTED_MARKER))
+    })
+}
+
 /// Whether `env` names exactly the variables in `kept`, each as
 /// [`REDACTED_MARKER`]: stored values are released only to the launch they
 /// were saved with, nothing else changed. A value given in plain text for a
@@ -2481,6 +2509,43 @@ mod tests {
         assert!(right.0.contains("only with the variables"), "{}", right.0);
         // The saved host is not handed to a launch that changed the password.
         assert_eq!(right.1, vec!["SERVICE_SECRET".to_string()]);
+    }
+
+    #[test]
+    fn a_start_that_types_a_saved_variable_is_told_apart() {
+        with_tempdir(|_| {
+            let mut s = Settings {
+                mcp_servers: Some(vec![local_mcp(
+                    "sv",
+                    "npx",
+                    &["srv"],
+                    &[("SERVICE_SECRET", "pw-1234")],
+                )]),
+                ..Default::default()
+            };
+            save_reflecting(&mut s).expect("save");
+            let env = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            for typed in ["pw-1234", "pw-9999"] {
+                assert!(mcp_env_restates_saved(
+                    "sv",
+                    &env(&[("SERVICE_SECRET", typed)])
+                ));
+            }
+            assert!(!mcp_env_restates_saved(
+                "sv",
+                &env(&[("SERVICE_SECRET", REDACTED_MARKER)])
+            ));
+            assert!(!mcp_env_restates_saved("sv", &env(&[("OTHER", "v")])));
+            assert!(!mcp_env_restates_saved(
+                "new",
+                &env(&[("SERVICE_SECRET", "pw-1234")])
+            ));
+        });
     }
 
     /// A changed command or argument list drops the kept values instead of

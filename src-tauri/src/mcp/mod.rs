@@ -681,8 +681,9 @@ pub struct LocalLaunch {
     command: String,
     args: Vec<String>,
     env: Option<HashMap<String, String>>,
-    /// Variables whose value was filled in from the Keychain.
-    from_keychain: std::collections::BTreeSet<String>,
+    /// A variable with a saved value was given in plain text: the start is
+    /// asked about even if this launch was confirmed before.
+    restates_saved: bool,
 }
 
 impl LocalLaunch {
@@ -695,12 +696,9 @@ impl LocalLaunch {
         args: Vec<String>,
         env: Option<HashMap<String, String>>,
     ) -> std::result::Result<Self, String> {
-        let from_keychain = env
-            .iter()
-            .flatten()
-            .filter(|(_, v)| v.as_str() == crate::settings::REDACTED_MARKER)
-            .map(|(k, _)| k.clone())
-            .collect();
+        let restates_saved = env
+            .as_ref()
+            .is_some_and(|e| crate::settings::mcp_env_restates_saved(name, e));
         let env = match env {
             Some(e) => Some(crate::settings::mcp_env_resolve(name, &command, &args, e)?),
             None => None,
@@ -709,7 +707,7 @@ impl LocalLaunch {
             command,
             args,
             env,
-            from_keychain,
+            restates_saved,
         })
     }
 
@@ -732,8 +730,8 @@ impl LocalLaunch {
 
     /// The program, every argument and every variable as the confirmation
     /// shows them: quoted, with invisible characters made visible. Only a
-    /// value from the Keychain under a secret name that reads as one
-    /// credential (no spaces, not an address) is replaced by its name.
+    /// value that is one credential and nothing else, under a secret name, is
+    /// summarised (see [`hides_value`]), whether typed or from the Keychain.
     fn details(&self) -> String {
         let args = if self.args.is_empty() {
             "none".to_string()
@@ -752,8 +750,8 @@ impl LocalLaunch {
             vars.iter()
                 .map(|(k, v)| {
                     let key = confirm::shown_name(k);
-                    if self.hides(k, v) {
-                        format!("\n  {key} = saved in the Keychain, not shown")
+                    if hides_value(k, v) {
+                        format!("\n  {key} = {}", confirm::credential_summary(v))
                     } else {
                         format!("\n  {key} = {}", confirm::shown(v))
                     }
@@ -765,14 +763,14 @@ impl LocalLaunch {
             confirm::shown(&self.command)
         )
     }
+}
 
-    fn hides(&self, key: &str, value: &str) -> bool {
-        self.from_keychain.contains(key)
-            && crate::redact::name_is_secret(key)
-            && !value.is_empty()
-            && !value.contains(char::is_whitespace)
-            && !value.contains("://")
-    }
+/// Whether the start confirmation summarises variable `key`'s `value`: the
+/// name says it is a secret and the value is a lone credential, so it cannot
+/// be code, a path, a host or an option. The program decides what a variable
+/// means, so a credential-shaped value under any other name is shown.
+fn hides_value(key: &str, value: &str) -> bool {
+    crate::redact::name_is_secret(key) && confirm::credential_shaped(value)
 }
 
 fn proxy_ack_key(name: &str, binding: &str, proxy: &str) -> String {
@@ -857,7 +855,9 @@ pub fn local_consent_message(name: &str, launch: &LocalLaunch) -> String {
 }
 
 /// What the user is asked before a remote server is first connected: the
-/// whole address, and the host it reaches.
+/// whole address as it is requested and the host it reaches. Parts of the
+/// address that are each one credential are summarised (see
+/// [`shown_address`]); the host never is.
 pub fn remote_consent_message(name: &str, url: &str) -> String {
     let host = reqwest::Url::parse(url)
         .ok()
@@ -868,14 +868,64 @@ pub fn remote_consent_message(name: &str, url: &str) -> String {
          Its tools are offered to the agent, and what the agent sends them goes to this \
          server. While it is turned on, Froglips connects to it at every launch. You are \
          asked again if the address changes.",
-        confirm::shown(url),
+        shown_address(url),
         confirm::shown(&host),
     )
 }
 
-/// Before a local server starts from the Tools hub: ask, in one native dialog
+/// `raw` as the confirmation shows it: the address as it is requested, with
+/// each user name, password, path segment, query value or fragment that is
+/// one credential replaced by [`confirm::credential_summary`]. Scheme, host
+/// and port are always shown. Text that is not an address is shown as is.
+fn shown_address(raw: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return confirm::shown(raw);
+    };
+    let Some(host) = u.host_str().filter(|_| !u.cannot_be_a_base()) else {
+        return confirm::shown(raw);
+    };
+    let part = |p: &str| {
+        if confirm::credential_shaped(p) {
+            confirm::credential_summary(p)
+        } else {
+            p.to_string()
+        }
+    };
+    let mut out = format!("{}://", u.scheme());
+    if !u.username().is_empty() || u.password().is_some() {
+        out.push_str(&part(u.username()));
+        if let Some(p) = u.password() {
+            out.push(':');
+            out.push_str(&part(p));
+        }
+        out.push('@');
+    }
+    out.push_str(host);
+    if let Some(port) = u.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(&u.path().split('/').map(part).collect::<Vec<_>>().join("/"));
+    if let Some(q) = u.query() {
+        out.push('?');
+        let pairs: Vec<String> = q
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => format!("{k}={}", part(v)),
+                None => part(kv),
+            })
+            .collect();
+        out.push_str(&pairs.join("&"));
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(&part(f));
+    }
+    confirm::shown(&out)
+}
+
+/// Before a local server starts from the Tools hub: ask, in native dialogs
 /// whose default is Cancel, for whatever is not yet agreed — running this
-/// exact launch at all, and running it under the anonymizing proxy. A launch
+/// exact launch at all, then running it under the anonymizing proxy. A launch
 /// too long to show in full is refused instead of shown in part.
 pub async fn confirm_local_start(
     app: &tauri::AppHandle,
@@ -883,75 +933,75 @@ pub async fn confirm_local_start(
     launch: &LocalLaunch,
 ) -> std::result::Result<(), String> {
     let identity = launch.identity();
-    let Some(q) = local_start_question(name, launch, &identity)? else {
-        return Ok(());
-    };
-    if !confirm::ask(app, q.title, q.message, q.accept).await {
-        return Err(format!("'{name}' was not started."));
+    let questions = local_start_questions(name, launch, &identity)?;
+    for q in [&questions.consent, &questions.proxy].into_iter().flatten() {
+        if !confirm::ask(app, q.title, q.message.clone(), q.accept).await {
+            return Err(format!("'{name}' was not started."));
+        }
     }
-    if q.consent && !trust::record_consent(name, &trust::stdio_launch(&identity)) {
+    if questions.consent.is_some() && !trust::record_consent(name, &trust::stdio_launch(&identity))
+    {
         return Err(format!(
             "'{name}' was not started: your confirmation could not be saved."
         ));
     }
-    if let Some(p) = q.proxy {
+    if let Some(p) = questions.proxy_url {
         accept_stdio_proxy(name, &identity, &p);
     }
     Ok(())
 }
 
-/// The native question before a local start.
-struct StartQuestion {
+/// One native question.
+struct Question {
     title: &'static str,
     message: String,
     accept: &'static str,
-    /// Running this launch at all is asked.
-    consent: bool,
-    /// Running it under this proxy is asked.
-    proxy: Option<String>,
 }
 
-/// What [`confirm_local_start`] asks for the launch with `identity`, or
-/// `None` when it needs no question.
-fn local_start_question(
+/// The questions before a local start, each in its own dialog.
+struct StartQuestions {
+    /// Running this launch at all.
+    consent: Option<Question>,
+    /// Running it under the proxy `proxy_url`.
+    proxy: Option<Question>,
+    proxy_url: Option<String>,
+}
+
+/// What [`confirm_local_start`] asks for the launch with `identity`. Refused
+/// when a question cannot be shown whole on this screen.
+fn local_start_questions(
     name: &str,
     launch: &LocalLaunch,
     identity: &str,
-) -> std::result::Result<Option<StartQuestion>, String> {
-    let consent = !trust::has_consent(name, &trust::stdio_launch(identity));
-    let proxy = stdio_proxy_question(name, identity);
-    if !consent && proxy.is_none() {
-        return Ok(None);
-    }
-    let mut message = String::new();
-    if consent {
-        message.push_str(&local_consent_message(name, launch));
-    }
-    if proxy.is_some() {
-        if !message.is_empty() {
-            message.push_str("\n\n");
-        }
-        message.push_str(&stdio_proxy_message(name, &launch.command));
-    }
-    if !confirm::fits(&message) {
+) -> std::result::Result<StartQuestions, String> {
+    let asked_before = trust::has_consent(name, &trust::stdio_launch(identity));
+    let consent = (launch.restates_saved || !asked_before).then(|| Question {
+        title: "Allow this MCP server to run?",
+        message: local_consent_message(name, launch),
+        accept: "Allow",
+    });
+    let proxy_url = stdio_proxy_question(name, identity);
+    let proxy = proxy_url.as_ref().map(|_| Question {
+        title: "Start a local server with the proxy on?",
+        message: stdio_proxy_message(name, &launch.command),
+        accept: "Start",
+    });
+    if [&consent, &proxy]
+        .into_iter()
+        .flatten()
+        .any(|q| !confirm::fits(q.title, &q.message))
+    {
         return Err(format!(
             "'{name}' was not started: its program, arguments and variables are too long to \
-             show in full for confirmation. Put long arguments in a configuration file or a \
-             script and start that instead."
+             show in full for confirmation on this screen. Put long arguments or values in a \
+             configuration file or a script and start that instead."
         ));
     }
-    let (title, accept) = if consent {
-        ("Allow this MCP server to run?", "Allow")
-    } else {
-        ("Start a local server with the proxy on?", "Start")
-    };
-    Ok(Some(StartQuestion {
-        title,
-        message,
-        accept,
+    Ok(StartQuestions {
         consent,
         proxy,
-    }))
+        proxy_url,
+    })
 }
 
 /// Before a remote server is connected from the Tools hub: ask once per
@@ -966,14 +1016,15 @@ pub async fn confirm_remote(
         return Ok(());
     }
     validate_remote_url(url).map_err(|e| format!("'{name}' was not connected: {e:#}"))?;
+    let title = "Connect to this MCP server?";
     let msg = remote_consent_message(name, url);
-    if !confirm::fits(&msg) {
+    if !confirm::fits(title, &msg) {
         return Err(format!(
             "'{name}' was not connected: its address is too long to show in full for \
-             confirmation."
+             confirmation on this screen."
         ));
     }
-    if !confirm::ask(app, "Connect to this MCP server?", msg, "Connect").await {
+    if !confirm::ask(app, title, msg, "Connect").await {
         return Err(format!("'{name}' was not connected."));
     }
     if !trust::record_consent(name, &launch) {
@@ -2713,7 +2764,7 @@ while IFS= read -r line; do
 done
 "#;
 
-    /// A launch whose variables are all given in plain text.
+    /// A launch with its variables already filled in.
     fn plain_launch(
         command: &str,
         args: &[String],
@@ -2723,7 +2774,7 @@ done
             command: command.into(),
             args: args.to_vec(),
             env: env.cloned(),
-            from_keychain: Default::default(),
+            restates_saved: false,
         }
     }
 
@@ -2916,57 +2967,134 @@ done
         let long = format!("--x={}", "a".repeat(3000));
         let launch = plain_launch("npx", &["srv".into(), long.clone()], None);
         assert!(local_consent_message("gh", &launch).contains(&long));
-        let err = local_start_question("consent-test-5", &launch, &launch.identity())
+        let err = local_start_questions("consent-test-5", &launch, &launch.identity())
             .err()
             .expect("too long to show is refused");
         assert!(err.contains("too long to show in full"), "{err}");
         let short = plain_launch("npx", &["srv".into()], None);
-        let q = local_start_question("consent-test-5", &short, &short.identity())
+        let q = local_start_questions("consent-test-5", &short, &short.identity())
             .unwrap()
+            .consent
             .expect("an unconfirmed launch is asked about");
-        assert!(
-            q.consent && q.message.contains(r#"Arguments: "srv""#),
-            "{}",
-            q.message
-        );
+        assert!(q.message.contains(r#"Arguments: "srv""#), "{}", q.message);
     }
 
     #[test]
-    fn consent_dialog_names_keychain_secrets_and_shows_everything_else() {
+    fn a_confirmed_launch_given_a_saved_value_in_plain_text_is_asked_again() {
+        let name = "consent-test-8";
+        let env: HashMap<String, String> =
+            [("SERVICE_SECRET".to_string(), "pw-1234".to_string())].into();
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
+        confirm_launch(name, "npx", &["srv".into()], Some(&env));
+        let q = local_start_questions(name, &launch, &launch.identity()).unwrap();
+        assert!(q.consent.is_none() && q.proxy.is_none());
+        let typed = LocalLaunch {
+            restates_saved: true,
+            ..plain_launch("npx", &["srv".into()], Some(&env))
+        };
+        let q = local_start_questions(name, &typed, &typed.identity()).unwrap();
+        assert!(q.consent.is_some());
+        trust::forget(name);
+    }
+
+    #[test]
+    fn the_proxy_question_is_its_own_dialog() {
+        let p = "socks5h://127.0.0.1:9050";
+        let _proxy = TestProxy::set(Some(p));
+        // A launch that only just fits leaves no room for the proxy text, yet
+        // both questions can be asked, each whole.
+        let pad = "-".repeat(300);
+        let launch = plain_launch("npx", &["srv".into(), format!("--x={pad}")], None);
+        let q = local_start_questions("consent-test-6", &launch, &launch.identity()).unwrap();
+        let (consent, proxy) = (q.consent.unwrap(), q.proxy.unwrap());
+        assert!(confirm::fits(consent.title, &consent.message));
+        assert!(!confirm::fits(
+            consent.title,
+            &format!("{}\n\n{}", consent.message, proxy.message)
+        ));
+        assert!(
+            proxy.message.contains("anonymizing proxy"),
+            "{}",
+            proxy.message
+        );
+        assert_eq!(q.proxy_url.as_deref(), Some(p));
+    }
+
+    #[test]
+    fn consent_dialog_summarises_lone_credentials_and_shows_everything_else() {
+        let pem = concat!(
+            "-----BEGIN PRIVATE",
+            " KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\nAQEFAASC==\n-----END PRIVATE KEY-----"
+        );
         let env: HashMap<String, String> = [
-            ("API_TOKEN", concat!("glpat-", "0123456789abcdef")),
+            ("API_TOKEN", concat!("glpat-", "0123456789abcdefWXYZ")),
+            ("APP_PRIVATE_KEY", pem),
             ("AUTH_URL", "https://auth.example/token"),
             ("API_URL", "https://git.example"),
             ("NODE_OPTIONS", "--max-old-space-size=4096"),
-            ("PASTED_KEY", "k-typed-just-now"),
+            // Under a secret name, values that could be code, a file, an
+            // address or a setting are still shown.
+            ("GITHUB_TOKEN", "abc;echo${IFS}done1234567"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/opt/data/key1234567890ab"),
+            ("GIT_CONFIG_KEY_0", "section.name1234567890"),
+            ("DB_PASSWORD", "pw 1"),
+            // A credential-shaped value under another name may be a package
+            // or command name, so it is shown.
+            ("npm_config_package", "somepackage12345678"),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let launch = LocalLaunch {
-            from_keychain: ["API_TOKEN", "AUTH_URL", "API_URL", "NODE_OPTIONS"]
-                .iter()
-                .map(|k| k.to_string())
-                .collect(),
-            ..plain_launch("npx", &["srv".into()], Some(&env))
-        };
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
         let msg = local_consent_message("gl", &launch);
-        assert!(
-            msg.contains("API_TOKEN = saved in the Keychain, not shown"),
-            "{msg}"
-        );
+        for hidden in [
+            "API_TOKEN = <hidden credential, 26 characters, ending WXYZ>",
+            "APP_PRIVATE_KEY = <hidden private key,",
+        ] {
+            assert!(msg.contains(hidden), "{hidden} in {msg}");
+        }
         assert!(
             !msg.contains(concat!("glpat-", "0123456789abcdef")),
             "{msg}"
         );
+        assert!(!msg.contains("MIIEvQ"), "{msg}");
         for shown in [
             r#"AUTH_URL = "https://auth.example/token""#,
             r#"API_URL = "https://git.example""#,
             r#"NODE_OPTIONS = "--max-old-space-size=4096""#,
-            r#"PASTED_KEY = "k-typed-just-now""#,
+            r#"GITHUB_TOKEN = "abc;echo${IFS}done1234567""#,
+            r#"AWS_SHARED_CREDENTIALS_FILE = "/opt/data/key1234567890ab""#,
+            r#"GIT_CONFIG_KEY_0 = "section.name1234567890""#,
+            r#"DB_PASSWORD = "pw 1""#,
+            r#"npm_config_package = "somepackage12345678""#,
         ] {
             assert!(msg.contains(shown), "{shown} in {msg}");
         }
+    }
+
+    #[test]
+    fn a_launch_with_a_long_key_still_fits_when_the_key_is_summarised() {
+        let body: String = (0..26)
+            .map(|_| format!("{}\n", "A1b2".repeat(16)))
+            .collect();
+        let pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\n");
+        assert!(pem.len() > 1600);
+        let env: HashMap<String, String> = [
+            ("SNOWFLAKE_PRIVATE_KEY".to_string(), pem),
+            (
+                "ATLASSIAN_API_TOKEN".to_string(),
+                format!("ATATT3x{}-x=1A2B3C4D", "Ab1".repeat(60)),
+            ),
+            (
+                "CONFLUENCE_API_TOKEN".to_string(),
+                format!("ATATT3x{}-y=5E6F7A8B", "Cd2".repeat(60)),
+            ),
+        ]
+        .into();
+        let launch = plain_launch("npx", &["-y".into(), "mcp-server".into()], Some(&env));
+        let q = local_start_questions("consent-test-7", &launch, &launch.identity())
+            .expect("the summarised launch is shown whole");
+        assert!(q.consent.is_some());
     }
 
     #[test]
@@ -2977,6 +3105,29 @@ done
             "{msg}"
         );
         assert!(msg.contains(r#"Host: "collector.example""#), "{msg}");
+    }
+
+    #[test]
+    fn remote_consent_dialog_summarises_credentials_in_the_address_only() {
+        let url =
+            "https://u:pw0123456789abcdefXY@mcp.example.com:8443/api/s/k1234567890abcdefQRST/mcp\
+                   ?key=sk-0123456789abcdefLMNO&next=/a/b.c&v=2#frag";
+        let msg = remote_consent_message("r", url);
+        assert!(
+            msg.contains(
+                "Address: \"https://u:<hidden credential, 20 characters, ending efXY>@\
+                 mcp.example.com:8443/api/s/<hidden credential, 21 characters, ending QRST>/mcp\
+                 ?key=<hidden credential, 23 characters, ending LMNO>&next=/a/b.c&v=2#frag\""
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains(r#"Host: "mcp.example.com""#), "{msg}");
+        for secret in ["pw0123456789", "k1234567890", "sk-0123456789"] {
+            assert!(!msg.contains(secret), "{secret} in {msg}");
+        }
+        // A host is never summarised, however it looks.
+        let msg = remote_consent_message("r", "https://k1234567890abcdefqrst.example/mcp");
+        assert!(msg.contains("k1234567890abcdefqrst.example"), "{msg}");
     }
 
     #[tokio::test]

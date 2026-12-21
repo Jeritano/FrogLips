@@ -517,17 +517,22 @@ On **Installed**, click **+ Add manually** and choose a type:
 The first time a server starts or connects, Froglips asks in a separate
 window whether to allow it, showing the program, every argument and every
 variable with its value in full (or the server's whole address and the host
-it reaches). Hidden characters are shown as codes such as `\u{202e}`. Only a
-value kept in the Keychain under a secret name, such as a token, is shown by
-name instead. A launch too long to show in full is refused; put long
-arguments in a configuration file or a script instead. **Cancel** is the
+it reaches). Hidden characters, right-to-left letters, emoji and letters that
+imitate others are shown as codes such as `\u{202e}`. A token or private key
+under a secret name such as `API_TOKEN`, and a token inside an address, is
+shown as its kind, length and last four characters, for example
+`<hidden credential, 40 characters, ending abcd>`; any other value is shown
+whole. A launch too long to show in full on your smallest screen is refused;
+put long arguments or values in a configuration file or a script instead.
+With the proxy on, its question follows in a second window. **Cancel** is the
 default. Only a server you allowed this way is started automatically when
 Froglips opens; one you have not allowed yet (for example a server saved by
 an older version) is skipped with a note in Health until you start it once
 from Skills & Tools. You are asked again if its program, arguments, any
 variable or its address change. Saved variable values are used only with the
 variables they were saved with: if a server's settings change another
-variable, its saved values are dropped and must be entered again.
+variable or enter one of them again, its saved values are dropped and must be
+entered again.
 
 Server names use letters, digits, `-` and single `_` between them; other
 characters are replaced with `-`. With the anonymizing proxy on (Privacy
@@ -535,8 +540,9 @@ settings), remote servers and sign-in go through the proxy; a server on your
 local network can't be reached that way, so Froglips says so instead of
 connecting directly. A local (stdio) server is a separate program: Froglips
 gives it the proxy settings, but it could ignore them. So with the proxy on,
-starting a local server first asks you to confirm (in the same window when it
-is the server's first start; **Cancel** is the default;
+starting a local server first asks you to confirm (in a second window after
+the first-start one when it is the server's first start; **Cancel** is the
+default;
 it asks again if the server's command, arguments or variables change, or
 after the server is removed), local servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
