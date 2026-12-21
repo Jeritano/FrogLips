@@ -11,7 +11,8 @@ import { logDiag } from "./diagnostics";
  * `settings.json` (the Rust `Settings`) is authoritative. Saved env values
  * are kept in the Keychain: settings_get returns each one as "__keychain__",
  * and that marker is sent back unchanged on save and on start, where Rust
- * fills in the value for the same command and arguments only.
+ * fills in the value for the same command, arguments and other variables
+ * only.
  * `localStorage` only
  * holds a pre-paint index — name, transport and enabled, never a command,
  * args, env values or URL — so the Installed list isn't empty for the one

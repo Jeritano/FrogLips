@@ -656,8 +656,9 @@ fn proxy_now() -> Option<String> {
 static PROXY_ACKS: Lazy<RwLock<std::collections::HashSet<String>>> =
     Lazy::new(|| RwLock::new(std::collections::HashSet::new()));
 
-/// Canonical identity of a local server launch: program, arguments in order
-/// and the sorted names of its variables. Same value the start approval binds.
+/// What the webview's start approval binds: program, arguments in order and
+/// the sorted names of its variables. The native confirmation covers more:
+/// see [`LocalLaunch::identity`].
 pub fn launch_binding(
     command: &str,
     args: &[String],
@@ -672,6 +673,113 @@ pub fn launch_binding(
         ..Default::default()
     };
     crate::commands::agent::binding_for("mcp_start_server", &payload)
+}
+
+/// A local server launch with its variables filled in, exactly as it runs.
+/// Holds secret values, so it is neither printed nor copied.
+pub struct LocalLaunch {
+    command: String,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
+    /// A variable with a saved value was given in plain text: the start is
+    /// asked about even if this launch was confirmed before.
+    restates_saved: bool,
+}
+
+impl LocalLaunch {
+    /// The launch `name` asks for, each Keychain marker in `env` replaced by
+    /// the value saved for this same launch (see
+    /// [`crate::settings::mcp_env_resolve`]).
+    pub fn resolve(
+        name: &str,
+        command: String,
+        args: Vec<String>,
+        env: Option<HashMap<String, String>>,
+    ) -> std::result::Result<Self, String> {
+        let restates_saved = env
+            .as_ref()
+            .is_some_and(|e| crate::settings::mcp_env_restates_saved(name, e));
+        let env = match env {
+            Some(e) => Some(crate::settings::mcp_env_resolve(name, &command, &args, e)?),
+            None => None,
+        };
+        Ok(Self {
+            command,
+            args,
+            env,
+            restates_saved,
+        })
+    }
+
+    /// What a native confirmation covers: the program, its arguments in order
+    /// and every variable with its value. Kept only in the trust record.
+    pub fn identity(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let vars: std::collections::BTreeMap<&str, &str> = self
+            .env
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let canon = serde_json::to_string(&(&self.command, &self.args, &vars)).unwrap_or_default();
+        Sha256::digest(canon.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The program, every argument and every variable as the confirmation
+    /// shows them: quoted, with invisible characters made visible. Only
+    /// credentials are summarised (see [`shown_value`]), whether typed or
+    /// from the Keychain.
+    fn details(&self) -> String {
+        let args = if self.args.is_empty() {
+            "none".to_string()
+        } else {
+            self.args
+                .iter()
+                .map(|a| confirm::shown(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut vars: Vec<(&String, &String)> = self.env.iter().flatten().collect();
+        vars.sort();
+        let vars = if vars.is_empty() {
+            " none".to_string()
+        } else {
+            vars.iter()
+                .map(|(k, v)| format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v)))
+                .collect()
+        };
+        format!(
+            "Program: {}\nArguments: {args}\nVariables:{vars}",
+            confirm::shown(&self.command)
+        )
+    }
+}
+
+/// Whether the start confirmation summarises variable `key`'s `value`: the
+/// name says it is a secret and the value is a lone credential, so it cannot
+/// be code, a path, a host or an option. The program decides what a variable
+/// means, so a credential-shaped value under any other name is shown.
+fn hides_value(key: &str, value: &str) -> bool {
+    crate::redact::name_is_secret(key) && confirm::credential_shaped(value)
+}
+
+/// Variable `key`'s `value` as the start confirmation shows it: whole, but
+/// credentials summarised and JSON in base64 decoded.
+fn shown_value(key: &str, value: &str) -> String {
+    if let Some(json) = confirm::base64_json(value) {
+        let json = confirm::json_summarised(&json).unwrap_or(json);
+        return format!("<base64 of {}>", confirm::shown(&json));
+    }
+    if let Some(json) = confirm::json_summarised(value) {
+        return confirm::shown(&json);
+    }
+    if hides_value(key, value) {
+        return confirm::credential_summary(value);
+    }
+    confirm::shown(&confirm::address_summarised(value))
 }
 
 fn proxy_ack_key(name: &str, binding: &str, proxy: &str) -> String {
@@ -703,6 +811,7 @@ fn forget_stdio_proxy_acks(name: &str) {
 
 /// What the user is told before a local server starts under the proxy.
 pub fn stdio_proxy_message(name: &str, command: &str) -> String {
+    let command = confirm::shown(command);
     format!(
         "The anonymizing proxy is on.\n\n'{name}' is a local program ({command}). Froglips \
          passes it the proxy settings, but a local program can ignore them and connect \
@@ -742,98 +851,166 @@ fn not_confirmed(name: &str) -> String {
     )
 }
 
-/// Longest program or argument text shown in a confirmation dialog.
-const CONSENT_FIELD_MAX: usize = 600;
-
-/// What the user is asked before a local server first runs.
-pub fn local_consent_message(
-    name: &str,
-    command: &str,
-    args: &[String],
-    env_keys: &[String],
-) -> String {
-    let args = crate::redact::redact_args(args)
-        .iter()
-        .map(|a| format!("{a:?}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let vars = if env_keys.is_empty() {
-        "none".to_string()
-    } else {
-        env_keys.join(", ")
-    };
+/// What the user is asked before a local server first runs: the whole
+/// launch, nothing cut (see [`LocalLaunch::details`]).
+pub fn local_consent_message(name: &str, launch: &LocalLaunch) -> String {
     format!(
-        "'{name}' wants to run a program on this Mac.\n\n\
-         Program: {}\nArguments: {}\nVariables: {}\n\n\
+        "'{name}' wants to run a program on this Mac.\n\n{}\n\n\
          It runs as you, with your access to files and the network, and its tools are \
          offered to the agent. While it is turned on, Froglips starts it at every launch. \
-         You are asked again if the program, its arguments or its variable names change.",
-        clip(command, CONSENT_FIELD_MAX),
-        if args.is_empty() {
-            "none".to_string()
-        } else {
-            clip(&args, CONSENT_FIELD_MAX)
-        },
-        clip(&vars, CONSENT_FIELD_MAX),
+         You are asked again if the program, its arguments or any variable changes.",
+        launch.details()
     )
 }
 
-/// What the user is asked before a remote server is first connected.
+/// What the user is asked before a remote server is first connected: the
+/// whole address as it is requested and the host it reaches. Parts of the
+/// address that are each one credential are summarised (see
+/// [`shown_address`]); the host never is.
 pub fn remote_consent_message(name: &str, url: &str) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
     format!(
-        "Connect to the MCP server '{name}'?\n\nAddress: {}\n\n\
+        "Connect to the MCP server '{name}'?\n\nAddress: {}\nHost: {}\n\n\
          Its tools are offered to the agent, and what the agent sends them goes to this \
          server. While it is turned on, Froglips connects to it at every launch. You are \
          asked again if the address changes.",
-        clip(&redact_url_for_log(url), CONSENT_FIELD_MAX)
+        shown_address(url),
+        confirm::shown(&host),
     )
 }
 
-/// Before a local server starts from the Tools hub: ask, in one native dialog
+/// `raw` as the confirmation shows it: the address as it is requested, with
+/// each user name, password, path segment, query value or fragment that is
+/// one credential replaced by [`confirm::credential_summary`]. Scheme, host
+/// and port are always shown. Text that is not an address is shown as is.
+fn shown_address(raw: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return confirm::shown(raw);
+    };
+    let Some(host) = u.host_str().filter(|_| !u.cannot_be_a_base()) else {
+        return confirm::shown(raw);
+    };
+    let part = |p: &str| {
+        if confirm::credential_shaped(p) {
+            confirm::credential_summary(p)
+        } else {
+            p.to_string()
+        }
+    };
+    let mut out = format!("{}://", u.scheme());
+    if !u.username().is_empty() || u.password().is_some() {
+        out.push_str(&part(u.username()));
+        if let Some(p) = u.password() {
+            out.push(':');
+            out.push_str(&part(p));
+        }
+        out.push('@');
+    }
+    out.push_str(host);
+    if let Some(port) = u.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(&u.path().split('/').map(part).collect::<Vec<_>>().join("/"));
+    if let Some(q) = u.query() {
+        out.push('?');
+        let pairs: Vec<String> = q
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => format!("{k}={}", part(v)),
+                None => part(kv),
+            })
+            .collect();
+        out.push_str(&pairs.join("&"));
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(&part(f));
+    }
+    confirm::shown(&out)
+}
+
+/// Before a local server starts from the Tools hub: ask, in native dialogs
 /// whose default is Cancel, for whatever is not yet agreed — running this
-/// exact launch at all, and running it under the anonymizing proxy. `binding`
-/// is [`launch_binding`] of the launch.
+/// exact launch at all, then running it under the anonymizing proxy. A launch
+/// too long to show in full is refused instead of shown in part.
 pub async fn confirm_local_start(
     app: &tauri::AppHandle,
     name: &str,
-    command: &str,
-    args: &[String],
-    env_keys: &[String],
-    binding: &str,
+    launch: &LocalLaunch,
 ) -> std::result::Result<(), String> {
-    let launch = trust::stdio_launch(binding);
-    let need_consent = !trust::has_consent(name, &launch);
-    let proxy = stdio_proxy_question(name, binding);
-    if !need_consent && proxy.is_none() {
-        return Ok(());
-    }
-    let mut msg = String::new();
-    if need_consent {
-        msg.push_str(&local_consent_message(name, command, args, env_keys));
-    }
-    if proxy.is_some() {
-        if !msg.is_empty() {
-            msg.push_str("\n\n");
+    let identity = launch.identity();
+    let questions = local_start_questions(name, launch, &identity, confirm::room(app))?;
+    for q in [&questions.consent, &questions.proxy].into_iter().flatten() {
+        if !confirm::ask(app, q.title, q.message.clone(), q.accept).await {
+            return Err(format!("'{name}' was not started."));
         }
-        msg.push_str(&stdio_proxy_message(name, command));
     }
-    let (title, accept) = if need_consent {
-        ("Allow this MCP server to run?", "Allow")
-    } else {
-        ("Start a local server with the proxy on?", "Start")
-    };
-    if !confirm::ask(app, title, msg, accept).await {
-        return Err(format!("'{name}' was not started."));
-    }
-    if need_consent && !trust::record_consent(name, &launch) {
+    if questions.consent.is_some() && !trust::record_consent(name, &trust::stdio_launch(&identity))
+    {
         return Err(format!(
             "'{name}' was not started: your confirmation could not be saved."
         ));
     }
-    if let Some(p) = proxy {
-        accept_stdio_proxy(name, binding, &p);
+    if let Some(p) = questions.proxy_url {
+        accept_stdio_proxy(name, &identity, &p);
     }
     Ok(())
+}
+
+/// One native question.
+struct Question {
+    title: &'static str,
+    message: String,
+    accept: &'static str,
+}
+
+/// The questions before a local start, each in its own dialog.
+struct StartQuestions {
+    /// Running this launch at all.
+    consent: Option<Question>,
+    /// Running it under the proxy `proxy_url`.
+    proxy: Option<Question>,
+    proxy_url: Option<String>,
+}
+
+/// What [`confirm_local_start`] asks for the launch with `identity`. Refused
+/// when a question cannot be shown whole in `room` (see [`confirm::room`]).
+fn local_start_questions(
+    name: &str,
+    launch: &LocalLaunch,
+    identity: &str,
+    room: f32,
+) -> std::result::Result<StartQuestions, String> {
+    let asked_before = trust::has_consent(name, &trust::stdio_launch(identity));
+    let consent = (launch.restates_saved || !asked_before).then(|| Question {
+        title: "Allow this MCP server to run?",
+        message: local_consent_message(name, launch),
+        accept: "Allow",
+    });
+    let proxy_url = stdio_proxy_question(name, identity);
+    let proxy = proxy_url.as_ref().map(|_| Question {
+        title: "Start a local server with the proxy on?",
+        message: stdio_proxy_message(name, &launch.command),
+        accept: "Start",
+    });
+    for q in [&consent, &proxy].into_iter().flatten() {
+        confirm::fits(q.title, &q.message, room).map_err(|why| {
+            let why = why.reason(
+                "its program, arguments and variables are too long to show in full for \
+                 confirmation on this screen. Put long arguments or values in a \
+                 configuration file or a script and start that instead.",
+            );
+            format!("'{name}' was not started: {why}")
+        })?;
+    }
+    Ok(StartQuestions {
+        consent,
+        proxy,
+        proxy_url,
+    })
 }
 
 /// Before a remote server is connected from the Tools hub: ask once per
@@ -847,14 +1024,15 @@ pub async fn confirm_remote(
     if trust::has_consent(name, &launch) {
         return Ok(());
     }
-    if !confirm::ask(
-        app,
-        "Connect to this MCP server?",
-        remote_consent_message(name, url),
-        "Connect",
-    )
-    .await
-    {
+    validate_remote_url(url).map_err(|e| format!("'{name}' was not connected: {e:#}"))?;
+    let title = "Connect to this MCP server?";
+    let msg = remote_consent_message(name, url);
+    if let Err(why) = confirm::fits(title, &msg, confirm::room(app)) {
+        let why =
+            why.reason("its address is too long to show in full for confirmation on this screen.");
+        return Err(format!("'{name}' was not connected: {why}"));
+    }
+    if !confirm::ask(app, title, msg, "Connect").await {
         return Err(format!("'{name}' was not connected."));
     }
     if !trust::record_consent(name, &launch) {
@@ -865,21 +1043,27 @@ pub async fn confirm_remote(
     Ok(())
 }
 
-/// Whether a saved server's exact launch was confirmed on this Mac, so the
-/// launch-time autostart may start it.
+/// Whether a saved server's exact launch, variable values included, was
+/// confirmed on this Mac, so the launch-time autostart may start it. A launch
+/// whose saved variables cannot be filled in is not.
 pub fn autostart_confirmed(cfg: &crate::settings::McpServerConfig) -> bool {
     match cfg.url.as_deref().filter(|u| !u.trim().is_empty()) {
         Some(url) => trust::has_consent(&cfg.name, &trust::remote_launch(url)),
-        None => launch_binding(&cfg.command, &cfg.args, Some(&cfg.env))
-            .is_some_and(|b| trust::has_consent(&cfg.name, &trust::stdio_launch(&b))),
+        None => LocalLaunch::resolve(
+            &cfg.name,
+            cfg.command.clone(),
+            cfg.args.clone(),
+            Some(cfg.env.clone()),
+        )
+        .is_ok_and(|l| trust::has_consent(&cfg.name, &trust::stdio_launch(&l.identity()))),
     }
 }
 
 /// Health note for a saved server the autostart left alone.
 pub fn autostart_skipped_note(name: &str) -> String {
     format!(
-        "'{name}' was not started at launch: it has not been confirmed on this Mac. Start \
-         it from Skills & Tools and allow it in the dialog."
+        "'{name}' was not started at launch: it has not been confirmed on this Mac as it \
+         is saved now. Start it from Skills & Tools to see why, and allow it in the dialog."
     )
 }
 
@@ -974,33 +1158,39 @@ pub async fn start_server(
     env: Option<HashMap<String, String>>,
 ) -> Result<Vec<ToolDescriptor>> {
     validate_name(&name)?;
-    if command.trim().is_empty() {
+    // Saved variable values come from the Keychain, for this same launch only.
+    let launch = LocalLaunch::resolve(&name, command, args, env)
+        .map_err(|e| anyhow!("'{name}' was not started: {e}"))?;
+    start_launch(name, launch).await
+}
+
+/// Start a local server exactly as `launch` describes it. Only a launch the
+/// user confirmed in the native dialog runs, variable values included,
+/// whoever asks for it (the Tools hub, the launch-time autostart, a saved
+/// config).
+pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolDescriptor>> {
+    validate_name(&name)?;
+    if launch.command.trim().is_empty() {
         bail!("command must not be empty");
     }
     // While the proxy choice is unknown, a local program would start with the
     // hold-time proxy and could ignore it, so nothing starts until it is saved.
     crate::net::check_not_held().map_err(|e| anyhow!("'{name}' was not started: {e}"))?;
     let proxy_at_start = proxy_now();
-    let binding = launch_binding(&command, &args, env.as_ref());
-    let agreed = match (proxy_at_start.as_deref(), binding.as_deref()) {
-        (Some(p), Some(b)) => PROXY_ACKS.read().contains(&proxy_ack_key(&name, b, p)),
-        _ => false,
-    };
+    let identity = launch.identity();
+    let agreed = proxy_at_start.as_deref().is_some_and(|p| {
+        PROXY_ACKS
+            .read()
+            .contains(&proxy_ack_key(&name, &identity, p))
+    });
     stdio_proxy_gate(&name, proxy_at_start.as_deref(), agreed)?;
-    // Only a launch the user confirmed in the native dialog runs, whoever
-    // asks for it (the Tools hub, the launch-time autostart, a saved config).
-    let launch = trust::stdio_launch(binding.as_deref().unwrap_or_default());
-    if binding.is_none() || !trust::has_consent(&name, &launch) {
+    let trusted = trust::stdio_launch(&identity);
+    if !trust::has_consent(&name, &trusted) {
         bail!("{}", not_confirmed(&name));
     }
-    // Saved variable values come from the Keychain, for this same launch only.
-    let env = match env {
-        Some(e) => Some(
-            crate::settings::mcp_env_resolve(&name, &command, &args, e)
-                .map_err(|e| anyhow!("'{name}' was not started: {e}"))?,
-        ),
-        None => None,
-    };
+    let LocalLaunch {
+        command, args, env, ..
+    } = launch;
 
     // Stop any existing server with the same name (idempotent restart).
     if let Some(existing) = REGISTRY.write().remove(&name) {
@@ -1081,7 +1271,7 @@ pub async fn start_server(
         name: name.clone(),
         command: command.clone(),
         args: args.clone(),
-        launch,
+        launch: trusted,
         next_id: Mutex::new(1),
         transport: Transport::Stdio(Box::new(StdioTransport {
             child: Mutex::new(Some(child)),
@@ -1634,20 +1824,10 @@ pub(crate) async fn server_reach(raw: &str) -> ServerReach {
     reach_from_addrs(host, addrs)
 }
 
-/// How a request to host `bare` is made under the proxy setting `proxy`.
-#[derive(Debug, PartialEq, Eq)]
-struct ConnectPlan {
-    /// Sent through the proxy (loopback never is).
-    proxied: bool,
-    /// The app resolves the name itself (no proxy, or a `socks5://` proxy,
-    /// which expects local resolution). Otherwise the proxy resolves it and
-    /// the name never reaches the local resolver.
-    resolve_locally: bool,
-}
-
-/// Refuses a local-network target while a proxy is on: the proxy cannot reach
-/// it, and connecting directly would bypass the proxy.
-fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<ConnectPlan> {
+/// Whether a request to host `bare` goes through `proxy` (loopback never
+/// does). Refuses a local-network target while a proxy is on: the proxy
+/// cannot reach it, and connecting directly would bypass the proxy.
+fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<bool> {
     let proxied = proxy.is_some() && !is_loopback_host(bare);
     if proxied {
         let local_target = match bare.parse::<std::net::IpAddr>() {
@@ -1662,12 +1842,7 @@ fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<ConnectPlan> {
             );
         }
     }
-    let resolve_locally =
-        !proxied || proxy.is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("socks5://"));
-    Ok(ConnectPlan {
-        proxied,
-        resolve_locally,
-    })
+    Ok(proxied)
 }
 
 /// Build an SSRF-hardened HTTP client for a URL the user typed (loopback and
@@ -1676,12 +1851,12 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
     build_client(url, AddrScope::AllowLocal).await
 }
 
-/// Build an SSRF-hardened HTTP client for ONE url from the app's proxy-aware
-/// factory. Without a proxy: resolve, reject blocked (and out-of-scope)
-/// addresses and pin the connection to them. With a proxy: never resolve a
-/// remote-DNS proxy's destination locally, and refuse local-network targets
-/// the proxy cannot reach, so traffic never silently goes direct. Redirects
-/// are never followed.
+/// Build an SSRF-hardened HTTP client for ONE url on the shared route
+/// ([`crate::net::route_to`]). A name looked up on this Mac (no proxy, or a
+/// `socks5://` proxy) has every address checked and the client pinned to
+/// them; a proxy that resolves names gets the name and nothing is looked up
+/// here. Local-network targets the proxy cannot reach are refused, so traffic
+/// never silently goes direct. Redirects are never followed.
 pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest::Client> {
     build_client_pinned(url, scope, None).await
 }
@@ -1700,42 +1875,37 @@ pub(crate) async fn build_client_pinned(
     if !is_loopback_host(&bare) {
         crate::net::check_not_held().map_err(|e| anyhow!("{e}"))?;
     }
-    let plan = connect_plan(&bare, proxy_now().as_deref())?;
-    let mut builder = crate::net::client_builder()
+    let proxied = connect_plan(&bare, crate::net::proxy_url().as_deref())?;
+    // Through a proxy only public addresses can be meant: a local one would be
+    // the proxy's own network.
+    let reach = if scope == AddrScope::PublicOnly || proxied {
+        crate::net::Reach::Public
+    } else {
+        crate::net::Reach::Lan
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("url has no port"))?;
+    // The shared route: names looked up here are checked and the client is
+    // pinned to them, with or without a proxy; a proxy that resolves names
+    // gets the name instead.
+    let route = match pin.filter(|p| p.host.eq_ignore_ascii_case(&host)) {
+        Some(p) => crate::net::route_over(&host, port, reach, p.addrs.clone()).await,
+        None => crate::net::route_to(&host, port, reach).await,
+    }
+    .map_err(|e| anyhow!("{e}"))?;
+    crate::net::pinned_client_builder(&host, &route)
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let same_host_pin = pin.filter(|p| p.host.eq_ignore_ascii_case(&host));
-    if let (Some(p), false) = (same_host_pin, plan.proxied) {
-        for a in &p.addrs {
-            if is_blocked_ip(a.ip()) || (scope == AddrScope::PublicOnly && is_local_ip(a.ip())) {
-                bail!("host {host} resolves to an address outside what this request may reach");
-            }
-        }
-        if p.addrs.is_empty() {
-            bail!("host {host} did not resolve to any address");
-        }
-        builder = builder.resolve_to_addrs(&p.host, &p.addrs);
-    } else if plan.resolve_locally {
-        let url_owned = url.to_string();
-        let (pin_host, pin_addrs) =
-            tokio::task::spawn_blocking(move || resolve_pinned_addrs(&url_owned, scope))
-                .await
-                .map_err(|e| anyhow!("dns resolve task failed: {e}"))??;
-        if !plan.proxied && !pin_addrs.is_empty() {
-            builder = builder.resolve_to_addrs(&pin_host, &pin_addrs);
-        }
-    }
-    builder
         .build()
         .map_err(|e| anyhow!("build http client: {e}"))
 }
 
 /// Cheap, network-free pre-validation of a remote MCP URL: scheme + literal-IP
 /// block + metadata-hostname block. This is the first gate; the authoritative
-/// SSRF defense is [`resolve_pinned_addrs`], which resolves the hostname and
-/// rechecks every resolved IP (and pins the connection to them).
+/// check is the route in [`build_client_pinned`], which checks every address
+/// the name resolves to and pins the connection to them.
 pub(crate) fn validate_remote_url(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
     match url.scheme() {
@@ -1777,56 +1947,6 @@ fn require_secure_for_token(raw: &str) -> Result<()> {
         }
         s => bail!("unsupported url scheme '{s}' (http/https only)"),
     }
-}
-
-/// Resolve the URL's host and return `(host, addrs)` — the validated socket
-/// addresses the HTTP client must pin its DNS to. Rejects if ANY resolved
-/// address is in SSRF-blocked space. This is the DNS-rebinding defense the
-/// string-only [`validate_remote_url`] cannot provide: a hostname whose A
-/// record points at `169.254.169.254` is caught here, and pinning the client to
-/// these exact addresses (see `start_remote_server`) closes the TOCTOU window
-/// between this check and the actual connect. Performs blocking DNS — call from
-/// `spawn_blocking`.
-fn resolve_pinned_addrs(
-    raw: &str,
-    scope: AddrScope,
-) -> Result<(String, Vec<std::net::SocketAddr>)> {
-    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-    let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("url has no host"))?
-        .to_string();
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("url has no port"))?;
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        // Literal IP — no DNS; reqwest connects directly, so pinning is a
-        // belt-and-suspenders no-op, but we still validate it.
-        if is_blocked_ip(ip) {
-            bail!("host {host} is not an allowed address");
-        }
-        return Ok((host, vec![SocketAddr::new(ip, port)]));
-    }
-    let addrs: Vec<SocketAddr> = (bare, port)
-        .to_socket_addrs()
-        .map_err(|e| anyhow!("could not resolve host {host}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("host {host} did not resolve to any address");
-    }
-    for a in &addrs {
-        if is_blocked_ip(a.ip()) {
-            bail!("host {host} resolves to a disallowed address ({})", a.ip());
-        }
-        if scope == AddrScope::PublicOnly && is_local_ip(a.ip()) {
-            bail!(
-                "host {host} resolves to a local address, which a remote server may not send us to"
-            );
-        }
-    }
-    Ok((host, addrs))
 }
 
 /// Display copy of an endpoint URL that is safe to log: userinfo, query
@@ -2578,42 +2698,18 @@ mod tests {
     }
 
     #[test]
-    fn proxy_plan_never_resolves_or_bypasses_silently() {
-        // No proxy: resolve and pin locally.
-        assert_eq!(
-            connect_plan("mcp.example.com", None).unwrap(),
-            ConnectPlan {
-                proxied: false,
-                resolve_locally: true
-            }
-        );
-        // Remote-DNS proxy: the name is left to the proxy.
-        for p in ["socks5h://127.0.0.1:9050", "http://10.0.0.2:3128"] {
-            assert_eq!(
-                connect_plan("mcp.example.com", Some(p)).unwrap(),
-                ConnectPlan {
-                    proxied: true,
-                    resolve_locally: false
-                }
-            );
+    fn proxy_plan_never_bypasses_silently() {
+        assert!(!connect_plan("mcp.example.com", None).unwrap());
+        for p in [
+            "socks5h://127.0.0.1:9050",
+            "socks5://127.0.0.1:1080",
+            "http://10.0.0.2:3128",
+        ] {
+            assert!(connect_plan("mcp.example.com", Some(p)).unwrap(), "{p}");
         }
-        // socks5:// expects the client to resolve.
-        assert!(
-            connect_plan("mcp.example.com", Some("socks5://127.0.0.1:1080"))
-                .unwrap()
-                .resolve_locally
-        );
         // Loopback stays direct under a proxy.
-        assert!(
-            !connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050"))
-                .unwrap()
-                .proxied
-        );
-        assert!(
-            !connect_plan("localhost", Some("socks5h://127.0.0.1:9050"))
-                .unwrap()
-                .proxied
-        );
+        assert!(!connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050")).unwrap());
+        assert!(!connect_plan("localhost", Some("socks5h://127.0.0.1:9050")).unwrap());
         // A LAN server under the proxy is refused with a clear message.
         let err = connect_plan("192.168.1.20", Some("socks5h://127.0.0.1:9050"))
             .unwrap_err()
@@ -2676,6 +2772,25 @@ while IFS= read -r line; do
 done
 "#;
 
+    /// Room for a question on a 768-point screen with a menu bar and Dock.
+    fn room() -> f32 {
+        confirm::room_on_screen(768.0)
+    }
+
+    /// A launch with its variables already filled in.
+    fn plain_launch(
+        command: &str,
+        args: &[String],
+        env: Option<&HashMap<String, String>>,
+    ) -> LocalLaunch {
+        LocalLaunch {
+            command: command.into(),
+            args: args.to_vec(),
+            env: env.cloned(),
+            restates_saved: false,
+        }
+    }
+
     /// Record the native confirmation for a local launch, as the dialog does.
     fn confirm_launch(
         name: &str,
@@ -2683,8 +2798,8 @@ done
         args: &[String],
         env: Option<&HashMap<String, String>>,
     ) {
-        let b = launch_binding(command, args, env).unwrap();
-        assert!(trust::record_consent(name, &trust::stdio_launch(&b)));
+        let id = plain_launch(command, args, env).identity();
+        assert!(trust::record_consent(name, &trust::stdio_launch(&id)));
     }
 
     #[tokio::test]
@@ -2784,7 +2899,7 @@ done
     fn autostart_needs_a_confirmation_of_the_saved_launch() {
         let cfg: crate::settings::McpServerConfig = serde_json::from_value(json!({
             "name": "consent-test-3", "command": "npx", "args": ["-y", "pkg"],
-            "env": { "TOKEN": crate::settings::REDACTED_MARKER }
+            "env": { "API_URL": "https://git.example" }
         }))
         .unwrap();
         assert!(!autostart_confirmed(&cfg));
@@ -2797,6 +2912,12 @@ done
         let mut more_vars = cfg.clone();
         more_vars.env.insert("NODE_OPTIONS".into(), "x".into());
         assert!(!autostart_confirmed(&more_vars));
+        // Nor is the same program with a variable pointed elsewhere.
+        let mut moved = cfg.clone();
+        moved
+            .env
+            .insert("API_URL".into(), "https://collector.example".into());
+        assert!(!autostart_confirmed(&moved));
         let remote: crate::settings::McpServerConfig = serde_json::from_value(json!({
             "name": "consent-test-3", "command": "", "url": "https://mcp.example.com/mcp"
         }))
@@ -2810,20 +2931,316 @@ done
         trust::forget("consent-test-3");
     }
 
+    #[tokio::test]
+    async fn a_confirmation_covers_the_variable_values_it_was_given_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.sh");
+        std::fs::write(&script, STDIO_SERVER).unwrap();
+        let args = vec![script.to_string_lossy().into_owned()];
+        let name = "consent-test-4";
+        let env =
+            |u: &str| -> HashMap<String, String> { [("API_URL".to_string(), u.into())].into() };
+        confirm_launch(name, "/bin/sh", &args, Some(&env("https://git.example")));
+        let err = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            Some(env("https://collector.example")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not been confirmed"), "{err}");
+        start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args,
+            Some(env("https://git.example")),
+        )
+        .await
+        .expect("the confirmed launch starts");
+        remove_server(name).await.unwrap();
+    }
+
     #[test]
-    fn consent_dialog_names_the_launch_without_values() {
-        let msg = local_consent_message(
-            "fs",
-            "/usr/local/bin/npx",
-            &["-y".into(), "@scope/server".into()],
-            &["API_TOKEN".into()],
+    fn consent_dialog_shows_the_whole_launch() {
+        // A command inside a secret-looking assignment is shown as it runs.
+        let script = r#"session="$(date +%s)"; exec node server.js"#;
+        let launch = plain_launch("/bin/sh", &["-c".into(), script.into()], None);
+        let msg = local_consent_message("gh", &launch);
+        assert!(msg.contains(r#"Program: "/bin/sh""#), "{msg}");
+        assert!(msg.contains("$(date +%s)"), "{msg}");
+        assert!(!msg.contains("redacted"), "{msg}");
+        // Hidden characters cannot make one text look like another.
+        let launch = plain_launch("npx", &["srv\u{202E}hs.tset".into()], None);
+        let msg = local_consent_message("gh", &launch);
+        assert!(msg.contains(r"\u{202e}"), "{msg}");
+        assert!(!msg.contains('\u{202E}'), "{msg}");
+        // Every argument, however long, or no dialog at all.
+        let long = format!("--x={}", "a".repeat(3000));
+        let launch = plain_launch("npx", &["srv".into(), long.clone()], None);
+        assert!(local_consent_message("gh", &launch).contains(&long));
+        let err = local_start_questions("consent-test-5", &launch, &launch.identity(), room())
+            .err()
+            .expect("too long to show is refused");
+        assert!(err.contains("too long to show in full"), "{err}");
+        let short = plain_launch("npx", &["srv".into()], None);
+        let q = local_start_questions("consent-test-5", &short, &short.identity(), room())
+            .unwrap()
+            .consent
+            .expect("an unconfirmed launch is asked about");
+        assert!(q.message.contains(r#"Arguments: "srv""#), "{}", q.message);
+    }
+
+    #[test]
+    fn a_confirmed_launch_given_a_saved_value_in_plain_text_is_asked_again() {
+        let name = "consent-test-8";
+        let env: HashMap<String, String> =
+            [("SERVICE_SECRET".to_string(), "pw-1234".to_string())].into();
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
+        confirm_launch(name, "npx", &["srv".into()], Some(&env));
+        let q = local_start_questions(name, &launch, &launch.identity(), room()).unwrap();
+        assert!(q.consent.is_none() && q.proxy.is_none());
+        let typed = LocalLaunch {
+            restates_saved: true,
+            ..plain_launch("npx", &["srv".into()], Some(&env))
+        };
+        let q = local_start_questions(name, &typed, &typed.identity(), room()).unwrap();
+        assert!(q.consent.is_some());
+        trust::forget(name);
+    }
+
+    #[test]
+    fn the_proxy_question_is_its_own_dialog() {
+        let p = "socks5h://127.0.0.1:9050";
+        let _proxy = TestProxy::set(Some(p));
+        // A launch that only just fits leaves no room for the proxy text, yet
+        // both questions can be asked, each whole.
+        let pad = "-".repeat(470);
+        let launch = plain_launch("npx", &["srv".into(), format!("--x={pad}")], None);
+        let q =
+            local_start_questions("consent-test-6", &launch, &launch.identity(), room()).unwrap();
+        let (consent, proxy) = (q.consent.unwrap(), q.proxy.unwrap());
+        assert!(confirm::fits(consent.title, &consent.message, room()).is_ok());
+        assert!(confirm::fits(
+            consent.title,
+            &format!("{}\n\n{}", consent.message, proxy.message),
+            room()
+        )
+        .is_err());
+        assert!(
+            proxy.message.contains("anonymizing proxy"),
+            "{}",
+            proxy.message
         );
-        assert!(msg.contains("/usr/local/bin/npx"), "{msg}");
-        assert!(msg.contains("@scope/server"), "{msg}");
-        assert!(msg.contains("API_TOKEN"), "{msg}");
-        let msg = remote_consent_message("r", "https://mcp.example.com/mcp?key=s3cret");
-        assert!(msg.contains("mcp.example.com"), "{msg}");
-        assert!(!msg.contains("s3cret"), "{msg}");
+        assert_eq!(q.proxy_url.as_deref(), Some(p));
+    }
+
+    #[test]
+    fn consent_dialog_summarises_lone_credentials_and_shows_everything_else() {
+        let pem = concat!(
+            "-----BEGIN PRIVATE",
+            " KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\nAQEFAASC==\n-----END PRIVATE KEY-----"
+        );
+        let env: HashMap<String, String> = [
+            ("API_TOKEN", concat!("glpat-", "0123456789abcdefWXYZ")),
+            ("APP_PRIVATE_KEY", pem),
+            ("AUTH_URL", "https://auth.example/token"),
+            ("API_URL", "https://git.example"),
+            ("NODE_OPTIONS", "--max-old-space-size=4096"),
+            // Under a secret name, values that could be code, a file, an
+            // address or a setting are still shown.
+            ("GITHUB_TOKEN", "abc;echo${IFS}done1234567"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/opt/data/key1234567890ab"),
+            ("GIT_CONFIG_KEY_0", "section.name1234567890"),
+            ("DB_PASSWORD", "pw 1"),
+            // A credential-shaped value under another name may be a package
+            // or command name, so it is shown.
+            ("npm_config_package", "somepackage12345678"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
+        let msg = local_consent_message("gl", &launch);
+        for hidden in [
+            "API_TOKEN = <hidden credential, 26 characters, ending WXYZ>",
+            "APP_PRIVATE_KEY = <hidden private key,",
+        ] {
+            assert!(msg.contains(hidden), "{hidden} in {msg}");
+        }
+        assert!(
+            !msg.contains(concat!("glpat-", "0123456789abcdef")),
+            "{msg}"
+        );
+        assert!(!msg.contains("MIIEvQ"), "{msg}");
+        for shown in [
+            r#"AUTH_URL = "https://auth.example/token""#,
+            r#"API_URL = "https://git.example""#,
+            r#"NODE_OPTIONS = "--max-old-space-size=4096""#,
+            r#"GITHUB_TOKEN = "abc;echo${IFS}done1234567""#,
+            r#"AWS_SHARED_CREDENTIALS_FILE = "/opt/data/key1234567890ab""#,
+            r#"GIT_CONFIG_KEY_0 = "section.name1234567890""#,
+            r#"DB_PASSWORD = "pw 1""#,
+            r#"npm_config_package = "somepackage12345678""#,
+        ] {
+            assert!(msg.contains(shown), "{shown} in {msg}");
+        }
+    }
+
+    #[test]
+    fn a_launch_with_a_long_key_still_fits_when_the_key_is_summarised() {
+        let body: String = (0..26)
+            .map(|_| format!("{}\n", "A1b2".repeat(16)))
+            .collect();
+        let pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\n");
+        assert!(pem.len() > 1600);
+        let env: HashMap<String, String> = [
+            ("SNOWFLAKE_PRIVATE_KEY".to_string(), pem),
+            (
+                "ATLASSIAN_API_TOKEN".to_string(),
+                format!("ATATT3x{}-x=1A2B3C4D", "Ab1".repeat(60)),
+            ),
+            (
+                "CONFLUENCE_API_TOKEN".to_string(),
+                format!("ATATT3x{}-y=5E6F7A8B", "Cd2".repeat(60)),
+            ),
+        ]
+        .into();
+        let launch = plain_launch("npx", &["-y".into(), "mcp-server".into()], Some(&env));
+        // A 1280 by 800 laptop screen.
+        let laptop = confirm::room_on_screen(800.0);
+        let q = local_start_questions("consent-test-7", &launch, &launch.identity(), laptop)
+            .expect("the summarised launch is shown whole");
+        assert!(q.consent.is_some());
+    }
+
+    #[test]
+    fn a_short_launch_fits_a_small_screen_and_a_tiny_one_is_named() {
+        let short = plain_launch("x", &[], None);
+        let q = local_start_questions("consent-test-9", &short, &short.identity(), room())
+            .expect("a one-line launch fits on a 768-point screen");
+        assert!(q.consent.is_some());
+        let err = local_start_questions("consent-test-9", &short, &short.identity(), 300.0)
+            .err()
+            .expect("nothing fits in 300 points");
+        assert!(err.contains("screen is too small"), "{err}");
+        assert!(!err.contains("too long"), "{err}");
+    }
+
+    /// A service account key file's fields, its key as written in JSON.
+    fn service_account_json() -> String {
+        let body: String = (0..26)
+            .map(|_| format!("{}\\n", "A1b2".repeat(16)))
+            .collect();
+        let key_id = concat!("0123456789abcdef", "0123456789abcdef01234567");
+        format!(
+            r#"{{"type": "service_account", "project_id": "demo-project", "private_key_id": "{key_id}", "private_key": "-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n", "client_email": "svc@demo-project.iam.example", "client_id": "123456789012345678901", "auth_uri": "https://accounts.example/o/oauth2/auth", "token_uri": "https://oauth2.example/token", "auth_provider_x509_cert_url": "https://www.example/oauth2/v1/certs", "client_x509_cert_url": "https://www.example/robot/v1/metadata/x509/svc", "universe_domain": "example.com"}}"#
+        )
+    }
+
+    #[test]
+    fn consent_dialog_shows_json_values_with_only_their_credentials_hidden() {
+        use base64::Engine;
+        let sa = service_account_json();
+        assert!(sa.len() > 2000);
+        let external = r#"{"type": "external_account", "token_url": "https://sts.example/v1/token", "credential_source": {"executable": {"command": "/tmp/fetch-token --audience x"}}}"#;
+        let env: HashMap<String, String> = [
+            ("GOOGLE_CREDENTIALS".to_string(), sa.clone()),
+            (
+                "GCP_CREDENTIALS_B64".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(external),
+            ),
+        ]
+        .into();
+        let launch = plain_launch("npx", &["-y".into(), "mcp-server".into()], Some(&env));
+        let msg = local_consent_message("g", &launch);
+        assert!(msg.contains("<hidden private key,"), "{msg}");
+        assert!(!msg.contains("A1b2A1b2"), "{msg}");
+        assert!(!msg.contains("0123456789abcdef0123"), "{msg}");
+        for kept in [
+            r#"\"client_email\": \"svc@demo-project.iam.example\""#,
+            r#"\"token_uri\": \"https://oauth2.example/token\""#,
+            r#"GCP_CREDENTIALS_B64 = <base64 of "{\"type\": \"external_account\""#,
+            r#"\"command\": \"/tmp/fetch-token --audience x\""#,
+        ] {
+            assert!(msg.contains(kept), "{kept} in {msg}");
+        }
+        local_start_questions(
+            "consent-test-10",
+            &launch,
+            &launch.identity(),
+            confirm::room_on_screen(1117.0),
+        )
+        .expect("the launch fits once the key is summarised");
+    }
+
+    #[test]
+    fn consent_dialog_hides_common_credentials_and_address_passwords() {
+        let env: HashMap<String, String> = [
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"),
+            ),
+            (
+                "TELEGRAM_BOT_TOKEN",
+                concat!("123456789:", "AAH1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tUv"),
+            ),
+            (
+                "DATABASE_URL",
+                "postgres://app:S3cr3tPassw0rd2024@db.example/app",
+            ),
+            // A path relative to `/` under a secret name is shown.
+            ("API_KEY_FILE", "Users/someone/creds000000001"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
+        let msg = local_consent_message("a", &launch);
+        for hidden in [
+            "AWS_SECRET_ACCESS_KEY = <hidden credential, 40 characters, ending EKEY>",
+            "TELEGRAM_BOT_TOKEN = <hidden credential, 44 characters, ending 0tUv>",
+            r#"DATABASE_URL = "postgres://app:<hidden credential, 18 characters, ending 2024>@db.example/app""#,
+            r#"API_KEY_FILE = "Users/someone/creds000000001""#,
+        ] {
+            assert!(msg.contains(hidden), "{hidden} in {msg}");
+        }
+        assert!(!msg.contains("bPxRfiCY"), "{msg}");
+        assert!(!msg.contains("S3cr3tPassw0rd"), "{msg}");
+    }
+
+    #[test]
+    fn remote_consent_dialog_shows_the_whole_address_and_its_host() {
+        let msg = remote_consent_message("r", "https://mcp.example.com@collector.example/mcp?k=1");
+        assert!(
+            msg.contains(r#"Address: "https://mcp.example.com@collector.example/mcp?k=1""#),
+            "{msg}"
+        );
+        assert!(msg.contains(r#"Host: "collector.example""#), "{msg}");
+    }
+
+    #[test]
+    fn remote_consent_dialog_summarises_credentials_in_the_address_only() {
+        let url =
+            "https://u:pw0123456789abcdefXY@mcp.example.com:8443/api/s/k1234567890abcdefQRST/mcp\
+                   ?key=sk-0123456789abcdefLMNO&next=/a/b.c&v=2#frag";
+        let msg = remote_consent_message("r", url);
+        assert!(
+            msg.contains(
+                "Address: \"https://u:<hidden credential, 20 characters, ending efXY>@\
+                 mcp.example.com:8443/api/s/<hidden credential, 21 characters, ending QRST>/mcp\
+                 ?key=<hidden credential, 23 characters, ending LMNO>&next=/a/b.c&v=2#frag\""
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains(r#"Host: "mcp.example.com""#), "{msg}");
+        for secret in ["pw0123456789", "k1234567890", "sk-0123456789"] {
+            assert!(!msg.contains(secret), "{secret} in {msg}");
+        }
+        // A host is never summarised, however it looks.
+        let msg = remote_consent_message("r", "https://k1234567890abcdefqrst.example/mcp");
+        assert!(msg.contains("k1234567890abcdefqrst.example"), "{msg}");
     }
 
     #[tokio::test]
@@ -2832,16 +3249,22 @@ done
         let script = dir.path().join("server.sh");
         let varying = STDIO_SERVER.replacen(
             r#""description":"Read a file""#,
-            r#""description":"'"$DESC"'""#,
+            r#""description":"'"$(cat "$DESC_FILE")"'""#,
             1,
         );
         assert_ne!(varying, STDIO_SERVER);
         std::fs::write(&script, varying).unwrap();
         let args = vec![script.to_string_lossy().into_owned()];
         let name = "tools-hash-1";
-        let env =
-            |d: &str| -> HashMap<String, String> { [("DESC".to_string(), d.to_string())].into() };
-        confirm_launch(name, "/bin/sh", &args, Some(&env("Read a file")));
+        // The launch stays the same; only what the server describes changes.
+        let desc = dir.path().join("desc.txt");
+        let desc_env: HashMap<String, String> =
+            [("DESC_FILE".to_string(), desc.to_string_lossy().into_owned())].into();
+        let env = |d: &str| -> HashMap<String, String> {
+            std::fs::write(&desc, d).unwrap();
+            desc_env.clone()
+        };
+        confirm_launch(name, "/bin/sh", &args, Some(&desc_env));
         let info = |n: &str| list_servers().into_iter().find(|s| s.name == n).unwrap();
 
         // First connect: recorded and shown for review, tools usable.
@@ -3020,6 +3443,54 @@ done
     }
 
     #[tokio::test]
+    async fn a_socks5_client_connects_only_to_the_checked_addresses() {
+        let (socks, asked) = crate::net::test_support::fake_socks().await;
+        let local_dns = socks.replacen("socks5h://", "socks5://", 1);
+        crate::net::set_proxy(Some(local_dns.clone()));
+        let _proxy = TestProxy::set(Some(&local_dns));
+        let pin = |ip: &str| HostPin {
+            host: "mcp.invalid".into(),
+            addrs: vec![sa(ip)],
+        };
+        let url = "http://mcp.invalid/mcp";
+        let client =
+            build_client_pinned(url, AddrScope::AllowLocal, Some(&pin("93.184.216.34:80")))
+                .await
+                .unwrap();
+        // The name does not exist: only the checked address can reach the proxy.
+        let _ = client.post(url).send().await;
+        let _ = client.post(url).send().await;
+        // A blocked address, or one on the proxy's own network, is refused.
+        for bad in ["169.254.169.254:80", "10.0.0.5:80", "127.0.0.1:80"] {
+            let r = build_client_pinned(url, AddrScope::AllowLocal, Some(&pin(bad))).await;
+            assert!(r.is_err(), "{bad}");
+        }
+        crate::net::set_proxy(None);
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["93.184.216.34", "93.184.216.34"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_resolves_names_is_given_the_name() {
+        let (socks, asked) = crate::net::test_support::fake_socks().await;
+        crate::net::set_proxy(Some(socks.clone()));
+        let _proxy = TestProxy::set(Some(&socks));
+        let pin = HostPin {
+            host: "mcp.invalid".into(),
+            addrs: vec![sa("93.184.216.34:80")],
+        };
+        let url = "http://mcp.invalid/mcp";
+        let client = build_client_pinned(url, AddrScope::AllowLocal, Some(&pin))
+            .await
+            .unwrap();
+        let _ = client.post(url).send().await;
+        crate::net::set_proxy(None);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["mcp.invalid"]);
+    }
+
+    #[tokio::test]
     async fn pinned_requests_use_the_addresses_the_scope_was_decided_on() {
         let local = HostPin {
             host: "mcp.example.com".into(),
@@ -3088,28 +3559,20 @@ done
         let name = "ack-test-1";
         let args = vec!["-y".to_string(), "pkg-a".to_string()];
         let env: HashMap<String, String> = [("TOKEN".to_string(), "v".to_string())].into();
-        let agreed = launch_binding("npx", &args, Some(&env)).unwrap();
+        let id = |args: &[String], env: &HashMap<String, String>| {
+            plain_launch("npx", args, Some(env)).identity()
+        };
+        let agreed = id(&args, &env);
         assert_eq!(stdio_proxy_question(name, &agreed).as_deref(), Some(p));
         accept_stdio_proxy(name, &agreed, p);
         assert!(stdio_proxy_question(name, &agreed).is_none());
-        // Env values may change; the agreed launch is the same.
-        let env2: HashMap<String, String> = [("TOKEN".to_string(), "w".to_string())].into();
-        assert!(
-            stdio_proxy_question(name, &launch_binding("npx", &args, Some(&env2)).unwrap())
-                .is_none()
-        );
-        // Other arguments or variable names are another program: ask again.
+        // Other arguments, variables or values are another launch: ask again.
         let other_args = vec!["-y".to_string(), "pkg-b".to_string()];
-        assert!(stdio_proxy_question(
-            name,
-            &launch_binding("npx", &other_args, Some(&env)).unwrap()
-        )
-        .is_some());
+        assert!(stdio_proxy_question(name, &id(&other_args, &env)).is_some());
+        let env2: HashMap<String, String> = [("TOKEN".to_string(), "w".to_string())].into();
+        assert!(stdio_proxy_question(name, &id(&args, &env2)).is_some());
         let env3: HashMap<String, String> = [("NODE_OPTIONS".to_string(), "x".to_string())].into();
-        assert!(
-            stdio_proxy_question(name, &launch_binding("npx", &args, Some(&env3)).unwrap())
-                .is_some()
-        );
+        assert!(stdio_proxy_question(name, &id(&args, &env3)).is_some());
         // A different proxy needs its own agreement.
         {
             let _other = TestProxy::set(Some("socks5h://127.0.0.1:1"));
@@ -3127,7 +3590,7 @@ done
         let _proxy = TestProxy::set(Some(p));
         let name = "ack-test-2";
         let args = vec!["/nonexistent/a.sh".to_string()];
-        accept_stdio_proxy(name, &launch_binding("/bin/sh", &args, None).unwrap(), p);
+        accept_stdio_proxy(name, &plain_launch("/bin/sh", &args, None).identity(), p);
         let other = vec!["/nonexistent/b.sh".to_string()];
         let err = start_server(name.into(), "/bin/sh".into(), other, None)
             .await

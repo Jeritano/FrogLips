@@ -341,6 +341,18 @@ pub async fn route_to(host: &str, port: u16, reach: Reach) -> Result<Route, Rout
     .await
 }
 
+/// [`route_to`] over addresses `host` already resolved to, so one lookup
+/// decides both a policy and the connection. Each is checked as a fresh
+/// lookup would be; a proxy that looks names up itself gets none of them.
+pub async fn route_over(
+    host: &str,
+    port: u16,
+    reach: Reach,
+    addrs: Vec<SocketAddr>,
+) -> Result<Route, RouteError> {
+    route_with(host, port, reach, |_, _| async move { Ok(addrs) }).await
+}
+
 async fn route_with<F, Fut>(
     host: &str,
     port: u16,

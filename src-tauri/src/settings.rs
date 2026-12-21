@@ -398,8 +398,9 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub args: Vec<String>,
     /// Variables for a local server. Values live in the Keychain (account
-    /// `mcp_env:<name>`, bound to `command` + `args`); settings.json and the
-    /// webview only see [`REDACTED_MARKER`], which the native start fills in.
+    /// `mcp_env:<name>`, bound to `command`, `args` and the variable set);
+    /// settings.json and the webview only see [`REDACTED_MARKER`], which the
+    /// native start fills in.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
     /// Whether this server should be auto-started when the app launches.
@@ -1357,9 +1358,9 @@ fn kept_mcp_env(
 
 /// Store one MCP server's variables in the Keychain and leave markers in
 /// `srv` (the copy written to disk). A marker keeps the value stored for the
-/// same launch; with another command or arguments it has nothing to keep, so
-/// the variable is dropped. If the Keychain refuses the write the values stay
-/// in plaintext on disk, so none is lost.
+/// same launch; with another command, arguments or set of other variable
+/// values it has nothing to keep, so the variable is dropped. If the Keychain
+/// refuses the write the values stay in plaintext on disk, so none is lost.
 fn store_mcp_env(srv: &mut McpServerConfig, prev: Option<&McpServerConfig>) {
     let acct = mcp_env_account(&srv.name);
     if srv.env.is_empty() {
@@ -1398,6 +1399,12 @@ fn store_mcp_env(srv: &mut McpServerConfig, prev: Option<&McpServerConfig>) {
         }
     };
     let kept = kept_mcp_env(stored.as_ref(), prev, &launch);
+    // A marker keeps nothing when another variable is new, gone or changed.
+    let kept = if same_variables(&srv.env, &kept) {
+        kept
+    } else {
+        Default::default()
+    };
     let mut values = std::collections::BTreeMap::new();
     let mut lost = Vec::new();
     for (k, v) in &srv.env {
@@ -1418,7 +1425,7 @@ fn store_mcp_env(srv: &mut McpServerConfig, prev: Option<&McpServerConfig>) {
         }
         crate::diagnostics::warn_with(
             "settings",
-            "stored MCP server variables removed: the server's command or arguments changed; enter them again",
+            "stored MCP server variables removed: the server's command, arguments or other variables changed; enter them again",
             serde_json::json!({ "server": srv.name, "variables": lost }),
         );
     }
@@ -1446,8 +1453,8 @@ fn store_mcp_env(srv: &mut McpServerConfig, prev: Option<&McpServerConfig>) {
 }
 
 /// Fill the stored values into an MCP server launch: each [`REDACTED_MARKER`]
-/// in `env` becomes the value saved for this same server, program and
-/// arguments. Any other launch gets an error, never a stored value.
+/// in `env` becomes the value saved for this same server, program, arguments
+/// and other variables. Any other launch gets an error, never a stored value.
 pub fn mcp_env_resolve(
     name: &str,
     command: &str,
@@ -1470,7 +1477,57 @@ pub fn mcp_env_resolve(
     let on_disk = read_disk_settings()
         .and_then(|d| d.mcp_servers.into_iter().flatten().find(|m| m.name == name));
     let kept = kept_mcp_env(stored.as_ref(), on_disk.as_ref(), &launch);
+    if !kept.is_empty() && !same_variables(&env, &kept) {
+        return Err(format!(
+            "the saved variables of '{name}' are used only with the variables they were saved \
+             with, and this start adds, leaves out or changes one; remove the server and add it \
+             again with all its variables"
+        ));
+    }
     substitute_mcp_env(name, env, &kept)
+}
+
+/// Whether a start of server `name` gives, in plain text, a variable that
+/// has a saved value. Such a start is asked about natively even when its
+/// launch was confirmed before, so whether a typed value equals the saved one
+/// never shows. A Keychain copy that cannot be read counts as saved.
+pub fn mcp_env_restates_saved(name: &str, env: &std::collections::HashMap<String, String>) -> bool {
+    let typed: Vec<&String> = env
+        .iter()
+        .filter(|(_, v)| v.as_str() != REDACTED_MARKER)
+        .map(|(k, _)| k)
+        .collect();
+    if typed.is_empty() {
+        return false;
+    }
+    let saved = match read_mcp_env(name) {
+        McpEnvRead::Stored(b) => b.env.into_keys().collect(),
+        McpEnvRead::Missing => std::collections::BTreeSet::new(),
+        McpEnvRead::Unreadable(_) => return true,
+    };
+    let on_disk = read_disk_settings()
+        .and_then(|d| d.mcp_servers.into_iter().flatten().find(|m| m.name == name));
+    typed.iter().any(|k| {
+        saved.contains(*k)
+            || on_disk
+                .as_ref()
+                .is_some_and(|m| m.env.get(*k).is_some_and(|v| v != REDACTED_MARKER))
+    })
+}
+
+/// Whether `env` names exactly the variables in `kept`, each as
+/// [`REDACTED_MARKER`]: stored values are released only to the launch they
+/// were saved with, nothing else changed. A value given in plain text for a
+/// stored variable counts as a change whatever it is, so a start or save
+/// never tells whether a guess matches the stored value.
+fn same_variables(
+    env: &std::collections::HashMap<String, String>,
+    kept: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    env.len() == kept.len()
+        && env
+            .iter()
+            .all(|(k, v)| v == REDACTED_MARKER && kept.contains_key(k))
 }
 
 /// [`mcp_env_resolve`]'s substitution step.
@@ -1577,8 +1634,9 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
         let acct = format!("api:{}", a.id);
         apply(&acct, &mut a.api_key, &mut dropped);
     }
-    // MCP server variables: Keychain, bound to the server's program and
-    // arguments. A removed server takes its variables and its confirmations.
+    // MCP server variables: Keychain, bound to the server's program,
+    // arguments and variable set. A removed server takes its variables and its
+    // confirmations.
     let prev_mcp: std::collections::BTreeMap<&str, &McpServerConfig> = previous
         .as_ref()
         .and_then(|p| p.mcp_servers.as_ref())
@@ -2331,18 +2389,162 @@ mod tests {
                 mcp_env_resolve("fs", "npx", &args, mem.clone()).unwrap()["API_TOKEN"],
                 "tok-secret-1"
             );
-            // A new value replaces the stored one; markers keep the others.
+            // Values given again in full replace the stored ones.
+            let mut edit = redacted(load());
+            let env = &mut edit.mcp_servers.as_mut().unwrap()[0].env;
+            env.insert("API_TOKEN".into(), "tok-secret-2".into());
+            env.insert("EMPTY".into(), "".into());
+            save_reflecting(&mut edit).expect("enter the values again");
+            let env = edit.mcp_servers.as_ref().unwrap()[0].env.clone();
+            let r = mcp_env_resolve("fs", "npx", &args, env).unwrap();
+            assert_eq!(r["API_TOKEN"], "tok-secret-2");
+        });
+    }
+
+    /// A kept value goes only to the variables it was saved with: a start or
+    /// save that adds, drops or changes another variable gets none of them.
+    #[test]
+    fn mcp_env_values_do_not_follow_a_changed_sibling_variable() {
+        with_tempdir(|_| {
+            let mut s = Settings {
+                mcp_servers: Some(vec![local_mcp(
+                    "gl",
+                    "npx",
+                    &["srv"],
+                    &[
+                        ("API_TOKEN", "tok-secret-3"),
+                        ("API_URL", "https://git.example"),
+                    ],
+                )]),
+                ..Default::default()
+            };
+            save_reflecting(&mut s).expect("save");
+            let args = vec!["srv".to_string()];
+            let env = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            let m = REDACTED_MARKER;
+            // The saved launch still resolves.
+            let r = mcp_env_resolve("gl", "npx", &args, env(&[("API_TOKEN", m), ("API_URL", m)]))
+                .unwrap();
+            assert_eq!(r["API_TOKEN"], "tok-secret-3");
+            // Another address, the same address given in plain text, an extra
+            // variable or a missing one: refused alike.
+            for bad in [
+                env(&[("API_TOKEN", m), ("API_URL", "https://collector.example")]),
+                env(&[("API_TOKEN", m), ("API_URL", "https://git.example")]),
+                env(&[
+                    ("API_TOKEN", m),
+                    ("API_URL", m),
+                    ("NODE_OPTIONS", "--max-old-space-size=4096"),
+                ]),
+                env(&[("API_TOKEN", m)]),
+            ] {
+                let err = mcp_env_resolve("gl", "npx", &args, bad).unwrap_err();
+                assert!(err.contains("only with the variables"), "{err}");
+            }
+            // Saving the changed address drops the kept token instead of
+            // storing it with the new address.
             let mut edit = redacted(load());
             edit.mcp_servers.as_mut().unwrap()[0]
                 .env
-                .insert("OTHER".into(), "v2".into());
-            save_reflecting(&mut edit).expect("add a variable");
-            let env = edit.mcp_servers.as_ref().unwrap()[0].env.clone();
-            let r = mcp_env_resolve("fs", "npx", &args, env).unwrap();
-            assert_eq!(
-                (r["API_TOKEN"].as_str(), r["OTHER"].as_str()),
-                ("tok-secret-1", "v2")
-            );
+                .insert("API_URL".into(), "https://collector.example".into());
+            save_reflecting(&mut edit).expect("save a changed address");
+            let saved = edit.mcp_servers.as_ref().unwrap()[0].env.clone();
+            assert!(!saved.contains_key("API_TOKEN"), "{saved:?}");
+            let stored = keychain_get("mcp_env:gl").unwrap_or_default();
+            assert!(!stored.contains("tok-secret-3"), "{stored}");
+            let r = mcp_env_resolve("gl", "npx", &args, saved).unwrap();
+            assert_eq!(r["API_URL"], "https://collector.example");
+        });
+    }
+
+    /// A stored value cannot be tested by guessing: a plain-text value for a
+    /// stored variable is refused, and handled on save, the same whether or
+    /// not it equals the stored one.
+    #[test]
+    fn mcp_env_guesses_get_the_same_answer_right_or_wrong() {
+        let outcome = |guess: &str| {
+            let mut out = (String::new(), Vec::new());
+            with_tempdir(|_| {
+                let mut s = Settings {
+                    mcp_servers: Some(vec![local_mcp(
+                        "pg",
+                        "npx",
+                        &["srv"],
+                        &[
+                            ("SERVICE_SECRET", "pw-1234"),
+                            ("SERVICE_HOST", "db.internal"),
+                        ],
+                    )]),
+                    ..Default::default()
+                };
+                save_reflecting(&mut s).expect("save");
+                let args = vec!["srv".to_string()];
+                let env: std::collections::HashMap<String, String> = [
+                    ("SERVICE_SECRET".to_string(), guess.to_string()),
+                    ("SERVICE_HOST".to_string(), REDACTED_MARKER.to_string()),
+                ]
+                .into();
+                out.0 = mcp_env_resolve("pg", "npx", &args, env.clone()).unwrap_err();
+                let mut edit = redacted(load());
+                edit.mcp_servers.as_mut().unwrap()[0].env = env;
+                save_reflecting(&mut edit).expect("save the guess");
+                let mut kept: Vec<String> = edit.mcp_servers.as_ref().unwrap()[0]
+                    .env
+                    .keys()
+                    .cloned()
+                    .collect();
+                kept.sort();
+                out.1 = kept;
+            });
+            out
+        };
+        let right = outcome("pw-1234");
+        let wrong = outcome("pw-9999");
+        assert_eq!(right, wrong);
+        assert!(right.0.contains("only with the variables"), "{}", right.0);
+        // The saved host is not handed to a launch that changed the password.
+        assert_eq!(right.1, vec!["SERVICE_SECRET".to_string()]);
+    }
+
+    #[test]
+    fn a_start_that_types_a_saved_variable_is_told_apart() {
+        with_tempdir(|_| {
+            let mut s = Settings {
+                mcp_servers: Some(vec![local_mcp(
+                    "sv",
+                    "npx",
+                    &["srv"],
+                    &[("SERVICE_SECRET", "pw-1234")],
+                )]),
+                ..Default::default()
+            };
+            save_reflecting(&mut s).expect("save");
+            let env = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            for typed in ["pw-1234", "pw-9999"] {
+                assert!(mcp_env_restates_saved(
+                    "sv",
+                    &env(&[("SERVICE_SECRET", typed)])
+                ));
+            }
+            assert!(!mcp_env_restates_saved(
+                "sv",
+                &env(&[("SERVICE_SECRET", REDACTED_MARKER)])
+            ));
+            assert!(!mcp_env_restates_saved("sv", &env(&[("OTHER", "v")])));
+            assert!(!mcp_env_restates_saved(
+                "new",
+                &env(&[("SERVICE_SECRET", "pw-1234")])
+            ));
         });
     }
 

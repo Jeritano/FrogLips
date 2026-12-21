@@ -72,7 +72,8 @@ pub fn response(head: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A SOCKS5 proxy that records the names it is asked for and refuses them all.
+/// A SOCKS5 proxy that records the names (or IPv4 addresses) it is asked for
+/// and refuses them all.
 pub async fn fake_socks() -> (String, Arc<Mutex<Vec<String>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("socks5h://{}", l.local_addr().unwrap());
@@ -97,6 +98,12 @@ pub async fn fake_socks() -> (String, Arc<Mutex<Vec<String>>>) {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&name).into_owned());
+            } else if head[3] == 1 {
+                // IPv4: the first octet came with the head.
+                let mut rest = [0u8; 5];
+                let _ = s.read_exact(&mut rest).await;
+                let ip = std::net::Ipv4Addr::new(head[4], rest[0], rest[1], rest[2]);
+                log.lock().unwrap().push(ip.to_string());
             } else {
                 log.lock().unwrap().push("an address".into());
             }
