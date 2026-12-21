@@ -328,11 +328,14 @@
   },
 
   "startupCodeFolders": {
-    "_doc": "Folders relative to $HOME (a `*` matches within one name) where matching entries run as code every time a tool starts: .pth files and usercustomize/sitecustomize in the Python user site, Jupyter config files. A matching entry, and anything inside it, is refused by every write gate and write-denied in the shell cage; the folder and every folder above it may not be created, renamed or removed there, so pip install --user inside the agent shell works only when the user site already exists. Ordinary packages in the folder stay writable.",
+    "_doc": "Folders relative to $HOME (a `*` matches within one name, an empty path is home itself) where matching entries run as code every time a tool starts: .pth files and usercustomize/sitecustomize in the Python user site, Jupyter config files, and the module folders Node falls back to for a package a program asks for but does not ship (the global folders, and node_modules in home and the folders above the app's own package cache, which every Node program under home searches). A matching entry, and anything inside it, is refused by every write gate and write-denied in the shell cage; the folder and every folder above it may not be created, renamed or removed there, so pip install --user inside the agent shell works only when the user site already exists. Ordinary packages in the folder stay writable.",
     "folders": [
       { "path": "Library/Python/*/lib/python/site-packages", "names": ["*.pth", "usercustomize", "usercustomize.*", "sitecustomize", "sitecustomize.*"] },
       { "path": ".local/lib/python*/site-packages", "names": ["*.pth", "usercustomize", "usercustomize.*", "sitecustomize", "sitecustomize.*"] },
-      { "path": ".jupyter", "names": ["*_config.py"] }
+      { "path": ".jupyter", "names": ["*_config.py"] },
+      { "path": "", "names": ["node_modules", ".node_modules", ".node_libraries"] },
+      { "path": "Library", "names": ["node_modules"] },
+      { "path": "Library/Application Support", "names": ["node_modules"] }
     ]
   },
 

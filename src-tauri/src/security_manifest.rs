@@ -898,6 +898,32 @@ mod tests {
         assert!(!lvl("/Users/u/projects"));
     }
 
+    /// The folders Node falls back to for a missing package are protected in
+    /// home and above the app's own folder, not in projects.
+    #[test]
+    fn node_fallback_module_folders_are_protected_in_home_only() {
+        let rows = ProtectedRows::for_home(Some(Path::new("/Users/u")));
+        let w = |p: &str| rows.blocks_write(Path::new(p));
+        for p in [
+            "/Users/u/node_modules/supports-color/index.js",
+            "/Users/u/NODE_MODULES",
+            "/Users/u/.node_modules/x.js",
+            "/Users/u/.node_libraries/x/index.js",
+            "/Users/u/Library/node_modules/x/index.js",
+            "/Users/u/Library/Application Support/node_modules/x/index.js",
+        ] {
+            assert!(w(p), "{p}");
+        }
+        for p in [
+            "/Users/u/proj/node_modules/x/index.js",
+            "/Users/u/Documents/app/node_modules/.bin/x",
+            "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
+            "/Users/u/node_modules_old/x.js",
+        ] {
+            assert!(!w(p), "{p}");
+        }
+    }
+
     #[test]
     fn data_volume_spelling_is_folded_onto_the_firmlinked_one() {
         let t = tempfile::tempdir().unwrap();

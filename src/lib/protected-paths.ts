@@ -84,19 +84,25 @@ type StartupFolder = { path: string; names: string[] };
 const STARTUP_FOLDERS: readonly StartupFolder[] =
   securityManifest.startupCodeFolders.folders;
 
+/** A startup-code folder's names below home as regex bodies; none for home. */
+const folderParts = (path: string): string[] => {
+  const folded = foldPath(path);
+  return folded ? folded.split("/").map(globRe) : [];
+};
+
 /** Entries in startup-code folders (`*.pth` in the Python user site). */
 const STARTUP_ENTRY_RES: readonly RegExp[] = STARTUP_FOLDERS.map(
   (f) =>
     new RegExp(
-      `^${HOME_ROOT}/${foldPath(f.path).split("/").map(globRe).join("/")}/(?:${f.names
-        .map((n) => globRe(foldName(n)))
-        .join("|")})(?:/|$)`,
+      `^${HOME_ROOT}${folderParts(f.path)
+        .map((p) => `/${p}`)
+        .join("")}/(?:${f.names.map((n) => globRe(foldName(n))).join("|")})(?:/|$)`,
     ),
 );
 
 /** A startup-code folder or a folder between home and it. */
 const STARTUP_LEVEL_RES: readonly RegExp[] = STARTUP_FOLDERS.flatMap((f) => {
-  const parts = foldPath(f.path).split("/").map(globRe);
+  const parts = folderParts(f.path);
   return parts.map(
     (_, i) => new RegExp(`^${HOME_ROOT}/${parts.slice(0, i + 1).join("/")}$`),
   );

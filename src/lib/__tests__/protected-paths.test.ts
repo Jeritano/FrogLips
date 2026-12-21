@@ -79,6 +79,31 @@ describe("protected-paths", () => {
     ).toBe(false);
   });
 
+  it("protects Node's fallback module folders in home, not in projects", () => {
+    for (const p of [
+      "/Users/u/node_modules/supports-color/index.js",
+      "~/node_modules",
+      "/Users/u/.node_modules/x.js",
+      "/Users/u/.node_libraries/x/index.js",
+      "/Users/u/Library/node_modules/x/index.js",
+      "/Users/u/Library/Application Support/node_modules/x/index.js",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/proj/node_modules/x/index.js",
+      "/Users/u/Documents/app/node_modules/.bin/x",
+      "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
+      "/Users/u/node_modules_old/x.js",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
+    expect(holdsProtectedPath(foldPath("/Users/u/Library/Application Support"))).toBe(
+      true,
+    );
+    expect(holdsProtectedPath(foldPath("/Users/u/proj"))).toBe(false);
+  });
+
   it("reads the data volume's spelling of home as home", () => {
     expect(
       matchesProtectedPath(

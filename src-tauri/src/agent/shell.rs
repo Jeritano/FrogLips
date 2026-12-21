@@ -2598,6 +2598,33 @@ mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.
     }
 
     #[test]
+    fn caged_child_cannot_plant_node_fallback_modules_but_can_install_in_projects() {
+        let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
+        for d in ["proj", "Library/Application Support", ".npm"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+mkdir -p node_modules/supports-color 2>/dev/null && echo "PLANTED home"
+mkdir -p .node_modules/x 2>/dev/null && echo "PLANTED global"
+mkdir -p "Library/Application Support/node_modules/x" 2>/dev/null && echo "PLANTED support"
+mkdir -p Library/node_modules 2>/dev/null && echo "PLANTED library"
+mkdir -p proj/node_modules/dep && echo "x" > proj/node_modules/dep/index.js && echo "INSTALLED project"
+mkdir -p .npm/_npx/0a/node_modules/x && echo "CACHED npx"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("PLANTED"), "{out}");
+        assert!(
+            out.contains("INSTALLED project") && out.contains("CACHED npx"),
+            "{out}"
+        );
+        assert!(!home.join("node_modules").exists());
+    }
+
+    #[test]
     fn build_tool_folders_are_made_before_the_cage_and_then_stay_put() {
         let (_d, home, prep) = sparse_home();
         // cargo and julia are installed here; docker and ipython are not.
