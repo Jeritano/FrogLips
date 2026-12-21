@@ -21,6 +21,7 @@ struct Patterns {
     name_value: Regex,
     prefix_token: Regex,
     shapes: Vec<Regex>,
+    whole_shapes: Vec<Regex>,
     telegram_path: Regex,
 }
 
@@ -73,6 +74,11 @@ static PATTERNS: Lazy<Patterns> = Lazy::new(|| {
             r"(?P<pre>^|[^A-Za-z0-9_])(?P<tok>(?:{prefix_alt})[A-Za-z0-9_.+/=\-]{{{body},}})"
         )),
         shapes: sp.token_shapes.iter().map(|s| re(s)).collect(),
+        whole_shapes: sp
+            .token_shapes
+            .iter()
+            .map(|s| re(&format!("^(?:{s})$")))
+            .collect(),
         telegram_path: re(r"^bot[0-9]{6,12}:[A-Za-z0-9_-]{30,}$"),
     }
 });
@@ -212,6 +218,11 @@ pub fn looks_secret(s: &str) -> bool {
         || p.shapes.iter().any(|r| r.is_match(s))
         || has_auth_secret(s)
         || url_has_userinfo(s)
+}
+
+/// Whether the whole of `s` is one of the manifest's token shapes.
+pub fn is_token_shape(s: &str) -> bool {
+    PATTERNS.whole_shapes.iter().any(|r| r.is_match(s))
 }
 
 fn url_has_userinfo(s: &str) -> bool {

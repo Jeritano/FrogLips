@@ -320,8 +320,10 @@ const SIGN_IN_TITLE: &str = "Sign in with another service?";
 /// continue. Cancel is the default; closing the dialog counts as Cancel. A
 /// question too long to show whole is refused.
 async fn confirm_sign_in(app: &tauri::AppHandle, message: String) -> Result<()> {
-    if !super::confirm::fits(SIGN_IN_TITLE, &message) {
-        bail!("sign-in stopped: the sites involved are too long to show for confirmation");
+    let room = super::confirm::room(app);
+    if let Err(why) = super::confirm::fits(SIGN_IN_TITLE, &message, room) {
+        let why = why.reason("the sites involved are too long to show for confirmation");
+        bail!("sign-in stopped: {why}");
     }
     if !super::confirm::ask(app, SIGN_IN_TITLE, message, "Continue").await {
         bail!("sign-in cancelled");

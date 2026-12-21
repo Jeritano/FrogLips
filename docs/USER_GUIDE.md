@@ -517,13 +517,21 @@ On **Installed**, click **+ Add manually** and choose a type:
 The first time a server starts or connects, Froglips asks in a separate
 window whether to allow it, showing the program, every argument and every
 variable with its value in full (or the server's whole address and the host
-it reaches). Hidden characters, right-to-left letters, emoji and letters that
-imitate others are shown as codes such as `\u{202e}`. A token or private key
-under a secret name such as `API_TOKEN`, and a token inside an address, is
-shown as its kind, length and last four characters, for example
-`<hidden credential, 40 characters, ending abcd>`; any other value is shown
-whole. A launch too long to show in full on your smallest screen is refused;
-put long arguments or values in a configuration file or a script instead.
+it reaches). Hidden characters, right-to-left letters, emoji, letters and
+digits drawn like plain ASCII ones (such as a dotless `ı`), a letter of
+another script inside a word (such as a Cyrillic `а` among Latin letters),
+and a word mixing scripts or made only of letters that look Latin are shown
+as codes such as `\u{202e}`. A token, base64 secret or private key under a secret name such
+as `API_TOKEN`, a token or token-like password inside an address, and a
+credential field inside JSON (such as a key file's `private_key`) are shown
+as kind, length and last four characters, for example
+`<hidden credential, 40 characters, ending abcd>`; JSON in base64 is shown
+decoded the same way. Any other value is shown whole: a password with
+symbols, for instance, could be code, so it is shown. A launch too long to
+show in full on the screen Froglips is on (or the one with the menu bar, if
+shorter) is refused; put long arguments or values in a configuration file or
+a script instead. If the screen is too small for any confirmation, Froglips
+says so; move it to a larger screen.
 With the proxy on, its question follows in a second window. **Cancel** is the
 default. Only a server you allowed this way is started automatically when
 Froglips opens; one you have not allowed yet (for example a server saved by

@@ -729,9 +729,9 @@ impl LocalLaunch {
     }
 
     /// The program, every argument and every variable as the confirmation
-    /// shows them: quoted, with invisible characters made visible. Only a
-    /// value that is one credential and nothing else, under a secret name, is
-    /// summarised (see [`hides_value`]), whether typed or from the Keychain.
+    /// shows them: quoted, with invisible characters made visible. Only
+    /// credentials are summarised (see [`shown_value`]), whether typed or
+    /// from the Keychain.
     fn details(&self) -> String {
         let args = if self.args.is_empty() {
             "none".to_string()
@@ -748,14 +748,7 @@ impl LocalLaunch {
             " none".to_string()
         } else {
             vars.iter()
-                .map(|(k, v)| {
-                    let key = confirm::shown_name(k);
-                    if hides_value(k, v) {
-                        format!("\n  {key} = {}", confirm::credential_summary(v))
-                    } else {
-                        format!("\n  {key} = {}", confirm::shown(v))
-                    }
-                })
+                .map(|(k, v)| format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v)))
                 .collect()
         };
         format!(
@@ -771,6 +764,22 @@ impl LocalLaunch {
 /// means, so a credential-shaped value under any other name is shown.
 fn hides_value(key: &str, value: &str) -> bool {
     crate::redact::name_is_secret(key) && confirm::credential_shaped(value)
+}
+
+/// Variable `key`'s `value` as the start confirmation shows it: whole, but
+/// credentials summarised and JSON in base64 decoded.
+fn shown_value(key: &str, value: &str) -> String {
+    if let Some(json) = confirm::base64_json(value) {
+        let json = confirm::json_summarised(&json).unwrap_or(json);
+        return format!("<base64 of {}>", confirm::shown(&json));
+    }
+    if let Some(json) = confirm::json_summarised(value) {
+        return confirm::shown(&json);
+    }
+    if hides_value(key, value) {
+        return confirm::credential_summary(value);
+    }
+    confirm::shown(&confirm::address_summarised(value))
 }
 
 fn proxy_ack_key(name: &str, binding: &str, proxy: &str) -> String {
@@ -933,7 +942,7 @@ pub async fn confirm_local_start(
     launch: &LocalLaunch,
 ) -> std::result::Result<(), String> {
     let identity = launch.identity();
-    let questions = local_start_questions(name, launch, &identity)?;
+    let questions = local_start_questions(name, launch, &identity, confirm::room(app))?;
     for q in [&questions.consent, &questions.proxy].into_iter().flatten() {
         if !confirm::ask(app, q.title, q.message.clone(), q.accept).await {
             return Err(format!("'{name}' was not started."));
@@ -968,11 +977,12 @@ struct StartQuestions {
 }
 
 /// What [`confirm_local_start`] asks for the launch with `identity`. Refused
-/// when a question cannot be shown whole on this screen.
+/// when a question cannot be shown whole in `room` (see [`confirm::room`]).
 fn local_start_questions(
     name: &str,
     launch: &LocalLaunch,
     identity: &str,
+    room: f32,
 ) -> std::result::Result<StartQuestions, String> {
     let asked_before = trust::has_consent(name, &trust::stdio_launch(identity));
     let consent = (launch.restates_saved || !asked_before).then(|| Question {
@@ -986,16 +996,15 @@ fn local_start_questions(
         message: stdio_proxy_message(name, &launch.command),
         accept: "Start",
     });
-    if [&consent, &proxy]
-        .into_iter()
-        .flatten()
-        .any(|q| !confirm::fits(q.title, &q.message))
-    {
-        return Err(format!(
-            "'{name}' was not started: its program, arguments and variables are too long to \
-             show in full for confirmation on this screen. Put long arguments or values in a \
-             configuration file or a script and start that instead."
-        ));
+    for q in [&consent, &proxy].into_iter().flatten() {
+        confirm::fits(q.title, &q.message, room).map_err(|why| {
+            let why = why.reason(
+                "its program, arguments and variables are too long to show in full for \
+                 confirmation on this screen. Put long arguments or values in a \
+                 configuration file or a script and start that instead.",
+            );
+            format!("'{name}' was not started: {why}")
+        })?;
     }
     Ok(StartQuestions {
         consent,
@@ -1018,11 +1027,10 @@ pub async fn confirm_remote(
     validate_remote_url(url).map_err(|e| format!("'{name}' was not connected: {e:#}"))?;
     let title = "Connect to this MCP server?";
     let msg = remote_consent_message(name, url);
-    if !confirm::fits(title, &msg) {
-        return Err(format!(
-            "'{name}' was not connected: its address is too long to show in full for \
-             confirmation on this screen."
-        ));
+    if let Err(why) = confirm::fits(title, &msg, confirm::room(app)) {
+        let why =
+            why.reason("its address is too long to show in full for confirmation on this screen.");
+        return Err(format!("'{name}' was not connected: {why}"));
     }
     if !confirm::ask(app, title, msg, "Connect").await {
         return Err(format!("'{name}' was not connected."));
@@ -2764,6 +2772,11 @@ while IFS= read -r line; do
 done
 "#;
 
+    /// Room for a question on a 768-point screen with a menu bar and Dock.
+    fn room() -> f32 {
+        confirm::room_on_screen(768.0)
+    }
+
     /// A launch with its variables already filled in.
     fn plain_launch(
         command: &str,
@@ -2967,12 +2980,12 @@ done
         let long = format!("--x={}", "a".repeat(3000));
         let launch = plain_launch("npx", &["srv".into(), long.clone()], None);
         assert!(local_consent_message("gh", &launch).contains(&long));
-        let err = local_start_questions("consent-test-5", &launch, &launch.identity())
+        let err = local_start_questions("consent-test-5", &launch, &launch.identity(), room())
             .err()
             .expect("too long to show is refused");
         assert!(err.contains("too long to show in full"), "{err}");
         let short = plain_launch("npx", &["srv".into()], None);
-        let q = local_start_questions("consent-test-5", &short, &short.identity())
+        let q = local_start_questions("consent-test-5", &short, &short.identity(), room())
             .unwrap()
             .consent
             .expect("an unconfirmed launch is asked about");
@@ -2986,13 +2999,13 @@ done
             [("SERVICE_SECRET".to_string(), "pw-1234".to_string())].into();
         let launch = plain_launch("npx", &["srv".into()], Some(&env));
         confirm_launch(name, "npx", &["srv".into()], Some(&env));
-        let q = local_start_questions(name, &launch, &launch.identity()).unwrap();
+        let q = local_start_questions(name, &launch, &launch.identity(), room()).unwrap();
         assert!(q.consent.is_none() && q.proxy.is_none());
         let typed = LocalLaunch {
             restates_saved: true,
             ..plain_launch("npx", &["srv".into()], Some(&env))
         };
-        let q = local_start_questions(name, &typed, &typed.identity()).unwrap();
+        let q = local_start_questions(name, &typed, &typed.identity(), room()).unwrap();
         assert!(q.consent.is_some());
         trust::forget(name);
     }
@@ -3003,15 +3016,18 @@ done
         let _proxy = TestProxy::set(Some(p));
         // A launch that only just fits leaves no room for the proxy text, yet
         // both questions can be asked, each whole.
-        let pad = "-".repeat(300);
+        let pad = "-".repeat(470);
         let launch = plain_launch("npx", &["srv".into(), format!("--x={pad}")], None);
-        let q = local_start_questions("consent-test-6", &launch, &launch.identity()).unwrap();
+        let q =
+            local_start_questions("consent-test-6", &launch, &launch.identity(), room()).unwrap();
         let (consent, proxy) = (q.consent.unwrap(), q.proxy.unwrap());
-        assert!(confirm::fits(consent.title, &consent.message));
-        assert!(!confirm::fits(
+        assert!(confirm::fits(consent.title, &consent.message, room()).is_ok());
+        assert!(confirm::fits(
             consent.title,
-            &format!("{}\n\n{}", consent.message, proxy.message)
-        ));
+            &format!("{}\n\n{}", consent.message, proxy.message),
+            room()
+        )
+        .is_err());
         assert!(
             proxy.message.contains("anonymizing proxy"),
             "{}",
@@ -3092,9 +3108,106 @@ done
         ]
         .into();
         let launch = plain_launch("npx", &["-y".into(), "mcp-server".into()], Some(&env));
-        let q = local_start_questions("consent-test-7", &launch, &launch.identity())
+        // A 1280 by 800 laptop screen.
+        let laptop = confirm::room_on_screen(800.0);
+        let q = local_start_questions("consent-test-7", &launch, &launch.identity(), laptop)
             .expect("the summarised launch is shown whole");
         assert!(q.consent.is_some());
+    }
+
+    #[test]
+    fn a_short_launch_fits_a_small_screen_and_a_tiny_one_is_named() {
+        let short = plain_launch("x", &[], None);
+        let q = local_start_questions("consent-test-9", &short, &short.identity(), room())
+            .expect("a one-line launch fits on a 768-point screen");
+        assert!(q.consent.is_some());
+        let err = local_start_questions("consent-test-9", &short, &short.identity(), 300.0)
+            .err()
+            .expect("nothing fits in 300 points");
+        assert!(err.contains("screen is too small"), "{err}");
+        assert!(!err.contains("too long"), "{err}");
+    }
+
+    /// A service account key file's fields, its key as written in JSON.
+    fn service_account_json() -> String {
+        let body: String = (0..26)
+            .map(|_| format!("{}\\n", "A1b2".repeat(16)))
+            .collect();
+        let key_id = concat!("0123456789abcdef", "0123456789abcdef01234567");
+        format!(
+            r#"{{"type": "service_account", "project_id": "demo-project", "private_key_id": "{key_id}", "private_key": "-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n", "client_email": "svc@demo-project.iam.example", "client_id": "123456789012345678901", "auth_uri": "https://accounts.example/o/oauth2/auth", "token_uri": "https://oauth2.example/token", "auth_provider_x509_cert_url": "https://www.example/oauth2/v1/certs", "client_x509_cert_url": "https://www.example/robot/v1/metadata/x509/svc", "universe_domain": "example.com"}}"#
+        )
+    }
+
+    #[test]
+    fn consent_dialog_shows_json_values_with_only_their_credentials_hidden() {
+        use base64::Engine;
+        let sa = service_account_json();
+        assert!(sa.len() > 2000);
+        let external = r#"{"type": "external_account", "token_url": "https://sts.example/v1/token", "credential_source": {"executable": {"command": "/tmp/fetch-token --audience x"}}}"#;
+        let env: HashMap<String, String> = [
+            ("GOOGLE_CREDENTIALS".to_string(), sa.clone()),
+            (
+                "GCP_CREDENTIALS_B64".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(external),
+            ),
+        ]
+        .into();
+        let launch = plain_launch("npx", &["-y".into(), "mcp-server".into()], Some(&env));
+        let msg = local_consent_message("g", &launch);
+        assert!(msg.contains("<hidden private key,"), "{msg}");
+        assert!(!msg.contains("A1b2A1b2"), "{msg}");
+        assert!(!msg.contains("0123456789abcdef0123"), "{msg}");
+        for kept in [
+            r#"\"client_email\": \"svc@demo-project.iam.example\""#,
+            r#"\"token_uri\": \"https://oauth2.example/token\""#,
+            r#"GCP_CREDENTIALS_B64 = <base64 of "{\"type\": \"external_account\""#,
+            r#"\"command\": \"/tmp/fetch-token --audience x\""#,
+        ] {
+            assert!(msg.contains(kept), "{kept} in {msg}");
+        }
+        local_start_questions(
+            "consent-test-10",
+            &launch,
+            &launch.identity(),
+            confirm::room_on_screen(1117.0),
+        )
+        .expect("the launch fits once the key is summarised");
+    }
+
+    #[test]
+    fn consent_dialog_hides_common_credentials_and_address_passwords() {
+        let env: HashMap<String, String> = [
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"),
+            ),
+            (
+                "TELEGRAM_BOT_TOKEN",
+                concat!("123456789:", "AAH1bC2dE3fG4hI5jK6lM7nO8pQ9rS0tUv"),
+            ),
+            (
+                "DATABASE_URL",
+                "postgres://app:S3cr3tPassw0rd2024@db.example/app",
+            ),
+            // A path relative to `/` under a secret name is shown.
+            ("API_KEY_FILE", "Users/someone/creds000000001"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let launch = plain_launch("npx", &["srv".into()], Some(&env));
+        let msg = local_consent_message("a", &launch);
+        for hidden in [
+            "AWS_SECRET_ACCESS_KEY = <hidden credential, 40 characters, ending EKEY>",
+            "TELEGRAM_BOT_TOKEN = <hidden credential, 44 characters, ending 0tUv>",
+            r#"DATABASE_URL = "postgres://app:<hidden credential, 18 characters, ending 2024>@db.example/app""#,
+            r#"API_KEY_FILE = "Users/someone/creds000000001""#,
+        ] {
+            assert!(msg.contains(hidden), "{hidden} in {msg}");
+        }
+        assert!(!msg.contains("bPxRfiCY"), "{msg}");
+        assert!(!msg.contains("S3cr3tPassw0rd"), "{msg}");
     }
 
     #[test]
