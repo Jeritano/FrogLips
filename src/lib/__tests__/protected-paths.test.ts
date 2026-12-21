@@ -20,6 +20,7 @@ describe("protected-paths", () => {
   it("matches protected entries component-wise after folding", () => {
     expect(matchesProtectedPath(foldPath("/Users/u/.SSH/id_rsa"))).toBe(true);
     expect(matchesProtectedPath(foldPath("/Users/u/.\u017F\u017Fh"))).toBe(true);
+    expect(matchesProtectedPath(foldPath("/Users/u/.\u1E9Eh/id_rsa"))).toBe(true);
     expect(matchesProtectedPath(foldPath("/etc/hosts"))).toBe(true);
     expect(matchesProtectedPath(foldPath("/Users/u/.sshx/a"))).toBe(false);
     expect(matchesProtectedPath(foldPath("/etcx/a"))).toBe(false);
@@ -116,6 +117,7 @@ describe("protected-paths", () => {
 
   it("flags only hidden names whose spelling folds to plain ASCII", () => {
     expect(isLookalikeHiddenName(".z\u017Fhenv")).toBe(true);
+    expect(isLookalikeHiddenName(".pgpa\u1E9E")).toBe(true);
     expect(isLookalikeHiddenName(".zshenv")).toBe(false);
     expect(isLookalikeHiddenName("Stra\u00DFe.md")).toBe(false);
     expect(isLookalikeHiddenName(".caf\u00E9")).toBe(false);

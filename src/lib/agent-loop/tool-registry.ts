@@ -1059,7 +1059,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Apply a unified diff across ONE OR MORE files in a single approval — the best tool for a coordinated change (e.g. a rename touching several call sites). Atomic: if any hunk fails to match, NOTHING is written. Use standard unified-diff format with `--- a/path`, `+++ b/path`, `@@` hunks; create a new file with `--- /dev/null`. Context + removed lines must match the file EXACTLY (no fuzz). Does not delete files (use delete_path). Requires user approval.",
+        "Apply a unified diff across ONE OR MORE files in a single approval — the best tool for a coordinated change (e.g. a rename touching several call sites). Atomic: if any hunk fails to match, NOTHING is written. Use standard unified-diff format with `--- a/path`, `+++ b/path`, `@@` hunks; create a new file with `--- /dev/null` (refused if that file already exists). Context + removed lines must match the file EXACTLY (no fuzz). Does not delete files (use delete_path). Requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3024,7 +3024,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Move or rename a file or directory within the workspace. Refuses to clobber an existing destination unless overwrite=true. ALWAYS requires user approval. Cheaper than run_shell mv.",
+        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. ALWAYS requires user approval. Cheaper than run_shell mv.",
       parameters: {
         type: "object",
         properties: {
@@ -3122,7 +3122,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Delete a file or empty directory. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). ALWAYS requires user approval.",
+        "Delete a file or empty directory. A symlink is removed as the link itself; what it points to is kept. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). ALWAYS requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3165,7 +3165,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. ALWAYS requires user approval.",
+        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. A path that is or goes through a symlink is refused; use the real path the error names. ALWAYS requires user approval.",
       parameters: {
         type: "object",
         properties: {

@@ -130,6 +130,12 @@ pub fn validate_read_src(src: &str) -> Result<PathBuf, String> {
     if !md.file_type().is_file() {
         return Err("source must be a regular file".into());
     }
+    // The leaf is checked under its on-disk spelling too.
+    if let Ok(real) = std::fs::canonicalize(&resolved) {
+        if is_denied(&real) || is_credential_basename(&real) {
+            return Err("source path is in a protected directory".into());
+        }
+    }
     if is_denied(&resolved) {
         return Err("source path is in a protected directory".into());
     }
@@ -243,6 +249,22 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(validate_write_dest(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_source_is_judged_by_the_name_it_has_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join(".pgpass"), "h:5432:db:u:pw").unwrap();
+        std::fs::write(root.join("export.json"), "{}").unwrap();
+        let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+        for n in [".pgpass", ".PGPASS", ".pgpa\u{1E9E}"] {
+            assert!(validate_read_src(&at(n)).is_err(), "{n}");
+        }
+        assert_eq!(
+            validate_read_src(&at("export.json")),
+            Ok(root.join("export.json"))
+        );
     }
 
     #[test]

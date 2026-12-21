@@ -15,7 +15,9 @@ const IGNORABLE = /[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/gu;
 export function foldName(name: string): string {
   if (/^[\x00-\x7F]*$/.test(name)) return name.toLowerCase();
   let out = "";
-  for (const ch of name.normalize("NFD").replace(IGNORABLE, "")) {
+  for (const raw of name.normalize("NFD").replace(IGNORABLE, "")) {
+    // Capital sharp s lowercases to `ß`, whose fold is `ss`.
+    const ch = raw === "\u1E9E" ? "\u00DF" : raw;
     // Per character, so no context rule (final sigma) changes the result.
     for (const up of ch.toUpperCase()) out += up.toLowerCase();
   }

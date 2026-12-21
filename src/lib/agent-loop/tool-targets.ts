@@ -10,6 +10,7 @@ import {
   isLookalikeHiddenName,
   matchesProtectedPath,
 } from "../protected-paths";
+import { headerOfLine, patchLines } from "./patch-headers";
 
 export interface ToolTargets {
   /** Paths the call creates, changes or removes, exactly as given. */
@@ -40,29 +41,33 @@ export function isFileTool(name: string): boolean {
   return FILE_TOOLS.has(name);
 }
 
-/** Header path of a `---`/`+++` line, read the same way as the native parser. */
-function diffHeaderPath(rest: string): string | null {
-  const p = (rest.split("\t")[0] ?? rest).trim();
-  if (!p || p === "/dev/null") return null;
-  return p.startsWith("a/") || p.startsWith("b/") ? p.slice(2) : p;
-}
-
 /** Every file a unified diff names, including rename and copy headers. */
 export function patchPaths(patch: string): string[] {
+  return readPatchPaths(patch).paths;
+}
+
+/** [`patchPaths`], and whether a header could not be read, in which case the
+ *  list may be missing a file. */
+function readPatchPaths(patch: string): {
+  paths: string[];
+  unreadable: boolean;
+} {
   const out = new Set<string>();
-  for (const line of patch.split("\n")) {
-    const header = /^(?:---|\+\+\+) (.*)$/.exec(line.replace(/\r$/, ""));
-    if (header) {
-      const p = diffHeaderPath(header[1]);
-      if (p) out.add(p);
+  let unreadable = false;
+  for (const line of patchLines(patch)) {
+    const header = headerOfLine(line);
+    if (header === "unreadable") {
+      unreadable = true;
       continue;
     }
-    const moved = /^(?:rename|copy) (?:from|to) (.+)$/.exec(
-      line.replace(/\r$/, ""),
-    );
+    if (header) {
+      if (header.path && header.path !== "/dev/null") out.add(header.path);
+      continue;
+    }
+    const moved = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
     if (moved) out.add(moved[1].trim());
   }
-  return [...out];
+  return { paths: [...out], unreadable };
 }
 
 export function toolTargets(
@@ -96,8 +101,11 @@ export function toolTargets(
             : "",
         ),
       );
-    case "apply_patch":
-      return known(patchPaths(str("patch")));
+    case "apply_patch": {
+      const { paths, unreadable } = readPatchPaths(str("patch"));
+      const t = known(paths);
+      return unreadable ? { ...t, complete: false } : t;
+    }
     case "screenshot":
       // No out_path = a generated temp file; any other value must be a path.
       return args.out_path == null || args.out_path === ""
