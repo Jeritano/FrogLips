@@ -451,15 +451,93 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 
 /// Build the Seatbelt (sandbox-exec) profile for agent shell/code children
 /// (audit A01/A10). `(allow default)` keeps builds, compilers and the network
-/// working; on top of it come the protected-path rules (see
-/// [`protected_rules_for`]) and the rules that stop a child from starting work
-/// outside the cage (see [`ESCAPE_RULES`]). Returns None when there is no home
-/// dir to anchor the paths.
+/// working; on top of it come the local-IPC rules (see [`local_ipc_rules`]),
+/// the protected-path rules (see [`protected_rules_for`]) and the rules that
+/// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
+/// Returns None when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
     let home = dirs::home_dir()?;
-    let mut p = compose_profile("", &cage_rules_for(&home, true));
-    p.push_str(&proxy_network_rules(crate::net::proxy_url().as_deref()));
-    Some(p)
+    Some(child_profile(
+        &home,
+        true,
+        crate::net::proxy_url().as_deref(),
+    ))
+}
+
+/// The profile for shell, code and AppleScript children: local-IPC rules, the
+/// cage rules (with the escape rules when `block_escape`), then the rules for
+/// `proxy`, which must come last.
+fn child_profile(home: &Path, block_escape: bool, proxy: Option<&str>) -> String {
+    let ipc = local_ipc_rules(cage_tmp_dir().as_deref());
+    let mut p = compose_profile(&ipc, &cage_rules_for(home, block_escape));
+    p.push_str(&proxy_network_rules(proxy));
+    p
+}
+
+/// Sockets on this Mac a child may connect to: name lookups and the system log.
+const SYSTEM_SOCKETS: &[&str] = &[RESOLVER_SOCKET, "/private/var/run/syslog"];
+
+/// Folder name, under the app's temporary folder, that children get as
+/// `TMPDIR`.
+const CAGE_TMP_NAME: &str = "froglips-agent-tmp";
+
+/// Where children of the cage keep temporary files, sockets and named pipes.
+/// Named by its real location; the folder itself is never followed as a link.
+fn cage_tmp_dir() -> Option<PathBuf> {
+    Some(
+        std::fs::canonicalize(std::env::temp_dir())
+            .ok()?
+            .join(CAGE_TMP_NAME),
+    )
+}
+
+/// Make [`cage_tmp_dir`] a private folder of this user's, replacing anything
+/// else found there (a child may have put a link in its place). None when that
+/// fails; children then keep the inherited `TMPDIR`.
+fn prepare_cage_tmp() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let dir = cage_tmp_dir()?;
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && m.uid() == me => return Some(dir),
+        Ok(m) if m.is_dir() => return None,
+        Ok(_) => std::fs::remove_file(&dir).ok()?,
+        Err(_) => {}
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(dir)
+}
+
+/// Local command servers (tmux, screen, Docker and others) run outside the
+/// cage and do what their clients ask. So a child may connect only to the
+/// [`SYSTEM_SOCKETS`] and to sockets in its own temporary folder `own`, and may
+/// write to named pipes only there and in `/dev` (its own standard streams).
+/// Seatbelt matches a socket by where it really is, so a link to another one
+/// does not count.
+fn local_ipc_rules(own: Option<&Path>) -> String {
+    let mut r = String::from("(deny network-outbound (remote unix-socket))\n");
+    let mut sockets: Vec<String> = SYSTEM_SOCKETS
+        .iter()
+        .map(|s| format!("(path-literal {})", sbpl_quote(s)))
+        .collect();
+    let mut pipes = vec![format!("(subpath {})", sbpl_quote("/dev"))];
+    if let Some(dir) = own {
+        let sub = format!("(subpath {})", sbpl_quote(&dir.to_string_lossy()));
+        sockets.push(sub.clone());
+        pipes.push(sub);
+    }
+    for s in sockets {
+        r.push_str(&format!(
+            "(allow network-outbound (remote unix-socket {s}))\n"
+        ));
+    }
+    r.push_str("(deny file-write* (vnode-type FIFO))\n");
+    r.push_str(&format!(
+        "(allow file-write* (require-all (vnode-type FIFO) (require-any {})))\n",
+        pipes.join(" ")
+    ));
+    r
 }
 
 /// The system resolver's socket. Connecting to it looks a name up on this Mac.
@@ -878,9 +956,10 @@ pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
 
 /// Like [`base_command`] for the AppleScript tool, whose purpose is driving
 /// other apps: the protected-path rules apply, the escape rules do not.
+/// Its `do shell script` children get the shell's network rules.
 pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
     wrap(argv, true, || {
-        dirs::home_dir().map(|h| compose_profile("", &cage_rules_for(&h, false)))
+        dirs::home_dir().map(|h| child_profile(&h, false, crate::net::proxy_url().as_deref()))
     })
 }
 
@@ -912,9 +991,17 @@ fn wrap(
         }
         #[cfg(test)]
         let _ = prepare_home;
+        let own_tmp = if prepare_home {
+            prepare_cage_tmp()
+        } else {
+            None
+        };
         if let Some(profile) = profile() {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(profile).args(argv);
+            if let Some(dir) = own_tmp {
+                c.env("TMPDIR", format!("{}/", dir.display()));
+            }
             return c;
         }
     }
@@ -2444,6 +2531,130 @@ curl -s http://127.0.0.1:{port}/
         );
         let out = run_caged(&open, &script, &home).unwrap();
         assert!(out.contains("resolver 0"), "{out}");
+        drop(d);
+    }
+
+    /// A dummy home's cage with the local-IPC rules, its own temporary folder
+    /// `own`, and the rules for `proxy`.
+    fn ipc_profile(home: &Path, own: &Path, proxy: Option<&str>) -> String {
+        let mut rules = protected_rules_with_agent(home, None);
+        rules.push_str(ESCAPE_RULES);
+        let mut p = compose_profile(&local_ipc_rules(Some(own)), &rules);
+        p.push_str(&proxy_network_rules(proxy));
+        p
+    }
+
+    #[test]
+    fn caged_children_reach_no_local_command_server_but_keep_their_own_ipc() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::net::UnixListener;
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let own = base.join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        // A command server outside the cage, on a socket (tmux, Docker) and on
+        // a named pipe (screen).
+        let server = base.join("server.sock");
+        let Ok(l) = UnixListener::bind(&server) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &c, b"hello");
+            }
+        });
+        let fifo = base.join("server.fifo");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C string path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let script = format!(
+            r#"/usr/bin/nc -U "$1/server.sock" </dev/null 2>/dev/null; echo
+(echo run > "$1/server.fifo") 2>/dev/null && echo "pipe written" || echo "pipe refused"
+/usr/bin/nc -w 1 -U {RESOLVER_SOCKET} </dev/null >/dev/null 2>&1; echo "resolver $?"
+echo "own stdout" > /dev/stdout
+cd "$1/own-tmp" && /usr/bin/mkfifo p && (echo "own pipe" > p &) && cat p
+/usr/bin/nc -lU "$1/own-tmp/s" > got & sleep 0.5; echo "own socket" | /usr/bin/nc -U "$1/own-tmp/s"; sleep 0.3; cat got
+"#
+        );
+        let profile = ipc_profile(&home, &own, None);
+        let Some(out) = run_caged(&profile, &script, &base) else {
+            return;
+        };
+        assert!(!out.contains("hello"), "{out}");
+        assert!(out.contains("pipe refused"), "{out}");
+        assert!(out.contains("resolver 0"), "{out}");
+        for want in ["own stdout", "own pipe", "own socket"] {
+            assert!(out.contains(want), "missing {want}: {out}");
+        }
+        // Without these rules the same server answers: the probe is sound.
+        let open = run_caged(&dummy_profile(&home, None, true), &script, &base).unwrap();
+        assert!(
+            open.contains("hello") && open.contains("pipe written"),
+            "{open}"
+        );
+        drop(d);
+    }
+
+    #[test]
+    fn with_a_proxy_the_ipc_rules_still_leave_this_mac_reachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut c, &mut buf);
+                let _ = std::io::Write::write_all(
+                    &mut c,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlocal\n",
+                );
+            }
+        });
+        let (d, home) = dummy_home();
+        let own = home.parent().unwrap().join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        let profile = ipc_profile(&home, &own, Some(&format!("http://127.0.0.1:{port}")));
+        let script = format!(
+            "/usr/bin/curl -s -m 5 http://127.0.0.1:{port}/\n\
+             /usr/bin/curl -v -m 3 --noproxy '*' -o /dev/null http://192.0.2.1/ 2>&1 | grep -i 'immediate connect fail'\n"
+        );
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        assert!(out.contains("local"), "{out}");
+        assert!(out.contains("Operation not permitted"), "{out}");
+        drop(d);
+    }
+
+    #[test]
+    fn applescript_children_get_the_shell_network_rules() {
+        let (d, home) = dummy_home();
+        let proxy = "socks5h://127.0.0.1:9050";
+        let shell = child_profile(&home, true, Some(proxy));
+        let apple = child_profile(&home, false, Some(proxy));
+        for p in [&shell, &apple] {
+            assert!(
+                p.contains("(deny network-outbound (remote ip \"*:*\"))"),
+                "{p}"
+            );
+            assert!(
+                p.contains("(deny network-outbound (remote unix-socket))"),
+                "{p}"
+            );
+            assert!(p.ends_with(&proxy_network_rules(Some(proxy))), "{p}");
+        }
+        // AppleScript still drives other apps; the shell may not.
+        assert!(shell.contains("(deny appleevent-send)"));
+        assert!(!apple.contains("(deny appleevent-send)"));
+        let script =
+            "/usr/bin/curl -v -m 3 --noproxy '*' -o /dev/null http://192.0.2.1/ 2>&1 | grep -i 'immediate connect fail'";
+        if let Some(out) = run_caged(&apple, script, &home) {
+            assert!(out.contains("Operation not permitted"), "{out}");
+        }
         drop(d);
     }
 

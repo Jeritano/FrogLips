@@ -185,7 +185,7 @@ Runs `git status --short --branch` with `current_dir = path ?? workspace_root`. 
 
 ### `git_diff(path?, staged?)`
 
-Runs `git diff --no-color --no-ext-diff --no-textconv` (plus `--staged` when `staged: true`). Same return shape, timeout and restrictions as `git_status`.
+Runs `git diff --no-color --no-ext-diff --no-textconv` (plus `--staged` when `staged: true`). Same return shape, timeout and restrictions as `git_status`. Changed files the read tools refuse (credential file names such as `.env*` or `.npmrc`, and protected folders) are left out of the diff by pathspec, and `note` names them. `git_show` does the same, and shows commits (or tags of commits) only, never a blob or tree by id.
 
 ### `file_exists(path)`
 
@@ -432,6 +432,7 @@ The protected-path list above is enforced by the *filesystem tools* — it does 
 - no write, replacement or removal of any symlink on the way to a protected row;
 - rows reached through a symlink are also denied at the link's real target;
 - no connection to the SSH agent socket, and `SSH_AUTH_SOCK`, `*_DSN`, `DATABASE_URL` and URL-embedded passwords are removed from the environment;
+- no connection to any local (unix) socket except the system resolver, the system log and sockets in the child's own temporary folder, and no writing to a named pipe outside that folder and `/dev`. Local command servers (tmux, screen, Docker, OrbStack, Colima, editor and REPL servers) run outside the sandbox and do what their clients ask, so they are out of reach. Children get `TMPDIR` set to that folder (`froglips-agent-tmp` in the app's temporary folder), so tools that make their own sockets or pipes there (Python multiprocessing, test runners) keep working. A database or other server reached over `127.0.0.1` is not covered: connect to it by TCP, and keep servers that run commands for any local client off when the agent runs untrusted code;
 - no sending Apple Events to other apps (this also covers AppleScript run inside a program), no launching apps or URLs through LaunchServices (`open`), and no running `osascript`, `automator`, `shortcuts`, `crontab`, `at` or `batch`. launchd already refuses job submission from sandboxed processes.
 
 The sandbox protects the listed locations; other files in home stay writable so ordinary tools keep working. The per-call approval prompt is the primary boundary.
@@ -440,7 +441,7 @@ Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project
 
 If the sandbox can't be applied (`sandbox-exec` missing or the profile rejected), the reason is written to diagnostics and `agent_sandbox_status` reports it; `run_shell`, `run_code` and `applescript_run` then refuse to run, and the error says so. The commands take an `allow_unsandboxed` flag, bound into the call's one-time approval so a token for a sandboxed run can't start an unsandboxed one, but the app has no control that sets it yet, so these tools stay off until the sandbox works again. Background, scheduled, unattended and remote runs never run commands without it. `FROGLIPS_NO_SHELL_SANDBOX=1` turns the sandbox off with the same rules. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
 
-`applescript_run` runs under the same file rules but is allowed to send Apple Events, since driving other apps is its purpose, so every call is classed above normal risk and always asks. Shell and code children can't send Apple Events.
+`applescript_run` runs under the same file and network rules (local sockets, and the proxy confinement while a proxy is set, also for its `do shell script` commands) but is allowed to send Apple Events, since driving other apps is its purpose, so every call is classed above normal risk and always asks. The apps it drives are not sandboxed. Shell and code children can't send Apple Events.
 
 The git tools and `format_code` use the same wrapper with stricter rules on top (no programs but the tool itself for git, no network, writes confined as described in their sections).
 
@@ -579,14 +580,26 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   match a short list of routine commands (`shell-approvals.ts`: `git status`,
   `git log`, `cargo test`, `npm run <script>`, `ls`, …) written without shell
   syntax, environment prefixes, option forms that run other programs, or
-  paths outside the workspace, with no working folder outside it. Reading
-  git commands run by `run_shell` get the same protection as the git tools
-  (`git.rs`): the fsmonitor, pager, hooks, filter, text conversion and
-  signing settings of the repository's own and per-worktree config are
-  overridden, external diff and text conversion are switched off, git does
-  not look inside submodules' working files (their config is not
-  overridden), and the system config is ignored. Options that enter
-  submodules make a command non-routine. `git_commit` runs under the same
+  paths outside the workspace, with no working folder outside it. A git
+  command is routine only when `git` and its subcommand are written plainly
+  (no quotes, escapes, `-C`, `-c`, `--no-pager` or prefixes), which is the one
+  spelling the native side recognises as a reading git command; both sides
+  are tested against `src-tauri/shell-git-fixture.json`. Reading git commands
+  run by `run_shell` get the same protection as the git tools (`git.rs`): the
+  git tools' fixed settings and environment (no lazy fetch of missing
+  objects, no network protocols, no ssh, credential, editor or askpass
+  programs), plus inert values for the fsmonitor, pager, hooks, filter, text
+  conversion, external diff, remote upload/receive-pack and signing settings
+  of the repository's own and per-worktree config; external diff and text
+  conversion are switched off, git does not look inside submodules' working
+  files (their config is not overridden), inherited `GIT_*` variables are
+  dropped and the system config is ignored. When the repository's config
+  cannot be listed in full (it fails, or is larger than 1 MiB) the command is
+  refused instead of run with fewer protections, and such a command takes no
+  `PATH`, `HOME`, `XDG_CONFIG_HOME` or `GIT_*` variables. The user's own
+  signing setup is kept. Options that enter submodules make a command
+  non-routine, and so do `git describe --dirty`/`--broken`, which check each
+  submodule with its own config. `git_commit` runs under the same
   overrides. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, irreversible tools or
