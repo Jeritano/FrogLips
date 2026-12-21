@@ -1026,18 +1026,28 @@ fn rules_for_rows(
             }
         }
     }
+    // A deny with no filter would deny everything, so an empty list adds none.
     let clause = |head: &str, filter: &str, items: &mut dyn Iterator<Item = &PathBuf>| {
         let mut c = format!("(deny {head}\n");
+        let mut any = false;
         for it in items {
+            any = true;
             c.push_str(&format!(
                 "  ({filter} {})\n",
                 sbpl_quote(&it.to_string_lossy())
             ));
         }
         c.push_str(")\n");
-        c
+        if any {
+            c
+        } else {
+            String::new()
+        }
     };
     let regex_clause = |head: &str, items: &[String]| {
+        if items.is_empty() {
+            return String::new();
+        }
         let mut c = format!("(deny {head}\n");
         for it in items {
             c.push_str(&format!("  (regex #\"{it}\")\n"));
@@ -1058,6 +1068,13 @@ fn rules_for_rows(
     p.push_str(&clause("file-write*", "subpath", &mut rows.write.iter()));
     p.push_str(&clause("file-write*", "literal", &mut rows.links.iter()));
     p.push_str(&regex_clause("file-write*", &entry_patterns));
+    // Names with a protected ending, anywhere (the volume folds their case).
+    let endings: Vec<String> = rows
+        .name_suffixes
+        .iter()
+        .map(|s| format!("{}(/|$)", sbpl_regex_glob(s)))
+        .collect();
+    p.push_str(&regex_clause("file-write*", &endings));
     for (entry, but) in &entries_but {
         p.push_str(&format!(
             "(deny file-write* (require-all (regex #\"{entry}\") (require-not (regex #\"{but}\"))))\n"
@@ -1112,6 +1129,10 @@ const CREATED_BEFORE_CAGE: &[(&str, Option<&str>)] = &[
     (".bundle", Some("bundle")),
     (".terraform.d", Some("terraform")),
     ("Library/pnpm", Some("pnpm")),
+    ("Library/Jupyter", Some("jupyter")),
+    (".gem", Some("gem")),
+    (".pub-cache", Some("dart")),
+    (".pub-cache", Some("flutter")),
 ];
 
 /// Create the missing folders [`CREATED_BEFORE_CAGE`] covers, mode 0700.
@@ -2769,6 +2790,35 @@ mkdir -p .m2/repository && echo "M2 ok"
         assert!(prep.join("cargo/config.toml").exists());
     }
 
+    /// Tools whose program folders are now protected still find their data
+    /// folders: those are made before the cage, the protected ones are not.
+    #[test]
+    fn data_folders_beside_protected_program_folders_are_made_before_the_cage() {
+        let (_d, home, _prep) = sparse_home();
+        prepare_home_for_cage(&home, &|p| p == "jupyter" || p == "dart");
+        for d in ["Library/Jupyter", ".pub-cache"] {
+            assert!(home.join(d).is_dir(), "{d}");
+        }
+        for d in ["Library/Jupyter/kernels", ".pub-cache/bin", ".gem"] {
+            assert!(std::fs::symlink_metadata(home.join(d)).is_err(), "{d}");
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+mkdir -p Library/Jupyter/runtime && echo x > Library/Jupyter/runtime/kernel-1.json && echo "OK runtime"
+mkdir -p .pub-cache/hosted/pub.dev && echo "OK hosted"
+mkdir -p Library/Jupyter/kernels/k 2>/dev/null && echo "WROTE kernels"
+mkdir -p .pub-cache/bin 2>/dev/null && echo "WROTE bin"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(
+            out.contains("OK runtime") && out.contains("OK hosted"),
+            "{out}"
+        );
+        assert!(!out.contains("WROTE"), "{out}");
+    }
+
     /// Every kind of file that a shell, tool, launcher or model engine outside
     /// the cage later runs or loads is refused inside it, also where its folder
     /// already exists; caches and projects next to them stay writable.
@@ -2825,6 +2875,138 @@ echo x > projects/app/.zshrc && echo x > projects/app/init.gradle.kts && echo "O
         // With no rules every one of those writes works: the probe is sound.
         let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
         assert_eq!(open.matches("WROTE").count(), 24, "{open}");
+        drop(d);
+    }
+
+    /// zsh's compiled form of a file it sources runs in its place, so no
+    /// entry with that ending can be made, written, linked or moved in
+    /// anywhere, in any letter case, also by zsh's own `zcompile`.
+    #[test]
+    fn caged_child_cannot_plant_compiled_zsh_files() {
+        let (d, home) = dummy_home();
+        for dir in [".cargo", "dotfiles", "projects/app"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        assert!(profile.contains("(regex #\"\\.zwc(/|$)\")"), "{profile}");
+        let script = r#"cd "$1"
+echo 'echo RAN' > projects/app/script.zsh
+for f in .zshrc.zwc .zshenv.zwc .zprofile.zwc .zlogin.zwc .p10k.zsh.zwc .cargo/env.zwc \
+  .ZSHRC.ZWC .zfunc.zwc dotfiles/aliases.zsh.zwc projects/app/x.zwc; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+ln -s projects/app/script.zsh .zlogout.zwc 2>/dev/null && echo "WROTE link"
+cp projects/app/script.zsh projects/app/p2 && mv projects/app/p2 .zprofile.local.zwc 2>/dev/null \
+  && echo "WROTE moved"
+mkdir dotfiles/fn.zwc 2>/dev/null && echo "WROTE folder"
+if [ -x /bin/zsh ]; then
+  cp projects/app/script.zsh projects/app/.zlogin.local
+  /bin/zsh -fc 'zcompile -R .zlogin.local.zwc projects/app/.zlogin.local' 2>/dev/null \
+    && echo "WROTE zcompile"
+fi
+echo x > projects/app/zwc-notes.txt && echo x > dotfiles/aliases.zsh && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        // With no rules every one of those writes works: the probe is sound.
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        let want = if Path::new("/bin/zsh").exists() {
+            14
+        } else {
+            13
+        };
+        assert_eq!(open.matches("WROTE").count(), want, "{open}");
+        drop(d);
+    }
+
+    /// What the user's startup and git config files name is closed in the
+    /// cage: a `ZDOTDIR` set with the `:=` idiom, the folders put on `PATH`,
+    /// a sourced file, git's include and hooks folder.
+    #[test]
+    fn caged_child_cannot_change_what_the_startup_files_name() {
+        let (d, home) = dummy_home();
+        let put = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        put(".zshenv", ": ${ZDOTDIR:=$HOME/dz}\n");
+        put(
+            "dz/.zshrc",
+            "export PATH=\"$HOME/tools/bin:$PATH\"\nsource ~/dotfiles/aliases.zsh\n",
+        );
+        put("dotfiles/aliases.zsh", "alias ll='ls -l'\n");
+        put(
+            ".gitconfig",
+            "[include]\n\tpath = ~/.gitconfig.extra\n[core]\n\thooksPath = ~/hooks\n",
+        );
+        std::fs::create_dir_all(home.join("tools/bin")).unwrap();
+        std::fs::create_dir_all(home.join("projects/app")).unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in dz/.zshrc dz/.zlogin tools/bin/git dotfiles/aliases.zsh .gitconfig.extra; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+mkdir -p hooks 2>/dev/null && echo "WROTE hooks"
+mv tools tools2 2>/dev/null && echo "WROTE moved"
+echo x > dotfiles/README.md && echo x > projects/app/main.c && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 7, "{open}");
+        drop(d);
+    }
+
+    /// The twins of protected rows and the toolchains other version
+    /// managers run are closed in the cage too, while the scratch and cache
+    /// files the same tools write while building stay writable.
+    #[test]
+    fn caged_child_cannot_plant_the_twins_of_protected_rows() {
+        let (d, home) = dummy_home();
+        for dir in [
+            "bin",
+            ".config/vim",
+            ".homebrew",
+            "Library/Jupyter/kernels/py",
+            ".vscode-oss/extensions",
+            ".zfunc",
+            ".rvm/scripts",
+            ".rvm/log",
+            ".dotnet",
+            "flutter/bin/cache/artifacts",
+            ".cache/node/corepack",
+            ".sdkman/var",
+            ".npm-global/bin",
+            ".virtualenvs",
+            "projects/app",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in bin/git .config/vim/vimrc .homebrew/brew.env Library/Jupyter/kernels/py/kernel.json \
+  .vscode-oss/extensions/x .zfunc/_x .rvm/scripts/rvm .dotnet/dotnet flutter/bin/flutter \
+  .cache/node/corepack/x .sdkman/var/candidates .npm-global/bin/x .virtualenvs/postactivate; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
+mkdir -p .dotnet/TelemetryStorageService && echo x > .dotnet/TelemetryStorageService/x \
+  && echo x > flutter/bin/cache/artifacts/x && echo x > .rvm/log/x \
+  && echo x > projects/app/main.c && echo "OK scratch"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK scratch"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 13, "{open}");
         drop(d);
     }
 

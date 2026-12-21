@@ -1172,6 +1172,18 @@ fn launcher_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Launcher settings that are switches, not folders: a server's own value
+/// must keep what the app's means (no uv config read, only uv's own Pythons).
+fn keeps_switch(key: &str, value: &str) -> bool {
+    match key {
+        "UV_NO_CONFIG" => ["1", "true", "yes", "on", "y", "t"]
+            .iter()
+            .any(|t| value.trim().eq_ignore_ascii_case(t)),
+        "UV_PYTHON_PREFERENCE" => value.trim().eq_ignore_ascii_case("only-managed"),
+        _ => true,
+    }
+}
+
 /// True when the server's own variable `user` sets `default`. npm reads its
 /// `npm_config_` variables in any letter case.
 fn names_same(user: &str, default: &str) -> bool {
@@ -1266,6 +1278,15 @@ fn child_env(
             // agent sandbox cannot change.
             if let Some(problem) = crate::programs::launch_env_problem(k, v) {
                 bail!("{problem}");
+            }
+            if let Some((d, want)) = defaults.iter().find(|(d, _)| names_same(k, d)) {
+                if !keeps_switch(d, v) {
+                    bail!(
+                        "its variable {k} must stay {want}, as Froglips sets it, so the \
+                         launcher reads no settings and runs no Python the agent sandbox \
+                         can change"
+                    );
+                }
             }
             // The server's own value replaces the app's (one entry per name).
             out.retain(|(o, _)| o != k);
@@ -3125,6 +3146,47 @@ done
         assert!(rows.blocks_write(&dir.join("npm/_npx/0a1b/node_modules/pkg/index.js")));
         assert!(names_same("Npm_Config_Prefix", "NPM_CONFIG_PREFIX"));
         assert!(!names_same("openssl_conf", "OPENSSL_CONF"));
+    }
+
+    /// A server's own value for a launcher setting may not point it at a
+    /// folder the agent sandbox can change, nor switch uv's settings back on.
+    #[test]
+    fn a_servers_own_launcher_settings_keep_what_the_app_relies_on() {
+        let dir = Path::new("/Users/u/Library/Application Support/com.joseph.froglips/launchers");
+        let inherited = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let t = tempfile::tempdir().unwrap();
+        let open = std::fs::canonicalize(t.path()).unwrap();
+        let o = open.to_string_lossy().into_owned();
+        let one = |k: &str, v: &str| -> HashMap<String, String> {
+            [(k.to_string(), v.to_string())].into_iter().collect()
+        };
+        for (k, v) in [
+            ("NPM_CONFIG_CACHE", o.clone()),
+            ("npm_config_prefix", o.clone()),
+            ("NPM_CONFIG_GLOBALCONFIG", format!("{o}/npmrc")),
+            ("UV_TOOL_DIR", o.clone()),
+            ("UV_CACHE_DIR", o.clone()),
+            ("UV_PYTHON_INSTALL_DIR", o.clone()),
+            ("BUN_INSTALL_CACHE_DIR", o.clone()),
+            ("BUN_INSTALL_GLOBAL_DIR", o.clone()),
+            ("DENO_DIR", o.clone()),
+            ("UV_NO_CONFIG", "0".to_string()),
+            ("UV_NO_CONFIG", "false".to_string()),
+            ("UV_PYTHON_PREFERENCE", "system".to_string()),
+            ("HOME", o.clone()),
+            ("XDG_CONFIG_HOME", o.clone()),
+        ] {
+            let err = child_env(Some(&one(k, &v)), &launcher_env(dir), &[], inherited);
+            assert!(err.is_err(), "{k}={v}");
+        }
+        for (k, v) in [
+            ("UV_NO_CONFIG", "true"),
+            ("UV_PYTHON_PREFERENCE", "only-managed"),
+            ("DENO_DIR", "/srv/deno"),
+        ] {
+            let env = child_env(Some(&one(k, v)), &launcher_env(dir), &[], inherited).unwrap();
+            assert!(env.iter().any(|(n, x)| n == k && x == v), "{k}={v}");
+        }
     }
 
     fn under_all(env: &[(String, String)], dir: &Path, k: &str) {

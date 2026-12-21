@@ -237,17 +237,36 @@ fn trusted_in(
 
 /// True when nothing in the agent sandbox can change `dir` or what is in it:
 /// it is write-protected, or owned by root and not writable by this user (a
-/// missing one: its folder is not writable by this user).
+/// missing one: the nearest folder above it that exists is not writable by
+/// this user), both as spelled and where its links lead. A path with a `..`
+/// step is never out of reach: the checks read it by name, the kernel does not.
 pub fn out_of_sandbox_reach(dir: &Path) -> bool {
-    dir.is_absolute() && fixed_in(dir, &crate::security_manifest::protected_rows())
+    dir.is_absolute()
+        && !has_parent_step(dir)
+        && fixed_in(dir, &crate::security_manifest::protected_rows())
+}
+
+/// True when `p` has a `..` component.
+pub fn has_parent_step(p: &Path) -> bool {
+    p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 fn fixed_in(dir: &Path, rows: &crate::security_manifest::ProtectedRows) -> bool {
-    rows.blocks_write(dir)
-        || match std::fs::symlink_metadata(dir) {
-            Ok(m) => m.uid() == 0 && !writable_by_me(dir),
-            Err(_) => dir.parent().is_some_and(|d| !writable_by_me(d)),
-        }
+    let fixed = |d: &Path| {
+        rows.blocks_write(d)
+            || rows.guards_every_entry_of(d)
+            || match std::fs::symlink_metadata(d) {
+                Ok(m) => m.uid() == 0 && !writable_by_me(d),
+                Err(_) => d
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| std::fs::symlink_metadata(a).is_ok())
+                    .is_some_and(|a| !writable_by_me(a)),
+            }
+    };
+    let (real, _) = crate::security_manifest::link_chain(dir);
+    fixed(dir) && (real == dir || fixed(&real))
 }
 
 /// Variables of a program's environment that name folders it finds programs
@@ -264,19 +283,73 @@ const FOLDER_LIST_VARS: &[&str] = &[
     "PERL5LIB",
 ];
 
-/// Variables whose value names a file or folder a shell, interpreter or
-/// library loads code from on start.
+/// Further `:`-separated lists of files a program loads code or settings
+/// that name programs from.
+const FILE_LIST_VARS: &[&str] = &["KUBECONFIG", "CLASSPATH"];
+
+/// Variables whose value names a file or folder a shell, interpreter, library
+/// or launcher loads code from, or reads settings from that name programs to
+/// run: start files, git's and the launchers' config, tool and cache folders.
 const STARTUP_FILE_VARS: &[&str] = &[
     "BASH_ENV",
     "ENV",
-    "ZDOTDIR",
     "PYTHONSTARTUP",
+    "PYTHONPYCACHEPREFIX",
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG",
+    "GIT_TEMPLATE_DIR",
+    "DOCKER_CONFIG",
+    "AWS_CONFIG_FILE",
+    "CLOUDSDK_CONFIG",
+    "GOENV",
+    "UV_CONFIG_FILE",
+    "UV_TOOL_DIR",
+    "UV_TOOL_BIN_DIR",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_BIN_DIR",
+    "PIP_CONFIG_FILE",
+    "BUN_INSTALL_CACHE_DIR",
+    "BUN_INSTALL_GLOBAL_DIR",
+    "BUN_INSTALL_BIN",
+    "BUN_TMPDIR",
+    "DENO_DIR",
+    "CURL_HOME",
+    "WGETRC",
+    "INPUTRC",
+    "GEMRC",
+    "BUNDLE_USER_CONFIG",
+    "BUNDLE_USER_HOME",
+    "CONDARC",
 ];
 
-/// Variables holding interpreter options, some of which load code from a
-/// path (`--require /x.js`, `-javaagent:/x.jar`).
+/// Variables naming a program to run, alone or as the first word of a
+/// command line.
+const PROGRAM_VARS: &[&str] = &[
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "RUSTC_WRAPPER",
+    "RUSTC",
+    "CC",
+    "CXX",
+    "PYTHON",
+];
+
+/// Variables holding interpreter or tool options, some of which load code
+/// from a path (`--require /x.js`, `-javaagent:/x.jar`, `-toolexec=/x`).
 const OPTION_VARS: &[&str] = &[
     "NODE_OPTIONS",
     "RUBYOPT",
@@ -284,15 +357,30 @@ const OPTION_VARS: &[&str] = &[
     "JAVA_TOOL_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "_JAVA_OPTIONS",
+    "MAVEN_OPTS",
+    "GRADLE_OPTS",
+    "GOFLAGS",
 ];
+
+/// npm's settings by variable, read in any letter case (`npm_config_cache`).
+fn npm_setting(key: &str) -> Option<String> {
+    let prefix = key.get(..11)?;
+    prefix
+        .eq_ignore_ascii_case("npm_config_")
+        .then(|| key[11..].to_ascii_lowercase().replace('-', "_"))
+}
 
 /// Why a variable in the environment of a program the app starts outside the
 /// sandbox would let that program run code the sandbox can change, or None.
-/// Covered: the search-path variables, startup-file variables, interpreter
-/// options that name a path, and the variables that move a toolchain a
-/// launcher dispatches to (`RUSTUP_HOME`, a `RUSTUP_TOOLCHAIN` path).
+/// Covered: the search-path and file-list variables, the start-file, config
+/// and tool-folder variables, programs named by variable, interpreter and
+/// tool options that name a path, npm's settings, and every variable that
+/// moves an inventory base (`HOME`, the XDG folders, `CARGO_HOME`,
+/// `RUSTUP_HOME`, `NVM_DIR`, a `RUSTUP_TOOLCHAIN` path, ...). A path must be
+/// absolute, have no `..` step and lie out of the sandbox's reach, or, for a
+/// base variable, be a place the inventory already protects that variable's
+/// files at. A list may not hold an empty entry, which means the current folder.
 pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
-    let changeable = |p: &Path| !out_of_sandbox_reach(p);
     let refuse = |p: &str| {
         Some(format!(
             "its variable {key} names {p}, which the agent sandbox can change, so what the \
@@ -307,15 +395,58 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
              is not known"
         ))
     };
-    let mut folders: Vec<&str> = Vec::new();
-    if FOLDER_LIST_VARS.contains(&key) {
-        folders.extend(value.split(':').filter(|d| !d.is_empty()));
-    } else if STARTUP_FILE_VARS.contains(&key)
-        || crate::security_manifest::is_dispatch_variable(key)
-    {
-        folders.push(value);
+    let base = crate::security_manifest::is_base_variable(key);
+    let check = |f: &str| -> Option<String> {
+        let p = Path::new(f);
+        if !p.is_absolute() {
+            return not_absolute(f);
+        }
+        if has_parent_step(p) {
+            return Some(format!(
+                "its variable {key} names {f}, a path with a `..` step; name the folder \
+                 it leads to instead"
+            ));
+        }
+        let known = base && crate::security_manifest::is_inventoried_base(key, p);
+        if !known && !out_of_sandbox_reach(p) {
+            return refuse(f);
+        }
+        None
+    };
+    if value.is_empty() {
+        return None;
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    if FOLDER_LIST_VARS.contains(&key) || FILE_LIST_VARS.contains(&key) {
+        for d in value.split(':') {
+            if d.is_empty() {
+                return Some(format!(
+                    "its variable {key} has an empty entry, which stands for the current \
+                     folder; remove it"
+                ));
+            }
+            paths.push(d);
+        }
+    } else if base {
+        // Go reads GOPATH as a list.
+        paths.extend(value.split(':').filter(|d| !d.is_empty()));
+    } else if STARTUP_FILE_VARS.contains(&key) {
+        paths.push(value);
     } else if key == "RUSTUP_TOOLCHAIN" {
-        folders.extend(Some(value).filter(|v| v.contains('/')));
+        paths.extend(Some(value).filter(|v| v.contains('/')));
+    } else if PROGRAM_VARS.contains(&key) {
+        let first = value.split_whitespace().next().unwrap_or("");
+        if first.contains('/') {
+            paths.push(first);
+        }
+    } else if let Some(setting) = npm_setting(key) {
+        if setting == "node_options" {
+            return launch_env_problem("NODE_OPTIONS", value)
+                .map(|m| m.replace("NODE_OPTIONS", key));
+        }
+        if value.contains('/') && !value.contains("://") {
+            paths.push(value);
+        }
     } else if OPTION_VARS.contains(&key) {
         for word in value.split_whitespace() {
             let path = word.rsplit(['=', ':']).next().unwrap_or(word);
@@ -323,20 +454,11 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
                 return not_absolute(word);
             }
             if path.starts_with('/') {
-                folders.push(path);
+                paths.push(path);
             }
         }
     }
-    for f in folders {
-        let p = Path::new(f);
-        if !p.is_absolute() {
-            return not_absolute(f);
-        }
-        if changeable(p) {
-            return refuse(f);
-        }
-    }
-    None
+    paths.into_iter().find_map(check)
 }
 
 /// The interpreter that the script at `p` runs when its `env` line is looked
@@ -380,7 +502,7 @@ fn runnable_file(p: &Path) -> bool {
 }
 
 /// Home's own folders for the user's documents and projects.
-const USER_FOLDERS: &[&str] = &[
+pub(crate) const USER_FOLDERS: &[&str] = &[
     "Applications",
     "Desktop",
     "Developer",
@@ -1341,6 +1463,113 @@ mod tests {
         }
         let msg = launch_env_problem("PATH", &format!("{o}:/usr/bin")).unwrap();
         assert!(msg.contains("PATH") && msg.contains(&o), "{msg}");
+    }
+
+    /// The check reads a path the way the kernel does: a `..` step, a link
+    /// to a writable folder, a missing folder in a writable one and an empty
+    /// list entry are all refused, as are the variables that move what a
+    /// launcher runs or reads (bases, config files, programs, npm settings).
+    #[test]
+    fn a_launch_environment_is_judged_where_the_kernel_resolves_it() {
+        let t = tempfile::tempdir().unwrap();
+        let open = std::fs::canonicalize(t.path()).unwrap();
+        let o = open.to_string_lossy().into_owned();
+        let up = "../".repeat(open.components().count());
+        for (k, v) in [
+            ("PATH", format!("/opt/homebrew/{up}{}", &o[1..])),
+            ("PATH", format!("/usr/bin/..{o}")),
+            ("PATH", "/usr/bin:".to_string()),
+            ("PATH", "/usr/bin::/bin".to_string()),
+            (
+                "NODE_OPTIONS",
+                format!("--require=/opt/homebrew/{up}{}/x.js", &o[1..]),
+            ),
+            ("CARGO_HOME", o.clone()),
+            ("HOME", o.clone()),
+            ("XDG_CONFIG_HOME", o.clone()),
+            ("NVM_DIR", o.clone()),
+            ("GOPATH", format!("/usr/local:{o}")),
+            ("NPM_CONFIG_CACHE", format!("{o}/npm")),
+            ("npm_config_userconfig", format!("{o}/npmrc")),
+            ("Npm_Config_Prefix", o.clone()),
+            ("npm_config_node_options", format!("--require {o}/x.js")),
+            ("UV_TOOL_DIR", o.clone()),
+            ("UV_CACHE_DIR", o.clone()),
+            ("BUN_INSTALL_CACHE_DIR", o.clone()),
+            ("DENO_DIR", o.clone()),
+            ("GIT_EXEC_PATH", o.clone()),
+            ("GIT_CONFIG_GLOBAL", format!("{o}/gitconfig")),
+            ("KUBECONFIG", format!("/etc/k:{o}/kube")),
+            ("DOCKER_CONFIG", o.clone()),
+            ("AWS_CONFIG_FILE", format!("{o}/aws")),
+            ("GIT_SSH_COMMAND", format!("{o}/ssh -v")),
+            ("GOFLAGS", format!("-toolexec={o}/x")),
+            ("ZDOTDIR", o.clone()),
+            // A folder that does not exist yet, in a folder anyone may fill.
+            ("PATH", format!("{o}/not/made/yet")),
+        ] {
+            assert!(launch_env_problem(k, &v).is_some(), "{k}={v}");
+        }
+        let home = dirs::home_dir().unwrap();
+        let h = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+        for (k, v) in [
+            ("PATH", "/opt/homebrew/bin:/usr/bin".to_string()),
+            ("HOME", h("")),
+            ("CARGO_HOME", h(".cargo")),
+            ("RUSTUP_HOME", h(".rustup")),
+            ("XDG_CONFIG_HOME", h(".config")),
+            ("ZDOTDIR", h(".config/zsh")),
+            ("NVM_DIR", h(".nvm")),
+            (
+                "npm_config_registry",
+                "https://registry.npmjs.org/".to_string(),
+            ),
+            ("npm_config_cache", "/srv/npm".to_string()),
+            ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes".to_string()),
+            ("GIT_CONFIG_GLOBAL", h(".gitconfig")),
+            ("EDITOR", "vim".to_string()),
+            ("PATH", String::new()),
+        ] {
+            assert_eq!(launch_env_problem(k, &v), None, "{k}={v}");
+        }
+    }
+
+    /// A folder is out of reach only where it really is: a link in a
+    /// protected folder to a writable one is not, and neither is a folder
+    /// that does not exist yet below a writable one.
+    #[test]
+    fn a_folder_is_judged_where_its_links_lead() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("locked")).unwrap();
+        std::fs::create_dir_all(root.join("open")).unwrap();
+        symlink(root.join("open"), root.join("locked/bin")).unwrap();
+        std::fs::create_dir_all(root.join("locked/real")).unwrap();
+        let rows = crate::security_manifest::ProtectedRows {
+            write: vec![root.join("locked")],
+            ..Default::default()
+        };
+        assert!(fixed_in(&root.join("locked/real"), &rows));
+        assert!(!fixed_in(&root.join("locked/bin"), &rows));
+        assert!(!fixed_in(&root.join("open/a/b/c"), &rows));
+        assert!(fixed_in(Path::new("/no-such-folder-froglips/a/b"), &rows));
+    }
+
+    /// pnpm's home holds only protected entries but its store, so naming it
+    /// on PATH is accepted, while the store itself stays writable.
+    #[test]
+    fn a_folder_whose_every_entry_is_protected_counts_as_fixed() {
+        let home = dirs::home_dir().unwrap();
+        let rows = crate::security_manifest::ProtectedRows::for_home(Some(&home));
+        assert!(fixed_in(&home.join("Library/pnpm"), &rows));
+        assert!(!fixed_in(&home.join("Library/pnpm/store"), &rows));
+        assert!(!fixed_in(&home.join("Library"), &rows));
+        let pnpm = home.join("Library/pnpm").to_string_lossy().into_owned();
+        assert_eq!(
+            launch_env_problem("PATH", &format!("{pnpm}:/usr/bin")),
+            None
+        );
     }
 
     #[test]
