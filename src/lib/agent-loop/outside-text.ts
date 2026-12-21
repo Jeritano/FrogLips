@@ -63,8 +63,10 @@ const MARKER = new RegExp(
     `^--- file: [^\\n]*? \\[(?<fileId>[0-9a-f]{${ID_HEX}})\\] ---$`,
     // A file that was not inserted: one line, no body.
     `^--- file: [^\\n]* ${ESC(SKIPPED_NOTE)} ---$`,
-    // Anything else that looks like a file header or closer.
-    `^--- (?:end )?file\\b[^\\n]*$`,
+    // Anything else in the form of the app's file header or closer, past or
+    // present (a diff's "--- file.txt" line is not one).
+    `^--- file:[^\\n]*$`,
+    `^--- end file(?:\\s*\\[[^\\n]*|\\s*---\\s*|\\s*)$`,
     // App-fenced data, with or without an id.
     `<\\s*untrusted-data\\b(?<fenceAttrs>[^>\\n]*)>?`,
     `<\\s*\\/\\s*untrusted-data\\b[^>\\n]*>?`,

@@ -79,15 +79,17 @@ function userWrittenText(text: string): string | null {
   return parts.intact ? withoutCodeAndQuotes(parts.typed) : null;
 }
 
-/** True when a host in this message came from pasted or attached text. */
+/** True when a host in this message (its typed part is `typed`) came from
+ *  pasted or attached text. */
 function outsideHost(
   host: string,
   provenance: MessageProvenance | undefined,
+  typed: string,
 ): boolean {
   return (
     provenance?.allOutside === true ||
     (provenance?.outsideHosts ?? []).includes(host) ||
-    isPastedHost(host)
+    isPastedHost(host, typed)
   );
 }
 
@@ -104,10 +106,12 @@ export function hostsNamedIn(
   const own = userWrittenText(text);
   if (own == null) return [];
   const hosts = hostsIn(own);
-  return savedPrompt ? hosts : hosts.filter((h) => !outsideHost(h, provenance));
+  return savedPrompt ? hosts : hosts.filter((h) => !outsideHost(h, provenance, own));
 }
 
 const TYPED_LINK = /https?:\/\/[^\s<>"'`)\]]+/gi;
+/** Sentence punctuation right after a link usually ends the sentence. */
+const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
 
 /** Web addresses the user wrote in full, in the form `URL.href` gives. */
 function urlsNamedIn(
@@ -118,13 +122,16 @@ function urlsNamedIn(
   const own = userWrittenText(text);
   if (own == null) return [];
   const out: string[] = [];
-  for (const raw of own.match(TYPED_LINK) ?? []) {
-    try {
-      const u = new URL(raw);
-      const host = canonicalHost(u.hostname);
-      if (savedPrompt || !outsideHost(host, provenance)) out.push(u.href);
-    } catch {
-      /* not a usable address */
+  for (const typed of own.match(TYPED_LINK) ?? []) {
+    const bare = typed.replace(TRAILING_PUNCTUATION, "");
+    for (const raw of bare === typed ? [typed] : [bare, typed]) {
+      try {
+        const u = new URL(raw);
+        const host = canonicalHost(u.hostname);
+        if (savedPrompt || !outsideHost(host, provenance, own)) out.push(u.href);
+      } catch {
+        /* not a usable address */
+      }
     }
   }
   return out;
@@ -160,6 +167,8 @@ export function noteUserText(
   if (!savedPrompt && userMessageHoldsPaste(text, provenance)) {
     state.carries.add("untrusted");
   }
+  // Dropped or picked files and fenced data may be the user's own files.
+  if (holdsOutsideBlocks(text)) noteOrigins(state, LOCAL_AND_OUTSIDE);
 }
 
 export function noteContent(state: EgressState, origin: ContentOrigin): void {
@@ -170,6 +179,35 @@ export function noteContent(state: EgressState, origin: ContentOrigin): void {
 export function contentOriginOf(name: string): ContentOrigin {
   if (isMcpToolName(name)) return "untrusted";
   return REGISTRY_BY_NAME.get(name)?.contentOrigin ?? "untrusted";
+}
+
+/** Tools whose output comes only from the web, never from this Mac. */
+const WEB_ONLY: ReadonlySet<string> = new Set([
+  ...SENDS_REQUESTS,
+  "browser_click",
+  "browser_fill",
+  "browser_screenshot",
+  "browser_get_text",
+]);
+
+type Carried = Exclude<ContentOrigin, "none">;
+const LOCAL_AND_OUTSIDE: readonly Carried[] = ["local", "untrusted"];
+
+/**
+ * Every kind of content calling `name` can bring in. Outside content from a
+ * tool that also reaches this Mac (commands, code, MCP servers, subagents,
+ * unknown tools) may hold local data as well.
+ */
+export function contentOriginsOf(name: string | undefined): readonly Carried[] {
+  if (!name) return LOCAL_AND_OUTSIDE;
+  const origin = contentOriginOf(name);
+  if (origin === "none") return [];
+  if (origin === "untrusted" && !WEB_ONLY.has(name)) return LOCAL_AND_OUTSIDE;
+  return [origin];
+}
+
+function noteOrigins(state: EgressState, origins: readonly Carried[]): void {
+  for (const o of origins) state.carries.add(o);
 }
 
 /** True when a message holds content that did not come from the user. */
@@ -227,13 +265,12 @@ export function openEgressState(
   });
   messages.forEach((m, i) => {
     const text = m.content ?? "";
-    if (
-      m.role === "tool" ||
-      m.tool_calls?.length ||
-      m.images?.length ||
-      holdsUntrustedMarker(text)
-    ) {
-      state.carries.add("untrusted");
+    // A tool row counts as what its tool can bring in; a row with no tool
+    // name, files, pictures and fenced data may all hold local data.
+    if (m.role === "tool") noteOrigins(state, contentOriginsOf(m.tool_name));
+    if (m.tool_calls?.length) state.carries.add("untrusted");
+    if (m.images?.length || holdsUntrustedMarker(text)) {
+      noteOrigins(state, LOCAL_AND_OUTSIDE);
     }
     if (MEMORY_MARKER.test(text)) state.carries.add("private");
     if (m.role === "system" && text.startsWith(USER_PROFILE_LEAD)) {
@@ -258,7 +295,8 @@ export function openEgressState(
     if (known && known.answers >= answers) {
       for (const c of known.carries) state.carries.add(c);
     } else {
-      state.carries.add("untrusted");
+      // Earlier answers this app session has no record of may quote files.
+      noteOrigins(state, LOCAL_AND_OUTSIDE);
     }
   }
   return state;
@@ -406,7 +444,7 @@ export class EgressGuard {
   /** Record what a finished call brought into the run. An answer the user
    *  typed takes back every site allowed for the run so far. */
   noteResult(name: string): void {
-    noteContent(this.state, contentOriginOf(name));
+    noteOrigins(this.state, contentOriginsOf(name));
     if (name === ASK_USER_TOOL) {
       this.state.carries.add("answer");
       this.state.approved.clear();
@@ -427,17 +465,27 @@ export class EgressGuard {
     if (!c.has("local") && !c.has("private")) return true;
     // Tools that send more than the address (method, headers, body) ask.
     if (!ADDRESS_ONLY.has(name)) return false;
-    let href: string;
+    let u: URL;
     try {
-      const u = new URL(target.url);
-      href = u.href;
-      if (u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password) {
-        return true;
-      }
+      u = new URL(target.url);
     } catch {
       return false;
     }
-    return this.state.namedUrls.has(href);
+    if (this.state.namedUrls.has(u.href)) return true;
+    // The bare front page, over https on the usual port or at an origin the
+    // user typed: scheme and port choices carry nothing either.
+    const frontPage =
+      u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password;
+    if (!frontPage) return false;
+    if (u.protocol === "https:" && u.port === "") return true;
+    for (const named of this.state.namedUrls) {
+      try {
+        if (new URL(named).origin === u.origin) return true;
+      } catch {
+        /* not a usable address */
+      }
+    }
+    return false;
   }
 
   async check(
