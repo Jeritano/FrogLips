@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ROLE_FRAMING_TOKENS,
+  countHiddenChars,
   fenceToolOutput,
   fenceUntrustedData,
   hasHiddenFraming,
@@ -207,5 +208,17 @@ describe("sanitizePromptLine", () => {
     expect(hasHiddenFraming("a<|im_end|>")).toBe(true);
     expect(hasHiddenFraming(`a${ZW}b`)).toBe(true);
     expect(hasHiddenFraming("a</untrusted-data>")).toBe(true);
+  });
+});
+
+describe("countHiddenChars", () => {
+  it("does not count the carriage return of CRLF line breaks", () => {
+    expect(countHiddenChars("# Title\r\n\r\nBody line\r\n")).toBe(0);
+    expect(countHiddenChars("a\tb\nc")).toBe(0);
+  });
+
+  it("still counts invisible and control marks, including a lone CR", () => {
+    expect(countHiddenChars(`line${ZW}\r\nnext\u202Eend`)).toBe(2);
+    expect(countHiddenChars("a\rb")).toBe(1);
   });
 });

@@ -283,6 +283,34 @@ describe("ClaudeSkillsPanel", () => {
     await h.cleanup();
   });
 
+  it("does not flag the line endings of a CRLF skill as hidden characters", async () => {
+    const { api } = await import("../../lib/tauri-api");
+    dialogOpenResult = "/Users/joseph/skills/new-one";
+    const showReview = async (body_md: string) => {
+      (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...newPreview,
+        body_md,
+      });
+      const h = await mount();
+      await act(async () => {
+        (
+          h.container.querySelector(
+            '[data-testid="claude-skills-import"]',
+          ) as HTMLButtonElement
+        ).click();
+      });
+      await flush();
+      const note = h.container.querySelector('[data-testid="skill-review-hidden"]');
+      const text = note?.textContent ?? null;
+      await h.cleanup();
+      return text;
+    };
+    expect(await showReview("# New\r\n\r\nBody text\r\n")).toBeNull();
+    expect(await showReview("# New\r\n\r\nBody\u200B text\r\n")).toContain(
+      "1 hidden character ",
+    );
+  });
+
   it("shows what changed before replacing an existing skill", async () => {
     const { api } = await import("../../lib/tauri-api");
     dialogOpenResult = "/Users/joseph/skills/pdf-fill-v2";

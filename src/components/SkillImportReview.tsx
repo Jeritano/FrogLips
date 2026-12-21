@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { diffLines } from "../lib/text-diff";
-import { stripHiddenChars } from "../lib/agent-loop/untrusted-fence";
+import { countHiddenChars } from "../lib/agent-loop/untrusted-fence";
 import type { ClaudeSkillPreview, ClaudeSkillRow } from "../types";
 
 /**
@@ -67,10 +67,10 @@ export function SkillImportReview({
     [existing, preview],
   );
   // Characters the reviewer cannot see; the agent never receives them.
-  const hiddenCount = useMemo(() => {
-    const body = preview?.body_md ?? "";
-    return [...body].length - [...stripHiddenChars(body)].length;
-  }, [preview]);
+  const hiddenCount = useMemo(
+    () => countHiddenChars(preview?.body_md ?? ""),
+    [preview],
+  );
   const toolsLabel = (t: string[] | null) =>
     t == null ? "no limit declared" : t.length ? t.join(", ") : "none";
 

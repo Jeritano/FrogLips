@@ -147,6 +147,13 @@ export function stripHiddenChars(text: string): string {
   return text.replace(INVISIBLE_RE, "").replace(CONTROL_G, "");
 }
 
+/** How many characters {@link stripHiddenChars} removes, not counting the
+ *  carriage return of a CRLF line break. */
+export function countHiddenChars(text: string): number {
+  const lf = text.replace(/\r\n/g, "\n");
+  return [...lf].length - [...stripHiddenChars(lf)].length;
+}
+
 /** A fresh, unguessable fence id. */
 export function newFenceId(): string {
   const bytes = new Uint8Array(8);
