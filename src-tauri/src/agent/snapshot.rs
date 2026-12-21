@@ -263,7 +263,7 @@ pub fn capture_created(path: &Path, kind: &'static str) {
 }
 
 /// Snapshot the current contents of `path` (or mark it absent) before a
-/// mutating operation. Skips (returns false) a file larger than the
+/// mutating operation. Skips a file larger than the
 /// per-entry cap so we never block a legitimate large write — the user
 /// just loses undo coverage for that one file. `path` must be canonical, as the
 /// path gates return it.
