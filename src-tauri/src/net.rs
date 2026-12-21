@@ -75,8 +75,8 @@ pub const NOT_PROXIED: &[&str] = &[
     "apps an AppleScript from the agent tells to open a page or connect, such as a browser \
      (every AppleScript call asks first)",
     "voice dictation on a Mac that cannot recognise speech by itself, which sends the audio \
-     to Apple's speech service (it asks first while a proxy is set, and does not start while \
-     outbound is held)",
+     to Apple's speech service (it asks first while a proxy is set, does not start while \
+     outbound is held, and stops when a proxy change or a hold no longer allows it)",
 ];
 
 /// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell
@@ -139,6 +139,38 @@ fn with_proxy_state<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
     PROXY.with(|p| f(&mut p.borrow_mut()))
 }
 
+/// Called after the proxy or the hold changed, in the thread that changed it.
+static ROUTE_WATCHERS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Have `watch` called after every change to the proxy in effect or to the
+/// outbound hold, for work that was admitted under the earlier setting.
+pub fn on_route_change(watch: fn()) {
+    ROUTE_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(watch);
+}
+
+/// Change the proxy state; the watchers run after the change is in effect,
+/// when the proxy or the hold differs from before.
+fn update_route<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
+    let (out, changed) = with_proxy_state(|p| {
+        let before = (p.url.clone(), p.held.clone());
+        let out = f(p);
+        (out, before != (p.url.clone(), p.held.clone()))
+    });
+    if changed {
+        let watchers = ROUTE_WATCHERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for watch in watchers {
+            watch();
+        }
+    }
+    out
+}
+
 /// Loopback hosts that must never be proxied — the local inference backends.
 const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1,0.0.0.0";
 
@@ -176,7 +208,7 @@ fn non_empty(url: Option<String>) -> Option<String> {
 /// the user saves a proxy choice. Empty/whitespace clears it.
 pub fn set_proxy(url: Option<String>) {
     let url = non_empty(url);
-    with_proxy_state(|p| p.url = url);
+    update_route(|p| p.url = url);
 }
 
 /// Record which proxy URL the user confirmed cannot reach their local network.
@@ -194,7 +226,7 @@ pub fn proxy_for_save(
     url: Option<String>,
     confirmed: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    with_proxy_state(|p| {
+    update_route(|p| {
         p.url = non_empty(url).or_else(|| p.url.clone());
         p.confirmed = non_empty(confirmed).or_else(|| p.confirmed.clone());
         (p.url.clone(), p.confirmed.clone())
@@ -593,6 +625,41 @@ mod tests {
         set_proxy(Some("   ".to_string()));
         assert!(!proxy_enabled());
         assert!(proxy_env().is_empty());
+    }
+
+    thread_local! {
+        static ROUTE_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_route_change() {
+        ROUTE_CHANGES.with(|c| c.set(c.get() + 1));
+    }
+
+    #[test]
+    fn watchers_hear_every_change_to_the_proxy_or_the_hold() {
+        static WATCH: std::sync::Once = std::sync::Once::new();
+        WATCH.call_once(|| on_route_change(count_route_change));
+        let seen = || ROUTE_CHANGES.with(|c| c.get());
+        set_proxy(None);
+        resume_outbound();
+        let start = seen();
+        let tor = || Some("socks5h://127.0.0.1:9050".to_string());
+        set_proxy(tor());
+        assert_eq!(seen(), start + 1);
+        // The same setting again, or only a confirmation, changes no route.
+        set_proxy(tor());
+        assert_eq!(proxy_for_save(None, None).0, tor());
+        set_confirmed_proxy(tor());
+        assert_eq!(seen(), start + 1);
+        hold_outbound("settings could not be read");
+        assert_eq!(seen(), start + 2);
+        resume_outbound();
+        assert_eq!(seen(), start + 3);
+        proxy_for_save(Some("socks5h://127.0.0.1:9150".into()), None);
+        assert_eq!(seen(), start + 4);
+        set_proxy(None);
+        set_confirmed_proxy(None);
+        assert_eq!(seen(), start + 5);
     }
 
     #[test]
