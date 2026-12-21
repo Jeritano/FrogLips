@@ -6,7 +6,9 @@
  */
 import securityManifest from "../../src-tauri/security-manifest.json";
 
-const MASK = "<redacted>";
+/** What a masked value is replaced with (same as `MASK` in redact.rs). */
+export const SECRET_MASK = "<redacted>";
+const MASK = SECRET_MASK;
 
 const sp = securityManifest.secretPatterns;
 

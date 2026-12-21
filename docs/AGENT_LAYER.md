@@ -227,7 +227,7 @@ Returns:
 
 If `op_id` is provided, the frontend can call `agent_cancel_shell(op_id)` to abort. `cancelActiveShell()` is wired into the chat abort button so a single user "stop" kills the in-flight shell too.
 
-**Cancel reaches every in-flight tool, not just shell.** The agent loop wraps each tool call in `abortableToolResult`, which races it against the run's `AbortSignal` — a user Stop returns control to the loop immediately instead of blocking on the tool's own timeout (`http_request`, `web_fetch`, `browser_*`). A tool that supports active backend cancellation can additionally terminate its op via `opts.signal` so the backend work actually stops rather than running to completion in the background. After an aborted tool the loop pairs an `aborted` tool result and ends, so the assistant `tool_calls` message is never left unpaired.
+**Cancel reaches every in-flight tool, not just shell.** The agent loop wraps each tool call in `abortableToolResult`, which races it against the run's `AbortSignal` — a user Stop returns control to the loop immediately instead of blocking on the tool's own timeout (`http_request`, `web_fetch`, `browser_*`). A tool that supports active backend cancellation can additionally terminate its op via `opts.signal` so the backend work actually stops rather than running to completion in the background. After an aborted tool the loop pairs an `aborted` tool result and ends, so the assistant `tool_calls` message is never left unpaired. Without a Stop, `executeTool` still bounds every call at `TOOL_CALL_CEILING_MS` (15 min, above every native tool limit; the clock starts after any outbound-request question the user is answering). A call whose reply never arrives then comes back as `{ok: false, kind: "timeout"}` and the run continues. A saved-skill replay (`workflow_invoke_skill`) is not bounded as a whole; each of its steps is.
 
 ### `read_pdf(path, limit?)`
 
@@ -342,7 +342,7 @@ Drops finished tasks older than threshold. Default 1 h.
 ### Control flow (v0.9+)
 
 #### `ask_user(question, hint?)`
-Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once).
+Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once). The run's resume checkpoint stores an answer that looks like a key, token or code masked; the real answer stays in that window's memory, so a resume in the same session gets it back and one after a restart sees it was withheld.
 
 Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named.
 
@@ -387,7 +387,7 @@ The agent loop forwards this verbatim to the model. The system prompt instructs 
 | `outside_workspace` | Workspace root is set and path falls outside |
 | `invalid_argument` | Args malformed (empty path, null bytes, `..`, too long) |
 | `too_large` | File or write exceeds 1 MiB |
-| `timeout` | Reserved (run_shell uses `timed_out` field instead) |
+| `timeout` | The call passed `TOOL_CALL_CEILING_MS` without a reply (run_shell reports its own limit in the `timed_out` field instead) |
 | `cancelled` | User aborted |
 | `io` | Catch-all I/O |
 | `user_denied` | User clicked Deny on the confirm dialog |
@@ -652,6 +652,7 @@ Empty `allowedTools` means "all enabled". The preset's `systemPromptOverride` re
 | `RETRY_MAX` | 2 | Ollama retry count |
 | `RETRY_BACKOFF_MS` | 500 | Initial backoff (multiplied by attempt+1) |
 | `OLLAMA_REQUEST_TIMEOUT_MS` | 120 000 | Per-request timeout combined with caller's signal |
+| `TOOL_CALL_CEILING_MS` | 900 000 | Longest one tool call may run before it returns `kind: "timeout"` (dispatch.ts) |
 | `MAX_SUBAGENT_DEPTH` | 3 | Recursion cap for `spawn_subagent` |
 | `HANDOFF_OUTPUT_CAP` | 65 536 | Workflow card→card output cap (surrogate-safe) |
 | `RECORD_OUTPUT_CAP` | 6 144 | Workflow run-record per-card output cap |

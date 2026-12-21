@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CheckpointTurn } from "../../tauri-api";
-import { rehydrateCheckpointTurns } from "../runner";
+import type { Message } from "../../../types";
+import { checkpointTurnsFrom, rehydrateCheckpointTurns } from "../runner";
 
 /**
  * RESUME: `rehydrateCheckpointTurns` is the inverse of `checkpointTurnsFrom` —
@@ -110,5 +111,110 @@ describe("rehydrateCheckpointTurns", () => {
     const out = rehydrateCheckpointTurns(turns, CONV);
     expect(out).toHaveLength(2);
     expect(out[0].tool_calls?.[0].id).toBe(out[1].tool_call_id);
+  });
+});
+
+describe("checkpointed ask_user answers", () => {
+  const CONV = 3;
+  // Built at run time so no credential-shaped literal sits in the source.
+  const KEY = ["sk", "proj", "A1b2C3d4E5f6G7h8J9k0L1m2"].join("-");
+
+  function answerTurn(id: string, answer: string): Message[] {
+    return [
+      {
+        conversation_id: CONV,
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: { name: "ask_user", arguments: { question: "Which?" } },
+          },
+        ],
+      },
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: JSON.stringify({ ok: true, answer }),
+        tool_call_id: id,
+        tool_name: "ask_user",
+      },
+    ];
+  }
+
+  it("stores a key-like answer masked", () => {
+    const turns = checkpointTurnsFrom(answerTurn("q1", `use ${KEY}`));
+    const tool = turns.find((t) => t.role === "tool")!;
+    expect(tool.content).not.toContain(KEY);
+    const body = JSON.parse(tool.content);
+    expect(body.withheld).toBe(true);
+    expect(typeof body.held_ref).toBe("string");
+  });
+
+  it("gives the real answer back on a resume in the same session", () => {
+    const msgs = answerTurn("q2", KEY);
+    const turns = checkpointTurnsFrom(msgs);
+    // Re-checkpointing the same turn keeps the same masked row.
+    expect(checkpointTurnsFrom(msgs)).toEqual(turns);
+    const out = rehydrateCheckpointTurns(turns, CONV);
+    const tool = out.find((m) => m.role === "tool")!;
+    expect(JSON.parse(tool.content).answer).toBe(KEY);
+  });
+
+  it("keeps the masked copy when the held answer is not for this call", () => {
+    const turns = checkpointTurnsFrom(answerTurn("q3", KEY));
+    const moved = turns.map((t) =>
+      t.role === "tool" ? { ...t, tool_call_id: "other" } : t,
+    );
+    const tool = rehydrateCheckpointTurns(moved, CONV).find(
+      (m) => m.role === "tool",
+    )!;
+    expect(tool.content).not.toContain(KEY);
+    expect(JSON.parse(tool.content).withheld).toBe(true);
+  });
+
+  it("keeps the masked copy after a restart", () => {
+    const masked = JSON.stringify({
+      ok: true,
+      answer: "<withheld>",
+      withheld: true,
+      held_ref: "held-000000000000000000000000",
+    });
+    const tool = rehydrateCheckpointTurns(
+      [
+        {
+          turn_index: 1,
+          role: "tool",
+          content: masked,
+          tool_call_id: "q4",
+          tool_name: "ask_user",
+        },
+      ],
+      CONV,
+    )[0];
+    expect(tool.content).toBe(masked);
+  });
+
+  it("stores an ordinary answer as typed", () => {
+    const turns = checkpointTurnsFrom(answerTurn("q5", "the blue one, please"));
+    const tool = turns.find((t) => t.role === "tool")!;
+    expect(JSON.parse(tool.content)).toEqual({
+      ok: true,
+      answer: "the blue one, please",
+    });
+  });
+
+  it("leaves other tools' results alone", () => {
+    const turns = checkpointTurnsFrom([
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: JSON.stringify({ ok: true, content: KEY }),
+        tool_call_id: "r1",
+        tool_name: "read_file",
+      },
+    ]);
+    expect(turns[0].content).toContain(KEY);
   });
 });

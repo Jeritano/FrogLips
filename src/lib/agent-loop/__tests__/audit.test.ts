@@ -14,7 +14,7 @@ vi.mock("../../tauri-api", () => {
   };
 });
 
-import { recordAuditSafe, redactArgsForAudit } from "../dispatch";
+import { recordAuditSafe, redactArgsForAudit, redactDiagDetail } from "../dispatch";
 
 afterEach(() => {
   recordMock.mockClear();
@@ -62,6 +62,74 @@ describe("redactArgsForAudit", () => {
     };
     expect(parsed.edits[0].old_string.length).toBe(259);
     expect(parsed.edits[0].new_string.length).toBe(259);
+  });
+});
+
+describe("redactArgsForAudit secret masking", () => {
+  // Built at run time so no credential-shaped literal sits in the source.
+  const TOKEN = ["ghp", "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8"].join("_");
+  const pemHead = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+  const parse = (name: string, args: Record<string, unknown>) =>
+    JSON.parse(redactArgsForAudit(name, args)) as Record<string, unknown>;
+
+  it("masks a secret-named field whatever its value looks like", () => {
+    const out = parse("call_api", { name: "weather", api_key: "abc123" });
+    expect(out.api_key).toBe("<redacted>");
+    expect(out.name).toBe("weather");
+  });
+
+  it("masks every value of an env map", () => {
+    const out = parse("run_shell", {
+      command: "make",
+      env: { DEPLOY_HOST: "prod-1" },
+    });
+    expect(out.env).toEqual({ DEPLOY_HOST: "<redacted>" });
+    expect(out.command).toBe("make");
+  });
+
+  it("masks a credential assigned in a command and keeps the rest", () => {
+    const out = parse("run_shell", {
+      command: "export SERVICE_SECRET=hunter2hunter2 && ./deploy.sh",
+    });
+    expect(out.command).not.toContain("hunter2hunter2");
+    expect(out.command).toContain("./deploy.sh");
+  });
+
+  it("masks a token inside a longer string", () => {
+    const out = parse("http_request", {
+      url: "https://api.example.com/repos",
+      body: `token ${TOKEN} for the build`,
+    });
+    expect(String(out.body)).not.toContain(TOKEN);
+    expect(String(out.body)).toContain("for the build");
+  });
+
+  it("masks a whole private key block, body included", () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    const out = parse("write_file", {
+      path: "/a/key.pem",
+      content: `${pemHead}\n${body}\n-----END PRIVATE KEY-----`,
+    });
+    expect(out.content).toBe("<redacted>");
+    expect(out.path).toBe("/a/key.pem");
+  });
+
+  it("leaves ordinary args readable", () => {
+    const out = parse("search_files", {
+      pattern: "tokenizer",
+      path: "/src",
+      max_tokens: 5,
+    });
+    expect(out).toEqual({ pattern: "tokenizer", path: "/src", max_tokens: 5 });
+  });
+
+  it("diagnostic details use the same rules", () => {
+    expect(redactDiagDetail({ password: "x" })).toEqual({
+      password: "<redacted>",
+    });
+    expect(String(redactDiagDetail(`failed with ${TOKEN}`))).not.toContain(
+      TOKEN,
+    );
   });
 });
 

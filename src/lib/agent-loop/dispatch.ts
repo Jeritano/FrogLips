@@ -3,6 +3,11 @@ import { logDiag } from "../diagnostics";
 import type { AuditApproval, AuditOutcome, ToolCall } from "../../types";
 import { dispatchMcpTool, isMcpToolName } from "./mcp-tools";
 import { looksLikeSecret } from "../memory-client";
+import {
+  SECRET_MASK,
+  redactSecretText,
+  redactSecretValue,
+} from "../secret-redact";
 import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
@@ -530,70 +535,68 @@ function truncateString(s: string, max: number): string {
 }
 
 /**
- * Replace secret-looking substrings in a string before it is persisted. The
- * audit DB must never hold raw credentials (a `run_shell` command may carry
- * `export AWS_SECRET_ACCESS_KEY=...`, an http_request header a bearer token).
- * Scans each whitespace-delimited token; any token matching a secret pattern
- * is swapped for `[REDACTED]`. Falls back to redacting the whole value when
- * a labeled-credential pattern spans tokens.
+ * Mask what the local patterns (`looksLikeSecret`) find, per whitespace
+ * token, or the whole value when a match spans tokens (`password = hunter2`, a
+ * private key block whose body the shared rules would leave). The shared
+ * manifest rules run on top of this in {@link redactSecrets}.
  */
-function redactSecrets(s: string): string {
+function maskLocalPatterns(s: string): string {
   if (!s || !looksLikeSecret(s)) return s;
   const scrubbed = s
     .split(/(\s+)/)
-    .map((tok) => (tok.trim() && looksLikeSecret(tok) ? "[REDACTED]" : tok))
+    .map((tok) => (tok.trim() && looksLikeSecret(tok) ? SECRET_MASK : tok))
     .join("");
-  // Per-token scrubbing misses patterns like `password = hunter2hunter2...`
-  // where the secret spans the `=` boundary — redact the whole value then.
-  return looksLikeSecret(scrubbed) ? "[REDACTED]" : scrubbed;
+  return looksLikeSecret(scrubbed) ? SECRET_MASK : scrubbed;
 }
 
-/** Recursively redact secret-looking string values within an args value.
- *  Depth-capped — Code review M3: tool args theoretically come from the
- *  model and can't be cyclic via JSON, but a future caller (an MCP server
- *  result, a non-JSON path) could pass something with cycles or absurd
- *  depth and stack-overflow this fn. 32 levels is well past anything any
- *  legit tool surface produces. */
+/**
+ * Mask credentials in a string before it is persisted or logged. The audit DB
+ * must never hold raw credentials (a `run_shell` command may carry
+ * `export AWS_SECRET_ACCESS_KEY=...`, an http_request header a bearer token).
+ * Uses the app-wide rules in secret-redact.ts (the shared manifest, the same
+ * set the Rust redactor applies when the row is stored), plus the local
+ * patterns above.
+ */
+function redactSecrets(s: string): string {
+  if (!s) return s;
+  return redactSecretText(maskLocalPatterns(s));
+}
+
+/** Local-pattern pass over every string in an args value. Depth-capped:
+ *  tool args come from JSON and can't be cyclic, but a future caller (an MCP
+ *  server result, a non-JSON path) could pass something with cycles or
+ *  absurd depth. 32 levels is well past anything a tool surface produces. */
 const REDACT_MAX_DEPTH = 32;
-function redactValue(v: unknown, depth = 0): unknown {
-  if (depth > REDACT_MAX_DEPTH) return "[REDACTED:depth]";
-  if (typeof v === "string") return redactSecrets(v);
-  if (Array.isArray(v)) return v.map((x) => redactValue(x, depth + 1));
+function maskLocalDeep(v: unknown, depth = 0): unknown {
+  if (depth > REDACT_MAX_DEPTH) return SECRET_MASK;
+  if (typeof v === "string") return maskLocalPatterns(v);
+  if (Array.isArray(v)) return v.map((x) => maskLocalDeep(x, depth + 1));
   if (v && typeof v === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, vv] of Object.entries(v as Record<string, unknown>)) {
-      out[k] = redactValue(vv, depth + 1);
+      out[k] = maskLocalDeep(vv, depth + 1);
     }
     return out;
   }
   return v;
 }
 
+/** Deep copy of an args value with credentials masked: secret-named fields,
+ *  `env` values and credential shapes (`redactSecretValue`, the app-wide
+ *  rules), plus the local patterns. */
+function redactValue(v: unknown): unknown {
+  return redactSecretValue(maskLocalDeep(v));
+}
+
 export function redactArgsForAudit(
   name: string,
   args: Record<string, unknown>,
 ): string {
-  // Fast-path (audit M12, 2026-05-27): redactValue recursively walks every
-  // nested string and tests it against looksLikeSecret. For 99% of audit
-  // rows there's no secret-shaped content at all (read_file with /tmp/x,
-  // list_dir with ~/foo, etc.), and the recursive walk is pure overhead.
-  // Stringify the whole args bag once with looksLikeSecret as the gate;
-  // if it doesn't trip the heuristic on the combined blob, skip the deep
-  // walk entirely. The blob includes keys + values, so an `api_key`
-  // *property name* without a sensitive value still triggers the deep
-  // walk — false positives stay safe.
-  let stringified: string | null = null;
-  try {
-    stringified = JSON.stringify(args);
-  } catch {
-    /* fall through to deep walk; redactValue handles cycles via depth cap */
-  }
-  const needsDeepWalk = stringified == null || looksLikeSecret(stringified);
-  // Secret redaction first — covers command, env, headers, body, and any
-  // nested string arg — then bulky-field truncation on top.
-  const copy = needsDeepWalk
-    ? (redactValue({ ...args }) as Record<string, unknown>)
-    : ({ ...args } as Record<string, unknown>);
+  // Every call is walked: a secret-named field (`{"api_key": "x"}`) or an
+  // `env` map is masked whatever its value looks like, so no whole-blob
+  // pattern test can tell in advance that nothing needs masking. Secret
+  // redaction runs first, then bulky-field truncation on top.
+  const copy = redactValue({ ...args }) as Record<string, unknown>;
   const fields = ARG_TRUNCATE_FIELDS[name] ?? [];
   for (const f of fields) {
     const v = copy[f];
@@ -699,7 +702,8 @@ export interface ExecuteToolOptions {
    * user Stop terminates the in-flight operation instead of waiting out the
    * tool's own timeout. The agent loop also races every tool against this
    * signal (see `abortableToolResult` in runner.ts) so the loop itself stops
-   * blocking promptly even for tools without backend cancellation.
+   * blocking promptly even for tools without backend cancellation. Without a
+   * Stop, a call is bounded by `TOOL_CALL_CEILING_MS`.
    */
   signal?: AbortSignal | null;
   /**
@@ -798,11 +802,53 @@ export async function executeTool(
     }
   }
   try {
-    return await runTool(name, normalizeToolArgs(name, args), options);
+    // The ceiling starts here, after any question the egress guard asked the
+    // user, so time a person takes to answer never counts against the tool.
+    return await withToolCeiling(
+      name,
+      runTool(name, normalizeToolArgs(name, args), options),
+    );
   } finally {
     // Failures count too: error text can quote what was read.
     options.egress?.noteResult(name);
   }
+}
+
+/**
+ * Longest one tool call may run before the run moves on without it. Set above
+ * every native limit (shell commands, code and questions to the user stop at
+ * 10 minutes; MCP and web calls sooner), so it only fires when a reply never
+ * arrives, for example a lost IPC response. Without it the run would wait
+ * until the user pressed Stop.
+ */
+export const TOOL_CALL_CEILING_MS = 15 * 60_000;
+
+/** Tools exempt from the ceiling: a saved-skill replay runs its steps back
+ *  through `executeTool`, and each step gets its own ceiling there. */
+const UNCAPPED_TOOLS: ReadonlySet<string> = new Set(["workflow_invoke_skill"]);
+
+/** Failed tool result returned when a call passes {@link TOOL_CALL_CEILING_MS}. */
+export function toolTimeoutResult(name: string): string {
+  const minutes = Math.round(TOOL_CALL_CEILING_MS / 60_000);
+  return JSON.stringify({
+    ok: false,
+    kind: "timeout",
+    message:
+      `${name} did not finish within ${minutes} minutes, so the run continued without its result. ` +
+      "It may still be finishing in the background: check its effect before you try it again.",
+  });
+}
+
+/** Resolve with a `timeout` result when `p` has not settled within the
+ *  ceiling. A result or error that arrives first passes through unchanged. */
+function withToolCeiling(name: string, p: Promise<string>): Promise<string> {
+  if (UNCAPPED_TOOLS.has(name)) return p;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ceiling = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve(toolTimeoutResult(name)), TOOL_CALL_CEILING_MS);
+  });
+  // `race` subscribes to `p`, so a rejection after the ceiling is handled.
+  return Promise.race([p, ceiling]).finally(() => clearTimeout(timer));
 }
 
 async function runTool(

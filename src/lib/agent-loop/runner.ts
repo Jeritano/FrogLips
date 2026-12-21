@@ -78,6 +78,7 @@ import { logDiag } from "../diagnostics";
 import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { WireMessages } from "./wire-messages";
 import { withRunLease } from "../run-lease";
+import { answerLooksSensitive } from "./ask-user";
 
 // Re-exported for importers that resolve them from `./runner`.
 export {
@@ -85,6 +86,77 @@ export {
   normalizePolicyPath,
   policyDecisionFor,
 } from "./approvals";
+
+const ASK_USER_TOOL = "ask_user";
+
+/** Most answers held in memory at once; the oldest is dropped first. */
+const HELD_ANSWER_CAP = 64;
+
+/**
+ * Answers to `ask_user` that look like a password, key or one-time code (the
+ * same rule the question dialog uses before sending one). The checkpoint row
+ * stores a masked copy; the real answer stays only in this window's memory,
+ * so resuming in the same session gets it back and a resume after a restart
+ * does not. Keyed by a random reference written into the masked copy.
+ */
+const heldAnswers = new Map<string, { callId: string; content: string }>();
+/** `callId + content` → reference, so re-checkpointing the same turn reuses it. */
+const heldAnswerRefs = new Map<string, string>();
+
+function holdAnswer(callId: string, content: string): string {
+  const key = `${callId}\u0000${content}`;
+  const known = heldAnswerRefs.get(key);
+  if (known) return known;
+  const b = new Uint8Array(12);
+  crypto.getRandomValues(b);
+  const ref = `held-${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+  heldAnswerRefs.set(key, ref);
+  heldAnswers.set(ref, { callId, content });
+  while (heldAnswerRefs.size > HELD_ANSWER_CAP) {
+    const [oldKey, oldRef] = heldAnswerRefs.entries().next().value as [string, string];
+    heldAnswerRefs.delete(oldKey);
+    heldAnswers.delete(oldRef);
+  }
+  return ref;
+}
+
+/** The checkpoint copy of an `ask_user` result: unchanged unless the answer
+ *  looks sensitive, else masked with a reference to the copy held in memory. */
+function maskSensitiveAnswer(callId: string, content: string): string {
+  let answer: string | null = null;
+  try {
+    const r = JSON.parse(content) as { ok?: unknown; answer?: unknown } | null;
+    if (r && r.ok === true && typeof r.answer === "string") answer = r.answer;
+    else return content; // declined / stopped / limit: no typed text
+  } catch {
+    // Not the usual shape: judge the whole body.
+    answer = content;
+  }
+  if (!answerLooksSensitive(answer)) return content;
+  return JSON.stringify({
+    ok: true,
+    answer: "<withheld>",
+    withheld: true,
+    note:
+      "The user answered, but the answer looked like a password, key or code, so it was not saved with this run. " +
+      "Ask again only if you still need it.",
+    held_ref: holdAnswer(callId, content),
+  });
+}
+
+/** Inverse of {@link maskSensitiveAnswer} for a resume in the same session:
+ *  the held answer when this window still has it, else the masked copy. */
+function restoreHeldAnswer(callId: string, content: string): string {
+  if (!content.startsWith("{")) return content;
+  try {
+    const r = JSON.parse(content) as { held_ref?: unknown } | null;
+    if (!r || typeof r.held_ref !== "string") return content;
+    const held = heldAnswers.get(r.held_ref);
+    return held && held.callId === callId ? held.content : content;
+  } catch {
+    return content;
+  }
+}
 
 /**
  * Map the runner's in-memory message array to durable checkpoint turns (item
@@ -94,14 +166,19 @@ export {
  * same run, since the runner only ever appends to `msgs`). Assistant turns that
  * carried tool_calls preserve them by JSON-encoding the structured calls into
  * `content` so a future recovery pass can reconstruct the turn; their
- * human-readable prelude is kept too.
+ * human-readable prelude is kept too. An `ask_user` answer that looks like a
+ * password, key or code is stored masked (see {@link maskSensitiveAnswer}).
+ * Exported for tests.
  */
-function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
+export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
   const turns: CheckpointTurn[] = [];
   let turnIndex = 0;
   for (const m of msgs) {
     if (m.role !== "assistant" && m.role !== "tool") continue;
     let content = m.content ?? "";
+    if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
+      content = maskSensitiveAnswer(m.tool_call_id ?? "", content);
+    }
     if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
       // Encode the structured calls alongside the prelude so the shadow record
       // is lossless. Recovery (deferred) parses this back; the normal view never
@@ -179,11 +256,15 @@ export function rehydrateCheckpointTurns(
         ...(t.model ? { model: t.model } : {}),
       });
     } else {
+      const raw = t.content ?? "";
       out.push({
         _tmpKey: makeTmpKey(),
         conversation_id: conversationId,
         role: "tool",
-        content: t.content ?? "",
+        content:
+          t.tool_name === ASK_USER_TOOL
+            ? restoreHeldAnswer(t.tool_call_id ?? "", raw)
+            : raw,
         ...(t.tool_call_id ? { tool_call_id: t.tool_call_id } : {}),
         ...(t.tool_name ? { tool_name: t.tool_name } : {}),
       });
@@ -572,7 +653,10 @@ const ABORTED_TOOL_RESULT = JSON.stringify({
  * is left to settle in the background with its rejection swallowed. Tools that
  * support active backend cancellation additionally terminate their op via
  * `opts.signal`. A normal rejection is re-thrown unchanged so the caller's
- * existing try/catch error handling is preserved.
+ * existing try/catch error handling is preserved. A call that never settles is
+ * bounded by `executeTool` itself (`TOOL_CALL_CEILING_MS` in dispatch.ts),
+ * which resolves with a `timeout` result, so the loop also moves on when no
+ * Stop comes.
  */
 function abortableToolResult(
   p: Promise<string>,
