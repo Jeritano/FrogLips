@@ -76,8 +76,9 @@ LOOP (max 20 iterations):
               stopped run withdraws its own (resolves "aborted")
               the window lists every argument in full (approval-view.ts),
               names hidden/bidi/control characters, says which run asked,
-              and keeps Allow inactive briefly and until a long body has
-              been scrolled to the end
+              and keeps Allow inactive briefly and until every scrolling
+              part has been scrolled to its end (inner boxes grow, so the
+              body is the one scroller)
               modal returns { approve, reason, remember, trustRun, allowHost }
               remember + routine command → remember that command form
     IF approved:
@@ -523,17 +524,20 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   confirmation modal still fires.
 - **Deny reason taxonomy.** `ConfirmDecision.reason` carries one of
   `"user_allow"` (human clicked Allow), `"user_deny"` (human clicked Deny),
-  `"aborted"` (run-level abort fired while the modal was open), or
-  `"unattended_denied"` (default deny-all gate). The taxonomy is preserved
-  in the audit row's `errorKind`; the model-facing tool body collapses all
+  `"aborted"` (run-level abort fired while the modal was open),
+  `"unattended_denied"` (default deny-all gate) or `"needs_person"` (a gate
+  that approves without a person met a tool only a person may approve). The
+  taxonomy is preserved in the audit row's `errorKind`; the model-facing tool body collapses all
   deny paths to a single learnable `kind: "permission_denied"`.
 - **Workflow approval — per-card `unattended` flag** is the only knob. The
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
   to: if `card.unattended === true` the card approves its own tool calls,
-  except `IRREVERSIBLE_TOOLS` and calls whose risk class is `destructive` or
-  `pipe-from-network` (MCP tools excepted: they always classify as
-  destructive, and arming plus the site choice approve them), relying on the
+  except `IRREVERSIBLE_TOOLS`, `OUTLIVES_RUN_TOOLS` (refused with reason
+  `needs_person`, whether or not the card is unattended) and calls whose risk
+  class is `destructive` or `pipe-from-network` (MCP tools excepted: they
+  always classify as destructive, and arming plus the site choice approve
+  them), relying on the
   Rust write-layer + shell-risk classifier as the authoritative gates;
   otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
@@ -586,6 +590,8 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   skill's declared `allowed-tools` narrows the run whether it was loaded
   (directly or by a step of a replayed workflow skill, which also limits that
   replay's later steps), pinned, or is already in the history being resumed.
+  A stored list that cannot be read leaves only the skill tools, and a
+  declared name only ever matches a real tool name or alias.
   Hidden characters (invisible, direction and control marks) are removed from
   a skill body before the model reads it, loaded or pinned, and the import
   review says how many it held.
