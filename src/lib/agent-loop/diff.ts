@@ -1,21 +1,24 @@
 /* ── Minimal unified-diff generation ───────────────────────────────────────
  *
  * Used by the dry-run edit tooling to show the agent what a suppressed
- * write would have produced.
+ * write would have produced, and by the approval window's preview.
  */
 
 /**
  * Minimal unified-diff generator. Not as polished as `diff`'s LCS — produces
  * a serviceable replace-block diff (one `-`/`+` chunk per change). Enough
- * for the agent to see what the dry-run would have written.
+ * for the agent to see what the dry-run would have written. With `full`,
+ * every line of both texts is in the result (unchanged ones as context).
  */
 export function makeUnifiedDiff(
   path: string,
   before: string,
   after: string,
+  opts: { full?: boolean } = {},
 ): string {
   if (before === after) {
-    return `--- a/${path}\n+++ b/${path}\n@@ (no changes) @@\n`;
+    const same = `--- a/${path}\n+++ b/${path}\n@@ (no changes) @@\n`;
+    return opts.full && before ? same + before.split("\n").map((l) => ` ${l}`).join("\n") : same;
   }
   const a = before.split("\n");
   const b = after.split("\n");
@@ -27,7 +30,7 @@ export function makeUnifiedDiff(
     tailA--;
     tailB--;
   }
-  const context = 3;
+  const context = opts.full ? Infinity : 3;
   const ctxStart = Math.max(0, head - context);
   const removed = a.slice(head, tailA + 1);
   const added = b.slice(head, tailB + 1);
@@ -52,73 +55,61 @@ export function makeUnifiedDiff(
   return lines.join("\n");
 }
 
-/** Cap a preview so a whole-file write or a giant patch can't flood the
- *  window; the cut is marked with the number of characters left out. */
-function clampTo(s: string, max: number): string {
-  if (s.length <= max) return s;
-  return `${s.slice(0, max)}\n…[truncated ${s.length - max} chars]`;
+/** A whole-file write shown as added lines, every one of them; an empty one
+ *  says so, since writing nothing still replaces what the file held. */
+function writeDiff(path: string, content: string): string {
+  const head = `--- a/${path}\n+++ b/${path}\n`;
+  if (content === "") return `${head}@@ (empty file) @@`;
+  const lines = content.split("\n");
+  return `${head}@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join("\n")}`;
 }
 
 /**
- * Build a readable diff preview for a write/edit confirmation modal (item 1),
+ * Build a readable diff preview for a write/edit confirmation modal,
  * SYNCHRONOUSLY from the tool args alone — no file read. For the tools where the
  * before-content isn't in `args` (`write_file`, `write_files`) we render the new
  * content as an all-`+` block; for `edit_file` / `multi_edit` we diff each
- * `old_string` → `new_string`; for `apply_patch` the supplied patch already IS a
- * unified diff. Returns `null` for tools without a diff-able preview so the modal
- * falls back to the plain summary + raw args.
+ * `old_string` → `new_string` with every line of both kept; for `apply_patch`
+ * the supplied patch already IS a unified diff. Returns `null` for tools without
+ * a diff-able preview so the modal falls back to the plain summary + raw args.
+ *
+ * The preview is never shortened: every character of the text it covers is in
+ * it, because the approval window leaves that text to the preview.
  *
  * This is presentation-only: the authoritative dry-run preview (which reads the
- * real on-disk before-content) still lives in `dry-run.ts`. This helper exists so
- * the confirm modal can show a diff for the LIVE (non-dry-run) write path the
- * user is about to approve.
+ * real on-disk before-content) still lives in `dry-run.ts`.
  */
 export function buildConfirmDiff(
   name: string,
   args: Record<string, unknown>,
-  max = 4000,
 ): string | null {
-  const clampPreview = (t: string) => clampTo(t, max);
-  const str = (k: string, src: Record<string, unknown> = args): string =>
-    typeof src[k] === "string" ? (src[k] as string) : "";
+  const str = (k: string, src: unknown = args): string => {
+    const v = src !== null && typeof src === "object" ? (src as Record<string, unknown>)[k] : null;
+    return typeof v === "string" ? v : "";
+  };
+  const edit = (path: string, e: unknown) =>
+    makeUnifiedDiff(path, str("old_string", e), str("new_string", e), { full: true });
   switch (name) {
-    case "write_file": {
-      const path = str("path") || "(file)";
-      const content = str("content");
-      // New-file write: show the content as an added block (no before).
-      return clampPreview(makeUnifiedDiff(path, "", content));
-    }
+    case "write_file":
+      return writeDiff(str("path") || "(file)", str("content"));
     case "write_files": {
-      const files = Array.isArray(args.files)
-        ? (args.files as Array<Record<string, unknown>>)
-        : [];
+      const files: unknown[] = Array.isArray(args.files) ? args.files : [];
       if (files.length === 0) return null;
-      const parts = files.map((f) => {
-        const p = str("path", f) || "(file)";
-        return makeUnifiedDiff(p, "", str("content", f));
-      });
-      return clampPreview(parts.join("\n\n"));
+      return files
+        .map((f) => writeDiff(str("path", f) || "(file)", str("content", f)))
+        .join("\n\n");
     }
-    case "edit_file": {
-      const path = str("path") || "(file)";
-      return clampPreview(
-        makeUnifiedDiff(path, str("old_string"), str("new_string")),
-      );
-    }
+    case "edit_file":
+      return edit(str("path") || "(file)", args);
     case "multi_edit": {
       const path = str("path") || "(file)";
-      const edits = Array.isArray(args.edits)
-        ? (args.edits as Array<Record<string, unknown>>)
-        : [];
+      const edits: unknown[] = Array.isArray(args.edits) ? args.edits : [];
       if (edits.length === 0) return null;
-      const parts = edits.map((e) =>
-        makeUnifiedDiff(path, str("old_string", e), str("new_string", e)),
-      );
-      return clampPreview(parts.join("\n\n"));
+      return edits.map((e) => edit(path, e)).join("\n\n");
     }
     case "apply_patch": {
       const patch = str("patch");
-      return patch ? clampPreview(patch) : null;
+      return patch || null;
     }
     default:
       return null;

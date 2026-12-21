@@ -2,6 +2,7 @@
  * with, in full, with hidden characters made visible, and who asked. */
 
 import { hasOwnKey, ownValue } from "../own-key";
+import { buildConfirmDiff } from "./diff";
 import { declaredProperties } from "./dispatch";
 import { readPatchHeaders } from "./patch-headers";
 import { CONTROL_CLASS, INVISIBLE_CLASS } from "./untrusted-fence";
@@ -110,7 +111,8 @@ interface DiffShown {
   entries?: { noun: string; text: readonly string[] };
 }
 
-/** Arguments a dedicated preview (the diff) already shows. */
+/** Arguments a dedicated preview (the diff) already shows. The preview is
+ *  built by {@link buildConfirmDiff}, which never shortens what it covers. */
 const SHOWN_AS_DIFF: Readonly<Record<string, readonly DiffShown[]>> = {
   write_file: [{ key: "content" }],
   write_files: [{ key: "files", entries: { noun: "file", text: ["path", "content"] } }],
@@ -251,6 +253,26 @@ export function approvalFields(
     });
   }
   return out;
+}
+
+/** Everything the window shows for a call: the diff preview, if the tool has
+ *  one, and every argument the preview does not cover. */
+export interface ApprovalView {
+  fields: ApprovalField[];
+  diff: string | null;
+}
+
+/** The one place that pairs the preview with the arguments it stands in for,
+ *  so the two together always hold the whole call. */
+export function approvalView(
+  name: string,
+  args: Record<string, unknown>,
+  workspaceRoot: string | null = null,
+): ApprovalView {
+  return {
+    fields: approvalFields(name, args, workspaceRoot),
+    diff: buildConfirmDiff(name, args),
+  };
 }
 
 /** "this chat", "Flow card "Daily report"", "a subagent of this chat: …". */

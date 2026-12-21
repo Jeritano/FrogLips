@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type RefObject,
@@ -11,10 +12,9 @@ import { Clock } from "lucide-react";
 import type { ConfirmDecision } from "../lib/agent-loop/types";
 import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
-import { buildConfirmDiff } from "../lib/agent-loop/diff";
 import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
 import {
-  approvalFields,
+  approvalView,
   countHidden,
   describeOrigin,
   revealHidden,
@@ -25,8 +25,9 @@ import { ConfirmDialog } from "./ConfirmDialog";
 /** How long Allow stays inactive after a request appears. */
 export const APPROVAL_ARM_MS = 700;
 
-/** Longest diff preview shown; the cut is marked. */
-const DIFF_PREVIEW_MAX = 64_000;
+/** Longest diff drawn line by line in color; a longer one is shown in full
+ *  as plain text, so a large write cannot stall the window. */
+export const DIFF_COLOR_MAX = 64_000;
 
 /** Content past a box's edge by no more than this (pixels) counts as shown. */
 const EDGE_SLACK = 4;
@@ -147,6 +148,16 @@ export const Revealed = memo(function Revealed({ text }: { text: string }) {
 });
 
 const ConfirmDiff = memo(function ConfirmDiff({ diff }: { diff: string }) {
+  if (diff.length > DIFF_COLOR_MAX) {
+    return (
+      <pre
+        className="agent-confirm-args agent-confirm-diff"
+        data-testid="agent-confirm-diff"
+      >
+        <Revealed text={diff} />
+      </pre>
+    );
+  }
   return (
     <pre
       className="agent-confirm-args agent-confirm-diff"
@@ -217,12 +228,14 @@ export function ToolApprovalDialog({
     denyRef.current?.focus({ preventScroll: true });
   }, []);
 
-  const fields = approvalFields(toolName, args, workspaceRoot);
-  const diff = buildConfirmDiff(toolName, args, DIFF_PREVIEW_MAX);
-  const hidden =
-    fields.reduce((n, f) => n + countHidden(f.value), 0) +
-    (diff ? countHidden(diff) : 0) +
-    (egress ? countHidden(egress.url) : 0);
+  const { fields, diff, hidden } = useMemo(() => {
+    const view = approvalView(toolName, args, workspaceRoot);
+    const hidden =
+      view.fields.reduce((n, f) => n + countHidden(f.value), 0) +
+      (view.diff ? countHidden(view.diff) : 0) +
+      (egress ? countHidden(egress.url) : 0);
+    return { ...view, hidden };
+  }, [toolName, args, workspaceRoot, egress]);
   const runChoices = context?.offersRunChoices !== false;
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
