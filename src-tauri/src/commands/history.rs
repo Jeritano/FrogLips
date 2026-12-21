@@ -19,6 +19,7 @@ pub async fn create_conversation(title: String, model: Option<String>) -> Result
     if trimmed.len() > MAX_TITLE_LEN {
         return Err(format!("title exceeds {MAX_TITLE_LEN} chars"));
     }
+    super::check_model_name(model.as_deref())?;
     let title = trimmed.to_string();
     blocking(move || history::create_conversation(&title, model.as_deref())).await
 }
@@ -57,6 +58,7 @@ pub async fn add_message(
     app: tauri::AppHandle,
 ) -> Result<i64, String> {
     super::check_message(&role, &content, images_json.as_deref())?;
+    super::check_model_name(model.as_deref())?;
     super::check_provenance(&role, provenance_json.as_deref())?;
     let id = blocking(move || {
         history::add_message_with_provenance(
@@ -95,6 +97,7 @@ pub async fn agent_run_checkpoint(
         if t.content.len() > MAX_MESSAGE_BYTES {
             return Err(format!("checkpoint turn exceeds {MAX_MESSAGE_BYTES} bytes"));
         }
+        super::check_model_name(t.model.as_deref())?;
     }
     blocking(move || history::checkpoint_run(&run_id, conv_id, &turns)).await
 }
@@ -192,6 +195,8 @@ pub async fn search_messages_fts(
 
 #[tauri::command]
 pub async fn model_perf_record(sample: history::PerfSample) -> Result<(), String> {
+    super::check_model_name(Some(&sample.model))?;
+    super::check_model_name(Some(&sample.backend))?;
     blocking(move || history::model_perf_record(&sample)).await
 }
 

@@ -66,6 +66,22 @@ pub(crate) fn check_message(role: &str, content: &str, images: Option<&str>) -> 
     Ok(())
 }
 
+/// Longest model name stored with a conversation, message or speed sample.
+pub const MAX_MODEL_NAME_BYTES: usize = 2048;
+
+/// A model name as stored with a conversation, message or speed sample:
+/// bounded and free of control characters. Shared by live writes and import.
+pub(crate) fn check_model_name(model: Option<&str>) -> Result<(), String> {
+    let Some(m) = model else { return Ok(()) };
+    if m.len() > MAX_MODEL_NAME_BYTES {
+        return Err(format!("model name exceeds {MAX_MODEL_NAME_BYTES} bytes"));
+    }
+    if m.chars().any(char::is_control) {
+        return Err("model name contains a control character".into());
+    }
+    Ok(())
+}
+
 /// Cap on a user message's record of pasted or attached text.
 pub const MAX_MESSAGE_PROVENANCE_BYTES: usize = 64 * 1024;
 
@@ -228,5 +244,27 @@ mod provenance_tests {
             "a".repeat(MAX_MESSAGE_PROVENANCE_BYTES)
         );
         assert!(check_provenance("user", Some(&big)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::*;
+
+    #[test]
+    fn model_names_are_bounded_and_printable() {
+        for ok in [
+            None,
+            Some(""),
+            Some("qwen2.5-coder:7b"),
+            Some("mlx-community/Llama-3.2-3B-Instruct-4bit"),
+            Some("/Users/u/Models/Ünïcode model/m.gguf"),
+        ] {
+            assert!(check_model_name(ok).is_ok(), "{ok:?}");
+        }
+        let long = "m".repeat(MAX_MODEL_NAME_BYTES + 1);
+        for bad in [long.as_str(), "a\nb", "a\u{0}b", "a\u{1b}[0m", "a\u{85}b"] {
+            assert!(check_model_name(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 }

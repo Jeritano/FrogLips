@@ -616,11 +616,17 @@ fn plan_import(doc: &ExportDoc) -> Result<ImportPlan<'_>> {
         if conv.title.chars().count() > crate::commands::MAX_TITLE_LEN {
             bail!("import rejected: conversation title too long");
         }
+        crate::commands::check_model_name(conv.model.as_deref())
+            .map_err(|e| anyhow!("import rejected: conversation {e}"))?;
         // Hidden agent-run rows never reach the transcript (dropped by
         // `drop_run_copies`, which needs their positions).
         let mut cands: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
         let mut held_system: Vec<&str> = Vec::new();
         for m in &conv.messages {
+            // Checked on every row: a hidden row's model can pass to the reply
+            // that is kept.
+            crate::commands::check_model_name(m.model.as_deref())
+                .map_err(|e| anyhow!("import rejected: message {e}"))?;
             if !doc.visible_only && is_hidden_run_row(m) {
                 cands.push(m);
                 continue;
@@ -1539,6 +1545,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!((sum.memories, sum.memories_skipped), (0, 1));
+    }
+
+    /// Conversation and message model names obey the live cap, hidden rows
+    /// included; ordinary names, local paths among them, import.
+    #[test]
+    fn import_caps_model_names() {
+        let long = "m".repeat(crate::commands::MAX_MODEL_NAME_BYTES + 1);
+        let with_model = |conv_model: Option<&str>, role: &str, msg_model: Option<&str>| {
+            let mut c = conv(1, None, &[("user", "hi"), (role, "ok")]);
+            c.model = conv_model.map(str::to_string);
+            c.messages[1].model = msg_model.map(str::to_string);
+            doc(vec![c], vec![], false)
+        };
+        for bad in [
+            with_model(Some(&long), "assistant", None),
+            with_model(None, "assistant", Some(&long)),
+            with_model(None, "tool", Some(&long)),
+            with_model(Some("qwen3\nother"), "assistant", None),
+            with_model(None, "assistant", Some("a\u{1b}[2Jb")),
+        ] {
+            let mut dst = seed_db();
+            let e = apply_import(&mut dst, &bad).unwrap_err().to_string();
+            assert!(e.contains("model name"), "{e}");
+        }
+        let path = format!("/Users/u/models/{}/model.gguf", "d".repeat(900));
+        for good in [
+            with_model(Some("qwen2.5-coder:7b"), "assistant", Some("org/repo")),
+            with_model(
+                Some(&path),
+                "assistant",
+                Some("mlx-community/Llama-3-8B-4bit"),
+            ),
+        ] {
+            let mut dst = seed_db();
+            assert_eq!(apply_import(&mut dst, &good).unwrap().conversations, 1);
+        }
     }
 
     /// Backups and exports are private files, and a backup does not carry
