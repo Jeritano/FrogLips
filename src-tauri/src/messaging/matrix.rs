@@ -12,7 +12,7 @@
 //! validate(): `/account/whoami` -> the bot's user_id.
 
 use super::transport::CappedBody;
-use super::{accept, chunk, emit, net_err, now_unix, room_allowed, set_error, GwCtx};
+use super::{accept, chunk, emit, net_err, now_unix, set_error, GwCtx};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -96,6 +96,21 @@ async fn is_direct_room(client: &reqwest::Client, hs: &str, token: &str, room_id
     v.get("joined")
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() == 2)
+}
+
+/// Room gate for an allowed sender's message: `Some(is_direct)` when it may
+/// reach the agent. The kind always comes from the membership lookup, so a
+/// direct room where the bot was mentioned is still recorded as direct.
+async fn gate_room(
+    client: &reqwest::Client,
+    hs: &str,
+    token: &str,
+    room_id: &str,
+    fields: &Value,
+    mentions_bot: bool,
+) -> Option<bool> {
+    let direct = is_direct_room(client, hs, token, room_id).await;
+    super::room_passes(fields, direct, mentions_bot).then_some(direct)
 }
 
 /// A room message that may reach the agent, before the room check.
@@ -256,15 +271,19 @@ pub async fn run(ctx: GwCtx) {
                     super::bump_blocked("matrix");
                     continue;
                 }
-                // A mention in an opted-in group passes without the lookup.
-                let direct = if super::groups_allowed(&ctx.fields) && m.mentions_bot {
-                    false
-                } else {
-                    is_direct_room(&client, &hs, &ctx.token, room_id).await
-                };
-                if !room_allowed(&ctx, direct, m.mentions_bot) {
+                let Some(direct) = gate_room(
+                    &client,
+                    &hs,
+                    &ctx.token,
+                    room_id,
+                    &ctx.fields,
+                    m.mentions_bot,
+                )
+                .await
+                else {
+                    super::bump_blocked(&ctx.channel);
                     continue;
-                }
+                };
                 if !accept(&ctx, &m.sender) {
                     continue;
                 }
@@ -363,5 +382,87 @@ mod tests {
         );
         // Without a known self id no mention can be confirmed.
         assert!(!read_event(&tagged, None, "").unwrap().mentions_bot);
+    }
+
+    /// A homeserver whose rooms have the given joined-member counts; any other
+    /// room answers with an error.
+    async fn homeserver() -> crate::net::test_support::FakeServer {
+        use crate::net::test_support::{response, FakeServer};
+        FakeServer::start(|req| {
+            let members = |n: usize| {
+                let joined: serde_json::Map<String, Value> =
+                    (0..n).map(|i| (format!("@u{i}:hs"), json!({}))).collect();
+                json!({ "joined": joined }).to_string().into_bytes()
+            };
+            let path = req.split_whitespace().nth(1).unwrap_or("");
+            if path
+                == format!(
+                    "/_matrix/client/v3/rooms/{}/joined_members",
+                    enc_path("!dm:hs")
+                )
+            {
+                response("200 OK", &members(2))
+            } else if path
+                == format!(
+                    "/_matrix/client/v3/rooms/{}/joined_members",
+                    enc_path("!grp:hs")
+                )
+            {
+                response("200 OK", &members(3))
+            } else {
+                response("500 Internal Server Error", b"{}")
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_mentioned_direct_room_stays_direct_with_groups_on() {
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let c = crate::messaging::transport::http_client(10).unwrap();
+        let on = json!({ "allow_groups": true });
+        assert_eq!(
+            gate_room(&c, &hs, "t", "!dm:hs", &on, true).await,
+            Some(true)
+        );
+        assert_eq!(
+            gate_room(&c, &hs, "t", "!dm:hs", &on, false).await,
+            Some(true)
+        );
+        // The lookup ran for the mention too.
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.contains("/joined_members"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn group_rooms_need_the_opt_in_and_a_mention() {
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let c = crate::messaging::transport::http_client(10).unwrap();
+        let on = json!({ "allow_groups": true });
+        let off = json!({ "allow_groups": false });
+        assert_eq!(
+            gate_room(&c, &hs, "t", "!grp:hs", &on, true).await,
+            Some(false)
+        );
+        assert_eq!(gate_room(&c, &hs, "t", "!grp:hs", &on, false).await, None);
+        assert_eq!(gate_room(&c, &hs, "t", "!grp:hs", &off, true).await, None);
+        assert_eq!(
+            gate_room(&c, &hs, "t", "!dm:hs", &off, false).await,
+            Some(true)
+        );
+        // A failed lookup counts as a group room.
+        assert_eq!(
+            gate_room(&c, &hs, "t", "!x:hs", &on, true).await,
+            Some(false)
+        );
+        assert_eq!(gate_room(&c, &hs, "t", "!x:hs", &off, false).await, None);
     }
 }

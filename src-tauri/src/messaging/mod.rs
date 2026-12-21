@@ -8,7 +8,7 @@
 //!
 //! SAFETY (remote input -> local agent): every connector funnels inbound through
 //! `accept()` here, which enforces the per-channel allowed-sender allowlist + a
-//! per-sender rate limit before anything is emitted, and `room_allowed()`,
+//! per-sender rate limit before anything is emitted, and `room_passes()`,
 //! which admits direct messages only unless the channel opted in to groups
 //! (and then only when the bot is mentioned). The gateway refuses to start a
 //! channel with an empty allowlist (fail closed). Replies are sent only to a
@@ -379,11 +379,15 @@ pub fn groups_allowed(fields: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Room gate. Direct messages pass; a group message passes only when the
+/// Room rule. Direct messages pass; a group message passes only when the
 /// channel opted in to groups AND the message explicitly mentions the bot.
-/// Counts a block otherwise.
+pub fn room_passes(fields: &Value, is_direct: bool, mentions_bot: bool) -> bool {
+    is_direct || (groups_allowed(fields) && mentions_bot)
+}
+
+/// Room gate: [`room_passes`], counting a block when it fails.
 pub fn room_allowed(ctx: &GwCtx, is_direct: bool, mentions_bot: bool) -> bool {
-    if is_direct || (groups_allowed(&ctx.fields) && mentions_bot) {
+    if room_passes(&ctx.fields, is_direct, mentions_bot) {
         return true;
     }
     bump_blocked(&ctx.channel);
@@ -1052,6 +1056,11 @@ mod tests {
         assert!(!groups_allowed(&fields_off));
         assert!(groups_allowed(&fields_on));
         assert!(!groups_allowed(&Value::Null));
+        // Direct always passes; a group room needs the opt-in and a mention.
+        assert!(room_passes(&fields_off, true, false));
+        assert!(!room_passes(&fields_off, false, true));
+        assert!(!room_passes(&fields_on, false, false));
+        assert!(room_passes(&fields_on, false, true));
     }
 
     #[test]
