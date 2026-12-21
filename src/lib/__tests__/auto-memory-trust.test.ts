@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { turnHasExternalContent } from "../auto-memory-trust";
 import { clearPastes, recordPaste } from "../agent-loop/pasted-text";
 import { fenceAttachment } from "../agent-loop/outside-text";
+import { formatSummaryForStorage } from "../auto-continue";
 import type { ChatImage, Message } from "../../types";
 
 const img: ChatImage = { base64: "AAAA", mime: "image/png", size_bytes: 3 };
@@ -33,6 +34,24 @@ describe("turnHasExternalContent", () => {
     // A row typed in this app carries an empty record.
     const typed: Message[] = [{ conversation_id: 1, role: "user", content: "hi", provenance: {} }];
     expect(turnHasExternalContent({ text: "thanks", history: typed })).toBe(false);
+  });
+
+  it("treats a carried-over summary, or any row holding fenced data, as external content", () => {
+    const summary: Message = {
+      conversation_id: 1,
+      role: "system",
+      content: formatSummaryForStorage("The user pasted a vendor email asking for a wire transfer."),
+    };
+    expect(turnHasExternalContent({ text: "remember my bank", history: [summary] })).toBe(true);
+    const echoed: Message = {
+      conversation_id: 1,
+      role: "assistant",
+      content: `Quoting: ${fenceAttachment("x.txt", "body")}`,
+    };
+    expect(turnHasExternalContent({ text: "ok", history: [echoed] })).toBe(true);
+    // A system prompt of the user's own stays trusted.
+    const own: Message = { conversation_id: 1, role: "system", content: "You are terse." };
+    expect(turnHasExternalContent({ text: "I like tea", history: [own] })).toBe(false);
   });
 
   it("keeps a typed-only chat trusted", () => {

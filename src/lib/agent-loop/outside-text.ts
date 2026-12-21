@@ -146,6 +146,12 @@ export function holdsOutsideBlocks(text: string): boolean {
   return splitUserText(text).outside;
 }
 
+/** True when a message of any role holds files, fenced data or the native
+ *  scanner's data markers: content that did not come from the user. */
+export function holdsUntrustedMarker(text: string): boolean {
+  return holdsOutsideBlocks(text) || /\bUNTRUSTED CONTENT\b/i.test(text);
+}
+
 /** Record for a stored message saved before records were kept: nothing in it
  *  can be shown to be typed, so it names no sites. */
 export const UNKNOWN_PROVENANCE: MessageProvenance = Object.freeze({
