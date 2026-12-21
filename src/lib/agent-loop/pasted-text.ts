@@ -237,13 +237,18 @@ export function holdsPastedText(text: string): boolean {
   return pastesHeldBy(text).length > 0;
 }
 
-/** True when a user message holds pasted text, by the record stored with it
- *  or by this session's paste record. */
+/** True when a user message holds text the user did not type here: pasted
+ *  or imported, by the record stored with it, or pasted by this session's
+ *  paste record. */
 export function userMessageHoldsPaste(
   text: string,
   provenance?: MessageProvenance,
 ): boolean {
-  return provenance?.pasted === true || holdsPastedText(text);
+  return (
+    provenance?.pasted === true ||
+    provenance?.imported === true ||
+    holdsPastedText(text)
+  );
 }
 
 /**
@@ -256,6 +261,8 @@ export function captureProvenance(
 ): MessageProvenance {
   const held = pastesHeldBy(text);
   const pasted = base?.pasted === true || held.length > 0;
+  // An edit or resend of an imported message still holds imported text.
+  const imported = base?.imported === true;
   let allOutside = base?.allOutside === true || held.some((p) => p.overflow);
   const outside = new Set(base?.outsideHosts ?? []);
   const typed = splitUserText(text).typed;
@@ -265,6 +272,7 @@ export function captureProvenance(
   if (outside.size > MAX_RECORDED_HOSTS) allOutside = true;
   return {
     ...(pasted ? { pasted: true } : {}),
+    ...(imported ? { imported: true } : {}),
     ...(allOutside
       ? { allOutside: true }
       : outside.size > 0

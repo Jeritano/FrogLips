@@ -16,23 +16,24 @@
  */
 
 import securityManifest from "../../../src-tauri/security-manifest.json";
+import {
+  CONTROL_CLASS,
+  INVISIBLE_CLASS,
+  hasHiddenChars,
+  stripHiddenChars,
+  stripInvisibleChars,
+} from "../hidden-text";
 
-/** Characters that draw nothing or reorder text: zero-width, bidi controls,
- *  invisible fillers, variation selectors and Unicode tag characters. */
-export const INVISIBLE_CLASS =
-  "\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180B-\\u180F" +
-  "\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\u3164\\uFE00-\\uFE0F" +
-  "\\uFEFF\\uFFA0\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}";
-
-/** Control characters other than tab and newline, plus the Unicode line and
- *  paragraph separators. */
-export const CONTROL_CLASS =
-  "\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u2028\\u2029";
+export {
+  CONTROL_CLASS,
+  INVISIBLE_CLASS,
+  countHiddenChars,
+  stripHiddenChars,
+} from "../hidden-text";
 
 const INV = `[${INVISIBLE_CLASS}]*`;
 const INVISIBLE_RE = new RegExp(`[${INVISIBLE_CLASS}]`, "gu");
 const INVISIBLE_1 = new RegExp(`[${INVISIBLE_CLASS}]`, "u");
-const HIDDEN_1 = new RegExp(`[${INVISIBLE_CLASS}${CONTROL_CLASS}]`, "u");
 const CONTROL_G = new RegExp(`[${CONTROL_CLASS}]`, "gu");
 
 /** Inserted after the first character of a role token or fence tag so it can
@@ -143,18 +144,6 @@ function neutralizeSmuggledMarkers(text: string): string {
   );
 }
 
-/** Remove invisible, bidi and control characters; line breaks and tabs stay. */
-export function stripHiddenChars(text: string): string {
-  return text.replace(INVISIBLE_RE, "").replace(CONTROL_G, "");
-}
-
-/** How many characters {@link stripHiddenChars} removes, not counting the
- *  carriage return of a CRLF line break. */
-export function countHiddenChars(text: string): number {
-  const lf = text.replace(/\r\n/g, "\n");
-  return [...lf].length - [...stripHiddenChars(lf)].length;
-}
-
 /** A fresh, unguessable fence id. */
 export function newFenceId(): string {
   const bytes = new Uint8Array(8);
@@ -168,6 +157,15 @@ function cleanSource(source: string): string {
 
 function fence(body: string, source: string, id: string): string {
   return `<untrusted-data id="${id}" source="${cleanSource(source)}">\n${body}\n</untrusted-data id="${id}">`;
+}
+
+/**
+ * Imported text the user accepts as their own instruction (a held system
+ * prompt): the text the review showed, without hidden characters, role tokens
+ * or fence tags.
+ */
+export function acceptedImportText(text: string): string {
+  return stripRoleFraming(stripHiddenChars(text));
 }
 
 /**
@@ -209,20 +207,19 @@ export function fenceAttachedFile(body: string, id: string): string {
  */
 export function sanitizePromptLine(text: string, max: number): string {
   const flat = stripRoleFraming(
-    String(text ?? "")
-      .replace(INVISIBLE_RE, "")
-      .replace(CONTROL_G, " "),
+    stripInvisibleChars(String(text ?? "")).replace(CONTROL_G, " "),
   )
     .replace(/\s+/g, " ")
     .trim();
   return flat.length > max ? `${[...flat].slice(0, max).join("")}…` : flat;
 }
 
-/** True when `text` holds a role token, a fence tag, or a hidden character. */
+/** True when `text` holds a role token, a fence tag, or a hidden character
+ *  by the shared rule. */
 export function hasHiddenFraming(text: string): boolean {
   return (
     ROLE_TOKEN_1.test(text) ||
     FENCE_OPEN_1.test(text) ||
-    HIDDEN_1.test(text)
+    hasHiddenChars(text)
   );
 }

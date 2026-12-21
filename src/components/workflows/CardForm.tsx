@@ -19,6 +19,8 @@ import {
   visibleCommandText,
 } from "../../lib/workflow/command-text";
 import { approvedHere, CardApprovals, ReviewBanner } from "./CardSafety";
+import { countHiddenChars, stripHiddenChars } from "../../lib/hidden-text";
+import { VisibleText } from "../VisibleText";
 import {
   applyMasterToggle,
   defaultCollapsed,
@@ -893,6 +895,10 @@ export function CardForm({
                   constraints without making a new Role. Blank = use the Role's
                   default.
                 </small>
+                <HiddenCharsNote
+                  text={draft.systemPrompt}
+                  onRemove={(clean) => set("systemPrompt", clean === "" ? null : clean)}
+                />
               </div>
             </details>
             <details className="wf-field wf-collapse" open>
@@ -905,6 +911,10 @@ export function CardForm({
                   onChange={(e) => set("prompt", e.target.value)}
                   rows={4}
                   placeholder="What should this agent do? (sent as the user message)"
+                />
+                <HiddenCharsNote
+                  text={draft.prompt}
+                  onRemove={(clean) => set("prompt", clean)}
                 />
               </div>
             </details>
@@ -1752,6 +1762,38 @@ function OneLineOffer({
         </>
       )}
     </p>
+  );
+}
+
+/** Characters in a text box that do not show in it; a run removes them
+ *  before the model reads the text. */
+function HiddenCharsNote({
+  text,
+  onRemove,
+}: {
+  text: string | null | undefined;
+  onRemove: (clean: string) => void;
+}) {
+  const count = text ? countHiddenChars(text) : 0;
+  if (!text || count === 0) return null;
+  return (
+    <div className="wf-field-hint wf-sched-warn" data-testid="wf-hidden-chars">
+      This text holds {count} hidden character{count === 1 ? "" : "s"} that the
+      box above does not show. A run removes them before the model reads it:
+      <pre
+        style={{
+          whiteSpace: "pre-wrap",
+          overflowWrap: "anywhere",
+          margin: "4px 0",
+          fontSize: 12,
+        }}
+      >
+        <VisibleText text={text} />
+      </pre>
+      <button type="button" className="wf-btn" onClick={() => onRemove(stripHiddenChars(text))}>
+        Remove them
+      </button>
+    </div>
   );
 }
 

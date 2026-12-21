@@ -699,4 +699,23 @@ describe("runWorkflow — what a card's run holds for the run's length only", ()
     await runWorkflow(twoCardGraph, {}, { model: "m", signal: ctrl.signal });
     expect(seen).not.toBeNull();
   });
+
+  it("a card's prompts reach the model as the editor shows them", async () => {
+    const seen: AgentRunOptions[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seen.push(opts);
+      return "ok";
+    });
+    const hidden = String.fromCodePoint(0xe0041, 0xe0042) + "\u200B";
+    const dirty: WorkflowCard = {
+      ...card("a"),
+      prompt: `prompt a \u{1F600}${hidden}`,
+      systemPrompt: `be brief${hidden}`,
+    };
+    await runWorkflow({ cards: [dirty], edges: [] }, {}, { model: "m" });
+    expect(seen).toHaveLength(1);
+    const msgs = seen[0].messages;
+    expect(msgs[msgs.length - 1].content).toBe("prompt a \u{1F600}");
+    expect(JSON.stringify(seen[0])).not.toMatch(/[\u{E0000}-\u{E007F}\u200B]/u);
+  });
 });

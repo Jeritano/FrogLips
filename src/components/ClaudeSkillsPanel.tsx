@@ -8,6 +8,7 @@ import { SkillImportReview } from "./SkillImportReview";
 import { EmptyState } from "./EmptyState";
 import { ErrorBar } from "./ErrorBar";
 import { useModalA11y } from "../lib/use-modal-a11y";
+import { VisibleText } from "./VisibleText";
 
 interface Props {
   open: boolean;
@@ -483,7 +484,7 @@ function BodyViewer({
         </div>
 
         <pre className="cs-body-pre" data-testid="claude-skills-body-md">
-          {skill.body_md}
+          <VisibleText text={skill.body_md} />
         </pre>
       </div>
     </div>

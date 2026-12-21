@@ -22,6 +22,7 @@ import {
   toRunAllowlist,
 } from "./capabilities";
 import { gateQuestion, replaceRetiredCard } from "./legacy-cards";
+import { withVisibleText } from "./card-text";
 import { hasCardBudget, isOrchestratorNode, runWorkflowNode } from "./nodes";
 import {
   assertCardsReviewed,
@@ -595,9 +596,10 @@ export async function runWorkflow(
   // Reuse a caller-supplied order when present (the scheduler already resolved
   // it for its needsReview pre-gate). Same graph either way — see
   // RunWorkflowOptions.precomputedOrder.
-  const cards = cardsForRun(graph, opts, opts.precomputedOrder).map(
-    replaceRetiredCard,
-  );
+  // A model reads only card text the editor shows.
+  const cards = cardsForRun(graph, opts, opts.precomputedOrder)
+    .map(replaceRetiredCard)
+    .map(withVisibleText);
   // Only cards this run would execute gate it.
   assertCardsReviewed(cards);
   assertAnySiteAllowed(cards, loadAllPresets());
@@ -618,7 +620,7 @@ async function askSkippedQuestions(
   opts: RunWorkflowOptions,
 ): Promise<void> {
   if (!opts.startCardId) return;
-  for (const card of cardsBefore(graph, opts.startCardId).reverse()) {
+  for (const card of cardsBefore(graph, opts.startCardId).reverse().map(withVisibleText)) {
     const question = gateQuestion(card);
     if (!question) continue;
     const yes = await askToContinue(opts, {

@@ -3,7 +3,8 @@ import { X } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { diffLines } from "../lib/text-diff";
-import { countHiddenChars } from "../lib/agent-loop/untrusted-fence";
+import { countHiddenChars } from "../lib/hidden-text";
+import { VisibleText } from "./VisibleText";
 import type { ClaudeSkillPreview, ClaudeSkillRow } from "../types";
 
 /**
@@ -68,7 +69,9 @@ export function SkillImportReview({
   );
   // Characters the reviewer cannot see; the agent never receives them.
   const hiddenCount = useMemo(
-    () => countHiddenChars(preview?.body_md ?? ""),
+    () =>
+      countHiddenChars(preview?.body_md ?? "") +
+      countHiddenChars(preview?.description ?? ""),
     [preview],
   );
   const toolsLabel = (t: string[] | null) =>
@@ -132,13 +135,15 @@ export function SkillImportReview({
               <div className="cs-body-meta-row">
                 <span className="cs-body-meta-label">Description:</span>
                 <span data-testid="skill-review-description">
-                  {preview.description}
+                  <VisibleText text={preview.description} />
                 </span>
               </div>
               {existing && existing.description !== preview.description && (
                 <div className="cs-body-meta-row">
                   <span className="cs-body-meta-label">Was:</span>
-                  <span>{existing.description}</span>
+                  <span>
+                    <VisibleText text={existing.description} />
+                  </span>
                 </div>
               )}
               <div className="cs-body-meta-row">
@@ -160,29 +165,33 @@ export function SkillImportReview({
               {hiddenCount > 0 && (
                 <div className="cs-body-meta-note" role="note" data-testid="skill-review-hidden">
                   The text holds {hiddenCount} hidden character{hiddenCount === 1 ? "" : "s"} (invisible,
-                  direction or control marks) that do not show below. They are removed before the
-                  agent reads the skill.
+                  direction or control marks), marked below. They are removed before the agent
+                  reads the skill.
                 </div>
               )}
             </div>
             {existing ? (
               bodyDiff ? (
                 <pre className="cs-body-pre" data-testid="skill-review-diff">
-                  {bodyDiff.some((l) => l.kind !== "same")
-                    ? bodyDiff
-                        .filter((l) => l.kind !== "same")
-                        .map((l) => `${l.kind === "add" ? "+ " : "- "}${l.text}`)
-                        .join("\n")
-                    : "(body unchanged)"}
+                  <VisibleText
+                    text={
+                      bodyDiff.some((l) => l.kind !== "same")
+                        ? bodyDiff
+                            .filter((l) => l.kind !== "same")
+                            .map((l) => `${l.kind === "add" ? "+ " : "- "}${l.text}`)
+                            .join("\n")
+                        : "(body unchanged)"
+                    }
+                  />
                 </pre>
               ) : (
                 <pre className="cs-body-pre" data-testid="skill-review-body">
-                  {preview.body_md}
+                  <VisibleText text={preview.body_md} />
                 </pre>
               )
             ) : (
               <pre className="cs-body-pre" data-testid="skill-review-body">
-                {preview.body_md}
+                <VisibleText text={preview.body_md} />
               </pre>
             )}
           </>

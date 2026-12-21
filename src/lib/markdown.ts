@@ -191,6 +191,40 @@ function ensureGrammar(canonical: string): void {
 // always has a registered language to escape against (no throw, no warning).
 hljs.registerLanguage("plaintext", plaintext);
 
+/** A fenced block's language name: letters, digits and `_+#.-`, short. */
+const SAFE_LANGUAGE = /^[A-Za-z0-9_+#.-]{1,32}$/;
+
+const NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  tab: "\t",
+  newline: "\n",
+};
+
+/**
+ * The language a fence's info string names, or "" when it names none that is
+ * safe: character references are decoded first (the HTML parser would decode
+ * them inside the class attribute), the first word is taken, and only a
+ * {@link SAFE_LANGUAGE} name is kept. The block's class is then exactly
+ * `hljs language-<name>`, so model text cannot add a class of the app's.
+ */
+export function safeFenceLanguage(info: string | null | undefined): string {
+  const decoded = String(info ?? "").replace(
+    /&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]+));?/g,
+    (m, dec?: string, hex?: string, name?: string) => {
+      const cp = dec ? Number(dec) : hex ? parseInt(hex, 16) : null;
+      if (cp != null) return cp <= 0x10ffff ? String.fromCodePoint(cp) : " ";
+      return NAMED_ENTITIES[(name ?? "").toLowerCase()] ?? m;
+    },
+  );
+  const first = decoded.trim().split(/\s+/)[0] ?? "";
+  return SAFE_LANGUAGE.test(first) ? first : "";
+}
+
 marked.use(
   markedHighlight({
     emptyLangClass: "hljs",
@@ -217,6 +251,17 @@ marked.use(
     },
   }),
 );
+
+// marked calls the newest walkTokens first, so this runs before the
+// highlighter picks a grammar and before the block's class is built.
+marked.use({
+  walkTokens(token) {
+    if (token.type === "code") {
+      const code = token as Tokens.Code;
+      code.lang = safeFenceLanguage(code.lang);
+    }
+  },
+});
 
 marked.setOptions({
   gfm: true,
@@ -355,9 +400,34 @@ function isSafeAnchorHref(href: string): boolean {
   }
 }
 
+/** Classes model output may carry: on `<code>`, `hljs` and one safe
+ *  `language-<name>`; on `<span>`, highlight.js token classes. The app adds
+ *  its own classes only after sanitizing. */
+function keptClasses(tag: string, value: string): string {
+  const tokens = value.split(/\s+/).filter(Boolean);
+  if (tag === "CODE") {
+    const lang = tokens.find(
+      (t) => t.startsWith("language-") && SAFE_LANGUAGE.test(t.slice("language-".length)),
+    );
+    return [...(tokens.includes("hljs") ? ["hljs"] : []), ...(lang ? [lang] : [])].join(" ");
+  }
+  if (tag === "SPAN") {
+    return tokens
+      .filter((t) => /^hljs-[A-Za-z0-9_-]{1,40}$/.test(t) || /^[A-Za-z][A-Za-z0-9]{0,30}_+$/.test(t))
+      .join(" ");
+  }
+  return "";
+}
+
 // Belt-and-suspenders on top of ALLOWED_URI_REGEXP: enforce target/rel and
 // kill any remote/data-non-image <img> sources.
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+  const cls = node.getAttribute?.("class");
+  if (cls != null) {
+    const kept = keptClasses(node.tagName, cls);
+    if (kept) node.setAttribute("class", kept);
+    else node.removeAttribute("class");
+  }
   if (node.tagName === "A") {
     const a = node as HTMLAnchorElement;
     // <a>-specific scheme allowlist. Strips any href whose resolved

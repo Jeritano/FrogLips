@@ -3,9 +3,11 @@
  * A portable, versioned document for exporting/importing a Flow as text (copy
  * to clipboard → paste anywhere → import on another machine). An imported Flow
  * goes through the same limits as a saved one, gets card ids of its own, and
- * arrives with nothing switched on. A verify command that is not one line of
- * visible text arrives as it is, but cannot be armed or run until it is edited.
- * The Rust `validate_graph_json` (size cap + shape) checks it again on save.
+ * arrives with nothing switched on. Characters a reader cannot see are removed
+ * from the text its cards give a model, and the import says how many. A verify
+ * command that is not one line of visible text arrives as it is, but cannot be
+ * armed or run until it is edited. The Rust `validate_graph_json` (size cap +
+ * shape) checks it again on save.
  */
 
 import {
@@ -14,6 +16,7 @@ import {
   type WorkflowGraph,
 } from "../../types";
 import { validateGraph } from "./graph";
+import { hiddenCharsInCard, withVisibleText } from "./card-text";
 
 /** Bump when the doc shape changes incompatibly. */
 export const FLOW_SCHEMA_VERSION = 1;
@@ -48,13 +51,16 @@ export type FlowImport =
       graph: WorkflowGraph;
       /** Schedules the document carried. They are never imported. */
       removedSchedules: { card: string; schedule: string }[];
+      /** Cards whose text held hidden characters, and how many were removed. */
+      removedHidden: { card: string; count: number }[];
     }
   | { ok: false; error: string };
 
-/** An imported card waits for review with every approval reset. */
+/** An imported card waits for review with every approval reset, and its
+ *  model-facing text holds only what the card shows. */
 function inertImport(card: WorkflowCard, id: string): WorkflowCard {
   return {
-    ...withoutApprovals(card),
+    ...withoutApprovals(withVisibleText(card)),
     id,
     origin: "imported",
     needsReview: true,
@@ -134,7 +140,11 @@ export function flowFromDoc(text: string): FlowImport {
     name,
     graph,
     removedSchedules: loaded.cards.flatMap((c) =>
-      c.schedule ? [{ card: c.name, schedule: c.schedule }] : [],
+      c.schedule ? [{ card: withVisibleText(c).name, schedule: c.schedule }] : [],
     ),
+    removedHidden: loaded.cards.flatMap((c) => {
+      const count = hiddenCharsInCard(c);
+      return count > 0 ? [{ card: withVisibleText(c).name, count }] : [];
+    }),
   };
 }

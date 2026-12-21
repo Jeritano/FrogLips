@@ -512,9 +512,16 @@ export function WorkflowsPage({ status }: Props) {
       const schedules = parsed.removedSchedules
         .map((r) => `${r.card} (${r.schedule})`)
         .join(", ");
+      const hidden = parsed.removedHidden
+        .map((r) => `${r.card} (${r.count})`)
+        .join(", ");
       setNotice(
         `Imported. Open each card and Arm it before the Flow can run.${
           schedules ? ` Schedules were not imported: ${schedules}.` : ""
+        }${
+          hidden
+            ? ` Hidden characters were removed from the text of: ${hidden}. Someone may have meant to slip instructions past you; read these cards closely.`
+            : ""
         }`,
       );
     } catch (e) {

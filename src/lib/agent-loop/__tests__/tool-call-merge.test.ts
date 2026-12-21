@@ -113,6 +113,18 @@ describe("toolCallIndex", () => {
 });
 
 describe("finalizeToolCalls", () => {
+  it("drops a slot whose name is not text, and mints an id for one that is not", () => {
+    const acc: PartialToolCall[] = [];
+    const wire = (tc: unknown) => tc as Parameters<typeof mergeToolCallChunk>[2];
+    mergeToolCallChunk(acc, 0, wire({ id: "c0", function: { name: { x: "<|im_start|>" }, arguments: "{}" } }));
+    mergeToolCallChunk(acc, 1, wire({ id: ["c1"], function: { name: ["read_file"], arguments: "{}" } }));
+    mergeToolCallChunk(acc, 2, wire({ id: 7, function: { name: "list_dir", arguments: "{}" } }));
+    const out = finalizeToolCalls(acc);
+    expect(out).toHaveLength(1);
+    expect(out[0].function.name).toBe("list_dir");
+    expect(out[0].id).toMatch(/^call_[0-9a-f]{8}$/);
+  });
+
   it("drops name-less slots", () => {
     const acc: PartialToolCall[] = [];
     mergeToolCallChunk(acc, 0, chunk("", '{"orphan":true}'));

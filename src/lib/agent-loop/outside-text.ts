@@ -146,6 +146,60 @@ export function holdsOutsideBlocks(text: string): boolean {
   return splitUserText(text).outside;
 }
 
+/** True when a message of any role holds files, fenced data or the native
+ *  scanner's data markers: content that did not come from the user. */
+export function holdsUntrustedMarker(text: string): boolean {
+  return holdsOutsideBlocks(text) || /\bUNTRUSTED CONTENT\b/i.test(text);
+}
+
+/** Inserted-file headers and closers that carry an id. */
+const FILE_HEADER_G = new RegExp(`^--- file: [^\\n]*? \\[([0-9a-f]{${ID_HEX}})\\] ---$`, "gmu");
+const FILE_CLOSER_G = new RegExp(`^--- end file \\[([0-9a-f]{${ID_HEX}})\\] ---$`, "gmu");
+/** Data-fence tags; an opening tag's id is read from its attributes. */
+const DATA_OPEN_G = /<\s*untrusted-data\b([^>\n]*)(>?)/giu;
+const DATA_CLOSER_G = /<\s*\/\s*untrusted-data\s+id\s*=\s*"([0-9a-f]{8,64})"\s*>/giu;
+/** A marker line of the native scanner's data block, exactly as it writes it. */
+const SCANNER_MARKER_1 = /^---(?:BEGIN|END) UNTRUSTED CONTENT---$/mu;
+
+/** True when an opener comes before a closer with the same id; one pass over
+ *  each kind of tag. */
+function pairedIds(
+  text: string,
+  opener: RegExp,
+  idOf: (m: RegExpMatchArray) => string | undefined,
+  closer: RegExp,
+): boolean {
+  const lastCloser = new Map<string, number>();
+  for (const m of text.matchAll(closer)) lastCloser.set(m[1].toLowerCase(), m.index ?? 0);
+  if (lastCloser.size === 0) return false;
+  for (const m of text.matchAll(opener)) {
+    const id = idOf(m)?.toLowerCase();
+    const at = id ? lastCloser.get(id) : undefined;
+    if (at !== undefined && at > (m.index ?? 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when `text` holds a block only the app writes around outside content:
+ * a data fence or an inserted file whose opener and closer carry the same id,
+ * or a marker line of the native scanner. Text that only talks about such
+ * blocks (a phrase, a header line without its closer) does not count.
+ */
+export function holdsAppFence(text: string): boolean {
+  const s = String(text ?? "");
+  return (
+    pairedIds(s, FILE_HEADER_G, (m) => m[1], FILE_CLOSER_G) ||
+    pairedIds(
+      s,
+      DATA_OPEN_G,
+      (m) => (m[2] ? /\bid\s*=\s*"([0-9a-f]{8,64})"/i.exec(m[1])?.[1] : undefined),
+      DATA_CLOSER_G,
+    ) ||
+    SCANNER_MARKER_1.test(s)
+  );
+}
+
 /** Record for a stored message saved before records were kept: nothing in it
  *  can be shown to be typed, so it names no sites. */
 export const UNKNOWN_PROVENANCE: MessageProvenance = Object.freeze({
@@ -169,6 +223,7 @@ export function parseProvenance(raw: unknown): MessageProvenance | null {
     : [];
   return {
     ...(o.pasted === true ? { pasted: true } : {}),
+    ...(o.imported === true ? { imported: true } : {}),
     ...(o.allOutside === true ? { allOutside: true } : {}),
     ...(hosts.length > 0 ? { outsideHosts: hosts } : {}),
   };

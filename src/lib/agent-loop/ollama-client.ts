@@ -72,7 +72,7 @@ export function toOllamaMessages(msgs: Message[]) {
         // the whole request on a single empty-name entry.
         .filter(
           (tc) =>
-            tc.function &&
+            tc?.function &&
             typeof tc.function.name === "string" &&
             tc.function.name.length > 0,
         )
@@ -105,9 +105,11 @@ export function toOllamaMessages(msgs: Message[]) {
           // message. Generating a fresh random id per-serialize would break
           // that pairing (assistant tc.id would never match the stored tool
           // message's tool_call_id).
+          // Only the fields the API defines are sent.
           return {
-            ...tc,
-            function: { ...tc.function, arguments: argsObj },
+            ...(typeof tc.id === "string" ? { id: tc.id } : {}),
+            type: "function" as const,
+            function: { name: tc.function.name, arguments: argsObj },
           };
         });
       // If every tool_call was filtered out as invalid, fall through to

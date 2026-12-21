@@ -112,8 +112,11 @@ After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fall
 Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
 
 In **Auto** mode, facts from a turn whose context held attached files, images,
-document excerpts or tool output (in this turn or earlier in the chat) go to the
-**pending** queue instead, so you approve them first.
+pasted text, document excerpts, tool output, messages imported from a backup or
+the summary a continued chat starts with (in this turn or earlier in the chat)
+go to the **pending** queue instead, so you approve them first. The extractor
+reads your message and the reply as separate, labelled turns, so text in a
+reply cannot pass for something you said.
 
 ### Memories panel
 
@@ -441,7 +444,11 @@ sidebar (the 🧩 Workflows entry).
   older version or an imported Flow) is shown with each hidden character
   written out, cannot be armed or saved until it is fixed, and never runs. If
   a verify command is refused or cannot start, its card fails. Exports leave
-  out your approvals and folder paths.
+  out your approvals and folder paths. Invisible characters in a card's other
+  text (instructions, system prompt, critic and branch prompts) are removed on
+  import, and the import notice names the cards they came from. A card you edit
+  shows any such characters under its text boxes, where **Remove them** clears
+  them; a run removes them before the model reads the card.
 - **Navigation keeps runs going** — leaving the Workflows view does not stop a
   run. Come back to Flows to watch it or press Stop. Reloading the window, or
   **Retry** after a crash, stops it.
@@ -641,8 +648,9 @@ appears above the composer:
 - After the 5-second countdown (or **Continue now**) Froglips asks the same
   model you are chatting with to summarize the prior turns, creates a fresh
   conversation titled **"Continued: <previous title>"**, seeds it with the
-  summary as both a system message and the conversation's `system_prompt`
-  parameter, and switches you to the new thread. Your next message lands in
+  summary once, as reference data rather than instructions (the previous
+  conversation's settings, including its system prompt, carry over), and
+  switches you to the new thread. Your next message lands in
   the new conversation with a clean context budget.
 - **Not yet** dismisses the banner for the current conversation; it will
   re-arm the next time you open it fresh.
@@ -736,7 +744,11 @@ Open the **Diagnostics** panel from the menu.
   inside a transaction rather than overwriting it. Imported memories wait in
   the Memory panel's review queue until you approve them, and a system prompt
   that came with an imported conversation is held in that conversation's
-  **Params** panel until you choose **Use as system prompt**.
+  **Params** panel until you choose **Use as system prompt**. The panel shows
+  any invisible characters in it as marks; they and any chat-template tokens
+  are removed when you use it. Imported conversations count as outside
+  content: Auto memory holds facts from them for review, and a request to a
+  site an imported message names asks first.
 - **Deleting a conversation** also deletes its conversation-scoped memories and
   any archived copy of its messages.
 

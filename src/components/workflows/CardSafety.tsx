@@ -29,6 +29,8 @@ import {
   verifyCommandProblem,
   visibleCommandText,
 } from "../../lib/workflow/command-text";
+import { fieldsWithHiddenChars } from "../../lib/workflow/card-text";
+import { VisibleText } from "../VisibleText";
 import {
   approveForWorkspace,
   needsWorkspaceApproval,
@@ -188,6 +190,41 @@ function VerifyCommand({
   );
 }
 
+/** Card text holding characters that do not show in the editor, written out.
+ *  A run removes them before the model reads the card. */
+function HiddenText({ card }: { card: WorkflowCard }) {
+  const fields = fieldsWithHiddenChars(card);
+  if (fields.length === 0) return null;
+  const total = fields.reduce((n, f) => n + f.count, 0);
+  return (
+    <div data-testid="wf-review-hidden">
+      <Line>
+        <strong>
+          Its text holds {total} hidden character{total === 1 ? "" : "s"}
+        </strong>{" "}
+        that do not show in the editor. They are marked below and are removed
+        before the model reads the card. Someone may have meant to slip
+        instructions past you.
+      </Line>
+      {fields.map((f, i) => (
+        <div key={`${i}:${f.label}`}>
+          <Line>{f.label}:</Line>
+          <pre
+            style={{
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
+              margin: 0,
+              fontSize: 12,
+            }}
+          >
+            <VisibleText text={f.text} />
+          </pre>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const AUTHOR = {
   imported: "This card was imported. Someone else may have written it.",
   assistant: "This card was written by the assistant.",
@@ -239,6 +276,7 @@ export function ReviewBanner({
         ⚠ {card.origin ? AUTHOR[card.origin] : "This card was not written by you."}{" "}
         It needs review before it can run.
       </p>
+      <HiddenText card={card} />
       {nodeType !== "agent" && (
         <Line>
           Node type:{" "}

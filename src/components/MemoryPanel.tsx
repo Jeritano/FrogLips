@@ -12,8 +12,10 @@ import {
   saveMemory,
   setMemoryMode,
 } from "../lib/memory-client";
+import { stripHiddenChars } from "../lib/hidden-text";
 import { EmptyState } from "./EmptyState";
 import { ErrorBar } from "./ErrorBar";
+import { VisibleText } from "./VisibleText";
 
 interface Props {
   refreshToken?: number;
@@ -147,7 +149,7 @@ export function MemoryPanel({
       // Imported memories arrive without an embedding; supply one so vector
       // recall can find them (ignored when the memory already has one).
       const m = pending.find((x) => x.id === id);
-      const emb = m ? await embed(m.content).catch(() => null) : null;
+      const emb = m ? await embed(stripHiddenChars(m.content)).catch(() => null) : null;
       await api.updateMemoryStatus(id, "active", emb);
       await refresh();
     } catch (e) {
@@ -428,7 +430,9 @@ export function MemoryPanel({
                   >
                     {SCOPE_LETTERS[m.scope]}
                   </span>
-                  <div className="memory-item-content">{m.content}</div>
+                  <div className="memory-item-content">
+                    <VisibleText text={m.content} />
+                  </div>
                   <div className="memory-item-actions">
                     {tab === "pending" ? (
                       <>

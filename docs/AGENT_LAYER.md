@@ -122,7 +122,8 @@ path. A successful tool call resets the counter.
 > a random id per result that stays the same for the rest of the run
 > (`wire-messages.ts`). Chat-template role tokens of every supported model
 > family are made inert in all tool results and messages (a zero-width breaker
-> after the first character). A plain-chat send that follows an agent turn
+> after the first character), and in the ids, names and arguments of earlier
+> tool calls; a tool call whose name is not text is dropped when it arrives. A plain-chat send that follows an agent turn
 > re-sends that turn's tool results the same way (`wireHistory`). The body of
 > a file dropped or picked into a message goes out the same way, in both
 > modes, under its `--- file:` header, with `source="attached-file"`. The stored

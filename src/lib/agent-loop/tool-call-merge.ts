@@ -83,11 +83,14 @@ export function mergeToolCallChunk(
     slot = { function: { name: "", arguments: undefined } };
     acc[index] = slot;
   }
-  if (chunk.id !== undefined) slot.id = chunk.id;
+  // Ids and names are text; any other value from the wire is ignored, so a
+  // slot that never gets a text name is dropped at finalize.
+  if (typeof chunk.id === "string") slot.id = chunk.id;
   if (chunk.type !== undefined) slot.type = chunk.type;
   if (chunk.function) {
-    if (chunk.function.name !== undefined && chunk.function.name !== "") {
-      slot.function.name = chunk.function.name;
+    const name: unknown = chunk.function.name;
+    if (typeof name === "string" && name !== "") {
+      slot.function.name = name;
     }
     if (chunk.function.arguments !== undefined) {
       const a = chunk.function.arguments;
@@ -182,9 +185,9 @@ export function finalizeToolCalls(acc: PartialToolCall[]): ToolCall[] {
   const out: ToolCall[] = [];
   for (const slot of acc) {
     if (!slot) continue;
-    // Drop slots whose name never arrived — a nameless tool_call is
+    // Drop slots whose name never arrived as text — such a tool_call is
     // unroutable and would crash dispatch / pollute the audit log.
-    if (!slot.function.name) continue;
+    if (typeof slot.function.name !== "string" || !slot.function.name) continue;
     // Default to an empty-object literal (string form) when no arguments
     // arrived. Downstream serializers (toOllamaMessages, MLX, native) all
     // need a valid JSON object string; an empty `""` would re-trip cloud
@@ -228,7 +231,7 @@ export function finalizeToolCalls(acc: PartialToolCall[]): ToolCall[] {
     // Math.random().toString(36).slice(...) gave ~41 bits of entropy —
     // negligible collision risk within a run but a needless inconsistency.
     const id =
-      slot.id && SAFE_ID.test(slot.id)
+      typeof slot.id === "string" && SAFE_ID.test(slot.id)
         ? slot.id
         : `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     out.push({
