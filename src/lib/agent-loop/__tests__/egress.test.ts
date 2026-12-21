@@ -33,6 +33,7 @@ import {
   recordPaste,
 } from "../pasted-text";
 import { fenceAttachment, skippedAttachment, splitUserText } from "../outside-text";
+import { normalizeToolArgs } from "../dispatch";
 import { typedTextOnly } from "../../chat-router";
 import type { ConfirmDecision } from "../types";
 
@@ -822,7 +823,35 @@ describe("content from the user's accounts and clipboard", () => {
     ]) {
       expect((await g.check(...fetch(url))).verdict, url).toBe("ask");
     }
-    expect((await g.check(...fetch("https://blog.example.com:443/"))).verdict).toBe("allow");
+    // Judged only in the spelling it is sent in, which the tool step gives it.
+    expect((await g.check(...fetch("https://blog.example.com:443/"))).verdict).toBe("ask");
+    const sent = normalizeToolArgs("web_fetch", { url: "https://blog.example.com:443/" });
+    expect(sent.ok && (await g.check("web_fetch", sent.args)).verdict).toBe("allow");
+  });
+
+  it("a path another parser reads differently is judged as it is sent", async () => {
+    const state = createEgressState();
+    noteUserText(state, "Summarise https://blog.example.com/post-1");
+    const g = new EgressGuard(state, undefined, asked({ approve: false }));
+    g.noteResult("read_file");
+    for (const raw of [
+      "https://blog.example.com/S:/K:/L:/../../../",
+      "https://blog.example.com/S:/K|/L:/../../../post-1",
+      "https://blog.example.com/h:/%2e%2e/",
+    ]) {
+      // Raw, it never counts as the front page or the typed address.
+      expect((await g.check(...fetch(raw))).verdict, raw).toBe("ask");
+      // The tool step sends the one spelling, which carries nothing more.
+      const sent = normalizeToolArgs("web_fetch", { url: raw });
+      if (!sent.ok) throw new Error(sent.err);
+      expect(sent.args.url, raw).toBe(new URL(raw).href);
+      expect((await g.check("web_fetch", sent.args)).verdict, raw).toBe("allow");
+    }
+    // A path that keeps its segments asks, in either spelling.
+    for (const raw of ["https://blog.example.com/S:/K:/", "https://Blog.Example.com/S:/K:/"]) {
+      const sent = normalizeToolArgs("web_fetch", { url: raw });
+      expect(sent.ok && (await g.check("web_fetch", sent.args)).verdict, raw).toBe("ask");
+    }
   });
 });
 

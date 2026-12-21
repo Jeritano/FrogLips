@@ -5,6 +5,28 @@
  * dry-run path reject obviously-unsafe URLs without a round trip.
  */
 
+/** Tools whose `url` argument is the address they send a request to. */
+export const URL_ARGUMENT_TOOLS: ReadonlySet<string> = new Set([
+  "web_fetch",
+  "http_request",
+  "browser_navigate",
+]);
+
+/**
+ * The one spelling of an http(s) address that is both checked and sent: the
+ * WHATWG serialization, with dot segments, case and default ports resolved.
+ * The native side refuses an address it would write differently. Text that
+ * is not an http(s) address is returned unchanged.
+ */
+export function canonicalWebUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : raw;
+  } catch {
+    return raw;
+  }
+}
+
 /**
  * Normalize a URL host that encodes an IPv4 address in a non-dotted-quad form
  * (decimal `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`) or as an

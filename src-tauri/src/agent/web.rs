@@ -55,6 +55,20 @@ pub(crate) async fn route_public(
     })
 }
 
+/// Read an address the agent asked for. An http(s) address must already be
+/// written the way this parser writes it, which is the form the agent loop
+/// checked before sending it; one it would read differently is refused.
+pub(crate) fn agent_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw)
+        .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
+    if matches!(url.scheme(), "http" | "https") && url.as_str() != raw {
+        return Err(err_string(ToolError::invalid(format!(
+            "the address is not in its standard form; ask for {url} instead if that is the page"
+        ))));
+    }
+    Ok(url)
+}
+
 /// Max redirect hops we follow manually. Matches the old `Policy::limited(5)`.
 const MAX_REDIRECT_HOPS: usize = 5;
 
@@ -286,8 +300,7 @@ fn strip_tags(s: &str) -> String {
 }
 
 pub async fn web_fetch(url_str: String, stay_on_host: bool) -> Result<WebFetchResult, String> {
-    let url = url::Url::parse(&url_str)
-        .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
+    let url = agent_url(&url_str)?;
     let timeout = std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS);
     let resp = send_with_redirects(
         url.clone(),
@@ -538,8 +551,7 @@ fn allowed_method(raw: &str) -> Result<reqwest::Method, String> {
 
 pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
     let method_obj = allowed_method(&input.method)?;
-    let url = url::Url::parse(&input.url)
-        .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
+    let url = agent_url(&input.url)?;
     let timeout = std::time::Duration::from_secs(input.timeout_secs.unwrap_or(15).min(60));
 
     // Validate headers up front so a bad header fails before any network I/O.
@@ -918,6 +930,62 @@ pub fn classify_http_risk(method: &str, has_auth: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_addresses_must_be_in_the_form_the_agent_loop_checked() {
+        // Spellings this parser reads differently from the WHATWG form, or
+        // writes differently from how they were given.
+        for raw in [
+            "https://h.example/S:/K:/L:/../../../",
+            "https://h.example/S:/K|/../../post-1",
+            "https://h.example/a:/%2e%2e/",
+            "https://h.example/a/../b",
+            "https://H.example/",
+            "https://h.example",
+            "https://h.example:443/",
+            "https://h.example/a b",
+            "https://h.example\\x",
+        ] {
+            assert!(agent_url(raw).is_err(), "{raw}");
+        }
+        // WHATWG serializations, as the agent loop sends them.
+        for href in [
+            "https://h.example/",
+            "https://h.example/post-1",
+            "https://h.example/a%20b?c%20d#e%20f",
+            "https://h.example/S:/x",
+            "https://h.example/C|/x",
+            "https://h.example/?q=%27%22%3C%3E",
+            "https://h.example/p;a=1?x#y%60",
+            "https://h.example/%7e/%41",
+            "https://h.example/%C3%A9t%C3%A9?%C3%A9#%C3%A9",
+            "https://h.example/a/..%2f",
+            "https://xn--bcher-kva.example/",
+            "http://h.example:8080/x",
+            "data:text/plain,hello",
+        ] {
+            assert_eq!(agent_url(href).map(|u| u.to_string()).as_deref(), Ok(href));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_address_is_refused_before_anything_is_sent() {
+        let raw = "https://h.example/S:/K:/../../";
+        let fetch = web_fetch(raw.into(), false).await.err().unwrap();
+        assert!(fetch.contains("standard form"), "{fetch}");
+        let req = http_request(HttpReqInput {
+            method: "GET".into(),
+            url: raw.into(),
+            headers: None,
+            body: None,
+            timeout_secs: None,
+            stay_on_host: false,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(req.contains("standard form"), "{req}");
+    }
 
     #[test]
     fn redirect_hosts_compare_as_the_same_site() {
