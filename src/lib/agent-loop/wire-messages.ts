@@ -19,9 +19,45 @@ export function isFencedToolOutput(tool: string): boolean {
   return !USER_ANSWER_TOOLS.has(tool) && contentOriginOf(tool) !== "none";
 }
 
-/** Prepares one run's messages; ids and results stay the same across turns. */
+/** Most rows whose fence id is remembered for the session. */
+const FENCE_ID_CAP = 4096;
+
+/**
+ * Fence ids by row for the whole session, so a tool result keeps the same
+ * fence on every later send and the model's prompt cache still matches.
+ */
+const sessionFenceIds = new Map<string, string>();
+
+function rowKey(m: Message): string | null {
+  if (m._tmpKey) return `t:${m._tmpKey}`;
+  if (m.id != null) return `r:${m.conversation_id}:${m.id}`;
+  if (m.tool_call_id) {
+    return `c:${m.conversation_id}:${m.tool_call_id}:${m.tool_name ?? ""}:${(m.content ?? "").length}`;
+  }
+  return null;
+}
+
+/** The fence id of a row: the same on every send of this session. */
+function fenceIdFor(m: Message): string {
+  const key = rowKey(m);
+  if (!key) return newFenceId();
+  let id = sessionFenceIds.get(key);
+  if (id) {
+    // Refresh its place so rows still in use are dropped last.
+    sessionFenceIds.delete(key);
+  } else {
+    id = newFenceId();
+  }
+  sessionFenceIds.set(key, id);
+  while (sessionFenceIds.size > FENCE_ID_CAP) {
+    sessionFenceIds.delete(sessionFenceIds.keys().next().value as string);
+  }
+  return id;
+}
+
+/** Prepares one run's messages; ids and results stay the same across turns,
+ *  and a row's fence id stays the same across runs and plain sends. */
 export class WireMessages {
-  #ids = new Map<string, string>();
   #done = new WeakMap<Message, Message>();
 
   prepare(messages: readonly Message[]): Message[] {
@@ -35,23 +71,12 @@ export class WireMessages {
     });
   }
 
-  #idFor(m: Message): string {
-    const key = m._tmpKey ?? m.tool_call_id;
-    if (!key) return newFenceId();
-    let id = this.#ids.get(key);
-    if (!id) {
-      id = newFenceId();
-      this.#ids.set(key, id);
-    }
-    return id;
-  }
-
   #convert(m: Message): Message {
     const text = m.content ?? "";
     if (m.role === "tool") {
       const tool = m.tool_name || "unknown";
       const content = isFencedToolOutput(tool)
-        ? fenceToolOutput(tool, text, this.#idFor(m))
+        ? fenceToolOutput(tool, text, fenceIdFor(m))
         : neutralizeRoleTokens(text, { fenceTags: true });
       return { ...m, content };
     }
