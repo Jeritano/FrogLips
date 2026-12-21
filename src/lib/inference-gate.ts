@@ -1,3 +1,5 @@
+import { modelLocation, registerCustomBackendHosts } from "./model-locality";
+
 /* ── Local-inference admission control (item 1) ─────────────────────────────
  *
  * A small FIFO semaphore that bounds how many LOCAL inference network calls run
@@ -223,107 +225,20 @@ function abortReason(signal: AbortSignal): unknown {
 }
 
 /**
- * Whether a host (from a custom backend's `base_url`) points at a LOCAL inference
- * server — loopback, RFC1918 / CGNAT private space, link-local, or an mDNS
- * `.local` name. Such endpoints run on the very local GPU/CPU the gate exists to
- * protect (self-hosted vLLM / LM Studio / llama.cpp / a LAN box are a primary
- * supported custom-backend config — see custom_backend.rs `reject_ssrf_base`,
- * which deliberately ALLOWS these ranges), so they must be GATED, not bypassed.
- *
- * Mirrors the host classes Rust treats as private (the inverse of the genuinely-
- * remote case). Unparseable / hostless inputs are treated as local (conservative
- * — gate rather than risk thrashing the local device).
- */
-function isLocalInferenceHost(baseUrl: string | undefined | null): boolean {
-  if (typeof baseUrl !== "string" || baseUrl.length === 0) return true;
-  let host: string;
-  try {
-    host = new URL(baseUrl).hostname;
-  } catch {
-    return true; // can't classify → gate
-  }
-  // Normalize: drop a trailing FQDN dot and the surrounding brackets of an IPv6
-  // literal. (Despite the spec, this runtime's `URL.hostname` KEEPS the brackets
-  // for `http://[::1]…` → "[::1]", which made loopback IPv6 fall through to the
-  // IPv4 regex and classify as REMOTE — bypassing the gate for a localhost
-  // backend. Strip them so the `::1`/`fc`/`fd` checks below match.)
-  const h = host
-    .toLowerCase()
-    .replace(/\.$/, "")
-    .replace(/^\[/, "")
-    .replace(/\]$/, "");
-  if (h === "" || h === "localhost" || h.endsWith(".localhost")) return true;
-  if (h.endsWith(".local")) return true; // mDNS / Bonjour LAN names
-  // IPv6 loopback / link-local / unique-local.
-  if (h === "::1" || h === "::") return true;
-  if (h.startsWith("fe80:") || h.startsWith("fe80::")) return true; // link-local
-  if (h.startsWith("fc") || h.startsWith("fd")) return true; // fc00::/7 ULA
-  // IPv4 (incl. IPv4-mapped IPv6 like ::ffff:127.0.0.1).
-  const v4 = h.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const o = v4.slice(1).map((n) => Number(n));
-    if (o.some((n) => n > 255)) return false; // not a real IPv4 → treat as remote
-    const [a, b] = o;
-    if (a === 127) return true; // loopback 127/8
-    if (a === 10) return true; // RFC1918 10/8
-    if (a === 192 && b === 168) return true; // RFC1918 192.168/16
-    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16/12
-    if (a === 169 && b === 254) return true; // link-local 169.254/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-    return false; // any other IPv4 literal is genuinely remote
-  }
-  return false; // a non-private hostname (resolves at the remote provider)
-}
-
-/**
  * Whether a given model/backend should BYPASS the inference gate (run un-gated).
- * CLOUD routes run on the provider's infra — there's no local device to protect:
- * Ollama `:cloud` tags and the built-in OpenRouter backend always bypass.
- *
- * The `custom` backend is a user-configured OpenAI-compatible endpoint whose
- * `base_url` may legitimately point at a LOCAL model server (vLLM / LM Studio /
- * llama.cpp / a second Ollama on a custom port / a LAN box). In that case the
- * request hits the very local device the gate protects, so it MUST be gated.
- * We therefore decide a custom backend's bypass from its resolved `base_url`
- * host (when supplied): bypass only genuinely-remote hosts; gate local/private
- * ones. With no `baseUrl` we gate conservatively (protect the local device).
+ * CLOUD routes run on the provider's infra, so there is no local device to
+ * protect. Locality comes from the shared `modelLocation` test; a custom backend
+ * whose host cannot be classified is gated (protect the local device).
  */
 export function shouldBypassInferenceGate(
   model: string | undefined | null,
   backend: string | undefined | null,
   baseUrl?: string | null,
 ): boolean {
-  if (backend === "openrouter") return true;
-  if (backend === "custom") {
-    // For a custom backend `model` carries the CustomBackend id; resolve its
-    // base_url from the registry (populated from settings) when the caller did
-    // not pass one, so a REMOTE custom endpoint bypasses the local-slot gate
-    // (parallel fan-out) while a LOCALHOST custom endpoint is gated like any
-    // other local backend. Unknown host → gate (the safe default).
-    const url = baseUrl ?? customBackendHosts.get(model ?? "") ?? null;
-    return !isLocalInferenceHost(url);
-  }
-  if (typeof model === "string" && model.endsWith(":cloud")) return true;
-  return false;
+  return modelLocation(backend, model, baseUrl) === "remote";
 }
 
-/**
- * id → base_url for the user's configured custom backends, so the gate can
- * classify a custom backend's host WITHOUT threading base_url through every
- * call site. Populated from settings on load + on `settings-changed`.
- */
-const customBackendHosts = new Map<string, string>();
-
-export function registerCustomBackendHosts(
-  backends: ReadonlyArray<{ id?: string; base_url?: string }> | null | undefined,
-): void {
-  customBackendHosts.clear();
-  for (const b of backends ?? []) {
-    if (b && typeof b.id === "string" && typeof b.base_url === "string") {
-      customBackendHosts.set(b.id, b.base_url);
-    }
-  }
-}
+export { registerCustomBackendHosts };
 
 /** The process-wide inference gate. Local routes share this single instance so
  *  the budget is global across chat-agent, flows, and all subagents. */

@@ -858,6 +858,7 @@ pub fn run() {
             commands::workflow_skills::workflow_skill_delete,
             commands::workflow_skills::workflow_skill_record_invocation,
             commands::claude_skills::claude_skill_import,
+            commands::claude_skills::claude_skill_preview,
             commands::claude_skills::claude_skill_list,
             commands::claude_skills::claude_skill_get,
             commands::claude_skills::claude_skill_set_enabled,

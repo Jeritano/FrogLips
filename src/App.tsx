@@ -1696,7 +1696,7 @@ function App() {
             </Suspense>
           </ErrorBoundary>
         ) : (
-          <ErrorBoundary label="Chat">
+          <ErrorBoundary label="Chat" resetKey={current?.id ?? null}>
             <ChatWindow
               status={status}
               conversation={current}
@@ -1791,6 +1791,7 @@ function App() {
           <PrivacyPanel
             open={privacyOpen}
             onClose={() => setPrivacyOpen(false)}
+            status={status}
           />
         </Suspense>
       )}

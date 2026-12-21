@@ -610,8 +610,8 @@ export function SetupWizard({ onDone }: Props) {
             <h2>Welcome to Froglips</h2>
             <p className="setup-wizard-pitch">
               {TAGLINE.charAt(0).toUpperCase() + TAGLINE.slice(1)}: a fast
-              local-LLM chat with file, shell, and web tools — runs entirely on
-              your Mac, no cloud calls.
+              local-LLM chat with file, shell, and web tools. Local models run
+              entirely on your Mac; cloud models are optional and marked ☁.
             </p>
             <p className="setup-wizard-pitch">
               First, let's check which backends are already installed.

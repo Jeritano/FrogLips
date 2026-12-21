@@ -737,6 +737,10 @@ export interface ExecuteToolOptions {
   egress?: EgressGuard;
   /** Who started the run; shown with the questions it asks. */
   origin?: RunOrigin;
+  /** Backend and model of the run, so tools that return private context
+   *  (memories, document excerpts) can apply the cloud-sharing switches. */
+  backend?: string | null;
+  model?: string | null;
 }
 
 export async function executeTool(

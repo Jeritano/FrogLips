@@ -78,7 +78,7 @@ MVP). Per-conversation runtime state: `routingEnabled`, `stickyRouteId`.
 | 1 | **Keyword/regex** — code fences, math symbols, `/cmd`, language tags | ~0 ms | new |
 | 2 | **Semantic** — embed query, cosine vs precomputed prototypes; accept if top ≥ threshold AND margin to 2nd ≥ 0.05 | 10-100 ms | `memory-client.embed()` (nomic-embed-text) |
 | 3 | **LLM classifier** — only on Stage-2 ambiguity; hot small model, route descriptions → route number + 1-line reason | 200-500 ms | `runRouter` in `workflow/nodes.ts` (lifted) |
-| 4 | **Default** — bias toward the MORE capable model; never silent-fail | — | new |
+| 4 | **Default** — the route the user marked as default; with none marked, no route (the active model answers) | — | new |
 
 **Anti-thrash:** keep `stickyRouteId`; switch only if the new route beats the current by a
 margin (≥0.1) or a hard intent-switch (Stage 1) fires. For the LLM classifier, pass the

@@ -138,10 +138,10 @@ export function AboutYouModal({ onClose }: Props) {
         </div>
 
         <p className="profile-intro">
-          Tell the AI who you are. When enabled, this is shared with every chat
-          and workflow agent so responses fit you. It stays on this machine and
-          is never sent anywhere except to the model you are already chatting
-          with.
+          Tell the AI who you are. When enabled, this is added to your chats
+          (not to flow cards) so responses fit you. It is stored on this
+          machine and sent to local models only, unless you turn on sharing
+          with cloud models in the Privacy panel.
         </p>
 
         {loading ? (

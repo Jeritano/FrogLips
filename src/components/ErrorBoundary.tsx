@@ -18,6 +18,9 @@ interface Props {
   label?: string;
   /** Optional fallback. If omitted, a default reload card is shown. */
   fallback?: (err: Error, reset: () => void) => ReactNode;
+  /** When this value changes while the error card shows, the boundary resets
+   *  (e.g. the user switched to another conversation). */
+  resetKey?: string | number | null;
 }
 
 interface State {
@@ -64,6 +67,10 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   reset = () => this.setState({ err: null });
+
+  componentDidUpdate(prev: Props) {
+    if (this.state.err && prev.resetKey !== this.props.resetKey) this.reset();
+  }
 
   render() {
     if (!this.state.err) return this.props.children;

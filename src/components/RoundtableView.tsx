@@ -1,3 +1,4 @@
+import { isOllamaCloudModel } from "../lib/model-locality";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -444,7 +445,7 @@ const OPTIONS_TTL_MS = 30 * 1000;
 /** Ollama Cloud models (`…:cloud` / `…-cloud`) run remotely on ollama.com —
  *  they don't occupy local VRAM. */
 function isCloudOllama(model: string | undefined): boolean {
-  return !!model && (model.includes(":cloud") || model.endsWith("-cloud"));
+  return isOllamaCloudModel(model);
 }
 /** A genuinely LOCAL Ollama seat that reloads between turns. Excludes Ollama
  *  Cloud, which is served remotely and never reloads — so it must NOT trigger

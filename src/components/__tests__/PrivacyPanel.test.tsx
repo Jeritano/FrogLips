@@ -1,33 +1,58 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { ServerStatus } from "../../types";
 
 /*
- * PrivacyPanel decides the "100% local" vs "Cloud model active" trust label
- * from the active backend (LOCAL_BACKENDS.has). That's a security-facing claim,
- * so it's pinned here: adding a cloud backend without updating LOCAL_BACKENDS
- * would mislabel it as local and fail this test. The embedded AuditLog is
- * stubbed (its own data path is out of scope).
+ * PrivacyPanel states where the active chat model runs. The verdict must come
+ * from the live chat status (the shapes App really holds, including the
+ * frontend-built custom/openrouter statuses) and the shared locality test.
  */
 
 const apiMocks = vi.hoisted(() => ({
-  serverStatus: vi.fn(),
   agentGetWorkspace: vi.fn(async () => "/Users/me/proj"),
+  settingsGet: vi.fn(async () => ({})),
+  webProxyStatus: vi.fn(async () => ({
+    enabled: false,
+    reachable: null,
+    url: null,
+  })),
 }));
 vi.mock("../../lib/tauri-api", () => ({ api: apiMocks }));
 vi.mock("../AuditLog", () => ({ AuditLog: () => null }));
+
+const store = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => (store.has(k) ? (store.get(k) as string) : null),
+    setItem: (k: string, v: string) => void store.set(k, String(v)),
+    removeItem: (k: string) => void store.delete(k),
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+  },
+});
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-import { PrivacyPanel } from "../PrivacyPanel";
+import {
+  PrivacyPanel,
+  PANEL_ASKS_FIRST_TOOLS,
+  PANEL_NO_PROMPT_TOOLS,
+} from "../PrivacyPanel";
+import { registerCustomBackendHosts } from "../../lib/model-locality";
+import { DANGEROUS_TOOLS } from "../../lib/agent-loop/dispatch";
 
-function status(backend: string | null) {
+function st(backend: string | null, model: string | null): ServerStatus {
   return {
     running: backend != null,
     ready: backend != null,
-    model: backend ? "m" : null,
+    model,
     backend,
     host: "",
     port: 0,
@@ -39,61 +64,140 @@ describe("PrivacyPanel trust labeling", () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  beforeEach(() => {
+    localStorage.clear();
+    registerCustomBackendHosts([
+      { id: "cb-remote", base_url: "https://api.example.com/v1", name: "Ex" },
+      { id: "cb-local", base_url: "http://127.0.0.1:1234/v1", name: "LM" },
+      { id: "cb-lan", base_url: "http://192.168.1.20:8000/v1", name: "Box" },
+    ]);
+  });
+
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
     vi.clearAllMocks();
   });
 
-  async function mount() {
+  async function mount(status: ServerStatus | null) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root.render(<PrivacyPanel open={true} onClose={() => {}} />);
+      root.render(
+        <PrivacyPanel open={true} onClose={() => {}} status={status} />,
+      );
     });
-    // Flush the two sequential async awaits in the open-effect.
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
   }
 
-  it("labels a local backend (ollama) 100% local", async () => {
-    apiMocks.serverStatus.mockResolvedValue(status("ollama"));
-    await mount();
-    expect(container.textContent).toContain("100% local");
-    expect(container.textContent).not.toContain("Cloud model active");
+  const verdict = () =>
+    container.querySelector('[data-testid="privacy-verdict"]')?.textContent ??
+    "";
+
+  it("labels a local Ollama model as local", async () => {
+    await mount(st("ollama", "llama3.1:8b"));
+    expect(verdict()).toContain("Local model active");
+    expect(verdict()).not.toContain("Cloud");
   });
 
-  it("labels mlx / native as local too", async () => {
-    for (const b of ["mlx", "native"]) {
-      apiMocks.serverStatus.mockResolvedValue(status(b));
-      await mount();
-      expect(container.textContent, b).toContain("100% local");
+  it("labels mlx and a localhost custom backend as local", async () => {
+    await mount(st("mlx", "mlx-community/x"));
+    expect(verdict()).toContain("Local model active");
+    act(() => root.unmount());
+    container.remove();
+    await mount(st("custom", "cb-local"));
+    expect(verdict()).toContain("Local model active");
+  });
+
+  it("labels both Ollama cloud tag forms as cloud", async () => {
+    for (const m of ["glm-4.6:cloud", "gpt-oss:120b-cloud"]) {
+      await mount(st("ollama", m));
+      expect(verdict(), m).toContain("Cloud model active");
+      expect(verdict(), m).toContain("ollama.com");
       act(() => root.unmount());
       container.remove();
     }
-    // re-mount so afterEach has a live root to unmount
-    apiMocks.serverStatus.mockResolvedValue(status("native"));
-    await mount();
+    await mount(null);
   });
 
-  it("labels a cloud backend (openrouter) as cloud, not local", async () => {
-    apiMocks.serverStatus.mockResolvedValue(status("openrouter"));
-    await mount();
-    expect(container.textContent).toContain("Cloud model active");
-    expect(container.textContent).not.toContain("100% local");
+  it("labels OpenRouter and a remote custom backend as cloud", async () => {
+    await mount(st("openrouter", "anthropic/x"));
+    expect(verdict()).toContain("OpenRouter");
+    act(() => root.unmount());
+    container.remove();
+    await mount(st("custom", "cb-remote"));
+    expect(verdict()).toContain("Cloud model active");
+    expect(verdict()).toContain("api.example.com");
   });
 
-  it("treats no running model as local (nothing leaves the machine)", async () => {
-    apiMocks.serverStatus.mockResolvedValue(status(null));
-    await mount();
-    expect(container.textContent).toContain("100% local");
+  it("does not call a custom backend on another machine 'on this Mac'", async () => {
+    await mount(st("custom", "cb-lan"));
+    expect(verdict()).toContain("Model on another machine active");
+    expect(verdict()).toContain("192.168.1.20");
+    expect(verdict()).not.toContain("processed on this Mac");
+    expect(verdict()).toContain("are not sent");
+  });
+
+  it("does not claim local when no model is running", async () => {
+    await mount(null);
+    expect(verdict()).toContain("No model running");
+    expect(verdict()).not.toContain("Local model active");
+  });
+
+  it("names private context that is shared with cloud models", async () => {
+    localStorage.setItem("froglips.cloudShare.memories", "1");
+    await mount(st("ollama", "glm-4.6:cloud"));
+    expect(verdict()).toContain("recalled memories");
+  });
+
+  it("flags auto-routes that point at cloud models", async () => {
+    localStorage.setItem("chat.autoRoute", "1");
+    localStorage.setItem(
+      "chat.routeConfigs",
+      JSON.stringify([
+        {
+          id: "c1",
+          label: "Main",
+          createdAt: 1,
+          updatedAt: 1,
+          routes: [
+            {
+              id: "r1",
+              label: "Coder",
+              whenToUse: "code",
+              model: "qwen3-coder:480b-cloud",
+              backend: "ollama",
+            },
+          ],
+        },
+      ]),
+    );
+    localStorage.setItem("chat.activeConfigId", "c1");
+    await mount(st("ollama", "llama3.1:8b"));
+    const routes = container.querySelector(
+      '[data-testid="privacy-cloud-routes"]',
+    );
+    expect(routes?.textContent).toContain("qwen3-coder:480b-cloud");
   });
 
   it("shows the confined workspace path", async () => {
-    apiMocks.serverStatus.mockResolvedValue(status("ollama"));
-    await mount();
+    await mount(st("ollama", "llama3.1:8b"));
     expect(container.textContent).toContain("/Users/me/proj");
+  });
+});
+
+describe("PrivacyPanel confirmation claims match the tool registry", () => {
+  it("every tool the panel says asks first is confirmation-gated", () => {
+    for (const t of PANEL_ASKS_FIRST_TOOLS) {
+      expect(DANGEROUS_TOOLS.has(t), t).toBe(true);
+    }
+  });
+  it("tools the panel says run without a prompt are not gated per call", () => {
+    for (const t of PANEL_NO_PROMPT_TOOLS) {
+      expect(DANGEROUS_TOOLS.has(t), t).toBe(false);
+    }
   });
 });

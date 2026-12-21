@@ -293,7 +293,9 @@ export function AgentSettingsPanel({
           <span className="agent-settings-hint">
             Off by default. Needs macOS Accessibility (System Settings → Privacy
             &amp; Security → Accessibility). Every click, drag, scroll and
-            keystroke asks for confirmation, each time.
+            keystroke asks for confirmation, each time. Screenshots go to the
+            model you are using: with a cloud model (Ollama Cloud, OpenRouter,
+            a remote custom backend) each one is sent to that provider.
           </span>
         </div>
       )}

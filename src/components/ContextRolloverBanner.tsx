@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AUTO_CONTINUE_THRESHOLD,
+  ROLLOVER_BACKENDS,
+  rolloverIsRemote,
   runContinuation,
   shouldAutoContinue,
 } from "../lib/auto-continue";
+import { prefetchContextLength } from "../lib/model-context-lookup";
+import { cloudProviderLabel } from "../lib/model-locality";
 import { logDiag } from "../lib/diagnostics";
 import { announce } from "../lib/announce";
 import type { Conversation, Message, ServerStatus } from "../types";
@@ -14,161 +18,278 @@ interface Props {
   conversation: Conversation | null;
   /** Called with the new conversation id after a successful rollover. */
   onContinued: (newConvId: number) => void;
+  /** True while a reply streams or an agent run is active. */
+  isWorking?: boolean;
 }
 
 /** Seconds to wait before auto-firing the rollover after the banner appears. */
 const AUTO_FIRE_DELAY_S = 5;
 
+/** True when the list is loaded for `convId` (not a previous chat's rows). */
+function messagesBelongTo(messages: Message[], convId: number): boolean {
+  if (messages.length === 0) return false;
+  return (
+    messages[0].conversation_id === convId &&
+    messages[messages.length - 1].conversation_id === convId
+  );
+}
+
 /**
- * Banner that appears just above the composer when the active conversation
- * is past the auto-continue threshold (~85% of the model's context window).
+ * Banner above the composer when the active conversation is past the
+ * auto-continue threshold (~85% of the model's context window).
  *
- * Behaviour:
- *  - Counts down `AUTO_FIRE_DELAY_S` seconds and fires the rollover.
- *  - "Continue now" fires immediately.
- *  - "Not yet" dismisses for the current conversation until the next time
- *    it crosses the threshold from below.
- *
- * The rollover summarizes the prior history via the active backend, creates
- * a fresh conversation seeded with that summary, then calls `onContinued`
- * so the App can switch to the new thread.
+ *  - Auto-fires after a short countdown only for a local model, once per
+ *    conversation, after the real context size is known and the conversation
+ *    has grown since its messages finished loading. A cloud model always
+ *    needs an explicit click that names the provider.
+ *  - Never shows or fires while a reply or agent run is in progress.
+ *  - A failure stops the countdown and offers "Try again"; the summary call
+ *    can be cancelled while it runs.
  */
 export function ContextRolloverBanner({
   messages,
   status,
   conversation,
   onContinued,
+  isWorking = false,
 }: Props) {
+  const model = status?.model ?? null;
+  // Re-run the check once the authoritative context size arrives.
+  const [sizeKnown, setSizeKnown] = useState<string | null>(null);
+  const sizeKey = `${status?.backend ?? ""}:${model ?? ""}`;
   const due = useMemo(
-    () => shouldAutoContinue(messages, status?.model ?? null, status),
-    [messages, status],
+    () => shouldAutoContinue(messages, model, status),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages, status, sizeKnown],
   );
+  useEffect(() => {
+    if (!due || !model || !status) return;
+    let alive = true;
+    void prefetchContextLength(model, status).then((n) => {
+      if (alive && n != null) setSizeKnown(sizeKey);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [due, model, status, sizeKey]);
 
   const [rolling, setRolling] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [readyId, setReadyId] = useState<number | null>(null);
   const [countdown, setCountdown] = useState(AUTO_FIRE_DELAY_S);
-
-  // Per-conversation dismissal: a user "Not yet" suppresses the banner until
-  // the conversation grows further (we re-arm when usage drops below the
-  // threshold and then crosses it again, but the simplest signal is the
-  // conversation id changing).
-  // Dismissal must be STATE, not a ref: it's read in the render-time `visible`
-  // expression, and a ref mutation doesn't re-render — "Not yet" would only
-  // take effect on the next unrelated render (the countdown tick), leaving the
-  // banner briefly stuck. State makes the dismiss immediate.
   const [dismissedId, setDismissedId] = useState<number | null>(null);
+  // Conversations that already had their one automatic attempt.
+  const autoFiredRef = useRef<Set<number>>(new Set());
+  // Message count from the first message list that belongs to this
+  // conversation and model: opening a chat (while its messages load) or
+  // switching models never auto-fires; only growth after that does.
+  const baselineRef = useRef<{ convId: number; key: string; count: number } | null>(
+    null,
+  );
+  const workingRef = useRef(isWorking);
+  workingRef.current = isWorking;
+
   useEffect(() => {
-    // Re-arm whenever the active conversation changes.
     setDismissedId(null);
     setErr(null);
     setRolling(false);
-  }, [conversation?.id]);
+    setReadyId(null);
+  }, [conversation?.id, sizeKey]);
 
-  // Don't offer to roll over if the backend isn't actually serving a model.
-  // The summary call needs a live model to talk to; without one we'd just
-  // pop "auto-continue: no active model" the moment the countdown fired.
-  const backendReady = !!status?.running && !!status.model;
+  const convId = conversation?.id ?? null;
+  useEffect(() => {
+    const b = baselineRef.current;
+    if (convId == null) {
+      baselineRef.current = null;
+      return;
+    }
+    if (b && b.convId === convId && b.key === sizeKey) return;
+    baselineRef.current = messagesBelongTo(messages, convId)
+      ? { convId, key: sizeKey, count: messages.length }
+      : null;
+  }, [convId, sizeKey, messages]);
+  const baseline = baselineRef.current;
+  const grewWhileOpen =
+    baseline != null &&
+    baseline.convId === convId &&
+    baseline.key === sizeKey &&
+    messages.length > baseline.count;
+
+  const supported =
+    !!status?.running && !!model && ROLLOVER_BACKENDS.has(status.backend ?? "");
+  const remote = rolloverIsRemote(status);
+  const provider = cloudProviderLabel(status?.backend, model);
 
   const visible =
     due &&
+    supported &&
     !rolling &&
-    backendReady &&
+    !isWorking &&
     conversation != null &&
     dismissedId !== conversation.id;
 
-  // Countdown — armed only while the banner is visible. Resets each time the
-  // banner re-appears.
+  const autoAllowed =
+    visible &&
+    !remote &&
+    !err &&
+    sizeKnown === sizeKey &&
+    conversation != null &&
+    !autoFiredRef.current.has(conversation.id) &&
+    grewWhileOpen;
+
   useEffect(() => {
-    if (!visible) {
-      setCountdown(AUTO_FIRE_DELAY_S);
-      return;
-    }
     setCountdown(AUTO_FIRE_DELAY_S);
+    if (!autoAllowed) return;
     const id = setInterval(() => {
       setCountdown((c) => (c > 0 ? c - 1 : 0));
     }, 1000);
     return () => clearInterval(id);
-  }, [visible]);
+  }, [autoAllowed]);
 
-  // Fire when countdown lands at 0. Using a separate effect keeps the timer
-  // independent of the fire path so a state update doesn't restart the clock.
   const abortRef = useRef<AbortController | null>(null);
   useEffect(() => {
-    if (!visible || countdown !== 0 || !status || !conversation) return;
+    if (!autoAllowed || countdown !== 0 || !conversation) return;
+    autoFiredRef.current.add(conversation.id);
     fire();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [countdown, visible]);
+  }, [countdown, autoAllowed]);
 
   function fire() {
-    if (!status || !conversation || rolling) return;
+    if (!status || !conversation || rolling || workingRef.current) return;
+    if (!ROLLOVER_BACKENDS.has(status.backend ?? "")) return;
+    const conv = conversation;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setRolling(true);
     setErr(null);
     announce("Summarizing this conversation and continuing in a new chat…");
-    runContinuation(conversation, messages, status, ctrl.signal)
+    runContinuation(conv, messages, status, ctrl.signal)
       .then((newId) => {
+        if (ctrl.signal.aborted) return;
+        if (workingRef.current) {
+          // Something started meanwhile: don't move the user away from it.
+          setReadyId(newId);
+          return;
+        }
         announce(
           "Continued in a new chat. Older history is kept in the previous thread.",
         );
         onContinued(newId);
       })
       .catch((e) => {
+        if (ctrl.signal.aborted) return;
         logDiag({
           level: "warn",
           source: "auto-continue",
           message: "rollover failed",
           detail: e,
         });
+        setDismissedId(conv.id);
         setErr(`Could not summarize and continue: ${e}`);
       })
       .finally(() => {
         setRolling(false);
-        abortRef.current = null;
+        if (abortRef.current === ctrl) abortRef.current = null;
       });
   }
 
-  function cancel() {
+  function dismiss() {
     abortRef.current?.abort();
+    abortRef.current = null;
     setRolling(false);
     if (conversation) setDismissedId(conversation.id);
     setErr(null);
+    setReadyId(null);
+  }
+
+  if (readyId != null) {
+    return (
+      <div className="ctx-rollover" role="status" aria-live="polite">
+        <span className="ctx-rollover-msg">
+          A continued chat with the summary is ready.
+        </span>
+        <div className="ctx-rollover-actions">
+          <button
+            type="button"
+            className="ctx-rollover-btn ctx-rollover-btn-primary"
+            onClick={() => {
+              const id = readyId;
+              setReadyId(null);
+              onContinued(id);
+            }}
+          >
+            Open it
+          </button>
+          <button type="button" className="ctx-rollover-btn" onClick={dismiss}>
+            Dismiss
+          </button>
+        </div>
+      </div>
+    );
   }
 
   if (!visible && !rolling && !err) return null;
 
   return (
-    <div className="ctx-rollover" role="status" aria-live="polite">
+    <div
+      className="ctx-rollover"
+      role="status"
+      aria-live="polite"
+      data-testid="ctx-rollover"
+    >
       {rolling ? (
-        <span className="ctx-rollover-msg">
-          Summarizing & continuing in a new chat…
-        </span>
-      ) : err ? (
         <>
-          <span className="ctx-rollover-msg">⚠ {err}</span>
+          <span className="ctx-rollover-msg">
+            Summarizing & continuing in a new chat…
+          </span>
           <button
             type="button"
             className="ctx-rollover-btn"
-            onClick={() => setErr(null)}
+            onClick={dismiss}
+            data-testid="ctx-rollover-cancel"
           >
-            Dismiss
+            Cancel
           </button>
+        </>
+      ) : err ? (
+        <>
+          <span className="ctx-rollover-msg">⚠ {err}</span>
+          <div className="ctx-rollover-actions">
+            {supported && !isWorking && (
+              <button
+                type="button"
+                className="ctx-rollover-btn ctx-rollover-btn-primary"
+                onClick={fire}
+                data-testid="ctx-rollover-retry"
+              >
+                Try again
+              </button>
+            )}
+            <button type="button" className="ctx-rollover-btn" onClick={dismiss}>
+              Dismiss
+            </button>
+          </div>
         </>
       ) : (
         <>
-          <span className="ctx-rollover-msg">
-            Conversation is {Math.round(AUTO_CONTINUE_THRESHOLD * 100)}%+ full —
-            auto-continuing in {countdown}s.
+          <span className="ctx-rollover-msg" data-testid="ctx-rollover-msg">
+            Conversation is {Math.round(AUTO_CONTINUE_THRESHOLD * 100)}%+ full
+            {remote
+              ? ` — summarizing sends it to ${provider}.`
+              : autoAllowed
+                ? ` — auto-continuing in ${countdown}s.`
+                : "."}
           </span>
           <div className="ctx-rollover-actions">
             <button
               type="button"
               className="ctx-rollover-btn ctx-rollover-btn-primary"
               onClick={fire}
+              data-testid="ctx-rollover-continue"
             >
-              Continue now
+              {remote ? `Summarize with ${provider}` : "Continue now"}
             </button>
-            <button type="button" className="ctx-rollover-btn" onClick={cancel}>
+            <button type="button" className="ctx-rollover-btn" onClick={dismiss}>
               Not yet
             </button>
           </div>

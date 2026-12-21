@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { SkillImportReview } from "./SkillImportReview";
 import {
   Blocks,
   Eye,
@@ -252,7 +253,8 @@ function SkillsTab({
   const supported = "claudeSkillList" in api;
   const [list, setList] = useState<ClaudeSkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
-  const [importing, setImporting] = useState(false);
+  const [reviewFolder, setReviewFolder] = useState<string | null>(null);
+  const importing = reviewFolder != null;
   const [viewing, setViewing] = useState<ClaudeSkillRow | null>(null);
   // Per-skill optimistic toggle: name → pending bool. Reverts on failure.
   const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
@@ -358,28 +360,10 @@ function SkillsTab({
       return;
     }
     if (!folder) return;
-    setImporting(true);
     onError(null);
-    try {
-      const row = await api.claudeSkillImport(folder, false);
-      announce(`Imported skill ${row.name}`);
-      await refresh();
-    } catch (e) {
-      // Surface the collision/other error as text; the dense hub keeps the
-      // overwrite-confirm flow in the dedicated ClaudeSkillsPanel.
-      const msg =
-        e && typeof e === "object" && "message" in (e as Record<string, unknown>)
-          ? String((e as { message: unknown }).message)
-          : String(e);
-      onError(
-        msg.includes("name_collision")
-          ? `A skill with that name already exists. Open it to re-import/overwrite.`
-          : `Import failed: ${msg}`,
-      );
-    } finally {
-      setImporting(false);
-    }
-  }, [supported, importing, refresh, onError]);
+    // Every import is reviewed (and a replace diffed) before it is written.
+    setReviewFolder(folder);
+  }, [supported, importing, onError]);
 
   // Category counts over the FULL list (chips show totals, not the filtered
   // subset — matching the Hermes "All 24 / Apple 5 …" pattern).
@@ -441,6 +425,17 @@ function SkillsTab({
           {importing ? "Importing…" : "Import skill"}
         </button>
       </div>
+      {reviewFolder && (
+        <SkillImportReview
+          folder={reviewFolder}
+          onDone={(row) => {
+            setReviewFolder(null);
+            announce(`Imported skill ${row.name}`);
+            void refresh();
+          }}
+          onCancel={() => setReviewFolder(null)}
+        />
+      )}
 
       <CategoryChips
         counts={counts}
@@ -454,7 +449,7 @@ function SkillsTab({
           <EmptyState
             icon={<Puzzle size={24} />}
             heading="No skills imported"
-            sub="Import a folder containing a SKILL.md file. Enabled skills are offered to the chat agent."
+            sub="Import a folder containing a SKILL.md file. You review it first; it starts turned off. Enabled skills are offered to agents in chat, and to flow cards that list the skill tools."
           />
         ) : grouped.length === 0 ? (
           <div className="st-empty">No skills match your search.</div>

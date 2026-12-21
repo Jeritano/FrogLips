@@ -1,3 +1,4 @@
+import { isOllamaCloudModel } from "../../lib/model-locality";
 import { EmptyState } from "../EmptyState";
 import { fmtBytesDecimal as fmtBytes, parseGgufQuant } from "../../lib/format";
 import { Package, Trash2 } from "lucide-react";
@@ -89,7 +90,7 @@ export function InstalledModelsTab({
         .map((m) => {
           const isDeleting = deleting === m.id;
           const err = errors.get(m.id);
-          const isCloud = m.id.endsWith(":cloud");
+          const isCloud = m.remote === true || isOllamaCloudModel(m.id);
           return (
             <div key={`ol-${m.id}`} className="mb-card">
               <div className="mb-card-info">

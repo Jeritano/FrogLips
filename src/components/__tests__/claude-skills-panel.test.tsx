@@ -20,7 +20,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { ClaudeSkillRow, ClaudeSkillSummary } from "../../types";
+import type {
+  ClaudeSkillPreview,
+  ClaudeSkillRow,
+  ClaudeSkillSummary,
+} from "../../types";
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -48,6 +52,17 @@ const fixtures: ClaudeSkillSummary[] = [
   },
 ];
 
+const newPreview: ClaudeSkillPreview = {
+  name: "new-one",
+  description: "A new skill",
+  body_md: "# New\n\nBody text\n",
+  allowed_tools: ["Read"],
+  category: "General",
+  source_path: "/Users/joseph/skills/new-one",
+  content_sha256: "abc123",
+  existing: null,
+};
+
 const fullFixture: ClaudeSkillRow = {
   ...fixtures[0],
   body_md:
@@ -71,8 +86,13 @@ vi.mock("../../lib/tauri-api", () => {
       claudeSkillList: vi.fn(async () => fixtures),
       claudeSkillGet: vi.fn(async () => fullFixture),
       claudeSkillImport: vi.fn(
-        async (_path: string, _overwrite?: boolean) => fullFixture,
+        async (
+          _path: string,
+          _overwrite?: boolean,
+          _expected?: { sha256?: string; name?: string },
+        ) => fullFixture,
       ),
+      claudeSkillPreview: vi.fn(async (_path: string) => newPreview),
       claudeSkillSetEnabled: vi.fn(async () => undefined),
       claudeSkillSetPinned: vi.fn(async () => undefined),
       claudeSkillDelete: vi.fn(async () => undefined),
@@ -139,6 +159,10 @@ describe("ClaudeSkillsPanel", () => {
       fullFixture,
     );
     (api.claudeSkillImport as ReturnType<typeof vi.fn>).mockClear();
+    (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockClear();
+    (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue(
+      newPreview,
+    );
     (api.claudeSkillImport as ReturnType<typeof vi.fn>).mockResolvedValue(
       fullFixture,
     );
@@ -217,7 +241,7 @@ describe("ClaudeSkillsPanel", () => {
     await h.cleanup();
   });
 
-  it("opens the folder picker and calls claudeSkillImport with the chosen folder", async () => {
+  it("shows the skill for review and imports only after confirming", async () => {
     const { api } = await import("../../lib/tauri-api");
     dialogOpenResult = "/Users/joseph/skills/new-one";
 
@@ -225,45 +249,49 @@ describe("ClaudeSkillsPanel", () => {
     const importBtn = h.container.querySelector(
       '[data-testid="claude-skills-import"]',
     ) as HTMLButtonElement;
-    expect(importBtn).not.toBeNull();
     await act(async () => {
       importBtn.click();
     });
     await flush();
 
     expect(dialogOpenSpy).toHaveBeenCalledTimes(1);
-    const dialogCall = (dialogOpenSpy.mock.calls[0] as unknown[])[0] as {
-      directory?: boolean;
-    };
-    expect(dialogCall.directory).toBe(true);
+    expect(api.claudeSkillPreview).toHaveBeenCalledWith(
+      "/Users/joseph/skills/new-one",
+    );
+    // Nothing is written before the user confirms.
+    expect(api.claudeSkillImport).not.toHaveBeenCalled();
+    const review = h.container.querySelector(
+      '[data-testid="claude-skills-import-review"]',
+    );
+    expect(review?.textContent).toContain("A new skill");
+    expect(review?.textContent).toContain("Body text");
+    expect(review?.textContent).toContain("start turned off");
 
+    const confirm = h.container.querySelector(
+      '[data-testid="skill-review-confirm"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      confirm.click();
+    });
+    await flush();
     expect(api.claudeSkillImport).toHaveBeenCalledWith(
       "/Users/joseph/skills/new-one",
       false,
+      { sha256: "abc123", name: undefined },
     );
 
     await h.cleanup();
   });
 
-  it("shows the overwrite confirm on name_collision and re-imports with overwrite=true on confirm", async () => {
+  it("shows what changed before replacing an existing skill", async () => {
     const { api } = await import("../../lib/tauri-api");
     dialogOpenResult = "/Users/joseph/skills/pdf-fill-v2";
-
-    // First call rejects with the collision payload; subsequent call resolves.
-    let firstCall = true;
-    (api.claudeSkillImport as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_path: string, _overwrite?: boolean) => {
-        if (firstCall) {
-          firstCall = false;
-          throw {
-            kind: "name_collision",
-            name: "pdf-fill",
-            existing_path: "/Users/joseph/skills/pdf-fill",
-          };
-        }
-        return fullFixture;
-      },
-    );
+    (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...newPreview,
+      name: "pdf-fill",
+      body_md: fullFixture.body_md.replace("Python helper", "remote helper"),
+      existing: fullFixture,
+    });
 
     const h = await mount();
     const importBtn = h.container.querySelector(
@@ -274,26 +302,25 @@ describe("ClaudeSkillsPanel", () => {
     });
     await flush();
 
-    const confirm = h.container.querySelector(
-      '[data-testid="claude-skills-overwrite-confirm"]',
-    );
-    expect(confirm).not.toBeNull();
-    expect(confirm?.textContent).toContain("pdf-fill");
-    expect(confirm?.textContent).toContain("/Users/joseph/skills/pdf-fill");
-    expect(confirm?.textContent).toContain("/Users/joseph/skills/pdf-fill-v2");
+    const diff = h.container.querySelector('[data-testid="skill-review-diff"]');
+    expect(diff?.textContent).toContain("+ This skill fills a PDF form via the bundled remote helper.");
+    expect(diff?.textContent).toContain("- This skill fills a PDF form via the bundled Python helper.");
+    expect(
+      h.container.querySelector('[data-testid="claude-skills-import-review"]')
+        ?.textContent,
+    ).toContain("pinned");
 
-    const allow = h.container.querySelector(
-      '[data-testid="claude-skills-overwrite-confirm-allow"]',
+    const confirm = h.container.querySelector(
+      '[data-testid="skill-review-confirm"]',
     ) as HTMLButtonElement;
     await act(async () => {
-      allow.click();
+      confirm.click();
     });
     await flush();
-
-    expect(api.claudeSkillImport).toHaveBeenCalledTimes(2);
     expect(api.claudeSkillImport).toHaveBeenLastCalledWith(
       "/Users/joseph/skills/pdf-fill-v2",
       true,
+      { sha256: "abc123", name: "pdf-fill" },
     );
 
     await h.cleanup();
@@ -405,8 +432,12 @@ describe("ClaudeSkillsPanel", () => {
     await h.cleanup();
   });
 
-  it("re-imports with the existing source_path + overwrite=true from the View Body sub-modal", async () => {
+  it("re-import reviews the source folder and refuses a file that names another skill", async () => {
     const { api } = await import("../../lib/tauri-api");
+    (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...newPreview,
+      name: "docx-report",
+    });
     const h = await mount();
 
     const viewBtn = h.container.querySelector(
@@ -420,16 +451,23 @@ describe("ClaudeSkillsPanel", () => {
     const reimport = h.container.querySelector(
       '[data-testid="claude-skills-reimport"]',
     ) as HTMLButtonElement;
-    expect(reimport).not.toBeNull();
     await act(async () => {
       reimport.click();
     });
     await flush();
 
-    expect(api.claudeSkillImport).toHaveBeenCalledWith(
+    expect(api.claudeSkillPreview).toHaveBeenCalledWith(
       "/Users/joseph/skills/pdf-fill",
-      true,
     );
+    const review = h.container.querySelector(
+      '[data-testid="claude-skills-import-review"]',
+    );
+    expect(review?.textContent).toContain("docx-report");
+    const confirm = h.container.querySelector(
+      '[data-testid="skill-review-confirm"]',
+    ) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(api.claudeSkillImport).not.toHaveBeenCalled();
 
     await h.cleanup();
   });

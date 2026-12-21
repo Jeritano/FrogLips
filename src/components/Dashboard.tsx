@@ -523,9 +523,9 @@ export function Dashboard({ open, onClose }: Props) {
           >
             <h3>Skills</h3>
             <div className="dashboard-empty">
-              Manage the skills available to chat-mode agents. Imported folders
-              are stored in the global library and surfaced to agents via
-              <code>list_claude_skills()</code>.
+              Manage imported skills. Enabled skills are offered to agents in
+              chat and to flow cards that list the skill tools (never to remote
+              chat-platform runs), via <code>list_claude_skills()</code>.
             </div>
             <div className="dashboard-actions">
               <button

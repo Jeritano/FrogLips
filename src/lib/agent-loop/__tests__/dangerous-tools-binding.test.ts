@@ -75,6 +75,8 @@ const CLIENT_SIDE_OR_OTHER: Record<string, string> = {
   spawn_subagent: "runs a nested agent loop in TS; gated by the modal + allowlist",
   create_flow: "persists an inert Flow; builder forces non-unattended cards",
   remember: "writes the local memory store; DB-side, no payload-bound IPC token",
+  workflow_save_skill: "writes the saved-skill store; gated by the modal",
+  workflow_delete_skill: "removes a saved skill; gated by the modal",
 };
 
 describe("DANGEROUS_TOOLS ↔ backend binding tripwire", () => {

@@ -5,9 +5,11 @@
 //! per-skill toggles:
 //!
 //!   * `enabled` — when true, the skill appears in the agent's list-skills
-//!     tool output (stub: name + description only). Defaults to true.
-//!   * `pinned`  — when true, the full `body_md` is prepended to the system
-//!     prompt at chat start. Defaults to false.
+//!     tool output (stub: name + description only). New imports start
+//!     disabled; the user turns a skill on after reviewing it.
+//!   * `pinned`  — when true, the full `body_md` is added to the context of
+//!     interactive agent runs and its `allowed-tools` limit applies there.
+//!     Defaults to false.
 //!
 //! Each row also carries a free-text `category` (parsed from the optional
 //! `category:` frontmatter key) used by the Skills & Tools hub to group
@@ -64,6 +66,14 @@ pub const MAX_DESCRIPTION_LEN: usize = 512;
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Hard cap on `category` length (chars). Generous for a grouping label.
 pub const MAX_CATEGORY_LEN: usize = 64;
+/// Hard cap on the whole `SKILL.md` file (bytes), checked before it is read.
+pub const MAX_SKILL_MD_BYTES: u64 = (MAX_BODY_BYTES + 64 * 1024) as u64;
+/// Hard cap on the YAML frontmatter (bytes), checked before it is parsed, so
+/// alias expansion cannot balloon memory.
+pub const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
+/// Caps on the declared `allowed-tools` list.
+pub const MAX_ALLOWED_TOOLS: usize = 64;
+pub const MAX_ALLOWED_TOOL_LEN: usize = 128;
 /// Category used when a SKILL.md omits `category:` (or leaves it blank) and
 /// for rows imported before the column existed (stored NULL → read as this).
 pub const DEFAULT_CATEGORY: &str = "General";
@@ -287,6 +297,12 @@ fn parse_skill_md(source: &str) -> Result<ParsedSkill> {
 
     // Slice the YAML block straight from the source (offsets captured during
     // the walk); serde_yaml handles the CRLF line endings we left in place.
+    if fm_end - fm_start > MAX_FRONTMATTER_BYTES {
+        return Err(err(
+            "bad_skill_md",
+            format!("YAML frontmatter exceeds {MAX_FRONTMATTER_BYTES} bytes"),
+        ));
+    }
     let raw: RawFrontmatter = serde_yaml::from_str(&source[fm_start..fm_end])
         .map_err(|e| err("bad_skill_md", format!("YAML parse error: {e}")))?;
 
@@ -383,6 +399,23 @@ fn validate_body(body: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_allowed_tools(tools: Option<&Vec<String>>) -> Result<()> {
+    let Some(tools) = tools else { return Ok(()) };
+    if tools.len() > MAX_ALLOWED_TOOLS {
+        return Err(err(
+            "bad_allowed_tools",
+            format!("allowed-tools lists more than {MAX_ALLOWED_TOOLS} entries"),
+        ));
+    }
+    if tools.iter().any(|t| t.len() > MAX_ALLOWED_TOOL_LEN) {
+        return Err(err(
+            "bad_allowed_tools",
+            format!("an allowed-tools entry exceeds {MAX_ALLOWED_TOOL_LEN} chars"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_category(category: &str) -> Result<()> {
     // `category` is already normalized to a non-empty default by the parser;
     // the only bound left to enforce is length (chars; may contain spaces).
@@ -399,6 +432,112 @@ fn validate_category(category: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Optional checks an import must pass, set from the review step the user saw.
+#[derive(Debug, Default, Clone)]
+pub struct ImportExpectations {
+    /// SHA-256 (hex) of the SKILL.md the user reviewed.
+    pub content_sha256: Option<String>,
+    /// Skill name the user meant to (re)import.
+    pub name: Option<String>,
+}
+
+/// What the user reviews before an import: the parsed file and, when a skill
+/// with that name exists, the stored copy it would replace.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillPreview {
+    pub name: String,
+    pub description: String,
+    pub body_md: String,
+    pub allowed_tools: Option<Vec<String>>,
+    pub category: String,
+    pub source_path: String,
+    pub content_sha256: String,
+    pub existing: Option<ClaudeSkillRow>,
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(s.as_bytes());
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read `<folder>/SKILL.md` safely: it must be a regular file directly inside
+/// the folder (no symlink), no larger than `MAX_SKILL_MD_BYTES`, and is read
+/// through a bounded reader so a special file cannot stream forever.
+fn read_skill_source(folder: &Path) -> Result<(std::path::PathBuf, String)> {
+    use std::io::Read;
+    if !folder.exists() {
+        anyhow::bail!("folder does not exist: {}", folder.display());
+    }
+    if !folder.is_dir() {
+        anyhow::bail!("not a directory: {}", folder.display());
+    }
+    let canon = fs::canonicalize(folder)
+        .with_context(|| format!("failed to canonicalize {}", folder.display()))?;
+    let skill_md_path = canon.join("SKILL.md");
+    let meta = match fs::symlink_metadata(&skill_md_path) {
+        Ok(m) => m,
+        Err(_) => anyhow::bail!("SKILL.md not found in {}", canon.display()),
+    };
+    if !meta.file_type().is_file() {
+        return Err(err(
+            "bad_skill_md",
+            "SKILL.md must be a regular file inside the skill folder (not a link or device)",
+        ));
+    }
+    if meta.len() > MAX_SKILL_MD_BYTES {
+        return Err(err(
+            "body_too_large",
+            format!(
+                "SKILL.md is {} bytes (max {MAX_SKILL_MD_BYTES})",
+                meta.len()
+            ),
+        ));
+    }
+    let file = fs::File::open(&skill_md_path)
+        .with_context(|| format!("failed to open {}", skill_md_path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SKILL_MD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {}", skill_md_path.display()))?;
+    if bytes.len() as u64 > MAX_SKILL_MD_BYTES {
+        return Err(err(
+            "body_too_large",
+            "SKILL.md grew past the size limit while reading",
+        ));
+    }
+    let source =
+        String::from_utf8(bytes).map_err(|_| err("bad_skill_md", "SKILL.md is not valid UTF-8"))?;
+    Ok((canon, source))
+}
+
+fn parse_and_validate(source: &str) -> Result<ParsedSkill> {
+    let parsed = parse_skill_md(source)?;
+    validate_name(&parsed.name)?;
+    validate_description(&parsed.description)?;
+    validate_body(&parsed.body_md)?;
+    validate_category(&parsed.category)?;
+    validate_allowed_tools(parsed.allowed_tools.as_ref())?;
+    Ok(parsed)
+}
+
+/// Parse a skill folder for review without writing anything.
+pub fn preview_folder(folder: &Path) -> Result<SkillPreview> {
+    let (canon, source) = read_skill_source(folder)?;
+    let parsed = parse_and_validate(&source)?;
+    let existing = get(&parsed.name)?;
+    Ok(SkillPreview {
+        name: parsed.name,
+        description: parsed.description,
+        body_md: parsed.body_md,
+        allowed_tools: parsed.allowed_tools,
+        category: parsed.category,
+        source_path: canon.to_string_lossy().to_string(),
+        content_sha256: sha256_hex(&source),
+        existing,
+    })
 }
 
 /// Import a Claude Skill from a folder on disk.
@@ -419,109 +558,138 @@ fn validate_category(category: &str) -> Result<()> {
 ///   * `name_collision` — a row already exists and `overwrite=false`.
 ///   * Any I/O error from the filesystem (folder not found, SKILL.md not
 ///     readable, etc.) propagates as a plain `anyhow::Error`.
-pub fn import_from_folder(folder: &Path, overwrite: bool) -> Result<ClaudeSkillRow> {
-    if !folder.exists() {
-        anyhow::bail!("folder does not exist: {}", folder.display());
-    }
-    if !folder.is_dir() {
-        anyhow::bail!("not a directory: {}", folder.display());
-    }
-    let canon = fs::canonicalize(folder)
-        .with_context(|| format!("failed to canonicalize {}", folder.display()))?;
-    let skill_md_path = canon.join("SKILL.md");
-    if !skill_md_path.exists() {
-        anyhow::bail!("SKILL.md not found in {}", canon.display());
-    }
-    let source = fs::read_to_string(&skill_md_path)
-        .with_context(|| format!("failed to read {}", skill_md_path.display()))?;
+pub fn import_from_folder(
+    folder: &Path,
+    overwrite: bool,
+    expect: &ImportExpectations,
+) -> Result<ClaudeSkillRow> {
+    let prepared = prepare_import(folder, expect)?;
+    let now = now_unix();
+    // WS3: single-writer gate. The collision read + INSERT/UPDATE run on the
+    // one serialized IMMEDIATE transaction; an early `Err` rolls it back.
+    crate::history::with_write(|tx| write_import(tx, prepared, overwrite, now))
+}
 
-    let parsed = parse_skill_md(&source)?;
-    validate_name(&parsed.name)?;
-    validate_description(&parsed.description)?;
-    validate_body(&parsed.body_md)?;
-    validate_category(&parsed.category)?;
+/// A SKILL.md that passed the read, parse, validation and review checks.
+struct PreparedImport {
+    parsed: ParsedSkill,
+    allowed_tools_json: Option<String>,
+    source_path: String,
+}
 
+fn prepare_import(folder: &Path, expect: &ImportExpectations) -> Result<PreparedImport> {
+    let (canon, source) = read_skill_source(folder)?;
+    let parsed = parse_and_validate(&source)?;
+    if let Some(want) = expect.content_sha256.as_deref() {
+        if !want.eq_ignore_ascii_case(&sha256_hex(&source)) {
+            return Err(err(
+                "changed_since_preview",
+                "SKILL.md changed after it was reviewed; review it again before importing",
+            ));
+        }
+    }
+    if let Some(want) = expect.name.as_deref() {
+        if want != parsed.name {
+            return Err(err(
+                "name_mismatch",
+                format!(
+                    "SKILL.md now names the skill '{}', not '{want}'; import it as a new skill instead",
+                    parsed.name
+                ),
+            ));
+        }
+    }
     let allowed_tools_json = match &parsed.allowed_tools {
         Some(tools) => Some(
             serde_json::to_string(tools).context("failed to serialize allowed-tools to JSON")?,
         ),
         None => None,
     };
+    Ok(PreparedImport {
+        parsed,
+        allowed_tools_json,
+        source_path: canon.to_string_lossy().to_string(),
+    })
+}
 
-    let source_path = canon.to_string_lossy().to_string();
-    let now = now_unix();
+/// Insert a new (disabled) row, or with `overwrite` update the row of the same
+/// name in place, keeping the user's enabled and pinned toggles.
+fn write_import(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: PreparedImport,
+    overwrite: bool,
+    now: i64,
+) -> Result<ClaudeSkillRow> {
+    let PreparedImport {
+        parsed,
+        allowed_tools_json,
+        source_path,
+    } = prepared;
+    let existing: Option<(i64, bool, bool)> = tx
+        .query_row(
+            "SELECT id, enabled, pinned FROM claude_skills WHERE name = ?1",
+            params![parsed.name],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            },
+        )
+        .ok();
 
-    // WS3: single-writer gate. The collision read + INSERT/UPDATE run on the
-    // one serialized IMMEDIATE transaction; an early `Err` rolls it back.
-    let (id, enabled, pinned) = crate::history::with_write(|tx| {
-        let existing: Option<(i64, bool, bool)> = tx
-            .query_row(
-                "SELECT id, enabled, pinned FROM claude_skills WHERE name = ?1",
-                params![parsed.name],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)? != 0,
-                        r.get::<_, i64>(2)? != 0,
-                    ))
-                },
-            )
-            .ok();
-
-        let out = match existing {
-            None => {
-                tx.execute(
-                    "INSERT INTO claude_skills
-                        (name, description, body_md, allowed_tools_json,
-                         source_path, imported_at, enabled, pinned, category)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7)",
-                    params![
-                        parsed.name,
-                        parsed.description,
-                        parsed.body_md,
-                        allowed_tools_json,
-                        source_path,
-                        now,
-                        parsed.category,
-                    ],
-                )?;
-                (tx.last_insert_rowid(), true, false)
+    let (id, enabled, pinned) = match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO claude_skills
+                    (name, description, body_md, allowed_tools_json,
+                     source_path, imported_at, enabled, pinned, category)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
+                params![
+                    parsed.name,
+                    parsed.description,
+                    parsed.body_md,
+                    allowed_tools_json,
+                    source_path,
+                    now,
+                    parsed.category,
+                ],
+            )?;
+            // New skills start disabled until the user turns them on.
+            (tx.last_insert_rowid(), false, false)
+        }
+        Some((existing_id, existing_enabled, existing_pinned)) => {
+            if !overwrite {
+                return Err(err(
+                    "name_collision",
+                    format!("claude skill '{}' already exists", parsed.name),
+                ));
             }
-            Some((existing_id, existing_enabled, existing_pinned)) => {
-                if !overwrite {
-                    return Err(err(
-                        "name_collision",
-                        format!("claude skill '{}' already exists", parsed.name),
-                    ));
-                }
-                // Update body / metadata / source_path / category in place;
-                // preserve the user's enabled+pinned toggles. `category` rides
-                // the SKILL.md on disk like `description`, so an overwrite
-                // refreshes it.
-                tx.execute(
-                    "UPDATE claude_skills
-                     SET description = ?1,
-                         body_md = ?2,
-                         allowed_tools_json = ?3,
-                         source_path = ?4,
-                         imported_at = ?5,
-                         category = ?6
-                     WHERE id = ?7",
-                    params![
-                        parsed.description,
-                        parsed.body_md,
-                        allowed_tools_json,
-                        source_path,
-                        now,
-                        parsed.category,
-                        existing_id,
-                    ],
-                )?;
-                (existing_id, existing_enabled, existing_pinned)
-            }
-        };
-        Ok(out)
-    })?;
+            // `category` rides the SKILL.md on disk like `description`, so an
+            // overwrite refreshes it.
+            tx.execute(
+                "UPDATE claude_skills
+                 SET description = ?1,
+                     body_md = ?2,
+                     allowed_tools_json = ?3,
+                     source_path = ?4,
+                     imported_at = ?5,
+                     category = ?6
+                 WHERE id = ?7",
+                params![
+                    parsed.description,
+                    parsed.body_md,
+                    allowed_tools_json,
+                    source_path,
+                    now,
+                    parsed.category,
+                    existing_id,
+                ],
+            )?;
+            (existing_id, existing_enabled, existing_pinned)
+        }
+    };
 
     Ok(ClaudeSkillRow {
         id,
@@ -653,111 +821,19 @@ mod tests {
         e.downcast_ref::<SkillError>().map(|s| s.kind)
     }
 
-    /// Mirror `import_from_folder` but on a caller-owned connection so the
-    /// tests don't touch the global rusqlite pool. The logic must stay in
-    /// sync with the public `import_from_folder`.
+    /// Run the same prepare + write steps as `import_from_folder` on a
+    /// caller-owned connection so the tests don't touch the global pool.
     fn import_into(
         conn: &mut Connection,
         folder: &Path,
         overwrite: bool,
         now: i64,
     ) -> Result<ClaudeSkillRow> {
-        if !folder.exists() {
-            anyhow::bail!("folder does not exist: {}", folder.display());
-        }
-        if !folder.is_dir() {
-            anyhow::bail!("not a directory: {}", folder.display());
-        }
-        let canon = fs::canonicalize(folder)
-            .with_context(|| format!("failed to canonicalize {}", folder.display()))?;
-        let skill_md_path = canon.join("SKILL.md");
-        if !skill_md_path.exists() {
-            anyhow::bail!("SKILL.md not found in {}", canon.display());
-        }
-        let source = fs::read_to_string(&skill_md_path)
-            .with_context(|| format!("failed to read {}", skill_md_path.display()))?;
-        let parsed = parse_skill_md(&source)?;
-        validate_name(&parsed.name)?;
-        validate_description(&parsed.description)?;
-        validate_body(&parsed.body_md)?;
-        validate_category(&parsed.category)?;
-        let allowed_tools_json = match &parsed.allowed_tools {
-            Some(tools) => Some(serde_json::to_string(tools)?),
-            None => None,
-        };
-        let source_path = canon.to_string_lossy().to_string();
+        let prepared = prepare_import(folder, &ImportExpectations::default())?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing: Option<(i64, bool, bool)> = tx
-            .query_row(
-                "SELECT id, enabled, pinned FROM claude_skills WHERE name = ?1",
-                params![parsed.name],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)? != 0,
-                        r.get::<_, i64>(2)? != 0,
-                    ))
-                },
-            )
-            .ok();
-        let (id, enabled, pinned) = match existing {
-            None => {
-                tx.execute(
-                    "INSERT INTO claude_skills
-                        (name, description, body_md, allowed_tools_json,
-                         source_path, imported_at, enabled, pinned, category)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7)",
-                    params![
-                        parsed.name,
-                        parsed.description,
-                        parsed.body_md,
-                        allowed_tools_json,
-                        source_path,
-                        now,
-                        parsed.category,
-                    ],
-                )?;
-                (tx.last_insert_rowid(), true, false)
-            }
-            Some((existing_id, existing_enabled, existing_pinned)) => {
-                if !overwrite {
-                    drop(tx);
-                    return Err(err(
-                        "name_collision",
-                        format!("claude skill '{}' already exists", parsed.name),
-                    ));
-                }
-                tx.execute(
-                    "UPDATE claude_skills
-                     SET description = ?1, body_md = ?2, allowed_tools_json = ?3,
-                         source_path = ?4, imported_at = ?5, category = ?6
-                     WHERE id = ?7",
-                    params![
-                        parsed.description,
-                        parsed.body_md,
-                        allowed_tools_json,
-                        source_path,
-                        now,
-                        parsed.category,
-                        existing_id,
-                    ],
-                )?;
-                (existing_id, existing_enabled, existing_pinned)
-            }
-        };
+        let row = write_import(&tx, prepared, overwrite, now)?;
         tx.commit()?;
-        Ok(ClaudeSkillRow {
-            id,
-            name: parsed.name,
-            description: parsed.description,
-            body_md: parsed.body_md,
-            allowed_tools_json,
-            source_path,
-            imported_at: now,
-            enabled,
-            pinned,
-            category: parsed.category,
-        })
+        Ok(row)
     }
 
     /// Write a SKILL.md (with arbitrary content) into a fresh temp dir and
@@ -1151,7 +1227,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_skill(&dir, HAPPY_PATH_SKILL);
         import_into(&mut conn, dir.path(), false, 100).unwrap();
-        // Default is enabled=1.
+        // A fresh import starts disabled until the user turns it on.
         let v: i64 = conn
             .query_row(
                 "SELECT enabled FROM claude_skills WHERE name='my-skill'",
@@ -1159,7 +1235,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 0);
         // Flip off.
         conn.execute(
             "UPDATE claude_skills SET enabled = 0 WHERE name = 'my-skill'",
@@ -1295,5 +1371,94 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, vec![("alpha".to_string(), "alpha body".to_string())]);
+    }
+
+    #[test]
+    fn rejects_symlinked_skill_md() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("target.md"), HAPPY_PATH_SKILL).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("target.md"),
+            dir.path().join("SKILL.md"),
+        )
+        .unwrap();
+        let mut conn = fresh_db();
+        let e = import_into(&mut conn, dir.path(), false, 100).unwrap_err();
+        assert_eq!(err_kind(&e), Some("bad_skill_md"));
+    }
+
+    #[test]
+    fn rejects_oversized_file_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = "x".repeat(MAX_SKILL_MD_BYTES as usize + 10);
+        write_skill(&dir, &format!("---\nname: a\ndescription: d\n---\n{huge}"));
+        let e = read_skill_source(dir.path()).unwrap_err();
+        assert_eq!(err_kind(&e), Some("body_too_large"));
+    }
+
+    #[test]
+    fn rejects_large_frontmatter_and_alias_lists() {
+        let mut conn = fresh_db();
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = "y".repeat(MAX_FRONTMATTER_BYTES);
+        write_skill(
+            &dir,
+            &format!(
+                "---\nname: &a \"{anchor}\"\ndescription: d\nallowed-tools: [*a, *a, *a]\n---\nbody\n"
+            ),
+        );
+        let e = import_into(&mut conn, dir.path(), false, 100).unwrap_err();
+        assert_eq!(err_kind(&e), Some("bad_skill_md"));
+
+        let many: Vec<String> = (0..=MAX_ALLOWED_TOOLS).map(|i| format!("t{i}")).collect();
+        write_skill(
+            &dir,
+            &format!(
+                "---\nname: ok\ndescription: d\nallowed-tools: [{}]\n---\nbody\n",
+                many.join(", ")
+            ),
+        );
+        let e = import_into(&mut conn, dir.path(), false, 100).unwrap_err();
+        assert_eq!(err_kind(&e), Some("bad_allowed_tools"));
+    }
+
+    #[test]
+    fn import_checks_reviewed_content_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(&dir, HAPPY_PATH_SKILL);
+        let reviewed = sha256_hex(HAPPY_PATH_SKILL);
+        // Matching hash and name pass the review checks.
+        let ok = prepare_import(
+            dir.path(),
+            &ImportExpectations {
+                content_sha256: Some(reviewed.clone()),
+                name: Some("my-skill".into()),
+            },
+        );
+        assert!(ok.is_ok());
+        // The file changed after review.
+        write_skill(&dir, &HAPPY_PATH_SKILL.replace("Full body", "Other body"));
+        let e = prepare_import(
+            dir.path(),
+            &ImportExpectations {
+                content_sha256: Some(reviewed),
+                name: None,
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_kind(&e), Some("changed_since_preview"));
+        // Re-import of one skill whose file now names another.
+        let e = prepare_import(
+            dir.path(),
+            &ImportExpectations {
+                content_sha256: None,
+                name: Some("other-skill".into()),
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_kind(&e), Some("name_mismatch"));
     }
 }

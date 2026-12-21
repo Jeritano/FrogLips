@@ -1,3 +1,9 @@
+import { isOllamaCloudModel } from "../model-locality";
+import {
+  declaredSkillTools,
+  skillLimitsInHistory,
+  skillToolSet,
+} from "./skill-limits";
 import type {
   AuditApproval,
   AuditOutcome,
@@ -254,12 +260,19 @@ const CLAUDE_SKILLS_STUB_HEADER =
 /** Longest skill description placed in the system prompt. */
 const SKILL_DESCRIPTION_MAX = 300;
 
-/** Returns true when any imported skill text was placed in the prompt. */
+/** What injecting imported skills put into a run. */
+interface SkillContext {
+  /** Some imported skill text was placed in the prompt. */
+  injected: boolean;
+  /** Union of the tools the injected pinned skills declare; null = no limit. */
+  pinnedLimit: string[] | null;
+}
+
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
   { catalog }: { catalog: boolean },
-): Promise<boolean> {
+): Promise<SkillContext> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
     enabled = await api.claudeSkillList(true);
@@ -271,9 +284,13 @@ async function injectClaudeSkillsContext(
         "claude_skill_list failed at chat start — continuing without skill context",
       detail: { error: e instanceof Error ? e.message : String(e) },
     });
-    return false;
+    return { injected: false, pinnedLimit: null };
   }
-  if (!enabled || enabled.length === 0) return false;
+  if (!enabled || enabled.length === 0) {
+    return { injected: false, pinnedLimit: null };
+  }
+  // Union of the tool limits declared by injected pinned skills (null = none).
+  let pinnedLimit: string[] | null = null;
 
   const pinned = enabled.filter((s) => s.pinned);
   // The list of other skills only helps a run that may load them.
@@ -326,6 +343,8 @@ async function injectClaudeSkillsContext(
         parts.push(
           `\n\n--- Claude Skill: ${row.name} ---\n${stripHiddenChars(row.body_md)}`,
         );
+        const declared = declaredSkillTools(row.allowed_tools_json);
+        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
       } catch (e) {
         logDiag({
           level: "warn",
@@ -344,7 +363,7 @@ async function injectClaudeSkillsContext(
       injected = true;
     }
   }
-  return injected;
+  return { injected, pinnedLimit };
 }
 
 // Default agent turn budget. Raised 40 → 80 (2026-06-12): a whole-app build
@@ -1017,18 +1036,34 @@ async function runLeasedAgentLoop(
   // later user-profile / handoff context, so user-most-recent ordering
   // is preserved. Failures here are non-fatal — a Rust IPC outage at
   // chat start logs a diag and the loop runs without skills.
+  // Only callers that opt in (interactive chat, flow cards that list
+  // load_claude_skill) get skill context; remote and sub-runs do not.
   // Imported skill text was written by whoever made the skill: the run holds
   // outside content from its first request on.
-  if (
-    await injectClaudeSkillsContext(msgs, opts.conversationId, {
-      catalog: isToolPermitted(permissions, "load_claude_skill"),
-    })
-  ) {
+  const skillContext: SkillContext = opts.injectSkills
+    ? await injectClaudeSkillsContext(msgs, opts.conversationId, {
+        catalog: isToolPermitted(permissions, "load_claude_skill"),
+      })
+    : { injected: false, pinnedLimit: null };
+  if (skillContext.injected) {
     noteContent(egressState, "untrusted");
   }
+  // A pinned skill's declared tools, and those of any skill already loaded in
+  // this history (a resumed run or a later turn), limit the run from the start,
+  // before any tool is offered.
+  if (skillContext.pinnedLimit) {
+    permissions = narrowPermissions(
+      permissions,
+      skillToolSet(skillContext.pinnedLimit),
+    );
+  }
+  for (const declared of skillLimitsInHistory(msgs)) {
+    permissions = narrowPermissions(permissions, skillToolSet(declared));
+  }
 
-  // What a subagent starts from: this run's limits as they stand now, and the
-  // same egress state, so neither can be widened by delegating.
+  // What a subagent starts from: this run's limits as they stand now
+  // (including any skill narrowing), and the same egress state, so neither
+  // can be widened by delegating.
   const childOpts = (): AgentRunOptions => ({
     ...opts,
     toolAllowlist: permissions.allow ? [...permissions.allow] : undefined,
@@ -1272,8 +1307,7 @@ async function runLeasedAgentLoop(
       // one image path every backend serializer already supports.
       const pendingScreenshots: ChatImage[] = [];
       if (
-        typeof opts.model === "string" &&
-        opts.model.endsWith(":cloud") &&
+        isOllamaCloudModel(opts.model) &&
         toolCalls.length > 1
       ) {
         droppedParallelCount = toolCalls.length - 1;
@@ -1447,8 +1481,7 @@ async function runLeasedAgentLoop(
       // + dedupe) — for the parallel path stall protection is a best-effort
       // budget, not a hard per-call cap. Read-only amplification only; a prompt
       // injection can't escalate past extra reads.
-      const isCloudRoute =
-        typeof opts.model === "string" && opts.model.endsWith(":cloud");
+      const isCloudRoute = isOllamaCloudModel(opts.model);
       const canParallelize =
         !isCloudRoute &&
         toolCalls.length > 1 &&
@@ -1496,6 +1529,9 @@ async function runLeasedAgentLoop(
                 permissions,
                 egress,
                 origin: opts.origin,
+                // Run target, for the cloud-sharing checks in memory/RAG tools.
+                backend: opts.backend ?? "ollama",
+                model: opts.model,
               }),
               signal,
             );
@@ -1903,6 +1939,9 @@ async function runLeasedAgentLoop(
                   permissions,
                   egress,
                   origin: opts.origin,
+                  // Run target, for the cloud-sharing checks in memory/RAG tools.
+                  backend: opts.backend ?? "ollama",
+                  model: opts.model,
                 }),
                 signal,
               );
@@ -1918,19 +1957,14 @@ async function runLeasedAgentLoop(
                     ok?: boolean;
                     allowed_tools?: unknown;
                   };
-                  if (
-                    r?.ok &&
-                    Array.isArray(r.allowed_tools) &&
-                    r.allowed_tools.length > 0
-                  ) {
-                    const skillSet = new Set<string>(
-                      (r.allowed_tools as unknown[]).filter(
-                        (t): t is string => typeof t === "string",
-                      ),
+                  const declared = r?.ok
+                    ? declaredSkillTools(r.allowed_tools)
+                    : null;
+                  if (declared) {
+                    permissions = narrowPermissions(
+                      permissions,
+                      skillToolSet(declared),
                     );
-                    skillSet.add("load_claude_skill");
-                    skillSet.add("list_claude_skills");
-                    permissions = narrowPermissions(permissions, skillSet);
                     tools = permittedTools();
                   }
                 } catch {

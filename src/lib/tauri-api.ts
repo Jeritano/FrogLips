@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { registerRemoteOllamaModels } from "./model-locality";
 
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
@@ -119,6 +120,7 @@ import type {
   OllamaLibraryEntry,
   AppSettings,
   BranchInfo,
+  ClaudeSkillPreview,
   ClaudeSkillRow,
   ClaudeSkillSummary,
   BrowserNavigateResult,
@@ -276,7 +278,12 @@ export interface RunLease extends WorkspaceStatus {
 }
 
 export const api = {
-  listAllModels: () => invoke<AllModels>("list_all_models"),
+  listAllModels: async () => {
+    const all = await invoke<AllModels>("list_all_models");
+    // Keep the shared locality test aware of remote Ollama models by id.
+    registerRemoteOllamaModels(all?.ollama);
+    return all;
+  },
   /**
    * Authoritative context window + vision capability for one model, sourced
    * from the backend itself (Ollama `/api/show`, or the MLX/native HF
@@ -1559,11 +1566,20 @@ export const api = {
   // refresh local state; on `kind: name_collision` it throws an error
   // whose string contains the marker the panel parses to trigger the
   // overwrite confirm flow.
-  claudeSkillImport: (folderPath: string, overwrite?: boolean) =>
+  claudeSkillImport: (
+    folderPath: string,
+    overwrite?: boolean,
+    expected?: { sha256?: string; name?: string },
+  ) =>
     invoke<ClaudeSkillRow>("claude_skill_import", {
       folderPath,
       overwrite: overwrite ?? false,
+      expectedSha256: expected?.sha256 ?? null,
+      expectedName: expected?.name ?? null,
     }),
+  /** Parse a skill folder for review (and the stored copy it would replace). */
+  claudeSkillPreview: (folderPath: string) =>
+    invoke<ClaudeSkillPreview>("claude_skill_preview", { folderPath }),
   claudeSkillList: (enabledOnly?: boolean) =>
     invoke<ClaudeSkillSummary[]>("claude_skill_list", {
       enabledOnly: enabledOnly ?? null,

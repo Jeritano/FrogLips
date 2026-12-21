@@ -97,11 +97,20 @@ Before each turn, Froglips embeds your message using `nomic-embed-text`, looks f
 
 If vector search returns nothing, it falls back to keyword search.
 
+With a cloud model, or a custom backend on another machine in your network,
+recalled memories (and in agent mode the `recall_memory` tool) are sent only if
+**Privacy → Send my recalled memories to cloud models** is on. The same rule
+applies to your About You profile and to indexed document excerpts.
+
 ### How extraction works
 
 After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fallbacks) to extract JSON facts from your message + the assistant's reply. Facts are deduped against existing memories at 0.85 cosine before insert.
 
 Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
+
+In **Auto** mode, facts from a turn whose context held attached files, images,
+document excerpts or tool output (in this turn or earlier in the chat) go to the
+**pending** queue instead, so you approve them first.
 
 ### Memories panel
 
@@ -128,12 +137,25 @@ backend + role** to:
 - optional **example messages (utterances)** — embedded locally so similar
   messages match by meaning in a few milliseconds, no LLM call.
 
-Mark one route as the **default** fallback.
+Mark one route as the **default** fallback if you want one; without a default,
+messages that fit no route stay with the active model.
 
-**How a message is routed:** keyword fast-path → semantic match (utterances) →
-small-LLM classifier on the active model → default. The first stages are
-near-instant; the classifier only runs when the faster stages are unsure. If
-nothing routes, the active model answers (no failure).
+**How a message is routed:** whole-word keyword fast-path → semantic match
+(utterances) → small-LLM classifier on the active model → your default route.
+Only the text you type steers routing; the contents of attached files are
+ignored. The first stages are near-instant; the classifier only runs when the
+faster stages are unsure, and it can answer "none of these". If nothing routes,
+the active model answers (no failure). When the active model is a cloud model
+and any route is local, the classifier is skipped so your message is not sent
+to the cloud just to pick a route.
+
+**Cloud routes:** cloud models are marked ☁ in the route editor and on the route
+chip. The first time a route would move a conversation that has stayed on this
+Mac to a cloud model, Froglips asks first and names the provider. A custom
+backend on another machine (LAN, VPN or tailnet address) counts as leaving this
+Mac for this check. If a message
+matches a local route whose model is not loaded while a cloud model is active,
+Froglips asks before sending it to the cloud model instead.
 
 **Configurations:** save a whole set of routes as a named **configuration**
 (e.g. "Hybrid cloud+local", "All-local private"), add **notes**, and switch
@@ -153,7 +175,9 @@ model (routing applies to plain chat).
 
 Point Froglips at a local folder and it indexes the files so the agent can
 **semantically search** them via the `search_project_knowledge` tool. Open the
-RAG panel from the Knowledge surface.
+RAG panel from the Knowledge surface. With a cloud model the tool returns
+excerpts only if **Privacy → Send my indexed document excerpts to cloud
+models** is on.
 
 **Index a folder:** enter a corpus **name**, an **absolute folder path** (or
 drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
@@ -430,9 +454,11 @@ sidebar (the 🧩 Workflows entry).
   app is quit or the Mac is asleep. The trigger is handled at app scope, so it
   no longer matters which view (Chat/Table/Flows) you happen to be on.
   With `unattended`, scheduled runs approve the same tools as manual runs,
-  `run_shell` and MCP tools included; only irreversible tools (`delete_path`,
-  `kill_process`, `agent_undo`) are always refused. Schedule only cards whose
-  tools you would let run without you.
+  `run_shell` and MCP tools included; irreversible tools (`delete_path`,
+  `kill_process`, `agent_undo`) and calls the risk check marks destructive or
+  piped from the network are always refused, because nobody is there to
+  confirm them. Schedule only cards whose tools you would let run without
+  you, and give an unattended card only the tools it needs.
 - **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
   The form validator matches what the Rust scheduler actually accepts; an
   invalid schedule disables Save with an inline hint.

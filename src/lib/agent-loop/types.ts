@@ -331,6 +331,12 @@ export interface AgentRunOptions {
    * stops instead of following the change.
    */
   workspacePinned?: boolean;
+  /**
+   * Offer the user's enabled Claude Skills (catalog + pinned bodies) in this
+   * run's context. Default false: only interactive chat sets it; flow cards set
+   * it when their allowlist includes load_claude_skill; remote runs never do.
+   */
+  injectSkills?: boolean;
 }
 
 /**

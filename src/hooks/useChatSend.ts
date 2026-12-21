@@ -12,6 +12,11 @@ import {
   inferenceGate,
   shouldBypassInferenceGate,
 } from "../lib/inference-gate";
+import {
+  cloudProviderLabel,
+  isCloudModel,
+  isOllamaCloudModel,
+} from "../lib/model-locality";
 // Perf review M29 (2026-06-09): the agent-loop package (runner + dispatch +
 // tools, ~55 KB minified) is the largest first-party block that used to ride
 // the boot chunk. Load it on first agent-mode send instead; `import()`
@@ -54,11 +59,28 @@ import {
   type RouteDecision,
 } from "../lib/chat-router";
 import { loadAllPresets } from "../lib/agent-presets";
+import { privateContextAllowed } from "../lib/cloud-sharing";
+import { turnHasExternalContent } from "../lib/auto-memory-trust";
+import {
+  loadRunSettings,
+  mergeResumeSettings,
+  saveRunSettings,
+} from "../lib/run-settings";
 import type { AgentSettings } from "./useAgentSettings";
 import { useEvent } from "./useEvent";
 import type { AppSettings } from "../types";
 import { listen } from "@tauri-apps/api/event";
 import { allowlistFromSelection } from "../lib/agent-loop/allowlist";
+
+/** What a send to a cloud model carries, for the confirmation copy. */
+function cloudIncludes(): string[] {
+  const a = privateContextAllowed(true);
+  const out = ["your message", "this conversation's earlier messages"];
+  if (a.profile) out.push("your About You profile");
+  if (a.memories) out.push("recalled memories");
+  if (a.documents) out.push("indexed document excerpts");
+  return out;
+}
 
 function tmpKey(): string {
   return `tmp:${crypto.randomUUID()}`;
@@ -209,6 +231,25 @@ export interface ChatSendConfig {
   routingEnabled?: boolean;
   /** Fires with the routing decision for a message (null = no route taken). */
   onRouted?: (decision: RouteDecision | null) => void;
+  /**
+   * Ask the user before a send goes to a cloud model they did not pick for
+   * this conversation. Resolves true to send. Absent = treated as "no".
+   */
+  confirmCloudSend?: (req: CloudSendRequest) => Promise<boolean>;
+}
+
+/** What the cloud-send confirmation shows the user. */
+export interface CloudSendRequest {
+  /** "route": auto-route picked a cloud model for a so-far-local chat.
+   *  "local-route-unavailable": a local route matched but cannot run, and the
+   *  active model is in the cloud. */
+  reason: "route" | "local-route-unavailable";
+  routeLabel: string;
+  /** The model the message would go to, and who runs it. */
+  model: string;
+  provider: string;
+  /** Private context that would accompany the message. */
+  includes: string[];
 }
 
 export interface ChatSend {
@@ -255,6 +296,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
   // Per-conversation sticky route id (anti-thrash: bias the classifier toward
   // the route already in use so it doesn't flip models turn-to-turn).
   const stickyRouteRef = useRef<Map<number, string | null>>(new Map());
+  // Conversation + cloud target pairs the user already agreed to route to.
+  const cloudApprovedRef = useRef<Set<string>>(new Set());
   // Mid-run steering (item 3): user messages queued while an agent run is in
   // flight, drained by the runner at each turn boundary. `agentRunActiveRef`
   // gates the composer affordance — steering only makes sense during an agent
@@ -305,6 +348,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         onMemoriesChanged,
         routingEnabled,
         onRouted,
+        confirmCloudSend,
       } = config;
 
       if (!status?.running || !status.model) {
@@ -471,47 +515,96 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       let effModel: string = status.model;
       let effBackend: string = status.backend ?? "ollama";
       let routePreset: string | null = null;
+      const activeIsCloud = isCloudModel(status.backend, status.model);
       if (routes.length > 0) {
-        {
-          const decision = routeDecision;
-          if (decision && !ctrl.signal.aborted) {
-            // MVP: ollama loads on demand and custom/openrouter are cloud, so
-            // those swap freely. mlx/native can't hot-swap a model without a
-            // preload step (phased), so only honor them when they match the
-            // already-active model.
-            const loadFree =
-              decision.backend === "ollama" ||
-              decision.backend === "custom" ||
-              decision.backend === "openrouter";
-            if (loadFree || decision.model === status.model) {
-              effModel = decision.model;
-              effBackend = decision.backend;
-              routePreset = decision.preset;
-              // Cap the sticky map (FIFO) so a long session with many
-              // conversations can't grow it unbounded.
-              if (
-                stickyRouteRef.current.size >= 256 &&
-                !stickyRouteRef.current.has(conv.id)
-              ) {
-                const oldest = stickyRouteRef.current.keys().next().value;
-                if (oldest !== undefined) stickyRouteRef.current.delete(oldest);
-              }
-              stickyRouteRef.current.set(conv.id, decision.routeId);
-              if (isStreamConvActive()) onRouted?.(decision);
-            } else {
-              logDiag({
-                level: "info",
-                source: "chat-router",
-                message: `route "${decision.label}" needs a ${decision.backend} model preload; keeping active model (MVP)`,
-              });
-              if (isStreamConvActive()) onRouted?.(null);
+        const decision = routeDecision;
+        if (decision && !ctrl.signal.aborted) {
+          // MVP: ollama loads on demand and custom/openrouter are remote, so
+          // those swap freely. mlx/native can't hot-swap a model without a
+          // preload step (phased), so only honor them when they match the
+          // already-active model.
+          const loadFree =
+            decision.backend === "ollama" ||
+            decision.backend === "custom" ||
+            decision.backend === "openrouter";
+          const routeIsCloud = isCloudModel(decision.backend, decision.model);
+          let honor = loadFree || decision.model === status.model;
+          if (honor && routeIsCloud && !activeIsCloud) {
+            // A so-far-local conversation moves to the cloud only after the
+            // user agrees, once per conversation and target model.
+            const key = `${conv.id}\u0000${decision.backend}\u0000${decision.model}`;
+            if (!cloudApprovedRef.current.has(key)) {
+              const ok =
+                (await confirmCloudSend?.({
+                  reason: "route",
+                  routeLabel: decision.label,
+                  model: decision.model,
+                  provider: cloudProviderLabel(decision.backend, decision.model),
+                  includes: cloudIncludes(),
+                }).catch(() => false)) ?? false;
+              if (ctrl.signal.aborted) return;
+              if (ok) cloudApprovedRef.current.add(key);
+              else honor = false;
             }
-          } else if (isStreamConvActive()) {
-            onRouted?.(null);
+          } else if (!honor && activeIsCloud && !routeIsCloud) {
+            // A local route matched but its model is not loaded; the active
+            // model is remote. Never fall back to the cloud silently.
+            const ok =
+              (await confirmCloudSend?.({
+                reason: "local-route-unavailable",
+                routeLabel: decision.label,
+                model: status.model,
+                provider: cloudProviderLabel(status.backend, status.model),
+                includes: cloudIncludes(),
+              }).catch(() => false)) ?? false;
+            if (ctrl.signal.aborted) return;
+            if (!ok) {
+              if (isStreamConvActive()) {
+                onRouted?.(null);
+                setErr(
+                  `Not sent: this message matched the local route "${decision.label}" (${decision.model}), but that model isn't loaded and the active model runs in the cloud. Load ${decision.model}, then resend.`,
+                );
+              }
+              if (abortRef.current === ctrl) abortRef.current = null;
+              return;
+            }
           }
+          if (honor) {
+            effModel = decision.model;
+            effBackend = decision.backend;
+            routePreset = decision.preset;
+            // Cap the sticky map (FIFO) so a long session with many
+            // conversations can't grow it unbounded.
+            if (
+              stickyRouteRef.current.size >= 256 &&
+              !stickyRouteRef.current.has(conv.id)
+            ) {
+              const oldest = stickyRouteRef.current.keys().next().value;
+              if (oldest !== undefined) stickyRouteRef.current.delete(oldest);
+            }
+            stickyRouteRef.current.set(conv.id, decision.routeId);
+            if (isStreamConvActive()) onRouted?.(decision);
+          } else {
+            logDiag({
+              level: "info",
+              source: "chat-router",
+              message: `route "${decision.label}" not taken; keeping active model`,
+            });
+            if (isStreamConvActive()) onRouted?.(null);
+          }
+        } else if (isStreamConvActive()) {
+          onRouted?.(null);
         }
       } else if (isStreamConvActive()) {
         onRouted?.(null);
+      }
+
+      // Private context (profile, memories, document excerpts) goes to a cloud
+      // target only when the user switched that sharing on.
+      const allowCtx = privateContextAllowed(isCloudModel(effBackend, effModel));
+      if (!allowCtx.memories) {
+        recallBlock = null;
+        if (isStreamConvActive()) setRecalled([]);
       }
 
       // Authoritative model-identity preamble. Some cloud-routed Ollama tags
@@ -541,8 +634,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // Cached for the lifetime of the module + invalidated by a global
       // `settings-changed` event the settings IPC fires after settings_set.
       try {
-        const settings = await getCachedSettings();
-        const profileBlock = formatUserProfile(settings?.user_profile);
+        const settings = allowCtx.profile ? await getCachedSettings() : null;
+        const profileBlock = settings
+          ? formatUserProfile(settings.user_profile)
+          : null;
         if (profileBlock) {
           systemPreamble.push({
             _tmpKey: tmpKey(),
@@ -595,7 +690,9 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       }
       // Item 2: prepend retrieved RAG context (plain chat only; ragHits is
       // empty when the toggle is off, in agent mode, or no corpus matched).
-      const ragBlock = formatRagContextBlock(ragHits);
+      const ragBlock = allowCtx.documents
+        ? formatRagContextBlock(ragHits)
+        : null;
       if (ragBlock) {
         systemPreamble.push({
           _tmpKey: tmpKey(),
@@ -645,7 +742,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // 256k-1M windows whose KV would eat the machine. Cached per model.
       const SEND_CTX_CEILING = 65_536;
       const isLocalOllama =
-        effBackend === "ollama" && !effModel.endsWith(":cloud");
+        effBackend === "ollama" && !isOllamaCloudModel(effModel);
       let sendCtx: number | undefined;
       if (isLocalOllama) {
         const real =
@@ -699,11 +796,26 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           setAgentMetrics(null);
           // Preset's allowedTools wins when non-empty; otherwise fall back to
           // the manual allowlist. An empty selection in either means all tools.
-          const effectiveAllowlist = allowlistFromSelection(
+          let selection: readonly string[] =
             agent.activePreset && agent.activePreset.allowedTools.length > 0
               ? agent.activePreset.allowedTools
-              : agent.allowlist,
-          );
+              : agent.allowlist;
+          let effectiveDryRun = agent.dryRun;
+          if (resume) {
+            // A resumed run keeps the limits it started with (never wider).
+            const merged = mergeResumeSettings(loadRunSettings(resume.runId), {
+              allowlist: [...selection],
+              dryRun: agent.dryRun,
+              workspace: workspaceRoot,
+            });
+            if (!merged.ok) {
+              if (isStreamConvActive()) setErr(merged.reason);
+              return;
+            }
+            selection = merged.allowlist;
+            effectiveDryRun = merged.dryRun;
+          }
+          const effectiveAllowlist = allowlistFromSelection(selection);
           // rAF-coalesce structural onUpdate snapshots (tool results can land
           // in bursts). Latest snapshot wins; the final state is never dropped
           // because the runner emits onUpdate after the loop settles.
@@ -720,7 +832,11 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             // this send's controller was aborted.
             if (ctrl.signal.aborted) return;
             if (snap && isStreamConvActive()) {
-              setMessages(snap.filter((m) => m.role !== "system"));
+              // Drop this send's preamble and the runner's own system notes;
+              // keep stored system rows (a continued chat's summary).
+              setMessages(
+                snap.filter((m) => m.role !== "system" || m.id != null),
+              );
               // Retire the in-flight bubble unless a new iteration already
               // started streaming into the accumulator (cleared synchronously
               // in onUpdate, so non-empty here means fresh text arrived since).
@@ -740,6 +856,21 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           // checkpoints upsert over the same shadow set (no orphaned duplicate),
           // and closing that id afterwards retires exactly this run.
           const runId = resume ? resume.runId : `run:${crypto.randomUUID()}`;
+          if (!resume) {
+            saveRunSettings(runId, {
+              allowlist: [...selection],
+              dryRun: effectiveDryRun,
+              presetId: agent.activePreset?.id ?? null,
+              presetName: agent.activePreset?.name ?? null,
+              workspace: workspaceRoot,
+            });
+          }
+          // Tool output (files, web pages, command output) entering this run
+          // makes the final answer untrusted for automatic memory saving.
+          const baseToolCount = baseHistory.filter(
+            (m) => m.role === "tool",
+          ).length;
+          let toolOutputSeen = !!resume;
           const agentLoop = await loadAgentLoop();
           const { runAgentLoop } = agentLoop;
           // Single settings snapshot reused below (cached IPC) for the
@@ -791,7 +922,9 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             toolAllowlist: effectiveAllowlist,
             approveAllShell: agent.approveAllShell,
             approveAllWrite: agent.approveAllWrite,
-            dryRun: agent.dryRun,
+            dryRun: effectiveDryRun,
+            // Interactive chat is the one caller that offers imported skills.
+            injectSkills: true,
             approvedShellPrefixes: agent.approvedShellPrefixes,
             onApproveShellPrefix: (p) => {
               agent.setApprovedShellPrefixes((prev) =>
@@ -799,6 +932,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               );
             },
             onUpdate: (msgs) => {
+              if (
+                !toolOutputSeen &&
+                msgs.filter((m) => m.role === "tool").length > baseToolCount
+              ) {
+                toolOutputSeen = true;
+              }
               if (!isStreamConvActive()) return;
               // The canonical message landing here absorbed any streamed
               // prelude — clear the accumulator synchronously so a delta from
@@ -969,11 +1108,19 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             }
 
             if (mode === "queue" || mode === "direct") {
+              // Facts drawn from a turn whose context held tool output,
+              // attached files or images wait for approval even in Auto mode.
+              const external = turnHasExternalContent({
+                text,
+                history: baseHistory,
+                images,
+                toolOutputSeen,
+              });
               void extractAndSaveFacts(
                 text,
                 finalText,
                 conv.id,
-                mode,
+                external ? "queue" : mode,
                 "agent-mode",
                 () => onMemoriesChanged?.(),
                 ctrl.signal,
@@ -1334,11 +1481,19 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
 
         if (mode === "queue" || mode === "direct") {
+          // Facts from a turn that carried attached files, images, document
+          // excerpts or tool output wait for approval even in Auto mode.
+          const external = turnHasExternalContent({
+            text,
+            history: baseHistory,
+            images,
+            ragUsed: ragBlock != null,
+          });
           void extractAndSaveFacts(
             text,
             acc,
             conv.id,
-            mode,
+            external ? "queue" : mode,
             "chat",
             () => onMemoriesChanged?.(),
             ctrl.signal,

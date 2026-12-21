@@ -68,6 +68,8 @@ interface Props {
   waiting: number;
   workspaceRoot: string | null;
   onDecide: (decision: ConfirmDecision) => void;
+  /** Provider that receives screenshots, when the model runs off this Mac. */
+  cloudProvider?: string | null;
 }
 
 /**
@@ -82,6 +84,7 @@ export function ToolApprovalDialog({
   waiting,
   workspaceRoot,
   onDecide,
+  cloudProvider,
 }: Props) {
   const { toolName, args, risk, context } = request;
   const egress = context?.egress;
@@ -199,6 +202,12 @@ export function ToolApprovalDialog({
             I have read this and accept the consequences
           </label>
         </>
+      )}
+      {toolName === "cu_screenshot" && cloudProvider && (
+        <div className="agent-risk-warning" data-testid="cu-cloud-warning">
+          This screenshot will be sent to {cloudProvider} with the next request.
+          Hide anything private on screen first.
+        </div>
       )}
       {typeof timeout === "number" && timeout > 60 && (
         <div className="agent-confirm-chip" data-testid="agent-confirm-long-running">

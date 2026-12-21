@@ -1,3 +1,4 @@
+import { isOllamaCloudModel } from "./model-locality";
 import type { Message, ServerStatus, ToolCall } from "../types";
 import {
   finalizeToolCalls,
@@ -68,7 +69,7 @@ export async function* streamChat(
   // its OpenAI-compat endpoint honors; gated to ollama so MLX's stricter server
   // never sees an unknown field. Request-level value — doesn't override a
   // daemon the user tuned more aggressively.
-  if (status.backend === "ollama" && !status.model?.endsWith(":cloud")) {
+  if (status.backend === "ollama" && !isOllamaCloudModel(status.model)) {
     body.keep_alive = "5m";
   }
 

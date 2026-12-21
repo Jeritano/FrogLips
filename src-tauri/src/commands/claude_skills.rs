@@ -61,14 +61,32 @@ fn validate_skill_folder(folder: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Parse a skill folder for the review step; writes nothing.
+#[tauri::command]
+pub async fn claude_skill_preview(
+    folder_path: String,
+) -> Result<claude_skills::SkillPreview, String> {
+    let canonical = validate_skill_folder(&folder_path)?;
+    blocking(move || claude_skills::preview_folder(&canonical)).await
+}
+
+/// Import (or with `overwrite`, re-import) a skill folder. `expected_sha256`
+/// and `expected_name` come from the review step: the import refuses if the
+/// file changed since it was shown, or now names a different skill.
 #[tauri::command]
 pub async fn claude_skill_import(
     folder_path: String,
     overwrite: Option<bool>,
+    expected_sha256: Option<String>,
+    expected_name: Option<String>,
 ) -> Result<claude_skills::ClaudeSkillRow, String> {
     let overwrite = overwrite.unwrap_or(false);
     let canonical = validate_skill_folder(&folder_path)?;
-    blocking(move || claude_skills::import_from_folder(&canonical, overwrite)).await
+    let expect = claude_skills::ImportExpectations {
+        content_sha256: expected_sha256,
+        name: expected_name,
+    };
+    blocking(move || claude_skills::import_from_folder(&canonical, overwrite, &expect)).await
 }
 
 #[tauri::command]

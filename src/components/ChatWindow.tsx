@@ -1,3 +1,5 @@
+import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+import { loadRunSettings } from "../lib/run-settings";
 import {
   lazy,
   memo,
@@ -58,7 +60,7 @@ import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useApprovalQueue } from "../hooks/useApprovalQueue";
 import { useWorkspaceRoot } from "../hooks/useWorkspaceRoot";
 import { useQuickPromptToast } from "../hooks/useQuickPromptToast";
-import { useChatSend } from "../hooks/useChatSend";
+import { useChatSend, type CloudSendRequest } from "../hooks/useChatSend";
 import { useMessageActions } from "../hooks/useMessageActions";
 import type { RouteDecision } from "../lib/chat-router";
 import { RoutesSettings } from "./RoutesSettings";
@@ -214,6 +216,18 @@ const ResumeBanner = memo(function ResumeBanner({
               </li>
             ))}
           </ol>
+          <div className="resume-review-note" data-testid="resume-run-settings">
+            {(() => {
+              const saved = loadRunSettings(ckpt.run_id);
+              if (!saved)
+                return "This run's original settings were not recorded; it resumes with your current tool settings.";
+              const tools =
+                saved.allowlist.length === 0
+                  ? "all tools"
+                  : saved.allowlist.join(", ");
+              return `Resumes with the limits it started under (narrowed further by your current settings): ${tools}${saved.dryRun ? "; dry-run" : ""}${saved.presetName ? `; preset ${saved.presetName}` : ""}${saved.workspace ? `; workspace ${saved.workspace}` : ""}.`;
+            })()}
+          </div>
         </div>
       )}
 
@@ -512,6 +526,26 @@ export function ChatWindow({
     }
   });
 
+  /* ── Confirmation before a send moves to a cloud model ── */
+  const [cloudConfirm, setCloudConfirm] = useState<CloudSendRequest | null>(
+    null,
+  );
+  const cloudResolveRef = useRef<((ok: boolean) => void) | null>(null);
+  const confirmCloudSend = useEvent(
+    (req: CloudSendRequest): Promise<boolean> =>
+      new Promise((resolve) => {
+        // A newer request supersedes an unanswered one (treated as "no").
+        cloudResolveRef.current?.(false);
+        cloudResolveRef.current = resolve;
+        setCloudConfirm(req);
+      }),
+  );
+  const answerCloudConfirm = useCallback((ok: boolean) => {
+    cloudResolveRef.current?.(ok);
+    cloudResolveRef.current = null;
+    setCloudConfirm(null);
+  }, []);
+
   /* ── Confirmation gate for dangerous agent tools ── */
 
   // One window at a time, first asked first shown; each answer goes to the
@@ -693,6 +727,7 @@ export function ChatWindow({
     onMemoriesChanged,
     routingEnabled: autoRoute,
     onRouted: setRoutedNotice,
+    confirmCloudSend,
   });
 
   // Stable onSend for the (now memoized) ChatInput. Was an inline arrow that
@@ -798,8 +833,8 @@ export function ChatWindow({
   // local-only (ollama non-:cloud, mlx) and tell the user precisely why a cloud
   // route can't resume rather than risk it.
   const isLocalBackend =
-    (status?.backend === "ollama" && !status.model?.endsWith(":cloud")) ||
-    status?.backend === "mlx";
+    (status?.backend === "ollama" || status?.backend === "mlx") &&
+    !isCloudModel(status.backend, status.model);
 
   // RESUME: continue the interrupted run after the user reviewed it and clicked
   // Resume. Picks the original user prompt from the visible history (recall
@@ -1181,6 +1216,9 @@ export function ChatWindow({
               title={routedNotice.reason ?? routedNotice.method}
             >
               → {routedNotice.label} · <code>{routedNotice.model}</code>
+              {isCloudModel(routedNotice.backend, routedNotice.model) && (
+                <span className="route-method"> · ☁ cloud</span>
+              )}
               <span className="route-method"> · {routedNotice.method}</span>
             </span>
           )}
@@ -1288,6 +1326,7 @@ export function ChatWindow({
           status={status}
           conversation={conversation}
           onContinued={(newId) => onForked?.(newId)}
+          isWorking={isWorking}
         />
 
         {/* Item 4: backend auto-restart inline progress. The watcher cycles the
@@ -1396,6 +1435,45 @@ export function ChatWindow({
           messages={messages}
           onClose={() => setShowToolHistory(false)}
         />
+      )}
+
+      {cloudConfirm && (
+        <ConfirmDialog
+          ariaLabel="Send to a cloud model"
+          data-testid="cloud-send-confirm"
+          onDismiss={() => answerCloudConfirm(false)}
+          title={
+            cloudConfirm.reason === "route"
+              ? `Send this conversation to ${cloudConfirm.provider}?`
+              : `Local route unavailable: send to ${cloudConfirm.provider} instead?`
+          }
+          actions={
+            <>
+              <button
+                className="agent-confirm-deny"
+                onClick={() => answerCloudConfirm(false)}
+              >
+                {cloudConfirm.reason === "route"
+                  ? "Keep it on this Mac"
+                  : "Don't send"}
+              </button>
+              <button
+                className="agent-confirm-allow"
+                data-testid="cloud-send-confirm-allow"
+                onClick={() => answerCloudConfirm(true)}
+              >
+                Send to {cloudConfirm.model}
+              </button>
+            </>
+          }
+        >
+          <div className="cs-confirm-body">
+            {cloudConfirm.reason === "route"
+              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which runs on ${cloudConfirm.provider}. So far this conversation has stayed on this Mac.`
+              : `This message matched the local route "${cloudConfirm.routeLabel}", but its model isn't loaded. The active model, ${cloudConfirm.model}, runs on ${cloudConfirm.provider}.`}{" "}
+            It would receive: {cloudConfirm.includes.join(", ")}.
+          </div>
+        </ConfirmDialog>
       )}
 
       {/* Edit-and-retry modal */}
@@ -1525,6 +1603,11 @@ export function ChatWindow({
           workspaceRoot={workspaceRoot}
           onDecide={(d) =>
             approvals.current && approvals.settle(approvals.current.id, d)
+          }
+          cloudProvider={
+            isCloudModel(status?.backend, status?.model)
+              ? cloudProviderLabel(status?.backend, status?.model)
+              : null
           }
         />
       )}

@@ -630,7 +630,7 @@ export function WorkflowsPage({ status }: Props) {
       // `model` is unset. Cards with an explicit `*:cloud` model already
       // satisfy the gate — the Ollama daemon routes those without a local
       // server load. Cards with an explicit local model satisfy it too;
-      // `ensureCardModelLoaded` brings up the right server before the run.
+      // `preloadCardModels` brings up the right server before the run.
       const missing = subset.filter((c) => !c.model);
       const fallbackModel = status?.model ?? "";
       if (missing.length > 0 && !fallbackModel) {

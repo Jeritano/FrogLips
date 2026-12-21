@@ -557,6 +557,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   When it returns on its own, `workspace-changed` is broadcast like any other
   change. The Flows view shows the unavailable folder by name, records no
   approval for it, and starts no run until it is back.
+- **Imported Claude Skills reach a run only on opt-in.** Interactive chat
+  offers enabled skills; a flow card does only when its tool list names
+  `load_claude_skill`; remote chat-platform runs and subagents never do. A
+  skill's declared `allowed-tools` narrows the run whether it was loaded,
+  pinned, or is already in the history being resumed.
 - **Replayed workflow skills obey the card's limits.** A saved workflow
   *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
   with the run's permissions, so a step the card could not call directly

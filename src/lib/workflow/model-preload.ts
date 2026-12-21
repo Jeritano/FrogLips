@@ -2,6 +2,7 @@ import type { ServerStatus, WorkflowCard } from "../../types";
 import { logDiag } from "../diagnostics";
 import { api } from "../tauri-api";
 import { assertCardsReviewed } from "./review";
+import { cardModelToStart } from "./card-preload";
 
 /**
  * Bring up the local models a run pins, best-effort: a start failure is logged
@@ -22,17 +23,13 @@ export async function preloadCardModels(
   for (const card of cards) {
     if (opts.signal?.aborted) return;
     const model = card.model;
-    // Cloud (`:cloud`) models are daemon-routed and need no start.
-    if (!model || model.endsWith(":cloud") || seen.has(model)) continue;
+    if (!model || seen.has(model)) continue;
     seen.add(model);
-    const status = opts.getStatus();
-    if (status?.model === model && status.running) continue;
-    const backend =
-      card.backend === "native" ||
-      card.backend === "mlx" ||
-      card.backend === "ollama"
-        ? card.backend
-        : (status?.backend ?? "ollama");
+    // Cloud models are never started (that would make one the chat's active
+    // model), and a running Ollama daemon loads a card's model on demand.
+    const target = cardModelToStart(card, opts.getStatus());
+    if (!target) continue;
+    const backend = target.backend;
     try {
       await api.startServer(model, backend);
       await opts.onLoaded?.(model);
