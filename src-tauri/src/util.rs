@@ -142,6 +142,14 @@ mod tests {
         let archive = crate::maintenance::archive_db_path().unwrap();
         assert!(archive.starts_with(&state));
         assert!(crate::logging::log_path().unwrap().starts_with(&state));
+        let launchers = crate::mcp::launchers_dir().unwrap();
+        assert!(
+            launchers.starts_with(&state),
+            "MCP launcher folder escaped the test dir: {launchers:?}"
+        );
+        assert!(
+            !launchers.starts_with(home.join("Library/Application Support/com.joseph.froglips"))
+        );
         if std::env::var("FROGLIPS_SETTINGS_DIR").map_or(true, |v| v.is_empty()) {
             let cfg = crate::settings::config_dir().unwrap();
             assert!(cfg.starts_with(&state));

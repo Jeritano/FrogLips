@@ -1118,9 +1118,21 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
 /// Where the package launchers a local server starts through (npx, uvx,
 /// bunx, deno) keep the packages they fetch and run: a folder inside the
 /// app's own data folder, which the agent sandbox cannot write, so nothing a
-/// sandboxed command does can change what a server runs.
-fn launchers_dir() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join("Library/Application Support/com.joseph.froglips/launchers"))
+/// sandboxed command does can change what a server runs. Test builds use a
+/// folder inside the per-process test state folder instead, so the test
+/// suite never makes or changes a folder in the real app data folder.
+pub(crate) fn launchers_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        crate::util::app_state_dir()
+            .ok()
+            .map(|d| d.join("launchers"))
+    }
+    #[cfg(not(test))]
+    {
+        dirs::home_dir()
+            .map(|h| h.join("Library/Application Support/com.joseph.froglips/launchers"))
+    }
 }
 
 /// [`launchers_dir`], made if missing, private to this user.
