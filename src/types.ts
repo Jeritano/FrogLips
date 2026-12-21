@@ -560,6 +560,9 @@ export interface EmailChannelConfig {
    *  accepted only when that server's Authentication-Results header shows a
    *  DMARC or aligned DKIM pass for the sender's domain. */
   auth_serv_id?: string;
+  /** Other addresses that deliver into this mailbox (aliases, forwarding
+   *  addresses), comma separated. */
+  also_addressed_as?: string;
 }
 
 /** Live status of the messaging gateway (mirrors Rust GatewayStatus). */

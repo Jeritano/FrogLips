@@ -251,6 +251,10 @@ pub struct EmailChannel {
     /// shows DMARC or aligned DKIM pass for the From domain. Empty = no mail
     /// is accepted.
     pub auth_serv_id: String,
+    /// Other addresses that deliver into this mailbox (aliases, forwarding
+    /// addresses), comma separated. Mail must name the account's own address
+    /// or one of these in To or Cc.
+    pub also_addressed_as: String,
 }
 
 /// DB/storage maintenance policy (WS4). All fields carry conservative

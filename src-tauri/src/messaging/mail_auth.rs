@@ -14,12 +14,15 @@ pub struct RawHeader {
     pub value: String,
 }
 
-/// Most header fields considered in one message.
+/// Most header fields read from one message.
 const MAX_HEADERS: usize = 2000;
 
-/// Split a raw header block into unfolded fields. Stops at the first blank
-/// line; lines without a colon are ignored.
-pub fn split_header_block(raw: &[u8]) -> Vec<RawHeader> {
+/// Split a raw header block into unfolded fields, up to the first blank line.
+/// `None` when the block cannot be read one way only: more than
+/// [`MAX_HEADERS`] fields, a line that is neither a field nor the continuation
+/// of one, or a line of only spaces (which some readers take as the end of the
+/// block). Callers refuse such mail, so every check sees every field.
+pub fn split_header_block(raw: &[u8]) -> Option<Vec<RawHeader>> {
     let text = String::from_utf8_lossy(raw);
     let mut out: Vec<RawHeader> = Vec::new();
     for line in text.split('\n') {
@@ -28,23 +31,25 @@ pub fn split_header_block(raw: &[u8]) -> Vec<RawHeader> {
             break;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some(last) = out.last_mut() {
-                last.value.push(' ');
-                last.value.push_str(line.trim());
+            let last = out.last_mut()?;
+            let more = line.trim();
+            if more.is_empty() {
+                return None;
             }
+            last.value.push(' ');
+            last.value.push_str(more);
             continue;
         }
-        if out.len() >= MAX_HEADERS {
-            break;
+        let (name, value) = line.split_once(':')?;
+        if name.trim().is_empty() || out.len() >= MAX_HEADERS {
+            return None;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            out.push(RawHeader {
-                name: name.trim().to_string(),
-                value: value.trim().to_string(),
-            });
-        }
+        out.push(RawHeader {
+            name: name.trim().to_string(),
+            value: value.trim().to_string(),
+        });
     }
-    out
+    Some(out)
 }
 
 /// Number of fields named `name` (case-insensitive).
@@ -237,8 +242,38 @@ pub struct DkimSignature {
     pub domain: String,
     /// Header fields the signature covers (`h=`), lowercase.
     pub signed: Vec<String>,
-    /// The signature value (`b=`) without folding whitespace.
-    pub value: String,
+    /// The signature (`b=`) as a verifier decodes it (see [`signature_bytes`]).
+    pub signature: Vec<u8>,
+    /// An `l=` tag is present: only the first part of the body is signed.
+    pub partial_body: bool,
+}
+
+/// The bytes of a base64 `b=` value as a lenient verifier reads them:
+/// characters outside the alphabet are skipped, reading stops at `=`, and
+/// unused trailing bits are dropped. Copies that spell one signature
+/// differently therefore give the same bytes.
+pub fn signature_bytes(b64: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in b64.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
 }
 
 /// The DKIM-Signature fields of a header block, in message order.
@@ -250,7 +285,8 @@ pub fn dkim_signatures(headers: &[RawHeader]) -> Vec<DkimSignature> {
             let mut sig = DkimSignature {
                 domain: String::new(),
                 signed: Vec::new(),
-                value: String::new(),
+                signature: Vec::new(),
+                partial_body: false,
             };
             for tag in h.value.split(';') {
                 let Some((k, v)) = tag.split_once('=') else {
@@ -266,7 +302,8 @@ pub fn dkim_signatures(headers: &[RawHeader]) -> Vec<DkimSignature> {
                             .filter(|f| !f.is_empty())
                             .collect()
                     }
-                    "b" => sig.value = v,
+                    "b" => sig.signature = signature_bytes(&v),
+                    "l" => sig.partial_body = true,
                     _ => {}
                 }
             }
@@ -352,7 +389,7 @@ mod tests {
     use super::*;
 
     fn hs(raw: &str) -> Vec<RawHeader> {
-        split_header_block(raw.as_bytes())
+        split_header_block(raw.as_bytes()).expect("readable header block")
     }
 
     fn ids(s: &str) -> Vec<String> {
@@ -545,7 +582,45 @@ mod tests {
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].domain, "example.org");
         assert_eq!(sigs[0].signed, vec!["from", "to", "date", "message-id"]);
-        assert_eq!(sigs[0].value, "abcdef=");
+        assert_eq!(sigs[0].signature, signature_bytes("abcdef=="));
+        assert!(!sigs[0].partial_body);
+        let l = hs("DKIM-Signature: v=1; d=example.org; l=200; h=from; b=QUJD\r\n\r\n");
+        assert!(dkim_signatures(&l)[0].partial_body);
+    }
+
+    #[test]
+    fn one_signature_spelled_differently_decodes_the_same() {
+        assert_eq!(signature_bytes("QUJD"), b"ABC");
+        assert_eq!(signature_bytes("QUJDRA=="), b"ABCD");
+        // Stray characters, text after the padding, and unused low bits in
+        // the last character do not change what a verifier reads.
+        for spelling in ["QU.JD!RA==", "QUJDRA==junk", "QUJDRB==", "QUJDRA"] {
+            assert_eq!(signature_bytes(spelling), b"ABCD", "{spelling}");
+        }
+        assert_ne!(signature_bytes("QUJDRQ=="), b"ABCD");
+    }
+
+    #[test]
+    fn header_blocks_that_read_more_than_one_way_are_refused() {
+        let ok = "From: a@example.org\r\nTo: b@example.org\r\n\r\n";
+        assert_eq!(split_header_block(ok.as_bytes()).map(|h| h.len()), Some(2));
+        // Exactly the cap is still read; one field more is refused, so no
+        // check can be made to miss a field placed after the cap.
+        let at_cap = "X: y\r\n".repeat(MAX_HEADERS);
+        assert_eq!(
+            split_header_block(at_cap.as_bytes()).map(|h| h.len()),
+            Some(MAX_HEADERS)
+        );
+        let over = format!("{at_cap}To: b@example.org\r\n\r\n");
+        assert!(split_header_block(over.as_bytes()).is_none());
+        for bad in [
+            "From: a@example.org\r\nnot a field\r\nTo: b@example.org\r\n\r\n",
+            "From: a@example.org\r\n   \r\nTo: b@example.org\r\n\r\n",
+            " To: b@example.org\r\nFrom: a@example.org\r\n\r\n",
+            ": empty name\r\n\r\n",
+        ] {
+            assert!(split_header_block(bad.as_bytes()).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
