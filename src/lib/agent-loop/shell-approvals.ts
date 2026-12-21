@@ -13,6 +13,9 @@ export interface RoutineCommand {
 
 /** Word separators, as `sh` splits: spaces and tabs only. */
 const BLANK = /^[ \t]$/;
+/** Any other space or line break; a command holding one is not plain. The
+ *  native side (`plain_words` in agent/git.rs) refuses the same set. */
+const OTHER_SPACE = /^[\s\u0085]$/;
 
 /**
  * Split into words, honouring simple quotes. Returns null for anything that is
@@ -27,7 +30,7 @@ export function splitPlainCommand(command: string): string[] | null {
   let quote: "'" | '"' | null = null;
   for (const ch of command) {
     if (ch === "\n" || ch === "\r" || ch === "\0") return null;
-    if (/\s/.test(ch) && !BLANK.test(ch)) return null;
+    if (OTHER_SPACE.test(ch) && !BLANK.test(ch)) return null;
     if (quote) {
       if (ch === quote) quote = null;
       else if (quote === '"' && /[$`\\!]/.test(ch)) return null;
@@ -42,6 +45,9 @@ export function splitPlainCommand(command: string): string[] | null {
       cur = "";
       started = false;
     } else if (/[;&|<>`$\\(){}*?[\]#!]/.test(ch)) {
+      return null;
+    } else if (ch === "~" && !started) {
+      // `sh` expands a leading `~` to a home folder.
       return null;
     } else {
       cur += ch;
@@ -71,29 +77,39 @@ function isDeniedOption(word: string, rule: Rule): boolean {
   });
 }
 
-/** Is this argument safe to pass: inside the project, and not a credential or
- *  settings file? */
-function staysInProject(word: string, workspaceRoot: string | null): boolean {
-  let value = word;
-  if (word.startsWith("-")) {
-    const eq = word.indexOf("=");
-    // `-f/path` hides a path in the option itself.
-    if (eq < 0) return !word.includes("/");
-    value = word.slice(eq + 1);
-  }
+/** Is this path inside the project, and not a credential or settings file? */
+function pathStaysInProject(value: string, workspaceRoot: string | null): boolean {
   if (value.split("/").includes("..") || isSensitivePath(value, workspaceRoot))
     return false;
-  // `rev:path` (git show HEAD:.env) names a file too.
-  const colon = value.indexOf(":");
-  if (colon >= 0) {
-    const named = value.slice(colon + 1);
-    if (named.split("/").includes("..") || isSensitivePath(named, workspaceRoot))
-      return false;
-  }
   if (value.startsWith("~")) return false;
   if (!value.startsWith("/")) return true;
   const root = workspaceRoot?.replace(/\/+$/, "");
   return !!root && (value === root || value.startsWith(`${root}/`));
+}
+
+/** Is this argument safe to pass: inside the project, and not a credential or
+ *  settings file? Every text after a colon is read as a file name too
+ *  (`HEAD:.env`, `-L1,9:.env`, `-L:name:.env`). */
+function staysInProject(word: string, workspaceRoot: string | null): boolean {
+  let value = word;
+  if (word.startsWith("-")) {
+    const eq = word.indexOf("=");
+    const colon = word.indexOf(":");
+    if (eq >= 0) {
+      value = word.slice(eq + 1);
+    } else {
+      // `-f/path` hides a path in the option itself.
+      const head = colon < 0 ? word : word.slice(0, colon);
+      if (head.includes("/")) return false;
+      if (colon < 0) return true;
+      value = word.slice(colon + 1);
+    }
+  }
+  if (!pathStaysInProject(value, workspaceRoot)) return false;
+  for (let i = value.indexOf(":"); i >= 0; i = value.indexOf(":", i + 1)) {
+    if (!pathStaysInProject(value.slice(i + 1), workspaceRoot)) return false;
+  }
+  return true;
 }
 
 /** Is a working folder given with a command inside the project? */
@@ -155,7 +171,8 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
       "-f",
     ],
   },
-  "git status": { deny: GIT_SUBMODULES },
+  // -v and -vv add the staged and unstaged changes in full.
+  "git status": { deny: [...GIT_SUBMODULES, "-v", "--verbose"] },
   "git log": { deny: GIT_OUTPUT },
   "git diff": { deny: GIT_OUTPUT },
   "git show": { deny: GIT_OUTPUT },
@@ -253,8 +270,21 @@ function lookup(words: string[]): { key: string; rule: Rule; rest: string[] } | 
  * (`src-tauri/shell-git-fixture.json`), so no other spelling is routine.
  */
 function headSpelledPlainly(command: string, key: string): boolean {
-  const raw = command.replace(/^[ \t]+/, "").split(/[ \t]+/);
-  return key.split(" ").every((w, i) => raw[i] === w);
+  return key.split(" ").every((w, i) => rawWords(command)[i] === w);
+}
+
+/** `command` split on spaces and tabs, quotes left in place. */
+function rawWords(command: string): string[] {
+  return command.replace(/^[ \t]+/, "").split(/[ \t]+/);
+}
+
+/**
+ * A git argument git may read as a pattern rather than as a name: a glob or
+ * escape (git matches pathspecs itself, quoted or not), or pathspec magic and
+ * index paths (`:(icase)…`, `:!…`, `:.env`).
+ */
+function gitPattern(word: string): boolean {
+  return /[*?[\]\\]/.test(word) || word.startsWith(":");
 }
 
 /**
@@ -295,7 +325,16 @@ export function routineCommand(
   const hit = lookup(words);
   if (!hit) return null;
   const { key, rule, rest } = hit;
-  if (program === "git" && !headSpelledPlainly(command, key)) return null;
+  if (program === "git") {
+    if (!headSpelledPlainly(command, key)) return null;
+    if (rest.some(gitPattern)) return null;
+    // A fixed argument list is checked as typed: the native side matches
+    // `git remote -v` by its spelling, quotes included.
+    if (rule.only) {
+      const raw = rawWords(command).filter((w) => w !== "").slice(words.length - rest.length);
+      if (raw.length !== rest.length || raw.some((w, i) => w !== rest[i])) return null;
+    }
+  }
   if (rule.only && !rest.every((w) => rule.only!.includes(w))) return null;
   if (rest.some((w) => isDeniedOption(w, rule))) return null;
   if (!inProject(rest)) return null;

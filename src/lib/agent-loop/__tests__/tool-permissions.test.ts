@@ -266,6 +266,31 @@ describe("routine commands", () => {
     },
   );
 
+  it.each(shellGitFixture.plain.map((c) => [c.command, c.words] as const))(
+    "fixture: %j splits as %j",
+    (command, words) => expect(splitPlainCommand(command)).toEqual(words),
+  );
+
+  it("git reads that may print a credential file are not routine", () => {
+    for (const c of [
+      "git log -L1,100:.env",
+      "git log -L:main:sub/.npmrc",
+      "git log -L1,5:/etc/passwd",
+      "git log -p -- '*env'",
+      "git show HEAD -- '.en?'",
+      "git log -p -- ':(icase).ENV'",
+      "git status -v",
+      "git status --verbose",
+      "git remote \"-v\"",
+    ]) {
+      expect(routineCommand(c, WS)).toBeNull();
+    }
+    // Line history of an ordinary file, and plain logs, stay routine.
+    expect(routineCommand("git log -L1,5:src/a.rs", WS)?.key).toBe("git log");
+    expect(routineCommand("git log -p -n 3 -- src", WS)?.key).toBe("git log");
+    expect(routineCommand("git remote -v", WS)?.key).toBe("git remote");
+  });
+
   it("quoted and prefixed git spellings are not routine and not remembered", () => {
     for (const c of ["git 'log' -p", '"git" status', "git stat\"\"us", "git \"show\" HEAD"]) {
       expect(routineCommand(c, WS)).toBeNull();

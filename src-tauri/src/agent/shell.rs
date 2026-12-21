@@ -347,6 +347,14 @@ pub async fn run_shell(
         } else {
             None
         };
+        let here = cwd_path
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let cmd_str = match &git_overrides {
+            Some(o) => super::git::guard_reading_output(cmd_str, &here, o).await?,
+            None => without_credential_files(cmd_str),
+        };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let mut cmd = base_command(&["/bin/sh", "-c", &cmd_str]);
         cmd.stdout(Stdio::piped())
@@ -417,6 +425,56 @@ pub async fn run_shell(
         }),
         Err(e) => Err(err_string(ToolError::io(e.to_string()))),
     }
+}
+
+/// A plain `rg`, recursive `grep` or `diff` command line with options that
+/// skip credential files by name while it walks folders, as the read tools
+/// do; a file named on the line itself is still read. Other lines are
+/// returned as they are.
+fn without_credential_files(line: String) -> String {
+    let Some(words) = super::git::plain_words(&line) else {
+        return line;
+    };
+    let options = || {
+        words[1..]
+            .iter()
+            .map(|w| w.text.as_str())
+            .take_while(|w| *w != "--")
+            .filter(|w| w.starts_with('-'))
+    };
+    let recursive = || {
+        options().any(|o| match o.strip_prefix("--") {
+            Some(long) => {
+                long.starts_with("rec")
+                    || long.starts_with("dereference-r")
+                    || long.starts_with("dir")
+            }
+            None => o.contains(['r', 'R', 'd']),
+        })
+    };
+    let m = crate::security_manifest::manifest();
+    let flags: Vec<String> = match words[0].text.as_str() {
+        // ripgrep matches `--iglob` without regard to case.
+        "rg" => m
+            .credential_name_globs(false)
+            .iter()
+            .map(|g| format!("--iglob=!{g}"))
+            .collect(),
+        "grep" if recursive() => m
+            .credential_name_globs(true)
+            .iter()
+            .map(|g| format!("--exclude={g}"))
+            .collect(),
+        "diff" => m
+            .credential_name_globs(true)
+            .iter()
+            .map(|g| format!("--exclude={g}"))
+            .collect(),
+        _ => return line,
+    };
+    let quoted: Vec<String> = flags.iter().map(|f| super::git::sh_quote(f)).collect();
+    let head = words[0].end;
+    format!("{} {}{}", &line[..head], quoted.join(" "), &line[head..])
 }
 
 /// Read an async reader into a buffer with a hard byte cap so a process
@@ -1498,6 +1556,51 @@ pub fn classify_shell_risk(command: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searches_through_folders_skip_credential_files() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        for (name, text) in [
+            ("a/.env", "API_KEY=sk-dummy-1\n"),
+            ("a/sub/.ENV.local", "API_KEY=sk-dummy-2\n"),
+            ("a/credentials.json", concat!("API_KEY=", "sk-dummy-3\n")),
+            ("a/notes.md", "API_KEY is read from the environment\n"),
+            ("b/.env", "API_KEY=sk-dummy-4\n"),
+            ("b/notes.md", "other\n"),
+        ] {
+            std::fs::create_dir_all(d.join(name).parent().unwrap()).unwrap();
+            std::fs::write(d.join(name), text).unwrap();
+        }
+        let run = |c: &str| {
+            let line = without_credential_files(c.to_string());
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &line])
+                .current_dir(d)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let mut searches = vec!["grep -rn API_KEY a", "grep -Rn API_KEY .", "diff -r a b"];
+        if find_program("rg").is_some() {
+            searches.extend(["rg -n API_KEY", "rg -n --hidden -uu API_KEY a"]);
+        }
+        for c in searches {
+            let out = run(c);
+            assert!(!out.contains("sk-dummy"), "{c}: {out}");
+            if c.contains("API_KEY") {
+                assert!(out.contains("read from the environment"), "{c}: {out}");
+            }
+        }
+        // A file named on the line is read as before.
+        assert!(run("grep -n API_KEY a/.env").contains("sk-dummy-1"));
+        assert_eq!(without_credential_files("cat a/.env".into()), "cat a/.env");
+        assert_eq!(
+            without_credential_files("grep -n x f".into()),
+            "grep -n x f"
+        );
+        assert!(without_credential_files("rg x | head".into()) == "rg x | head");
+    }
 
     #[test]
     fn fence_output_wraps_injection_but_passes_benign() {

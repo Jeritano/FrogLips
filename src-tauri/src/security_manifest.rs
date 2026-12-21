@@ -603,6 +603,31 @@ impl SecurityManifest {
             || cb.exact.contains(&folded)
     }
 
+    /// The credential name rules as file-name globs (`.env*`, `*.p12`,
+    /// `credentials`), for programs that skip files by name. Glob characters
+    /// in a rule are escaped. With `any_case`, each ASCII letter becomes a
+    /// `[xX]` class for programs that match case-sensitively.
+    pub fn credential_name_globs(&self, any_case: bool) -> Vec<String> {
+        let lit = |s: &str| -> String {
+            s.chars()
+                .flat_map(|c| match c {
+                    '*' | '?' | '[' | ']' | '\\' => vec!['\\', c],
+                    c if any_case && c.is_ascii_alphabetic() => {
+                        vec!['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']
+                    }
+                    c => vec![c],
+                })
+                .collect()
+        };
+        let cb = &self.credential_basenames;
+        cb.prefixes
+            .iter()
+            .map(|p| format!("{}*", lit(p)))
+            .chain(cb.suffixes.iter().map(|s| format!("*{}", lit(s))))
+            .chain(cb.exact.iter().map(|e| lit(e)))
+            .collect()
+    }
+
     /// `$HOME`-relative subpaths the Seatbelt cage denies for shell children.
     pub fn home_sandbox_deny(&self) -> impl Iterator<Item = &str> {
         self.protected_paths

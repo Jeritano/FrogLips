@@ -1054,6 +1054,375 @@ pub(super) fn apply_overrides(cmd: &mut Command, overrides: &[(String, String)])
     }
 }
 
+/// One word of a plain command and the byte offset where it ends.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Word {
+    pub text: String,
+    pub end: usize,
+}
+
+/// The words of `command` when it is one plain command, split as `sh` splits
+/// it: spaces and tabs separate, simple quotes group. None for operators,
+/// redirects, substitutions, variables, escapes, globs, braces, comments, a
+/// leading `~`, unbalanced quotes or any other space. The approval layer
+/// splits the same way (`splitPlainCommand`, `shell-git-fixture.json`).
+pub(super) fn plain_words(command: &str) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for (i, ch) in command.char_indices() {
+        let blank = ch == ' ' || ch == '\t';
+        if matches!(ch, '\n' | '\r' | '\0') || (!blank && (ch.is_whitespace() || ch == '\u{feff}'))
+        {
+            return None;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if q == '"' && matches!(ch, '$' | '`' | '\\' | '!') {
+                return None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if blank {
+            if started {
+                words.push(Word {
+                    text: std::mem::take(&mut cur),
+                    end: i,
+                });
+            }
+            started = false;
+        } else if ";&|<>`$\\(){}*?[]#!".contains(ch) || (ch == '~' && !started) {
+            return None;
+        } else {
+            cur.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(Word {
+            text: cur,
+            end: command.len(),
+        });
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+/// `word` quoted for `sh`.
+pub(super) fn sh_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// `git log` options that print no file content. With any other option the
+/// log may show changes, so it gets the same exclusions as a diff.
+fn log_option_prints_names_only(opt: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--oneline",
+        "--graph",
+        "--all",
+        "--reverse",
+        "--no-merges",
+        "--merges",
+        "--first-parent",
+        "--abbrev-commit",
+        "--no-abbrev-commit",
+        "--no-color",
+        "--color",
+        "--decorate",
+        "--no-decorate",
+        "--topo-order",
+        "--date-order",
+        "--author-date-order",
+        "--stat",
+        "--shortstat",
+        "--numstat",
+        "--name-only",
+        "--name-status",
+        "--summary",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--no-walk",
+        "--left-right",
+        "--boundary",
+        "--relative-date",
+        "--parents",
+        "--children",
+        "--source",
+        "--no-renames",
+        "-s",
+        "--no-patch",
+        "--compact-summary",
+        "-i",
+        "-E",
+        "-F",
+        "--all-match",
+        "--invert-grep",
+        "--regexp-ignore-case",
+        "--extended-regexp",
+        "--fixed-strings",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+        "--ignore-submodules=all",
+        "-n",
+    ];
+    const WITH_VALUE: &[&str] = &[
+        "--format=",
+        "--pretty=",
+        "--date=",
+        "--since=",
+        "--until=",
+        "--after=",
+        "--before=",
+        "--author=",
+        "--committer=",
+        "--grep=",
+        "--max-count=",
+        "--skip=",
+        "--decorate=",
+        "--color=",
+        "--stat=",
+        "--abbrev=",
+        "--branches=",
+        "--tags=",
+        "--remotes=",
+        "--glob=",
+        "--exclude=",
+        "--min-parents=",
+        "--max-parents=",
+        "--encoding=",
+    ];
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    EXACT.contains(&opt)
+        || WITH_VALUE.iter().any(|w| opt.starts_with(w))
+        || opt.strip_prefix("-n").is_some_and(digits)
+        || opt.strip_prefix('-').is_some_and(digits)
+}
+
+/// Pathspecs that leave out every file the read tools refuse: credential
+/// files by name anywhere, and protected folders inside the work tree.
+fn refused_file_specs(work_tree: Option<&Path>) -> Vec<String> {
+    let m = crate::security_manifest::manifest();
+    let mut specs: Vec<String> = m
+        .credential_name_globs(false)
+        .into_iter()
+        .map(|g| format!(":(top,exclude,glob,icase)**/{g}"))
+        .collect();
+    if let Some(top) = work_tree {
+        let rows = crate::security_manifest::protected_rows();
+        for row in &rows.read {
+            if let Ok(rel) = row.strip_prefix(top) {
+                if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
+                    specs.push(format!(":(top,exclude,literal){rel}"));
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn refuses_reading(what: &str) -> String {
+    refused(format!(
+        "{what}, which the file tools may not read, so this git command was not run. The user \
+         can run it in their own terminal."
+    ))
+}
+
+/// The type of the object `name` names (`blob`, `tree`, `commit`), tags
+/// peeled; None when it names none.
+async fn object_type(cwd: &Path, name: &str, overrides: &[(String, String)]) -> Option<String> {
+    let mut name = name.to_string();
+    for _ in 0..2 {
+        let out = run_git(
+            cwd,
+            &["cat-file", "-t", &name],
+            overrides,
+            Access::Read,
+            4096,
+        )
+        .await
+        .ok()?;
+        if out.code != 0 {
+            return None;
+        }
+        let kind = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if kind != "tag" {
+            return Some(kind);
+        }
+        name = format!("{name}^{{}}");
+    }
+    None
+}
+
+/// The objects a revision argument names: both ends of a range, without the
+/// `^`, `^!`, `^@` and `^-` markers.
+fn revision_ends(word: &str) -> Vec<&str> {
+    let word = word.strip_prefix('^').unwrap_or(word);
+    let mut base = word;
+    for marker in ["^!", "^@"] {
+        if base.ends_with(marker) {
+            base = &base[..base.len() - 2];
+        }
+    }
+    if let Some(i) = base.rfind("^-") {
+        if base[i + 2..].bytes().all(|b| b.is_ascii_digit()) {
+            base = &base[..i];
+        }
+    }
+    if base.contains(':') {
+        return vec![base];
+    }
+    let parts: Vec<&str> = if base.contains("...") {
+        base.split("...").collect()
+    } else {
+        base.split("..").collect()
+    };
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// For a plain reading `git diff/show/log/blame` command line (`line`, with
+/// the flags of [`without_external_programs`] in place), the line to run so
+/// that it prints no file the read tools refuse: such files are left out of
+/// every diff by pathspec, and a command that would print one anyway (a file
+/// object by id, `HEAD:.env`, `blame .env`, `-L…:.env`, two such files
+/// compared outside a repository) is refused. Other lines are returned as
+/// they are.
+pub(super) async fn guard_reading_output(
+    line: String,
+    cwd: &Path,
+    overrides: &[(String, String)],
+) -> Result<String, String> {
+    let Some(words) = plain_words(&line) else {
+        return Ok(line);
+    };
+    let sub = match words.get(1).map(|w| w.text.as_str()) {
+        Some(s @ ("diff" | "show" | "log" | "blame")) if words[0].text == "git" => s,
+        _ => return Ok(line),
+    };
+    let args: Vec<&str> = words[2..].iter().map(|w| w.text.as_str()).collect();
+    let dashdash = args.iter().position(|w| *w == "--");
+    let before = &args[..dashdash.unwrap_or(args.len())];
+    let options: Vec<&str> = before
+        .iter()
+        .copied()
+        .filter(|w| w.starts_with('-'))
+        .collect();
+    let positional: Vec<&str> = before
+        .iter()
+        .copied()
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+
+    let top = run_git(
+        cwd,
+        &["rev-parse", "--show-toplevel"],
+        overrides,
+        Access::Read,
+        8192,
+    )
+    .await?;
+    let work_tree = (top.code == 0)
+        .then(|| String::from_utf8_lossy(&top.stdout).trim().to_string())
+        .filter(|t| t.starts_with('/'))
+        .and_then(|t| std::fs::canonicalize(t).ok());
+    // Inside a git folder there is a repository but no work tree.
+    let in_repo = work_tree.is_some()
+        || run_git(
+            cwd,
+            &["rev-parse", "--git-dir"],
+            overrides,
+            Access::Read,
+            8192,
+        )
+        .await?
+        .code
+            == 0;
+
+    // Words that may name a file in the folder the command runs in.
+    let named_files = || {
+        args.iter()
+            .filter(|w| **w != "--")
+            .map(|w| match w.split_once('=') {
+                Some((o, v)) if o.starts_with('-') => v,
+                _ => w,
+            })
+            .filter(|w| !w.is_empty() && !w.starts_with('-'))
+            .any(|w| super::fs::is_protected_read_path(&cwd.join(w)))
+    };
+    let line_log = options.iter().position(|o| o.starts_with("-L"));
+    let no_index = sub == "diff" && (options.contains(&"--no-index") || !in_repo);
+    let follows = sub == "log" && options.contains(&"--follow");
+    if sub == "blame" || no_index || follows {
+        if named_files() {
+            return Err(refuses_reading("it names a file"));
+        }
+        return Ok(line);
+    }
+    if let Some(i) = line_log {
+        let opt = options[i];
+        let value = if opt.len() > 2 {
+            Some(&opt[2..])
+        } else {
+            before
+                .iter()
+                .position(|w| *w == opt)
+                .and_then(|j| before.get(j + 1).copied())
+        };
+        let file = value.and_then(|v| v.rsplit(':').next()).unwrap_or("");
+        if file.is_empty() || super::fs::is_protected_read_path(&cwd.join(file)) {
+            return Err(refuses_reading("it follows the lines of a file"));
+        }
+        return Ok(line);
+    }
+
+    // A file object prints its content with no name to leave out.
+    for word in &positional {
+        for end in revision_ends(word) {
+            if object_type(cwd, end, overrides).await.as_deref() != Some("blob") {
+                continue;
+            }
+            let Some((_, path)) = end.split_once(':') else {
+                return Err(refuses_reading(
+                    "it shows a file object by its id, which may be a file",
+                ));
+            };
+            // `:0:path` names a staged copy.
+            let path = match path.split_once(':') {
+                Some((stage, p)) if stage.len() == 1 => p,
+                _ => path,
+            };
+            let base = if path.starts_with("./") || path.starts_with("../") {
+                Some(cwd.to_path_buf())
+            } else {
+                work_tree.clone()
+            };
+            let protected = base.is_none_or(|b| super::fs::is_protected_read_path(&b.join(path)));
+            if protected {
+                return Err(refuses_reading("it shows a file"));
+            }
+        }
+    }
+
+    if sub == "log" && options.iter().all(|o| log_option_prints_names_only(o)) {
+        return Ok(line);
+    }
+    let specs: Vec<String> = refused_file_specs(work_tree.as_deref())
+        .iter()
+        .map(|s| sh_quote(s))
+        .collect();
+    Ok(format!("{} {}", line.trim_end(), specs.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     //! Every case uses real repositories. A setting that could start a program
@@ -1924,6 +2293,97 @@ mod tests {
         assert_eq!(c.names("filter").into_iter().collect::<Vec<_>>(), ["a.b"]);
         assert!(c.names("hook").is_empty());
     }
+
+    /// Run `command` the way run_shell runs a reading git command.
+    async fn guarded(dir: &Path, command: &str) -> Result<String, String> {
+        let overrides = read_only_overrides(Some(dir)).await?;
+        let line =
+            guard_reading_output(without_external_programs(command), dir, &overrides).await?;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &line]).current_dir(dir);
+        apply_overrides(&mut cmd, &overrides);
+        let out = cmd.output().await.unwrap();
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    #[test]
+    fn reading_git_in_the_shell_prints_no_file_the_read_tools_refuse() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        write(dir.join(".env"), "API_KEY=sk-dummy-123\n");
+        write(dir.join("sub/.npmrc"), "//r/:_authToken=npm_dummyTOKEN\n");
+        write(dir.join("notes.md"), "plain notes\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "add files"]);
+        let added = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        write(dir.join(".env"), "API_KEY=sk-dummy-456\n");
+        git(&dir, &["commit", "-q", "-am", "env only"]);
+        write(dir.join(".env"), "API_KEY=sk-dummy-789\n");
+        write(dir.join("f.txt"), "seven\n");
+        let blob = git(&dir, &["rev-parse", &format!("{added}:.env")])
+            .trim()
+            .to_string();
+        git(&dir, &["tag", "file-tag", &blob]);
+        let run = |c: &str| lab.with_tools(guarded(&dir, c));
+        for c in [
+            "git log -p",
+            "git log -p -n 3",
+            "git log --all -p --cc",
+            "git log -p -- '*env'",
+            "git log -p -- ':(icase).ENV'",
+            "git log -U1",
+            "git show",
+            &format!("git show {added}"),
+            &format!("git show {added} -- .env sub"),
+            "git show HEAD -- '.en?'",
+            "git diff",
+            "git diff HEAD~2",
+            &format!("git diff {added}~1 {added}"),
+            "git diff --stat -p HEAD~2",
+        ] {
+            let out = run(c).unwrap();
+            assert!(!out.contains("sk-dummy"), "{c}: {out}");
+            assert!(!out.contains("npm_dummy"), "{c}: {out}");
+        }
+        for c in [
+            "git log -L1,1:.env".to_string(),
+            "git log -L 1,1:sub/.npmrc".to_string(),
+            format!("git show {blob}"),
+            "git show file-tag".to_string(),
+            format!("git show {added}:.env"),
+            "git show :.env".to_string(),
+            format!("git diff {blob} HEAD:notes.md"),
+            "git blame .env".to_string(),
+            "git blame --contents=.env f.txt".to_string(),
+            "git diff --no-index notes.md .env".to_string(),
+        ] {
+            let r = run(&c);
+            assert!(r.is_err(), "{c}: {r:?}");
+        }
+        // Everything else reads as before.
+        let show = run(&format!("git show {added}")).unwrap();
+        assert!(
+            show.contains("+plain notes") && show.contains("add files"),
+            "{show}"
+        );
+        assert!(run("git diff").unwrap().contains("+seven"));
+        let log = run("git log --oneline").unwrap();
+        assert!(
+            log.contains("env only") && log.contains("first commit"),
+            "{log}"
+        );
+        assert!(run("git log -p -n 5").unwrap().contains("+two"));
+        assert!(run(&format!("git show {added}:notes.md"))
+            .unwrap()
+            .contains("plain notes"));
+        assert!(run("git blame notes.md").unwrap().contains("plain notes"));
+        assert!(run("git log -L1,1:f.txt").unwrap().contains("+two"));
+        assert!(run("git show HEAD:sub").unwrap().contains(".npmrc"));
+    }
 }
 
 /// The protections for reading git commands typed into `run_shell`.
@@ -1973,6 +2433,21 @@ mod shell_git_tests {
                 "routine but not hardened: {command:?}"
             );
         }
+    }
+
+    /// The word split both approval layers share.
+    #[test]
+    fn plain_commands_split_like_the_approval_layer() {
+        let raw = include_str!("../../shell-git-fixture.json");
+        let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for c in fixture["plain"].as_array().unwrap() {
+            let command = c["command"].as_str().unwrap();
+            let want: Option<Vec<String>> = serde_json::from_value(c["words"].clone()).unwrap();
+            let got = plain_words(command).map(|w| w.into_iter().map(|w| w.text).collect());
+            assert_eq!(got, want, "{command:?}");
+        }
+        let w = plain_words("rg  -n x").unwrap();
+        assert_eq!((w[0].end, w[1].end), (2, 6));
     }
 
     #[test]
