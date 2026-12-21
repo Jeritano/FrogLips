@@ -678,6 +678,7 @@ const MATH_TOKEN_RE = /\uE000(\d+)\uE001/g;
 // compile time (zero runtime bytes), so the lazy-load win is intact while we
 // keep KaTeX's exact types.
 type KatexModule = typeof import("katex").default;
+type KatexOptions = import("katex").KatexOptions;
 let katexMod: KatexModule | null = null;
 let katexLoadStarted = false;
 
@@ -742,6 +743,96 @@ function maxBraceDepth(s: string): number {
   }
   return max;
 }
+/** Largest one TeX length may be, in ems. KaTeX caps positive lengths at it;
+ *  a formula with a negative length past it is not typeset. */
+const MAX_TEX_SIZE_EM = 20;
+/** Most a formula's negative lengths (backward moves, lowered boxes) may add up to. */
+const MAX_TEX_NEGATIVE_TOTAL_EM = 20;
+/** Largest row spacing factor (`\arraystretch`) a formula may set. */
+const MAX_TEX_ARRAYSTRETCH = 4;
+/** Most parse-tree objects looked at per formula. */
+const MAX_TEX_TREE_NODES = 50_000;
+/** TeX points per absolute unit, as KaTeX converts them (10pt = 1em). */
+const TEX_PT_PER_UNIT: Readonly<Record<string, number>> = {
+  pt: 1,
+  mm: 7227 / 2540,
+  cm: 7227 / 254,
+  in: 72.27,
+  bp: 803 / 800,
+  pc: 12,
+  dd: 1238 / 1157,
+  cc: 14856 / 1157,
+  nd: 685 / 642,
+  nc: 1370 / 107,
+  sp: 1 / 65536,
+  px: 803 / 800,
+};
+
+/** A TeX length in ems at normal size, or null for a unit KaTeX does not know. */
+function texLengthEm(n: number, unit: string): number | null {
+  if (unit === "em") return n;
+  if (unit === "ex") return n * 0.431;
+  if (unit === "mu") return n / 18;
+  const pt = TEX_PT_PER_UNIT[unit];
+  return pt === undefined ? null : (n * pt) / 10;
+}
+
+/**
+ * True when no length in a parsed formula (macros already expanded) is below
+ * -MAX_TEX_SIZE_EM, its negative lengths together stay within
+ * MAX_TEX_NEGATIVE_TOTAL_EM, and no array stretches rows past the limit.
+ */
+function texTreeWithinBounds(tree: unknown): boolean {
+  let negative = 0;
+  let visited = 0;
+  const seen = new Set<object>();
+  const stack: unknown[] = [tree];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === null || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (++visited > MAX_TEX_TREE_NODES) return false;
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.number === "number" && typeof rec.unit === "string") {
+      const em = texLengthEm(rec.number, rec.unit);
+      if (em === null || !Number.isFinite(em) || em < -MAX_TEX_SIZE_EM) return false;
+      if (em < 0) {
+        negative -= em;
+        if (negative > MAX_TEX_NEGATIVE_TOTAL_EM) return false;
+      }
+    }
+    const stretch = rec.arraystretch;
+    if (typeof stretch === "number" && !(stretch <= MAX_TEX_ARRAYSTRETCH)) return false;
+    for (const [key, value] of Object.entries(rec)) {
+      // `loc` points back at the lexer and the source text, not at the formula.
+      if (key !== "loc" && value !== null && typeof value === "object") stack.push(value);
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether `tex` may be typeset: it parses to a tree within the length bounds,
+ * or it is malformed (KaTeX then shows it as error text, which draws no
+ * lengths). Fails closed when the parse step is unavailable or crashes.
+ */
+function texWithinBounds(
+  k: KatexModule,
+  tex: string,
+  settings: KatexOptions,
+): boolean {
+  const parse = (k as unknown as { __parse?: (t: string, o: object) => unknown })
+    .__parse;
+  if (typeof parse !== "function") return false;
+  let tree: unknown;
+  try {
+    tree = parse(tex, { ...settings, strict: "ignore" });
+  } catch (e) {
+    return e instanceof k.ParseError;
+  }
+  return texTreeWithinBounds(tree);
+}
+
 const katexCache = new Map<string, string>();
 function renderTex(tex: string, display: boolean): string {
   const key = (display ? "D:" : "I:") + tex;
@@ -757,18 +848,22 @@ function renderTex(tex: string, display: boolean): string {
   // Access `.renderToString` at call time (not a captured reference) so a test
   // spy on `katex.renderToString` still intercepts our calls.
   let html: string;
+  // Bound sizes and macro expansion so one formula cannot draw huge boxes or
+  // expand without limit. KaTeX caps only positive sizes, so negative ones are
+  // checked on the parsed formula first.
+  const settings: KatexOptions = {
+    displayMode: display,
+    throwOnError: false,
+    maxSize: MAX_TEX_SIZE_EM,
+    maxExpand: 500,
+  };
   if (tex.length > MAX_TEX_CHARS || maxBraceDepth(tex) > MAX_TEX_BRACE_DEPTH) {
+    html = texPlaceholder(tex, display);
+  } else if (!texWithinBounds(katexMod, tex, settings)) {
     html = texPlaceholder(tex, display);
   } else {
     try {
-      html = katexMod.renderToString(tex, {
-        displayMode: display,
-        throwOnError: false,
-        // Bound sizes and macro expansion so one formula cannot draw huge
-        // boxes or expand without limit.
-        maxSize: 20,
-        maxExpand: 500,
-      });
+      html = katexMod.renderToString(tex, settings);
     } catch {
       // Non-parse failures (e.g. stack exhaustion) fall back to raw TeX.
       html = texPlaceholder(tex, display);
