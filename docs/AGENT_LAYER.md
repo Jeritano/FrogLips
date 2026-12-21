@@ -76,9 +76,10 @@ LOOP (max 20 iterations):
               stopped run withdraws its own (resolves "aborted")
               the window lists every argument in full (approval-view.ts),
               names hidden/bidi/control characters, says which run asked,
-              and keeps Allow inactive briefly and until every scrolling
-              part has been scrolled to its end (inner boxes grow, so the
-              body is the one scroller)
+              and keeps Allow inactive briefly and until the person has
+              scrolled every scrolling part to its end (inner boxes grow, so
+              the body is the one scroller; it opens at the top with Deny
+              focused, and a scroll without person input does not count)
               modal returns { approve, reason, remember, trustRun, allowHost }
               remember + routine command → remember that command form
     IF approved:

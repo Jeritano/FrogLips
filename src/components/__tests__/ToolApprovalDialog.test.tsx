@@ -253,7 +253,17 @@ function addStyle(css: string): HTMLStyleElement {
   return st;
 }
 
+/** A scroll the person makes: a wheel turn over the box, then the scroll. */
 function scrollTo(el: HTMLElement, top: number) {
+  act(() => {
+    el.dispatchEvent(new Event("wheel", { bubbles: true }));
+    el.scrollTop = top;
+    el.dispatchEvent(new Event("scroll"));
+  });
+}
+
+/** A scroll the page makes by itself, with no input from the person. */
+function scrollByPage(el: HTMLElement, top: number) {
   act(() => {
     el.scrollTop = top;
     el.dispatchEvent(new Event("scroll"));
@@ -372,6 +382,68 @@ describe("ToolApprovalDialog scrolling", () => {
     scrollTo(q(".agent-confirm-body")!, 500);
     expect(allow().disabled).toBe(false);
     vi.unstubAllGlobals();
+  });
+
+  it("does not count a scroll the page made by itself", () => {
+    styles.push(addStyle(".agent-confirm-body { overflow-y: auto; }"));
+    fakeLayout((el) =>
+      el.classList.contains("agent-confirm-body")
+        ? { scrollHeight: 1300, clientHeight: 600 }
+        : undefined,
+    );
+    const { queue } = mount();
+    act(() =>
+      void queue().request("write_file", { path: "/w/ci.sh", content: LONG_SCRIPT }, "normal"),
+    );
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS * 3));
+    const body = q(".agent-confirm-body")!;
+    // Focus moving to a choice at the end scrolls the body there by itself.
+    scrollByPage(body, 700);
+    expect(allow().disabled).toBe(true);
+    expect(q('[data-testid="agent-confirm-hold"]')!.textContent).toMatch(/Scroll to the end/);
+    // The person scrolling the same box does count.
+    scrollTo(body, 700);
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("counts keyboard scrolling inside the body", () => {
+    styles.push(addStyle(".agent-confirm-body { overflow-y: auto; }"));
+    fakeLayout((el) =>
+      el.classList.contains("agent-confirm-body")
+        ? { scrollHeight: 900, clientHeight: 400 }
+        : undefined,
+    );
+    const { queue } = mount();
+    act(() => void queue().request("run_shell", { command: LONG_SCRIPT }, "privileged"));
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    const body = q(".agent-confirm-body")!;
+    expect(body.getAttribute("role")).toBe("region");
+    expect(body.tabIndex).toBe(0);
+    act(() => {
+      body.focus();
+      body.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    scrollByPage(body, 500);
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("opens with focus on Deny, without scrolling the request", () => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    const { queue } = mount();
+    act(() =>
+      void queue().request("write_file", { path: "/w/ci.sh", content: LONG_SCRIPT }, "normal"),
+    );
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    const deny = q('[data-testid="agent-confirm-deny"]')!;
+    expect(document.activeElement).toBe(deny);
+    // No choice in the body was focused on open, and Deny was focused without
+    // moving the body.
+    const focused = focus.mock.contexts as HTMLElement[];
+    expect(focused.filter((el) => q(".agent-confirm-body")!.contains(el))).toEqual([]);
+    const call = focus.mock.calls[focused.indexOf(deny)];
+    expect(call?.[0]).toEqual({ preventScroll: true });
+    expect(q(".agent-confirm-body")!.scrollTop).toBe(0);
+    focus.mockRestore();
   });
 
   it("enables Allow after the short delay when everything fits", () => {

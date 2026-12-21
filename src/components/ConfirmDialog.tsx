@@ -21,6 +21,9 @@ interface Props {
   autoFocus?: boolean;
   /** The scrolling area between the title and the actions. */
   bodyRef?: RefObject<HTMLDivElement | null>;
+  /** When set, the body is a labelled region that takes keyboard focus, so
+   *  it can be scrolled from the keyboard. */
+  bodyLabel?: string;
 }
 
 /**
@@ -39,6 +42,7 @@ export function ConfirmDialog({
   boxClassName,
   autoFocus,
   bodyRef,
+  bodyLabel,
   ...rest
 }: Props) {
   // Audit H9 (2026-05-27): the four ConfirmDialog instances in ChatWindow
@@ -72,7 +76,13 @@ export function ConfirmDialog({
       >
         {/* Title and actions stay in view; only the body scrolls. */}
         <div className="agent-confirm-title">{title}</div>
-        <div className="agent-confirm-body" ref={bodyRef}>
+        <div
+          className="agent-confirm-body"
+          ref={bodyRef}
+          {...(bodyLabel
+            ? { role: "region", "aria-label": bodyLabel, tabIndex: 0 }
+            : {})}
+        >
           {children}
         </div>
         <div className="agent-confirm-actions">{actions}</div>

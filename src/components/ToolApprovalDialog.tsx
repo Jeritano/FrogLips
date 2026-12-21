@@ -64,22 +64,29 @@ export function endInView({ el, down, across }: ScrollBox): boolean {
   );
 }
 
+/** Input that shows the person moved the content themselves: a wheel or
+ *  trackpad, touch, a key, or a press on a scroll bar. */
+const PERSON_INPUT = ["wheel", "touchstart", "touchmove", "keydown", "pointerdown"] as const;
+
 /**
  * True while some scrolling box in `bodyRef` (the body or any box inside it:
- * diff, address, arguments) has not yet been shown to its end. Measured when
- * the window opens, whenever its size or content size changes, and on every
- * scroll inside it.
+ * diff, address, arguments) has not yet been shown to its end by the person.
+ * A box counts as shown only once the person has scrolled or used the keyboard
+ * inside the body, so a scroll the page makes by itself never counts. Measured
+ * when the window opens, whenever its size or content size changes, and on
+ * every scroll inside it.
  */
 function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
   const [unread, setUnread] = useState(false);
   const boxes = useRef<ScrollBox[]>([]);
   const seen = useRef(new WeakSet<HTMLElement>());
+  const personMoved = useRef(false);
 
   const recheck = useCallback(() => {
     let left = 0;
     for (const box of boxes.current) {
       if (seen.current.has(box.el)) continue;
-      if (endInView(box)) seen.current.add(box.el);
+      if (personMoved.current && endInView(box)) seen.current.add(box.el);
       else left += 1;
     }
     setUnread(left > 0);
@@ -92,8 +99,19 @@ function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
       boxes.current = scrollBoxes(root);
       recheck();
     };
+    // Scrolling input over a box already at its end moves nothing and fires
+    // no scroll, so look again once the input has taken effect.
+    let frame = 0;
+    const onPerson = (e: Event) => {
+      personMoved.current = true;
+      if (e.type === "pointerdown") return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(recheck);
+    };
     measure();
-    root.addEventListener("scroll", recheck, { capture: true, passive: true });
+    const opts = { capture: true, passive: true } as const;
+    root.addEventListener("scroll", recheck, opts);
+    for (const t of PERSON_INPUT) root.addEventListener(t, onPerson, opts);
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(measure);
@@ -102,6 +120,8 @@ function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
     }
     return () => {
       root.removeEventListener("scroll", recheck, { capture: true });
+      for (const t of PERSON_INPUT) root.removeEventListener(t, onPerson, { capture: true });
+      cancelAnimationFrame(frame);
       observer?.disconnect();
     };
   }, [bodyRef, recheck]);
@@ -164,8 +184,8 @@ interface Props {
 /**
  * The approval window for one tool call. It shows every argument the call
  * runs with, in full, with hidden characters named, and who asked. Allow
- * becomes active after a short delay, and only once every scrolling part of
- * the window has been scrolled to its end. Mount it with `key={request.id}`
+ * becomes active after a short delay, and only once the person has scrolled
+ * every scrolling part of the window to its end. Mount it with `key={request.id}`
  * so each request starts with fresh choices.
  */
 export function ToolApprovalDialog({
@@ -183,11 +203,18 @@ export function ToolApprovalDialog({
   const [allowHost, setAllowHost] = useState(false);
   const [armed, setArmed] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const denyRef = useRef<HTMLButtonElement>(null);
   const unread = useUnreadContent(bodyRef);
 
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
     return () => clearTimeout(t);
+  }, []);
+
+  // The window opens with focus on Deny, outside the body, and the body at its
+  // top: opening it never scrolls the request or ticks a choice by keyboard.
+  useEffect(() => {
+    denyRef.current?.focus({ preventScroll: true });
   }, []);
 
   const fields = approvalFields(toolName, args, workspaceRoot);
@@ -221,7 +248,9 @@ export function ToolApprovalDialog({
       data-testid="agent-confirm-modal"
       boxClassName={`risk-${risk}`}
       onDismiss={() => decide(false)}
+      autoFocus={false}
       bodyRef={bodyRef}
+      bodyLabel="Request details"
       title={
         <>
           Allow <code>{toolName}</code>?
@@ -242,6 +271,7 @@ export function ToolApprovalDialog({
             </span>
           )}
           <button
+            ref={denyRef}
             data-testid="agent-confirm-deny"
             className="agent-confirm-deny"
             onClick={() => decide(false)}
