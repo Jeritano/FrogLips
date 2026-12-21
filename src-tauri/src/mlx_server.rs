@@ -263,10 +263,7 @@ fn server_script() -> Result<PathBuf> {
 
 /// `mlx_lm.server`, the app's own environment first (see `programs.rs`).
 pub(crate) fn server_program() -> Option<PathBuf> {
-    dirs::home_dir()
-        .map(|h| h.join(".venvs/mlx/bin/mlx_lm.server"))
-        .filter(|p| crate::programs::trusted(p))
-        .or_else(|| crate::programs::find("mlx_lm.server"))
+    crate::programs::find("mlx_lm.server")
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -330,7 +327,10 @@ fn child_env() -> Vec<(OsString, OsString)> {
         ("HF_HUB_DISABLE_TELEMETRY", "1"),
         ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
         ("HF_TOKEN_PATH", "/dev/null"),
-    ] {
+    ]
+    .iter()
+    .chain(crate::programs::LIBRARY_CONFIG_ENV)
+    {
         env.push((k.into(), v.into()));
     }
     env
@@ -755,7 +755,9 @@ mod tests {
         let offline = || {
             let env = child_env();
             let has = |k: &str, v: &str| env.iter().any(|(a, b)| a == k && b == v);
-            has("HF_HUB_OFFLINE", "1") && has("TRANSFORMERS_OFFLINE", "1")
+            has("HF_HUB_OFFLINE", "1")
+                && has("TRANSFORMERS_OFFLINE", "1")
+                && has("OPENSSL_CONF", "/dev/null")
         };
         assert!(offline());
         crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));

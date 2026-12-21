@@ -551,9 +551,7 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
     // Absolute paths only, each checked like every program the app starts.
     let candidates: Vec<(std::path::PathBuf, &str)> = [
-        Some(home.join(".venvs/mlx/bin/hf")),
         crate::programs::find("hf"),
-        Some(home.join(".venvs/mlx/bin/huggingface-cli")),
         crate::programs::find("huggingface-cli"),
     ]
     .into_iter()

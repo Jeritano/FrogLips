@@ -95,6 +95,11 @@ fn ensure_path_for_gui() {
     let home = dirs::home_dir();
     let path = gui_path(&std::env::var("PATH").unwrap_or_default(), home.as_deref());
     std::env::set_var("PATH", path);
+    // Inherited by every program the app starts (agent children get their
+    // own environment).
+    for (k, v) in programs::LIBRARY_CONFIG_ENV {
+        std::env::set_var(k, v);
+    }
 }
 
 /// GUI apps launched from Finder/Dock get a minimal PATH; extend it so agent

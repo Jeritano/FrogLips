@@ -315,7 +315,8 @@ export function LlmpmPanel({
           pipx, uv tool and Homebrew installs work too. Froglips runs llmpm
           only where the agent sandbox cannot change it or the code it loads;
           to use another copy, set the <code>LLMPM_BIN</code> env var to its
-          path, and the sandbox is kept out of that copy too.
+          path, and the sandbox is kept out of that copy too. A copy that loads
+          code from a project folder (an editable install) is not run.
         </p>
       </div>
     );

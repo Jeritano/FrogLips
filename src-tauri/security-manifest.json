@@ -33,6 +33,9 @@
       { "path": "/opt/homebrew/bin/llmpm", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/opt/homebrew/bin/code", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/opt/homebrew/bin/cursor", "read": false, "write": true, "sandboxDeny": false },
+      { "_note": "Configuration Homebrew programs read as code when they start (the OpenSSL config names modules to load, npm's global config a script shell, git's system config hooks), also for programs the app runs outside the shell cage.",
+        "path": "/opt/homebrew/etc", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/etc", "read": false, "write": true, "sandboxDeny": false },
       { "_note": "Watchman keeps the socket it takes commands (triggers) on here.",
         "path": "/opt/homebrew/var/run/watchman", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/usr/local/var/run/watchman", "read": false, "write": true, "sandboxDeny": false }

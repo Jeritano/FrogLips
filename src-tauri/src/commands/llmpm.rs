@@ -110,32 +110,18 @@ pub struct LlmpmServeStatus {
     pub base_url: Option<String>,
 }
 
-/// Where llmpm is looked for first: `LLMPM_BIN` (the user's own choice, an
-/// absolute path), then llmpm's own environment.
-fn llmpm_preferred() -> Vec<PathBuf> {
-    std::env::var_os("LLMPM_BIN")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .into_iter()
-        .chain(dirs::home_dir().map(|h| h.join(".llmpm/venv/bin/llmpm")))
-        .collect()
-}
-
-/// Resolve the `llmpm` executable: [`llmpm_preferred`], then the folders
-/// `programs.rs` trusts. Only paths the agent sandbox cannot change are used.
+/// Resolve the `llmpm` executable: `LLMPM_BIN` (the user's own choice, an
+/// absolute path), llmpm's own environment, then the folders `programs.rs`
+/// trusts. Only paths the agent sandbox cannot change are used.
 fn llmpm_bin() -> Option<PathBuf> {
-    llmpm_preferred()
-        .into_iter()
-        .find(|p| crate::programs::trusted(p))
-        .or_else(|| crate::programs::find("llmpm"))
+    crate::programs::find("llmpm")
 }
 
 /// Why [`llmpm_bin`] found nothing, and how to install llmpm where it does.
 fn llmpm_missing() -> String {
-    let tried = llmpm_preferred().into_iter().find(|p| p.is_file());
     crate::programs::not_found_message(
         "llmpm",
-        tried.as_deref(),
+        None,
         "Install it into its own environment with: python3 -m venv ~/.llmpm/venv && \
          ~/.llmpm/venv/bin/pip install llmpm (pipx install llmpm and Homebrew also work).",
     )

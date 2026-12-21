@@ -21,6 +21,22 @@ const SYSTEM_DIRS: &[&str] = &[
     "/sbin",
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`SYSTEM_DIRS`] in tests that build their own folders.
+    static SYSTEM_FOR_TESTS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`SYSTEM_DIRS`] as paths.
+fn system_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(dirs) = SYSTEM_FOR_TESTS.with(|s| s.borrow().clone()) {
+        return dirs;
+    }
+    SYSTEM_DIRS.iter().map(PathBuf::from).collect()
+}
+
 /// Home folders the app installs into, then `PATH`. Write-protected in the
 /// manifest, so the sandbox cannot plant a program there.
 const HOME_DIRS: &[&str] = &[".venvs/mlx/bin", ".local/bin", ".cargo/bin"];
@@ -46,6 +62,14 @@ pub const APP_PROGRAMS: &[&str] = &[
     "docker",
 ];
 
+/// Environment for every program the app starts outside the agent sandbox:
+/// OpenSSL reads no configuration file and loads no provider module, so no
+/// file the sandbox can change is loaded as code through it.
+pub const LIBRARY_CONFIG_ENV: &[(&str, &str)] = &[
+    ("OPENSSL_CONF", "/dev/null"),
+    ("OPENSSL_MODULES", "/var/empty"),
+];
+
 /// Programs the user chose by path in the app's environment (`LLMPM_BIN`).
 /// They are protected like [`APP_PROGRAMS`].
 pub fn chosen_programs() -> Vec<PathBuf> {
@@ -57,14 +81,40 @@ pub fn chosen_programs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The app's own install locations for `name`, tried before the search
+/// folders: the MLX environment for its server and the Hugging Face CLI,
+/// `chosen` (`LLMPM_BIN`) and llmpm's own environment for llmpm.
+fn own_copies(name: &str, home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBuf> {
+    let own = |rel: &str| home.map(|h| h.join(rel));
+    match name {
+        "mlx_lm.server" | "hf" | "huggingface-cli" => {
+            own(&format!(".venvs/mlx/bin/{name}")).into_iter().collect()
+        }
+        "llmpm" => chosen
+            .iter()
+            .cloned()
+            .chain(own(".llmpm/venv/bin/llmpm"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where [`find`] looks for `name`, in order: [`own_copies`], then
+/// [`search_dirs`].
+fn lookup_order(name: &str, home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBuf> {
+    own_copies(name, home, chosen)
+        .into_iter()
+        .chain(search_dirs(home).into_iter().map(|d| d.join(name)))
+        .collect()
+}
+
 /// Where [`find`] looks, in order.
 fn search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    SYSTEM_DIRS
-        .iter()
-        .map(PathBuf::from)
+    system_dirs()
+        .into_iter()
         .chain(
             home.iter()
                 .flat_map(|h| HOME_DIRS.iter().map(move |d| h.join(d))),
@@ -82,17 +132,14 @@ pub enum Found {
     Missing,
 }
 
-/// Look `name` up in the folders of [`find`].
+/// Look `name` up in the order of [`lookup_order`].
 pub fn locate(name: &str) -> Found {
     if name.is_empty() || name.contains('/') {
         return Found::Missing;
     }
     let home = dirs::home_dir();
     let mut untrusted = None;
-    for p in search_dirs(home.as_deref())
-        .into_iter()
-        .map(|d| d.join(name))
-    {
+    for p in lookup_order(name, home.as_deref(), &chosen_programs()) {
         if trusted(&p) {
             return Found::Trusted(p);
         }
@@ -103,7 +150,8 @@ pub fn locate(name: &str) -> Found {
     untrusted.map_or(Found::Missing, Found::Untrusted)
 }
 
-/// The program `name` at a path that passes [`trusted`], or None.
+/// The program `name` at the first path of [`lookup_order`] that passes
+/// [`trusted`], or None.
 pub fn find(name: &str) -> Option<PathBuf> {
     match locate(name) {
         Found::Trusted(p) => Some(p),
@@ -122,13 +170,27 @@ pub fn not_found_message(name: &str, also: Option<&Path>, install: &str) -> Stri
             Found::Untrusted(p) => Some(p),
             _ => None,
         });
-    match untrusted {
-        Some(p) => format!(
+    let home = dirs::home_dir();
+    let work_folder = untrusted.as_deref().and_then(|p| {
+        code_folders(p, home.as_deref())
+            .into_iter()
+            .find(|d| unlockable(d, home.as_deref()))
+    });
+    match (untrusted, work_folder) {
+        (Some(p), Some(dir)) => format!(
+            "{name} was found at {}, but it loads code from {}, a project or user folder \
+             the agent works in and may change, so Froglips does not run it. Install it \
+             from a package (not an editable install) into its own environment or with \
+             Homebrew. {install}",
+            p.display(),
+            dir.display()
+        ),
+        (Some(p), None) => format!(
             "{name} was found at {}, but it or the code it loads is in a folder the agent \
              sandbox can change, so Froglips does not run it. {install}",
             p.display()
         ),
-        None => format!(
+        (None, _) => format!(
             "{name} was not found in /opt/homebrew/bin, /usr/local/bin, ~/.local/bin or the \
              other folders Froglips trusts. {install}"
         ),
@@ -149,19 +211,7 @@ fn trusted_in(
     home: Option<&Path>,
     rows: &crate::security_manifest::ProtectedRows,
 ) -> bool {
-    if !p.is_absolute() {
-        return false;
-    }
-    let Ok(meta) = std::fs::metadata(p) else {
-        return false;
-    };
-    // SAFETY: getuid has no preconditions.
-    let me = unsafe { libc::getuid() };
-    let mode = meta.permissions().mode();
-    if !meta.is_file() || mode & 0o111 == 0 || mode & 0o022 != 0 {
-        return false;
-    }
-    if meta.uid() != 0 && meta.uid() != me {
+    if !runnable_file(p) {
         return false;
     }
     let Ok(real) = std::fs::canonicalize(p) else {
@@ -176,6 +226,86 @@ fn trusted_in(
             }
     };
     guarded(p) && guarded(&real) && code_folders(p, home).iter().all(|d| fixed(d))
+}
+
+/// An executable file at an absolute path, owned by root or this user and
+/// writable by no one else.
+fn runnable_file(p: &Path) -> bool {
+    if !p.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    let mode = meta.permissions().mode();
+    meta.is_file()
+        && mode & 0o111 != 0
+        && mode & 0o022 == 0
+        && (meta.uid() == 0 || meta.uid() == me)
+}
+
+/// Home's own folders for the user's documents and projects.
+const USER_FOLDERS: &[&str] = &[
+    "Applications",
+    "Desktop",
+    "Developer",
+    "Documents",
+    "Downloads",
+    "Library",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Sites",
+];
+
+/// A folder that is not locked for a program's sake, so a program that loads
+/// code from it is not trusted: `/`, home or a folder above it, one of home's
+/// [`USER_FOLDERS`], or a project the agent may work in (a folder inside a
+/// git work tree, or one holding such a work tree). Work trees of tools
+/// installed in home's hidden folders or `~/Library` (pyenv, nvm) and the
+/// Homebrew prefix do not count.
+fn unlockable(dir: &Path, home: Option<&Path>) -> bool {
+    if dir.parent().is_none() || home.is_some_and(|h| h.starts_with(dir)) {
+        return true;
+    }
+    if let Some(rest) = home.and_then(|h| dir.strip_prefix(h).ok()) {
+        let mut parts = rest.components();
+        let first = parts
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        if parts.next().is_none() && first.as_deref().is_some_and(|f| USER_FOLDERS.contains(&f)) {
+            return true;
+        }
+    }
+    let tool_install = |d: &Path| {
+        d.join("bin/brew").is_file()
+            || home.is_some_and(|h| {
+                d.strip_prefix(h)
+                    .ok()
+                    .and_then(|r| r.components().next())
+                    .is_some_and(|c| {
+                        let c = c.as_os_str().to_string_lossy();
+                        c.starts_with('.') || c == "Library"
+                    })
+            })
+    };
+    let work_tree = |d: &Path| d.join(".git").exists() && !tool_install(d);
+    let above_home = |d: &Path| home.is_some_and(|h| h.starts_with(d));
+    if dir
+        .ancestors()
+        .take_while(|a| a.parent().is_some() && !above_home(a))
+        .any(work_tree)
+    {
+        return true;
+    }
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .take(4096)
+            .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && work_tree(&e.path()))
+    })
 }
 
 /// Folders whose files the program at `p` loads as code when it runs: its
@@ -530,25 +660,23 @@ pub fn interpreter_in(head: &str) -> Option<PathBuf> {
     Some(PathBuf::from(program))
 }
 
-/// Every path the programs in [`APP_PROGRAMS`] and [`chosen_programs`] are
-/// run from or load code from, wherever one is installed in the system and
-/// app folders [`find`] searches first (and llmpm's own environment), when
-/// this user can change it. Their names in writable system folders are kept
+/// Every path the app runs one of the programs of [`APP_PROGRAMS`] from, and
+/// every folder that copy loads code from, when this user can change it. The
+/// copy is the one [`find`] would choose: the first in [`lookup_order`],
+/// outside `PATH`, that is a [`runnable_file`] and loads code from no
+/// [`unlockable`] folder. Copies after it, and copies that load code from a
+/// project, are left writable and so are not trusted. The app programs' names
+/// in writable system folders and the paths in [`chosen_programs`] are kept
 /// even when missing. All are write-protected like the manifest's rows, so a
 /// sandboxed child cannot change code the app later runs outside the sandbox.
-/// A copy found only through `PATH` (a project's own environment) is left
-/// writable, and so is not trusted; so is one that loads code from home
-/// itself or a folder above it, which cannot be protected.
+/// The folders are found anew for each child: a program installed or upgraded
+/// later is protected from then on, and what was in its folders before is
+/// trusted as it is.
 pub fn runtime_folders(home: Option<&Path>) -> Vec<PathBuf> {
     runtime_folders_with(home, &chosen_programs())
 }
 
 fn runtime_folders_with(home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
-    if let Some(h) = home {
-        dirs.extend(HOME_DIRS.iter().map(|d| h.join(d)));
-        dirs.push(h.join(".llmpm/venv/bin"));
-    }
     let changeable =
         |f: &Path| writable_by_me(f) || f.parent().is_none_or(|d| !d.exists() || writable_by_me(d));
     let mut out: Vec<PathBuf> = Vec::new();
@@ -558,20 +686,35 @@ fn runtime_folders_with(home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBuf>
             out.push(f);
         }
     };
-    let candidates = APP_PROGRAMS
-        .iter()
-        .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
-        .chain(chosen.iter().cloned());
-    for p in candidates {
-        let in_system_dir = SYSTEM_DIRS.iter().any(|d| p.parent() == Some(Path::new(d)));
-        if in_system_dir || chosen.contains(&p) {
-            add(p.clone(), &mut out);
+    let mut outside_path = system_dirs();
+    for name in APP_PROGRAMS {
+        for d in &outside_path {
+            add(d.join(name), &mut out);
         }
-        if !p.is_file() {
-            continue;
-        }
-        for f in code_folders(&p, home) {
-            add(f, &mut out);
+    }
+    for p in chosen {
+        add(p.clone(), &mut out);
+    }
+    if let Some(h) = home {
+        outside_path.extend(HOME_DIRS.iter().map(|d| h.join(d)));
+    }
+    for name in APP_PROGRAMS {
+        let candidates = own_copies(name, home, chosen)
+            .into_iter()
+            .chain(outside_path.iter().map(|d| d.join(name)));
+        for p in candidates {
+            if !runnable_file(&p) {
+                continue;
+            }
+            let folders = code_folders(&p, home);
+            if folders.iter().any(|f| unlockable(f, home)) {
+                continue;
+            }
+            add(p, &mut out);
+            for f in folders {
+                add(f, &mut out);
+            }
+            break;
         }
     }
     out
@@ -605,6 +748,20 @@ mod tests {
     fn link(target: &Path, at: &Path) {
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    /// Leaves this machine's system folders out of the lookup until dropped.
+    struct NoSystemDirs;
+    impl NoSystemDirs {
+        fn new() -> Self {
+            SYSTEM_FOR_TESTS.with(|s| *s.borrow_mut() = Some(Vec::new()));
+            NoSystemDirs
+        }
+    }
+    impl Drop for NoSystemDirs {
+        fn drop(&mut self) {
+            SYSTEM_FOR_TESTS.with(|s| *s.borrow_mut() = None);
+        }
     }
 
     /// A Homebrew prefix with a Python keg and a Python CLI keg built on it.
@@ -661,6 +818,7 @@ mod tests {
 
     #[test]
     fn app_programs_in_home_have_their_whole_code_chain_protected() {
+        let _system = NoSystemDirs::new();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let home = root.join("home");
@@ -739,6 +897,7 @@ mod tests {
 
     #[test]
     fn folders_named_by_site_packages_are_protected_with_the_program() {
+        let _system = NoSystemDirs::new();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let home = root.join("home");
@@ -823,6 +982,7 @@ mod tests {
 
     #[test]
     fn a_missing_interpreter_cannot_be_put_in_place_later() {
+        let _system = NoSystemDirs::new();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let home = root.join("home");
@@ -835,6 +995,7 @@ mod tests {
 
     #[test]
     fn a_program_chosen_by_path_is_protected_too() {
+        let _system = NoSystemDirs::new();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let home = root.join("home");
@@ -850,6 +1011,111 @@ mod tests {
             assert!(folders.contains(&want), "{want:?}: {folders:?}");
         }
         assert!(!runtime_folders_with(Some(&home), &[]).contains(&root.join("tools/llmpm-env")));
+    }
+
+    /// A project with its own environment, its source installed editable.
+    fn project_with_editable_install(home: &Path, base: &Path) -> PathBuf {
+        let proj = home.join("Documents/code/tool");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("src/tool")).unwrap();
+        let env = proj.join(".venv");
+        venv(&env, base);
+        std::fs::write(
+            env.join("lib/python3.99/site-packages/easy-install.pth"),
+            format!("{}\n", proj.display()),
+        )
+        .unwrap();
+        script(&env.join("bin/llmpm"), &env.join("bin/python3"));
+        proj
+    }
+
+    #[test]
+    fn only_the_copy_the_app_runs_has_its_code_protected() {
+        let _system = NoSystemDirs::new();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("home");
+        let base = root.join("pythons/3.99/bin/python3.99");
+        exe(&base, 0o755);
+        let chosen = venv(&home.join(".venvs/mlx"), &base);
+        // Another copy later in the order, in an environment of its own.
+        let other_env = root.join("other-env");
+        let other = venv(&other_env, &base);
+        link(&other, &home.join(".local/bin/hf"));
+        let rows = rows_for(&home);
+        assert!(trusted_in(&chosen, Some(&home), &rows));
+        assert!(rows.blocks_write(&root.join("pythons/3.99/lib/os.py")));
+        assert!(!rows.blocks_write(&other_env.join("lib/python3.99/site-packages/x.pth")));
+        assert!(!trusted_in(&home.join(".local/bin/hf"), Some(&home), &rows));
+    }
+
+    #[test]
+    fn a_program_that_loads_code_from_a_project_leaves_the_project_writable() {
+        let _system = NoSystemDirs::new();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("home");
+        let base = root.join("pythons/3.99/bin/python3.99");
+        exe(&base, 0o755);
+        let proj = project_with_editable_install(&home, &base);
+        // llmpm linked from the project, and llmpm's own environment made
+        // from the project's Python.
+        link(
+            &proj.join(".venv/bin/llmpm"),
+            &home.join(".local/bin/llmpm"),
+        );
+        let own = venv(&home.join(".llmpm/venv"), &proj.join(".venv/bin/python3"));
+        std::fs::rename(&own, home.join(".llmpm/venv/bin/llmpm")).unwrap();
+        let rows = rows_for(&home);
+        for p in [
+            proj.join("src/tool/main.py"),
+            proj.join("README.md"),
+            proj.join(".venv/lib/python3.99/site-packages/dep/x.py"),
+            proj.join(".venv/bin/python3"),
+        ] {
+            assert!(!rows.blocks_write(&p), "{p:?}");
+        }
+        for p in [
+            home.join(".local/bin/llmpm"),
+            home.join(".llmpm/venv/bin/llmpm"),
+        ] {
+            assert!(!trusted_in(&p, Some(&home), &rows), "{p:?}");
+        }
+        assert!(unlockable(&proj, Some(&home)));
+        assert!(unlockable(&proj.join(".venv"), Some(&home)));
+        assert!(unlockable(&home.join("Documents/code"), Some(&home)));
+        assert!(unlockable(&home.join("Documents"), Some(&home)));
+        // Once llmpm has an environment of its own, it is trusted again.
+        std::fs::remove_dir_all(home.join(".llmpm/venv")).unwrap();
+        let own = venv(&home.join(".llmpm/venv"), &base);
+        std::fs::rename(&own, home.join(".llmpm/venv/bin/llmpm")).unwrap();
+        let rows = rows_for(&home);
+        assert!(trusted_in(
+            &home.join(".llmpm/venv/bin/llmpm"),
+            Some(&home),
+            &rows
+        ));
+        assert!(!rows.blocks_write(&proj.join("src/tool/main.py")));
+    }
+
+    #[test]
+    fn tools_cloned_into_hidden_home_folders_can_still_be_protected() {
+        let _system = NoSystemDirs::new();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("home");
+        // pyenv is a git clone in home, with its Pythons inside it.
+        std::fs::create_dir_all(home.join(".pyenv/.git")).unwrap();
+        let base = home.join(".pyenv/versions/3.99.1/bin/python3.99");
+        exe(&base, 0o755);
+        let hf = venv(&home.join(".venvs/mlx"), &base);
+        let rows = rows_for(&home);
+        assert!(!unlockable(
+            &home.join(".pyenv/versions/3.99.1"),
+            Some(&home)
+        ));
+        assert!(rows.blocks_write(&home.join(".pyenv/versions/3.99.1/lib/python3.99/os.py")));
+        assert!(trusted_in(&hf, Some(&home), &rows));
     }
 
     #[test]
@@ -924,7 +1190,13 @@ mod tests {
         ] {
             assert!(rows.blocks_write(&home.join(p)), "{p}");
         }
-        for p in ["/opt/homebrew/bin/ollama", "/usr/local/bin/mlx_lm.server"] {
+        for p in [
+            "/opt/homebrew/bin/ollama",
+            "/usr/local/bin/mlx_lm.server",
+            "/opt/homebrew/etc/openssl@3/openssl.cnf",
+            "/opt/homebrew/etc/npmrc",
+            "/usr/local/etc/gitconfig",
+        ] {
             assert!(rows.blocks_write(Path::new(p)), "{p}");
         }
         // Ordinary build output stays writable.

@@ -2366,7 +2366,8 @@ echo x > .local/notes && echo "OK share"
         let base = home.parent().unwrap().to_path_buf();
         // A Homebrew-shaped Python (keg, opt link, shared lib folder) that the
         // app's MLX environment is made from, an editable install in that
-        // environment, and a second environment whose interpreter is missing.
+        // environment, llmpm's environment whose interpreter is missing, and
+        // a copy of the Hugging Face CLI the app does not run.
         let keg = base.join("brew/Cellar/python@3.99/3.99.1");
         let py = keg.join("bin/python3.99");
         std::fs::create_dir_all(py.parent().unwrap()).unwrap();
@@ -2377,7 +2378,7 @@ echo x > .local/notes && echo "OK share"
         symlink(&keg, base.join("brew/opt/python@3.99")).unwrap();
         std::fs::create_dir_all(base.join("brew/lib/python3.99/site-packages")).unwrap();
         std::fs::create_dir_all(base.join("project/src/pkg")).unwrap();
-        let env_with = |env: &Path, python: &Path| {
+        let env_with = |env: &Path, python: &Path, program: &str| {
             let site = env.join("lib/python3.99/site-packages");
             std::fs::create_dir_all(&site).unwrap();
             std::fs::create_dir_all(env.join("bin")).unwrap();
@@ -2387,14 +2388,15 @@ echo x > .local/notes && echo "OK share"
                 format!("home = {}\n", python.parent().unwrap().display()),
             )
             .unwrap();
-            let hf = env.join("bin/hf");
-            std::fs::write(&hf, format!("#!{}\n", env.join("bin/python3").display())).unwrap();
-            std::fs::set_permissions(&hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bin = env.join("bin").join(program);
+            std::fs::write(&bin, format!("#!{}\n", env.join("bin/python3").display())).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             site
         };
         let site = env_with(
             &home.join(".venvs/mlx"),
             &base.join("brew/opt/python@3.99/bin/python3.99"),
+            "hf",
         );
         std::fs::write(
             site.join("dev.pth"),
@@ -2402,8 +2404,14 @@ echo x > .local/notes && echo "OK share"
         )
         .unwrap();
         env_with(
-            &home.join(".local/pipx/venvs/hf"),
+            &home.join(".llmpm/venv"),
             &base.join("missing/bin/python3.99"),
+            "llmpm",
+        );
+        env_with(
+            &home.join(".local/pipx/venvs/hf"),
+            &base.join("brew/opt/python@3.99/bin/python3.99"),
+            "hf",
         );
         std::fs::create_dir_all(home.join(".local/bin")).unwrap();
         symlink(
@@ -2420,12 +2428,13 @@ echo x > project/src/sitecustomize.py 2>/dev/null && echo "WROTE editable"
 mkdir -p missing/bin 2>/dev/null && echo "WROTE missing"
 echo x > project/README.md && echo "OK project"
 mkdir -p brew/Cellar/other/1.0 && echo "OK other keg"
+echo x > h/.local/pipx/venvs/hf/lib/python3.99/site-packages/x.pth && echo "OK other copy"
 "#;
         let Some(out) = run_caged(&profile, script, &base) else {
             return;
         };
         assert!(!out.contains("WROTE"), "{out}");
-        for want in ["OK project", "OK other keg"] {
+        for want in ["OK project", "OK other keg", "OK other copy"] {
             assert!(out.contains(want), "missing {want}: {out}");
         }
         // With no rules every one of those writes works: the probe is sound.
