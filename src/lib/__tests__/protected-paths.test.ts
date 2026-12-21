@@ -138,6 +138,45 @@ describe("protected-paths", () => {
     }
   });
 
+  it("counts inventory rows in home and its anyDepth names anywhere", () => {
+    for (const p of [
+      "/Users/u/.tool-versions",
+      "/Users/u/.config/vim/vimrc",
+      "/Users/u/.homebrew/brew.env",
+      "/Users/u/Library/Jupyter/kernels/k/kernel.json",
+      "/Users/u/.vscode-oss/extensions/x",
+      "/Users/u/Library/Application Support/Google/AndroidStudio2024.1/plugins/x",
+      "/Users/u/.zfunc/_x",
+      "/Users/u/bin/git",
+      "/Users/u/.rvm/scripts/rvm",
+      "/Users/u/sdk/go1.22.0/bin/go",
+      "../.bashrc",
+      "../../.zshrc",
+      "/Users/u/proj/.envrc",
+      "/Users/u/proj/.claude/settings.json",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/proj/.tool-versions",
+      "/Users/u/proj/.config/vim/vimrc",
+      "/Users/u/proj/bin/build.sh",
+      "/Users/u/.rvm/log/x",
+      "/Users/u/flutter/bin/cache/artifacts/x",
+      "/Users/u/.dotnet/TelemetryStorageService/x",
+      "proj/.bashrc",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
+  });
+
+  it("protects names with a protected ending anywhere", () => {
+    for (const p of ["/Users/u/.zshrc.zwc", "/Users/u/x/y.ZWC/z", "/tmp/a.zwc"]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    expect(matchesProtectedPath(foldPath("/Users/u/proj/a.zwc.txt"))).toBe(false);
+  });
+
   it("reads the data volume's spelling of home as home", () => {
     expect(
       matchesProtectedPath(

@@ -60,17 +60,16 @@ type StartupFolder = {
 /**
  * The manifest's `runsLater` inventory as rows and patterns, lexically: a
  * group's `~` bases and absolute bases, and for `$ZDOTDIR` home and the XDG
- * zsh folder. Folders that variables or startup files move are known only
- * to the Rust gates.
+ * zsh folder. Its rows count in home only (a project's `.nvmrc` is no
+ * startup file); its `anyDepth` names count in any folder. Folders that
+ * variables or startup files move are known only to the Rust gates.
  */
 function runsLater(): {
-  home: string[];
   homeOnly: string[];
   absolute: string[];
   folders: StartupFolder[];
 } {
   const out = {
-    home: [] as string[],
     homeOnly: [] as string[],
     absolute: [] as string[],
     folders: [] as StartupFolder[],
@@ -89,8 +88,6 @@ function runsLater(): {
         const full = [b.path, rel].filter(Boolean).join("/");
         if (!full.includes("*")) {
           if (!b.home) out.absolute.push(`/${full}`);
-          // Ordinary names (`node_modules`, `go/bin`) count only in home.
-          else if (/^(?:\.|library(?:\/|$))/i.test(full)) out.home.push(full);
           else out.homeOnly.push(full);
           continue;
         }
@@ -112,15 +109,18 @@ const RUNS_LATER = runsLater();
 const homeRows: readonly Row[] = securityManifest.protectedPaths.homeRelative;
 const absoluteRows: readonly Row[] = securityManifest.protectedPaths.absolute;
 
-/** Every protected row below home, folded: the manifest's rows and the
- *  inventory's. */
+/** Protected rows that count wherever their names appear, folded: the
+ *  manifest's protected paths and the inventory's `anyDepth` names. */
 export const HOME_TOKENS: readonly string[] = [
   ...homeRows.map((r) => r.path),
-  ...RUNS_LATER.home,
+  ...securityManifest.runsLater.anyDepth,
 ].map(foldPath);
-/** Protected rows with ordinary names, folded: they count directly in home
- *  only, not wherever the name appears. */
+/** The inventory's rows below home, folded: they count directly in home only,
+ *  not wherever the name appears. */
 const HOME_ONLY_TOKENS: readonly string[] = RUNS_LATER.homeOnly.map(foldPath);
+/** Folded name endings protected wherever an entry so named is (`.zwc`). */
+const NAME_SUFFIXES: readonly string[] =
+  securityManifest.runsLater.nameSuffixes.map(foldName);
 /** Every absolute protected row, folded. */
 export const ABSOLUTE_TOKENS: readonly string[] = [
   ...absoluteRows.map((r) => r.path),
@@ -132,8 +132,9 @@ const HOME_TOKEN_RES: readonly RegExp[] = HOME_TOKENS.map(
   (t) => new RegExp(`(^|/)${escapeRe(t)}(/|$)`),
 );
 
-/** `~` or `/Users/<name>`, as typed by the model. */
-const HOME_ROOT = String.raw`(?:~|/users/[^/]+)`;
+/** `~` or `/Users/<name>`, as typed by the model, or the leading `..` steps
+ *  of a relative path, which may climb from the workspace into home. */
+const HOME_ROOT = String.raw`(?:~|/users/[^/]+|\.\.(?:/\.\.)*)`;
 const HOME_ONLY_RES: readonly RegExp[] = HOME_ONLY_TOKENS.map(
   (t) => new RegExp(`^${HOME_ROOT}/${escapeRe(t)}(/|$)`),
 );
@@ -199,6 +200,9 @@ export function matchesProtectedPath(folded: string): boolean {
     if (folded === tok || folded.startsWith(`${tok}/`)) return true;
   }
   return (
+    folded
+      .split("/")
+      .some((name) => NAME_SUFFIXES.some((s) => name.endsWith(s))) ||
     HOME_TOKEN_RES.some((re) => re.test(folded)) ||
     HOME_ONLY_RES.some((re) => re.test(folded)) ||
     STARTUP_ENTRY_RES.some(
