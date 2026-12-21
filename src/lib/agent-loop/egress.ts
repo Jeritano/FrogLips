@@ -164,10 +164,11 @@ export function noteUserText(
   for (const u of urlsNamedIn(text, savedPrompt, provenance)) {
     state.namedUrls.add(u);
   }
+  // Pasted text, dropped or picked files and fenced data may be the user's
+  // own data as well as outside text.
   if (!savedPrompt && userMessageHoldsPaste(text, provenance)) {
-    state.carries.add("untrusted");
+    noteOrigins(state, LOCAL_AND_OUTSIDE);
   }
-  // Dropped or picked files and fenced data may be the user's own files.
   if (holdsOutsideBlocks(text)) noteOrigins(state, LOCAL_AND_OUTSIDE);
 }
 
@@ -181,9 +182,13 @@ export function contentOriginOf(name: string): ContentOrigin {
   return REGISTRY_BY_NAME.get(name)?.contentOrigin ?? "untrusted";
 }
 
-/** Tools whose output comes only from the web, never from this Mac. */
+/** Tools that return what a saved API sends back to the user's own key. */
+const SIGNED_IN: ReadonlySet<string> = new Set(["call_api"]);
+
+/** Tools whose output comes only from the open web, never from this Mac or
+ *  an account of the user's. */
 const WEB_ONLY: ReadonlySet<string> = new Set([
-  ...SENDS_REQUESTS,
+  ...[...SENDS_REQUESTS].filter((n) => !SIGNED_IN.has(n)),
   "browser_click",
   "browser_fill",
   "browser_screenshot",
@@ -192,6 +197,7 @@ const WEB_ONLY: ReadonlySet<string> = new Set([
 
 type Carried = Exclude<ContentOrigin, "none">;
 const LOCAL_AND_OUTSIDE: readonly Carried[] = ["local", "untrusted"];
+const PRIVATE_AND_OUTSIDE: readonly Carried[] = ["private", "untrusted"];
 
 /**
  * Every kind of content calling `name` can bring in. Outside content from a
@@ -200,6 +206,7 @@ const LOCAL_AND_OUTSIDE: readonly Carried[] = ["local", "untrusted"];
  */
 export function contentOriginsOf(name: string | undefined): readonly Carried[] {
   if (!name) return LOCAL_AND_OUTSIDE;
+  if (SIGNED_IN.has(name)) return PRIVATE_AND_OUTSIDE;
   const origin = contentOriginOf(name);
   if (origin === "none") return [];
   if (origin === "untrusted" && !WEB_ONLY.has(name)) return LOCAL_AND_OUTSIDE;
@@ -280,7 +287,7 @@ export function openEgressState(
       state.carries.add("answer");
     }
     if (m.role === "user" && !savedPrompt && userMessageHoldsPaste(text, m.provenance)) {
-      state.carries.add("untrusted");
+      noteOrigins(state, LOCAL_AND_OUTSIDE);
     }
     if (fresh && i === latestUser) {
       noteUserText(state, text, savedPrompt, m.provenance);
@@ -473,9 +480,10 @@ export class EgressGuard {
     }
     if (this.state.namedUrls.has(u.href)) return true;
     // The bare front page, over https on the usual port or at an origin the
-    // user typed: scheme and port choices carry nothing either.
+    // user typed: scheme and port choices carry nothing either. Spelling
+    // choices (an empty query or fragment, a trailing dot) are not bare.
     const frontPage =
-      u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password;
+      u.href === `${u.origin}/` && !u.hostname.endsWith(".");
     if (!frontPage) return false;
     if (u.protocol === "https:" && u.port === "") return true;
     for (const named of this.state.namedUrls) {
