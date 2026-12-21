@@ -20,6 +20,8 @@ interface FieldDef {
   placeholder?: string;
   numeric?: boolean;
   hint?: string;
+  /** Not needed to enable the channel; listed under "Optional". */
+  optional?: boolean;
 }
 interface ChannelSpec {
   id: string;
@@ -126,6 +128,7 @@ const CHANNELS: ChannelSpec[] = [
         key: "also_addressed_as",
         label: "Also addressed as",
         placeholder: "alias@example.com",
+        optional: true,
         hint: "Other addresses that deliver into this mailbox, such as aliases or forwarding addresses, comma separated. Mail must name the email address above or one of these in To or Cc. Gmail dot and googlemail.com spellings and +tags of the address above are recognised without listing them.",
       },
     ],
@@ -302,6 +305,25 @@ export function MessagingView() {
     [search],
   );
 
+  const requiredFields = chanFields.filter((f) => !f.optional);
+  const optionalFields = chanFields.filter((f) => f.optional);
+  const renderField = (f: FieldDef) => (
+    <div className="msg-field" key={f.key}>
+      <div className="msg-field-meta">
+        <div className="msg-field-name">{f.label}</div>
+        {f.hint && <div className="msg-field-desc">{f.hint}</div>}
+      </div>
+      <input
+        type="text"
+        className="msg-field-input"
+        placeholder={f.placeholder}
+        value={fieldDraft[f.key] ?? ""}
+        onChange={(e) => setFieldDraft((d) => ({ ...d, [f.key]: e.target.value }))}
+        data-testid={`messaging-field-${f.key}`}
+      />
+    </div>
+  );
+
   const allowedCount = (cfg.allowed_user_ids ?? []).length;
   const needsAuthServer =
     chan.id === "email" && !String(cfg.auth_serv_id ?? "").trim();
@@ -410,23 +432,7 @@ export function MessagingView() {
                 />
               </div>
 
-              {(chan.fields ?? []).map((f) => (
-                <div className="msg-field" key={f.key}>
-                  <div className="msg-field-meta">
-                    <div className="msg-field-name">{f.label}</div>
-                    {f.hint && <div className="msg-field-desc">{f.hint}</div>}
-                  </div>
-                  <input
-                    type="text"
-                    className="msg-field-input"
-                    placeholder={f.placeholder}
-                    value={fieldDraft[f.key] ?? ""}
-                    onChange={(e) =>
-                      setFieldDraft((d) => ({ ...d, [f.key]: e.target.value }))
-                    }
-                  />
-                </div>
-              ))}
+              {requiredFields.map(renderField)}
 
               <div className="msg-section">Allowed senders (required)</div>
               <div className="msg-field">
@@ -447,6 +453,13 @@ export function MessagingView() {
                   data-testid="messaging-allowed-input"
                 />
               </div>
+
+              {optionalFields.length > 0 && (
+                <>
+                  <div className="msg-section">Optional</div>
+                  {optionalFields.map(renderField)}
+                </>
+              )}
 
               {chan.groups && (
                 <>
