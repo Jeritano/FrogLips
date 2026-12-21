@@ -829,8 +829,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       },
     },
     sideEffect: "write",
+    // A saved memory is recalled into later chats: confirm every time.
     dangerous: true,
-    risk: "normal",
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
@@ -1571,8 +1572,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       },
     },
     sideEffect: "write",
+    // The clipboard is pasted outside the run: confirm every time.
     dangerous: true,
-    risk: "normal",
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
