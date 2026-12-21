@@ -1139,7 +1139,7 @@ fn prepare_launchers_dir() -> std::result::Result<std::path::PathBuf, String> {
 }
 
 /// Settings for the package launchers, under `dir` ([`launchers_dir`]): no
-/// user, project or global configuration, packages fetched into and run
+/// configuration the sandbox could change, packages fetched into and run
 /// from `dir` only (no global installs, no Python found elsewhere on the
 /// Mac, whose own files the sandbox could change).
 fn launcher_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
