@@ -2,7 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { Copy, Plus, Trash2, X } from "lucide-react";
 import type { ModelEntry, ServerStatus } from "../types";
 import { api } from "../lib/tauri-api";
-import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+import {
+  isCloudModel,
+  modelPlacePhrase,
+  modelPlaceTag,
+} from "../lib/model-locality";
 import { loadAllPresets } from "../lib/agent-presets";
 import {
   createConfig,
@@ -309,7 +313,10 @@ export function RoutesSettings({
                       >
                         {isCloudModel(m.backend, m.id) ? "☁ " : ""}
                         {m.id} ({m.backend}
-                        {isCloudModel(m.backend, m.id) ? ", cloud" : ""})
+                        {modelPlaceTag(m.backend, m.id)
+                          ? `, ${modelPlaceTag(m.backend, m.id)}`
+                          : ""}
+                        )
                       </option>
                     ))}
                     {r.model && !models.some((m) => m.id === r.model) && (
@@ -397,10 +404,13 @@ function RouteTester({
       <span className="routes-tester-title">Test routing</span>
       <span className="routes-tester-hint" data-testid="routes-tester-target">
         {status?.model
-          ? `The classifier step runs on ${status.model}${
+          ? `The classifier step uses ${status.model}, which ${modelPlacePhrase(
+              status.backend,
+              status.model,
+            )}${
               isCloudModel(status.backend, status.model)
-                ? ` (cloud: ${cloudProviderLabel(status.backend, status.model)}); skipped when any route may run on this Mac`
-                : " on this Mac"
+                ? "; skipped when any route may run on this Mac"
+                : ""
             }.`
           : "No model is running, so only keywords and example messages are tested."}
       </span>

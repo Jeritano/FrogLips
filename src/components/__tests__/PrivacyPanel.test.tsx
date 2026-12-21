@@ -133,6 +133,8 @@ describe("PrivacyPanel trust labeling", () => {
     });
     await mount(st("ollama", "renamed-copy:latest"));
     expect(verdict()).not.toContain("Local model active");
+    expect(verdict()).toContain("Model not confirmed to run on this Mac");
+    expect(verdict()).not.toContain("Cloud model active");
   });
 
   it("labels mlx and a localhost custom backend as local", async () => {

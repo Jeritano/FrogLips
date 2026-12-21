@@ -9,7 +9,11 @@ import {
 import { useModelLocality } from "../hooks/useModelLocality";
 import { formatSizeParen as formatSize } from "../lib/format";
 import { api } from "../lib/tauri-api";
-import { isCloudModel, isOllamaCloudModel } from "../lib/model-locality";
+import {
+  isCloudModel,
+  isOllamaCloudModel,
+  modelLocation,
+} from "../lib/model-locality";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useSettingsField } from "../contexts/SettingsContext";
 import { useHardwareProfile } from "../hooks/useHardwareProfile";
@@ -81,6 +85,24 @@ const BACKEND_LABELS: Record<string, string> = {
   custom: "Custom",
   openrouter: "OpenRouter",
 };
+
+/** Status-line note for where the running model is served from; an
+ *  unplaced model is shown as unconfirmed, never as cloud or local. */
+function placeSuffix(
+  backend: string | null | undefined,
+  model: string | null | undefined,
+): string {
+  switch (modelLocation(backend, model)) {
+    case "remote":
+      return backend === "openrouter" ? "" : " Cloud";
+    case "network":
+      return " · Network";
+    case "unknown":
+      return " · Unconfirmed location";
+    case "local":
+      return "";
+  }
+}
 
 function backendLabel(backend: string | null | undefined): string {
   if (!backend) return "";
@@ -603,12 +625,10 @@ export function ModelPicker({
             ? "Loading · Native"
             : status?.running
               ? status.ready
-                ? `${backendLabel(status.backend)}${
-                    status.backend !== "openrouter" &&
-                    isCloudModel(status.backend, status.model)
-                      ? " Cloud"
-                      : ""
-                  } · Running`
+                ? `${backendLabel(status.backend)}${placeSuffix(
+                    status.backend,
+                    status.model,
+                  )} · Running`
                 : `Loading · ${backendLabel(status.backend)}`
               : "Stopped"}
         </span>

@@ -262,6 +262,31 @@ describe("useChatSend cloud gating", () => {
     );
     expect(calls).toHaveLength(0);
     expect(setErr).toHaveBeenCalledWith(expect.stringContaining("Not sent"));
+    expect(setErr).toHaveBeenCalledWith(expect.stringContaining("runs in the cloud"));
+  });
+
+  it("an unplaced active model is described as unconfirmed, not as cloud", async () => {
+    unplaced.add("mystery:7b");
+    decision = { ...route("qwen-local"), backend: "mlx" };
+    const setErr = vi.fn();
+    const confirmCloudSend = vi.fn(async () => false);
+    await render(
+      makeConfig({ status: { ...LOCAL, model: "mystery:7b" }, confirmCloudSend, setErr }),
+    );
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(confirmCloudSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: "local-route-unavailable",
+        place: expect.stringContaining("not confirmed to run on this Mac"),
+      }),
+    );
+    expect(calls).toHaveLength(0);
+    const msg = String(setErr.mock.calls[setErr.mock.calls.length - 1]?.[0]);
+    expect(msg).toContain("Not sent");
+    expect(msg).toContain("not confirmed to run on this Mac");
+    expect(msg).not.toContain("cloud");
   });
 
   it("shares the profile with a cloud model only when that sharing is on", async () => {

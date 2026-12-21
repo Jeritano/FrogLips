@@ -363,15 +363,17 @@ export function mayRunOnThisMac(
   return where === "local" || where === "unknown";
 }
 
-/** Short human label for who receives a request ("ollama.com", "OpenRouter"…). */
-export function cloudProviderLabel(
+/** Who serves a backend ("Ollama", "OpenRouter", a custom backend's name),
+ *  without any claim about where it runs. */
+export function modelServiceName(
   backend: string | null | undefined,
   model: string | null | undefined,
+  baseUrl?: string | null,
 ): string {
   if (backend === "openrouter") return "OpenRouter";
   if (backend === "custom") {
     const name = customBackendNames.get(model ?? "");
-    const url = customBackendBaseUrl(model);
+    const url = baseUrl ?? customBackendBaseUrl(model);
     let host: string | null = null;
     try {
       host = url ? new URL(url).host : null;
@@ -381,8 +383,62 @@ export function cloudProviderLabel(
     if (name && host) return `${name} (${host})`;
     return name ?? host ?? "a custom backend";
   }
+  return "Ollama";
+}
+
+/** Short human label for who receives a request ("ollama.com", "OpenRouter"…). */
+export function cloudProviderLabel(
+  backend: string | null | undefined,
+  model: string | null | undefined,
+): string {
+  if (backend === "openrouter" || backend === "custom") {
+    return modelServiceName(backend, model);
+  }
   const where = ollamaLocality(model);
   if (where === "remote") return "Ollama Cloud (ollama.com)";
   if (where === "unknown") return "Ollama (not confirmed to run on this Mac)";
   return "this Mac";
+}
+
+/** One-word note for where a model runs ("" when on this Mac). */
+export function modelPlaceTag(
+  backend: string | null | undefined,
+  model: string | null | undefined,
+  baseUrl?: string | null,
+): "" | "cloud" | "network" | "unconfirmed" {
+  switch (modelLocation(backend, model, baseUrl)) {
+    case "local":
+      return "";
+    case "remote":
+      return "cloud";
+    case "network":
+      return "network";
+    case "unknown":
+      return "unconfirmed";
+  }
+}
+
+/**
+ * Where a model runs, as a verb phrase that is true for every location (an
+ * unplaced model is "not confirmed to run on this Mac", never "in the cloud").
+ */
+export function modelPlacePhrase(
+  backend: string | null | undefined,
+  model: string | null | undefined,
+  baseUrl?: string | null,
+): string {
+  const where = modelLocation(backend, model, baseUrl);
+  const who = modelServiceName(backend, model, baseUrl);
+  switch (where) {
+    case "local":
+      return "runs on this Mac";
+    case "remote":
+      return `runs in the cloud on ${
+        backend === "openrouter" || backend === "custom" ? who : "ollama.com"
+      }`;
+    case "network":
+      return `runs on another machine in your network (${who})`;
+    case "unknown":
+      return `is not confirmed to run on this Mac (${who})`;
+  }
 }

@@ -17,6 +17,7 @@ import {
   isCloudModel,
   isOllamaCloudModel,
   mayRunOnThisMac,
+  modelPlacePhrase,
 } from "../lib/model-locality";
 import { resolveModelLocality } from "../lib/model-locality-resolve";
 // Perf review M29 (2026-06-09): the agent-loop package (runner + dispatch +
@@ -245,12 +246,14 @@ export interface ChatSendConfig {
 export interface CloudSendRequest {
   /** "route": auto-route picked a cloud model for a so-far-local chat.
    *  "local-route-unavailable": a local route matched but cannot run, and the
-   *  active model is in the cloud. */
+   *  active model is not known to run on this Mac. */
   reason: "route" | "local-route-unavailable";
   routeLabel: string;
   /** The model the message would go to, and who runs it. */
   model: string;
   provider: string;
+  /** Where that model runs, as a verb phrase true for every location. */
+  place: string;
   /** Private context that would accompany the message. */
   includes: string[];
 }
@@ -549,6 +552,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                   routeLabel: decision.label,
                   model: decision.model,
                   provider: cloudProviderLabel(decision.backend, decision.model),
+                  place: modelPlacePhrase(decision.backend, decision.model),
                   includes: cloudIncludes(),
                 }).catch(() => false)) ?? false;
               if (ctrl.signal.aborted) return;
@@ -556,14 +560,15 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               else honor = false;
             }
           } else if (!honor && activeIsCloud && !routeIsCloud) {
-            // A local route matched but its model is not loaded; the active
-            // model is remote. Never fall back to the cloud silently.
+            // A local route matched but its model is not loaded, and the active
+            // model may run off this Mac. Never fall back to it silently.
             const ok =
               (await confirmCloudSend?.({
                 reason: "local-route-unavailable",
                 routeLabel: decision.label,
                 model: status.model,
                 provider: cloudProviderLabel(status.backend, status.model),
+                place: modelPlacePhrase(status.backend, status.model),
                 includes: cloudIncludes(),
               }).catch(() => false)) ?? false;
             if (ctrl.signal.aborted) return;
@@ -571,7 +576,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               if (isStreamConvActive()) {
                 onRouted?.(null);
                 setErr(
-                  `Not sent: this message matched the local route "${decision.label}" (${decision.model}), but that model isn't loaded and the active model runs in the cloud. Load ${decision.model}, then resend.`,
+                  `Not sent: this message matched the local route "${decision.label}" (${decision.model}), but that model isn't loaded and the active model ${modelPlacePhrase(status.backend, status.model)}. Load ${decision.model}, then resend.`,
                 );
               }
               if (abortRef.current === ctrl) abortRef.current = null;

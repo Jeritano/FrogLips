@@ -154,12 +154,14 @@ not yet confirmed to be cloud), the classifier is skipped so your message is
 not sent to the cloud just to pick a route.
 
 **Cloud routes:** cloud models are marked ☁ in the route editor and on the route
-chip. The first time a route would move a conversation that has stayed on this
+chip; a model Froglips cannot place is marked ☁ too and labelled "unconfirmed".
+The first time a route would move a conversation that has stayed on this
 Mac (or may have) to a cloud model, Froglips asks first and names the provider. A custom
 backend on another machine (LAN, VPN or tailnet address) counts as leaving this
 Mac for this check. If a message
-matches a local route whose model is not loaded while a cloud model is active,
-Froglips asks before sending it to the cloud model instead.
+matches a local route whose model is not loaded while the active model is a
+cloud model (or one not confirmed to run on this Mac), Froglips asks before
+sending it to the active model instead, and says which of the two it is.
 
 **Configurations:** save a whole set of routes as a named **configuration**
 (e.g. "Hybrid cloud+local", "All-local private"), add **notes**, and switch

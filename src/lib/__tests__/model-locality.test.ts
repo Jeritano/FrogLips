@@ -10,6 +10,8 @@ import {
   isOllamaCloudTag,
   mayRunOnThisMac,
   modelLocation,
+  modelPlacePhrase,
+  modelPlaceTag,
   registerCustomBackendHosts,
   registerRemoteOllamaModels,
   __resetOllamaLocalityForTests,
@@ -60,6 +62,32 @@ describe("model locality", () => {
     // Request tuning still treats it as a local model.
     expect(isOllamaCloudModel("gpt")).toBe(false);
     expect(cloudProviderLabel("ollama", "gpt")).toContain("not confirmed");
+  });
+
+  it("describes each location truthfully: an unplaced model is unconfirmed, not cloud", () => {
+    registerRemoteOllamaModels([
+      { id: "llama3.1:8b", remote: false },
+      { id: "big:latest", remote: true },
+    ]);
+    registerCustomBackendHosts([
+      { id: "lan", base_url: "http://192.168.1.20:8000/v1", name: "Box" },
+      { id: "api", base_url: "https://api.example.com/v1", name: "Hosted" },
+    ]);
+    expect(modelPlacePhrase("ollama", "llama3.1:8b")).toBe("runs on this Mac");
+    expect(modelPlacePhrase("mlx", "mlx-community/x")).toBe("runs on this Mac");
+    expect(modelPlacePhrase("ollama", "big")).toBe("runs in the cloud on ollama.com");
+    expect(modelPlacePhrase("openrouter", "a/b")).toBe("runs in the cloud on OpenRouter");
+    expect(modelPlacePhrase("custom", "api")).toContain("in the cloud on Hosted (api.example.com)");
+    expect(modelPlacePhrase("custom", "lan")).toContain("another machine");
+    const unplaced = modelPlacePhrase("ollama", "renamed-copy:latest");
+    expect(unplaced).toBe("is not confirmed to run on this Mac (Ollama)");
+    expect(unplaced).not.toContain("cloud");
+    expect(modelPlaceTag("ollama", "llama3.1:8b")).toBe("");
+    expect(modelPlaceTag("ollama", "big")).toBe("cloud");
+    expect(modelPlaceTag("custom", "lan")).toBe("network");
+    expect(modelPlaceTag("ollama", "renamed-copy:latest")).toBe("unconfirmed");
+    // Privacy still treats the unplaced model as leaving this Mac.
+    expect(isCloudModel("ollama", "renamed-copy:latest")).toBe(true);
   });
 
   it("a listing that cannot tell keeps what is known", () => {

@@ -9,6 +9,7 @@ import {
   cloudProviderLabel,
   isCloudModel,
   modelLocation,
+  modelServiceName,
 } from "../lib/model-locality";
 import { loadRoutes } from "../lib/chat-router";
 import {
@@ -283,7 +284,9 @@ export function PrivacyPanel({
                 <strong>
                   {location === "network"
                     ? `Model on another machine active (${active?.model} via ${provider}).`
-                    : `Cloud model active (${active?.model} via ${provider}).`}
+                    : location === "unknown"
+                      ? `Model not confirmed to run on this Mac (${active?.model} via ${modelServiceName(active?.backend, active?.model)}).`
+                      : `Cloud model active (${active?.model} via ${provider}).`}
                 </strong>{" "}
                 Each message you send goes to {provider} together with this
                 chat&apos;s earlier messages, attached images and any tool
