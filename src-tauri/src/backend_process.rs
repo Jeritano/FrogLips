@@ -1161,15 +1161,19 @@ mod tests {
                 .filter_map(|(k, v)| Some((k.to_str()?.into(), v?.to_str()?.into())))
                 .collect()
         };
+        // A stand-in program: the command is only built, never run, and the
+        // test must not depend on ollama being installed.
+        let daemon = || ollama_daemon_command_with(std::ffi::OsStr::new("/usr/bin/true"), None);
         crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
-        let cmd = ollama_daemon_command(None).unwrap();
+        let cmd = daemon().unwrap();
         assert!(env(&cmd).contains(&("ALL_PROXY".into(), "socks5h://127.0.0.1:9050".into())));
         // While the choice is unknown it would keep a stand-in proxy for good.
         crate::net::hold_outbound("settings could not be read");
-        let err = ollama_daemon_command(None).unwrap_err().to_string();
+        let err = daemon().unwrap_err().to_string();
         assert!(err.starts_with("settings could not be read"), "{err}");
         crate::net::resume_outbound();
-        assert!(ollama_daemon_command(None).is_ok());
+        assert!(daemon().is_ok());
+        crate::net::set_proxy(None);
     }
 
     #[test]
