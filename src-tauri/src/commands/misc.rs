@@ -968,6 +968,17 @@ fn validate_settings_patch(
                         }
                     }
                 }
+                // Server addresses the bot token is sent to, by the connectors' own rule.
+                let server_key = match channel.as_str() {
+                    "matrix" => Some("homeserver"),
+                    "mattermost" => Some("server_url"),
+                    _ => None,
+                };
+                if let Some(key) = server_key {
+                    let raw = c.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+                    crate::messaging::normalize_base_url(raw)
+                        .map_err(|e| format!("messaging.{channel}.{key}: {e}"))?;
+                }
             }
         }
     }
@@ -1341,6 +1352,34 @@ mod settings_validation_tests {
         // Without a new key the list still saves.
         assert!(validate_settings_patch(&patch("", "")).is_ok());
         assert!(validate_settings_patch(&patch("__keychain__", "")).is_ok());
+    }
+
+    #[test]
+    fn a_chat_server_address_that_would_send_the_token_in_clear_is_not_saved() {
+        let patch = |channel: &str, key: &str, url: &str| {
+            obj(&format!(
+                r#"{{"messaging":{{"{channel}":{{"enabled":true,"allowed_user_ids":["u1"],"{key}":"{url}"}}}}}}"#
+            ))
+        };
+        for (channel, key) in [("matrix", "homeserver"), ("mattermost", "server_url")] {
+            for url in [
+                "http://localhost:1@chat.example.org",
+                "http:chat.example.org",
+            ] {
+                let err = validate_settings_patch(&patch(channel, key, url)).unwrap_err();
+                assert!(err.contains(key), "{err}");
+            }
+            for url in [
+                "https://chat.example.org",
+                "chat.example.org",
+                "http://127.0.0.1:8008",
+            ] {
+                assert!(
+                    validate_settings_patch(&patch(channel, key, url)).is_ok(),
+                    "{url}"
+                );
+            }
+        }
     }
 
     #[test]

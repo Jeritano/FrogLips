@@ -141,30 +141,49 @@ impl Backoff {
     }
 }
 
-/// Validate + normalize a user-configured server base URL (Matrix homeserver,
-/// Mattermost server). Rejects plaintext `http://` to a non-localhost host —
-/// that would send the bearer token in clear and invites trivial SSRF to
-/// internal services (review M7). A bare host with no scheme is assumed https.
-/// Returns the trimmed base with any trailing '/' removed.
+/// Validate and normalize a user-configured server base URL (Matrix
+/// homeserver, Mattermost server), read with the URL parser the requests use.
+/// A bare host counts as https. Only https, or plain http to this Mac, is
+/// accepted, so the bearer token never travels unencrypted to another
+/// machine (review M7); a user name, password, query or fragment is refused.
+/// Returns the parsed address with no trailing '/'.
 pub fn normalize_base_url(raw: &str) -> Result<String, String> {
-    let t = raw.trim().trim_end_matches('/');
+    let t = raw.trim();
     if t.is_empty() {
         return Err("empty server url".into());
     }
     let lower = t.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        let is_local = host == "localhost"
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host.ends_with(".localhost");
-        if !is_local {
-            return Err(format!(
-                "refusing plaintext http:// to '{host}' — use https:// (http is only allowed to localhost)"
-            ));
-        }
+    // A value that names no scheme of its own is a host name.
+    let names_scheme =
+        lower.contains("://") || lower.starts_with("http:") || lower.starts_with("https:");
+    let text = if names_scheme {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let url = url::Url::parse(&text).map_err(|e| format!("invalid server url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "the server url must start with https:// (got {}://)",
+            url.scheme()
+        ));
     }
-    Ok(t.to_string())
+    let host = url.host_str().unwrap_or_default().to_string();
+    if host.is_empty() {
+        return Err("the server url has no host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("the server url must not contain a user name or password".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("the server url must not contain '?' or '#'".into());
+    }
+    if !crate::net::key_may_travel(&url) {
+        return Err(format!(
+            "refusing plaintext http:// to '{host}' — use https:// (http is only allowed to this Mac)"
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 /// Fingerprint a channel's effective config (token + allowlist + non-secret
@@ -845,7 +864,15 @@ mod tests {
         );
         assert_eq!(
             normalize_base_url("chat.example.com").unwrap(),
-            "chat.example.com"
+            "https://chat.example.com"
+        );
+        assert_eq!(
+            normalize_base_url("chat.example.com:8065").unwrap(),
+            "https://chat.example.com:8065"
+        );
+        assert_eq!(
+            normalize_base_url("HTTPS://Chat.Example.com/team/").unwrap(),
+            "https://chat.example.com/team"
         );
         // http to a non-localhost host is refused (token would go in clear).
         assert!(normalize_base_url("http://matrix.example.com").is_err());
@@ -853,7 +880,41 @@ mod tests {
         // http to localhost is allowed (dev / self-hosted on the same box).
         assert!(normalize_base_url("http://localhost:8065").is_ok());
         assert!(normalize_base_url("http://127.0.0.1:8008").is_ok());
+        assert!(normalize_base_url("http://[::1]:8008").is_ok());
         assert!(normalize_base_url("   ").is_err());
+    }
+
+    #[test]
+    fn plaintext_spellings_that_reach_another_host_are_refused() {
+        // Each reaches chat.example.org over plain http.
+        for raw in [
+            "http://localhost:1@chat.example.org",
+            "http://localhost:@chat.example.org",
+            "http://127.0.0.1:x@chat.example.org",
+            "http:chat.example.org",
+            "http:/chat.example.org",
+            "http:\\\\chat.example.org",
+            "HTTP:chat.example.org",
+            "ht\ttp://chat.example.org",
+            "http://localhost.chat.example.org",
+        ] {
+            let got = normalize_base_url(raw);
+            assert!(got.is_err(), "{raw:?} -> {got:?}");
+        }
+        // A sign-in part, query or fragment is refused even over https.
+        for raw in [
+            "https://user@chat.example.org",
+            "https://chat.example.org/?x=1",
+            "https://chat.example.org/#x",
+            "ws://localhost:8065",
+        ] {
+            assert!(normalize_base_url(raw).is_err(), "{raw}");
+        }
+        // The address returned is what the parser reads, so its host is checked.
+        assert_eq!(
+            normalize_base_url("http:localhost:8065").unwrap(),
+            "http://localhost:8065"
+        );
     }
 
     #[test]
