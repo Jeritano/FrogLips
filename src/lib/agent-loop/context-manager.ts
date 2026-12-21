@@ -21,6 +21,8 @@ import type { Message } from "../../types";
 import { stripRoleFraming } from "./untrusted-fence";
 import { splitUserText } from "./outside-text";
 import { userMessageHoldsPaste } from "./pasted-text";
+import { REGISTRY_BY_NAME } from "./tool-registry";
+import { isKnownMcpTool } from "./mcp-tools";
 
 /** Conservative default context window when the model is unknown. */
 export const DEFAULT_CONTEXT_TOKENS = 8192;
@@ -186,6 +188,14 @@ function truncateToolBody(body: string, headBytes: number): string {
  * or model) knows it is lossy and not an actual assistant statement.
  */
 
+/** A tool name as the digest shows it: only a built-in or discovered MCP
+ *  tool is named; any other name was written by the model. */
+function digestToolName(name: unknown): string {
+  return typeof name === "string" && (REGISTRY_BY_NAME.has(name) || isKnownMcpTool(name))
+    ? name
+    : "an unknown tool";
+}
+
 /**
  * One line of the digest. The digest is a system message, so it holds only
  * what the user wrote and which tools ran; tool output and model text, which
@@ -194,11 +204,11 @@ function truncateToolBody(body: string, headBytes: number): string {
 function digestLine(m: Message): string | null {
   const raw = m.content ?? "";
   if (m.role === "tool") {
-    return `Tool result (${m.tool_name || "tool"}, ${raw.length} characters, content omitted)`;
+    return `Tool result (${digestToolName(m.tool_name)}, ${raw.length} characters, content omitted)`;
   }
   if (m.role === "assistant") {
     if (m.tool_calls?.length) {
-      const names = m.tool_calls.map((t) => t.function?.name ?? "?").join(", ");
+      const names = m.tool_calls.map((t) => digestToolName(t?.function?.name)).join(", ");
       return `Assistant: (called tools: ${names})`;
     }
     return raw.trim()

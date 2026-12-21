@@ -396,6 +396,11 @@ function validateMcpArgs(
  */
 const MCP_TOOL_SCHEMAS: Map<string, Record<string, unknown>> = new Map();
 
+/** True when `name` is an MCP tool found by the latest discovery pass. */
+export function isKnownMcpTool(name: string): boolean {
+  return MCP_TOOL_SCHEMAS.has(name);
+}
+
 /** Internal: called by discoverMcpTools to keep the schema cache fresh. */
 function rememberMcpToolSchema(
   fullName: string,
