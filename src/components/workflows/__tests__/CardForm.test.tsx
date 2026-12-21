@@ -322,14 +322,14 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
   });
 
-  it("lists the tools a Flow always refuses, and only those", async () => {
+  it("lists the tools a Flow asks a person about, and only those", async () => {
     const h = await mount(
       baseCard({ needsReview: true, tools: ["read_file", "remember", "clipboard_set"] }),
     );
     const banner = h.container.querySelector(".wf-review-banner")!.textContent!;
-    expect(banner).toContain("Always refused here");
+    expect(banner).toContain("Ask you about every call");
     const line = Array.from(h.container.querySelectorAll(".wf-review-banner-line")).find((l) =>
-      l.textContent?.includes("Always refused here"),
+      l.textContent?.includes("Ask you about every call"),
     )!;
     expect(Array.from(line.querySelectorAll("code")).map((c) => c.textContent)).toEqual([
       "remember",
@@ -341,7 +341,7 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
     const plain = await mount(baseCard({ needsReview: true, tools: ["read_file"] }));
     expect(plain.container.querySelector(".wf-review-banner")!.textContent).not.toContain(
-      "Always refused here",
+      "Ask you about every call",
     );
     await plain.cleanup();
   });

@@ -6,6 +6,7 @@ import type {
   WorkflowGraph,
 } from "../../types";
 import type { AgentRunOptions } from "../agent-loop";
+import type { ConfirmDecision } from "../agent-loop/types";
 import { runAgentLoop } from "../agent-loop";
 import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS } from "../agent-loop/dispatch";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
@@ -186,6 +187,14 @@ export interface RunWorkflowOptions extends RunScope {
    */
   askToContinue?: (ask: ContinueQuestion) => Promise<boolean>;
   /**
+   * Ask the person who started the run about one call of a tool only a person
+   * may approve (OUTLIVES_RUN_TOOLS: a memory, the clipboard, a saved or
+   * deleted workflow skill). Only an explicit Allow runs the call, and the
+   * answer covers that call alone. Absent (scheduled runs), those tools are not
+   * offered to the cards and a call to one is refused.
+   */
+  askPerson?: AgentRunOptions["requestConfirmation"];
+  /**
    * Pre-formatted "About You" profile block. When set, it is prepended as a
    * system message to every card's agent run so workflow agents share the
    * same user context as normal chat. Built by `formatUserProfile`.
@@ -314,6 +323,46 @@ async function askToContinue(
   }
 }
 
+/**
+ * `gate` for every tool except those only a person may approve
+ * (OUTLIVES_RUN_TOOLS). Those go to `askPerson`, with no run-wide choices, and
+ * run only on the person's explicit Allow; with no one to ask they are refused.
+ * Neither a card's auto-approve nor any other gate answers for them.
+ */
+function withPersonOnlyTools(
+  gate: AgentRunOptions["requestConfirmation"],
+  askPerson: RunWorkflowOptions["askPerson"],
+): AgentRunOptions["requestConfirmation"] {
+  return async (toolName, args, risk, context) => {
+    if (!OUTLIVES_RUN_TOOLS.has(toolName)) {
+      return gate(toolName, args, risk, context);
+    }
+    if (!askPerson) return { approve: false, reason: "needs_person" };
+    let decision: ConfirmDecision;
+    try {
+      decision = await askPerson(toolName, args, risk, {
+        ...context,
+        offersRunChoices: false,
+      });
+    } catch (e) {
+      logDiag({
+        level: "warn",
+        source: "workflow",
+        message: `could not ask about ${toolName}; the call was refused`,
+        detail: e,
+      });
+      return { approve: false, reason: "user_deny" };
+    }
+    if (decision.approve && decision.reason === "user_allow") {
+      return { approve: true, reason: "user_allow" };
+    }
+    return {
+      approve: false,
+      reason: decision.reason === "aborted" ? "aborted" : "user_deny",
+    };
+  };
+}
+
 /** Default confirmation gate for cards that have NOT opted into unattended:
  *  deny every dangerous call. A tool only a person may approve says so, since
  *  turning on unattended would not let it run either. */
@@ -324,8 +373,8 @@ const denyAll: AgentRunOptions["requestConfirmation"] = async (toolName) => ({
 
 /**
  * Approve everything EXCEPT irreversible tools and tools whose effect outlasts
- * the run (OUTLIVES_RUN_TOOLS: a person approves each of those, and an
- * unattended card has nobody to ask). Used for cards with
+ * the run (OUTLIVES_RUN_TOOLS: only a person approves those, through
+ * withPersonOnlyTools, so this gate refuses them). Used for cards with
  * `unattended === true`. Irreversible tools (`delete_path` / `kill_process` /
  * `agent_undo`) destroy state in ways no later agent call can recover, so a
  * non-interactive blanket approval must NOT satisfy them — they always require
@@ -467,16 +516,20 @@ function buildCardOptions(
     "ollama") as AgentRunOptions["backend"];
 
   // Approval gate. Per the workflow UX contract, the per-card `unattended`
-  // checkbox in the CardForm is the SOLE approval surface. When checked, the
-  // card runs the tool calls it issues without prompting, except irreversible
-  // tools, tools whose effect outlasts the run, and calls the risk check marks
-  // destructive or piped from the network (see approveAll). The user opted in
-  // explicitly at edit time on their own machine.
+  // checkbox in the CardForm is the approval surface. When checked, the card
+  // runs the tool calls it issues without prompting, except irreversible tools
+  // and calls the risk check marks destructive or piped from the network (see
+  // approveAll). The user opted in explicitly at edit time on their own machine.
   //
   // When unchecked, the card uses the caller-supplied gate (default deny-all),
   // so a card without the checkbox NEVER auto-runs a dangerous tool.
-  const requestConfirmation: AgentRunOptions["requestConfirmation"] =
-    card.unattended ? approveAll : (opts.requestConfirmation ?? denyAll);
+  //
+  // Either way, a tool whose effect outlasts the run asks the person who
+  // started the run, and is refused when nobody can answer.
+  const requestConfirmation = withPersonOnlyTools(
+    card.unattended ? approveAll : (opts.requestConfirmation ?? denyAll),
+    opts.askPerson,
+  );
 
   // A card may pin its own model; null/absent/empty-string all fall back to
   // the run default. `??` alone would let `""` through and the agent loop
@@ -543,6 +596,8 @@ function buildCardOptions(
     workflowRunId: opts.workflowRunId ?? null,
     // Lets this card's run use the workflow-only tools on this run's pad.
     workflowPad: env.pad ?? null,
+    // With nobody to ask, tools only a person may approve are not offered.
+    noPersonToAsk: opts.askPerson == null,
     // Named on the card's approvals; marks the run as one nobody may watch.
     origin: { kind: "flow", label: card.name },
     // One record per card of what it has read and which sites the card's own

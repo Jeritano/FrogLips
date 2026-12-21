@@ -225,8 +225,8 @@ export function dangerousCapabilities(
     : [...named];
 }
 
-/** Tools the card can name whose effect outlasts the run. A Flow never runs
- *  them: a person approves each call, and a Flow has no one to ask. */
+/** Tools the card can name whose effect outlasts the run. Each call asks the
+ *  person in a run they started; a scheduled run neither offers nor runs them. */
 export function needsPersonTools(card: WorkflowCard, presets: Presets): string[] {
   const list = cardAllowlist(card, presets);
   return list == null

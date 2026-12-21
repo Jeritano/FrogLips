@@ -175,7 +175,7 @@ export function SkillsPanel({
             <EmptyState
               icon={<Wrench size={24} />}
               heading="No skills saved"
-              sub="Saving a skill (`workflow_save_skill`) needs a person to approve each call, and a Flow has no one to ask, so Flow cards do not save new skills. Skills saved earlier are listed here and survive across runs of this workflow."
+              sub="Agents save skills with `workflow_save_skill`, and you approve each save yourself in a run you start (scheduled runs do not save skills). Saved skills survive across runs of this workflow."
               data-testid="skills-panel-empty"
             />
           ) : (

@@ -693,3 +693,25 @@ describe("summarizeToolCall", () => {
     );
   });
 });
+
+describe("a run nobody can answer approvals for", () => {
+  const lasting = ["remember", "clipboard_set", "workflow_save_skill", "workflow_delete_skill"];
+
+  it("neither offers nor runs tools only a person may approve", () => {
+    const perms = resolvePermissions({ toolAllowlist: [...lasting, "read_file"], noPersonToAsk: true });
+    for (const t of lasting) expect(checkToolPermission(perms, t).ok, t).toBe(false);
+    for (const t of ["remember", "clipboard_set"]) {
+      const r = checkToolPermission(perms, t);
+      if (!r.ok) expect(r.message, t).toMatch(/a person must approve each call/);
+    }
+    expect(checkToolPermission(perms, "read_file").ok).toBe(true);
+    // Narrowing keeps the rule.
+    expect(checkToolPermission(narrowPermissions(perms, ["remember"]), "remember").ok).toBe(false);
+  });
+
+  it("leaves them to the approval step when someone can answer", () => {
+    const perms = resolvePermissions({ toolAllowlist: ["remember", "clipboard_set"] });
+    expect(checkToolPermission(perms, "remember").ok).toBe(true);
+    expect(checkToolPermission(perms, "clipboard_set").ok).toBe(true);
+  });
+});

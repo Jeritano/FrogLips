@@ -280,8 +280,8 @@ export function ReviewBanner({
       </Line>
       {personOnly.length > 0 && (
         <Line>
-          Always refused here, because each call needs a person and keeps
-          something after the run:
+          Ask you about every call in a run you start, and are refused in
+          scheduled runs, because they keep something after the run:
           <Tools tools={personOnly} />
         </Line>
       )}

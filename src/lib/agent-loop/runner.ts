@@ -447,9 +447,8 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
     "Enable the card's `unattended` flag and ensure the tool name is in the card's allowlist.",
   needs_person:
     "Not run: this tool keeps something after the run (a memory, the clipboard " +
-    "or a saved workflow skill), so a person must approve each call, and this " +
-    "run approves calls without one. Do not retry it; report what you would " +
-    "have saved instead.",
+    "or a saved workflow skill), so a person must approve each call, and nobody " +
+    "can in this run. Do not retry it; report what you would have saved instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
 // oscillation (which a one-turn-back check never catches) trips the guard.
@@ -1085,6 +1084,7 @@ async function runLeasedAgentLoop(
       switches.mcpServerConfigs,
       switches.computerUseEnabled,
       permissions.flowRun,
+      permissions.noPersonToAsk,
     ),
   };
   msgs.unshift(sysMsg);

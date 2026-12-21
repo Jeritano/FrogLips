@@ -656,7 +656,9 @@ export function WorkflowsPage({ status }: Props) {
         // per-card `unattended` checkbox. Cards with the box checked
         // approve their own tool calls; cards without it fall through to
         // the runner's default deny-all gate, which refuses every
-        // dangerous tool without ever opening a modal.
+        // dangerous tool without ever opening a modal. The one exception,
+        // tools only a person may approve, are asked about by the run
+        // provider in runs started here.
       };
     },
     [status, userProfile, cards],
@@ -830,6 +832,7 @@ export function WorkflowsPage({ status }: Props) {
           initialInput: sampleInput,
           signal,
           askToContinue: run.askToContinue,
+          askPerson: run.askPerson,
         },
       );
       const errored = result.cards.find((c) => c.status === "error");

@@ -300,7 +300,7 @@ describe("runWorkflow — unattended opt-in", () => {
     expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
   });
 
-  it("never approves a tool whose effect outlasts the run, on any unattended run", async () => {
+  it("never auto-approves a tool whose effect outlasts the run, and refuses it with nobody to ask", async () => {
     let gate: AgentRunOptions["requestConfirmation"] | undefined;
     runAgentLoopMock.mockImplementation(async (opts) => {
       gate = opts.requestConfirmation;
@@ -326,6 +326,93 @@ describe("runWorkflow — unattended opt-in", () => {
       expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
       expect((await gate!("cu_click", {}, "privileged")).approve).toBe(true);
     }
+  });
+
+  it("asks the person who started the run about a tool only a person may approve", async () => {
+    for (const unattended of [true, false]) {
+      let opts: AgentRunOptions | undefined;
+      runAgentLoopMock.mockImplementation(async (o) => {
+        opts = o;
+        return "ok";
+      });
+      const askPerson = vi.fn<NonNullable<Parameters<typeof runWorkflow>[2]["askPerson"]>>(
+        async () => ({
+          approve: true,
+          reason: "user_allow",
+          trustRun: true,
+          remember: true,
+          allowHost: true,
+        }),
+      );
+      await runWorkflow(
+        single({ ...unattendedCard(), unattended, tools: ["read_file", "workflow_save_skill"] }),
+        {},
+        { model: "m", askPerson },
+      );
+      // Someone can answer, so the tools are offered.
+      expect(opts!.noPersonToAsk, `unattended=${unattended}`).toBe(false);
+      const gate = opts!.requestConfirmation;
+      const steps = { name: "s", description: "d", steps: [] };
+      // The person's Allow runs that call only: run-wide choices are dropped.
+      expect(await gate("workflow_save_skill", steps, "privileged")).toEqual({
+        approve: true,
+        reason: "user_allow",
+      });
+      expect(askPerson).toHaveBeenCalledWith(
+        "workflow_save_skill",
+        steps,
+        "privileged",
+        expect.objectContaining({ offersRunChoices: false }),
+      );
+      // Other tools keep the card's own gate and never reach the person.
+      askPerson.mockClear();
+      expect((await gate("read_file", {}, "normal")).approve).toBe(unattended);
+      expect(askPerson).not.toHaveBeenCalled();
+    }
+  });
+
+  it("counts only the person's explicit Allow for those tools", async () => {
+    let gate: AgentRunOptions["requestConfirmation"] | undefined;
+    runAgentLoopMock.mockImplementation(async (o) => {
+      gate = o.requestConfirmation;
+      return "ok";
+    });
+    const answers: Array<() => Promise<{ approve: boolean; reason?: "user_allow" | "user_deny" | "aborted" }>> = [
+      async () => ({ approve: true }),
+      async () => ({ approve: false, reason: "user_deny" }),
+      async () => ({ approve: false, reason: "aborted" }),
+      async () => {
+        throw new Error("window closed");
+      },
+    ];
+    let next = 0;
+    await runWorkflow(
+      single({ ...unattendedCard(), tools: ["remember"] }),
+      {},
+      { model: "m", askPerson: () => answers[next++]() },
+    );
+    expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
+    expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
+    expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "aborted" });
+    expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
+  });
+
+  it("does not offer those tools when nobody can answer", async () => {
+    let opts: AgentRunOptions | undefined;
+    runAgentLoopMock.mockImplementation(async (o) => {
+      opts = o;
+      return "ok";
+    });
+    await runWorkflow(
+      single({ ...unattendedCard(), tools: ["read_file", "clipboard_set"] }),
+      {},
+      { model: "m", scheduled: true },
+    );
+    expect(opts!.noPersonToAsk).toBe(true);
+    expect(await opts!.requestConfirmation("clipboard_set", { text: "x" }, "privileged")).toEqual({
+      approve: false,
+      reason: "needs_person",
+    });
   });
 
   it("still denies for a non-unattended card on a scheduled run", async () => {

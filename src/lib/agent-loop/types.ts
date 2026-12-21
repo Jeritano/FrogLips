@@ -114,8 +114,8 @@ export interface ConfirmDecision {
    *   - "aborted"           : run-level abort fired while the modal was open
    *                           OR before the gate had a chance to render
    *   - "unattended_denied" : default deny-all gate fired (no UI involved)
-   *   - "needs_person"      : an auto-approving gate met a tool only a person
-   *                           may approve (OUTLIVES_RUN_TOOLS)
+   *   - "needs_person"      : a gate with nobody to ask met a tool only a
+   *                           person may approve (OUTLIVES_RUN_TOOLS)
    *
    * A request to a site the user did not name is sent only on "user_allow": an
    * approval nobody clicked does not count for it.
@@ -307,6 +307,12 @@ export interface AgentRunOptions {
    * subagents inherit it. Absent outside a Flow.
    */
   workflowPad?: ScratchpadRun | null;
+  /**
+   * True when nobody can answer an approval in this run (a scheduled Flow).
+   * Tools only a person may approve (OUTLIVES_RUN_TOOLS) are then neither
+   * offered nor run; subagents inherit it.
+   */
+  noPersonToAsk?: boolean;
   /**
    * RESUME: prior agent turns rehydrated from a durable checkpoint, to continue
    * an interrupted long run. When present (and non-empty) the runner appends

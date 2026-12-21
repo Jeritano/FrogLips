@@ -527,22 +527,26 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   `"user_allow"` (human clicked Allow), `"user_deny"` (human clicked Deny),
   `"aborted"` (run-level abort fired while the modal was open),
   `"unattended_denied"` (default deny-all gate) or `"needs_person"` (a gate
-  that approves without a person met a tool only a person may approve). The
+  with nobody to ask met a tool only a person may approve). The
   taxonomy is preserved in the audit row's `errorKind`; the model-facing tool body collapses all
   deny paths to a single learnable `kind: "permission_denied"`.
 - **Workflow approval — per-card `unattended` flag** is the only knob. The
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
   to: if `card.unattended === true` the card approves its own tool calls,
-  except `IRREVERSIBLE_TOOLS`, `OUTLIVES_RUN_TOOLS` (refused with reason
-  `needs_person`, whether or not the card is unattended) and calls whose risk
+  except `IRREVERSIBLE_TOOLS`, `OUTLIVES_RUN_TOOLS` and calls whose risk
   class is `destructive` or `pipe-from-network` (MCP tools excepted: they
   always classify as destructive, and arming plus the site choice approve
   them), relying on the
   Rust write-layer + shell-risk classifier as the authoritative gates;
   otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
-  same rule. A card's `verifyCmd` must be one line of visible text (no line
+  same rule. `OUTLIVES_RUN_TOOLS` never reach the card's gate
+  (`withPersonOnlyTools`): in a run the person started they go to
+  `RunWorkflowOptions.askPerson`, the provider's approval window with no
+  run-wide choices, and run only on `reason: "user_allow"`; a scheduled run has
+  no `askPerson`, so the card's run gets `noPersonToAsk` and those tools are
+  neither offered nor run (`needs_person` if called). A card's `verifyCmd` must be one line of visible text (no line
   breaks, control, format, private-use, unassigned, default-ignorable or
   blank-looking characters, and no accent marks without a letter under them);
   `create_flow`, the editor (a single-line field) and the runner refuse other

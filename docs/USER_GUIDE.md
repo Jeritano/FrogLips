@@ -399,12 +399,15 @@ sidebar (the 🧩 Workflows entry).
   destructive or piped from the network (for example a write to a protected,
   startup or settings location, or a destructive shell command); MCP tools are
   not affected by this. Tools that keep something after the run (`remember`,
-  `clipboard_set`, `workflow_save_skill`, `workflow_delete_skill`) need a person
-  for every call, so a Flow refuses them whether or not the box is ticked; the
-  tool picker marks them **needs a person** and the review step lists them.
-  When the box is NOT ticked, a Flow never stops to
-  ask: tools that need approval are refused, and a card that needs one fails at
-  the start with a message saying so. The flag persists with the card.
+  `clipboard_set`, `workflow_save_skill`, `workflow_delete_skill`) need you for
+  every call, whether or not the box is ticked: in a run you start, each call
+  opens the approval window over whatever view is open (only your **Allow**
+  runs it; no answer within 10 minutes counts as no), and a scheduled run does
+  not offer them to the card at all. The tool picker marks them **asks you**
+  and the review step lists them. When the box is NOT ticked, a Flow does not
+  stop to ask about other tools: those that need approval are refused, and a
+  card that needs one fails at the start with a message saying so. The flag
+  persists with the card.
 - **Approved folder** — turning on auto-approve, setting a schedule or arming a
   card records the workspace folder that is open at that moment. Such a card
   only runs in that folder: if the workspace has changed, a manual run asks you
@@ -472,10 +475,10 @@ sidebar (the 🧩 Workflows entry).
   no longer matters which view (Chat/Table/Flows) you happen to be on.
   With `unattended`, scheduled runs approve the same tools as manual runs,
   `run_shell` and MCP tools included; irreversible tools (`delete_path`,
-  `kill_process`, `agent_undo`), tools that keep something after the run
-  (memories, the clipboard, saved workflow skills) and calls the risk check
-  marks destructive or piped from the network are always refused, because
-  nobody is there to confirm them. Schedule only cards whose tools you would let run without
+  `kill_process`, `agent_undo`) and calls the risk check marks destructive or
+  piped from the network are always refused, because nobody is there to
+  confirm them, and tools that keep something after the run (memories, the
+  clipboard, saved workflow skills) are not offered to the card. Schedule only cards whose tools you would let run without
   you, and give an unattended card only the tools it needs.
 - **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
   The form validator matches what the Rust scheduler actually accepts; an

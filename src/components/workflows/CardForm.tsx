@@ -958,11 +958,12 @@ export function CardForm({
             <p className="wf-field-hint" style={{ marginTop: "-4px" }}>
               When checked, this agent runs its tool calls without asking, in
               manual and scheduled runs, inside the folder you approve it for.
-              Irreversible actions such as deleting files stay blocked, and so
-              do tools that keep something after the run (saving a memory,
-              setting the clipboard, saving or deleting a skill), which need a
-              person every time. Unchecked: tools that need approval are
-              refused, because a Flow never stops to ask.
+              Irreversible actions such as deleting files stay blocked. Tools
+              that keep something after the run (saving a memory, setting the
+              clipboard, saving or deleting a skill) ask you about every call
+              in a run you start, checked or not, and are refused in scheduled
+              runs. Unchecked: other tools that need approval are refused,
+              because a Flow does not stop to ask about them.
             </p>
             {draft.needsReview !== true && (
               <CardApprovals
@@ -2369,11 +2370,11 @@ function RouteEditor({
  * so a contributor adding a new tool without categorizing it produces a
  * visible signal instead of silent omission.
  */
-/** Why a tool whose effect outlasts the run never runs in a Flow. */
+/** How a Flow handles a tool whose effect outlasts the run. */
 const NEEDS_PERSON_HINT =
   "Keeps something after the run (a memory, the clipboard or a saved skill), " +
-  "so a person must approve every call. A Flow has no one to ask, so calls " +
-  "to it are refused, with or without auto-approve.";
+  "so you approve every call yourself: a run you start asks you, with or " +
+  "without auto-approve, and a scheduled run does not offer it.";
 
 const ToolPicker = memo(function ToolPicker({
   selected,
@@ -2484,7 +2485,7 @@ const ToolPicker = memo(function ToolPicker({
                         <span className="wf-tool-item-name">{tool}</span>
                         {asks && (
                           <span className="wf-tool-item-note" data-testid={`wf-tool-needs-person-${tool}`}>
-                            needs a person
+                            asks you
                           </span>
                         )}
                         <span className="wf-tool-item-check" aria-hidden="true">

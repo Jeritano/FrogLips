@@ -195,6 +195,8 @@ function buildSubOpts(
     workflowRunId: parent.workflowRunId,
     // A helper works on the scratchpad of the Flow run that started it.
     workflowPad: parent.workflowPad,
+    // Nobody to ask for the parent means nobody to ask for its helpers.
+    noPersonToAsk: parent.noPersonToAsk,
     // Shared by reference: what the child reads counts for the parent too. The
     // child's prompt was written by a model, so it names no hosts.
     egressPolicy: parent.egressPolicy,
