@@ -252,6 +252,12 @@ pub(crate) fn read_tools_refuse(p: &Path) -> bool {
     is_protected_for_read(p) || (in_home_settings_area(p) && !within_workspace(p))
 }
 
+/// True when the read tools may show what is at `p`: inside the workspace
+/// and not a place they refuse.
+pub(super) fn read_tools_open(p: &Path) -> bool {
+    within_workspace(p) && !read_tools_refuse(p)
+}
+
 /// True when `p` goes through a symlink inside the workspace and so reaches a
 /// file the read tools refuse, or one outside the workspace: its name says
 /// nothing about where it leads. Links above the workspace that lead to it
