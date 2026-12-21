@@ -9,10 +9,12 @@
 //! server authenticated (DMARC or aligned DKIM pass), and that is under the
 //! size cap. Because a signed message stays valid when it is delivered again,
 //! it must also name this mailbox in To or Cc, have been written at most 30
-//! minutes before the server received it, sign its From, To or Cc and Date
-//! lines and its whole body, and not be a copy of a message already run
-//! (Message-IDs and signatures are remembered beside the cursor). A header
-//! block that can be read more than one way is refused. The body is parsed on
+//! minutes before the server received it, and not be a copy of a message
+//! already run (Message-IDs and signatures are remembered beside the cursor);
+//! every DKIM signature whose domain may align with the From domain must sign
+//! the From, To or Cc and Date lines and the whole body. A header block that
+//! can be read more than one way, or that hides a signature the server
+//! checked, is refused. The body is parsed on
 //! a separate large-stack thread under a time budget, so malformed mail
 //! cannot crash or stall the app. Mail that is not
 //! accepted is left unread. Send: SMTP through the proxy-aware dialer, marked
