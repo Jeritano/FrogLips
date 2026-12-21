@@ -103,6 +103,22 @@ const SHOWN_AS_DIFF: Record<string, readonly string[]> = {
   apply_patch: ["patch"],
 };
 
+/** True when the diff preview renders `v` in full: text, or a list of
+ *  entries whose own fields are all text. */
+function diffShows(v: unknown): boolean {
+  if (v == null || typeof v === "string") return true;
+  if (!Array.isArray(v)) return false;
+  return v.every(
+    (e) =>
+      e !== null &&
+      typeof e === "object" &&
+      !Array.isArray(e) &&
+      Object.values(e as Record<string, unknown>).every(
+        (f) => f == null || typeof f === "string" || typeof f === "boolean",
+      ),
+  );
+}
+
 /** Shell-like tools: the working folder is shown even when not given. */
 const RUNS_IN_FOLDER = new Set(["run_shell", "task_create", "run_code"]);
 
@@ -153,7 +169,10 @@ export function approvalFields(
   workspaceRoot: string | null = null,
 ): ApprovalField[] {
   const declared = declaredKeys(name);
-  const skip = new Set(SHOWN_AS_DIFF[name] ?? []);
+  // Only text the diff can render is left to it; anything else is listed.
+  const skip = new Set(
+    (SHOWN_AS_DIFF[name] ?? []).filter((k) => diffShows(args[k])),
+  );
   const keys = (declared ?? Object.keys(args)).filter(
     (k) => !skip.has(k) && Object.prototype.hasOwnProperty.call(args, k),
   );

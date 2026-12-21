@@ -55,6 +55,7 @@ import type { ContentOrigin } from "./egress";
 import type { RiskRule } from "./risk";
 import { sanitizePromptLine } from "./untrusted-fence";
 import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
+import { requestMethod } from "./tool-args";
 
 /** Saved workflow skills were written by earlier agent runs. */
 const SAVED_SKILL_NOTE =
@@ -2039,7 +2040,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "api",
       run: async (args, options) => {
-        const method = String(args.method ?? "GET").toUpperCase() as
+        const method = requestMethod(args) as
           | "GET"
           | "POST"
           | "PUT"
@@ -2128,7 +2129,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             : undefined;
         const r = await api.agentCallApi({
           api: String(args.api ?? ""),
-          method: String(args.method ?? "GET").toUpperCase(),
+          method: requestMethod(args),
           path: String(args.path ?? ""),
           query,
           headers,

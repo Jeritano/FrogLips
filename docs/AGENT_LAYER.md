@@ -54,8 +54,10 @@ LOOP (max 20 iterations):
   ↓
   FOR each tool_call:
     parse args (JSON or object); a built-in tool keeps only the keys its
-       schema declares (dispatch.ts normalizeToolArgs), so nothing else can
-       reach the approval, the risk check or the handler
+       schema declares, each brought to its declared type (dispatch.ts
+       normalizeToolArgs, tool-args.ts), so the approval, the heading, the
+       risk check and the handler read the same values; a list or object
+       where text is declared → bad_arguments before any approval
     permission check (permissions.ts): allowlist (absent = all, [] = none),
        tools / MCP servers switched off, Computer Use switch
        → refused: tool_not_allowed | tool_disabled | computer_use_disabled

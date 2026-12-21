@@ -12,6 +12,7 @@ import {
   toolTargets,
 } from "./tool-targets";
 import type { Risk } from "./types";
+import { argText, requestMethod } from "./tool-args";
 
 /**
  * How a tool's risk is determined. The three fixed levels do not depend on the
@@ -77,10 +78,10 @@ async function requestRisk(
   const hasAuth =
     keyed || headers.some((k) => k.toLowerCase() === "authorization");
   const risk = await classified("http", () =>
-    api.agentClassifyHttp(String(args.method ?? "GET").toUpperCase(), hasAuth),
+    api.agentClassifyHttp(requestMethod(args), hasAuth),
   );
   // A body can carry data out whatever the method is.
-  const hasBody = args.body != null && String(args.body).length > 0;
+  const hasBody = argText(args.body).length > 0;
   return hasBody ? atLeast("privileged", risk) : risk;
 }
 
@@ -140,15 +141,15 @@ export async function classifyToolRisk(
     }
     case "by-command":
       return classified("shell", () =>
-        api.agentClassifyShell(String(args.command ?? "")),
+        api.agentClassifyShell(argText(args.command)),
       );
     case "by-code": {
-      const lang = String(args.language ?? "").toLowerCase();
+      const lang = argText(args.language).toLowerCase();
       if (!SHELL_LANGUAGES.has(lang)) return "privileged";
       return atLeast(
         "privileged",
         await classified("shell", () =>
-          api.agentClassifyShell(String(args.code ?? "")),
+          api.agentClassifyShell(argText(args.code)),
         ),
       );
     }
@@ -156,7 +157,7 @@ export async function classifyToolRisk(
       return atLeast(
         "privileged",
         await classified("applescript", () =>
-          api.agentClassifyApplescript(String(args.script ?? "")),
+          api.agentClassifyApplescript(argText(args.script)),
         ),
       );
     case "by-request":

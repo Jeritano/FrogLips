@@ -136,9 +136,13 @@ describe("describeOrigin", () => {
 describe("arguments outside the schema", () => {
   it("are dropped for built-in tools and kept for MCP tools", () => {
     expect(normalizeToolArgs("task_create", { command: "make", title: "x" })).toEqual({
-      command: "make",
+      ok: true,
+      args: { command: "make" },
     });
-    expect(normalizeToolArgs("mcp__a__b", { q: 1, extra: 2 })).toEqual({ q: 1, extra: 2 });
+    expect(normalizeToolArgs("mcp__a__b", { q: 1, extra: 2 })).toEqual({
+      ok: true,
+      args: { q: 1, extra: 2 },
+    });
     const p = parseToolArgs("run_shell", '{"command":"ls","target":"x"}');
     expect(p).toEqual({ ok: true, args: { command: "ls" } });
   });
