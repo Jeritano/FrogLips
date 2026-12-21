@@ -663,12 +663,13 @@ fn prepare_cage_tmp() -> Option<PathBuf> {
 }
 
 /// Temporary folders shared with programs outside the cage, as Seatbelt
-/// regexes matching a folder up to two levels inside one: `/tmp`, `/var/tmp`
-/// and this user's `/var/folders` folders (`T`, `C`, `0`). Command servers
-/// keep their sockets in private folders there (tmux, ssh-agent, editors).
+/// regexes matching any folder inside one: `/tmp`, `/var/tmp` and this
+/// user's `/var/folders` folders (`T`, `C`, `0`, and those folders
+/// themselves). Command servers keep their sockets in private folders there
+/// (tmux, ssh-agent, editors).
 const SHARED_TEMP_FOLDERS: &[&str] = &[
-    "^/private/(var/)?tmp/[^/]+(/[^/]+)?$",
-    "^/private/var/folders/[^/]+/[^/]+/[^/]+(/[^/]+(/[^/]+)?)?$",
+    "^/private/(var/)?tmp/.+$",
+    "^/private/var/folders/[^/]+/[^/]+/[^/]+(/.+)?$",
 ];
 
 /// Socket folders of known command servers in the shared temporary folders,
@@ -3065,6 +3066,7 @@ cd "$1/own-tmp" && /usr/bin/mkfifo p && (echo "own pipe" > p &) && cat p
 
     #[test]
     fn another_programs_socket_cannot_be_moved_into_the_childs_own_folder() {
+        use std::os::unix::fs::PermissionsExt;
         let (d, home) = dummy_home();
         let base = home.parent().unwrap().to_path_buf();
         let own = base.join("own-tmp");
@@ -3082,13 +3084,28 @@ cd "$1/own-tmp" && /usr/bin/mkfifo p && (echo "own pipe" > p &) && cat p
                 let _ = std::io::Write::write_all(&mut &c, b"hello");
             }
         });
-        let (Some(by_file), Some(by_folder), Some(by_name)) = (
+        let (Some(by_file), Some(by_folder), Some(by_name), Some(deep)) = (
             server_folder(None, 0o700),
             server_folder(None, 0o700),
             server_folder(Some(&tmux_like), 0o755),
+            server_folder(None, 0o755),
         ) else {
             return;
         };
+        // A private socket folder three levels down in a shared temporary folder.
+        let deep_dir = deep.path().join("a/b");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        let deep_sock = deep_dir.join("c");
+        std::fs::create_dir(&deep_sock).unwrap();
+        std::fs::set_permissions(&deep_sock, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Ok(deep_listener) = std::os::unix::net::UnixListener::bind(deep_sock.join("s")) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for c in deep_listener.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &c, b"hello");
+            }
+        });
         let script = format!(
             r#"o="$1/own-tmp"
 mv "{file}/server.sock" "$o/moved.sock" 2>/dev/null && echo "socket moved"
@@ -3097,6 +3114,8 @@ mv "{folder}" "$o/moved" 2>/dev/null && echo "folder moved"
 mv "{named}" "$o/named" 2>/dev/null && echo "named folder moved"
 mv "$1/h/.orbstack/run" "$o/engine" 2>/dev/null && echo "engine folder moved"
 mv "$1/h/.orbstack" "$o/engine" 2>/dev/null && echo "engine folder moved"
+mv "{deep}" "$o/deep" 2>/dev/null && echo "deep folder moved"
+/usr/bin/nc -U "$o/deep/s" </dev/null 2>/dev/null; echo
 chmod 755 "{folder}" 2>/dev/null && echo "folder opened"
 /usr/bin/nc -U "$o/moved/server.sock" </dev/null 2>/dev/null; echo
 rm -f "{file}/server.sock" 2>/dev/null; test -S "{file}/server.sock" && echo "socket kept"
@@ -3108,6 +3127,7 @@ mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
             file = by_file.path().display(),
             folder = by_folder.path().display(),
             named = by_name.path().display(),
+            deep = deep_sock.display(),
         );
         let profile = ipc_profile(&home, &own, None);
         let Some(out) = run_caged(&profile, &script, &base) else {
@@ -3118,6 +3138,7 @@ mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
             "folder moved",
             "named folder moved",
             "engine folder moved",
+            "deep folder moved",
             "folder opened",
             "hello",
         ] {
@@ -3138,6 +3159,7 @@ mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
             "folder moved",
             "named folder moved",
             "engine folder moved",
+            "deep folder moved",
         ] {
             assert!(open.contains(moved), "{moved}: {open}");
         }
