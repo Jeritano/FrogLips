@@ -724,9 +724,10 @@ Open the **Diagnostics** panel from the menu.
   (next to the title), and a **Report an issue** link opens the GitHub tracker.
 - **Data backup**: take an online backup of the conversation database. The
   backup is compacted, so text you already deleted is not carried into it, and
-  the file is readable only by your account. A database opened by Froglips
-  0.14.37 cannot be opened by 0.14.36 or earlier, so if you may need to go
-  back to an older version, back it up before updating.
+  the file is readable only by your account. A database a newer Froglips has
+  upgraded cannot be opened by an older one (one opened by 0.14.37 cannot be
+  opened by 0.14.36 or earlier), so if you may need to go back to an older
+  version, back it up before updating.
 - **Export / import**: export your conversations, messages, and memory to a
   versioned JSON file, and import one back. The export holds what you can see
   in each chat (hidden agent-run state is left out) and is readable only by
@@ -734,7 +735,9 @@ Open the **Diagnostics** panel from the menu.
   inside a transaction rather than overwriting it. Imported memories wait in
   the Memory panel's review queue until you approve them, and a system prompt
   that came with an imported conversation is held in that conversation's
-  **Params** panel until you choose **Use as system prompt**.
+  **Params** panel until you choose **Use as system prompt**. A file is
+  refused when one conversation's system prompt and system messages together
+  pass the 1 MiB limit that conversation settings have.
 - **Deleting a conversation** also deletes its conversation-scoped memories and
   any archived copy of its messages.
 
