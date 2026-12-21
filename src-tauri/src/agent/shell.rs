@@ -348,7 +348,7 @@ pub async fn run_shell(
             None
         };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
-        let mut cmd = base_command(&["sh", "-c", &cmd_str]);
+        let mut cmd = base_command(&["/bin/sh", "-c", &cmd_str]);
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);

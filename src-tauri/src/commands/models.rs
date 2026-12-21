@@ -364,7 +364,9 @@ async fn run_ollama_pull_once(
     name: &str,
 ) -> Result<(bool, String), String> {
     const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
-    let mut cmd = tokio::process::Command::new("ollama");
+    let mut cmd = tokio::process::Command::new(
+        crate::backend_process::ollama_program().map_err(|e| e.to_string())?,
+    );
     cmd.arg("pull").arg("--").arg(name);
     match tokio::time::timeout(PULL_TIMEOUT, run_streaming_pull(app, name, cmd)).await {
         Ok(r) => r,
@@ -472,7 +474,9 @@ fn is_ollama_auth_error(stderr: &str) -> bool {
 /// signed in, Ollama reports it and exits cleanly.
 async fn run_ollama_signin() -> Result<(), String> {
     const SIGNIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-    let mut cmd = tokio::process::Command::new("ollama");
+    let mut cmd = tokio::process::Command::new(
+        crate::backend_process::ollama_program().map_err(|e| e.to_string())?,
+    );
     cmd.arg("signin").kill_on_drop(true);
     match tokio::time::timeout(SIGNIN_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(()),
@@ -545,15 +549,20 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     // on a fast connection, and prevents the IPC command from hanging forever
     // if the CLI stalls on auth or network.
     const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
-    let candidates: Vec<(std::path::PathBuf, &str)> = vec![
-        (home.join(".venvs/mlx/bin/hf"), "download"),
-        (std::path::PathBuf::from("hf"), "download"),
-        (home.join(".venvs/mlx/bin/huggingface-cli"), "download"),
-        (std::path::PathBuf::from("huggingface-cli"), "download"),
-    ];
+    // Absolute paths only, each checked like every program the app starts.
+    let candidates: Vec<(std::path::PathBuf, &str)> = [
+        Some(home.join(".venvs/mlx/bin/hf")),
+        crate::programs::find("hf"),
+        Some(home.join(".venvs/mlx/bin/huggingface-cli")),
+        crate::programs::find("huggingface-cli"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|bin| (bin, "download"))
+    .collect();
     let mut last_err = String::from("no huggingface CLI found");
     for (bin, sub) in candidates {
-        if bin.is_absolute() && !bin.exists() {
+        if !crate::programs::trusted(&bin) {
             continue;
         }
         // kill_on_drop: if the timeout fires and we drop the future, the

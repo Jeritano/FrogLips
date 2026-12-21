@@ -28,6 +28,7 @@ mod net;
 mod ollama_library;
 mod parse_helper;
 mod policy;
+mod programs;
 mod quick_prompt;
 mod rag;
 mod redact;
@@ -91,30 +92,35 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 fn ensure_path_for_gui() {
-    // GUI apps launched from Finder/Dock get minimal PATH — extend so `ollama`,
-    // `mlx_lm.server`, and other CLI tools installed in common dirs are findable.
-    let extra = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"];
-    let mut parts: Vec<String> = std::env::var("PATH")
-        .unwrap_or_default()
+    let home = dirs::home_dir();
+    let path = gui_path(&std::env::var("PATH").unwrap_or_default(), home.as_deref());
+    std::env::set_var("PATH", path);
+}
+
+/// GUI apps launched from Finder/Dock get a minimal PATH; extend it so agent
+/// shells find the usual tools. The system and Homebrew folders go before the
+/// home folders this adds. The app's own programs are found by absolute path
+/// (`programs.rs`), never through this PATH.
+fn gui_path(inherited: &str, home: Option<&std::path::Path>) -> String {
+    let mut parts: Vec<String> = inherited
         .split(':')
         .filter(|p| !p.is_empty())
         .map(String::from)
         .collect();
-    if let Some(home) = dirs::home_dir() {
+    let mut add = |p: String| {
+        if !parts.contains(&p) {
+            parts.push(p);
+        }
+    };
+    for p in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"] {
+        add(p.to_string());
+    }
+    if let Some(home) = home {
         for sub in [".local/bin", ".cargo/bin", ".venvs/mlx/bin"] {
-            let p = home.join(sub).to_string_lossy().into_owned();
-            if !parts.contains(&p) {
-                parts.push(p);
-            }
+            add(home.join(sub).to_string_lossy().into_owned());
         }
     }
-    for p in extra {
-        let s = p.to_string();
-        if !parts.contains(&s) {
-            parts.push(s);
-        }
-    }
-    std::env::set_var("PATH", parts.join(":"));
+    parts.join(":")
 }
 
 pub fn run() {
@@ -970,6 +976,22 @@ pub fn run() {
             agent::fs_watcher::shutdown_all();
         }
     });
+}
+
+#[cfg(test)]
+mod gui_path_tests {
+    #[test]
+    fn system_folders_come_before_the_added_home_folders() {
+        let home = std::path::Path::new("/Users/u");
+        let p = super::gui_path("/usr/bin:/bin:/usr/sbin:/sbin", Some(home));
+        let at = |d: &str| p.split(':').position(|x| x == d).unwrap();
+        assert!(at("/opt/homebrew/bin") < at("/Users/u/.local/bin"), "{p}");
+        assert!(at("/usr/local/bin") < at("/Users/u/.cargo/bin"), "{p}");
+        assert!(at("/usr/bin") < at("/Users/u/.venvs/mlx/bin"), "{p}");
+        // A PATH the user set keeps its own order.
+        let p = super::gui_path("/Users/u/.local/bin:/usr/bin", Some(home));
+        assert!(p.starts_with("/Users/u/.local/bin:/usr/bin:"), "{p}");
+    }
 }
 
 #[cfg(test)]

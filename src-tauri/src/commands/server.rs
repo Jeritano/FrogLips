@@ -112,14 +112,18 @@ pub async fn server_status(state: State<'_, ServerHandle>) -> Result<ServerStatu
 }
 
 /// Probe for an installed MLX server by attempting `mlx_lm.server --help`.
-/// Returns Ok(true) if the binary exists on PATH and exits cleanly within
+/// Returns Ok(true) if the binary is found (see `programs.rs`) and exits cleanly within
 /// the timeout; Ok(false) on missing-binary / non-zero exit / timeout. We
 /// never surface an Err here — the wizard treats "probe errored" the same
 /// as "backend unavailable" and the user can still pick a different option.
 #[tauri::command]
 pub async fn mlx_probe() -> bool {
     const MLX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    let fut = tokio::process::Command::new("mlx_lm.server")
+    let Some(program) = crate::mlx_server::server_program() else {
+        return false;
+    };
+    // Under the model server's own sandbox and offline environment.
+    let fut = crate::mlx_server::server_command(&program)
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -188,10 +192,5 @@ fn ollama_binary_present() -> bool {
             return true;
         }
     }
-    if let Ok(path) = std::env::var("PATH") {
-        if std::env::split_paths(&path).any(|d| d.join("ollama").exists()) {
-            return true;
-        }
-    }
-    false
+    crate::programs::find("ollama").is_some()
 }

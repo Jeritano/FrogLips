@@ -251,20 +251,22 @@ fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> 
 /* ── Finding Python ───────────────────────────────────────────────────── */
 
 fn server_script() -> Result<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        let candidate = home.join(".venvs/mlx/bin/mlx_lm.server");
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    which("mlx_lm.server").context("mlx_lm.server not found. Install it with: pip install mlx-lm")
+    server_program().context(
+        "mlx_lm.server not found in ~/.venvs/mlx/bin or the other folders Froglips trusts. \
+         Install it with: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
+    )
+}
+
+/// `mlx_lm.server`, the app's own environment first (see `programs.rs`).
+pub(crate) fn server_program() -> Option<PathBuf> {
+    dirs::home_dir()
+        .map(|h| h.join(".venvs/mlx/bin/mlx_lm.server"))
+        .filter(|p| crate::programs::trusted(p))
+        .or_else(|| crate::programs::find("mlx_lm.server"))
 }
 
 fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
+    crate::programs::find(name)
 }
 
 /// The Python that a pip-installed console script runs under.

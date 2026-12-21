@@ -17,7 +17,22 @@
       { "_note": "cron and at job tables: a job written here runs later outside the shell cage.",
         "path": "/private/var/at", "read": false, "write": true, "sandboxDeny": false },
       { "path": "/var/at", "read": false, "write": true, "sandboxDeny": false },
-      { "path": "/usr/lib/cron", "read": false, "write": true, "sandboxDeny": false }
+      { "path": "/usr/lib/cron", "read": false, "write": true, "sandboxDeny": false },
+      { "_note": "Programs the app itself starts outside the shell cage, in the shared bin folders it looks in first (programs.rs). A child that replaced one would have it run later with the app's rights.",
+        "path": "/usr/local/bin/ollama", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/mlx_lm.server", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/hf", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/huggingface-cli", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/llmpm", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/code", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/usr/local/bin/cursor", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/ollama", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/mlx_lm.server", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/hf", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/huggingface-cli", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/llmpm", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/code", "read": false, "write": true, "sandboxDeny": false },
+      { "path": "/opt/homebrew/bin/cursor", "read": false, "write": true, "sandboxDeny": false }
     ],
 
     "homeRelative": [
@@ -80,6 +95,11 @@
       { "path": "Library/Preferences/com.googlecode.iterm2.plist", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Application Support/com.apple.backgroundtaskmanagementagent", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Application Support/com.joseph.froglips", "read": false, "write": true, "sandboxDeny": false },
+      { "_note": "Folders the app runs programs from outside the shell cage (its PATH, the MLX and llmpm environments, the Hugging Face CLI). Installing there goes through the user's own terminal.",
+        "path": ".local/bin", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".cargo/bin", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".venvs", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".llmpm/venv", "read": false, "write": true, "sandboxDeny": false },
 
       { "_note": "Sourced or loaded as code by shells and their plugin managers, prompts, terminals, window managers, editors, debuggers, REPLs and package managers (a registry or index setting decides what code the next install runs).",
         "path": ".cargo/env", "read": false, "write": true, "sandboxDeny": false },

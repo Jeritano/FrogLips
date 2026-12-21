@@ -107,8 +107,9 @@ pub struct LlmpmServeStatus {
     pub base_url: Option<String>,
 }
 
-/// Resolve the `llmpm` executable. Order: `LLMPM_BIN` env, then PATH, then a
-/// few common install locations (pipx / user-base / project venvs).
+/// Resolve the `llmpm` executable. Order: `LLMPM_BIN` env (the user's own
+/// choice), then llmpm's own environment, then the folders `programs.rs`
+/// trusts. Only paths the agent sandbox cannot replace are used.
 fn llmpm_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("LLMPM_BIN") {
         let pb = PathBuf::from(p);
@@ -116,25 +117,10 @@ fn llmpm_bin() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    // PATH lookup via `which`-style scan of $PATH.
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let cand = dir.join("llmpm");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    // Common fallbacks.
-    if let Some(home) = dirs::home_dir() {
-        for rel in [".local/bin/llmpm", ".llmpm/venv/bin/llmpm"] {
-            let cand = home.join(rel);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    dirs::home_dir()
+        .map(|h| h.join(".llmpm/venv/bin/llmpm"))
+        .filter(|p| crate::programs::trusted(p))
+        .or_else(|| crate::programs::find("llmpm"))
 }
 
 /// llmpm's home: `LLMPM_HOME` when set to an absolute path, else `~/.llmpm`.

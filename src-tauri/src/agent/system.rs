@@ -26,7 +26,8 @@ pub async fn applescript_run(
     // with secrets stripped from the env. The apps a script drives are NOT
     // caged: that is the tool's purpose, so it always asks first
     // (`classify_applescript_risk` never returns "normal").
-    let mut cmd = super::shell::app_scripting_command(&["osascript", "-e", script.as_str()]);
+    let mut cmd =
+        super::shell::app_scripting_command(&["/usr/bin/osascript", "-e", script.as_str()]);
     super::shell::harden_env(&mut cmd, None);
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -190,7 +191,7 @@ pub async fn clipboard_get() -> Result<String, String> {
     if clipboard_is_private() {
         return Err(private());
     }
-    let mut cmd = tokio::process::Command::new("pbpaste");
+    let mut cmd = tokio::process::Command::new("/usr/bin/pbpaste");
     cmd.kill_on_drop(true);
     // capped_output bounds stdout buffering — clipboard contents are unbounded.
     let (out, _err, code) = super::shell::capped_output(cmd, MAX_READ_BYTES, false)
@@ -217,7 +218,7 @@ pub async fn clipboard_set(text: String) -> Result<(), String> {
         }));
     }
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("pbcopy")
+    let mut child = tokio::process::Command::new("/usr/bin/pbcopy")
         .stdin(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -249,7 +250,7 @@ pub async fn open_app(name: String) -> Result<(), String> {
             "app name has illegal characters",
         )));
     }
-    let status = tokio::process::Command::new("open")
+    let status = tokio::process::Command::new("/usr/bin/open")
         .arg("-a")
         .arg(&name)
         .kill_on_drop(true)
@@ -286,7 +287,7 @@ pub async fn show_notification(title: String, body: String) -> Result<(), String
         set b to (system attribute "FROGLIPS_NOTIF_BODY")
         display notification b with title t
     "#;
-    let status = tokio::process::Command::new("osascript")
+    let status = tokio::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(SCRIPT)
         .env("FROGLIPS_NOTIF_TITLE", &title)
@@ -399,7 +400,10 @@ pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<Stri
     // avoids a separate `which` round-trip and keeps the happy path one
     // process spawn.
     for prog in ["code", "cursor"] {
-        match tokio::process::Command::new(prog)
+        let Some(path) = crate::programs::find(prog) else {
+            continue;
+        };
+        match tokio::process::Command::new(path)
             .arg("--goto")
             .arg(&goto_arg)
             .stdout(Stdio::null())
@@ -538,7 +542,7 @@ pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, St
     let shot = dir.join(format!("froglips-screenshot-{stamp}.png"));
 
     // screencapture: -x silent, -t png. No -i (interactive) so it can't hang.
-    let status = tokio::process::Command::new("screencapture")
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
         .arg("-x")
         .arg("-t")
         .arg("png")
