@@ -141,8 +141,9 @@ pub(crate) fn ensure_vec_tables_present(conn: &Connection) -> Result<()> {
     if !vec0_available() {
         return Ok(());
     }
-    // Embeddings of deleted rows never outlive a boot.
-    purge_orphan_vec_rows(conn)?;
+    // Embeddings of deleted rows never outlive a boot; a failure here never
+    // stops the backfills below.
+    purge_orphan_vec_rows_best_effort(conn);
     // RAG chunks (every row has a NOT NULL embedding).
     if table_exists(conn, "rag_chunks")? {
         if let Some(dim) = infer_dim(conn, "rag_chunks", "1=1") {
@@ -186,6 +187,19 @@ pub(crate) fn purge_orphan_vec_rows(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(removed)
+}
+
+/// [`purge_orphan_vec_rows`], logging a failure instead of returning it: the
+/// vector tables are a derived index, so a fault in them never stops the
+/// database from opening, and the next boot tries again.
+fn purge_orphan_vec_rows_best_effort(conn: &Connection) {
+    if let Err(e) = purge_orphan_vec_rows(conn) {
+        crate::diagnostics::warn_with(
+            "db",
+            "removing vectors of deleted rows failed (retried at next start)",
+            serde_json::json!({ "error": e.to_string() }),
+        );
+    }
 }
 
 /// Pure-SQL backfill of `vec_rag_chunks` from `rag_chunks` for rows whose
@@ -1414,11 +1428,11 @@ const MIGRATIONS: &[Migration] = &[
     // v36 — embeddings of deleted memories and chunks are removed. Earlier
     // rungs ran before the vector index was known to be available and so
     // deleted rows without their vectors. Idempotent, and a no-op where the
-    // vector index is unavailable (the boot-time repair covers it later).
+    // vector index is unavailable or fails (the boot-time repair retries it).
     Migration {
         version: 36,
         apply: |conn| {
-            purge_orphan_vec_rows(conn)?;
+            purge_orphan_vec_rows_best_effort(conn);
             Ok(())
         },
     },
@@ -1927,13 +1941,16 @@ pub(crate) fn ensure_images_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Bring the schema connection up to date: record whether vec0 works, run
-/// the migration ladder, then create and repair the vector tables.
+/// Bring the schema connection up to date: run the migration ladder, record
+/// whether vec0 works, then create and repair the vector tables.
 fn prepare_schema(conn: &Connection) -> Result<()> {
-    // Probe vec0 availability on the schema connection and record it
-    // BEFORE the ladder runs, so rungs that delete rows also delete their
-    // vectors. A build/link without vec0 (or an SQLite too old) leaves
-    // VEC0_AVAILABLE false → every vector query uses the linear fallback.
+    // The ladder runs before the probe, so the older rungs skip their vector
+    // work and a fault in the derived vector index never stops the database
+    // from opening. The v36 rung and the repair below remove the vectors of
+    // rows those rungs deleted.
+    setup_schema(conn)?;
+    // A build/link without vec0 (or an SQLite too old) leaves VEC0_AVAILABLE
+    // false → every vector query uses the linear fallback.
     match conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
         Ok(ver) => {
             VEC0_AVAILABLE.store(true, Ordering::Relaxed);
@@ -1948,7 +1965,6 @@ fn prepare_schema(conn: &Connection) -> Result<()> {
             );
         }
     }
-    setup_schema(conn)?;
     // Runtime backfill: user_version advances even when the vec0 rungs were
     // skipped (guarded best-effort), so idempotently create + backfill any
     // missing vec tables here on every boot.
@@ -4260,6 +4276,44 @@ mod tests {
             })
             .unwrap();
         assert_eq!(vec_ids(&conn).0, vec![kept]);
+    }
+
+    /// A vector table the purge cannot clean neither stops the upgrade nor
+    /// the backfill of the other vector table.
+    #[test]
+    fn a_failing_vector_purge_never_stops_the_database_or_the_backfill() {
+        let conn = test_open_in_memory_with_vec();
+        if !vec0_on(&conn) {
+            return;
+        }
+        run_migrations(&conn).expect("full schema");
+        // A table under the vector name without the expected column.
+        conn.execute_batch(&format!("CREATE TABLE {VEC_MEMORIES} (x INTEGER);"))
+            .unwrap();
+        assert!(purge_orphan_vec_rows(&conn).is_err());
+        conn.execute_batch(
+            "INSERT INTO rag_corpora (name, root_path, chunk_count, created_at, updated_at)
+             VALUES ('c', '/tmp', 0, 0, 0);",
+        )
+        .unwrap();
+        let corpus = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
+             VALUES (?1, 'p', 0, 1, 't', ?2)",
+            params![corpus, crate::util::vec_to_blob(&[0.6f32, 0.8])],
+        )
+        .unwrap();
+        let chunk = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 35;").unwrap();
+        run_migrations(&conn).expect("upgrade across v36");
+        assert_eq!(user_version(&conn), latest_version());
+        ensure_vec_tables_present(&conn).expect("boot repair");
+        let indexed: i64 = conn
+            .query_row(&format!("SELECT chunk_id FROM {VEC_RAG_CHUNKS}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(indexed, chunk);
     }
 
     /// A fresh DB run through the ladder lands on the final user_version with
