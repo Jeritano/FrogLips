@@ -139,6 +139,19 @@ export async function installTauriMock(page: Page, opts: MockOptions = {}) {
             return null;
           case "agent_set_workspace":
             return null;
+          // Every agent run holds the workspace through a run lease.
+          case "agent_workspace_status":
+            return { workspace_root: null, unavailable: null };
+          case "agent_run_begin":
+            return {
+              token: `e2e-run-${Math.floor(Math.random() * 1_000_000)}`,
+              workspace_root: null,
+              unavailable: null,
+            };
+          case "agent_run_end":
+            return true;
+          case "agent_run_reset":
+            return 0;
           case "agent_classify_shell":
             return "normal";
           case "agent_classify_applescript":
