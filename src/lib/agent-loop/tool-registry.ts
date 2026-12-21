@@ -3122,7 +3122,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Delete a file or empty directory. A symlink is removed as the link itself; what it points to is kept. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). The result's `undo` says whether agent_undo can bring it back (a folder with links, or over 32 MiB of files, cannot be). ALWAYS requires user approval.",
+        "Delete a file or empty directory. A symlink is removed as the link itself; what it points to is kept. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). The result's `undo` says whether agent_undo can bring it back (a folder with links, or over 32 MiB of files, cannot be); when a recursive delete stops part way, its error says whether agent_undo can put back what it removed. ALWAYS requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3378,7 +3378,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, recreates a deleted file or folder with everything in it, or moves a moved entry back and puts back what it replaced. Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
+        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, recreates a deleted file or folder with everything in it, or moves a moved entry back and puts back what it replaced (when the moved entry is gone, only what it replaced; the result's `note` says so). Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "irreversible",

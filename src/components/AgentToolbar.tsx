@@ -64,8 +64,10 @@ function AgentUndoButton() {
     kind: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
-  // Why the last undo did not happen, shown until the next click.
+  // Why the last undo did not happen, or what part of it could not be done,
+  // shown until the next click.
   const [failure, setFailure] = useState<string | null>(null);
+  const [partly, setPartly] = useState<string | null>(null);
   const confirmer = useTwoClickConfirm();
   const refresh = useCallback(async () => {
     try {
@@ -101,6 +103,24 @@ function AgentUndoButton() {
   }, [refresh]);
   // Shown as text beside the button, whatever entry is on top now (the
   // refused one may have been dropped), until dismissed or the next undo.
+  const partlyNote = partly ? (
+    <span
+      className="agent-status-pill agent-undo-failure"
+      role="status"
+      data-testid="agent-undo-partly"
+      title={`Undo done in part: ${partly}`}
+    >
+      Undo done in part: {partly}
+      <button
+        type="button"
+        className="agent-undo-failure-dismiss"
+        aria-label="Dismiss"
+        onClick={() => setPartly(null)}
+      >
+        ×
+      </button>
+    </span>
+  ) : null;
   const failureNote = failure ? (
     <span
       className="agent-status-pill agent-undo-failure"
@@ -131,6 +151,7 @@ function AgentUndoButton() {
           <RotateCcw size={16} /> Undo (none)
         </button>
         {failureNote}
+        {partlyNote}
       </>
     );
   }
@@ -150,11 +171,13 @@ function AgentUndoButton() {
         disabled={busy}
         onClick={() => {
           setFailure(null);
+          setPartly(null);
           confirmer.request("undo", () => {
             void (async () => {
               setBusy(true);
               try {
-                await api.agentUndoLast();
+                const done = await api.agentUndoLast();
+                if (done?.note) setPartly(done.note);
               } catch (err) {
                 // The reason says whether the entry stays for another try.
                 setFailure(err instanceof Error ? err.message : String(err));
@@ -177,6 +200,7 @@ function AgentUndoButton() {
         )}
       </button>
       {failureNote}
+      {partlyNote}
     </>
   );
 }

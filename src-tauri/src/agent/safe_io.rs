@@ -101,16 +101,39 @@ pub(crate) fn write(path: &Path, bytes: &[u8], must_be_new: bool, mode: u32) -> 
     f.sync_all()
 }
 
-/// Create the new file `path` holding `bytes`, handed to the drive but not
+/// Create the new file `path` holding `bytes` with exactly the permission bits
+/// `mode & 0o777` (the umask does not apply), handed to the drive but not
 /// flushed from its cache: one of a batch that [`flush_batch`] makes durable.
+/// The file is removed again when a step after creating it fails.
 pub(crate) fn write_new_in_batch(path: &Path, bytes: &[u8], mode: u32) -> Result<File> {
-    let mut f = open_write(path, true, mode)?;
-    f.write_all(bytes)?;
-    // SAFETY: `f` is an open file descriptor for the duration of the call.
-    if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
-        return Err(Error::last_os_error());
+    // Owner-only while it is filled, so it is never wider than `mode`.
+    let mut f = open_write(path, true, 0o600)?;
+    let mut fill = || -> Result<()> {
+        f.write_all(bytes)?;
+        let fd = f.as_raw_fd();
+        // SAFETY: `fd` is an open file descriptor for the duration of the calls.
+        if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0
+            || unsafe { libc::fsync(fd) } != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        let _ = Entry::open(path).and_then(|e| e.remove_file());
+        return Err(e);
     }
     Ok(f)
+}
+
+/// [`write_new_in_batch`] for one file, flushed to disk.
+pub(crate) fn write_new_exact(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let f = write_new_in_batch(path, bytes, mode)?;
+    if let Err(e) = flush_batch(&f) {
+        let _ = Entry::open(path).and_then(|e| e.remove_file());
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Make every file of a batch durable: a full flush (`F_FULLFSYNC` on macOS)

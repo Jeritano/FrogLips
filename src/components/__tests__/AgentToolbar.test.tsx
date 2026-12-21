@@ -341,6 +341,19 @@ describe("AgentToolbar undo button", () => {
     expect(failureText(container)).toBeNull();
   });
 
+  it("says what an undo done in part could not do", async () => {
+    agentUndoLastMock.mockResolvedValue({
+      path: "/work/b.txt",
+      note: "the entry moved to /work/b.txt is gone, so it was not moved back to /work/a.txt; what the move replaced is back",
+    });
+    const { container } = await mount(makeProps());
+    await clickTwice(container);
+    const note = container.querySelector('[data-testid="agent-undo-partly"]');
+    expect(note?.textContent).toContain("Undo done in part");
+    expect(note?.textContent).toContain("is gone");
+    expect(failureText(container)).toBeNull();
+  });
+
   it("shows the next entry after an undo that worked", async () => {
     agentUndoLastMock.mockResolvedValue({ path: "/work/proj" });
     const { container } = await mount(makeProps());
@@ -352,5 +365,6 @@ describe("AgentToolbar undo button", () => {
     );
     expect(labels.some((l) => l.includes("Undo (none)"))).toBe(true);
     expect(container.querySelector('[data-testid="agent-undo-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="agent-undo-partly"]')).toBeNull();
   });
 });

@@ -992,6 +992,8 @@ export const api = {
       folder: boolean;
       restored_files: number;
       moved_from?: string;
+      /** What the undo could not do, when it did only part of the change back. */
+      note?: string;
     }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
   agentClearUndoStack: () => invoke<void>("agent_clear_undo_stack"),
   agentGitStatus: (path?: string) =>

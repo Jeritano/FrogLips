@@ -236,12 +236,28 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
                 ));
             }
             // The whole folder is read before it is deleted and recorded as
-            // one undo entry once the delete succeeded, so one agent_undo
-            // recreates it. A folder undo cannot hold is still deleted, and
-            // the result says why it cannot be undone.
+            // one undo entry, so one agent_undo recreates it. A delete that
+            // stops part way records what it removed, and its error says
+            // whether undo can write that back. A folder undo cannot hold is
+            // still deleted, and the result says why it cannot be undone.
             blocking_io(move || {
                 let snap = super::snapshot::FolderSnapshot::read(&root);
-                entry.remove_tree()?;
+                if let Err(e) = entry.remove_tree() {
+                    let undo = match snap
+                        .and_then(|s| super::snapshot::capture_folder_rest(&root, s, "delete_path"))
+                    {
+                        Ok(true) => {
+                            "the delete stopped part way; agent_undo puts back what it removed"
+                                .to_string()
+                        }
+                        Ok(false) => "nothing was deleted".to_string(),
+                        Err(why) => format!(
+                            "the delete may have stopped part way; agent_undo cannot bring back \
+                             what it removed: {why}"
+                        ),
+                    };
+                    return Err(std::io::Error::new(e.kind(), format!("{e}; {undo}")));
+                }
                 Ok(snap.map(|snap| super::snapshot::capture_folder(&root, snap, "delete_path")))
             })
             .await?
@@ -768,6 +784,12 @@ mod tests {
             )
             .unwrap();
             std::fs::write(proj.join("sub/deeper/c.bin"), [0u8, 1, 2, 255]).unwrap();
+            std::fs::write(proj.join("shared.txt"), "group").unwrap();
+            std::fs::set_permissions(
+                proj.join("shared.txt"),
+                std::fs::Permissions::from_mode(0o664),
+            )
+            .unwrap();
 
             let r = block_on(delete_path(s(&proj), true)).unwrap();
             assert!(r.was_dir && r.undo, "{:?}", r.undo_note);
@@ -778,7 +800,10 @@ mod tests {
 
             let done = undo().unwrap();
             assert!(done.folder);
-            assert_eq!(done.restored_files, 3);
+            assert_eq!(done.restored_files, 4);
+            // Exactly the bits they had, whatever the umask.
+            assert_eq!(mode_of(&proj.join("shared.txt")), 0o664);
+            assert_eq!(mode_of(&proj.join("sub/run.sh")), 0o755);
             assert_eq!(
                 std::fs::read_to_string(proj.join("a.txt")).unwrap(),
                 "alpha"
@@ -849,6 +874,180 @@ mod tests {
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
     }
 
+    /// A recursive delete that stops part way (here at a read-only folder)
+    /// records what it removed: one undo writes that back and leaves what
+    /// is still there as it is.
+    #[test]
+    fn a_recursive_delete_that_stops_part_way_can_be_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro/sub")).unwrap();
+            for i in 0..20 {
+                std::fs::write(proj.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
+            }
+            std::fs::write(proj.join("ro/sub/a.txt"), "a").unwrap();
+            std::fs::write(proj.join("ro/sub/b.txt"), "b").unwrap();
+            std::fs::write(proj.join("ro/keep.txt"), "keep").unwrap();
+            let ro = proj.join("ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let unlock =
+                || std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let e = block_on(delete_path(s(&proj), true)).err().unwrap();
+            assert!(e.contains("agent_undo puts back what it removed"), "{e}");
+            // At least the files of the folder inside the read-only one went.
+            assert!(!proj.join("ro/sub/a.txt").exists());
+            let rows = recorded(&proj);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].folder);
+
+            let done = undo().unwrap();
+            assert!(done.folder && done.restored_files >= 2);
+            for i in 0..20 {
+                assert_eq!(
+                    std::fs::read_to_string(proj.join(format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}")
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/a.txt")).unwrap(),
+                "a"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/b.txt")).unwrap(),
+                "b"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/keep.txt")).unwrap(),
+                "keep"
+            );
+            assert_eq!(mode_of(&ro), 0o555, "what was still there is left as it is");
+            assert!(recorded(&proj).is_empty());
+            unlock();
+        });
+    }
+
+    /// The undo of a delete that stopped part way writes only into the folder
+    /// the delete left: another folder at that place keeps the entry until it
+    /// is moved away, and then the whole folder is recreated.
+    #[test]
+    fn a_part_way_delete_undo_writes_only_into_the_folder_it_left() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro/sub")).unwrap();
+            std::fs::write(proj.join("ro/sub/a.txt"), "a").unwrap();
+            let ro = proj.join("ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(block_on(delete_path(s(&proj), true)).is_err());
+            let left = root.join("left");
+            std::fs::rename(&proj, &left).unwrap();
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("new.txt"), "new").unwrap();
+
+            let e = undo().err().unwrap();
+            assert!(
+                e.contains("no longer the folder") && e.contains("kept"),
+                "{e}"
+            );
+            assert!(!proj.join("ro").exists());
+            assert_eq!(
+                std::fs::read_to_string(proj.join("new.txt")).unwrap(),
+                "new"
+            );
+
+            std::fs::rename(&proj, root.join("other")).unwrap();
+            undo().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/a.txt")).unwrap(),
+                "a"
+            );
+            assert_eq!(mode_of(&proj.join("ro")), 0o555);
+            for d in [&ro, &left.join("ro")] {
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
+            }
+        });
+    }
+
+    /// The undo of a delete that stopped part way puts back only what that
+    /// delete removed, not what went missing later by other means.
+    #[test]
+    fn a_part_way_delete_undo_puts_back_only_what_it_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            let ro = proj.join("ro");
+            std::fs::create_dir_all(ro.join("sub")).unwrap();
+            std::fs::write(ro.join("sub/a.txt"), "a").unwrap();
+            std::fs::write(ro.join("keep.txt"), "keep").unwrap();
+            let set = |mode| {
+                std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            set(0o555);
+            assert!(block_on(delete_path(s(&proj), true)).is_err());
+            // Removed afterwards, by hand.
+            set(0o755);
+            std::fs::remove_file(ro.join("keep.txt")).unwrap();
+            set(0o555);
+            let done = undo().unwrap();
+            assert_eq!(done.restored_files, 1);
+            assert_eq!(std::fs::read_to_string(ro.join("sub/a.txt")).unwrap(), "a");
+            assert!(!ro.join("keep.txt").exists());
+            set(0o755);
+        });
+    }
+
+    /// A delete that removes nothing records nothing and says so.
+    #[test]
+    fn a_recursive_delete_that_removes_nothing_records_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro")).unwrap();
+            std::fs::write(proj.join("ro/a.txt"), "a").unwrap();
+            std::fs::set_permissions(proj.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            let e = block_on(delete_path(s(&proj), true)).err().unwrap();
+            assert!(e.contains("nothing was deleted"), "{e}");
+            assert!(recorded(&proj).is_empty());
+            std::fs::set_permissions(proj.join("ro"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        });
+    }
+
+    /// A deleted file comes back with exactly its permission bits.
+    #[test]
+    fn a_deleted_file_comes_back_with_its_permission_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            for (name, mode) in [("run.sh", 0o755), ("shared.txt", 0o664), ("own.txt", 0o600)] {
+                let p = root.join(name);
+                std::fs::write(&p, name).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert!(block_on(delete_path(s(&p), false)).unwrap().undo);
+                assert!(!p.exists());
+                undo().unwrap();
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), name);
+                assert_eq!(mode_of(&p), mode, "{name}");
+            }
+            // A file still there when its edit is undone keeps its own bits.
+            let p = root.join("kept.txt");
+            std::fs::write(&p, "before").unwrap();
+            crate::agent::snapshot::capture(&p, "write_file");
+            std::fs::write(&p, "after").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "before");
+            assert_eq!(mode_of(&p), 0o640);
+        });
+    }
+
     /// Folders come back with their own permission bits, the deleted folder
     /// itself included.
     #[test]
@@ -901,6 +1100,8 @@ mod tests {
             let big: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
             std::fs::write(&from, &big).unwrap();
             std::fs::write(&to, "small").unwrap();
+            std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o664))
+                .unwrap();
             let r = block_on(move_path(s(&from), s(&to), true)).unwrap();
             assert!(r.undo_note.is_none(), "{:?}", r.undo_note);
             assert_eq!(recorded(&to).len(), 1);
@@ -912,6 +1113,8 @@ mod tests {
             assert_eq!(done.moved_from.as_deref(), Some(s(&from).as_str()));
             assert_eq!(std::fs::read(&from).unwrap(), big);
             assert_eq!(std::fs::read_to_string(&to).unwrap(), "small");
+            assert_eq!(mode_of(&to), 0o664);
+            assert!(done.note.is_none());
             assert!(recorded(&to).is_empty() && recorded(&from).is_empty());
         });
     }
@@ -1014,6 +1217,69 @@ mod tests {
             assert!(!c.exists());
             assert_eq!(std::fs::read_to_string(&d).unwrap(), "other");
             assert!(recorded(&d).is_empty());
+        });
+    }
+
+    /// While undo holds the file a move replaced, that file is never thrown
+    /// away: an entry at the destination that is not the moved one keeps the
+    /// undo until it is moved away, and once the moved entry is gone the
+    /// replaced file is put back.
+    #[test]
+    fn a_move_undo_keeps_the_file_it_replaced() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+            std::fs::write(&a, "moved").unwrap();
+            std::fs::write(&b, "replaced").unwrap();
+            block_on(move_path(s(&a), s(&b), true)).unwrap();
+            // Deleted and brought back: the same text under a new file id.
+            block_on(delete_path(s(&b), false)).unwrap();
+            undo().unwrap();
+            let e = undo().err().unwrap();
+            assert!(
+                e.contains("no longer the entry") && e.contains("kept"),
+                "{e}"
+            );
+            assert!(e.contains("move") && e.contains("away first"), "{e}");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "moved");
+            assert_eq!(recorded(&b).len(), 1);
+            // Rewritten in place by another tool (write and rename over it).
+            let tmp = root.join("b.tmp");
+            std::fs::write(&tmp, "moved, edited").unwrap();
+            std::fs::rename(&tmp, &b).unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("kept"), "{e}");
+            // Moved away: the replaced file comes back, and the result says
+            // the moved entry was not moved back.
+            let away = root.join("away.txt");
+            std::fs::rename(&b, &away).unwrap();
+            let done = undo().unwrap();
+            assert!(done.moved_from.is_none());
+            assert!(done.note.unwrap().contains("is gone"));
+            assert_eq!(done.restored_files, 1);
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "replaced");
+            assert_eq!(std::fs::read_to_string(&away).unwrap(), "moved, edited");
+            assert!(!a.exists());
+            assert!(recorded(&b).is_empty());
+        });
+    }
+
+    /// An empty folder a move replaced comes back once the moved entry is gone.
+    #[test]
+    fn a_move_undo_puts_back_a_replaced_folder_once_the_entry_is_gone() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (moved, dir) = (root.join("moved"), root.join("dir"));
+            std::fs::create_dir(&moved).unwrap();
+            std::fs::write(moved.join("f.txt"), "f").unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            block_on(move_path(s(&moved), s(&dir), true)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let done = undo().unwrap();
+            assert!(done.note.is_some());
+            assert!(dir.is_dir());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(!moved.exists());
         });
     }
 
