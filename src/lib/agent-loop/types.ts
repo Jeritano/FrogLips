@@ -114,8 +114,9 @@ export interface ConfirmDecision {
    *   - "aborted"           : run-level abort fired while the modal was open
    *                           OR before the gate had a chance to render
    *   - "unattended_denied" : default deny-all gate fired (no UI involved)
-   *   - "needs_person"      : a gate with nobody to ask met a tool only a
-   *                           person may approve (OUTLIVES_RUN_TOOLS)
+   *   - "needs_person"      : a tool only a person may approve
+   *                           (OUTLIVES_RUN_TOOLS) met a gate with nobody to
+   *                           ask, or nobody answered in time
    *
    * A request to a site the user did not name is sent only on "user_allow": an
    * approval nobody clicked does not count for it.

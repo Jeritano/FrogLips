@@ -268,7 +268,7 @@ describe("WorkflowRunProvider.askPerson", () => {
     }
   });
 
-  it("counts a stopped run or no answer in time as no", async () => {
+  it("counts a stopped run, or no answer in time, as no", async () => {
     vi.useFakeTimers();
     try {
       const ac = new AbortController();
@@ -288,7 +288,7 @@ describe("WorkflowRunProvider.askPerson", () => {
       });
       expect(document.querySelector("[data-testid=agent-confirm-modal]")).not.toBeNull();
       await act(async () => void vi.advanceTimersByTime(600_000));
-      expect(late).toMatchObject({ approve: false, reason: "aborted" });
+      expect(late).toMatchObject({ approve: false, reason: "needs_person" });
       expect(document.querySelector("[data-testid=agent-confirm-modal]")).toBeNull();
     } finally {
       vi.useRealTimers();

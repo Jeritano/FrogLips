@@ -358,7 +358,10 @@ function withPersonOnlyTools(
     }
     return {
       approve: false,
-      reason: decision.reason === "aborted" ? "aborted" : "user_deny",
+      reason:
+        decision.reason === "aborted" || decision.reason === "needs_person"
+          ? decision.reason
+          : "user_deny",
     };
   };
 }

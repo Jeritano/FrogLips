@@ -237,15 +237,22 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       const outer = context?.signal;
       const ac = new AbortController();
       const onAbort = () => ac.abort();
-      const timer = setTimeout(onAbort, QUESTION_TIMEOUT_MS);
+      let unanswered = false;
+      const timer = setTimeout(() => {
+        unanswered = true;
+        ac.abort();
+      }, QUESTION_TIMEOUT_MS);
       if (outer?.aborted) ac.abort();
       else outer?.addEventListener("abort", onAbort, { once: true });
       try {
-        return await requestApproval(toolName, args, risk, {
+        const decision = await requestApproval(toolName, args, risk, {
           ...context,
           offersRunChoices: false,
           signal: ac.signal,
         });
+        return unanswered && !outer?.aborted
+          ? { approve: false, reason: "needs_person" }
+          : decision;
       } finally {
         clearTimeout(timer);
         outer?.removeEventListener("abort", onAbort);

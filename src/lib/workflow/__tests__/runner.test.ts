@@ -377,10 +377,13 @@ describe("runWorkflow — unattended opt-in", () => {
       gate = o.requestConfirmation;
       return "ok";
     });
-    const answers: Array<() => Promise<{ approve: boolean; reason?: "user_allow" | "user_deny" | "aborted" }>> = [
+    const answers: Array<
+      () => Promise<{ approve: boolean; reason?: "user_allow" | "user_deny" | "aborted" | "needs_person" }>
+    > = [
       async () => ({ approve: true }),
       async () => ({ approve: false, reason: "user_deny" }),
       async () => ({ approve: false, reason: "aborted" }),
+      async () => ({ approve: false, reason: "needs_person" }),
       async () => {
         throw new Error("window closed");
       },
@@ -394,6 +397,7 @@ describe("runWorkflow — unattended opt-in", () => {
     expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
     expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
     expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "aborted" });
+    expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "needs_person" });
     expect(await gate!("remember", {}, "privileged")).toEqual({ approve: false, reason: "user_deny" });
   });
 

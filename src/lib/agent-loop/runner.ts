@@ -448,7 +448,7 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
   needs_person:
     "Not run: this tool keeps something after the run (a memory, the clipboard " +
     "or a saved workflow skill), so a person must approve each call, and nobody " +
-    "can in this run. Do not retry it; report what you would have saved instead.",
+    "answered for this run. Do not retry it; report what you would have saved instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
 // oscillation (which a one-turn-back check never catches) trips the guard.
