@@ -10,6 +10,7 @@
  */
 
 import type { Message } from "../../types";
+import { wireHistory } from "../agent-loop/wire-messages";
 import type { RoundtableConfig, Seat, Turn } from "./types";
 
 /** Render one transcript turn as `Speaker: text`. */
@@ -65,7 +66,9 @@ export function buildSystemPrompt(
  * Assemble the message array sent to `seat` for its next turn: a system
  * message + the visible transcript folded into one user message.
  * `conversationId` is a placeholder (the streaming clients require the field
- * on Message but only send role+content).
+ * on Message but only send role+content). Other seats' replies are model
+ * output, so the messages go through the same wire pass as a chat: role
+ * tokens in them are inert.
  */
 export function buildMessages(
   config: RoundtableConfig,
@@ -79,14 +82,14 @@ export function buildMessages(
   const userBody = opener
     ? `You are opening the roundtable. Give your initial position on the topic, as ${seat.name}.`
     : `Conversation so far:\n\n${transcript}\n\nNow respond as ${seat.name}.`;
-  return [
+  return wireHistory([
     {
       conversation_id: conversationId,
       role: "system",
       content: buildSystemPrompt(config, seat),
     },
     { conversation_id: conversationId, role: "user", content: userBody },
-  ];
+  ]);
 }
 
 /** Escape a participant name for use in a RegExp character context. */
