@@ -1115,9 +1115,10 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// The complete environment of a local server: the allowlisted app variables
-/// (`inherited` reads them), then the server's own `env` map (validated), then
-/// the proxy variables. With a proxy, the server's map can't change or unset
-/// the proxy.
+/// (`inherited` reads them), the OpenSSL settings every program the app starts
+/// gets unless the server's confirmed variables name their own, then the
+/// server's own `env` map (validated), then the proxy variables. With a
+/// proxy, the server's map can't change or unset the proxy.
 fn child_env(
     user_env: Option<&HashMap<String, String>>,
     proxy: &[(&'static str, String)],
@@ -1127,6 +1128,12 @@ fn child_env(
         .iter()
         .filter_map(|k| inherited(k).map(|v| (k.to_string(), v)))
         .collect();
+    out.extend(
+        crate::programs::LIBRARY_CONFIG_ENV
+            .iter()
+            .filter(|(k, _)| !user_env.is_some_and(|e| e.contains_key(*k)))
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+    );
     if let Some(env_map) = user_env {
         for (k, v) in env_map {
             // Dynamic-linker keys (LD_*, DYLD_*) would let a saved config
@@ -3718,6 +3725,30 @@ done
             .into_iter()
             .collect();
         assert!(child_env(Some(&bad), &[], inherited).is_err());
+    }
+
+    /// A local server reads no OpenSSL config file or provider module unless
+    /// its own confirmed variables name one.
+    #[test]
+    fn local_server_env_loads_no_openssl_config_unless_its_variables_name_one() {
+        let inherited = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let get = |env: &[(String, String)], k: &str| {
+            env.iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        let env = child_env(None, &[], inherited).unwrap();
+        for (k, v) in crate::programs::LIBRARY_CONFIG_ENV {
+            assert_eq!(get(&env, k), vec![v.to_string()], "{k}");
+        }
+        let own: HashMap<String, String> =
+            [("OPENSSL_CONF".to_string(), "/etc/ssl/corp.cnf".to_string())]
+                .into_iter()
+                .collect();
+        let env = child_env(Some(&own), &[], inherited).unwrap();
+        assert_eq!(get(&env, "OPENSSL_CONF"), vec!["/etc/ssl/corp.cnf"]);
+        assert_eq!(get(&env, "OPENSSL_MODULES"), vec!["/var/empty"]);
     }
 
     #[test]

@@ -261,9 +261,8 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         )]))),
         "agent_browser_screenshot" => Some(sha256_hex(&kv(&[("op", "screenshot")]))),
         "agent_browser_close" => Some(sha256_hex(&kv(&[("op", "close")]))),
-        // MCP server spawn — bind to command + args + env keys (NOT values,
-        // since values may legitimately differ session to session but the
-        // *capability* the user approves is the program + its arg vector).
+        // MCP server spawn — bind to command + args + env keys. Values are
+        // covered by the native confirmation (`mcp::LocalLaunch::identity`).
         "mcp_start_server" => {
             // argv is semantically ordered (do NOT sort).
             let args_joined = p
@@ -272,7 +271,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
                 .map(|a| a.join("\u{1f}"))
                 .unwrap_or_default();
             // env_keys MUST be sorted on BOTH sides — consume side
-            // (`mcp::start_server`) sorts before hashing, and serde-JSON
+            // (`mcp::launch_binding`) sorts before hashing, and serde-JSON
             // round-trips can shuffle key order. Without symmetric sort
             // here, legitimate MCP starts fail with "approval expired"
             // on roughly half of calls. (Infra audit H1, 2026-05-24.)
