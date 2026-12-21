@@ -1433,7 +1433,7 @@ pub fn agent_set_workspace(
     // Propagate the save error like every other settings writer: otherwise the
     // live agent is on the new root while disk still holds the old one.
     let _guard = crate::settings::lock_for_update();
-    let mut s = crate::settings::load();
+    let mut s = crate::settings::load_for_update().map_err(|e| e.to_string())?;
     s.workspace_root = change.root.clone();
     crate::settings::save(&s).map_err(|e| e.to_string())?;
     Ok(change.root)

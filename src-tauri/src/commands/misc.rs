@@ -594,14 +594,23 @@ pub async fn export_diagnostics_bundle(dest_path: String) -> Result<(), String> 
             .ok_or_else(|| anyhow::anyhow!("destination has no parent directory"))?;
         let tmp = parent.join(format!(".froglips-diag-{}.zip.tmp", std::process::id()));
 
+        // Created new and private, and moved through the open folder, so a
+        // symlink swapped in at either name is refused rather than followed.
+        let _ = std::fs::remove_file(&tmp);
         let result = (|| -> anyhow::Result<()> {
-            let file = std::fs::File::create(&tmp)?;
+            let file = crate::agent::safe_io::open_write(&tmp, true, 0o600)?;
             write_zip_sections(file, &section_refs)
         })();
 
         match result {
             Ok(()) => {
-                std::fs::rename(&tmp, &dest_resolved)?;
+                use crate::agent::safe_io::Entry;
+                if let Err(e) = Entry::open(&tmp)
+                    .and_then(|from| from.rename_to(&Entry::open(&dest_resolved)?, true))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
                 Ok(())
             }
             Err(e) => {
@@ -992,7 +1001,8 @@ pub fn settings_set(
     // write can't clobber this one (lost update). MED (2026-05-29).
     let _guard = settings::lock_for_update();
     let proxy_before = crate::net::proxy_url();
-    let mut current = serde_json::to_value(settings::load()).map_err(|e| e.to_string())?;
+    let mut current = serde_json::to_value(settings::load_for_update().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     if let Some(c) = current.as_object_mut() {
         for (k, v) in patch_obj {
             c.insert(k.clone(), v.clone());
@@ -1040,7 +1050,7 @@ pub fn setup_complete_get() -> bool {
 #[tauri::command]
 pub fn setup_complete_set(value: bool) -> Result<(), String> {
     let _guard = settings::lock_for_update();
-    let mut s = settings::load();
+    let mut s = settings::load_for_update().map_err(|e| e.to_string())?;
     s.setup_complete = Some(value);
     settings::save(&s).map_err(|e| e.to_string())
 }

@@ -1113,6 +1113,25 @@ pub fn load() -> Settings {
     s
 }
 
+/// [`load`] for a load → change → save sequence: fails instead of returning
+/// defaults when settings.json exists but cannot be read (permissions, too
+/// many open files), so the caller never saves defaults over the user's file.
+pub fn load_for_update() -> std::io::Result<Settings> {
+    if let Some(p) = settings_path() {
+        match std::fs::metadata(&p).and_then(|_| std::fs::File::open(&p)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("settings.json could not be read ({e}); nothing was changed"),
+                ))
+            }
+        }
+    }
+    Ok(load())
+}
+
 /// Serializes settings read-modify-write sequences across IPC commands.
 /// `settings_set` / `setup_complete_set` / the agent workspace setter all do
 /// load → mutate → save; without a shared lock two near-simultaneous writes
@@ -1971,6 +1990,24 @@ mod tests {
             s.mcp_servers = Some(Vec::new());
             save(&s).expect("removed");
             assert_eq!(keychain_get("mcp:srv"), None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_for_update_refuses_an_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        with_tempdir(|dir| {
+            assert!(load_for_update().is_ok(), "a missing file is a first run");
+            let p = dir.join("settings.json");
+            std::fs::write(&p, r#"{ "theme": "dark" }"#).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::File::open(&p).is_err();
+            if unreadable {
+                assert!(load_for_update().is_err());
+            }
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(load_for_update().unwrap().theme.as_deref(), Some("dark"));
         });
     }
 

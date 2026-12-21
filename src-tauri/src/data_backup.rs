@@ -15,7 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::history::{db_path, get_db, now_unix, with_write_lock};
 
@@ -78,16 +78,34 @@ pub struct ExportMemory {
 
 /* ── Private files ── */
 
-/// Create `path` new and empty with mode 0600.
+/// Create `path` new and empty with mode 0600, refusing a symlink anywhere on
+/// the way.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    opts.open(path)
+    crate::agent::safe_io::open_write(path, true, 0o600)
+}
+
+/// `dest` with its parent folder resolved, so the file operations below can
+/// refuse a symlink anywhere on the path instead of following one swapped in.
+fn resolved_dest(dest: &Path) -> Result<PathBuf> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| anyhow!("destination has no file name"))?;
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent)
+        .with_context(|| format!("cannot resolve {}", parent.display()))?;
+    Ok(parent.join(name))
+}
+
+/// Move the finished `partial` over `dest` through their open folder, without
+/// following a symlink at either name.
+fn publish_partial(partial: &Path, dest: &Path) -> Result<()> {
+    use crate::agent::safe_io::Entry;
+    Entry::open(partial)
+        .and_then(|from| from.rename_to(&Entry::open(dest)?, true))
+        .with_context(|| format!("rename {} -> {}", partial.display(), dest.display()))
 }
 
 /// Force mode 0600 on `path`.
@@ -132,6 +150,10 @@ pub fn backup_database(dest: &Path) -> Result<()> {
     }
     let src_path = db_path()?;
     if dest == src_path {
+        bail!("backup destination must differ from the live database");
+    }
+    let dest = &resolved_dest(dest)?;
+    if std::fs::canonicalize(&src_path).is_ok_and(|p| &p == dest) {
         bail!("backup destination must differ from the live database");
     }
     // Atomic write: stream the online backup into a sibling `.partial-<pid>`
@@ -179,9 +201,7 @@ pub fn backup_database(dest: &Path) -> Result<()> {
     // Atomic rename. POSIX guarantees this is observable as an all-or-nothing
     // swap (assuming `dest` and `dest_partial` live on the same fs — which
     // `with_file_name` guarantees).
-    std::fs::rename(&dest_partial, dest)
-        .with_context(|| format!("rename {} -> {}", dest_partial.display(), dest.display()))?;
-    Ok(())
+    publish_partial(&dest_partial, dest)
 }
 
 /* ── Export ── */
@@ -282,6 +302,7 @@ pub fn export_data(dest: &Path) -> Result<()> {
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
     }
+    let dest = &resolved_dest(dest)?;
     let conn = get_db()?;
     let doc = collect_export(&conn)?;
     let json = serde_json::to_string_pretty(&doc).context("serialize export document")?;
@@ -306,9 +327,7 @@ pub fn export_data(dest: &Path) -> Result<()> {
             .and_then(|_| f.sync_all())
             .with_context(|| format!("write export partial {}", dest_partial.display()))?;
     }
-    std::fs::rename(&dest_partial, dest)
-        .with_context(|| format!("rename {} -> {}", dest_partial.display(), dest.display()))?;
-    Ok(())
+    publish_partial(&dest_partial, dest)
 }
 
 /* ── Import ── */

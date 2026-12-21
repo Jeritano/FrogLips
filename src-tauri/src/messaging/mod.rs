@@ -610,7 +610,9 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
 /// Email UID) so a task restart doesn't replay old history or reset to the
 /// beginning (review M6). Stored next to settings; best-effort (errors ignored).
 pub fn cursor_path(channel: &str) -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join(format!("Froglips/messaging-{channel}.cursor")))
+    // Beside settings.json (same folder in production; relocated with
+    // FROGLIPS_SETTINGS_DIR and kept out of the real profile in tests).
+    crate::settings::config_dir().map(|d| d.join(format!("messaging-{channel}.cursor")))
 }
 pub fn load_cursor(channel: &str) -> Option<String> {
     let p = cursor_path(channel)?;
