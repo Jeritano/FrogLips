@@ -399,7 +399,7 @@ describe("outside content already in the prompt", () => {
     ]);
     backend(fetchFirst("https://elsewhere.test/?q=1"));
     const confirm = answer({ approve: false, reason: "user_deny" });
-    await runAgentLoop(opts("help me", confirm));
+    await runAgentLoop(opts("help me", confirm, { injectSkills: true }));
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(m.webFetch).not.toHaveBeenCalled();
   });
@@ -417,6 +417,7 @@ describe("outside content already in the prompt", () => {
         origin: { kind: "flow", label: "card" },
         toolAllowlist: ["web_fetch"],
         egressPolicy: { mode: "deny" },
+        injectSkills: true,
       }),
     );
     for (const c of seen.mock.calls) prompts.push(String((c[1] as RequestInit)?.body));

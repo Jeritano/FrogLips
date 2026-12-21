@@ -11,6 +11,14 @@ import type { ServerStatus } from "../../types";
 
 const apiMocks = vi.hoisted(() => ({
   agentGetWorkspace: vi.fn(async () => "/Users/me/proj"),
+  agentWorkspaceStatus: vi.fn(async () => ({
+    workspace_root: "/Users/me/proj" as string | null,
+    unavailable: null as string | null,
+  })),
+  agentSandboxStatus: vi.fn(async () => ({
+    active: true,
+    reason: null as string | null,
+  })),
   settingsGet: vi.fn(async () => ({})),
   webProxyStatus: vi.fn(async () => ({
     enabled: false,
@@ -186,6 +194,49 @@ describe("PrivacyPanel trust labeling", () => {
   it("shows the confined workspace path", async () => {
     await mount(st("ollama", "llama3.1:8b"));
     expect(container.textContent).toContain("/Users/me/proj");
+  });
+
+  it("with no folder chosen, says file access is the home folder", async () => {
+    apiMocks.agentWorkspaceStatus.mockResolvedValueOnce({
+      workspace_root: null,
+      unavailable: null,
+    });
+    await mount(st("ollama", "llama3.1:8b"));
+    const ws = container.querySelector('[data-testid="privacy-workspace"]');
+    expect(ws?.textContent).toContain("home folder");
+    expect(ws?.textContent).not.toContain("full filesystem");
+  });
+
+  it("an unreachable folder is shown with file tools off", async () => {
+    apiMocks.agentWorkspaceStatus.mockResolvedValueOnce({
+      workspace_root: null,
+      unavailable: "/Volumes/Drive/proj",
+    });
+    await mount(st("ollama", "llama3.1:8b"));
+    const ws = container.querySelector('[data-testid="privacy-workspace"]');
+    expect(ws?.textContent).toContain("/Volumes/Drive/proj");
+    expect(ws?.textContent).toContain("unavailable");
+  });
+
+  it("shows when the shell sandbox is off and why", async () => {
+    apiMocks.agentSandboxStatus.mockResolvedValueOnce({
+      active: false,
+      reason: "sandbox-exec missing",
+    });
+    await mount(st("ollama", "llama3.1:8b"));
+    const sb = container.querySelector('[data-testid="privacy-sandbox"]');
+    expect(sb?.textContent).toContain("off");
+    expect(sb?.textContent).toContain("sandbox-exec missing");
+    expect(sb?.textContent).toContain("refused");
+  });
+
+  it("says requests to sites you did not name ask once content is read", async () => {
+    await mount(st("ollama", "llama3.1:8b"));
+    const claim = container.querySelector(
+      '[data-testid="privacy-confirm-claim"]',
+    );
+    expect(claim?.textContent).toContain("did not name asks first");
+    expect(claim?.textContent).not.toContain("can run without asking");
   });
 });
 

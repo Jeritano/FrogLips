@@ -3,7 +3,7 @@ import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { api } from "../lib/tauri-api";
 import { AuditLog } from "./AuditLog";
-import type { ServerStatus } from "../types";
+import type { SandboxStatus, ServerStatus } from "../types";
 import {
   cloudProviderLabel,
   isCloudModel,
@@ -34,7 +34,8 @@ export const PANEL_ASKS_FIRST_TOOLS = [
   "delete_path",
   "run_shell",
 ] as const;
-/** Tools the panel says run without a per-call prompt. */
+/** Tools the panel says have no per-call prompt of their own: they ask only
+ *  under the egress rule (a site not named, once the run holds content). */
 export const PANEL_NO_PROMPT_TOOLS = ["web_search", "web_fetch"] as const;
 
 const SHARE_ROWS: Array<{ kind: CloudShareKind; label: string }> = [
@@ -62,6 +63,12 @@ export function PrivacyPanel({
     documents: getCloudShare("documents"),
   }));
   const [workspace, setWorkspace] = useState<string | null>(null);
+  // The chosen folder when it cannot be reached (file tools are off then).
+  const [workspaceUnavailable, setWorkspaceUnavailable] = useState<
+    string | null
+  >(null);
+  // Shell sandbox state; null = not known (not asked yet, or the check failed).
+  const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
 
   // Anonymizing egress proxy (Tor/SOCKS). `proxy` is the editable input;
   // `proxyStatus` is the live reachability of whatever is currently saved.
@@ -135,9 +142,21 @@ export function PrivacyPanel({
     if (!open) return;
     void (async () => {
       try {
-        setWorkspace(await api.agentGetWorkspace());
+        const ws = await api.agentWorkspaceStatus();
+        setWorkspace(ws.workspace_root);
+        setWorkspaceUnavailable(ws.unavailable);
       } catch {
-        setWorkspace(null);
+        setWorkspaceUnavailable(null);
+        try {
+          setWorkspace(await api.agentGetWorkspace());
+        } catch {
+          setWorkspace(null);
+        }
+      }
+      try {
+        setSandbox(await api.agentSandboxStatus());
+      } catch {
+        setSandbox(null);
       }
       try {
         const s = await api.settingsGet();
@@ -282,19 +301,42 @@ export function PrivacyPanel({
 
         <section className="privacy-section">
           <h3>What the agent can touch</h3>
-          <p className="privacy-scope">
-            Workspace:{" "}
-            <code>{workspace ?? "full filesystem (no workspace set)"}</code>
-            {workspace
-              ? " — file reads and writes are confined to this folder."
-              : " — set a workspace to confine file access to one folder."}
-          </p>
+          {workspaceUnavailable ? (
+            <p className="privacy-scope" data-testid="privacy-workspace">
+              Workspace: <code>{workspaceUnavailable}</code> — unavailable, so
+              file and shell tools are off until it is back or you choose
+              another folder.
+            </p>
+          ) : (
+            <p className="privacy-scope" data-testid="privacy-workspace">
+              Workspace:{" "}
+              <code>
+                {workspace ??
+                  "home folder, minus protected locations (no workspace set)"}
+              </code>
+              {workspace
+                ? " — file reads and writes are confined to this folder."
+                : " — set a workspace to confine file access to one folder."}
+            </p>
+          )}
+          {sandbox && (
+            <p
+              className={sandbox.active ? "privacy-muted" : "privacy-scope"}
+              data-testid="privacy-sandbox"
+            >
+              {sandbox.active
+                ? "Shell sandbox: on. Shell commands and code the agent runs stay inside it."
+                : `Shell sandbox: off${sandbox.reason ? ` (${sandbox.reason})` : ""}. Shell, code and AppleScript tools are refused until it is available again.`}
+            </p>
+          )}
           <p className="privacy-muted" data-testid="privacy-confirm-claim">
             File writes, deletes and shell commands ask before they run. Web
-            search and page fetches can run without asking: they send the
-            search terms or page address to the web, and that request can
-            include text the run has already read. Remove them from the
-            allowed tools to keep a run offline.
+            search and page fetches send the search terms or page address to
+            the web. Once a run has read files, results or other content, a
+            search or a request to a site you did not name asks first and
+            shows the full address; Flow cards and remote runs refuse it
+            unless you allowed any site for them. Remove the web tools from
+            the allowed tools to keep a run offline.
           </p>
         </section>
 

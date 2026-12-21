@@ -496,7 +496,9 @@ fn read_skill_source(folder: &Path) -> Result<(std::path::PathBuf, String)> {
             ),
         ));
     }
-    let file = fs::File::open(&skill_md_path)
+    // Opened without following any link and without blocking on a pipe, so a
+    // file swapped in after the check above is refused rather than read.
+    let file = crate::agent::safe_io::open_read(&skill_md_path)
         .with_context(|| format!("failed to open {}", skill_md_path.display()))?;
     let mut bytes = Vec::new();
     file.take(MAX_SKILL_MD_BYTES + 1)

@@ -217,6 +217,12 @@ export async function runSub(ctx: NodeRunContext, o: SubOpts): Promise<string> {
   const isCloudBackend = o.backend === "custom" || o.backend === "openrouter";
   const subBackend =
     isCloudBackend && subModel == null ? ctx.base.backend : o.backend;
+  const toolAllowlist = toRunAllowlist(
+    intersectAllowlists(
+      fromRunAllowlist(ctx.base.toolAllowlist),
+      o.narrowTo ?? null,
+    ),
+  );
   const opts: AgentRunOptions = {
     ...ctx.base,
     model: subModel ?? ctx.base.model,
@@ -225,12 +231,12 @@ export async function runSub(ctx: NodeRunContext, o: SubOpts): Promise<string> {
     params,
     systemPromptOverride:
       o.systemPromptOverride ?? ctx.base.systemPromptOverride,
-    toolAllowlist: toRunAllowlist(
-      intersectAllowlists(
-        fromRunAllowlist(ctx.base.toolAllowlist),
-        o.narrowTo ?? null,
-      ),
-    ),
+    toolAllowlist,
+    // Skill text follows the skill tools: a sub-run narrowed away from them
+    // gets none.
+    injectSkills:
+      ctx.base.injectSkills === true &&
+      toolAllowlist?.includes("load_claude_skill") === true,
     signal: o.signal ?? ctx.signal,
     onAssistantDelta: o.stream ? (o.onDelta ?? ctx.emit) : () => {},
     onUpdate: () => {},

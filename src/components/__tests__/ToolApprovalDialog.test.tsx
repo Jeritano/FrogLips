@@ -31,7 +31,13 @@ const q = (sel: string) => document.querySelector(sel) as HTMLElement | null;
 const allow = () => q('[data-testid="agent-confirm-allow"]') as HTMLButtonElement;
 
 /** Renders the queue and its dialog the way the chat window does. */
-function Harness({ onQueue }: { onQueue: (q: ApprovalQueue) => void }) {
+function Harness({
+  onQueue,
+  cloudProvider,
+}: {
+  onQueue: (q: ApprovalQueue) => void;
+  cloudProvider?: string | null;
+}) {
   const approvals = useApprovalQueue();
   useEffect(() => {
     onQueue(approvals);
@@ -43,17 +49,36 @@ function Harness({ onQueue }: { onQueue: (q: ApprovalQueue) => void }) {
       waiting={approvals.waiting}
       workspaceRoot="/w"
       onDecide={(d) => approvals.current && approvals.settle(approvals.current.id, d)}
+      cloudProvider={cloudProvider}
     />
   ) : null;
 }
 
-function mount(): { queue: () => ApprovalQueue } {
+function mount(cloudProvider?: string | null): { queue: () => ApprovalQueue } {
   let latest: ApprovalQueue | null = null;
-  act(() => root.render(<Harness onQueue={(x) => (latest = x)} />));
+  act(() =>
+    root.render(
+      <Harness onQueue={(x) => (latest = x)} cloudProvider={cloudProvider} />,
+    ),
+  );
   return { queue: () => latest! };
 }
 
 describe("ToolApprovalDialog", () => {
+  it("warns that a screenshot goes to the cloud provider, and only then", () => {
+    const cloud = mount("Ollama Cloud");
+    act(() => void cloud.queue().request("cu_screenshot", {}, "normal"));
+    expect(q('[data-testid="cu-cloud-warning"]')?.textContent).toContain(
+      "Ollama Cloud",
+    );
+    act(() => root.unmount());
+    root = createRoot(host);
+    const local = mount(null);
+    act(() => void local.queue().request("cu_screenshot", {}, "normal"));
+    expect(q('[data-testid="agent-confirm-modal"]')).not.toBeNull();
+    expect(q('[data-testid="cu-cloud-warning"]')).toBeNull();
+  });
+
   it("shows the whole command with its second line, and the working folder", () => {
     const { queue } = mount();
     const command = "echo first # comment\necho second";
