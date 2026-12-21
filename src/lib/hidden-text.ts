@@ -7,9 +7,10 @@
  * saw. The invisible parts of an emoji (joiners, presentation selectors, the
  * tags of the three recommended subdivision flags) belong to the picture and
  * stay, and so do the marks some scripts need to be spelled right: a joiner
- * inside an Arabic or Indic word, a variation selector after a Han ideograph,
- * a direction mark beside a right-to-left letter. Import-free, so the data
- * layer, the stores and the views share it.
+ * inside an Arabic or Indic word, a direction mark at the edge of
+ * right-to-left text. A variation selector after an ideograph only picks a
+ * glyph, so it goes. Import-free, so the data layer, the stores and the views
+ * share it.
  */
 
 /** Characters that draw nothing or reorder text: zero-width, bidi controls,
@@ -51,25 +52,32 @@ const JOINING = [
   "Deva", "Beng", "Guru", "Gujr", "Orya", "Taml", "Telu", "Knda", "Mlym",
   "Sinh", "Mymr", "Khmr", "Tibt",
 ];
-/** Right-to-left scripts, beside whose letters direction marks are kept. */
+/** The viramas of those scripts, after which a joiner may end a word in a
+ *  half form. */
+const VIRAMAS =
+  "\\u094D\\u09CD\\u0A4D\\u0ACD\\u0B4D\\u0BCD\\u0C4D\\u0CCD\\u0D3B\\u0D3C\\u0D4D" +
+  "\\u0DCA\\u0F84\\u1039\\u103A\\u17D2";
+/** Right-to-left scripts, at the edges of whose text direction marks are
+ *  kept. */
 const RTL = ["Hebr", "Arab", "Syrc", "Thaa", "Nkoo", "Samr", "Mand", "Adlm", "Rohg"];
 
 const JOINERS = "\\u200C\\u200D";
 const DIRECTION_MARKS = "\\u200E\\u200F\\u061C";
-const HAN_SELECTORS = "\\uFE00-\\uFE02\\u{E0100}-\\u{E01EF}";
+const RTL_LETTER = letterOf(RTL);
+/** Not a right-to-left letter and not a direction mark (or the text's end). */
+const NOT_RTL_OR_MARK = `(?!${RTL_LETTER}|[${DIRECTION_MARKS}])`;
 
 /** Single marks that are part of how a script is written: ZWNJ or ZWJ between
- *  letters or marks of a joining script, or after such a mark (a virama ending
- *  a half form); one Mongolian selector or vowel separator after a Mongolian
- *  letter; one variation selector after a Han ideograph; LRM, RLM or ALM
- *  beside a right-to-left letter. */
+ *  letters or marks of a joining script, or after a virama (a half form at a
+ *  word's end); one Mongolian selector or vowel separator after a Mongolian
+ *  letter; one LRM, RLM or ALM where right-to-left text meets other text,
+ *  never between two right-to-left letters or beside another such mark. */
 const SCRIPT_MARK = [
   `${after(letterOf(JOINING), JOINERS)}(?=${letterOf(JOINING)})`,
-  after(`(?=${ofScripts(JOINING)})\\p{M}`, JOINERS),
+  after(`[${VIRAMAS}]`, JOINERS),
   after(letterOf(["Mong"]), "\\u180B-\\u180F"),
-  after("\\p{sc=Han}", HAN_SELECTORS),
-  after(letterOf(RTL), DIRECTION_MARKS),
-  `[${DIRECTION_MARKS}](?=${letterOf(RTL)})`,
+  `${after(RTL_LETTER, DIRECTION_MARKS)}${NOT_RTL_OR_MARK}`,
+  `[${DIRECTION_MARKS}](?<!(?:${RTL_LETTER}|[${DIRECTION_MARKS}])[${DIRECTION_MARKS}])(?=${RTL_LETTER})`,
 ].join("|");
 
 /** What stays: whole emoji and script marks (group 1); the rest of the

@@ -111,18 +111,47 @@ describe("marks a script needs", () => {
     }
   });
 
-  it("keeps one variation selector after a Han ideograph", () => {
-    const ivs = "\u845B" + String.fromCodePoint(0xe0100);
-    expect(stripHiddenChars(`${ivs}の`)).toBe(`${ivs}の`);
-    // A second selector carries data: it goes.
-    expect(stripHiddenChars(ivs + String.fromCodePoint(0xe0101))).toBe(ivs);
+  it("removes and marks variation selectors after ideographs, which only pick a glyph", () => {
+    const base = "\u845B\u98FE";
+    const ivs = "\u845B" + String.fromCodePoint(0xe0100) + "\u98FE\uFE00";
+    expect(stripHiddenChars(`${ivs}の`)).toBe(`${base}の`);
+    expect(countHiddenChars(ivs)).toBe(2);
+    expect(shown(ivs)).toBe("\u845B⟦U+E0100⟧\u98FE⟦U+FE00⟧");
+    // One selector per ideograph cannot carry a message past review.
+    const secret = "a line the reviewer would not see";
+    const ideographs = "\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D\u4E03\u516B\u4E5D\u5341";
+    let covert = "";
+    for (let i = 0; i < secret.length; i++) {
+      covert += ideographs[i % ideographs.length] + String.fromCodePoint(0xe0100 + secret.charCodeAt(i));
+    }
+    expect(countHiddenChars(covert)).toBe(secret.length);
+    expect([...stripHiddenChars(covert)].some((c) => c.codePointAt(0)! >= 0xe0100)).toBe(false);
+    expect(revealHiddenChars(covert).filter((p) => p.hidden)).toHaveLength(secret.length);
   });
 
-  it("keeps a direction mark beside a right-to-left letter", () => {
+  it("keeps one direction mark where right-to-left text meets other text", () => {
     const hebrew = "שלום\u200F (v2)";
     const arabic = "\u200Fمرحبا world";
-    expect(stripHiddenChars(hebrew)).toBe(hebrew);
-    expect(stripHiddenChars(arabic)).toBe(arabic);
+    const end = "מחיר\u200F: 5 שקל\u200F";
+    for (const t of [hebrew, arabic, end]) {
+      expect(stripHiddenChars(t)).toBe(t);
+      expect(countHiddenChars(t)).toBe(0);
+    }
+  });
+
+  it("removes direction marks inside right-to-left words and beside one another", () => {
+    expect(stripHiddenChars("ש\u200Fל\u200Eו\u061Cם")).toBe("שלום");
+    expect(stripHiddenChars("مر\u200Fحبا")).toBe("مرحبا");
+    expect(stripHiddenChars("שלום\u200F\u200F x")).toBe("שלום x");
+    expect(stripHiddenChars("x \u200E\u200Fשלום")).toBe("x שלום");
+    expect(shown("ש\u200Fל")).toBe("ש⟦RLM⟧ל");
+  });
+
+  it("keeps a joiner after a virama only, at a word's end", () => {
+    expect(stripHiddenChars("\u0915\u094D\u200D ok")).toBe("\u0915\u094D\u200D ok");
+    // After a vowel sign or an Arabic vowel mark, with no letter after it, it goes.
+    expect(stripHiddenChars("\u0915\u093E\u200D ok")).toBe("\u0915\u093E ok");
+    expect(stripHiddenChars("\u0643\u064E\u200C ok")).toBe("\u0643\u064E ok");
   });
 
   it("still removes the same marks anywhere else, and runs of them", () => {
