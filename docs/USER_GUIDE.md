@@ -441,7 +441,11 @@ sidebar (the 🧩 Workflows entry).
   older version or an imported Flow) is shown with each hidden character
   written out, cannot be armed or saved until it is fixed, and never runs. If
   a verify command is refused or cannot start, its card fails. Exports leave
-  out your approvals and folder paths.
+  out your approvals and folder paths. Invisible characters in a card's other
+  text (instructions, system prompt, critic and branch prompts) are removed on
+  import, and the import notice names the cards they came from. A card you edit
+  shows any such characters under its text boxes, where **Remove them** clears
+  them; a run removes them before the model reads the card.
 - **Navigation keeps runs going** — leaving the Workflows view does not stop a
   run. Come back to Flows to watch it or press Stop. Reloading the window, or
   **Retry** after a crash, stops it.
@@ -734,7 +738,11 @@ Open the **Diagnostics** panel from the menu.
   inside a transaction rather than overwriting it. Imported memories wait in
   the Memory panel's review queue until you approve them, and a system prompt
   that came with an imported conversation is held in that conversation's
-  **Params** panel until you choose **Use as system prompt**.
+  **Params** panel until you choose **Use as system prompt**. The panel shows
+  any invisible characters in it as marks; they and any chat-template tokens
+  are removed when you use it. Imported conversations count as outside
+  content: Auto memory holds facts from them for review, and a request to a
+  site an imported message names asks first.
 - **Deleting a conversation** also deletes its conversation-scoped memories and
   any archived copy of its messages.
 
