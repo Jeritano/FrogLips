@@ -354,21 +354,19 @@ fn child_env() -> Vec<(OsString, OsString)> {
 
 /// Seatbelt profile for the server child: no outgoing connections, writes only
 /// to scratch space (Metal keeps its shader cache there), and the credential
-/// stores of the security manifest unreadable.
+/// stores of the security manifest unreadable. The stores are the rows the
+/// shell cage denies, including the real location of any reached through a
+/// link.
 fn sandbox_profile(home: &Path) -> String {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let home = quote(&home.to_string_lossy());
-    let manifest = crate::security_manifest::manifest();
+    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
     let mut p = String::from(
         "(version 1)\n(allow default)\n(deny network-outbound)\n(deny file-write*)\n\
          (allow file-write* (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/dev\"))\n\
          (deny file-read* file-write*\n",
     );
-    for sub in manifest.home_sandbox_deny() {
-        p.push_str(&format!("  (subpath \"{home}/{}\")\n", quote(sub)));
-    }
-    for abs in manifest.absolute_sandbox_deny() {
-        p.push_str(&format!("  (subpath \"{}\")\n", quote(abs)));
+    for row in &rows.sandbox_deny {
+        p.push_str(&format!("  (subpath \"{}\")\n", quote(&row.to_string_lossy())));
     }
     p.push_str(")\n");
     p
@@ -1067,6 +1065,23 @@ mod tests {
             ),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn the_server_cage_denies_what_the_shell_cage_denies() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".ssh")).unwrap();
+        let profile = sandbox_profile(home.path());
+        let rows = crate::security_manifest::ProtectedRows::for_home(Some(home.path()));
+        assert!(!rows.sandbox_deny.is_empty());
+        for row in &rows.sandbox_deny {
+            let rule = format!("(subpath \"{}\")", row.display());
+            assert!(profile.contains(&rule), "missing {rule}");
+        }
+        // The real folder behind a linked credential store is denied too.
+        let real = std::fs::canonicalize(elsewhere.path()).unwrap();
+        assert!(profile.contains(&format!("(subpath \"{}\")", real.display())));
     }
 
     #[test]
