@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { pruneQueue, senderStillAllowed, type Inbound } from "../messaging-gateway-core";
+import {
+  pruneQueue,
+  senderStillAllowed,
+  stillAllowed,
+  type Inbound,
+} from "../messaging-gateway-core";
 import type { MessagingConfig } from "../../types";
 
-const msg = (channel: string, sender: string): Inbound => ({
+const msg = (channel: string, sender: string, isDirect = true): Inbound => ({
   channel,
-  target: "t",
+  target: isDirect ? "t" : "room",
   sender,
   senderName: sender,
   text: "hi",
+  isDirect,
 });
 
 describe("senderStillAllowed", () => {
@@ -38,5 +44,31 @@ describe("pruneQueue", () => {
       discord: { enabled: false, allowed_user_ids: ["222"] },
     };
     expect(pruneQueue(queue, cfg)).toEqual([msg("telegram", "111")]);
+  });
+});
+
+describe("group rooms", () => {
+  const on: MessagingConfig = {
+    slack: { enabled: true, allowed_user_ids: ["U1"], allow_groups: true },
+  };
+  const off: MessagingConfig = {
+    slack: { enabled: true, allowed_user_ids: ["U1"], allow_groups: false },
+  };
+
+  it("are answered only while the channel answers in groups", () => {
+    expect(stillAllowed(on, msg("slack", "U1", false))).toBe(true);
+    expect(stillAllowed(off, msg("slack", "U1", false))).toBe(false);
+    expect(stillAllowed({ slack: { enabled: true, allowed_user_ids: ["U1"] } }, msg("slack", "U1", false))).toBe(false);
+    // Direct messages from the same sender keep going.
+    expect(stillAllowed(off, msg("slack", "U1", true))).toBe(true);
+    // A message with no room record counts as a group room.
+    const unmarked = { ...msg("slack", "U1"), isDirect: undefined } as unknown as Inbound;
+    expect(stillAllowed(off, unmarked)).toBe(false);
+  });
+
+  it("queued group work is dropped when group answers are turned off", () => {
+    const queue = [msg("slack", "U1", false), msg("slack", "U1", true)];
+    expect(pruneQueue(queue, on)).toEqual(queue);
+    expect(pruneQueue(queue, off)).toEqual([msg("slack", "U1", true)]);
   });
 });

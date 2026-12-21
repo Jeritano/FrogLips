@@ -1,10 +1,11 @@
 /* ── Messaging gateway: queue + permission rules ────────────────────────────
  *
  * Pure helpers used by useMessagingGateway. A queued or running remote run is
- * only worth finishing while its channel is still enabled and its sender is
- * still on that channel's allowlist; these helpers answer that question from
- * the current settings so the hook can drop or cancel work the moment the user
- * turns a channel off or removes a sender.
+ * only worth finishing while its channel is still enabled, its sender is
+ * still on that channel's allowlist and, for a group room, the channel still
+ * answers in groups; these helpers answer that question from the current
+ * settings so the hook can drop or cancel work the moment the user turns a
+ * channel or its group answers off or removes a sender.
  */
 
 import type { MessagingConfig } from "../types";
@@ -16,6 +17,8 @@ export interface Inbound {
   sender: string;
   senderName: string;
   text: string;
+  /** False for a group room, where everyone in the room reads the reply. */
+  isDirect: boolean;
 }
 
 /** Most messages waiting for a run at once; newer ones are dropped. */
@@ -23,7 +26,9 @@ export const QUEUE_CAP = 50;
 /** Longest a single remote run may take before it is stopped. */
 export const RUN_DEADLINE_MS = 5 * 60_000;
 
-type ChannelCfg = { enabled?: boolean; allowed_user_ids?: string[] } | undefined;
+type ChannelCfg =
+  | { enabled?: boolean; allowed_user_ids?: string[]; allow_groups?: boolean }
+  | undefined;
 
 function channelCfg(
   messaging: MessagingConfig | null | undefined,
@@ -49,11 +54,20 @@ export function senderStillAllowed(
   return ids.includes(sender);
 }
 
-/** Queue with every message whose channel or sender is no longer allowed
- *  removed. */
+/** True while `m` may still be answered: its sender is still allowed and,
+ *  unless it came as a direct message, its channel still answers in groups. */
+export function stillAllowed(
+  messaging: MessagingConfig | null | undefined,
+  m: Inbound,
+): boolean {
+  if (!senderStillAllowed(messaging, m.channel, m.sender)) return false;
+  return m.isDirect === true || channelCfg(messaging, m.channel)?.allow_groups === true;
+}
+
+/** Queue with every message that may no longer be answered removed. */
 export function pruneQueue(
   queue: Inbound[],
   messaging: MessagingConfig | null | undefined,
 ): Inbound[] {
-  return queue.filter((m) => senderStillAllowed(messaging, m.channel, m.sender));
+  return queue.filter((m) => stillAllowed(messaging, m));
 }

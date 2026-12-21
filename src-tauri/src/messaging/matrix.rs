@@ -268,7 +268,7 @@ pub async fn run(ctx: GwCtx) {
                 if !accept(&ctx, &m.sender) {
                     continue;
                 }
-                emit(&ctx, room_id, &m.sender, &m.sender, &m.body);
+                emit(&ctx, room_id, &m.sender, &m.sender, &m.body, direct);
             }
         }
     }

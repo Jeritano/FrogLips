@@ -79,7 +79,7 @@ struct Registry {
     /// channel -> secret strings to scrub from status text.
     secrets: HashMap<String, Vec<String>>,
     /// (channel, target, sender) conversations opened by an accepted message.
-    seen: HashMap<String, i64>,
+    seen: HashMap<String, Opened>,
     /// channel -> the proxy its connections were opened under (`None` = direct).
     proxy_at: HashMap<String, Option<String>>,
     /// The app the channels were started for, to start them again after a
@@ -88,6 +88,15 @@ struct Registry {
 }
 
 static REG: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
+
+/// A conversation an accepted message opened.
+#[derive(Clone, Copy, Debug)]
+struct Opened {
+    /// When the last accepted message in it arrived (unix seconds).
+    at: i64,
+    /// A group room, where everyone in the room reads the reply.
+    group: bool,
+}
 
 /// Install the process-wide rustls provider once, before any networking, so
 /// libraries that use the process default get the same provider as the
@@ -327,6 +336,8 @@ struct Inbound {
     sender: String,
     sender_name: String,
     text: String,
+    /// False for a group room: its work stops when group answers are turned off.
+    is_direct: bool,
 }
 
 /// Allowlist + rate-limit gate. Connectors MUST call this before emitting; it
@@ -411,22 +422,53 @@ fn seen_key(channel: &str, target: &str, sender: &str) -> String {
     format!("{channel}\u{1f}{target}\u{1f}{sender}")
 }
 
+/// Record that an accepted message opened (or continued) a conversation. A
+/// conversation seen in a group room stays a group one.
+fn note_opened(r: &mut Registry, key: String, now: i64, is_direct: bool) {
+    if r.seen.len() > 1024 {
+        r.seen.retain(|_, o| now - o.at < SEEN_TTL_SECS);
+        if r.seen.len() > 4096 {
+            r.seen.clear();
+        }
+    }
+    let was_group = r
+        .seen
+        .get(&key)
+        .is_some_and(|o| o.group && now - o.at < SEEN_TTL_SECS);
+    let group = !is_direct || was_group;
+    r.seen.insert(key, Opened { at: now, group });
+}
+
+/// Forget the group-room conversations of `channel`, so replies still on their
+/// way to a group room are refused.
+fn forget_group_rooms(r: &mut Registry, channel: &str) {
+    let prefix = format!("{channel}\u{1f}");
+    r.seen.retain(|k, o| !(o.group && k.starts_with(&prefix)));
+}
+
 /// Emit an accepted inbound message + bump the accepted counter. Records the
-/// conversation so a reply to it is allowed while the sender stays allowed.
-pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &str) {
+/// conversation so a reply to it is allowed while the sender stays allowed,
+/// and, for a group room (`is_direct` false), while group answers stay on.
+pub fn emit(
+    ctx: &GwCtx,
+    target: &str,
+    sender: &str,
+    sender_name: &str,
+    text: &str,
+    is_direct: bool,
+) {
     let now = now_unix();
     {
         let mut r = REG.lock();
         if let Some(s) = r.status.get_mut(&ctx.channel) {
             s.messages_accepted += 1;
         }
-        if r.seen.len() > 1024 {
-            r.seen.retain(|_, ts| now - *ts < SEEN_TTL_SECS);
-            if r.seen.len() > 4096 {
-                r.seen.clear();
-            }
-        }
-        r.seen.insert(seen_key(&ctx.channel, target, sender), now);
+        note_opened(
+            &mut r,
+            seen_key(&ctx.channel, target, sender),
+            now,
+            is_direct,
+        );
     }
     let text: String = text.chars().take(MAX_INBOUND_CHARS).collect();
     let _ = ctx.app.emit(
@@ -437,6 +479,7 @@ pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &s
             sender: sender.to_string(),
             sender_name: sender_name.chars().take(200).collect(),
             text,
+            is_direct,
         },
     );
 }
@@ -591,6 +634,9 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     // parking_lot lock across it is safe — no await under the lock.
     let mut r = REG.lock();
     r.app = Some(app.clone());
+    if !groups_allowed(&fields) {
+        forget_group_rooms(&mut r, channel);
+    }
     install(&mut r, channel, fp_for, secrets, allowed_count, || {
         tokio::spawn(supervise(GwCtx {
             app: app.clone(),
@@ -806,7 +852,8 @@ pub async fn validate(channel: &str) -> Result<String, String> {
 }
 
 /// Why a reply may not be delivered, if it may not. A reply goes only to a
-/// conversation an allowed sender opened on a channel that is still enabled.
+/// conversation an allowed sender opened on a channel that is still enabled,
+/// and to a group room only while the channel still answers in groups.
 fn reply_refusal(
     channel: &str,
     target: &str,
@@ -825,9 +872,15 @@ fn reply_refusal(
         .lock()
         .seen
         .get(&seen_key(channel, target, sender))
-        .is_some_and(|ts| now - *ts < SEEN_TTL_SECS);
-    if !opened {
+        .copied()
+        .filter(|o| now - o.at < SEEN_TTL_SECS);
+    let Some(opened) = opened else {
         return Some("no recent message from this sender here; the reply was not sent".into());
+    };
+    if opened.group && !groups_allowed(fields) {
+        return Some(format!(
+            "{channel} no longer answers in group chats; the reply was not sent"
+        ));
     }
     None
 }
@@ -1008,9 +1061,12 @@ mod tests {
         let off = serde_json::json!({ "enabled": false });
         // Never opened: refused.
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
-        REG.lock()
-            .seen
-            .insert(seen_key("discord", "room-a", "u1"), now_unix());
+        note_opened(
+            &mut REG.lock(),
+            seen_key("discord", "room-a", "u1"),
+            now_unix(),
+            true,
+        );
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_none());
         // Channel turned off, or sender removed: refused.
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &off).is_some());
@@ -1019,6 +1075,32 @@ mod tests {
         // Stopping the channel forgets the conversation.
         stop("discord");
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
+    }
+
+    #[test]
+    fn group_rooms_get_no_reply_once_group_answers_are_off() {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let groups = serde_json::json!({ "enabled": true, "allow_groups": true });
+        let direct_only = serde_json::json!({ "enabled": true });
+        let ch = "test-groups-off";
+        {
+            let mut r = REG.lock();
+            let now = now_unix();
+            note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
+            note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
+            // A direct message later in the same room does not make it private.
+            note_opened(&mut r, seen_key(ch, "room", "u1"), now, true);
+        }
+        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_none());
+        let why = reply_refusal(ch, "room", "u1", &allowed, &direct_only).unwrap();
+        assert!(why.contains("group"), "{why}");
+        assert!(reply_refusal(ch, "dm", "u1", &allowed, &direct_only).is_none());
+        // Starting with groups off forgets the group rooms, so turning groups
+        // back on does not revive replies already refused.
+        forget_group_rooms(&mut REG.lock(), ch);
+        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_some());
+        assert!(reply_refusal(ch, "dm", "u1", &allowed, &groups).is_none());
+        stop(ch);
     }
 
     #[test]
@@ -1101,7 +1183,7 @@ mod tests {
         crate::net::set_proxy(None);
         let (spawn_direct, direct_gone) = parked();
         assert!(install(&mut r, "discord", fp, vec![], 1, spawn_direct));
-        r.seen.insert(seen_key("discord", "room", "u1"), now_unix());
+        note_opened(&mut r, seen_key("discord", "room", "u1"), now_unix(), true);
 
         // Turning the proxy on: the open connection must not stay direct.
         crate::net::set_proxy(Some(TOR.into()));
@@ -1183,7 +1265,7 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                r.seen.insert(seen_key(c, "room", "u1"), now_unix());
+                note_opened(&mut r, seen_key(c, "room", "u1"), now_unix(), true);
             }
         }
         let started = std::sync::Arc::new(Mutex::new(Vec::new()));

@@ -77,10 +77,11 @@ async function rerender() {
   });
 }
 
-async function deliver(sender: string, text = "hello") {
+async function deliver(sender: string, text = "hello", isDirect = true) {
+  const target = isDirect ? "chat-1" : "room-1";
   await act(async () => {
     inbound?.({
-      payload: { channel: "telegram", target: "chat-1", sender, senderName: "A", text },
+      payload: { channel: "telegram", target, sender, senderName: "A", text, isDirect },
     });
     await Promise.resolve();
   });
@@ -178,5 +179,43 @@ describe("useMessagingGateway", () => {
     await flush();
     expect(runAgentLoop.mock.calls[0][0].signal.aborted).toBe(true);
     expect(messagingSend).not.toHaveBeenCalled();
+  });
+
+  it("turning group answers off stops group work but keeps direct messages", async () => {
+    settings = {
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ["111"], allow_groups: true } },
+    };
+    const ran: string[] = [];
+    runAgentLoop.mockImplementation(
+      (o) =>
+        new Promise((resolve) => {
+          const msgs = (o as unknown as { messages: { content: string }[] }).messages;
+          ran.push(msgs[msgs.length - 1].content);
+          o.signal.addEventListener("abort", () => resolve("late"));
+          if (ran.length > 1) resolve("direct answer");
+        }),
+    );
+    await mount();
+    await deliver("111", "group one", false);
+    await deliver("111", "group two", false);
+    await deliver("111", "direct", true);
+    await flush();
+    expect(ran).toHaveLength(1);
+
+    settings = {
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ["111"], allow_groups: false } },
+    };
+    await rerender();
+    await flush();
+    await flush();
+
+    expect(runAgentLoop.mock.calls[0][0].signal.aborted).toBe(true);
+    // The queued group message never ran; the direct one did and was answered.
+    expect(ran).toHaveLength(2);
+    expect(ran[1]).toContain("direct");
+    expect(messagingSend).toHaveBeenCalledTimes(1);
+    expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", "direct answer");
   });
 });

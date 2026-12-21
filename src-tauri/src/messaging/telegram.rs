@@ -165,7 +165,7 @@ pub async fn run(ctx: GwCtx) {
             if !accept(&ctx, &m.sender) {
                 continue;
             }
-            emit(&ctx, &m.chat, &m.sender, &m.name, &m.text);
+            emit(&ctx, &m.chat, &m.sender, &m.name, &m.text, m.is_direct);
         }
         if offset != offset_before {
             super::save_cursor("telegram", &offset.to_string());
