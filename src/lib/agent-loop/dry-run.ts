@@ -14,7 +14,7 @@
 
 import { api } from "../tauri-api";
 import { makeUnifiedDiff } from "./diff";
-import { readPatchHeaders } from "./patch-headers";
+import { readPatchHeaders, UNREADABLE_HEADER_MESSAGE } from "./patch-headers";
 import { dryRunValidateUrl } from "./url-safety";
 import { TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
@@ -250,8 +250,18 @@ export async function dryRunExecute(
     case "apply_patch": {
       const patch = String(args.patch ?? "");
       // The +++ headers, read as the native parser reads them, list the files
-      // the patch would touch. The real apply is suppressed.
-      const files = readPatchHeaders(patch)
+      // the patch would touch. The real apply is suppressed. A patch the
+      // native parser refuses would not apply, so the dry run says so.
+      const read = readPatchHeaders(patch);
+      if (read.unreadable) {
+        return JSON.stringify({
+          ok: false,
+          dry_run: true,
+          kind: "invalid_argument",
+          message: UNREADABLE_HEADER_MESSAGE,
+        });
+      }
+      const files = read
         .headers.filter(
           (h) => h.side === "+++" && h.path && h.path !== "/dev/null",
         )

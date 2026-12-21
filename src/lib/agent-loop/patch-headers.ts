@@ -18,10 +18,15 @@ export interface PatchHeaders {
   unreadable: boolean;
 }
 
-/** A control character other than tab, a line or paragraph separator, or an
- *  invisible format character: refused in a header on both sides. */
-const UNREADABLE_HEADER_CHAR =
-  /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u180E\u2028\u2029\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+/** A control character other than tab, a line or paragraph separator, or a
+ *  format or default-ignorable character: refused in a header on both sides.
+ *  The ranges are listed in src-tauri/patch-header-fixture.json. */
+export const UNREADABLE_HEADER_CHAR =
+  /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u06DD\u070F\u0890-\u0891\u08E2\u115F-\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/u;
+
+/** What the native apply_patch says about such a header. */
+export const UNREADABLE_HEADER_MESSAGE =
+  "a file header in the patch contains a line break, control or invisible character; name each file in plain text";
 
 /** Lines of a patch: split at `\n`, one trailing `\r` dropped from each, no
  *  empty line after a final `\n`. */

@@ -123,11 +123,14 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
         // The source is opened before the destination is touched, and its size
         // is bounded again while copying in case it grew.
         let mut reader = std::io::Read::take(safe_io::open_read(&src2)?, MAX_COPY_BYTES);
-        // Code re-review H-2: capture the destination (if it existed) so
-        // agent_undo can put the original back. Source is unchanged by copy
-        // and doesn't need a snapshot.
-        super::snapshot::capture(&dst2, "copy_path");
-        let mut writer = safe_io::open_write(&dst2, !overwrite, 0o666)?;
+        // Undo puts back a replaced destination, or removes a new one. The
+        // source is unchanged by copy and doesn't need a snapshot.
+        let mut writer = if overwrite {
+            super::snapshot::capture(&dst2, "copy_path");
+            safe_io::open_write(&dst2, false, 0o666)?
+        } else {
+            super::fs::create_new_for_undo(&dst2, "copy_path")?
+        };
         std::io::copy(&mut reader, &mut writer)?;
         Ok(())
     })

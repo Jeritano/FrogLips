@@ -208,15 +208,15 @@ Errors include `not_found` when `old_string` doesn't match, and `invalid_argumen
 
 ### `write_file(path, content)`
 
-Overwrite a file (creates parents). Max 1 MiB. Requires user approval. Returns `{ ok: true, path }`. A path that is a symlink to a file is refused with the real file's path, so the call that changes it names (and is judged and shown as) that file; the same holds for every tool that changes a file's text and for the destination of `copy_path`.
+Overwrite a file (creates parents). Max 1 MiB. Requires user approval. Returns `{ ok: true, path }`. A path that is a symlink, or that goes through a symlinked folder inside the workspace, is refused with the real path, so the call that changes it names (and is judged and shown as) that place; the same holds for every tool that changes a file's text, `make_dir`, git's working folder and the destination of `copy_path`. Links above the workspace (`/tmp`, a workspace folder that is itself a link) still lead to it.
 
 ### `delete_path(path, recursive?)` / `move_path(from, to, overwrite?)`
 
-Both act on the entry the path names. A symlink is deleted, moved or (as a `move_path` destination with `overwrite`) replaced as the link itself; what it points to is never touched. The entry is reached through its already-opened parent folder, so a link swapped in after the check is not followed.
+Both act on the entry the path names. A symlink is deleted, moved or (as a `move_path` destination with `overwrite`) replaced as the link itself; what it points to is never touched. A symlinked folder on the way to the entry is refused, as for `write_file`. The entry is reached through its already-opened parent folder, so a link swapped in after the check is not followed.
 
 ### `apply_patch(patch)`
 
-Multi-file unified diff, all or nothing. A `--- /dev/null` section only creates a new file: it is refused when the file already exists, and the write itself fails if the file appears after the check. A `---`/`+++` header holding a control character other than tab, a line or paragraph separator or an invisible format character is refused, and the renderer's risk check then treats the call as touching unknown files. Both sides read headers the same way (`patch-headers.ts`, `fs.rs`; pinned by `src-tauri/patch-header-fixture.json`).
+Multi-file unified diff, all or nothing. A `--- /dev/null` section only creates a new file: it is refused when the file already exists, and the write itself fails if the file appears after the check. Two sections that name one file, in any spelling macOS treats as the same name, are refused before anything is written. A `---`/`+++` header holding a control character other than tab, a line or paragraph separator, or a format or default-ignorable character is refused (a dry run reports it as failing too), and the renderer's risk check then treats the call as touching unknown files. Both sides read headers the same way (`patch-headers.ts`, `fs.rs`; pinned by `src-tauri/patch-header-fixture.json`).
 
 ### `run_shell(command, opts?, op_id?)`
 

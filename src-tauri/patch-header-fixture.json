@@ -1,5 +1,121 @@
 {
   "_comment": "Cross-language parity fixture for apply_patch headers: fs.rs (patch_lines, header_path) and src/lib/agent-loop/patch-headers.ts must read the same headers from each patch, or both find it unreadable.",
+  "_unreadable_comment": "Every code point a header may not contain, as inclusive [first, last] pairs: controls other than tab, line and paragraph separators, and every format (Cf) or default-ignorable character. Both parsers must refuse exactly these.",
+  "unreadable_ranges": [
+    [
+      0,
+      8
+    ],
+    [
+      10,
+      31
+    ],
+    [
+      127,
+      159
+    ],
+    [
+      173,
+      173
+    ],
+    [
+      847,
+      847
+    ],
+    [
+      1536,
+      1541
+    ],
+    [
+      1564,
+      1564
+    ],
+    [
+      1757,
+      1757
+    ],
+    [
+      1807,
+      1807
+    ],
+    [
+      2192,
+      2193
+    ],
+    [
+      2274,
+      2274
+    ],
+    [
+      4447,
+      4448
+    ],
+    [
+      6068,
+      6069
+    ],
+    [
+      6155,
+      6159
+    ],
+    [
+      8203,
+      8207
+    ],
+    [
+      8232,
+      8238
+    ],
+    [
+      8288,
+      8303
+    ],
+    [
+      12644,
+      12644
+    ],
+    [
+      65024,
+      65039
+    ],
+    [
+      65279,
+      65279
+    ],
+    [
+      65440,
+      65440
+    ],
+    [
+      65520,
+      65531
+    ],
+    [
+      69821,
+      69821
+    ],
+    [
+      69837,
+      69837
+    ],
+    [
+      78896,
+      78911
+    ],
+    [
+      113824,
+      113827
+    ],
+    [
+      119155,
+      119162
+    ],
+    [
+      917504,
+      921599
+    ]
+  ],
+  "unreadable_message": "a file header in the patch contains a line break, control or invisible character; name each file in plain text",
   "cases": [
     {
       "name": "plain two-file patch",
@@ -165,6 +281,16 @@
     {
       "name": "second section header with DEL",
       "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/Open me.terminal\u007f\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "bidi mark in a new file name",
+      "patch": "--- /dev/null\n+++ b/z.command\u061c\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "tag character in a path",
+      "patch": "--- a/x.rs\n+++ b/x\udb40\udc41.rs\n@@ -1 +1 @@\n-a\n+b\n",
       "unreadable": true
     }
   ]

@@ -5,7 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../../tauri-api", () => ({ api: {} }));
 
 import fixture from "../../../../src-tauri/patch-header-fixture.json";
-import { patchLines, readPatchHeaders } from "../patch-headers";
+import {
+  patchLines,
+  readPatchHeaders,
+  UNREADABLE_HEADER_CHAR,
+  UNREADABLE_HEADER_MESSAGE,
+} from "../patch-headers";
 import { patchPaths, toolTargets } from "../tool-targets";
 import { classifyToolRisk } from "../risk";
 import { targetPaths } from "../approval-view";
@@ -91,5 +96,43 @@ describe("patch headers", () => {
       await dryRunExecute("apply_patch", { patch: twoSections("b.md") }),
     );
     expect(out.would_apply_patch.files).toEqual(["README.md", "b.md"]);
+  });
+
+  it("fail a dry run the native parser would refuse", async () => {
+    const out = JSON.parse(
+      await dryRunExecute("apply_patch", {
+        patch: twoSections("z.command\u061c"),
+      }),
+    );
+    expect(out.ok).toBe(false);
+    expect(out.message).toBe(UNREADABLE_HEADER_MESSAGE);
+    expect(UNREADABLE_HEADER_MESSAGE).toBe(fixture.unreadable_message);
+    expect(out.would_apply_patch).toBeUndefined();
+  });
+
+  it("refuse exactly the fixture's characters", () => {
+    const ranges = fixture.unreadable_ranges as [number, number][];
+    const listed = (c: number) => ranges.some(([a, b]) => a <= c && c <= b);
+    const wrong: string[] = [];
+    for (let c = 0; c < 0x110000; c++) {
+      if (c >= 0xd800 && c <= 0xdfff) continue;
+      if (UNREADABLE_HEADER_CHAR.test(String.fromCodePoint(c)) !== listed(c)) {
+        wrong.push(c.toString(16));
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it("list every format and default-ignorable character", () => {
+    const hidden = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
+    const missed: string[] = [];
+    for (let c = 0; c < 0x110000; c++) {
+      if (c >= 0xd800 && c <= 0xdfff) continue;
+      const ch = String.fromCodePoint(c);
+      if (hidden.test(ch) && !UNREADABLE_HEADER_CHAR.test(ch)) {
+        missed.push(c.toString(16));
+      }
+    }
+    expect(missed).toEqual([]);
   });
 });
