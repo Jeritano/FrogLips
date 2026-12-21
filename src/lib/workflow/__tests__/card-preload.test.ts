@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { cardModelToStart } from "../card-preload";
-import { registerRemoteOllamaModels } from "../../model-locality";
+import {
+  __resetOllamaLocalityForTests,
+  registerRemoteOllamaModels,
+} from "../../model-locality";
 import type { ServerStatus } from "../../../types";
 
 const MLX_RUNNING = {
@@ -10,7 +13,7 @@ const MLX_RUNNING = {
 } as ServerStatus;
 
 describe("cardModelToStart", () => {
-  beforeEach(() => registerRemoteOllamaModels([]));
+  beforeEach(() => __resetOllamaLocalityForTests());
 
   it("never starts a cloud tag on a card with no backend while MLX runs", () => {
     expect(
@@ -40,5 +43,15 @@ describe("cardModelToStart", () => {
   it("does not restart a running Ollama daemon for a local tag", () => {
     const ollama = { running: true, backend: "ollama", model: "llama3:8b" } as ServerStatus;
     expect(cardModelToStart({ model: "qwen3:8b", backend: null }, ollama)).toBeNull();
+  });
+
+  it("starts an Ollama model only once it is known to run on this Mac", () => {
+    const stopped = { running: false } as ServerStatus;
+    expect(cardModelToStart({ model: "coder", backend: "ollama" }, stopped)).toBeNull();
+    registerRemoteOllamaModels([{ id: "coder:latest", remote: false }]);
+    expect(cardModelToStart({ model: "coder", backend: "ollama" }, stopped)).toEqual({
+      model: "coder",
+      backend: "ollama",
+    });
   });
 });

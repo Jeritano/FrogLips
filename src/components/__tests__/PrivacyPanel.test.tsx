@@ -31,6 +31,13 @@ const apiMocks = vi.hoisted(() => ({
     not_covered: [] as string[],
   })),
   webProxyResume: vi.fn(async () => {}),
+  // The daemon reports the test models as running on this Mac.
+  modelMetadata: vi.fn(async () => ({
+    context_length: null,
+    vision: null,
+    remote: false,
+    source: "ollama",
+  })),
 }));
 vi.mock("../../lib/tauri-api", () => ({ api: apiMocks }));
 vi.mock("../AuditLog", () => ({ AuditLog: () => null }));
@@ -115,6 +122,17 @@ describe("PrivacyPanel trust labeling", () => {
     await mount(st("ollama", "llama3.1:8b"));
     expect(verdict()).toContain("Local model active");
     expect(verdict()).not.toContain("Cloud");
+  });
+
+  it("does not call an Ollama model local when nothing can say where it runs", async () => {
+    apiMocks.modelMetadata.mockResolvedValueOnce({
+      context_length: null,
+      vision: null,
+      remote: null as unknown as false,
+      source: "",
+    });
+    await mount(st("ollama", "renamed-copy:latest"));
+    expect(verdict()).not.toContain("Local model active");
   });
 
   it("labels mlx and a localhost custom backend as local", async () => {

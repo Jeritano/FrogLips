@@ -4,11 +4,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const status = vi.hoisted(() => ({
   fn: vi.fn(),
+  // What the daemon reports about where each model runs; absent = cannot tell.
+  remote: new Map<string, boolean>([["llama3.2:3b", false]]),
 }));
 
 vi.mock("../tauri-api", async (importOriginal) => {
   const real = await importOriginal<typeof import("../tauri-api")>();
-  return { ...real, api: { ...real.api, ollamaServiceStatus: status.fn } };
+  return {
+    ...real,
+    api: {
+      ...real.api,
+      ollamaServiceStatus: status.fn,
+      modelMetadata: async (model: string) => ({
+        context_length: null,
+        vision: null,
+        remote: status.remote.get(model) ?? null,
+        source: "ollama",
+      }),
+    },
+  };
 });
 
 import {
@@ -66,6 +80,15 @@ describe("Ollama Cloud chats while a proxy is set", () => {
   it("never checks a local model", async () => {
     await admitOllamaCloudChat("llama3.2:3b");
     expect(status.fn).not.toHaveBeenCalled();
+  });
+
+  it("checks a renamed cloud copy, and a model whose location is unknown", async () => {
+    status.remote.set("gpt", true);
+    for (const model of ["gpt", "not-reported:7b"]) {
+      const err = await admitOllamaCloudChat(model).catch((e) => e);
+      expect(err, model).toBeInstanceOf(OllamaCloudRouteRefused);
+    }
+    expect(status.fn).toHaveBeenCalledTimes(2);
   });
 
   it("goes ahead when the service is Froglips' own on the proxy, or no proxy is set", async () => {

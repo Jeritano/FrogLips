@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useModelLocality } from "../hooks/useModelLocality";
 import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { api, type ProxyStatus } from "../lib/tauri-api";
@@ -56,6 +57,8 @@ export function PrivacyPanel({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useModalA11y({ open, onClose, containerRef: ref });
+  // Where the active model runs decides which warnings apply.
+  useModelLocality(status);
 
   const [share, setShare] = useState<Record<CloudShareKind, boolean>>(() => ({
     profile: getCloudShare("profile"),

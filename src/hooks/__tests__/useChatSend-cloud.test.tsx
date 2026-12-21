@@ -7,6 +7,13 @@ import type { Conversation, ServerStatus } from "../../types";
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("../../lib/tauri-api", () => ({
   api: {
+    // The daemon reports the test models as running on this Mac.
+    modelMetadata: vi.fn(async () => ({
+      context_length: null,
+      vision: null,
+      remote: false,
+      source: "ollama",
+    })),
     addMessage: vi.fn(async () => 1),
     touchMemories: vi.fn(async () => undefined),
     agentRunBegin: vi.fn(async () => undefined),

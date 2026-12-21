@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useModelLocality } from "../hooks/useModelLocality";
 import { formatSizeParen as formatSize } from "../lib/format";
 import { api } from "../lib/tauri-api";
 import { isCloudModel, isOllamaCloudModel } from "../lib/model-locality";
@@ -121,6 +122,8 @@ export function ModelPicker({
   desiredModel,
   exposeStart,
 }: Props) {
+  // Cloud badges follow where each model runs.
+  useModelLocality();
   const [models, setModels] = useState<AllModels>({ mlx: [], ollama: [] });
   const [selected, setSelected] = useState<ModelEntry | null>(null);
   const [browserOpen, setBrowserOpen] = useState(false);

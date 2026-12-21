@@ -100,7 +100,10 @@ If vector search returns nothing, it falls back to keyword search.
 With a cloud model, or a custom backend on another machine in your network,
 recalled memories (and in agent mode the `recall_memory` tool) are sent only if
 **Privacy → Send my recalled memories to cloud models** is on. The same rule
-applies to your About You profile and to indexed document excerpts.
+applies to your About You profile and to indexed document excerpts. An Ollama
+model counts as a cloud model when Ollama reports it as one (including a copy
+of a cloud model saved under another name), and also while Froglips cannot yet
+tell where it runs (for example before Ollama has listed it).
 
 ### How extraction works
 

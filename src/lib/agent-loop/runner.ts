@@ -1,4 +1,5 @@
 import { isOllamaCloudModel } from "../model-locality";
+import { resolveModelLocality } from "../model-locality-resolve";
 import {
   declaredSkillTools,
   skillLimitsInHistory,
@@ -816,6 +817,8 @@ async function runLeasedAgentLoop(
   // with declared tools narrows the permissions for the rest of the run. The
   // saved Skills & Tools switches apply whatever the caller passed.
   const savedSwitches = await loadSavedSwitches();
+  // The memory and document tools check where the model runs; learn it first.
+  await resolveModelLocality(opts.backend ?? "ollama", opts.model);
   if (!savedSwitches && isUnattendedRun(opts)) {
     const notice =
       "[Not started: the tool switches in Skills & Tools could not be read, " +

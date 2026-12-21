@@ -1,4 +1,5 @@
 import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+import { useModelLocality } from "../hooks/useModelLocality";
 import { loadRunSettings } from "../lib/run-settings";
 import {
   lazy,
@@ -311,6 +312,8 @@ export function ChatWindow({
   onForked,
   ensureModel,
 }: Props) {
+  // Badges and cloud checks below follow where the active model runs.
+  useModelLocality(status);
   const [messages, setMessages] = useState<Message[]>([]);
   // Streaming text isolation (perf 2026-06-12). The per-token reply text used
   // to live in ChatWindow state, so every rAF flush (~60×/sec) re-rendered the

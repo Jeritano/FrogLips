@@ -1043,17 +1043,17 @@ pub fn is_ollama_cloud_tag(model: &str) -> bool {
     m.contains(":cloud") || m.ends_with("-cloud")
 }
 
-/// Whether `model` runs on ollama.com: a cloud tag, or an installed model the
-/// service lists as remote. Errors when the list cannot be read.
+/// Whether `model` runs on ollama.com (see [`crate::models::ollama_model_remote`]).
+/// A model whose location cannot be learned counts as remote.
 pub async fn ollama_model_is_remote(model: &str) -> Result<bool> {
     if is_ollama_cloud_tag(model) {
         return Ok(true);
     }
     let name = model.to_string();
-    let listed = tokio::task::spawn_blocking(crate::models::list_ollama_models)
+    let known = tokio::task::spawn_blocking(move || crate::models::ollama_model_remote(&name))
         .await
-        .context("read the Ollama model list")??;
-    Ok(listed.iter().any(|m| m.id == name && m.remote))
+        .context("check where the Ollama model runs")?;
+    Ok(known.unwrap_or(true))
 }
 
 /// Refuse an Ollama chat that would reach ollama.com without the proxy: the

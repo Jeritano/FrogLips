@@ -4,6 +4,8 @@ import type { Message } from "../../../types";
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The daemon reports the test model as running on this Mac.
+      modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
       agentListDir: vi.fn(async () => ({ entries: [], truncated: false })),
       agentClassifyShell: vi.fn(async () => "normal"),
       agentClassifyApplescript: vi.fn(async () => "normal"),

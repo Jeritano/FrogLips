@@ -34,6 +34,8 @@ const m = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The daemon reports the test model as running on this Mac.
+    modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentReadFile: m.readFile,
     agentWebFetch: m.webFetch,
     agentRunShell: m.runShell,

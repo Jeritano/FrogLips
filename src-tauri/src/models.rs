@@ -16,10 +16,11 @@ pub struct ModelEntry {
     pub id: String,
     pub size_bytes: u64,
     pub backend: String, // "mlx" | "ollama"
-    /// True when the Ollama daemon reports the model as served by a remote
-    /// host (Ollama cloud), whatever the model is named locally.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub remote: bool,
+    /// Whether the model runs on a remote host (Ollama cloud), whatever it is
+    /// named locally: from the daemon's list, else the stored manifest. Left
+    /// out when neither can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<bool>,
 }
 
 pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
@@ -42,7 +43,7 @@ pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
             id,
             size_bytes,
             backend: "mlx".into(),
-            remote: false,
+            remote: None,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -124,7 +125,10 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
         .into_iter()
         .filter(|m| !m.name.is_empty())
         .map(|m| {
-            let remote = is_remote_tag(m.remote_host.as_deref(), m.remote_model.as_deref());
+            let remote = Some(is_remote_tag(
+                m.remote_host.as_deref(),
+                m.remote_model.as_deref(),
+            ));
             ModelEntry {
                 id: m.name,
                 size_bytes: m.size,
@@ -141,6 +145,101 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
 fn is_remote_tag(remote_host: Option<&str>, remote_model: Option<&str>) -> bool {
     remote_host.is_some_and(|h| !h.trim().is_empty())
         || remote_model.is_some_and(|m| !m.trim().is_empty())
+}
+
+/// Largest manifest or config blob read to learn where a model runs.
+const OLLAMA_STORED_JSON_MAX: u64 = 1024 * 1024;
+
+/// Where the Ollama daemon keeps its manifests and blobs.
+fn ollama_models_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("OLLAMA_MODELS") {
+        if !p.trim().is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".ollama").join("models"))
+}
+
+/// Manifest path (below `manifests/`) for an Ollama model name, as the daemon
+/// stores it: `<host>/<namespace>/<model>/<tag>`. None for a malformed name.
+fn ollama_manifest_rel(name: &str) -> Option<PathBuf> {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() || n.len() > 512 || n.starts_with('/') {
+        return None;
+    }
+    let last_slash = n.rfind('/');
+    let (path, tag) = match n.rfind(':') {
+        Some(i) if last_slash.is_none_or(|s| i > s) => (&n[..i], &n[i + 1..]),
+        _ => (n.as_str(), "latest"),
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let (host, namespace, model) = match parts.as_slice() {
+        [m] => ("registry.ollama.ai", "library", *m),
+        [ns, m] => ("registry.ollama.ai", *ns, *m),
+        [h, ns, m] => (*h, *ns, *m),
+        _ => return None,
+    };
+    let plain = |s: &str, colon: bool| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (colon && c == ':')
+            })
+    };
+    if !(plain(host, true) && plain(namespace, false) && plain(model, false) && plain(tag, false)) {
+        return None;
+    }
+    Some(PathBuf::from(host).join(namespace).join(model).join(tag))
+}
+
+/// Parse a small JSON file; None when missing, oversized or not JSON.
+fn read_small_json(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(OLLAMA_STORED_JSON_MAX + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > OLLAMA_STORED_JSON_MAX {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+/// Whether the model stored under `models_dir` runs remotely, read from its
+/// manifest's config blob (the fields a cloud model and its copies carry).
+fn stored_ollama_remote_in(models_dir: &Path, name: &str) -> Option<bool> {
+    let manifest = read_small_json(
+        &models_dir
+            .join("manifests")
+            .join(ollama_manifest_rel(name)?),
+    )?;
+    let digest = manifest.get("config")?.get("digest")?.as_str()?;
+    let hex = digest.strip_prefix("sha256:")?;
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let config = read_small_json(&models_dir.join("blobs").join(format!("sha256-{hex}")))?;
+    let field = |k: &str| config.get(k).and_then(serde_json::Value::as_str);
+    Some(is_remote_tag(field("remote_host"), field("remote_model")))
+}
+
+/// [`stored_ollama_remote_in`] for the daemon's own store.
+fn stored_ollama_remote(name: &str) -> Option<bool> {
+    stored_ollama_remote_in(&ollama_models_dir()?, name)
+}
+
+/// Whether an Ollama model runs on a remote host: a cloud tag, else what the
+/// daemon's `/api/show` reports, else the stored manifest. None = unknown; a
+/// caller deciding what may leave this Mac treats that as remote.
+pub fn ollama_model_remote(name: &str) -> Option<bool> {
+    if crate::backend_process::is_ollama_cloud_tag(name) {
+        return Some(true);
+    }
+    ollama_show_metadata(name)
+        .and_then(|m| m.remote)
+        .or_else(|| stored_ollama_remote(name))
 }
 
 fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
@@ -216,7 +315,8 @@ fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
             id: name.to_string(),
             size_bytes,
             backend: "ollama".into(),
-            remote: false,
+            // The CLI does not say; the stored manifest does.
+            remote: stored_ollama_remote(name),
         });
     }
     Ok(out)
@@ -240,6 +340,9 @@ pub struct ModelMetadata {
     /// (Ollama capabilities array contains "vision", or the HF config has a
     /// vision sub-config / multimodal model_type). None = couldn't determine.
     pub vision: Option<bool>,
+    /// Ollama only: whether the model runs on a remote host (Ollama cloud).
+    /// None = could not tell.
+    pub remote: Option<bool>,
     /// Which authority answered: "ollama", "mlx-config", "native-config",
     /// or "none". Diagnostic only.
     pub source: String,
@@ -252,7 +355,23 @@ pub struct ModelMetadata {
 /// missing config just yields None.
 pub fn model_metadata(model: &str, backend: &str) -> ModelMetadata {
     match backend {
-        "ollama" => ollama_show_metadata(model).unwrap_or_default(),
+        "ollama" => ollama_show_metadata(model).unwrap_or_else(|| {
+            // Daemon not reachable: the stored manifest still says where it runs.
+            let remote = if crate::backend_process::is_ollama_cloud_tag(model) {
+                Some(true)
+            } else {
+                stored_ollama_remote(model)
+            };
+            ModelMetadata {
+                remote,
+                source: if remote.is_some() {
+                    "ollama-manifest".into()
+                } else {
+                    String::new()
+                },
+                ..ModelMetadata::default()
+            }
+        }),
         "mlx" => hf_config_metadata(model)
             .map(|mut m| {
                 m.source = "mlx-config".into();
@@ -285,6 +404,10 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         parameters: Option<String>,
         #[serde(default)]
         capabilities: Option<Vec<String>>,
+        #[serde(default)]
+        remote_host: Option<String>,
+        #[serde(default)]
+        remote_model: Option<String>,
     }
 
     let client = crate::net::loopback_blocking_client_builder()
@@ -333,9 +456,15 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         .capabilities
         .map(|caps| caps.iter().any(|c| c.eq_ignore_ascii_case("vision")));
 
+    let remote = crate::backend_process::is_ollama_cloud_tag(model)
+        || is_remote_tag(
+            parsed.remote_host.as_deref(),
+            parsed.remote_model.as_deref(),
+        );
     Some(ModelMetadata {
         context_length,
         vision,
+        remote: Some(remote),
         source: "ollama".into(),
     })
 }
@@ -396,6 +525,7 @@ fn metadata_from_hf_config(config: &serde_json::Map<String, serde_json::Value>) 
     ModelMetadata {
         context_length,
         vision,
+        remote: None,
         source: String::new(), // set by caller (mlx-config / native-config)
     }
 }
@@ -720,19 +850,114 @@ mod tests {
     }
 
     #[test]
-    fn local_entries_omit_remote_field_in_json() {
-        let local = ModelEntry {
+    fn entries_report_remote_only_when_known() {
+        let unknown = ModelEntry {
             id: "llama3.1:8b".into(),
             size_bytes: 1,
             backend: "ollama".into(),
-            remote: false,
+            remote: None,
         };
-        let v = serde_json::to_value(&local).unwrap();
+        let v = serde_json::to_value(&unknown).unwrap();
         assert!(v.get("remote").is_none());
+        let local = ModelEntry {
+            remote: Some(false),
+            ..unknown.clone()
+        };
+        assert_eq!(serde_json::to_value(&local).unwrap()["remote"], false);
         let cloud = ModelEntry {
-            remote: true,
-            ..local
+            remote: Some(true),
+            ..unknown
         };
         assert_eq!(serde_json::to_value(&cloud).unwrap()["remote"], true);
+    }
+
+    #[test]
+    fn manifest_paths_follow_the_daemon_layout() {
+        let p = |n: &str| ollama_manifest_rel(n).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            p("gpt").as_deref(),
+            Some("registry.ollama.ai/library/gpt/latest")
+        );
+        assert_eq!(
+            p("Coder:7B").as_deref(),
+            Some("registry.ollama.ai/library/coder/7b")
+        );
+        assert_eq!(
+            p("me/coder:v1").as_deref(),
+            Some("registry.ollama.ai/me/coder/v1")
+        );
+        assert_eq!(
+            p("hf.co:443/org/m:q4").as_deref(),
+            Some("hf.co:443/org/m/q4")
+        );
+        for bad in [
+            "", "/abs", "../x", "a/../b", "a/b/c/d", "a b", "x:", ".hidden", "a\\b",
+        ] {
+            assert!(ollama_manifest_rel(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// A store laid out like the daemon's, with one model whose config says `config`.
+    fn store_with(name_rel: &str, config: &serde_json::Value) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let hex = "ab".repeat(32);
+        let manifest = dir.path().join("manifests").join(name_rel);
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            serde_json::json!({ "config": { "digest": format!("sha256:{hex}") } }).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        std::fs::write(
+            dir.path().join("blobs").join(format!("sha256-{hex}")),
+            config.to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn stored_manifest_marks_a_renamed_cloud_copy_remote() {
+        let dir = store_with(
+            "registry.ollama.ai/library/gpt/latest",
+            &serde_json::json!({
+                "model_format": "",
+                "remote_host": "https://ollama.com:443",
+                "remote_model": "gpt-oss:120b"
+            }),
+        );
+        assert_eq!(stored_ollama_remote_in(dir.path(), "gpt"), Some(true));
+        assert_eq!(
+            stored_ollama_remote_in(dir.path(), "gpt:latest"),
+            Some(true)
+        );
+        assert_eq!(stored_ollama_remote_in(dir.path(), "other"), None);
+    }
+
+    #[test]
+    fn stored_manifest_of_a_local_model_reads_local() {
+        let dir = store_with(
+            "registry.ollama.ai/library/llama3/8b",
+            &serde_json::json!({ "model_format": "gguf", "model_family": "llama" }),
+        );
+        assert_eq!(
+            stored_ollama_remote_in(dir.path(), "llama3:8b"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_broken_or_oversized_store_is_unknown() {
+        let dir = store_with(
+            "registry.ollama.ai/library/m/latest",
+            &serde_json::json!({}),
+        );
+        let hex = "ab".repeat(32);
+        let blob = dir.path().join("blobs").join(format!("sha256-{hex}"));
+        std::fs::write(&blob, vec![b' '; (OLLAMA_STORED_JSON_MAX + 1) as usize]).unwrap();
+        assert_eq!(stored_ollama_remote_in(dir.path(), "m"), None);
+        std::fs::write(&blob, b"not json").unwrap();
+        assert_eq!(stored_ollama_remote_in(dir.path(), "m"), None);
     }
 }

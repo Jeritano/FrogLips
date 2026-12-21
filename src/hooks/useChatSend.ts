@@ -17,6 +17,7 @@ import {
   isCloudModel,
   isOllamaCloudModel,
 } from "../lib/model-locality";
+import { resolveModelLocality } from "../lib/model-locality-resolve";
 // Perf review M29 (2026-06-09): the agent-loop package (runner + dispatch +
 // tools, ~55 KB minified) is the largest first-party block that used to ride
 // the boot chunk. Load it on first agent-mode send instead; `import()`
@@ -516,6 +517,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       let effModel: string = status.model;
       let effBackend: string = status.backend ?? "ollama";
       let routePreset: string | null = null;
+      // Learn where the models run before deciding what may leave this Mac.
+      await resolveModelLocality(status.backend, status.model);
       const activeIsCloud = isCloudModel(status.backend, status.model);
       if (routes.length > 0) {
         const decision = routeDecision;
@@ -528,6 +531,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             decision.backend === "ollama" ||
             decision.backend === "custom" ||
             decision.backend === "openrouter";
+          await resolveModelLocality(decision.backend, decision.model);
           const routeIsCloud = isCloudModel(decision.backend, decision.model);
           let honor = loadFree || decision.model === status.model;
           if (honor && routeIsCloud && !activeIsCloud) {

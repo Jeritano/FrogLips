@@ -19,7 +19,7 @@ vi.mock("../../lib/tauri-api", () => ({
     listAllModels: vi.fn(async () => ({
       mlx: [],
       ollama: [
-        { id: "llama3:8b", name: "llama3:8b" },
+        { id: "llama3:8b", name: "llama3:8b", remote: false },
         { id: "gpt-oss:120b-cloud", name: "gpt-oss:120b-cloud" },
       ],
     })),
@@ -27,6 +27,10 @@ vi.mock("../../lib/tauri-api", () => ({
 }));
 
 import { CompareView, compareContext } from "../CompareView";
+import { registerRemoteOllamaModels } from "../../lib/model-locality";
+
+// What the real model listing records: llama3:8b runs on this Mac.
+registerRemoteOllamaModels([{ id: "llama3:8b", remote: false }]);
 
 const STATUS = { running: true, model: "llama3:8b", backend: "ollama" } as ServerStatus;
 const HISTORY = [

@@ -4,7 +4,9 @@
  * runs goes through this module so the naming rules cannot drift between call
  * sites. Covered forms:
  *   - Ollama cloud tags, both `<name>:cloud` and `<name>:<size>-cloud`, plus any
- *     Ollama model the daemon itself reports as remote (renamed copies);
+ *     Ollama model the daemon or its stored manifest reports as remote
+ *     (renamed copies). An Ollama model not yet known to run on this Mac
+ *     counts as cloud for privacy;
  *   - the built-in OpenRouter backend (always remote);
  *   - user custom backends, decided by the host of their `base_url`.
  *
@@ -106,31 +108,173 @@ export function customBackendBaseUrl(id: string | null | undefined): string | nu
   return customBackendHosts.get(id ?? "") ?? null;
 }
 
-/** Ollama model ids the daemon reported as served remotely. */
-const remoteOllamaModels = new Set<string>();
+/* ── Where each Ollama model runs ──────────────────────────────────────────
+ * A renamed copy of a cloud model carries no cloud tag, so only the daemon (or
+ * its stored manifest, read natively) can tell. Answers are kept per machine
+ * in localStorage, shared by every window and kept across restarts. A listing
+ * that cannot tell (daemon down, CLI fallback) never erases an answer. */
 
-/** Record which installed Ollama models the daemon reports as remote. */
-export function registerRemoteOllamaModels(
-  models: ReadonlyArray<{ id: string; remote?: boolean }> | null | undefined,
-): void {
-  remoteOllamaModels.clear();
-  for (const m of models ?? []) {
-    if (m && m.remote === true && typeof m.id === "string") {
-      remoteOllamaModels.add(m.id);
+const OLLAMA_REMOTE_KEY = "froglips.ollamaRemote.v1";
+/** Most answers kept; the oldest are dropped first. */
+const OLLAMA_REMOTE_MAX = 1000;
+
+/** Ollama's spelling of a model name: lower case, default registry and
+ *  namespace dropped, `:latest` when no tag is given. */
+export function normalizeOllamaName(model: string): string {
+  let n = model.trim().toLowerCase();
+  if (n.startsWith("registry.ollama.ai/")) n = n.slice("registry.ollama.ai/".length);
+  if (n.startsWith("library/")) n = n.slice("library/".length);
+  const slash = n.lastIndexOf("/");
+  if (n.lastIndexOf(":") <= slash) n = `${n}:latest`;
+  return n;
+}
+
+let ollamaRemote: Map<string, boolean> | null = null;
+const localityListeners = new Set<() => void>();
+
+function loadOllamaRemote(): Map<string, boolean> {
+  const map = new Map<string, boolean>();
+  try {
+    const raw = localStorage.getItem(OLLAMA_REMOTE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") map.set(k, v);
+      }
+    }
+  } catch {
+    /* unreadable: every unlisted model stays unknown */
+  }
+  return map;
+}
+
+function ollamaRemoteMap(): Map<string, boolean> {
+  if (!ollamaRemote) {
+    ollamaRemote = loadOllamaRemote();
+    try {
+      // Another window learned something: read the shared record again.
+      window.addEventListener("storage", (e) => {
+        if (e.key !== OLLAMA_REMOTE_KEY && e.key !== null) return;
+        ollamaRemote = loadOllamaRemote();
+        notifyLocality();
+      });
+    } catch {
+      /* no window (tests, workers) */
+    }
+  }
+  return ollamaRemote;
+}
+
+let version = 0;
+
+/** Changes whenever an answer about where a model runs changes. */
+export function localityVersion(): number {
+  return version;
+}
+
+function notifyLocality(): void {
+  version += 1;
+  for (const cb of localityListeners) {
+    try {
+      cb();
+    } catch {
+      /* a listener's failure does not stop the others */
     }
   }
 }
 
-/** True for an Ollama model that runs on ollama.com rather than this Mac. */
+/** Call `cb` whenever an answer about where a model runs changes. */
+export function onLocalityChange(cb: () => void): () => void {
+  ollamaRemoteMap();
+  localityListeners.add(cb);
+  return () => {
+    localityListeners.delete(cb);
+  };
+}
+
+/** Record answers; returns true when any changed. Unknown answers are skipped. */
+function noteOllamaRemote(
+  answers: ReadonlyArray<readonly [string, boolean]>,
+): boolean {
+  const map = ollamaRemoteMap();
+  let changed = false;
+  for (const [id, remote] of answers) {
+    const k = normalizeOllamaName(id);
+    if (!k || map.get(k) === remote) continue;
+    map.delete(k);
+    map.set(k, remote);
+    changed = true;
+  }
+  if (!changed) return false;
+  while (map.size > OLLAMA_REMOTE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  try {
+    localStorage.setItem(OLLAMA_REMOTE_KEY, JSON.stringify(Object.fromEntries(map)));
+  } catch {
+    /* storage unavailable: the answer still holds in this window */
+  }
+  notifyLocality();
+  return true;
+}
+
+/** Record what a model listing says about each Ollama model. Entries that do
+ *  not say (no `remote` flag) leave earlier answers as they are. */
+export function registerRemoteOllamaModels(
+  models: ReadonlyArray<{ id: string; remote?: boolean | null }> | null | undefined,
+): void {
+  const answers: Array<[string, boolean]> = [];
+  for (const m of models ?? []) {
+    if (m && typeof m.id === "string" && typeof m.remote === "boolean") {
+      answers.push([m.id, m.remote]);
+    }
+  }
+  noteOllamaRemote(answers);
+}
+
+/** "remote" for a cloud tag or a model known to run remotely, "local" for one
+ *  known to run on this Mac, else "unknown". */
+export function ollamaLocality(
+  model: string | null | undefined,
+): "local" | "remote" | "unknown" {
+  if (typeof model !== "string" || model.trim().length === 0) return "unknown";
+  if (isOllamaCloudTag(model)) return "remote";
+  const known = ollamaRemoteMap().get(normalizeOllamaName(model));
+  if (known === undefined) return "unknown";
+  return known ? "remote" : "local";
+}
+
+/**
+ * True for an Ollama model KNOWN to run on ollama.com. For request tuning and
+ * local-hardware decisions only; whether content may leave this Mac is
+ * {@link isCloudModel}, which also counts an unknown model as cloud.
+ */
 export function isOllamaCloudModel(model: string | null | undefined): boolean {
-  if (isOllamaCloudTag(model)) return true;
-  return typeof model === "string" && remoteOllamaModels.has(model);
+  return ollamaLocality(model) === "remote";
+}
+
+/** Record where one Ollama model runs, as the app reported it. */
+export function recordOllamaLocality(model: string, remote: boolean): void {
+  noteOllamaRemote([[model, remote]]);
+}
+
+/** Test-only: forget every answer. */
+export function __resetOllamaLocalityForTests(): void {
+  ollamaRemote = new Map();
+  try {
+    localStorage.removeItem(OLLAMA_REMOTE_KEY);
+  } catch {
+    /* no storage */
+  }
 }
 
 /**
  * Where a backend/model pair runs. "local" = on this Mac; "network" = a custom
  * backend on another machine in the private network; "remote" = the internet;
- * "unknown" = a custom backend whose host is not registered or parseable.
+ * "unknown" = a custom backend whose host is not registered or parseable, or
+ * an Ollama model not yet known to run on this Mac.
  * For custom backends `model` carries the backend id (the picker convention).
  */
 export function modelLocation(
@@ -146,8 +290,9 @@ export function modelLocation(
     return cls === "mac" ? "local" : cls;
   }
   if (backend === "mlx" || backend === "native") return "local";
-  // "ollama" and the unset/unknown default both run through the Ollama daemon.
-  return isOllamaCloudModel(model) ? "remote" : "local";
+  // "ollama" and the unset/unknown default both run through the Ollama daemon;
+  // a model not yet known to run here is "unknown".
+  return ollamaLocality(model);
 }
 
 /**
@@ -181,6 +326,8 @@ export function cloudProviderLabel(
     if (name && host) return `${name} (${host})`;
     return name ?? host ?? "a custom backend";
   }
-  if (isOllamaCloudModel(model)) return "Ollama Cloud (ollama.com)";
+  const where = ollamaLocality(model);
+  if (where === "remote") return "Ollama Cloud (ollama.com)";
+  if (where === "unknown") return "Ollama (not confirmed to run on this Mac)";
   return "this Mac";
 }

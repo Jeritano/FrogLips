@@ -372,7 +372,9 @@ export interface ModelMetadata {
   context_length: number | null;
   /** Whether the model accepts images, or null when undeterminable. */
   vision: boolean | null;
-  /** Which authority answered: "ollama" | "mlx-config" | "native-config" | "none". */
+  /** Ollama only: whether the model runs on a remote host; null = unknown. */
+  remote?: boolean | null;
+  /** Which authority answered: "ollama" | "ollama-manifest" | "mlx-config" | "native-config" | "none". */
   source: string;
 }
 
@@ -392,7 +394,8 @@ export interface RunLease extends WorkspaceStatus {
 export const api = {
   listAllModels: async () => {
     const all = await invoke<AllModels>("list_all_models");
-    // Keep the shared locality test aware of remote Ollama models by id.
+    // Record where each listed Ollama model runs (entries that cannot tell
+    // leave earlier answers alone).
     registerRemoteOllamaModels(all?.ollama);
     return all;
   },

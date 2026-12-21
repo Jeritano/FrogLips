@@ -24,7 +24,11 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 
 import { executeTool } from "../dispatch";
-import { registerCustomBackendHosts } from "../../model-locality";
+import {
+  __resetOllamaLocalityForTests,
+  registerCustomBackendHosts,
+  registerRemoteOllamaModels,
+} from "../../model-locality";
 
 const KEY = "froglips.cloudShare.memories";
 const recallMemory = (opts: { backend?: string; model?: string }) =>
@@ -37,6 +41,11 @@ describe("recall_memory and the cloud-sharing switches", () => {
     registerCustomBackendHosts([
       { id: "lan", base_url: "http://192.168.1.20:8000/v1" },
       { id: "here", base_url: "http://127.0.0.1:1234/v1" },
+    ]);
+    __resetOllamaLocalityForTests();
+    registerRemoteOllamaModels([
+      { id: "llama3:8b", remote: false },
+      { id: "gpt:latest", remote: true },
     ]);
   });
 
@@ -52,6 +61,8 @@ describe("recall_memory and the cloud-sharing switches", () => {
     ["an Ollama cloud tag", { backend: "ollama", model: "glm-4.6:cloud" }],
     ["OpenRouter", { backend: "openrouter", model: "x/y" }],
     ["a custom backend on another machine", { backend: "custom", model: "lan" }],
+    ["a renamed copy of a cloud model", { backend: "ollama", model: "gpt" }],
+    ["an Ollama model not known to run here", { backend: "ollama", model: "unlisted:7b" }],
   ])("withholds memories from %s while sharing is off", async (_n, opts) => {
     const out = await recallMemory(opts);
     expect(out.ok).toBe(false);

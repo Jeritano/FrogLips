@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -11,13 +11,27 @@ import {
   modelLocation,
   registerCustomBackendHosts,
   registerRemoteOllamaModels,
+  __resetOllamaLocalityForTests,
+  cloudProviderLabel,
+  normalizeOllamaName,
 } from "../model-locality";
 import { KNOWN_CLOUD_TAGS } from "../cloud-tags";
+
+const store = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, String(v)),
+    removeItem: (k: string) => void store.delete(k),
+    clear: () => store.clear(),
+  },
+});
 
 describe("model locality", () => {
   beforeEach(() => {
     registerCustomBackendHosts([]);
-    registerRemoteOllamaModels([]);
+    __resetOllamaLocalityForTests();
   });
 
   it("treats every shipped Ollama cloud tag as cloud", () => {
@@ -27,14 +41,75 @@ describe("model locality", () => {
     }
   });
 
-  it("keeps ordinary local models local", () => {
+  it("keeps ordinary local models local once the daemon says so", () => {
+    registerRemoteOllamaModels([
+      { id: "llama3.1:8b", remote: false },
+      { id: "qwen3-coder:30b", remote: false },
+    ]);
     expect(isCloudModel("ollama", "llama3.1:8b")).toBe(false);
     expect(isCloudModel("ollama", "qwen3-coder:30b")).toBe(false);
     expect(isCloudModel("mlx", "mlx-community/Qwen3-8B")).toBe(false);
     expect(isCloudModel("native", "x.gguf")).toBe(false);
+    expect(cloudProviderLabel("ollama", "llama3.1:8b")).toBe("this Mac");
+  });
+
+  it("counts an Ollama model nobody has reported on as cloud for privacy", () => {
+    expect(modelLocation("ollama", "gpt")).toBe("unknown");
+    expect(isCloudModel("ollama", "gpt")).toBe(true);
+    // Request tuning still treats it as a local model.
+    expect(isOllamaCloudModel("gpt")).toBe(false);
+    expect(cloudProviderLabel("ollama", "gpt")).toContain("not confirmed");
+  });
+
+  it("a listing that cannot tell keeps what is known", () => {
+    registerRemoteOllamaModels([{ id: "gpt:latest", remote: true }]);
+    // Daemon down: an empty list, or CLI entries without a remote flag.
+    registerRemoteOllamaModels([]);
+    registerRemoteOllamaModels([{ id: "gpt:latest" }]);
+    expect(isCloudModel("ollama", "gpt:latest")).toBe(true);
+    expect(isOllamaCloudModel("gpt:latest")).toBe(true);
+  });
+
+  it("matches the names Ollama treats as one model", () => {
+    registerRemoteOllamaModels([{ id: "gpt:latest", remote: true }]);
+    for (const n of ["gpt", "GPT", "library/gpt", "registry.ollama.ai/library/gpt:latest"]) {
+      expect(isCloudModel("ollama", n), n).toBe(true);
+    }
+    expect(normalizeOllamaName("me/coder")).toBe("me/coder:latest");
+    expect(normalizeOllamaName("host:5000/me/coder")).toBe("host:5000/me/coder:latest");
+  });
+
+  it("answers are shared through storage, so a new window starts with them", async () => {
+    registerRemoteOllamaModels([{ id: "coder", remote: true }]);
+    vi.resetModules();
+    const fresh = await import("../model-locality");
+    expect(fresh.isCloudModel("ollama", "coder")).toBe(true);
+    expect(fresh.isOllamaCloudModel("coder:latest")).toBe(true);
+  });
+
+  it("asks the app where a model runs and records the answer", async () => {
+    const meta = vi.fn(async (model: string) => ({
+      context_length: null,
+      vision: null,
+      remote: model === "gpt",
+      source: "ollama",
+    }));
+    vi.doMock("../tauri-api", () => ({ api: { modelMetadata: meta } }));
+    vi.resetModules();
+    const loc = await import("../model-locality");
+    const { resolveModelLocality } = await import("../model-locality-resolve");
+    loc.__resetOllamaLocalityForTests();
+    await resolveModelLocality("ollama", "gpt");
+    await resolveModelLocality("ollama", "llama3:8b");
+    await resolveModelLocality("mlx", "org/model");
+    expect(loc.isCloudModel("ollama", "gpt")).toBe(true);
+    expect(loc.isCloudModel("ollama", "llama3:8b")).toBe(false);
+    expect(meta).toHaveBeenCalledTimes(2);
+    vi.doUnmock("../tauri-api");
   });
 
   it("uses the daemon's remote flag for renamed cloud copies", () => {
+    registerRemoteOllamaModels([{ id: "my-alias:latest", remote: false }]);
     expect(isOllamaCloudModel("my-alias:latest")).toBe(false);
     registerRemoteOllamaModels([{ id: "my-alias:latest", remote: true }]);
     expect(isCloudModel("ollama", "my-alias:latest")).toBe(true);

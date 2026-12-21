@@ -24,6 +24,10 @@ vi.mock("../../lib/announce", () => ({ announce: vi.fn() }));
 vi.mock("../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
 
 import { ContextRolloverBanner } from "../ContextRolloverBanner";
+import { registerRemoteOllamaModels } from "../../lib/model-locality";
+
+// The model list reported llama3:8b as running on this Mac.
+registerRemoteOllamaModels([{ id: "llama3:8b", remote: false }]);
 
 const CONV = { id: 5, title: "c", model: null, created_at: 1 } as Conversation;
 const LOCAL = { running: true, backend: "ollama", model: "llama3:8b" } as ServerStatus;

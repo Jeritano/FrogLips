@@ -19,6 +19,8 @@ describe("normalizePolicyPath (L2 — TS/Rust parity)", () => {
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The daemon reports the test model as running on this Mac.
+      modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
       agentRunShell: vi.fn(async () => ({
         stdout: "ok",
         stderr: "",
