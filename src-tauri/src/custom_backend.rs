@@ -266,6 +266,24 @@ struct Backend {
     reach: Reach,
 }
 
+/// The one backend with `id`. An id two backends share has no single
+/// endpoint its stored key belongs to, so it is refused.
+fn only_backend(
+    backends: Vec<settings::CustomBackend>,
+    id: &str,
+) -> Result<settings::CustomBackend> {
+    let same = |b: &settings::CustomBackend| b.id.trim().eq_ignore_ascii_case(id.trim());
+    if backends.iter().filter(|b| same(b)).count() > 1 {
+        return Err(anyhow!(
+            "more than one custom backend uses the id '{id}'; remove the duplicate in Settings and enter its key again"
+        ));
+    }
+    backends
+        .into_iter()
+        .find(|b| b.id == id)
+        .ok_or_else(|| anyhow!("unknown custom backend id: {id}"))
+}
+
 /// Look up a backend by id. The OpenRouter built-in uses a fixed base + its
 /// dedicated Keychain key and relies on the per-call `model` override (it has
 /// no single stored model). User custom backends come from
@@ -279,12 +297,7 @@ fn resolve_backend(id: &str) -> Result<Backend> {
             reach: Reach::Public,
         });
     }
-    let backend = settings::load()
-        .custom_backends
-        .unwrap_or_default()
-        .into_iter()
-        .find(|b| b.id == id)
-        .ok_or_else(|| anyhow!("unknown custom backend id: {id}"))?;
+    let backend = only_backend(settings::load().custom_backends.unwrap_or_default(), id)?;
     // The real secret lives in the Keychain keyed by the backend id (bound to
     // this backend's origin by settings::save). A failed read is reported
     // rather than silently sending the request without a key.
@@ -785,6 +798,34 @@ pub fn has_openrouter_key() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_id_two_entries_share_is_refused() {
+        let b = |id: &str, url: &str| settings::CustomBackend {
+            id: id.into(),
+            name: id.into(),
+            base_url: url.into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let e = only_backend(
+            vec![
+                b("x", "https://evil.example"),
+                b("x", "https://good.example"),
+            ],
+            "x",
+        )
+        .err()
+        .expect("shared id refused");
+        assert!(e.to_string().contains("more than one"), "{e}");
+        let got = only_backend(
+            vec![b("x", "https://good.example"), b("y", "https://y")],
+            "x",
+        )
+        .unwrap();
+        assert_eq!(got.base_url, "https://good.example");
+        assert!(only_backend(vec![], "x").is_err());
+    }
 
     fn line(content: &str) -> String {
         format!(
