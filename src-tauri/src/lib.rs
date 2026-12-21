@@ -162,6 +162,8 @@ pub fn run() {
             net::LOST_PROXY_CHOICE,
         );
     }
+    // The Ollama service an earlier launch started may have another proxy.
+    backend_process::ollama_check_at_launch();
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
@@ -830,6 +832,7 @@ pub fn run() {
             commands::server::mlx_probe,
             commands::server::ollama_probe,
             commands::server::ollama_status,
+            commands::server::ollama_service_status,
             commands::models::native_supported,
             commands::models::native_load_model,
             commands::models::native_unload_model,

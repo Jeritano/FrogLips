@@ -1,0 +1,597 @@
+//! The Ollama service Froglips starts keeps running after the app quits, and
+//! it keeps the proxy it was started with. A record beside the settings file
+//! names the process and the proxy it got, so a later launch or a later proxy
+//! choice can tell whether the service running now is that one and still uses
+//! the proxy in effect, and restart it when it does not. A service Froglips did
+//! not start is never stopped.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+
+/// Serializes starting and restarting the service, so two of them never race
+/// for the port and the record always names the one that got it.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How long a stopped service may take to exit and free its port.
+const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long a started service may take to listen.
+const START_WAIT: Duration = Duration::from_secs(10);
+
+/// The service Froglips started, as recorded when it started.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct Started {
+    pid: u32,
+    /// When the process started (seconds, microseconds), so a later process
+    /// that reuses the id is not taken for it.
+    start: (u64, u64),
+    /// SHA-256 of the proxy URL it was given; none when it got no proxy. The
+    /// URL itself is not kept here, since it may carry a password.
+    proxy: Option<String>,
+}
+
+/// Whether the Ollama service running now is one Froglips started with the
+/// proxy setting in effect.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OllamaServiceStatus {
+    /// Something accepts connections on the Ollama port.
+    pub listening: bool,
+    /// Froglips recorded starting a service.
+    pub started_by_froglips: bool,
+    /// The recorded process is still running.
+    pub alive: bool,
+    /// The recorded process is the `ollama` program.
+    pub is_ollama: bool,
+    /// The recorded process got the proxy in effect now (or none, when none is
+    /// set). False while outbound is held: it has to wait like everything else.
+    pub proxy_matches: bool,
+    /// All of the above: the running service is ours and up to date.
+    pub current: bool,
+}
+
+/// What [`restart_if_off_proxy`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restart {
+    /// No running service of ours: nothing to do.
+    NotOurs,
+    /// Ours, already on the proxy in effect.
+    Current,
+    /// Ours on another proxy: stopped and started again with this one.
+    Restarted,
+    /// Ours on another proxy: stopped, and not started again for this reason.
+    Stopped(String),
+}
+
+/// Where the service lives and how it is started. Tests use their own.
+pub(crate) struct Service {
+    /// The record file.
+    record: PathBuf,
+    port: u16,
+    /// File name of the program the recorded process must be.
+    program: String,
+    /// The start command, with the proxy environment it gets.
+    command: Box<dyn Fn() -> Result<Command> + Send + Sync>,
+}
+
+impl Service {
+    /// The real `ollama serve` on its usual port, recorded beside settings.json.
+    pub(crate) fn real() -> Option<Self> {
+        let settings = crate::settings::settings_path_for_diagnostics()?;
+        Some(Self {
+            record: record_path(&settings),
+            port: super::OLLAMA_PORT,
+            program: "ollama".to_string(),
+            command: Box::new(|| {
+                super::ollama_daemon_command(crate::settings::load().ollama_keep_alive)
+            }),
+        })
+    }
+}
+
+/// The record file beside `settings`.
+pub(crate) fn record_path(settings: &Path) -> PathBuf {
+    settings.with_file_name("ollama-service.json")
+}
+
+/// How a proxy URL is kept in the record.
+fn fingerprint(proxy: Option<&str>) -> Option<String> {
+    proxy.map(|p| {
+        Sha256::digest(p.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    })
+}
+
+/// A running process, as the kernel reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    exe: PathBuf,
+    start: (u64, u64),
+}
+
+/// The running process `pid`, or `None` when there is none (an exited one
+/// waiting to be reaped counts as none).
+#[cfg(target_os = "macos")]
+fn identity(pid: u32) -> Option<Identity> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
+    // SAFETY: both calls write at most the given sizes into buffers we own.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n != size || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let exe = PathBuf::from(String::from_utf8_lossy(&buf).into_owned());
+    Some(Identity {
+        exe,
+        start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn identity(_pid: u32) -> Option<Identity> {
+    None
+}
+
+/// The status of the recorded service against the process running under its
+/// id and the proxy in effect.
+fn judge(
+    record: Option<&Started>,
+    running: Option<&Identity>,
+    program: &str,
+    proxy_now: Option<&str>,
+) -> OllamaServiceStatus {
+    let Some(record) = record else {
+        return OllamaServiceStatus::default();
+    };
+    let alive = running.is_some_and(|r| r.start == record.start);
+    let is_ollama =
+        alive && running.is_some_and(|r| r.exe.file_name().is_some_and(|n| n == program));
+    let proxy_matches = record.proxy == fingerprint(proxy_now);
+    OllamaServiceStatus {
+        listening: false,
+        started_by_froglips: true,
+        alive,
+        is_ollama,
+        proxy_matches,
+        current: alive && is_ollama && proxy_matches,
+    }
+}
+
+fn read_record(path: &Path) -> Option<Started> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn write_record(path: &Path, record: &Started) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(record)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn remove_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+async fn port_open(port: u16) -> bool {
+    super::ollama_port_open(port).await
+}
+
+/// The proxy URL a start command passes on, if any.
+fn proxy_given(cmd: &Command) -> Option<String> {
+    cmd.as_std().get_envs().find_map(|(k, v)| {
+        (k == "ALL_PROXY")
+            .then(|| v.and_then(|v| v.to_str()).map(str::to_string))
+            .flatten()
+    })
+}
+
+/// Start the service detached and record it. Callers hold [`LOCK`].
+fn spawn_recorded(service: &Service) -> Result<()> {
+    let mut cmd = (service.command)()?;
+    let proxy = proxy_given(&cmd);
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+        .context("spawn `ollama serve` (is ollama installed?)")?;
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    let Some(running) = identity(pid) else {
+        // Exited at once, for example because another service took the port.
+        return Ok(());
+    };
+    let record = Started {
+        pid,
+        start: running.start,
+        proxy: fingerprint(proxy.as_deref()),
+    };
+    if let Some(dir) = service.record.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = write_record(&service.record, &record) {
+        crate::diagnostics::warn_with(
+            "backend",
+            "could not record the Ollama service Froglips started",
+            serde_json::json!({ "error": e.to_string() }),
+        );
+    }
+    Ok(())
+}
+
+/// Start the service when nothing listens on its port. Returns without
+/// waiting for it to listen.
+pub(crate) async fn start_if_closed(service: &Service) -> Result<()> {
+    let _g = LOCK.lock().await;
+    if port_open(service.port).await {
+        return Ok(());
+    }
+    spawn_recorded(service)
+}
+
+/// Ask our process to quit and wait until it has exited and the port is free.
+async fn stop(service: &Service, record: &Started) -> Result<()> {
+    let ours = |r: &Identity| r.start == record.start;
+    match identity(record.pid) {
+        Some(r) if ours(&r) => {
+            // SIGTERM lets it stop the model runners it started; a hard kill
+            // would leave them holding memory and the port.
+            // SAFETY: plain syscall on a process checked to be ours just now.
+            unsafe {
+                libc::kill(record.pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        _ => {}
+    }
+    let deadline = tokio::time::Instant::now() + STOP_WAIT;
+    loop {
+        let gone = identity(record.pid).is_none_or(|r| !ours(&r));
+        if gone && !port_open(service.port).await {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(if gone {
+                "the Ollama service Froglips started has stopped, but another program now \
+                 listens on its port"
+            } else {
+                "the Ollama service Froglips started did not stop. Quit it, then try again"
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The running service against the record and the proxy in effect.
+pub(crate) async fn status(service: &Service) -> OllamaServiceStatus {
+    let record = read_record(&service.record);
+    let running = record.as_ref().and_then(|r| identity(r.pid));
+    let proxy = crate::net::proxy_url();
+    let mut s = judge(
+        record.as_ref(),
+        running.as_ref(),
+        &service.program,
+        proxy.as_deref(),
+    );
+    s.listening = port_open(service.port).await;
+    s
+}
+
+/// When the running service is ours and was started with another proxy than
+/// the one in effect (or while outbound is held), stop it and start it again
+/// with this one. Errors when it could not be stopped; it then still has the
+/// old setting.
+pub(crate) async fn restart_if_off_proxy(service: &Service) -> Result<Restart> {
+    let _g = LOCK.lock().await;
+    let Some(record) = read_record(&service.record) else {
+        return Ok(Restart::NotOurs);
+    };
+    let running = identity(record.pid);
+    let proxy = crate::net::proxy_url();
+    let s = judge(
+        Some(&record),
+        running.as_ref(),
+        &service.program,
+        proxy.as_deref(),
+    );
+    if !(s.alive && s.is_ollama) {
+        // It exited, or its id now belongs to another program.
+        remove_record(&service.record);
+        return Ok(Restart::NotOurs);
+    }
+    if s.proxy_matches {
+        return Ok(Restart::Current);
+    }
+    stop(service, &record).await?;
+    remove_record(&service.record);
+    if let Err(reason) = crate::net::check_not_held() {
+        return Ok(Restart::Stopped(reason));
+    }
+    if let Err(e) = spawn_recorded(service) {
+        return Ok(Restart::Stopped(format!("{e:#}")));
+    }
+    let deadline = tokio::time::Instant::now() + START_WAIT;
+    while !port_open(service.port).await {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Restart::Stopped(
+                "the Ollama service did not start again in time".to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(Restart::Restarted)
+}
+
+/// [`restart_if_off_proxy`] for the real service, in the background, with the
+/// outcome in the diagnostics log.
+pub(crate) fn restart_in_background(why: &'static str) {
+    tauri::async_runtime::spawn(async move {
+        let Some(service) = Service::real() else {
+            return;
+        };
+        match restart_if_off_proxy(&service).await {
+            Ok(Restart::NotOurs | Restart::Current) => {}
+            Ok(Restart::Restarted) => crate::diagnostics::info(
+                "backend",
+                &format!("restarted the Ollama service with the proxy setting in effect ({why})"),
+            ),
+            Ok(Restart::Stopped(reason)) => crate::diagnostics::warn_with(
+                "backend",
+                "stopped the Ollama service, which had another proxy setting",
+                serde_json::json!({ "why": why, "reason": reason }),
+            ),
+            Err(e) => crate::diagnostics::warn_with(
+                "backend",
+                "the Ollama service has another proxy setting and could not be restarted",
+                serde_json::json!({ "why": why, "error": e.to_string() }),
+            ),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOR: &str = "socks5h://127.0.0.1:9050";
+
+    fn started(proxy: Option<&str>) -> Started {
+        Started {
+            pid: 42,
+            start: (100, 7),
+            proxy: fingerprint(proxy),
+        }
+    }
+
+    fn running(exe: &str, start: (u64, u64)) -> Identity {
+        Identity {
+            exe: PathBuf::from(exe),
+            start,
+        }
+    }
+
+    #[test]
+    fn only_the_recorded_ollama_process_with_the_proxy_in_effect_is_current() {
+        let ollama = running("/opt/homebrew/bin/ollama", (100, 7));
+        let s = judge(
+            Some(&started(Some(TOR))),
+            Some(&ollama),
+            "ollama",
+            Some(TOR),
+        );
+        assert!(s.started_by_froglips && s.alive && s.is_ollama && s.proxy_matches && s.current);
+        // Started without a proxy, and none is set: still current.
+        assert!(judge(Some(&started(None)), Some(&ollama), "ollama", None).current);
+        // The proxy changed, was turned off, or outbound is held.
+        for now in [
+            None,
+            Some("socks5h://127.0.0.1:9150"),
+            Some("socks5h://127.0.0.1:1"),
+        ] {
+            let s = judge(Some(&started(Some(TOR))), Some(&ollama), "ollama", now);
+            assert!(s.alive && s.is_ollama && !s.proxy_matches && !s.current);
+        }
+        let s = judge(Some(&started(None)), Some(&ollama), "ollama", Some(TOR));
+        assert!(!s.proxy_matches);
+        // The id now belongs to a later process, or to another program.
+        let later = running("/opt/homebrew/bin/ollama", (200, 0));
+        let s = judge(Some(&started(Some(TOR))), Some(&later), "ollama", Some(TOR));
+        assert!(!s.alive && !s.is_ollama && !s.current);
+        let other = running("/usr/bin/python3", (100, 7));
+        let s = judge(Some(&started(Some(TOR))), Some(&other), "ollama", Some(TOR));
+        assert!(s.alive && !s.is_ollama && !s.current);
+        // Exited, or never started by Froglips.
+        assert!(!judge(Some(&started(None)), None, "ollama", None).alive);
+        assert_eq!(
+            judge(None, Some(&ollama), "ollama", None),
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn the_record_does_not_keep_the_proxy_url() {
+        let url = "socks5h://user:secret@127.0.0.1:9050";
+        let text = serde_json::to_string(&started(Some(url))).unwrap();
+        assert!(!text.contains("secret") && !text.contains("9050"), "{text}");
+    }
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir() -> Dir {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "froglips-ollama-service-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+
+    const FAKE: &str = "backend_process::ollama_service::tests::fake_ollama_service";
+
+    /// Stands in for `ollama serve` when this test binary is started by the
+    /// test below: writes the proxy it got, then listens until stopped.
+    #[test]
+    fn fake_ollama_service() {
+        let (Ok(port), Ok(out)) = (
+            std::env::var("FROGLIPS_FAKE_OLLAMA_PORT"),
+            std::env::var("FROGLIPS_FAKE_OLLAMA_OUT"),
+        ) else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap();
+        let proxy = std::env::var("ALL_PROXY").unwrap_or_default();
+        std::fs::write(out, proxy).unwrap();
+        for conn in listener.incoming() {
+            drop(conn);
+        }
+    }
+
+    fn fake_service(dir: &Path, port: u16) -> Service {
+        let exe = std::env::current_exe().unwrap();
+        let program = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let out = dir.join("proxy-seen");
+        Service {
+            record: record_path(&dir.join("settings.json")),
+            port,
+            program,
+            command: Box::new(move || {
+                let mut cmd = super::super::ollama_daemon_command_with(exe.as_os_str(), None)?;
+                cmd.args(["--exact", FAKE, "--nocapture", "--test-threads=1"])
+                    .env("FROGLIPS_FAKE_OLLAMA_PORT", port.to_string())
+                    .env("FROGLIPS_FAKE_OLLAMA_OUT", &out);
+                Ok(cmd)
+            }),
+        }
+    }
+
+    async fn wait_listening(port: u16) {
+        for _ in 0..100 {
+            if port_open(port).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the stand-in service never listened");
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_service_froglips_started_is_restarted_onto_a_new_proxy_setting() {
+        let dir = temp_dir();
+        let port = free_port();
+        let service = fake_service(&dir.0, port);
+        let seen = || std::fs::read_to_string(dir.0.join("proxy-seen")).unwrap_or_default();
+        crate::net::set_proxy(None);
+        start_if_closed(&service).await.unwrap();
+        wait_listening(port).await;
+        let first = read_record(&service.record).unwrap();
+        let s = status(&service).await;
+        assert!(s.listening && s.current, "{s:?}");
+        assert_eq!(seen(), "");
+        // Nothing to do while the setting is the one it started with.
+        assert_eq!(
+            restart_if_off_proxy(&service).await.unwrap(),
+            Restart::Current
+        );
+        assert_eq!(read_record(&service.record).unwrap(), first);
+
+        // The user sets a proxy: the old process goes, a new one gets the proxy.
+        crate::net::set_proxy(Some(TOR.into()));
+        assert!(!status(&service).await.proxy_matches);
+        assert_eq!(
+            restart_if_off_proxy(&service).await.unwrap(),
+            Restart::Restarted
+        );
+        let second = read_record(&service.record).unwrap();
+        assert_ne!(second.pid, first.pid);
+        assert!(identity(first.pid).is_none_or(|r| r.start != first.start));
+        assert_eq!(seen(), TOR);
+        assert!(status(&service).await.current);
+
+        // While outbound is held it stops and waits for the choice.
+        crate::net::hold_outbound("settings could not be read");
+        let got = restart_if_off_proxy(&service).await.unwrap();
+        crate::net::resume_outbound();
+        assert!(
+            matches!(&got, Restart::Stopped(r) if r.starts_with("settings could not be read")),
+            "{got:?}"
+        );
+        assert!(!port_open(port).await);
+        assert_eq!(status(&service).await, OllamaServiceStatus::default());
+        crate::net::set_proxy(None);
+    }
+
+    #[tokio::test]
+    async fn a_service_froglips_did_not_start_is_left_alone() {
+        let dir = temp_dir();
+        // The record names a live process that is not `ollama`: this test.
+        let me = std::process::id();
+        let record = Started {
+            pid: me,
+            start: identity(me).map(|r| r.start).unwrap_or_default(),
+            proxy: None,
+        };
+        let service = Service {
+            record: record_path(&dir.0.join("settings.json")),
+            port: free_port(),
+            program: "ollama".to_string(),
+            command: Box::new(|| Err(anyhow!("must not start"))),
+        };
+        write_record(&service.record, &record).unwrap();
+        crate::net::set_proxy(Some(TOR.into()));
+        assert_eq!(
+            restart_if_off_proxy(&service).await.unwrap(),
+            Restart::NotOurs
+        );
+        crate::net::set_proxy(None);
+        // Forgotten, not signalled: this process is still here to check.
+        assert!(read_record(&service.record).is_none());
+        // No record at all: nothing to do.
+        assert_eq!(
+            restart_if_off_proxy(&service).await.unwrap(),
+            Restart::NotOurs
+        );
+    }
+}

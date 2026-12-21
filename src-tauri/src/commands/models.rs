@@ -329,6 +329,9 @@ pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<St
     validate_ollama_name(&name)?;
     // Downloads wait while the proxy choice is unknown.
     crate::net::check_not_held()?;
+    // The service does the download: it must be one with the proxy in effect.
+    // Without one running, `ollama pull` could open another that has none.
+    crate::backend_process::ensure_ollama_service().await?;
     // Cloud models (`<name>:cloud`) aren't a local download — Ollama serves
     // them remotely and the pull only resolves once the user is signed in to
     // ollama.com. If the first pull fails with an auth error, run
@@ -607,16 +610,54 @@ pub async fn native_supported() -> bool {
 }
 
 /// Where the native engine reads `model_id` from: the downloaded files, which
-/// needs no network. Its own downloader ignores the egress proxy, so it is only
-/// a fallback when no proxy is set.
-async fn native_model_source(model_id: &str) -> Result<String, String> {
+/// needs no network. Its own downloader ignores the egress proxy and the
+/// outbound hold, so the repo id is only a fallback when no proxy is set,
+/// outbound is not held, and no download of it is in flight. Every native load
+/// goes through here.
+pub(crate) async fn native_model_source(model_id: &str) -> Result<String, String> {
+    validate_hf_repo(model_id)?;
     let complete = complete_hf_download(model_id).await;
     let files = models::hf_snapshot_dir(&models::hf_hub_dir(), model_id);
-    match (complete, files) {
-        (Ok(()), Some(dir)) => Ok(dir.to_string_lossy().into_owned()),
-        (Err(e), _) if crate::net::proxy_enabled() => Err(e),
-        (Ok(()), None) if crate::net::proxy_enabled() => Err(format!(
+    pick_native_source(
+        model_id,
+        complete,
+        files,
+        crate::download_registry::is_active(model_id),
+        crate::net::outbound_hold(),
+        crate::net::proxy_enabled(),
+    )
+}
+
+/// The choice behind [`native_model_source`]. `complete` is the result of
+/// finishing the download, `files` the snapshot folder if there is one,
+/// `downloading` whether a pull of it is in flight, `held` why outbound is
+/// held, if it is.
+fn pick_native_source(
+    model_id: &str,
+    complete: Result<(), String>,
+    files: Option<std::path::PathBuf>,
+    downloading: bool,
+    held: Option<String>,
+    proxy: bool,
+) -> Result<String, String> {
+    if downloading {
+        // Its files are partial, and the engine's own downloader would race
+        // the pull for the rest.
+        return Err(format!(
             "\"{model_id}\" is still downloading — wait for the pull to finish, then press Start"
+        ));
+    }
+    if let (Ok(()), Some(dir)) = (&complete, files) {
+        return Ok(dir.to_string_lossy().into_owned());
+    }
+    // Anything else makes the engine fetch the model itself.
+    if let Some(reason) = held {
+        return Err(reason);
+    }
+    match complete {
+        Err(e) if proxy => Err(e),
+        Ok(()) if proxy => Err(format!(
+            "the downloaded files of \"{model_id}\" could not be found — download it again"
         )),
         _ => Ok(model_id.to_string()),
     }
@@ -875,4 +916,63 @@ pub async fn native_delete_gguf(
     gguf::validate_filename(&filename).map_err(map_err)?;
     let app_data = app_data_dir_for(&app)?;
     blocking(move || gguf::delete_file(&app_data, &repo, &filename)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn the_native_engine_never_fetches_a_model_that_is_still_downloading() {
+        // No proxy and no hold: the repo-id fallback would download it again.
+        crate::net::set_proxy(None);
+        let repo = "froglips-test/native-still-downloading";
+        let _pull = crate::download_registry::begin(repo).unwrap();
+        let err = native_model_source(repo).await.unwrap_err();
+        assert!(err.contains("still downloading"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_native_engine_waits_with_everything_else_while_outbound_is_held() {
+        crate::net::set_proxy(None);
+        crate::net::hold_outbound("settings could not be read");
+        let err = native_model_source("froglips-test/native-held")
+            .await
+            .unwrap_err();
+        crate::net::resume_outbound();
+        assert!(err.starts_with("settings could not be read"), "{err}");
+    }
+
+    #[test]
+    fn the_native_engine_reads_downloaded_files_and_fetches_only_when_nothing_is_in_the_way() {
+        let dir = Some(PathBuf::from("/hub/models--a--b/snapshots/abc"));
+        let held = || Some("held".to_string());
+        let failed = || Err("download failed".to_string());
+        // Downloaded files are read with or without a proxy, even while held.
+        for (h, proxy) in [(None, false), (None, true), (held(), true)] {
+            let got = pick_native_source("a/b", Ok(()), dir.clone(), false, h, proxy);
+            assert_eq!(got.as_deref(), Ok("/hub/models--a--b/snapshots/abc"));
+        }
+        // A pull in flight leaves partial files: never read or fetched.
+        let got = pick_native_source("a/b", Ok(()), dir.clone(), true, None, false);
+        assert!(got.unwrap_err().contains("still downloading"));
+        // A hold stops the engine's own download, whatever the proxy says.
+        for complete in [Ok(()), failed()] {
+            for proxy in [false, true] {
+                let got = pick_native_source("a/b", complete.clone(), None, false, held(), proxy);
+                assert_eq!(got, Err("held".to_string()));
+            }
+        }
+        // Behind a proxy the reason it could not be downloaded is shown.
+        let got = pick_native_source("a/b", failed(), None, false, None, true);
+        assert_eq!(got, Err("download failed".to_string()));
+        let got = pick_native_source("a/b", Ok(()), None, false, None, true);
+        assert!(got.unwrap_err().contains("could not be found"));
+        // With no proxy and no hold the engine may fetch it itself.
+        for complete in [Ok(()), failed()] {
+            let got = pick_native_source("a/b", complete, None, false, None, false);
+            assert_eq!(got.as_deref(), Ok("a/b"));
+        }
+    }
 }

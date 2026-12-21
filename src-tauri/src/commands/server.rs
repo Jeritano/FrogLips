@@ -163,6 +163,13 @@ pub async fn ollama_status() -> &'static str {
     }
 }
 
+/// Whether the running Ollama service is one Froglips started with the proxy
+/// setting in effect (see `backend_process::ollama_service`).
+#[tauri::command]
+pub async fn ollama_service_status() -> crate::backend_process::OllamaServiceStatus {
+    crate::backend_process::ollama_service_status().await
+}
+
 /// True if the Ollama binary/app appears installed. Checks the common install
 /// locations + `~/.ollama` + every PATH entry (Finder-launched apps get a
 /// minimal PATH, hence the fixed-path fallback).

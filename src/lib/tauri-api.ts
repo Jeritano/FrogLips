@@ -32,6 +32,24 @@ export interface ProxyStatus {
   not_covered: string[];
 }
 
+/** Whether the running Ollama service is one Froglips started with the
+ *  proxy setting in effect. Froglips restarts its own service when the proxy
+ *  setting changes; a service started another way keeps its own setting. */
+export interface OllamaServiceStatus {
+  /** Something accepts connections on the Ollama port. */
+  listening: boolean;
+  /** Froglips recorded starting a service. */
+  started_by_froglips: boolean;
+  /** The recorded process is still running. */
+  alive: boolean;
+  /** The recorded process is the `ollama` program. */
+  is_ollama: boolean;
+  /** It got the proxy in effect now (false while outbound is held). */
+  proxy_matches: boolean;
+  /** All of the above. */
+  current: boolean;
+}
+
 /** Arguments of one Hugging Face model-list request. */
 export interface HfModelQuery {
   search?: string;
@@ -1309,6 +1327,8 @@ export const api = {
   mlxProbe: () => invoke<boolean>("mlx_probe"),
   ollamaProbe: () => invoke<boolean>("ollama_probe"),
   ollamaStatus: () => invoke<"running" | "stopped" | "absent">("ollama_status"),
+  ollamaServiceStatus: () =>
+    invoke<OllamaServiceStatus>("ollama_service_status"),
 
   // MCP (Model Context Protocol)
   mcpStartServer: async (

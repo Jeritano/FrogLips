@@ -1501,6 +1501,8 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
     let proxy_before = crate::net::proxy_url();
     let (proxy, confirmed) =
         crate::net::proxy_for_save(s.web_proxy.clone(), s.web_proxy_confirmed.clone());
+    // The Ollama service Froglips started keeps the proxy it started with.
+    crate::backend_process::ollama_after_proxy_change(proxy_before.clone());
     // Local MCP servers started under another proxy setting may go direct.
     crate::mcp::after_proxy_change(proxy_before);
     // Open chat connections keep the route they were dialed on.

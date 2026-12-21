@@ -15,6 +15,9 @@ use tauri::{AppHandle, Emitter};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Mutex;
 
+mod ollama_service;
+pub use ollama_service::OllamaServiceStatus;
+
 pub const OLLAMA_HOST: &str = "127.0.0.1";
 pub const OLLAMA_PORT: u16 = 11434;
 
@@ -312,6 +315,9 @@ impl ServerState {
         let my_generation = self.invalidate();
 
         let Some(launch) = launch else {
+            // An Ollama service Froglips started under another proxy setting
+            // is restarted with this one before it is used.
+            ollama_on_current_proxy().await.map_err(|e| anyhow!(e))?;
             // Probe the daemon so we don't claim ready while ollama is down.
             // First chat call would hang otherwise. TCP connect is cheap and
             // doesn't need an HTTP client dep.
@@ -348,7 +354,7 @@ impl ServerState {
                 // spawn_ollama_daemon) so the env-only tuning knobs (flash
                 // attention, KV q8_0, keep_alive) apply without user setup.
                 // An externally-started daemon (port open) never reaches here.
-                match spawn_ollama_daemon() {
+                match spawn_ollama_daemon().await {
                     Ok(()) => {
                         // Wait for the daemon to bind (cold start is slow).
                         for _ in 0..30 {
@@ -900,36 +906,49 @@ async fn kill_child(child: &mut Child) {
     }
 }
 
-/// Spawn `ollama serve` as a tracked child with the tuned env that an
-/// externally-managed daemon can't receive from us:
+/// Start `ollama serve` with the tuned env that an externally-managed daemon
+/// can't receive from us:
 ///   OLLAMA_FLASH_ATTENTION=1   — +5-20% tok/s on long context (Metal)
 ///   OLLAMA_KV_CACHE_TYPE=q8_0  — KV cache RAM −~50%, negligible quality loss
 ///   OLLAMA_KEEP_ALIVE          — settings-driven idle retention
 ///   OLLAMA_NUM_PARALLEL=1      — single-user app; parallel slots multiply KV
-/// Only called when the port is CLOSED (no daemon to fight). PATH already
-/// extended by ensure_path_for_gui for Finder/Dock launches.
-/// Start `ollama serve` DETACHED, exactly as if the user ran it themselves
-/// (post-bump review 2026-06-11). We do NOT track it as our child, for three
-/// reasons. (1) kill_on_drop would SIGKILL `ollama serve`, orphaning the
-/// `llama-server` runner it forks (leaked GPU/RAM + held port). (2) We only
-/// reach here when port 11434 is CLOSED, and ollama's own bind exclusivity
-/// makes a second `serve` from a concurrent launch just exit — no
-/// single-instance guard needed. (3) Not killing it means a slow cold start
-/// can't be torn down mid-load. The daemon outliving the app is identical to
-/// user-launched ollama, and the lesser evil vs an orphaned runner holding
-/// gigabytes of VRAM.
-fn spawn_ollama_daemon() -> Result<()> {
-    let _child = ollama_daemon_command(crate::settings::load().ollama_keep_alive)?
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(false)
-        .spawn()
-        .context("spawn `ollama serve` (is ollama installed?)")?;
-    Ok(())
+/// Does nothing when the port is already open (no daemon to fight). PATH
+/// already extended by ensure_path_for_gui for Finder/Dock launches.
+///
+/// It runs DETACHED, exactly as if the user ran it themselves, and is not
+/// killed with the app: kill_on_drop would SIGKILL `ollama serve`, orphaning
+/// the `llama-server` runner it forks (leaked GPU/RAM + held port), and a slow
+/// cold start must not be torn down mid-load. Its process and the proxy it got
+/// are recorded beside settings.json, so when the proxy setting changes, or a
+/// later launch uses another one, it is asked to quit (SIGTERM, which lets it
+/// stop its runners) and started again with the new setting.
+async fn spawn_ollama_daemon() -> Result<()> {
+    match ollama_service::Service::real() {
+        // Recorded, so a later proxy setting or launch can restart it.
+        Some(service) => ollama_service::start_if_closed(&service).await,
+        None => {
+            let _child = ollama_daemon_command(crate::settings::load().ollama_keep_alive)?
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(false)
+                .spawn()
+                .context("spawn `ollama serve` (is ollama installed?)")?;
+            Ok(())
+        }
+    }
 }
 
 /// The `ollama serve` command [`spawn_ollama_daemon`] runs.
 fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
+    ollama_daemon_command_with(std::ffi::OsStr::new("ollama"), keep_alive)
+}
+
+/// [`ollama_daemon_command`] with another program, for tests.
+fn ollama_daemon_command_with(
+    program: &std::ffi::OsStr,
+    keep_alive: Option<String>,
+) -> Result<Command> {
     // The daemon outlives the app and keeps the proxy it starts with, so it
     // must not start with the stand-in used while the proxy choice is unknown.
     crate::net::check_not_held().map_err(|reason| {
@@ -937,7 +956,7 @@ fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
     })?;
     let keep = keep_alive.unwrap_or_else(|| "30m".to_string());
     // kill_on_drop(false): dropping the handle leaves the OS process running.
-    let mut cmd = Command::new("ollama");
+    let mut cmd = Command::new(program);
     cmd.arg("serve")
         .env("OLLAMA_FLASH_ATTENTION", "1")
         .env("OLLAMA_KV_CACHE_TYPE", "q8_0")
@@ -948,6 +967,78 @@ fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
     // serving socket (127.0.0.1:11434) direct. No-op when no proxy is set.
     cmd.envs(crate::net::proxy_env());
     Ok(cmd)
+}
+
+/// Before the Ollama service is used: when it is one Froglips started with
+/// another proxy setting than the one in effect, stop it and start it again
+/// with this one. Errors when it cannot be brought onto the current setting,
+/// so nothing is sent through it on the old one. A service Froglips did not
+/// start is left alone.
+pub async fn ollama_on_current_proxy() -> Result<(), String> {
+    let Some(service) = ollama_service::Service::real() else {
+        return Ok(());
+    };
+    match ollama_service::restart_if_off_proxy(&service).await {
+        Ok(ollama_service::Restart::Stopped(reason)) => Err(format!(
+            "the Ollama service was stopped because it had another proxy setting, and could \
+             not start again: {reason}"
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Make sure an Ollama service listens, starting Froglips' own (recorded,
+/// with the proxy in effect) when none does, and that a service Froglips
+/// started has the proxy in effect. For `ollama` commands that talk to the
+/// service, such as `ollama pull`.
+pub async fn ensure_ollama_service() -> Result<(), String> {
+    ollama_on_current_proxy().await?;
+    spawn_ollama_daemon().await.map_err(|e| format!("{e:#}"))?;
+    for _ in 0..50 {
+        if ollama_port_open(OLLAMA_PORT).await {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    Err(format!(
+        "the Ollama service did not start at {OLLAMA_HOST}:{OLLAMA_PORT}"
+    ))
+}
+
+/// Whether something accepts connections on `port` of this Mac.
+async fn ollama_port_open(port: u16) -> bool {
+    let addr = format!("{OLLAMA_HOST}:{port}");
+    let probe = tokio::net::TcpStream::connect(&addr);
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), probe).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Whether the running Ollama service is one Froglips started with the proxy
+/// setting in effect.
+pub async fn ollama_service_status() -> OllamaServiceStatus {
+    match ollama_service::Service::real() {
+        Some(service) => ollama_service::status(&service).await,
+        None => OllamaServiceStatus::default(),
+    }
+}
+
+/// After the proxy setting or the outbound hold changed (`before` is the
+/// proxy in effect before): restart the Ollama service Froglips started, so
+/// it does not keep the old route. Also run once at launch, since the service
+/// outlives the app.
+pub fn ollama_after_proxy_change(before: Option<String>) {
+    if crate::net::proxy_url() != before {
+        ollama_service::restart_in_background("the proxy setting changed");
+    }
+}
+
+/// At launch: the Ollama service Froglips started earlier may have another
+/// proxy setting than this launch uses.
+pub fn ollama_check_at_launch() {
+    ollama_service::restart_in_background("launch");
 }
 
 /// Whether the backend liveness probe is enabled (item 5). Reads the
@@ -1007,6 +1098,29 @@ mod tests {
         assert!(err.starts_with("settings could not be read"), "{err}");
         crate::net::resume_outbound();
         assert!(ollama_daemon_command(None).is_ok());
+    }
+
+    #[test]
+    fn every_proxy_change_and_use_brings_our_ollama_service_onto_the_proxy() {
+        fn body<'a>(file: &'a str, start: &str) -> &'a str {
+            let f = &file[file.find(start).unwrap()..];
+            &f[..f.find("\n}\n").unwrap()]
+        }
+        let hook = "crate::backend_process::ollama_after_proxy_change(proxy_before.clone());";
+        let settings = include_str!("settings.rs");
+        assert!(body(settings, "fn save_inner_with(").contains(hook));
+        let misc = include_str!("commands/misc.rs");
+        assert!(body(misc, "pub fn settings_set(").contains(hook));
+        assert!(body(misc, "pub fn web_proxy_resume(").contains(hook));
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("backend_process::ollama_check_at_launch();"));
+        let models = include_str!("commands/models.rs");
+        let pull = body(models, "pub async fn pull_ollama_model(");
+        assert!(pull.contains("crate::backend_process::ensure_ollama_service().await?;"));
+        let me = include_str!("backend_process.rs");
+        let start = body(me, "    pub async fn start(");
+        let check = start.find("ollama_on_current_proxy().await").unwrap();
+        assert!(check < start.find("TcpStream::connect(&addr)").unwrap());
     }
 
     #[test]

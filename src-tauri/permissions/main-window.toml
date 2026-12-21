@@ -188,6 +188,7 @@ commands.allow = [
   "native_unload_model",
   "ollama_library_fetch",
   "ollama_probe",
+  "ollama_service_status",
   "ollama_status",
   "open_conversation_window",
   "open_external",

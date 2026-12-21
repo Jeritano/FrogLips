@@ -453,7 +453,14 @@ impl NativeBackend for NativeRuntime {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
         Box::pin(async move {
             match model_ref {
-                ModelRef::HfRepo(id) => NativeRuntime::load_from(id.clone(), id).await,
+                ModelRef::HfRepo(id) => {
+                    // The same source check as the load command: files on
+                    // disk, never a direct download behind a proxy or a hold.
+                    let source = crate::commands::models::native_model_source(&id)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                    NativeRuntime::load_from(id, source).await
+                }
                 ModelRef::GgufPath(_) => Err(anyhow!(
                     "mistralrs backend does not support local GGUF paths (use llama.cpp backend)"
                 )),

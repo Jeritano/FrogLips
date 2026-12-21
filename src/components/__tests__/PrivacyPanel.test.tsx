@@ -393,7 +393,12 @@ describe("PrivacyPanel proxy coverage", () => {
     expect(container.textContent).toContain(
       "the MLX server looks nothing up online",
     );
-    expect(container.textContent).toContain("keeps running after Froglips quits");
+    expect(container.textContent).toContain(
+      "The Ollama service Froglips started keeps running after Froglips quits; Froglips restarts it when the proxy setting changes",
+    );
+    expect(container.textContent).toContain(
+      "started another way, such as the Ollama app, keeps its own setting",
+    );
   });
 
   it("keeps a saved choice when the pause cannot be recorded for the next launch", async () => {

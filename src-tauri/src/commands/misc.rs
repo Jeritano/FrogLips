@@ -1018,6 +1018,8 @@ pub fn settings_set(
         crate::net::set_confirmed_proxy(updated.web_proxy_confirmed.clone());
     }
     settings::save_reflecting(&mut updated).map_err(|e| e.to_string())?;
+    // The Ollama service Froglips started keeps the proxy it started with.
+    crate::backend_process::ollama_after_proxy_change(proxy_before.clone());
     // Local MCP servers started under another proxy setting may go direct.
     crate::mcp::after_proxy_change(proxy_before);
     // The user saved a proxy choice: a "settings were damaged" notice about
@@ -1070,6 +1072,7 @@ pub fn web_proxy_resume() -> Result<(), String> {
     let proxy_before = crate::net::proxy_url();
     let resumed =
         crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref());
+    crate::backend_process::ollama_after_proxy_change(proxy_before.clone());
     crate::mcp::after_proxy_change(proxy_before);
     crate::messaging::after_proxy_change();
     resumed

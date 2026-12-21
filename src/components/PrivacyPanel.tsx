@@ -149,7 +149,7 @@ export function PrivacyPanel({
       await refreshProxyStatus();
       setProxyMsg(
         (proxy.trim()
-          ? "Saved. New requests go through the proxy. Programs already running, such as the Ollama service, keep the setting they started with until they restart."
+          ? "Saved. New requests go through the proxy. The Ollama service Froglips started restarts with it; other programs already running keep the setting they started with until they restart."
           : "Proxy disabled — requests go out directly.") + resumeNote,
       );
     } catch (e) {
@@ -476,9 +476,11 @@ export function PrivacyPanel({
             server looks nothing up online and loads only models already
             downloaded, and llmpm serve runs offline too. A
             program that was already running keeps the setting it started with
-            until it restarts. The Ollama service keeps running after Froglips
-            quits, so it picks up a new setting only once it has been quit and
-            started again.
+            until it restarts. The Ollama service Froglips started keeps running
+            after Froglips quits; Froglips restarts it when the proxy setting
+            changes and at its next launch if the setting differs. An Ollama
+            service started another way, such as the Ollama app, keeps its own
+            setting until it has been quit and started again.
           </p>
           <p className="privacy-muted">
             Honest scope: this hides your IP from the sites these requests
