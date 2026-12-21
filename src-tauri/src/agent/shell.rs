@@ -42,7 +42,7 @@ pub(crate) fn safe_truncate_idx(s: &str, max: usize) -> usize {
 
 /* ── Shell result ────────────────────────────────────────────────────────── */
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ShellResult {
     pub stdout: String,
     pub stderr: String,
@@ -340,6 +340,13 @@ pub async fn run_shell(
     };
 
     let proxy_confined = sandboxed && crate::net::proxy_enabled();
+    // One plain reading command opens no file the read tools refuse.
+    let reader = match super::git::plain_words(&command) {
+        Some(_) if read_only_git => Some(Reader::Git),
+        Some(words) if is_reading_program(&words[0].text) => Some(Reader::Plain),
+        _ => None,
+    };
+    let read_limited = sandboxed && reader.is_some();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let git_overrides = if read_only_git {
@@ -356,7 +363,11 @@ pub async fn run_shell(
             None => guard_plain_readers(cmd_str, &here)?,
         };
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
-        let mut cmd = base_command(&["/bin/sh", "-c", &cmd_str]);
+        let argv = ["/bin/sh", "-c", cmd_str.as_str()];
+        let mut cmd = match reader {
+            Some(r) => reading_command(&argv, r),
+            None => base_command(&argv),
+        };
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -393,7 +404,11 @@ pub async fn run_shell(
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: note_proxy_confinement(
-                fence_output(&String::from_utf8_lossy(&err)),
+                note_read_limits(
+                    fence_output(&String::from_utf8_lossy(&err)),
+                    exit_code,
+                    read_limited,
+                ),
                 exit_code,
                 proxy_confined,
             ),
@@ -427,21 +442,47 @@ pub async fn run_shell(
     }
 }
 
-/// Programs that print or copy what is in the files they are given. A file
-/// named to one of them through a link is judged by where the link leads.
-const CONTENT_READERS: &[&str] = &[
-    "cat", "head", "tail", "less", "more", "bat", "nl", "od", "xxd", "hexdump", "strings", "grep",
-    "egrep", "fgrep", "rg", "diff", "cmp", "sort", "uniq", "cut", "base64", "cp",
-];
+/// For a plain command line run in `cwd`: refused when it gives one of
+/// [`READING_PROGRAMS`] a path through a link inside the workspace that leads
+/// to a file the read tools refuse or out of the workspace (the user saw only
+/// the link's name). A plain `rg`, recursive `grep` or `diff` gets options
+/// that skip credential files by name while it walks folders, as the read
+/// tools do, placed so that no option of the line can bring them back (`rg`
+/// and `grep` let the last matching rule win); a recursive `diff` compares
+/// links as links. What the kernel refuses such a command is in
+/// [`reader_rules`]. Other lines are returned as they are.
+/// For a `grep` or `rg` line given no pattern by option (`-e`, `-f`,
+/// `--regexp`, `--file`), the index in `words` of the first word that is not
+/// an option: the pattern, or the value of an option before it, never a file.
+fn search_pattern_word(words: &[super::git::Word]) -> Option<usize> {
+    let program = Path::new(&words[0].text).file_name()?.to_str()?;
+    if !matches!(program, "grep" | "egrep" | "fgrep" | "rg") {
+        return None;
+    }
+    let mut first = None;
+    for (i, w) in words.iter().enumerate().skip(1) {
+        let t = w.text.as_str();
+        if t == "--" {
+            return first.or(Some(i + 1)).filter(|j| *j < words.len());
+        }
+        match t.strip_prefix("--") {
+            Some(long) if long.starts_with("regexp") || long.starts_with("file") => return None,
+            Some(_) => continue,
+            None => {}
+        }
+        if let Some(short) = t.strip_prefix('-').filter(|s| !s.is_empty()) {
+            if short.contains(['e', 'f']) {
+                return None;
+            }
+            continue;
+        }
+        if first.is_none() {
+            first = Some(i);
+        }
+    }
+    first
+}
 
-/// For a plain command line run in `cwd`: refused when it gives a program of
-/// [`CONTENT_READERS`] a link to a file the read tools refuse (the user saw
-/// only the link's name). A plain `rg`, recursive `grep` or `diff` gets
-/// options that skip credential files by name while it walks folders, as the
-/// read tools do, placed so that no option of the line can bring them back
-/// (`rg` and `grep` let the last matching rule win); a recursive `diff`
-/// compares links as links. A file named on the line itself is still read.
-/// Other lines are returned as they are.
 fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
     let Some(words) = super::git::plain_words(&line) else {
         return Ok(line);
@@ -457,26 +498,44 @@ fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
             .map(|w| w.text.as_str())
             .filter(|w| w.starts_with('-'))
     };
-    if CONTENT_READERS.contains(&program) {
+    // `cp` prints nothing it copies, but a copy through a link hides where
+    // the content came from.
+    if is_reading_program(program) || program == "cp" || program.ends_with("/cp") {
+        let pattern = search_pattern_word(&words);
         let through_link = words[1..]
             .iter()
-            .map(|w| match w.text.split_once('=') {
+            .enumerate()
+            .filter(|(i, _)| Some(i + 1) != pattern)
+            .map(|(_, w)| match w.text.split_once('=') {
                 Some((o, v)) if o.starts_with('-') => v,
                 _ => w.text.as_str(),
             })
             .filter(|w| !w.is_empty() && *w != "--")
-            .find(|w| {
+            .find_map(|w| {
                 let p = cwd.join(w);
-                !super::fs::is_protected_read_path(&p) && super::git::names_refused_file(cwd, w)
+                if super::fs::leads_out_through_link(&p) {
+                    let real = std::fs::canonicalize(&p).ok()?;
+                    return Some((w, (!super::fs::read_tools_refuse(&real)).then_some(real)));
+                }
+                let refused =
+                    !super::fs::read_tools_refuse(&p) && super::git::names_refused_file(cwd, w);
+                refused.then_some((w, None))
             });
-        if let Some(w) = through_link {
-            return Err(err_string(ToolError::Protected {
-                message: format!(
+        if let Some((w, outside)) = through_link {
+            let message = match outside {
+                Some(real) => format!(
+                    "{w} is a link to {}, outside the workspace, so this command was not \
+                     run. Name that path itself, so the user is asked, or the user can run \
+                     it in their own terminal.",
+                    real.display()
+                ),
+                None => format!(
                     "{w} leads to a file the file tools may not read, so this command was not \
                      run. Name that file itself, so the user is asked, or the user can run it \
                      in their own terminal."
                 ),
-            }));
+            };
+            return Err(err_string(ToolError::Protected { message }));
         }
     }
     let recursive = || {
@@ -608,10 +667,194 @@ fn child_profile(
     proxy: Option<&str>,
     own: Option<&Path>,
 ) -> String {
+    child_profile_reading(home, block_escape, proxy, own, "")
+}
+
+/// [`child_profile`] with `reads` (see [`reader_rules`]) before the cage rules,
+/// which still win.
+fn child_profile_reading(
+    home: &Path,
+    block_escape: bool,
+    proxy: Option<&str>,
+    own: Option<&Path>,
+    reads: &str,
+) -> String {
     let ipc = local_ipc_rules(own);
-    let mut p = compose_profile(&ipc, &cage_rules_for(home, block_escape));
+    let mut p = compose_profile(
+        &format!("{ipc}{reads}"),
+        &cage_rules_for(home, block_escape),
+    );
     p.push_str(&proxy_network_rules(proxy));
     p
+}
+
+/// Programs that only read, list or compare files and print what they find:
+/// every program the approval layer can treat as a routine read (the
+/// `readers` of `shell-git-fixture.json`), and the other programs that print
+/// what is in the files they are given. Matched by the name of the program,
+/// wherever it is.
+const READING_PROGRAMS: &[&str] = &[
+    "pwd", "whoami", "ls", "wc", "stat", "find", "cat", "head", "tail", "less", "more", "bat",
+    "nl", "od", "xxd", "hexdump", "strings", "grep", "egrep", "fgrep", "rg", "diff", "cmp", "sort",
+    "uniq", "cut", "base64",
+];
+
+fn is_reading_program(word: &str) -> bool {
+    Path::new(word)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| READING_PROGRAMS.contains(&n))
+}
+
+/// The kind of reading command [`reader_rules`] limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Reader {
+    /// One of [`READING_PROGRAMS`].
+    Plain,
+    /// A reading git command, which has to open git's own config files.
+    Git,
+}
+
+/// `s` as a Seatbelt regex atom matching itself, each ASCII letter in either
+/// case. A `"` becomes `.`, which can only widen a deny.
+fn sbpl_regex_any_case(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            c if c.is_ascii_alphabetic() => {
+                out.push('[');
+                out.push(c.to_ascii_lowercase());
+                out.push(c.to_ascii_uppercase());
+                out.push(']');
+            }
+            '"' => out.push('.'),
+            '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '?' | '*' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Seatbelt rules for a reading command whose home is `home`: it may not read
+/// what is in any file the read tools refuse wherever the workspace is (the
+/// protected rows, credential file names). With `settings_area`, also the
+/// home settings area, except `workspace` when it is chosen there. `keep`
+/// stays readable (git's own config files, which git stops without).
+fn reader_rules(
+    home: &Path,
+    settings_area: bool,
+    workspace: Option<&Path>,
+    keep: &[PathBuf],
+) -> String {
+    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+    let mut r = String::new();
+    let spelled = |p: &Path| -> Vec<PathBuf> {
+        let mut v = vec![p.to_path_buf()];
+        if let Ok(real) = std::fs::canonicalize(p) {
+            if !v.contains(&real) {
+                v.push(real);
+            }
+        }
+        v
+    };
+    let subpaths = |head: &str, filter: &str, items: &[PathBuf]| -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        let mut c = format!("({head} file-read-data\n");
+        for it in items {
+            c.push_str(&format!(
+                "  ({filter} {})\n",
+                sbpl_quote(&it.to_string_lossy())
+            ));
+        }
+        c.push_str(")\n");
+        c
+    };
+    if settings_area {
+        let library = sbpl_regex_any_case("Library");
+        let kept = format!(
+            "({}|{})",
+            sbpl_regex_any_case("Mobile Documents"),
+            sbpl_regex_any_case("CloudStorage")
+        );
+        for h in spelled(home) {
+            let parts: Vec<String> = h
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let base = sbpl_regex_path(&parts);
+            r.push_str(&format!(
+                "(deny file-read-data\n  (regex #\"{base}/\\.\")\n  (require-all (regex \
+                 #\"{base}/{library}(/|$)\") (require-not (regex #\"{base}/{library}/{kept}(/|$)\"))))\n"
+            ));
+        }
+        let homes = spelled(home);
+        let in_area = |w: &Path| homes.iter().any(|h| super::fs::in_settings_area_of(w, h));
+        if let Some(ws) = workspace.filter(|w| in_area(w)) {
+            r.push_str(&subpaths("allow", "subpath", &spelled(ws)));
+        }
+    }
+    r.push_str(&subpaths("deny", "subpath", &rows.read));
+    let m = crate::security_manifest::manifest();
+    let cb = &m.credential_basenames;
+    let names: Vec<String> = cb
+        .prefixes
+        .iter()
+        .map(|p| format!("/{}[^/]*$", sbpl_regex_any_case(p)))
+        .chain(
+            cb.suffixes
+                .iter()
+                .map(|s| format!("/[^/]*{}$", sbpl_regex_any_case(s))),
+        )
+        .chain(
+            cb.exact
+                .iter()
+                .map(|e| format!("/{}$", sbpl_regex_any_case(e))),
+        )
+        .collect();
+    r.push_str("(deny file-read-data\n");
+    for n in names {
+        r.push_str(&format!("  (regex #\"{n}\")\n"));
+    }
+    r.push_str(")\n");
+    let kept: Vec<PathBuf> = keep.iter().flat_map(|k| spelled(k)).collect();
+    r.push_str(&subpaths("allow", "literal", &kept));
+    r
+}
+
+/// The reading rules for `reader` run now: the current home, workspace and
+/// git config files.
+fn current_reader_rules(home: &Path, reader: Reader) -> String {
+    match reader {
+        Reader::Plain => {
+            let ws = super::workspace::chosen_root().ok().flatten();
+            reader_rules(home, true, ws.as_deref(), &[])
+        }
+        Reader::Git => reader_rules(home, false, None, &super::git::user_config_files()),
+    }
+}
+
+/// Added to the error output of a failed reading command, so a refused read
+/// is plain.
+const READ_LIMIT_NOTE: &str = "[Froglips: reading commands may not open what the file tools \
+     may not read (credential files, protected settings, and the home settings area unless the \
+     workspace is there), so such reads are refused (\"Operation not permitted\"). The user can \
+     run the command in their own terminal.]";
+
+/// `stderr` with [`READ_LIMIT_NOTE`] when a reading command failed with a
+/// refused read.
+fn note_read_limits(stderr: String, exit_code: i32, limited: bool) -> String {
+    if !limited || exit_code == 0 || !stderr.contains("Operation not permitted") {
+        return stderr;
+    }
+    format!("{stderr}\n{READ_LIMIT_NOTE}")
 }
 
 /// Sockets on this Mac a child may connect to: name lookups and the system log.
@@ -1177,6 +1420,22 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
 /// arbitrary code check [`require_sandbox`] first.
 pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
     wrap(argv, true, shell_profile_with)
+}
+
+/// Like [`base_command`] for a reading command: the shell profile with the
+/// rules of [`reader_rules`] for `reader`.
+fn reading_command(argv: &[&str], reader: Reader) -> tokio::process::Command {
+    wrap(argv, true, |own| {
+        let home = dirs::home_dir()?;
+        let reads = current_reader_rules(&home, reader);
+        Some(child_profile_reading(
+            &home,
+            true,
+            crate::net::proxy_url().as_deref(),
+            own,
+            &reads,
+        ))
+    })
 }
 
 /// Like [`base_command`] for the AppleScript tool, whose purpose is driving
@@ -1784,8 +2043,12 @@ mod tests {
         }
         // Includes of ordinary files still work.
         assert!(run("grep -rn --include=*.md API_KEY a").contains("read from the environment"));
-        // A file named on the line is read as before.
-        assert!(run("grep -n API_KEY a/.env").contains("sk-dummy-1"));
+        // A file named on the line is left to the kernel's reading rules
+        // (see `reading_commands_open_no_file_the_read_tools_refuse`).
+        assert_eq!(
+            guard("grep -n API_KEY a/.env").unwrap(),
+            "grep -n API_KEY a/.env"
+        );
         assert_eq!(guard("cat a/.env").unwrap(), "cat a/.env");
         assert_eq!(guard("cat a/notes.md").unwrap(), "cat a/notes.md");
         assert!(run("head -1 b/conf").contains("API_KEY=other"));
@@ -1804,6 +2067,249 @@ mod tests {
         ] {
             assert!(guard(c).is_err(), "{c}");
         }
+    }
+
+    #[test]
+    fn a_link_out_of_the_workspace_is_refused_to_reading_programs() {
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let (ws, out) = (base.join("ws"), base.join("outside"));
+        for (name, text) in [
+            ("ws/src/a.txt", "inside\n"),
+            ("outside/private.txt", "outside text\n"),
+            ("outside/dir/b.txt", "outside b\n"),
+        ] {
+            let p = base.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let link =
+            |target: &Path, at: &str| std::os::unix::fs::symlink(target, ws.join(at)).unwrap();
+        link(&out.join("private.txt"), "notes.txt");
+        link(&out.join("dir"), "vendor");
+        link(&ws.join("src/a.txt"), "alias.txt");
+        link(Path::new("src"), "code");
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let guard = |c: &str| guard_plain_readers(c.to_string(), &ws);
+        for c in [
+            "cat notes.txt",
+            "head -n 1 ./notes.txt",
+            "cat vendor/b.txt",
+            "wc -l vendor/b.txt",
+            "ls vendor",
+            "grep -n text notes.txt",
+            "grep -e x notes.txt",
+            "rg x -- notes.txt",
+            "diff src/a.txt notes.txt",
+            "/bin/cat notes.txt",
+            "cat src/../notes.txt",
+            "cp notes.txt src/copy.txt",
+        ] {
+            let err = guard(c).expect_err(c);
+            assert!(err.contains("outside the workspace"), "{c}: {err}");
+        }
+        // Links that stay inside, and the search pattern itself, are fine.
+        for c in [
+            "cat alias.txt",
+            "cat code/a.txt",
+            "cat src/a.txt",
+            "grep notes.txt src/a.txt",
+            "rg -n vendor src",
+            "echo notes.txt",
+        ] {
+            assert!(guard(c).is_ok(), "{c}");
+        }
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn every_routine_reading_program_gets_the_reading_rules() {
+        let raw = include_str!("../../shell-git-fixture.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let readers = v["readers"].as_array().unwrap();
+        assert!(!readers.is_empty());
+        for r in readers {
+            let r = r.as_str().unwrap();
+            assert!(is_reading_program(r), "{r}");
+            assert!(is_reading_program(&format!("/usr/bin/{r}")), "{r}");
+        }
+        assert!(!is_reading_program("cp") && !is_reading_program("npm"));
+    }
+
+    #[test]
+    fn run_shell_gives_reading_commands_the_reading_rules() {
+        if !sandbox_active() {
+            return;
+        }
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::write(ws.join(".env"), concat!("KEY=", "dummy-value\n")).unwrap();
+        std::fs::write(ws.join("notes.md"), "KEY is read at start\n").unwrap();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let run = |c: &str| {
+            let opts = ShellOpts {
+                cwd: Some(ws.to_string_lossy().into()),
+                env: None,
+                timeout_secs: Some(30),
+                allow_unsandboxed: None,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_shell(c.into(), Some(opts), None))
+                .unwrap()
+        };
+        let named = run("cat .env");
+        assert!(!named.stdout.contains("dummy-value"), "{named:?}");
+        assert!(named.stderr.contains(READ_LIMIT_NOTE), "{named:?}");
+        let searched = run("grep -rn KEY .");
+        assert!(!searched.stdout.contains("dummy-value"), "{searched:?}");
+        assert!(searched.stdout.contains("read at start"), "{searched:?}");
+        assert!(run("cat notes.md").stdout.contains("read at start"));
+        // Other commands, such as a build reading the project's own `.env`,
+        // still read it.
+        let other = run("awk 'END { print NR }' .env");
+        assert_eq!(other.stdout.trim(), "1", "{other:?}");
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    /// The profile a reading command gets in a throwaway `home`.
+    fn reading_profile(
+        home: &Path,
+        settings_area: bool,
+        ws: Option<&Path>,
+        keep: &[PathBuf],
+    ) -> String {
+        let mut rules = protected_rules_with_agent(home, None);
+        rules.push_str(ESCAPE_RULES);
+        compose_profile(&reader_rules(home, settings_area, ws, keep), &rules)
+    }
+
+    /// A home with the settings files the read tools refuse but the cage
+    /// leaves to builds, and a project with ordinary files.
+    fn home_with_settings() -> (tempfile::TempDir, PathBuf) {
+        let (d, home) = dummy_home();
+        for (f, body) in [
+            (".m2/settings.xml", "m2-secret"),
+            (".gradle/gradle.properties", "gradle-secret"),
+            (".yarnrc.yml", "yarn-secret"),
+            (".npmrc", "npmrc-secret"),
+            (".gitconfig", "[user]\n\tname = gitconfig-name\n"),
+            (".config/stripe/config.toml", "stripe-secret"),
+            (
+                "Library/Application Support/x/config.json",
+                "support-secret",
+            ),
+            ("Library/Mobile Documents/doc.txt", "icloud doc"),
+            ("proj/.env", "env-secret"),
+            ("proj/sub/.ENV.local", "env-local-secret"),
+            ("proj/src/a.txt", "plain words\n"),
+            ("proj/src/b.txt", "plain other\n"),
+            (".config/myproj/notes.txt", "settings project notes\n"),
+            (".config/myproj/.env", "settings-env-secret"),
+        ] {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        (d, home)
+    }
+
+    #[test]
+    fn reading_commands_open_no_file_the_read_tools_refuse() {
+        let (_d, home) = home_with_settings();
+        let profile = reading_profile(&home, true, None, &[]);
+        let rg = if find_program("rg").is_some() {
+            "rg --hidden -uu -n secret . ; rg -n words proj"
+        } else {
+            ":"
+        };
+        let script = format!(
+            r#"cd "$1"
+{rg}
+grep -rn secret . 2>&1
+for f in .m2/settings.xml .M2/SETTINGS.XML .m2/ſettings.xml .gradle/gradle.properties \
+  .yarnrc.yml .npmrc .gitconfig .GITCONFIG .config/stripe/config.toml \
+  "Library/Application Support/x/config.json" "LIBRARY/application support/x/config.json" \
+  proj/.env proj/.ENV proj/sub/.ENV.local .aws/credentials; do
+  cat "$f" 2>&1; head -c 64 "$f" 2>&1; cp "$f" /dev/stdout 2>&1
+done
+cat proj/src/a.txt "Library/Mobile Documents/doc.txt"
+head -n 1 proj/src/b.txt; wc -l proj/src/a.txt; ls proj/src; ls -la proj >/dev/null && echo LISTED
+find proj -name '*.txt' | sort; diff proj/src/a.txt proj/src/a.txt && echo SAME
+grep -c plain proj/src/a.txt; stat -f %z proj/src/a.txt; date >/dev/null && echo DATED
+"#
+        );
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        assert!(!out.contains("secret"), "{out}");
+        assert!(!out.contains("gitconfig-name"), "{out}");
+        assert!(out.contains("Operation not permitted"), "{out}");
+        for want in [
+            "plain words",
+            "icloud doc",
+            "plain other",
+            "LISTED",
+            "proj/src/b.txt",
+            "SAME",
+            "DATED",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        if find_program("rg").is_some() {
+            assert!(out.contains("proj/src/a.txt:1:plain words"), "{out}");
+        }
+        // A workspace chosen in the settings area is readable, the rest of it
+        // and its credential files are not.
+        let ws = home.join(".config/myproj");
+        let profile = reading_profile(&home, true, Some(&ws), &[]);
+        let script = r#"cd "$1"
+cat .config/myproj/notes.txt .config/myproj/.env .config/stripe/config.toml .m2/settings.xml 2>&1
+"#;
+        let out = run_caged(&profile, script, &home).unwrap();
+        assert!(out.contains("settings project notes"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+    }
+
+    #[test]
+    fn reading_git_commands_read_git_config_but_no_refused_file() {
+        let (_d, home) = home_with_settings();
+        let proj = home.join("proj");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        if find_program("git").is_none() {
+            return;
+        }
+        git(&["init", "-q", "."]);
+        git(&["add", "-f", "."]);
+        git(&["-c", "user.email=t@t", "commit", "-qm", "first words"]);
+        std::fs::write(proj.join(".env"), "env-secret-2").unwrap();
+        std::fs::write(proj.join("src/a.txt"), "plain words\nmore\n").unwrap();
+        let profile = reading_profile(&home, false, None, &[home.join(".gitconfig")]);
+        let script = r#"cd "$1/proj"
+export HOME="$1" GIT_CONFIG_NOSYSTEM=1 GIT_PAGER=cat
+git log --oneline 2>&1; git status --short 2>&1; git config user.name 2>&1
+git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat .env 2>&1
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(out.contains("first words"), "{out}");
+        assert!(out.contains("gitconfig-name"), "{out}");
+        assert!(out.contains("+more"), "{out}");
+        assert!(!out.contains("env-secret-2"), "{out}");
     }
 
     #[test]

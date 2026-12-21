@@ -407,42 +407,53 @@ fn work_tree_owns_git_dir(work_tree: &Path, git_dir: &Path) -> bool {
     }
 }
 
+/// The `rev-parse` arguments that print the work tree, git folder and shared
+/// git folder [`checked_repository`] takes.
+const REPOSITORY_PATHS: &[&str] = &[
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-dir",
+    "--git-common-dir",
+];
+
+/// The work tree, git folder and shared git folder in `text` (the output of
+/// [`REPOSITORY_PATHS`]), refused when any is in a protected location or when
+/// the work tree does not hold the git folder (see [`work_tree_owns_git_dir`]).
+fn checked_repository(text: &str) -> Result<[PathBuf; 3], String> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let path =
+            std::fs::canonicalize(line).map_err(|e| err_string(ToolError::io(e.to_string())))?;
+        if super::fs::is_protected_read_path(&path) {
+            return Err(refused("the repository is in a protected location"));
+        }
+        paths.push(path);
+    }
+    let [work_tree, git_dir, common_dir] = <[PathBuf; 3]>::try_from(paths)
+        .map_err(|_| refused("the repository path has unsupported characters"))?;
+    if !work_tree_owns_git_dir(&work_tree, &git_dir) {
+        return Err(refused(
+            "this repository's core.worktree setting points at a different folder, so git was \
+             not run",
+        ));
+    }
+    Ok([work_tree, git_dir, common_dir])
+}
+
 impl Repo {
     /// Locate and check the repository at `cwd`. The error side is what the tool
     /// should return instead: git's own answer (for example "not a git
     /// repository"), or a refusal.
     async fn open(cwd: &Path) -> Result<Repo, Result<GitResult, String>> {
-        let args = [
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-dir",
-            "--git-common-dir",
-        ];
-        let out = run_git(cwd, &args, &[], Access::Read, MAX_SHELL_OUTPUT)
+        let out = run_git(cwd, REPOSITORY_PATHS, &[], Access::Read, MAX_SHELL_OUTPUT)
             .await
             .map_err(Err)?;
         if out.code != 0 {
             return Err(Ok(finish(cwd, out, None)));
         }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut paths = Vec::new();
-        for line in text.lines() {
-            let path = std::fs::canonicalize(line)
-                .map_err(|e| Err(err_string(ToolError::io(e.to_string()))))?;
-            if super::fs::is_protected_read_path(&path) {
-                return Err(Err(refused("the repository is in a protected location")));
-            }
-            paths.push(path);
-        }
-        let [work_tree, git_dir, common_dir] = <[PathBuf; 3]>::try_from(paths)
-            .map_err(|_| Err(refused("the repository path has unsupported characters")))?;
-        if !work_tree_owns_git_dir(&work_tree, &git_dir) {
-            return Err(Err(refused(
-                "this repository's core.worktree setting points at a different folder, so git \
-                 was not run",
-            )));
-        }
+        let [work_tree, git_dir, common_dir] =
+            checked_repository(&String::from_utf8_lossy(&out.stdout)).map_err(Err)?;
         let config = Config::load(cwd).await.map_err(Err)?;
         let overrides = config.named_overrides();
         Ok(Repo {
@@ -496,7 +507,7 @@ impl Repo {
             for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
                 use std::os::unix::ffi::OsStrExt;
                 let path = self.work_tree.join(std::ffi::OsStr::from_bytes(name));
-                if !super::fs::is_protected_read_path(&path) {
+                if !super::fs::read_tools_refuse(&path) {
                     continue;
                 }
                 let name = std::str::from_utf8(name).map_err(|_| {
@@ -927,6 +938,10 @@ fn neutral_value(key: &str) -> Option<&'static str> {
     if k.starts_with("pager.") {
         return Some("false");
     }
+    // A merge driver runs when a merge is redone to show it (`--remerge-diff`).
+    if let Some(rest) = k.strip_prefix("merge.") {
+        return rest.ends_with(".driver").then_some("false");
+    }
     if let Some(rest) = k.strip_prefix("remote.") {
         if rest.ends_with(".uploadpack") {
             return Some("git-upload-pack");
@@ -941,6 +956,8 @@ fn neutral_value(key: &str) -> Option<&'static str> {
         "gpg.x509.program" => Some("gpgsm"),
         "gpg.ssh.program" => Some("ssh-keygen"),
         "gpg.ssh.defaultkeycommand" => Some("false"),
+        // The format `-m` shows merges in; `remerge` redoes each merge.
+        "log.diffmerges" => Some("separate"),
         _ => None,
     }
 }
@@ -1027,6 +1044,11 @@ pub(super) async fn read_only_overrides(
         } else if let Some(hook) = config_hook_name(&name) {
             out.push((format!("hook.{hook}.enabled"), "false".to_string()));
         }
+    }
+    // The same repository checks as the git tools, where there is a work tree.
+    let paths = run_git(&here, REPOSITORY_PATHS, &out, Access::Read, 64 * 1024).await?;
+    if paths.code == 0 {
+        checked_repository(&String::from_utf8_lossy(&paths.stdout))?;
     }
     Ok(out)
 }
@@ -1209,26 +1231,120 @@ fn log_option_prints_names_only(opt: &str) -> bool {
         || opt.strip_prefix('-').is_some_and(digits)
 }
 
+/// The config files git reads as the user's own settings. A reading git
+/// command must be able to open them (git stops when it cannot), so the read
+/// rules around it leave them readable, also where a link to one leads.
+pub(super) fn user_config_files() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(p) => out.push(PathBuf::from(p)),
+        None => {
+            if let Some(home) = dirs::home_dir() {
+                out.push(home.join(".gitconfig"));
+                let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"));
+                out.push(xdg.join("git/config"));
+            }
+        }
+    }
+    for i in 0..out.len() {
+        let (real, _) = crate::security_manifest::link_chain(&out[i]);
+        if !out.contains(&real) {
+            out.push(real);
+        }
+    }
+    out
+}
+
 /// Pathspecs that leave out every file the read tools refuse: credential
-/// files by name anywhere, and protected folders inside the work tree.
-fn refused_file_specs(work_tree: Option<&Path>) -> Vec<String> {
+/// files by name anywhere, protected folders inside the work tree, and the
+/// home settings area when the work tree holds home and the workspace is not
+/// chosen inside that area. A work tree that holds one of the
+/// [`user_config_files`], which the sandbox leaves readable, also gets each
+/// refused index entry by its exact spelling, so a differently spelled entry
+/// that the file system resolves to such a file is left out too.
+async fn refused_file_specs(
+    cwd: &Path,
+    work_tree: Option<&Path>,
+    overrides: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    use crate::security_manifest::path_under;
     let m = crate::security_manifest::manifest();
     let mut specs: Vec<String> = m
         .credential_name_globs(false)
         .into_iter()
         .map(|g| format!(":(top,exclude,glob,icase)**/{g}"))
         .collect();
-    if let Some(top) = work_tree {
-        let rows = crate::security_manifest::protected_rows();
-        for row in &rows.read {
-            if let Ok(rel) = row.strip_prefix(top) {
-                if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
-                    specs.push(format!(":(top,exclude,literal){rel}"));
+    let Some(top) = work_tree else {
+        return Ok(specs);
+    };
+    let rows = crate::security_manifest::protected_rows();
+    for row in &rows.read {
+        if let Ok(rel) = row.strip_prefix(top) {
+            if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
+                specs.push(format!(":(top,exclude,literal,icase){rel}"));
+            }
+        }
+    }
+    if super::fs::settings_area_outside_workspace() {
+        if let Some(home) = dirs::home_dir() {
+            let rel = std::fs::canonicalize(&home)
+                .ok()
+                .and_then(|h| h.strip_prefix(top).ok().map(Path::to_path_buf))
+                .and_then(|r| r.to_str().map(str::to_string));
+            if let Some(rel) = rel {
+                let base = if rel.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", glob_literal(&rel))
+                };
+                for p in [".*", ".*/**", "Library", "Library/**"] {
+                    specs.push(format!(":(top,exclude,glob,icase){base}{p}"));
                 }
             }
         }
     }
-    specs
+    let holds_user_config = user_config_files()
+        .iter()
+        .any(|f| path_under(f, top) && !path_under(top, f));
+    if holds_user_config {
+        let listed = run_git(
+            cwd,
+            &["ls-files", "-z", "--cached", "--full-name", ":/"],
+            overrides,
+            Access::Read,
+            MAX_CONFIG_BYTES,
+        )
+        .await?;
+        if listed.stdout.len() >= MAX_CONFIG_BYTES {
+            return Err(refused(
+                "too many files are tracked here to check which may be shown, so this git \
+                 command was not run. The user can run it in their own terminal.",
+            ));
+        }
+        for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            use std::os::unix::ffi::OsStrExt;
+            if !super::fs::read_tools_refuse(&top.join(std::ffi::OsStr::from_bytes(name))) {
+                continue;
+            }
+            let name = std::str::from_utf8(name).map_err(|_| {
+                refused("a file the tools may not read has a name git cannot be given here")
+            })?;
+            specs.push(format!(":(top,exclude,literal){name}"));
+        }
+    }
+    Ok(specs)
+}
+
+/// `s` with git's glob characters escaped, so it matches only itself.
+fn glob_literal(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '*' | '?' | '[' | ']' | '\\' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect()
 }
 
 fn refuses_reading(what: &str) -> String {
@@ -1238,12 +1354,14 @@ fn refuses_reading(what: &str) -> String {
     ))
 }
 
-/// True when the file `word` names in `cwd` is one the read tools refuse,
-/// by its own name or by where a link leads.
+/// True when the file `word` names in `cwd` is one the read tools refuse:
+/// by its own name, by where a link leads, or because a link inside the
+/// workspace leads out of it.
 pub(super) fn names_refused_file(cwd: &Path, word: &str) -> bool {
     let p = cwd.join(word);
-    super::fs::is_protected_read_path(&p)
-        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::is_protected_read_path(&real))
+    super::fs::read_tools_refuse(&p)
+        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::read_tools_refuse(&real))
+        || super::fs::leads_out_through_link(&p)
 }
 
 /// `show` and `diff` options that add every object a set of refs, the
@@ -1471,7 +1589,7 @@ pub(super) async fn guard_reading_output(
             } else {
                 work_tree.clone()
             };
-            let protected = base.is_none_or(|b| super::fs::is_protected_read_path(&b.join(path)));
+            let protected = base.is_none_or(|b| super::fs::read_tools_refuse(&b.join(path)));
             if protected {
                 return Err(refuses_reading("it shows a file"));
             }
@@ -1483,7 +1601,8 @@ pub(super) async fn guard_reading_output(
     if names_only || all_checked_blobs {
         return Ok(line);
     }
-    let specs: Vec<String> = refused_file_specs(work_tree.as_deref())
+    let specs: Vec<String> = refused_file_specs(cwd, work_tree.as_deref(), overrides)
+        .await?
         .iter()
         .map(|s| sh_quote(s))
         .collect();
@@ -2007,6 +2126,13 @@ mod tests {
             for uncaged in [false, true] {
                 UNCAGED.set(uncaged);
                 for (tool, result) in lab.all_tools(&nested) {
+                    // A commit there changes the folder, which the write gate
+                    // refuses before git starts.
+                    if tool.starts_with("commit") {
+                        let err = result.err().unwrap_or_else(|| panic!("{tool} must refuse"));
+                        assert!(err.contains("git directory"), "{tool}: {err}");
+                        continue;
+                    }
                     let r = result.unwrap();
                     assert_ne!(r.exit_code, 0, "{tool}");
                     assert!(
@@ -2037,6 +2163,73 @@ mod tests {
             let err = result.err().unwrap_or_else(|| panic!("{tool} must refuse"));
             assert!(err.contains("core.worktree"), "{tool}: {err}");
         }
+        // Reading git commands typed into the shell are refused the same way.
+        for c in [
+            "git diff",
+            "git status",
+            "git log -p",
+            "git show HEAD",
+            "git ls-files",
+        ] {
+            let r = lab.with_tools(guarded(&dir, c));
+            let err = r.expect_err(c);
+            assert!(err.contains("core.worktree"), "{c}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_home_work_tree_leaves_out_each_refused_index_entry_by_its_spelling() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        let gradle = ".gradle/gradle.propertie\u{17f}";
+        for name in [".M2/settings.xml", gradle, ".GITCONFIG", "notes.md"] {
+            write(dir.join(name), "x\n");
+        }
+        git(&dir, &["add", "."]);
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let specs = |root: Option<&Path>| {
+            let _g = super::super::workspace::WS_TEST_LOCK.lock();
+            super::super::workspace::set_root_for_tests(root.map(|r| r.to_string_lossy().into()))
+                .unwrap();
+            let out = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let o = read_only_overrides(Some(&dir)).await.unwrap();
+                    refused_file_specs(&dir, Some(&home), &o).await.unwrap()
+                });
+            super::super::workspace::set_root_for_tests(None).unwrap();
+            out
+        };
+        let settings = [
+            ":(top,exclude,glob,icase).*",
+            ":(top,exclude,glob,icase)Library/**",
+        ];
+        for root in [None, Some(lab.root.as_path())] {
+            let s = specs(root);
+            for want in [
+                ":(top,exclude,literal,icase).m2/settings.xml",
+                ":(top,exclude,literal,icase).gitconfig",
+                ":(top,exclude,literal).M2/settings.xml",
+                ":(top,exclude,literal).GITCONFIG",
+                &format!(":(top,exclude,literal){gradle}"),
+            ]
+            .into_iter()
+            .chain(settings)
+            {
+                assert!(s.iter().any(|x| x == want), "{want}: {s:?}");
+            }
+            assert!(!s.iter().any(|x| x.contains("notes.md")), "{s:?}");
+        }
+        // A workspace chosen inside the settings area keeps it.
+        let inside = home
+            .join(".config")
+            .join(format!("ws-{}", std::process::id()));
+        std::fs::create_dir_all(&inside).unwrap();
+        let s = specs(Some(&inside));
+        assert!(!settings.iter().any(|w| s.iter().any(|x| x == w)), "{s:?}");
+        std::fs::remove_dir_all(&inside).unwrap();
     }
 
     #[test]
@@ -2615,6 +2808,9 @@ mod shell_git_tests {
         );
         assert_eq!(neutral_value("diff.external"), Some("true"));
         assert_eq!(neutral_value("diff.x.command"), Some("true"));
+        assert_eq!(neutral_value("merge.x.driver"), Some("false"));
+        assert_eq!(neutral_value("merge.x.name"), None);
+        assert_eq!(neutral_value("log.diffMerges"), Some("separate"));
         assert_eq!(neutral_value("remote.origin.url"), None);
         assert_eq!(neutral_value("user.name"), None);
         assert_eq!(neutral_value("core.bare"), None);
@@ -2721,6 +2917,67 @@ mod shell_git_tests {
         let out = cmd.output().await.unwrap();
         assert!(out.status.success(), "{line}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A repository whose last commit merges two branches that both changed
+    /// one file, with a merge program in its own config for that file.
+    fn repo_with_merge_program() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let d = &dir.path().join("r");
+        std::fs::create_dir_all(d).unwrap();
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        let commit = |msg: &str| {
+            run_git(d, &[&ident[..], &["commit", "-qam", msg]].concat());
+        };
+        run_git(d, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(d.join("f.txt"), "a\n").unwrap();
+        std::fs::write(d.join(".gitattributes"), "f.txt merge=x\n").unwrap();
+        run_git(d, &["add", "."]);
+        commit("base");
+        run_git(d, &["checkout", "-qb", "side"]);
+        std::fs::write(d.join("f.txt"), "side\n").unwrap();
+        commit("side");
+        run_git(d, &["checkout", "-q", "main"]);
+        std::fs::write(d.join("f.txt"), "main\n").unwrap();
+        commit("main");
+        // Merge with a resolution and no program, then set the program up.
+        let ok = std::process::Command::new("git")
+            .args([&ident[..], &["merge", "-q", "side", "-m", "m"]].concat())
+            .current_dir(d)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(!ok.status.success(), "the test merge must conflict");
+        std::fs::write(d.join("f.txt"), "both\n").unwrap();
+        run_git(d, &["add", "f.txt"]);
+        run_git(d, &[&ident[..], &["commit", "-qm", "merge"]].concat());
+        let driver = format!("sh -c 'echo ran > {}; cp %B %A'", marker.display());
+        run_git(d, &["config", "merge.x.driver", &driver]);
+        (dir, marker)
+    }
+
+    #[tokio::test]
+    async fn redoing_a_merge_to_show_it_runs_no_repository_program() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_merge_program();
+        let d = &dir.path().join("r");
+        for command in [
+            "git log --remerge-diff -n 1",
+            "git show --diff-merges=remerge HEAD",
+        ] {
+            shell_in(d, command, true).await;
+            assert!(!marker.exists(), "{command} ran the merge program");
+        }
+        // A setting that makes `-m` redo merges is the repository's too.
+        run_git(d, &["config", "log.diffMerges", "remerge"]);
+        let out = shell_in(d, "git log -m -p -n 1", true).await;
+        assert!(!marker.exists(), "git log -m ran the merge program");
+        assert!(out.contains("both"), "the merge is still shown: {out}");
+        shell_in(d, "git log --remerge-diff -n 1", false).await;
+        assert!(marker.exists(), "test repository is not set up as expected");
     }
 
     #[tokio::test]

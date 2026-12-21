@@ -158,6 +158,8 @@ const GIT_ALL_OBJECTS = [
 /** Log options that show changes outside the paths given: whole commits, or
  *  a file under its earlier names. */
 const GIT_PAST_PATHSPECS = ["--full-diff", "--follow"];
+/** Options that redo merges to show them, which starts merge programs. */
+const GIT_MERGE_REDO = ["--remerge-diff", "--diff-merges"];
 
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
@@ -194,9 +196,9 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   },
   // -v and -vv add the staged and unstaged changes in full.
   "git status": { deny: [...GIT_SUBMODULES, "-v", "--verbose"] },
-  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS] },
+  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS, ...GIT_MERGE_REDO] },
   "git diff": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS] },
-  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, "--full-diff"] },
+  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, ...GIT_MERGE_REDO, "--full-diff"] },
   "git blame": { deny: ["--contents"] },
   "git ls-files": {},
   "git rev-parse": {},
@@ -210,6 +212,12 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   "git stash list": { only: [] },
   "git worktree list": { only: [] },
 };
+
+/** The programs of the read-only table that take no subcommand. The native
+ *  side runs each with its reading rules (`shell-git-fixture.json`). */
+export function routineReadingPrograms(): string[] {
+  return Object.keys(READ_ONLY).filter((k) => !k.includes(" "));
+}
 
 const CARGO: Rule = {
   deny: ["--config", "--manifest-path", "--target-dir", "--artifact-dir", "-Z", "-C"],

@@ -23,6 +23,8 @@ use std::path::PathBuf;
 ///     gh config, mail/messages databases, TCC, sudo state, …)
 ///   * credential-style basenames (`.env*`, `credentials*`, key files, …)
 ///   * a new hidden name spelled with characters that read as a plain name
+///   * a place in a git directory outside `.git`, or one that would make it
+///     one (`agent::fs::touches_git_dir`)
 pub fn validate_write_dest(dest: &str) -> Result<PathBuf, String> {
     if dest.trim().is_empty() {
         return Err("destination path must not be empty".into());
@@ -79,6 +81,9 @@ pub fn validate_write_dest(dest: &str) -> Result<PathBuf, String> {
     }
     if is_credential_basename(&resolved) {
         return Err("destination filename is reserved".into());
+    }
+    if crate::agent::fs::touches_git_dir(&resolved, &[]) {
+        return Err("destination path is in, or would make, a git directory".into());
     }
     Ok(resolved)
 }
@@ -196,6 +201,21 @@ mod tests {
         assert!(validate_read_src("").is_err());
         assert!(validate_read_src("relative/path").is_err());
         assert!(validate_read_src("/tmp/../etc/foo").is_err());
+    }
+
+    #[test]
+    fn rejects_a_place_that_makes_or_is_in_a_git_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(t.path()).unwrap();
+        for sub in ["repo/objects", "repo/refs", "plain"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let at = |r: &str| d.join(r).to_string_lossy().into_owned();
+        assert!(validate_write_dest(&at("repo/HEAD")).is_err());
+        assert!(validate_write_dest(&at("plain/HEAD")).is_ok());
+        std::fs::write(d.join("repo/HEAD"), "ref: x\n").unwrap();
+        assert!(validate_write_dest(&at("repo/backup.json")).is_err());
+        assert!(validate_write_dest(&at("plain/backup.json")).is_ok());
     }
 
     #[test]

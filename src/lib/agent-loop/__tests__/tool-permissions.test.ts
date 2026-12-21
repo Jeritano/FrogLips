@@ -28,6 +28,7 @@ import { isSensitivePath, patchPaths, toolTargets } from "../tool-targets";
 import {
   approvedByList,
   routineCommand,
+  routineReadingPrograms,
   splitPlainCommand,
 } from "../shell-approvals";
 import shellGitFixture from "../../../../src-tauri/shell-git-fixture.json";
@@ -284,6 +285,24 @@ describe("routine commands", () => {
       if (r !== null && r.program === "git") expect(hardened).toBe(true);
     },
   );
+
+  // The native side gives each of these programs its reading rules.
+  it("every routine reading program is one the native side limits", () => {
+    expect([...routineReadingPrograms()].sort()).toEqual([...shellGitFixture.readers].sort());
+  });
+
+  it("showing a merge by redoing it is not routine", () => {
+    for (const c of [
+      "git log --remerge-diff -n 1",
+      "git log -p --diff-merges=remerge",
+      "git show --remerge-diff HEAD",
+      "git show --diff-merges=r HEAD",
+    ]) {
+      expect(routineCommand(c, WS)).toBeNull();
+    }
+    expect(routineCommand("git log -m -p -n 1", WS)?.key).toBe("git log");
+    expect(routineCommand("git show HEAD", WS)?.key).toBe("git show");
+  });
 
   it.each(shellGitFixture.plain.map((c) => [c.command, c.words] as const))(
     "fixture: %j splits as %j",
