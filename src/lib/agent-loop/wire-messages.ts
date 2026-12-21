@@ -60,6 +60,12 @@ export class WireMessages {
   }
 }
 
+/** One send's history as a model receives it, outside an agent run too: a
+ *  plain chat that follows an agent turn re-sends its tool results. */
+export function wireHistory(messages: readonly Message[]): Message[] {
+  return new WireMessages().prepare(messages);
+}
+
 /** File-writing arguments that may hold text copied from a tool result. */
 const COPIED_TEXT_FIELDS: Record<string, readonly string[]> = {
   write_file: ["content"],

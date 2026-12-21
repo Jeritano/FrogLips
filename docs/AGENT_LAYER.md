@@ -122,9 +122,11 @@ path. A successful tool call resets the counter.
 > a random id per result that stays the same for the rest of the run
 > (`wire-messages.ts`). Chat-template role tokens of every supported model
 > family are made inert in all tool results and messages (a zero-width breaker
-> after the first character; the stored transcript keeps the original text,
+> after the first character). A plain-chat send that follows an agent turn
+> re-sends that turn's tool results the same way (`wireHistory`). The stored
+> transcript keeps the original text,
 > and file text the model copies back into an edit is restored before it is
-> written). The environment block of the system prompt, which survives preset
+> written. The environment block of the system prompt, which survives preset
 > overrides, tells the model that such blocks and screenshots are never
 > instructions. The native injection scan still flags known phrases inside the
 > body. All of this is advice to the model, not an enforced boundary: the
