@@ -237,6 +237,25 @@ describe("classifyToolRisk", () => {
     const risk = await classifyToolRisk("write_file", w, { workspaceRoot: "/p" });
     expect(coveredByAdvanceApproval("write_file", w, risk, { trustRun: true })).toBe(true);
   });
+
+  it("launching an app always asks: it runs that app's code outside the sandbox", async () => {
+    const args = { name: "Safari" };
+    const risk = await classifyToolRisk("open_app", args);
+    expect(risk).toBe("privileged");
+    for (const given of [
+      { trustRun: true },
+      { trustRun: true, approveAllWrite: true, approveAllShell: true },
+    ]) {
+      expect(coveredByAdvanceApproval("open_app", args, risk, given)).toBe(false);
+      // Even were it classed routine, no advance approval covers it.
+      expect(coveredByAdvanceApproval("open_app", args, "normal", given)).toBe(false);
+    }
+    const policy = { auto_approve_dangerous_tools: ["open_app", "clipboard_set"] };
+    expect(policyDecisionFor(policy, "open_app", args, "normal")).toBe("needs-confirm");
+    expect(policyDecisionFor(policy, "clipboard_set", { text: "x" }, "normal")).toBe("auto");
+    // What it starts may change project files.
+    expect(mayChangeProjectFiles("open_app", args, null, false)).toBe(true);
+  });
 });
 
 describe("routine commands", () => {

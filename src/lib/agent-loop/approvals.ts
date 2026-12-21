@@ -15,7 +15,8 @@ import type { Risk } from "./types";
 export type PolicyVerdict = "auto" | "needs-confirm" | "denied";
 
 /**
- * Tools that run whatever text they are given. No policy entry, session switch
+ * Tools that run whatever code they are given or point to (launching an app
+ * runs that app's code outside the sandbox). No policy entry, session switch
  * or per-run approval covers them; `run_shell` is the one exception, and only
  * for the routine commands in shell-approvals.ts.
  */
@@ -24,6 +25,7 @@ const RUNS_ARBITRARY_CODE = new Set([
   "run_code",
   "task_create",
   "applescript_run",
+  "open_app",
 ]);
 
 /** ASCII-only lower-casing, the same folding the native matcher uses. */

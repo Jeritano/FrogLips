@@ -1615,7 +1615,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
-    risk: "normal",
+    // An app runs its own code outside the sandbox: asked every time.
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
