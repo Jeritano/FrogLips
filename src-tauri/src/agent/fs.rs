@@ -133,7 +133,7 @@ fn home_dirs() -> Vec<PathBuf> {
 /// A hidden entry directly in `home` (and anything inside it) or `~/Library`,
 /// apart from iCloud Drive and cloud-storage folders. Tools keep settings,
 /// tokens and startup code there.
-fn in_settings_area_of(p: &Path, home: &Path) -> bool {
+pub(super) fn in_settings_area_of(p: &Path, home: &Path) -> bool {
     use crate::security_manifest::{fold_name, path_under};
     use std::path::Component;
     if !path_under(p, home) {
@@ -233,6 +233,190 @@ pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
 /// (a workspace rooted at `$HOME` still contains `~/.ssh`, `~/.aws`, etc.).
 pub fn is_protected_read_path(p: &Path) -> bool {
     is_protected_for_read(p)
+}
+
+/// True when no part of the home settings area is in the workspace: the
+/// workspace is not chosen inside it.
+pub(super) fn settings_area_outside_workspace() -> bool {
+    !super::workspace::chosen_root()
+        .ok()
+        .flatten()
+        .is_some_and(|r| in_home_settings_area(&r))
+}
+
+/// True when the read tools refuse `p` whatever folder it is named from: a
+/// protected row or credential file name, or a place in the home settings
+/// area outside the workspace. Every other way of showing a file's content
+/// refuses the same paths.
+pub(crate) fn read_tools_refuse(p: &Path) -> bool {
+    is_protected_for_read(p) || (in_home_settings_area(p) && !within_workspace(p))
+}
+
+/// True when the read tools may show what is at `p`: inside the workspace
+/// and not a place they refuse.
+pub(super) fn read_tools_open(p: &Path) -> bool {
+    within_workspace(p) && !read_tools_refuse(p)
+}
+
+/// True when `p` goes through a symlink inside the workspace and so reaches a
+/// file the read tools refuse, or one outside the workspace: its name says
+/// nothing about where it leads. Links above the workspace that lead to it
+/// (`/tmp`) do not count.
+pub(super) fn leads_out_through_link(p: &Path) -> bool {
+    link_out(p).is_some()
+}
+
+/// Where a path that [`leads_out_through_link`] really is.
+pub(super) struct LinkOut {
+    pub real: PathBuf,
+    /// The first link on the way is the path's own last component.
+    pub leaf: bool,
+}
+
+/// The place `p` reaches when it [`leads_out_through_link`], else None.
+pub(super) fn link_out(p: &Path) -> Option<LinkOut> {
+    let link = link_on_route(p, true).filter(|l| l.inside)?;
+    let real = std::fs::canonicalize(p).ok()?;
+    let real = crate::security_manifest::without_data_volume_prefix(&real);
+    (read_tools_refuse(&real) || !within_workspace(&real)).then_some(LinkOut {
+        real,
+        leaf: link.is_leaf,
+    })
+}
+
+/// Where an existing `p` really is, its links followed as the kernel follows
+/// them, or None when it does not exist or a link inside the workspace is on
+/// the way: such a name does not show the place it reaches. Links elsewhere
+/// (`/tmp`, a dotfile linked from a dotfiles folder) are the user's own and
+/// are followed.
+pub(super) fn real_place_without_workspace_link(p: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+    enum Part {
+        Root,
+        Up,
+        Name(OsString),
+    }
+    fn parts(p: &Path) -> impl DoubleEndedIterator<Item = Part> + '_ {
+        p.components().filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Part::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Part::Up),
+            Component::Normal(n) => Some(Part::Name(n.to_os_string())),
+        })
+    }
+    let norm = crate::security_manifest::without_data_volume_prefix;
+    let roots: Vec<PathBuf> = boundary_root()
+        .map(|r| {
+            let real = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+            vec![norm(&r), norm(&real)]
+        })
+        .unwrap_or_default();
+    // Inside the workspace any link counts; the fold errs toward inside. The
+    // settings area of a home-wide workspace is not the file tools' to write.
+    let inside = |at: &Path| {
+        let at = norm(at);
+        roots.iter().any(|r| {
+            crate::security_manifest::path_under(&at, r) && !excluded_from_home_wide_root(r, &at)
+        })
+    };
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    let mut todo: VecDeque<Part> = parts(&abs).collect();
+    let mut real = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        let name = match part {
+            Part::Root => {
+                real = PathBuf::from("/");
+                continue;
+            }
+            Part::Up => {
+                real.pop();
+                continue;
+            }
+            Part::Name(n) => n,
+        };
+        let next = real.join(&name);
+        let md = std::fs::symlink_metadata(&next).ok()?;
+        if !md.file_type().is_symlink() {
+            real = next;
+            continue;
+        }
+        hops += 1;
+        if inside(&next) || hops > 40 {
+            return None;
+        }
+        // A relative target goes on from the folder the link is in.
+        let target = std::fs::read_link(&next).ok()?;
+        for part in parts(&target).rev() {
+            todo.push_front(part);
+        }
+    }
+    Some(real)
+}
+
+/// The checks a file put back by an undo gets before it is written or
+/// removed: the gates of any change the file tools make at `path`.
+pub(crate) fn check_restore(path: &Path, removes: bool) -> Result<(), String> {
+    check_write_gates(path).map_err(|e| e.to_string())?;
+    check_project_policy(&path.to_string_lossy(), path, removes).map_err(|e| e.to_string())
+}
+
+/// Entry names that make a folder a git directory to git, folded: `HEAD`
+/// with `objects/` and `refs/`, or with a `commondir` file naming where
+/// those are.
+const GIT_DIR_NAMES: [&str; 4] = ["head", "objects", "refs", "commondir"];
+
+/// True when git takes `dir` for a git directory (a bare repository, or the
+/// git folder of a worktree), counting the entries `adding` and the folders
+/// above them as already there. Names are compared the way the file system
+/// compares them.
+fn is_git_dir_layout(dir: &Path, adding: &[PathBuf]) -> bool {
+    use crate::security_manifest::{fold_name, path_under};
+    let same = |a: &Path, b: &Path| path_under(a, b) && path_under(b, a);
+    let has = |name: &str| {
+        std::fs::symlink_metadata(dir.join(name)).is_ok()
+            || adding.iter().flat_map(|a| a.ancestors()).any(|a| {
+                a.parent().is_some_and(|d| same(d, dir))
+                    && a.file_name()
+                        .is_some_and(|n| fold_name(&n.to_string_lossy()) == fold_name(name))
+            })
+    };
+    has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+}
+
+/// True when creating or changing `p` touches a git directory outside `.git`:
+/// `p` is one or is inside one, or adding `p` and the folders on the way to
+/// it (with the other entries in `batch`, made by the same call) makes a
+/// folder one. Its config and hooks name programs git runs.
+pub(crate) fn touches_git_dir(p: &Path, batch: &[PathBuf]) -> bool {
+    let mut adding = batch.to_vec();
+    adding.push(p.to_path_buf());
+    p.ancestors().any(|a| {
+        if is_git_dir_layout(a, &[]) {
+            return true;
+        }
+        let (Some(dir), Some(name)) = (a.parent(), a.file_name()) else {
+            return false;
+        };
+        let folded = crate::security_manifest::fold_name(&name.to_string_lossy());
+        GIT_DIR_NAMES.contains(&folded.as_str()) && is_git_dir_layout(dir, &adding)
+    })
+}
+
+/// The refusal for a change [`touches_git_dir`] covers.
+fn git_dir_refusal() -> ToolError {
+    ToolError::Protected {
+        message: "this folder is, or would become, a git directory (HEAD with objects and \
+                  refs, or with commondir), whose config and hooks name programs git runs, so \
+                  the file tools do not change it; use git itself"
+            .into(),
+    }
 }
 
 /* ── Structured result types ──────────────────────────────────────────────── */
@@ -340,6 +524,9 @@ fn check_write_gates(resolved: &Path) -> Result<(), ToolError> {
                 .into(),
         });
     }
+    if touches_git_dir(resolved, &[]) {
+        return Err(git_dir_refusal());
+    }
     if is_protected_for_write(resolved) {
         return Err(ToolError::Protected {
             message: "path is restricted for writes".into(),
@@ -374,6 +561,8 @@ struct RouteLink {
     target: Option<PathBuf>,
     /// The link is the path's own last component.
     is_leaf: bool,
+    /// The link sits inside the workspace boundary.
+    inside: bool,
 }
 
 /// The first symlink inside the workspace boundary on the way to `raw` (its
@@ -401,7 +590,11 @@ fn link_on_route(raw: &Path, with_leaf: bool) -> Option<RouteLink> {
         let name = match c {
             Component::Normal(name) => name,
             Component::CurDir => continue,
-            Component::ParentDir => return None, // refused by the callers
+            // Every folder before it is a real one, so this is its parent.
+            Component::ParentDir => {
+                real.pop();
+                continue;
+            }
             other => {
                 real.push(other);
                 continue;
@@ -424,6 +617,7 @@ fn link_on_route(raw: &Path, with_leaf: bool) -> Option<RouteLink> {
                     return Some(RouteLink {
                         target: target.or_else(|| std::fs::read_link(&next).ok()),
                         is_leaf: i + 1 == comps.len(),
+                        inside,
                     })
                 }
             }
@@ -2133,6 +2327,19 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
             orig_bytes,
         });
     }
+    // Files made together are judged together: none may complete a git
+    // directory with the others.
+    let created: Vec<PathBuf> = planned
+        .iter()
+        .filter(|p| p.created)
+        .map(|p| p.resolved.clone())
+        .collect();
+    if planned
+        .iter()
+        .any(|p| touches_git_dir(&p.resolved, &created))
+    {
+        return Err(err_string(git_dir_refusal()));
+    }
 
     // ── Commit pass: write the EXACT validated canonical paths (no re-resolve)
     // with per-file undo snapshots. ───────────────────────────────────────────
@@ -2444,6 +2651,91 @@ mod tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    #[test]
+    fn the_file_tools_make_no_git_directory_outside_git() {
+        use super::super::extras::{make_dir, move_path};
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        let p = |r: &str| root.join(r).to_string_lossy().into_owned();
+        let refused = |e: String| e.contains("git directory");
+        let dirs = |names: &[&str]| {
+            for d in names {
+                if let Err(e) = run(make_dir(p(d))) {
+                    panic!("{d}: {e}");
+                }
+            }
+        };
+        // HEAD, then objects and refs: the step that completes the layout is
+        // refused, in any order and however the name is spelled.
+        dirs(&["a", "a/objects"]);
+        run(write_file(p("a/HEAD"), "ref: refs/heads/main\n".into())).unwrap();
+        run(write_file(p("a/config"), "[core]\n".into())).unwrap();
+        assert!(refused(run(make_dir(p("a/refs"))).err().unwrap()));
+        assert!(refused(run(make_dir(p("a/REFS"))).err().unwrap()));
+        dirs(&["b", "b/refs", "b/objects"]);
+        assert!(refused(
+            run(write_file(p("b/head"), "ref: x\n".into())).unwrap_err()
+        ));
+        // A worktree's git folder: HEAD with commondir.
+        dirs(&["c"]);
+        run(write_file(p("c/HEAD"), "ref: x\n".into())).unwrap();
+        assert!(refused(
+            run(write_file(p("c/commondir"), "..\n".into())).unwrap_err()
+        ));
+        // Moving an entry into place completes it too.
+        dirs(&["d", "d/objects", "spare", "spare/refs"]);
+        run(write_file(p("d/HEAD"), "ref: x\n".into())).unwrap();
+        assert!(refused(
+            run(move_path(p("spare/refs"), p("d/refs"), false))
+                .err()
+                .unwrap()
+        ));
+        // One patch whose files make the layout together.
+        dirs(&["e"]);
+        let patch = ["e/HEAD", "e/commondir"]
+            .iter()
+            .map(|f| format!("--- /dev/null\n+++ b/{f}\n@@ -0,0 +1 @@\n+x\n"))
+            .collect::<String>();
+        assert!(refused(run(apply_patch(patch)).unwrap_err()));
+        assert!(!root.join("e/HEAD").exists());
+        // A git directory made some other way is not changed by the tools.
+        for d in ["f/objects", "f/refs", "f/hooks"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("f/HEAD"), "ref: x\n").unwrap();
+        assert!(refused(
+            run(write_file(p("f/config"), "x\n".into())).unwrap_err()
+        ));
+        assert!(refused(
+            run(write_file(p("f/hooks/pre-commit"), "x\n".into())).unwrap_err()
+        ));
+        // Ordinary files and folders with these names still work.
+        dirs(&["src", "src/refs", "src/objects", "docs"]);
+        run(write_file(p("src/config"), "x\n".into())).unwrap();
+        run(write_file(p("src/refs/notes.md"), "x\n".into())).unwrap();
+        run(write_file(p("src/objects/a.rs"), "x\n".into())).unwrap();
+        run(write_file(p("docs/HEAD"), "x\n".into())).unwrap();
+        run(write_file(p("docs/HEAD"), "y\n".into())).unwrap();
+        // An undo puts a file back only where the tools could write it now.
+        use super::super::snapshot::{clear, undo_last};
+        clear();
+        dirs(&["g"]);
+        run(write_file(p("g/HEAD"), "ref: x\n".into())).unwrap();
+        run(super::super::extras::delete_path(p("g/HEAD"), false)).unwrap();
+        dirs(&["g/objects", "g/refs"]);
+        let err = undo_last().err().unwrap();
+        assert!(refused(err.clone()), "{err}");
+        assert!(!root.join("g/HEAD").exists());
+        run(write_file(p("docs/HEAD"), "z\n".into())).unwrap();
+        undo_last().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/HEAD")).unwrap(),
+            "y\n"
+        );
+        clear();
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]

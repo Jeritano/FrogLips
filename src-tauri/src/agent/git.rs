@@ -381,12 +381,34 @@ fn finish(cwd: &Path, out: Output, note: Option<String>) -> GitResult {
     }
 }
 
-/// True when `<work_tree>/.git` is, or points to, `git_dir`. Holds for a normal
-/// clone, a linked worktree and a submodule. It does not hold when the config
+/// What `<work_tree>/.git` is, judged without following a link.
+#[derive(Clone, Copy, PartialEq)]
+enum DotGit {
+    /// A real folder: the work tree's own git folder.
+    Folder,
+    /// A `gitdir:` file, as a linked worktree or a submodule has.
+    File,
+    /// A link, which can lead to any git folder.
+    Link,
+    Missing,
+}
+
+fn dot_git_kind(work_tree: &Path) -> DotGit {
+    match std::fs::symlink_metadata(work_tree.join(".git")) {
+        Ok(m) if m.file_type().is_symlink() => DotGit::Link,
+        Ok(m) if m.is_dir() => DotGit::Folder,
+        Ok(m) if m.is_file() => DotGit::File,
+        _ => DotGit::Missing,
+    }
+}
+
+/// True when `<work_tree>/.git` is, or points to, `git_dir` (a link or a
+/// `gitdir:` file followed as git follows it). Holds for a normal clone, a
+/// linked worktree and a submodule. It does not hold when the config
 /// (`core.worktree`) aims git at some other folder, whose files a diff would
-/// then show.
+/// then show. Whether such a git folder is the work tree's own is for
+/// [`owns_git_folder`].
 fn work_tree_owns_git_dir(work_tree: &Path, git_dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let dot_git = work_tree.join(".git");
     let linked = match std::fs::metadata(&dot_git) {
         Ok(m) if m.is_dir() => dot_git,
@@ -401,10 +423,208 @@ fn work_tree_owns_git_dir(work_tree: &Path, git_dir: &Path) -> bool {
         }
         _ => return false,
     };
-    match (std::fs::metadata(linked), std::fs::metadata(git_dir)) {
+    same_entry(&linked, git_dir)
+}
+
+/// The `rev-parse` arguments that print the work tree, git folder and shared
+/// git folder [`checked_repository`] takes.
+const REPOSITORY_PATHS: &[&str] = &[
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-dir",
+    "--git-common-dir",
+];
+
+/// True when `a` and `b` are the same file or folder.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
     }
+}
+
+/// The path a git link file (`gitdir`, a `.git` file) in `dir` names, or the
+/// value of a path setting of the git folder `dir`, resolved from `dir`.
+fn resolved_from(dir: &Path, value: &str) -> PathBuf {
+    let value = value.trim_end_matches(['\n', '\r']);
+    let value = value.strip_prefix("gitdir: ").unwrap_or(value);
+    dir.join(value)
+}
+
+/// True when the git folder `git_dir` is the work tree's own, wherever it
+/// is: `<work_tree>/.git` as a real folder, the git folder of a linked
+/// worktree whose `gitdir` file names the `<work_tree>/.git` file, or a
+/// submodule's git folder whose `core.worktree` names `work_tree`. A
+/// repository's `.git` file or link can point at any git folder; only these
+/// point back, and a `.git` link is never the work tree's own.
+async fn owns_git_folder(work_tree: &Path, git_dir: &Path) -> Result<bool, String> {
+    let dot_git = work_tree.join(".git");
+    match dot_git_kind(work_tree) {
+        DotGit::Folder => return Ok(same_entry(git_dir, &dot_git)),
+        DotGit::Link | DotGit::Missing => return Ok(false),
+        DotGit::File => {}
+    }
+    let named_back = super::safe_io::read(&git_dir.join("gitdir"), 8192)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .is_some_and(|t| same_entry(&resolved_from(git_dir, &t), &dot_git));
+    if named_back {
+        return Ok(true);
+    }
+    let config = git_dir.join("config");
+    let config = config.to_string_lossy();
+    let args = ["config", "--file", &config, "--get", "core.worktree"];
+    let out = run_git(work_tree, &args, &[], Access::Read, 8192).await?;
+    Ok(out.code == 0
+        && std::str::from_utf8(&out.stdout)
+            .is_ok_and(|t| same_entry(&resolved_from(git_dir, t), work_tree)))
+}
+
+/// Why a repository whose work tree is `work_tree` (None inside a git folder
+/// or for a bare repository), git folder `git_dir` and shared git folder
+/// `common_dir` may not be read from `cwd`, or None when it may. Its work tree
+/// holds `cwd` and is a place the read tools may read; each git folder is one
+/// the read tools may read, or the work tree's own (see [`owns_git_folder`]),
+/// or the folder `cwd` is in; and nothing in them leads elsewhere (see
+/// [`store_leads_elsewhere`]). So a `.git` file, a `commondir` file, links or
+/// alternates cannot show the history of a git folder elsewhere.
+async fn repository_refusal(
+    cwd: &Path,
+    work_tree: Option<&Path>,
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Result<Option<&'static str>, String> {
+    use crate::security_manifest::path_under;
+    let readable = super::fs::read_tools_open;
+    if let Some(w) = work_tree {
+        if super::fs::read_tools_refuse(w) {
+            return Ok(Some("the repository is in a protected location"));
+        }
+        if !path_under(cwd, w) || !work_tree_owns_git_dir(w, git_dir) {
+            return Ok(Some(
+                "this repository's core.worktree setting points at a different folder, so git \
+                 was not run",
+            ));
+        }
+    }
+    let owned = match work_tree {
+        Some(w) => owns_git_folder(w, git_dir).await?,
+        None => false,
+    };
+    let git_ok = owned || readable(git_dir) || path_under(cwd, git_dir);
+    let shared_ok = same_entry(common_dir, git_dir)
+        || readable(common_dir)
+        || path_under(cwd, common_dir)
+        || (owned
+            && git_dir
+                .parent()
+                .is_some_and(|p| same_entry(p, &common_dir.join("worktrees"))));
+    if !git_ok || !shared_ok {
+        return Ok(Some(
+            "this repository's git folder is elsewhere, in a place the file tools may not read, \
+             so git was not run",
+        ));
+    }
+    if store_leads_elsewhere(&[git_dir, common_dir]) {
+        return Ok(Some(
+            "this repository's git folder takes history from a place the file tools may not \
+             read (through a link or an alternates file), so git was not run",
+        ));
+    }
+    Ok(None)
+}
+
+/// True when the git folders `dirs` take history from a place the read tools
+/// may not read: an entry holding refs, objects, logs or the index (at the
+/// top of the folder, or in `objects`, `objects/info`, `objects/pack`, `refs`
+/// or `logs`) that is a link leading out of these folders, or an alternates
+/// file (followed as git follows them) naming such a place. Other entries,
+/// such as linked hooks, show no history.
+fn store_leads_elsewhere(dirs: &[&Path]) -> bool {
+    use crate::security_manifest::path_under;
+    let homes: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .collect();
+    let fine = |p: &Path| {
+        std::fs::canonicalize(p).is_ok_and(|real| {
+            homes.iter().any(|h| path_under(&real, h)) || super::fs::read_tools_open(&real)
+        })
+    };
+    let history = |sub: &str, name: &str| {
+        !sub.is_empty()
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "refs" | "objects" | "logs" | "packed-refs" | "index" | "shallow" | "commondir"
+            )
+            || name.to_ascii_uppercase().ends_with("HEAD")
+    };
+    for dir in dirs {
+        for sub in [
+            "",
+            "objects",
+            "objects/info",
+            "objects/pack",
+            "refs",
+            "logs",
+        ] {
+            let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let link = e.file_type().is_ok_and(|t| t.is_symlink());
+                let name = e.file_name();
+                if link && history(sub, &name.to_string_lossy()) && !fine(&e.path()) {
+                    return true;
+                }
+            }
+        }
+        // git follows alternates five levels deep.
+        let mut todo = vec![(dir.join("objects"), 0)];
+        while let Some((objects, depth)) = todo.pop() {
+            let Ok(text) = super::safe_io::read(&objects.join("info/alternates"), 64 * 1024) else {
+                continue;
+            };
+            for line in String::from_utf8_lossy(&text).lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let alt = objects.join(line.trim_matches('"'));
+                if !fine(&alt) {
+                    return true;
+                }
+                if depth < 5 {
+                    todo.push((alt, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The work tree, git folder and shared git folder in `text` (the output of
+/// [`REPOSITORY_PATHS`] run in `cwd`), refused as [`repository_refusal`]
+/// says.
+async fn checked_repository(cwd: &Path, text: &str) -> Result<[PathBuf; 3], String> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let path =
+            std::fs::canonicalize(line).map_err(|e| err_string(ToolError::io(e.to_string())))?;
+        if super::fs::is_protected_read_path(&path) {
+            return Err(refused("the repository is in a protected location"));
+        }
+        paths.push(path);
+    }
+    let [work_tree, git_dir, common_dir] = <[PathBuf; 3]>::try_from(paths)
+        .map_err(|_| refused("the repository path has unsupported characters"))?;
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if let Some(why) = repository_refusal(&cwd, Some(&work_tree), &git_dir, &common_dir).await? {
+        return Err(refused(why));
+    }
+    Ok([work_tree, git_dir, common_dir])
 }
 
 impl Repo {
@@ -412,37 +632,16 @@ impl Repo {
     /// should return instead: git's own answer (for example "not a git
     /// repository"), or a refusal.
     async fn open(cwd: &Path) -> Result<Repo, Result<GitResult, String>> {
-        let args = [
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-dir",
-            "--git-common-dir",
-        ];
-        let out = run_git(cwd, &args, &[], Access::Read, MAX_SHELL_OUTPUT)
+        let out = run_git(cwd, REPOSITORY_PATHS, &[], Access::Read, MAX_SHELL_OUTPUT)
             .await
             .map_err(Err)?;
         if out.code != 0 {
             return Err(Ok(finish(cwd, out, None)));
         }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut paths = Vec::new();
-        for line in text.lines() {
-            let path = std::fs::canonicalize(line)
-                .map_err(|e| Err(err_string(ToolError::io(e.to_string()))))?;
-            if super::fs::is_protected_read_path(&path) {
-                return Err(Err(refused("the repository is in a protected location")));
-            }
-            paths.push(path);
-        }
-        let [work_tree, git_dir, common_dir] = <[PathBuf; 3]>::try_from(paths)
-            .map_err(|_| Err(refused("the repository path has unsupported characters")))?;
-        if !work_tree_owns_git_dir(&work_tree, &git_dir) {
-            return Err(Err(refused(
-                "this repository's core.worktree setting points at a different folder, so git \
-                 was not run",
-            )));
-        }
+        let [work_tree, git_dir, common_dir] =
+            checked_repository(cwd, &String::from_utf8_lossy(&out.stdout))
+                .await
+                .map_err(Err)?;
         let config = Config::load(cwd).await.map_err(Err)?;
         let overrides = config.named_overrides();
         Ok(Repo {
@@ -496,7 +695,7 @@ impl Repo {
             for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
                 use std::os::unix::ffi::OsStrExt;
                 let path = self.work_tree.join(std::ffi::OsStr::from_bytes(name));
-                if !super::fs::is_protected_read_path(&path) {
+                if !super::fs::read_tools_refuse(&path) {
                     continue;
                 }
                 let name = std::str::from_utf8(name).map_err(|_| {
@@ -927,6 +1126,10 @@ fn neutral_value(key: &str) -> Option<&'static str> {
     if k.starts_with("pager.") {
         return Some("false");
     }
+    // A merge driver runs when a merge is redone to show it (`--remerge-diff`).
+    if let Some(rest) = k.strip_prefix("merge.") {
+        return rest.ends_with(".driver").then_some("false");
+    }
     if let Some(rest) = k.strip_prefix("remote.") {
         if rest.ends_with(".uploadpack") {
             return Some("git-upload-pack");
@@ -941,6 +1144,8 @@ fn neutral_value(key: &str) -> Option<&'static str> {
         "gpg.x509.program" => Some("gpgsm"),
         "gpg.ssh.program" => Some("ssh-keygen"),
         "gpg.ssh.defaultkeycommand" => Some("false"),
+        // The format `-m` shows merges in; `remerge` redoes each merge.
+        "log.diffmerges" => Some("separate"),
         _ => None,
     }
 }
@@ -1026,6 +1231,37 @@ pub(super) async fn read_only_overrides(
             out.push((name, v.to_string()));
         } else if let Some(hook) = config_hook_name(&name) {
             out.push((format!("hook.{hook}.enabled"), "false".to_string()));
+        }
+    }
+    // The same repository checks as the git tools, also where there is no
+    // work tree (inside a git folder, or a `.git` file naming a bare one).
+    let dirs = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let found = run_git(&here, &dirs, &out, Access::Read, 64 * 1024).await?;
+    if found.code == 0 {
+        let paths = run_git(&here, REPOSITORY_PATHS, &out, Access::Read, 64 * 1024).await?;
+        if paths.code == 0 {
+            checked_repository(&here, &String::from_utf8_lossy(&paths.stdout)).await?;
+        } else {
+            let mut dirs = Vec::new();
+            for line in String::from_utf8_lossy(&found.stdout).lines() {
+                let path = std::fs::canonicalize(line)
+                    .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+                if super::fs::is_protected_read_path(&path) {
+                    return Err(refused("the repository is in a protected location"));
+                }
+                dirs.push(path);
+            }
+            let [git_dir, common_dir] = <[PathBuf; 2]>::try_from(dirs)
+                .map_err(|_| refused("the repository path has unsupported characters"))?;
+            let cwd = std::fs::canonicalize(&here).unwrap_or(here);
+            if let Some(why) = repository_refusal(&cwd, None, &git_dir, &common_dir).await? {
+                return Err(refused(why));
+            }
         }
     }
     Ok(out)
@@ -1209,26 +1445,120 @@ fn log_option_prints_names_only(opt: &str) -> bool {
         || opt.strip_prefix('-').is_some_and(digits)
 }
 
+/// The config files git reads as the user's own settings. A reading git
+/// command must be able to open them (git stops when it cannot), so the read
+/// rules around it leave them readable, also where a link to one leads.
+pub(super) fn user_config_files() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(p) => out.push(PathBuf::from(p)),
+        None => {
+            if let Some(home) = dirs::home_dir() {
+                out.push(home.join(".gitconfig"));
+                let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"));
+                out.push(xdg.join("git/config"));
+            }
+        }
+    }
+    for i in 0..out.len() {
+        let (real, _) = crate::security_manifest::link_chain(&out[i]);
+        if !out.contains(&real) {
+            out.push(real);
+        }
+    }
+    out
+}
+
 /// Pathspecs that leave out every file the read tools refuse: credential
-/// files by name anywhere, and protected folders inside the work tree.
-fn refused_file_specs(work_tree: Option<&Path>) -> Vec<String> {
+/// files by name anywhere, protected folders inside the work tree, and the
+/// home settings area when the work tree holds home and the workspace is not
+/// chosen inside that area. A work tree that holds one of the
+/// [`user_config_files`], which the sandbox leaves readable, also gets each
+/// refused index entry by its exact spelling, so a differently spelled entry
+/// that the file system resolves to such a file is left out too.
+async fn refused_file_specs(
+    cwd: &Path,
+    work_tree: Option<&Path>,
+    overrides: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    use crate::security_manifest::path_under;
     let m = crate::security_manifest::manifest();
     let mut specs: Vec<String> = m
         .credential_name_globs(false)
         .into_iter()
         .map(|g| format!(":(top,exclude,glob,icase)**/{g}"))
         .collect();
-    if let Some(top) = work_tree {
-        let rows = crate::security_manifest::protected_rows();
-        for row in &rows.read {
-            if let Ok(rel) = row.strip_prefix(top) {
-                if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
-                    specs.push(format!(":(top,exclude,literal){rel}"));
+    let Some(top) = work_tree else {
+        return Ok(specs);
+    };
+    let rows = crate::security_manifest::protected_rows();
+    for row in &rows.read {
+        if let Ok(rel) = row.strip_prefix(top) {
+            if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
+                specs.push(format!(":(top,exclude,literal,icase){rel}"));
+            }
+        }
+    }
+    if super::fs::settings_area_outside_workspace() {
+        if let Some(home) = dirs::home_dir() {
+            let rel = std::fs::canonicalize(&home)
+                .ok()
+                .and_then(|h| h.strip_prefix(top).ok().map(Path::to_path_buf))
+                .and_then(|r| r.to_str().map(str::to_string));
+            if let Some(rel) = rel {
+                let base = if rel.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", glob_literal(&rel))
+                };
+                for p in [".*", ".*/**", "Library", "Library/**"] {
+                    specs.push(format!(":(top,exclude,glob,icase){base}{p}"));
                 }
             }
         }
     }
-    specs
+    let holds_user_config = user_config_files()
+        .iter()
+        .any(|f| path_under(f, top) && !path_under(top, f));
+    if holds_user_config {
+        let listed = run_git(
+            cwd,
+            &["ls-files", "-z", "--cached", "--full-name", ":/"],
+            overrides,
+            Access::Read,
+            MAX_CONFIG_BYTES,
+        )
+        .await?;
+        if listed.stdout.len() >= MAX_CONFIG_BYTES {
+            return Err(refused(
+                "too many files are tracked here to check which may be shown, so this git \
+                 command was not run. The user can run it in their own terminal.",
+            ));
+        }
+        for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            use std::os::unix::ffi::OsStrExt;
+            if !super::fs::read_tools_refuse(&top.join(std::ffi::OsStr::from_bytes(name))) {
+                continue;
+            }
+            let name = std::str::from_utf8(name).map_err(|_| {
+                refused("a file the tools may not read has a name git cannot be given here")
+            })?;
+            specs.push(format!(":(top,exclude,literal){name}"));
+        }
+    }
+    Ok(specs)
+}
+
+/// `s` with git's glob characters escaped, so it matches only itself.
+fn glob_literal(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '*' | '?' | '[' | ']' | '\\' => vec!['\\', c],
+            c => vec![c],
+        })
+        .collect()
 }
 
 fn refuses_reading(what: &str) -> String {
@@ -1238,12 +1568,14 @@ fn refuses_reading(what: &str) -> String {
     ))
 }
 
-/// True when the file `word` names in `cwd` is one the read tools refuse,
-/// by its own name or by where a link leads.
+/// True when the file `word` names in `cwd` is one the read tools refuse:
+/// by its own name, by where a link leads, or because a link inside the
+/// workspace leads out of it.
 pub(super) fn names_refused_file(cwd: &Path, word: &str) -> bool {
     let p = cwd.join(word);
-    super::fs::is_protected_read_path(&p)
-        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::is_protected_read_path(&real))
+    super::fs::read_tools_refuse(&p)
+        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::read_tools_refuse(&real))
+        || super::fs::leads_out_through_link(&p)
 }
 
 /// `show` and `diff` options that add every object a set of refs, the
@@ -1327,24 +1659,27 @@ fn revision_ends(word: &str) -> Vec<&str> {
     parts.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
-/// For a plain reading `git diff/show/log/blame` command line (`line`, with
-/// the flags of [`without_external_programs`] in place), the line to run so
-/// that it prints no file the read tools refuse: such files are left out of
-/// every diff by pathspec, and a command that would print one anyway (a file
-/// object by id or through every ref, `HEAD:.env`, `blame .env`, `-L…:.env`,
-/// a diff past its pathspecs, files or folders compared outside a
-/// repository, a link to such a file) is refused. Other lines are returned as
-/// they are.
+/// For a plain reading `git diff/show/log/blame` or `git status --verbose`
+/// command line (`line`, with the flags of [`without_external_programs`] in
+/// place), the line to run so that it prints no file the read tools refuse:
+/// such files are left out of every diff by pathspec, and a command that
+/// would print one anyway (a file object by id or through every ref,
+/// `HEAD:.env`, `blame .env`, `-L…:.env`, a diff past its pathspecs, files or
+/// folders compared outside a repository, a link to such a file, a verbose
+/// status of changes to such a file) is refused. When the user approved this
+/// exact line (`asked`), a file it names itself is not refused; a link to one
+/// still is. Other lines are returned as they are.
 pub(super) async fn guard_reading_output(
     line: String,
     cwd: &Path,
     overrides: &[(String, String)],
+    asked: bool,
 ) -> Result<String, String> {
     let Some(words) = plain_words(&line) else {
         return Ok(line);
     };
     let sub = match words.get(1).map(|w| w.text.as_str()) {
-        Some(s @ ("diff" | "show" | "log" | "blame")) if words[0].text == "git" => s,
+        Some(s @ ("diff" | "show" | "log" | "blame" | "status")) if words[0].text == "git" => s,
         _ => return Ok(line),
     };
     let args: Vec<&str> = words[2..].iter().map(|w| w.text.as_str()).collect();
@@ -1355,6 +1690,14 @@ pub(super) async fn guard_reading_output(
         .copied()
         .filter(|w| w.starts_with('-'))
         .collect();
+    // `status` prints changes only with `--verbose`, as a diff.
+    let verbose = |o: &&str| match o.strip_prefix("--") {
+        Some(long) => long.starts_with('v'),
+        None => o.contains('v'),
+    };
+    if sub == "status" && !options.iter().any(verbose) {
+        return Ok(line);
+    }
     let positional: Vec<&str> = before
         .iter()
         .copied()
@@ -1386,6 +1729,17 @@ pub(super) async fn guard_reading_output(
         .code
             == 0;
 
+    // `status --verbose` prints its diffs whatever pathspecs it is given.
+    if sub == "status" {
+        if changes_a_refused_file(cwd, work_tree.as_deref(), overrides).await? {
+            return Err(refuses_reading(
+                "it prints the changes of a file in full (git diff and git diff --cached leave \
+                 such files out)",
+            ));
+        }
+        return Ok(line);
+    }
+
     // Words that may name a file in the folder the command runs in.
     let named: Vec<&str> = args
         .iter()
@@ -1396,7 +1750,19 @@ pub(super) async fn guard_reading_output(
         })
         .filter(|w| !w.is_empty() && !w.starts_with('-'))
         .collect();
-    let named_files = || named.iter().any(|w| names_refused_file(cwd, w));
+    // A file the user saw named in the command they approved may be read;
+    // a link, whose name does not show where it leads, may not. Otherwise
+    // only files the read tools may read, which are in the workspace.
+    let refused_name = |w: &str| {
+        let p = cwd.join(w);
+        if asked {
+            !super::fs::read_tools_refuse(&p) && names_refused_file(cwd, w)
+        } else {
+            let real = std::fs::canonicalize(&p).unwrap_or(p);
+            names_refused_file(cwd, w) || !super::fs::within_workspace(&real)
+        }
+    };
+    let named_files = || named.iter().any(|w| refused_name(w));
     let no_index = sub == "diff" && (options.contains(&"--no-index") || !in_repo);
     if sub == "blame" || no_index {
         if named_files() {
@@ -1439,10 +1805,7 @@ pub(super) async fn guard_reading_output(
         }
     }
     if !line_files.is_empty() {
-        if line_files
-            .iter()
-            .any(|f| f.is_empty() || names_refused_file(cwd, f))
-        {
+        if line_files.iter().any(|f| f.is_empty() || refused_name(f)) {
             return Err(refuses_reading("it follows the lines of a file"));
         }
         return Ok(line);
@@ -1471,8 +1834,8 @@ pub(super) async fn guard_reading_output(
             } else {
                 work_tree.clone()
             };
-            let protected = base.is_none_or(|b| super::fs::is_protected_read_path(&b.join(path)));
-            if protected {
+            let protected = base.is_none_or(|b| super::fs::read_tools_refuse(&b.join(path)));
+            if protected && !asked {
                 return Err(refuses_reading("it shows a file"));
             }
         }
@@ -1483,11 +1846,43 @@ pub(super) async fn guard_reading_output(
     if names_only || all_checked_blobs {
         return Ok(line);
     }
-    let specs: Vec<String> = refused_file_specs(work_tree.as_deref())
+    let specs: Vec<String> = refused_file_specs(cwd, work_tree.as_deref(), overrides)
+        .await?
         .iter()
         .map(|s| sh_quote(s))
         .collect();
     Ok(format!("{} {}", line.trim_end(), specs.join(" ")))
+}
+
+/// True when the staged or unstaged changes of the repository at `cwd`
+/// (whose work tree is `work_tree`) include a file the read tools refuse, or
+/// cannot be listed.
+async fn changes_a_refused_file(
+    cwd: &Path,
+    work_tree: Option<&Path>,
+    overrides: &[(String, String)],
+) -> Result<bool, String> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+        "--no-renames",
+    ];
+    let out = run_git(cwd, &args, overrides, Access::Read, MAX_SHELL_OUTPUT).await?;
+    if out.code != 0 || out.stdout.len() >= MAX_SHELL_OUTPUT {
+        return Ok(true);
+    }
+    let base = work_tree.unwrap_or(cwd);
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| e.len() > 3)
+        .any(|e| {
+            let name = String::from_utf8_lossy(&e[3..]);
+            super::fs::read_tools_refuse(&base.join(name.as_ref()))
+        }))
 }
 
 #[cfg(test)]
@@ -2007,6 +2402,13 @@ mod tests {
             for uncaged in [false, true] {
                 UNCAGED.set(uncaged);
                 for (tool, result) in lab.all_tools(&nested) {
+                    // A commit there changes the folder, which the write gate
+                    // refuses before git starts.
+                    if tool.starts_with("commit") {
+                        let err = result.err().unwrap_or_else(|| panic!("{tool} must refuse"));
+                        assert!(err.contains("git directory"), "{tool}: {err}");
+                        continue;
+                    }
                     let r = result.unwrap();
                     assert_ne!(r.exit_code, 0, "{tool}");
                     assert!(
@@ -2026,6 +2428,206 @@ mod tests {
     }
 
     #[test]
+    fn a_git_file_naming_a_git_folder_elsewhere_is_refused() {
+        let lab = Lab::new();
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let tag = format!("hist-{}", std::process::id());
+        let area = home.join(".config").join(&tag);
+        let docs = home.join("Documents").join(&tag);
+        let src = area.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        write(src.join("p.txt"), "private history\n");
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "private commit"]);
+        git(&area, &["clone", "-q", "--bare", "src", "bare.git"]);
+        std::fs::create_dir_all(docs.parent().unwrap()).unwrap();
+        git(
+            &home.join("Documents"),
+            &["clone", "-q", &src.to_string_lossy(), &tag],
+        );
+        // A bare git folder and the git folders of two work trees, in the
+        // settings area and elsewhere outside the workspace.
+        let targets = [area.join("bare.git"), src.join(".git"), docs.join(".git")];
+        for (i, target) in targets.iter().enumerate() {
+            let w = lab.root.join(format!("w{i}"));
+            write(w.join(".git"), &format!("gitdir: {}\n", target.display()));
+            assert!(git(&w, &["log", "-p"]).contains("private history"));
+            for c in [
+                "git log -p",
+                "git show HEAD",
+                "git log --oneline",
+                "git diff HEAD",
+            ] {
+                let err = lab.with_tools(guarded(&w, c)).expect_err(c);
+                assert!(err.contains("git folder is elsewhere"), "{i} {c}: {err}");
+            }
+            for (tool, result) in lab.all_tools(&w) {
+                if let Ok(r) = result {
+                    assert_ne!(r.exit_code, 0, "{i} {tool}");
+                    assert!(!r.stdout.contains("private"), "{i} {tool}: {}", r.stdout);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&area).unwrap();
+        std::fs::remove_dir_all(&docs).unwrap();
+    }
+
+    /// `command` through `run_shell`, as the agent runs it, in `dir`.
+    fn shell_run(lab: &Lab, dir: &Path, command: &str) -> Result<String, String> {
+        let opts = super::super::shell::ShellOpts {
+            cwd: Some(dir.to_string_lossy().into()),
+            env: None,
+            timeout_secs: Some(30),
+            allow_unsandboxed: None,
+            asked: None,
+        };
+        lab.with_tools(super::super::shell::run_shell(
+            command.into(),
+            Some(opts),
+            None,
+        ))
+        .map(|r| format!("{}{}", r.stdout, r.stderr))
+    }
+
+    #[test]
+    fn a_git_link_naming_a_git_folder_elsewhere_is_refused() {
+        let lab = Lab::new();
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let tag = format!("link-{}", std::process::id());
+        let area = home.join(".config").join(&tag);
+        let docs = home.join("Documents").join(&tag);
+        let mut targets = Vec::new();
+        for base in [&area, &docs] {
+            let src = base.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            git(&src, &["init", "-q", "-b", "main"]);
+            write(src.join("p.txt"), "private history\n");
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", "private commit"]);
+            let wt = base.join("wt");
+            git(
+                &src,
+                &["worktree", "add", "-q", "-b", "side", &wt.to_string_lossy()],
+            );
+            // An ordinary git folder, a linked worktree's git folder and the
+            // `.git` file of that worktree.
+            targets.extend([
+                src.join(".git"),
+                src.join(".git/worktrees/wt"),
+                wt.join(".git"),
+            ]);
+        }
+        for (i, target) in targets.iter().enumerate() {
+            let w = lab.root.join(format!("w{i}"));
+            std::fs::create_dir_all(&w).unwrap();
+            std::os::unix::fs::symlink(target, w.join(".git")).unwrap();
+            assert!(git(&w, &["log", "-p"]).contains("private history"), "{i}");
+            for c in [
+                "git log -p",
+                "git show HEAD:p.txt",
+                "git diff",
+                "git log --oneline",
+            ] {
+                let err = lab.with_tools(guarded(&w, c)).expect_err(c);
+                assert!(err.contains("git folder is elsewhere"), "{i} {c}: {err}");
+                if super::super::shell::sandbox_active() {
+                    let err = shell_run(&lab, &w, c).expect_err(c);
+                    assert!(err.contains("git folder is elsewhere"), "{i} {c}: {err}");
+                }
+            }
+            for (tool, result) in lab.all_tools(&w) {
+                if let Ok(r) = result {
+                    assert_ne!(r.exit_code, 0, "{i} {tool}");
+                    assert!(!r.stdout.contains("private"), "{i} {tool}: {}", r.stdout);
+                }
+            }
+        }
+        // A `.git` link to a git folder inside the workspace still works.
+        let kept = lab.repo("kept");
+        std::fs::rename(kept.join(".git"), lab.root.join("kept.git")).unwrap();
+        std::os::unix::fs::symlink(lab.root.join("kept.git"), kept.join(".git")).unwrap();
+        let log = lab.with_tools(guarded(&kept, "git log -p")).unwrap();
+        assert!(log.contains("+two"), "{log}");
+        for (tool, result) in lab.all_tools(&kept) {
+            let r = result.unwrap();
+            let expected = i32::from(tool == "commit, nothing staged");
+            assert_eq!(r.exit_code, expected, "{tool}: {}", r.stderr);
+        }
+        if super::super::shell::sandbox_active() {
+            let shown = shell_run(&lab, &kept, "git show HEAD:f.txt").unwrap();
+            assert!(shown.contains("six"), "{shown}");
+        }
+        std::fs::remove_dir_all(&area).unwrap();
+        std::fs::remove_dir_all(&docs).unwrap();
+    }
+
+    #[test]
+    fn a_git_folder_that_takes_history_from_elsewhere_is_refused() {
+        let lab = Lab::new();
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let area = home
+            .join(".config")
+            .join(format!("alt-{}", std::process::id()));
+        let src = area.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        write(src.join("p.txt"), "private history\n");
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "private commit"]);
+        let head = git(&src, &["rev-parse", "HEAD"]).trim().to_string();
+        // A repository in the workspace that borrows the objects (alternates)
+        // or the refs (a link) of the git folder elsewhere.
+        let alt = lab.repo("alt");
+        let objects = src.join(".git/objects");
+        write(
+            alt.join(".git/objects/info/alternates"),
+            &format!("{}\n", objects.display()),
+        );
+        assert!(git(&alt, &["show", &head]).contains("private history"));
+        let linked = lab.repo("linked");
+        std::fs::remove_dir_all(linked.join(".git/refs")).unwrap();
+        std::os::unix::fs::symlink(src.join(".git/refs"), linked.join(".git/refs")).unwrap();
+        for dir in [&alt, &linked] {
+            let err = lab
+                .with_tools(guarded(dir, &format!("git show {head}")))
+                .expect_err("borrowed history");
+            assert!(err.contains("takes history from"), "{err}");
+        }
+        // A linked hooks folder shows no history.
+        let hooked = lab.repo("hooked");
+        std::fs::remove_dir_all(hooked.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(area.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(area.join("hooks"), hooked.join(".git/hooks")).unwrap();
+        assert!(lab
+            .with_tools(guarded(&hooked, "git log --oneline"))
+            .is_ok());
+        // Alternates inside the workspace are fine, but not ones that lead on
+        // to a place outside it.
+        let plain = lab.repo("plain");
+        let local = lab.repo("local");
+        let alternates = local.join(".git/objects/info/alternates");
+        write(
+            alternates.clone(),
+            &format!("{}\n", plain.join(".git/objects").display()),
+        );
+        let r = lab.with_tools(guarded(&local, "git log --oneline"));
+        assert!(
+            r.as_ref().is_ok_and(|o| o.contains("second commit")),
+            "{r:?}"
+        );
+        write(
+            alternates,
+            &format!("{}\n", alt.join(".git/objects").display()),
+        );
+        let err = lab
+            .with_tools(guarded(&local, "git log --oneline"))
+            .unwrap_err();
+        assert!(err.contains("takes history from"), "{err}");
+        std::fs::remove_dir_all(&area).unwrap();
+    }
+
+    #[test]
     fn a_work_tree_set_to_another_folder_is_refused() {
         let lab = Lab::new();
         let other = lab.root.join("other");
@@ -2037,6 +2639,73 @@ mod tests {
             let err = result.err().unwrap_or_else(|| panic!("{tool} must refuse"));
             assert!(err.contains("core.worktree"), "{tool}: {err}");
         }
+        // Reading git commands typed into the shell are refused the same way.
+        for c in [
+            "git diff",
+            "git status",
+            "git log -p",
+            "git show HEAD",
+            "git ls-files",
+        ] {
+            let r = lab.with_tools(guarded(&dir, c));
+            let err = r.expect_err(c);
+            assert!(err.contains("core.worktree"), "{c}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_home_work_tree_leaves_out_each_refused_index_entry_by_its_spelling() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        let gradle = ".gradle/gradle.propertie\u{17f}";
+        for name in [".M2/settings.xml", gradle, ".GITCONFIG", "notes.md"] {
+            write(dir.join(name), "x\n");
+        }
+        git(&dir, &["add", "."]);
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let specs = |root: Option<&Path>| {
+            let _g = super::super::workspace::WS_TEST_LOCK.lock();
+            super::super::workspace::set_root_for_tests(root.map(|r| r.to_string_lossy().into()))
+                .unwrap();
+            let out = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let o = read_only_overrides(Some(&dir)).await.unwrap();
+                    refused_file_specs(&dir, Some(&home), &o).await.unwrap()
+                });
+            super::super::workspace::set_root_for_tests(None).unwrap();
+            out
+        };
+        let settings = [
+            ":(top,exclude,glob,icase).*",
+            ":(top,exclude,glob,icase)Library/**",
+        ];
+        for root in [None, Some(lab.root.as_path())] {
+            let s = specs(root);
+            for want in [
+                ":(top,exclude,literal,icase).m2/settings.xml",
+                ":(top,exclude,literal,icase).gitconfig",
+                ":(top,exclude,literal).M2/settings.xml",
+                ":(top,exclude,literal).GITCONFIG",
+                &format!(":(top,exclude,literal){gradle}"),
+            ]
+            .into_iter()
+            .chain(settings)
+            {
+                assert!(s.iter().any(|x| x == want), "{want}: {s:?}");
+            }
+            assert!(!s.iter().any(|x| x.contains("notes.md")), "{s:?}");
+        }
+        // A workspace chosen inside the settings area keeps it.
+        let inside = home
+            .join(".config")
+            .join(format!("ws-{}", std::process::id()));
+        std::fs::create_dir_all(&inside).unwrap();
+        let s = specs(Some(&inside));
+        assert!(!settings.iter().any(|w| s.iter().any(|x| x == w)), "{s:?}");
+        std::fs::remove_dir_all(&inside).unwrap();
     }
 
     #[test]
@@ -2363,9 +3032,14 @@ mod tests {
 
     /// Run `command` the way run_shell runs a reading git command.
     async fn guarded(dir: &Path, command: &str) -> Result<String, String> {
+        guarded_as(dir, command, false).await
+    }
+
+    /// [`guarded`], for a command the user approved as written when `asked`.
+    async fn guarded_as(dir: &Path, command: &str, asked: bool) -> Result<String, String> {
         let overrides = read_only_overrides(Some(dir)).await?;
-        let line =
-            guard_reading_output(without_external_programs(command), dir, &overrides).await?;
+        let line = guard_reading_output(without_external_programs(command), dir, &overrides, asked)
+            .await?;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &line]).current_dir(dir);
         apply_overrides(&mut cmd, &overrides);
@@ -2396,6 +3070,9 @@ mod tests {
             .to_string();
         git(&dir, &["tag", "file-tag", &blob]);
         std::os::unix::fs::symlink(".env", dir.join("conf")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = std::fs::canonicalize(other.path()).unwrap().join("x.txt");
+        write(elsewhere.clone(), "elsewhere words\n");
         let run = |c: &str| lab.with_tools(guarded(&dir, c));
         for c in [
             "git log -p",
@@ -2412,6 +3089,8 @@ mod tests {
             "git diff HEAD~2",
             &format!("git diff {added}~1 {added}"),
             "git diff --stat -p HEAD~2",
+            "git status",
+            "git status -s",
         ] {
             let out = run(c).unwrap();
             assert!(!out.contains("sk-dummy"), "{c}: {out}");
@@ -2443,6 +3122,12 @@ mod tests {
             "git log -L1,1:notes.md -L 1,1:sub/.npmrc".to_string(),
             "git blame --contents=conf f.txt".to_string(),
             "git log -L1,1:conf".to_string(),
+            "git status -vv".to_string(),
+            "git status -v -- notes.md".to_string(),
+            "git status --verb".to_string(),
+            "git status -sbv".to_string(),
+            format!("git diff --no-index notes.md {}", elsewhere.display()),
+            format!("git blame --contents={} f.txt", elsewhere.display()),
         ] {
             let r = run(&c);
             assert!(r.is_err(), "{c}: {r:?}");
@@ -2469,6 +3154,25 @@ mod tests {
             "{show}"
         );
         assert!(run("git diff").unwrap().contains("+seven"));
+        // A verbose status of other changes still works.
+        let clean = lab.repo("clean");
+        let status = lab.with_tools(guarded(&clean, "git status -vv")).unwrap();
+        assert!(status.contains("+six"), "{status}");
+        // A command the user approved as written reads the files it names,
+        // but not one behind a link.
+        let asked = |c: &str| lab.with_tools(guarded_as(&dir, c, true));
+        let named = asked(&format!("git show {added}:.env")).unwrap();
+        assert!(named.contains("sk-dummy-123"), "{named}");
+        assert!(asked("git blame .env").unwrap().contains("sk-dummy-789"));
+        assert!(asked("git log -L1,1:conf").is_err());
+        assert!(asked("git blame --contents=conf f.txt").is_err());
+        let compared = asked(&format!(
+            "git diff --no-index notes.md {}",
+            elsewhere.display()
+        ));
+        assert!(compared.unwrap().contains("+elsewhere words"));
+        let log = asked("git log -p").unwrap();
+        assert!(!log.contains("sk-dummy"), "{log}");
         let log = run("git log --oneline").unwrap();
         assert!(
             log.contains("env only") && log.contains("first commit"),
@@ -2615,6 +3319,9 @@ mod shell_git_tests {
         );
         assert_eq!(neutral_value("diff.external"), Some("true"));
         assert_eq!(neutral_value("diff.x.command"), Some("true"));
+        assert_eq!(neutral_value("merge.x.driver"), Some("false"));
+        assert_eq!(neutral_value("merge.x.name"), None);
+        assert_eq!(neutral_value("log.diffMerges"), Some("separate"));
         assert_eq!(neutral_value("remote.origin.url"), None);
         assert_eq!(neutral_value("user.name"), None);
         assert_eq!(neutral_value("core.bare"), None);
@@ -2721,6 +3428,67 @@ mod shell_git_tests {
         let out = cmd.output().await.unwrap();
         assert!(out.status.success(), "{line}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A repository whose last commit merges two branches that both changed
+    /// one file, with a merge program in its own config for that file.
+    fn repo_with_merge_program() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let d = &dir.path().join("r");
+        std::fs::create_dir_all(d).unwrap();
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        let commit = |msg: &str| {
+            run_git(d, &[&ident[..], &["commit", "-qam", msg]].concat());
+        };
+        run_git(d, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(d.join("f.txt"), "a\n").unwrap();
+        std::fs::write(d.join(".gitattributes"), "f.txt merge=x\n").unwrap();
+        run_git(d, &["add", "."]);
+        commit("base");
+        run_git(d, &["checkout", "-qb", "side"]);
+        std::fs::write(d.join("f.txt"), "side\n").unwrap();
+        commit("side");
+        run_git(d, &["checkout", "-q", "main"]);
+        std::fs::write(d.join("f.txt"), "main\n").unwrap();
+        commit("main");
+        // Merge with a resolution and no program, then set the program up.
+        let ok = std::process::Command::new("git")
+            .args([&ident[..], &["merge", "-q", "side", "-m", "m"]].concat())
+            .current_dir(d)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(!ok.status.success(), "the test merge must conflict");
+        std::fs::write(d.join("f.txt"), "both\n").unwrap();
+        run_git(d, &["add", "f.txt"]);
+        run_git(d, &[&ident[..], &["commit", "-qm", "merge"]].concat());
+        let driver = format!("sh -c 'echo ran > {}; cp %B %A'", marker.display());
+        run_git(d, &["config", "merge.x.driver", &driver]);
+        (dir, marker)
+    }
+
+    #[tokio::test]
+    async fn redoing_a_merge_to_show_it_runs_no_repository_program() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_merge_program();
+        let d = &dir.path().join("r");
+        for command in [
+            "git log --remerge-diff -n 1",
+            "git show --diff-merges=remerge HEAD",
+        ] {
+            shell_in(d, command, true).await;
+            assert!(!marker.exists(), "{command} ran the merge program");
+        }
+        // A setting that makes `-m` redo merges is the repository's too.
+        run_git(d, &["config", "log.diffMerges", "remerge"]);
+        let out = shell_in(d, "git log -m -p -n 1", true).await;
+        assert!(!marker.exists(), "git log -m ran the merge program");
+        assert!(out.contains("both"), "the merge is still shown: {out}");
+        shell_in(d, "git log --remerge-diff -n 1", false).await;
+        assert!(marker.exists(), "test repository is not set up as expected");
     }
 
     #[tokio::test]

@@ -71,7 +71,17 @@ function isDeniedOption(word: string, rule: Rule): boolean {
       return name.length >= 3 && name.startsWith("--") && d.startsWith(name);
     }
     // find- and go-style: `-name` is one option, and go also takes `--name`.
-    if (rule.singleDashNames) return name.replace(/^--/, "-") === d;
+    if (rule.singleDashNames) {
+      if (name.replace(/^--/, "-") === d) return true;
+      const letters = rule.bundledLetters;
+      return (
+        !!letters &&
+        d.length === 2 &&
+        /^-[^-]/.test(name) &&
+        [...name.slice(1)].every((c) => letters.includes(c)) &&
+        name.includes(d[1])
+      );
+    }
     // Single letters can be bundled (-xvf) or carry a value (-ofile).
     return !name.startsWith("--") && name.includes(d[1]);
   });
@@ -127,6 +137,9 @@ interface Rule {
   only?: readonly string[];
   /** The program spells long options with one dash (find, go, swift). */
   singleDashNames?: boolean;
+  /** Letters such a program also takes bundled into one word (`find -sL`),
+   *  so a denied one-letter option counts inside such a word. */
+  bundledLetters?: string;
   runsProjectCode?: boolean;
 }
 
@@ -158,12 +171,16 @@ const GIT_ALL_OBJECTS = [
 /** Log options that show changes outside the paths given: whole commits, or
  *  a file under its earlier names. */
 const GIT_PAST_PATHSPECS = ["--full-diff", "--follow"];
+/** Options that redo merges to show them, which starts merge programs. */
+const GIT_MERGE_REDO = ["--remerge-diff", "--diff-merges"];
 
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
   pwd: { only: [] },
   whoami: { only: [] },
-  ls: {},
+  // Options that follow links: a link's name says nothing about where it
+  // leads.
+  ls: { deny: ["-L", "--dereference"] },
   cat: {},
   head: {},
   tail: { deny: ["-f", "-F", "-r", "--follow", "--retry"] },
@@ -178,7 +195,11 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   },
   find: {
     singleDashNames: true,
+    bundledLetters: "EHLPXdsx",
     deny: [
+      "-L",
+      "-H",
+      "-follow",
       "-exec",
       "-execdir",
       "-ok",
@@ -194,9 +215,9 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   },
   // -v and -vv add the staged and unstaged changes in full.
   "git status": { deny: [...GIT_SUBMODULES, "-v", "--verbose"] },
-  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS] },
+  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS, ...GIT_MERGE_REDO] },
   "git diff": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS] },
-  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, "--full-diff"] },
+  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, ...GIT_MERGE_REDO, "--full-diff"] },
   "git blame": { deny: ["--contents"] },
   "git ls-files": {},
   "git rev-parse": {},
@@ -210,6 +231,12 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   "git stash list": { only: [] },
   "git worktree list": { only: [] },
 };
+
+/** The programs of the read-only table that take no subcommand. The native
+ *  side runs each with its reading rules (`shell-git-fixture.json`). */
+export function routineReadingPrograms(): string[] {
+  return Object.keys(READ_ONLY).filter((k) => !k.includes(" "));
+}
 
 const CARGO: Rule = {
   deny: ["--config", "--manifest-path", "--target-dir", "--artifact-dir", "-Z", "-C"],

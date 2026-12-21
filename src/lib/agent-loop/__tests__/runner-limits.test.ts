@@ -27,6 +27,7 @@ const m = vi.hoisted(() => ({
     duration_ms: 1,
     timed_out: false,
   })),
+  taskCreate: vi.fn(async () => ({ id: "t1" })),
   settings: vi.fn(async (): Promise<Record<string, unknown>> => ({ saved_apis: [] })),
   skills: vi.fn(async (): Promise<unknown[]> => []),
   mcpServers: vi.fn(async (): Promise<{ name: string }[]> => []),
@@ -39,6 +40,7 @@ vi.mock("../../tauri-api", () => ({
     agentReadFile: m.readFile,
     agentWebFetch: m.webFetch,
     agentRunShell: m.runShell,
+    taskCreate: m.taskCreate,
     agentClassifyShell: vi.fn(async () => "normal"),
     agentClassifyApplescript: vi.fn(async () => "normal"),
     agentClassifyHttp: vi.fn(async () => "normal"),
@@ -182,6 +184,40 @@ describe("tool limits", () => {
     );
     expect(confirm).not.toHaveBeenCalled();
     expect(lastResultKind()).toBe("tool_disabled");
+  });
+});
+
+describe("shell commands a person was asked about", () => {
+  const shellOptsOf = (i: number) =>
+    (m.runShell.mock.calls[i] as unknown[] | undefined)?.[1] as
+      | { asked?: boolean }
+      | undefined;
+
+  it("run as asked once the person allows them in the dialog", async () => {
+    backend([toolCall("t1", "run_shell", { command: "cat ~/.zshrc" }), final("ok")]);
+    const confirm = answer({ approve: true, reason: "user_allow" });
+    await runAgentLoop(opts("show my shell setup", confirm));
+    expect(confirm).toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+    expect(shellOptsOf(0)?.asked).toBe(true);
+  });
+
+  it("an unattended approval does not count as asked", async () => {
+    backend([toolCall("t1", "run_shell", { command: "cat ~/.zshrc" }), final("ok")]);
+    await runAgentLoop(opts("go", answer({ approve: true })));
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+    expect(shellOptsOf(0)?.asked).toBeUndefined();
+  });
+
+  it("a background task runs as asked the same way", async () => {
+    m.taskCreate.mockClear();
+    backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
+    await runAgentLoop(opts("start it", answer({ approve: true, reason: "user_allow" })));
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true);
+    m.taskCreate.mockClear();
+    backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
+    await runAgentLoop(opts("start it", answer({ approve: true })));
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined);
   });
 });
 

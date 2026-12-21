@@ -722,6 +722,11 @@ export interface ExecuteToolOptions {
    */
   shellTrackKey?: ShellTrackKey | null;
   /**
+   * True only when a person approved this exact call in the approval dialog
+   * (not a remembered, routine, trusted-run or unattended approval).
+   */
+  personApproved?: boolean;
+  /**
    * Active conversation id, forwarded to tools that need to tag their persisted
    * output back to a chat. `null`/absent = cross-conversation / global scope.
    */

@@ -667,9 +667,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           rawTimeout > 0
             ? Math.floor(rawTimeout)
             : undefined;
+        // A command a person approved in the dialog may read what it names;
+        // others read only what the file tools may read.
+        const asked = options.personApproved === true || undefined;
         const shellOpts =
-          cwd || timeoutSecs !== undefined
-            ? { cwd, timeout_secs: timeoutSecs }
+          cwd || timeoutSecs !== undefined || asked
+            ? { cwd, timeout_secs: timeoutSecs, asked }
             : undefined;
         const opId = `shell-${crypto.randomUUID()}`;
         const key = options.shellTrackKey ?? null;
@@ -2298,11 +2301,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.taskCreate(
-          String(args.command ?? ""),
-          args.cwd ? String(args.cwd) : undefined,
-        );
+      run: async (args, options) => {
+        const command = String(args.command ?? "");
+        const cwd = args.cwd ? String(args.cwd) : undefined;
+        // As for run_shell: a command a person approved in the dialog may
+        // read what it names.
+        const r =
+          options.personApproved === true
+            ? await api.taskCreate(command, cwd, true)
+            : await api.taskCreate(command, cwd);
         return JSON.stringify(r);
       },
     },
@@ -3245,7 +3252,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Unified diff between two arbitrary files (works outside git repos via `git diff --no-index`). Each side ≤ 4 MiB. Returns {diff, identical}. Read-only — no approval needed.",
+        "Unified diff between two files, not folders (works outside git repos via `git diff --no-index`). Each side ≤ 4 MiB. Returns {diff, identical}. Read-only — no approval needed.",
       parameters: {
         type: "object",
         properties: {

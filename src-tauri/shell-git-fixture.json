@@ -1,5 +1,6 @@
 {
-  "_doc": "Git commands typed into run_shell. routine = the approval layer may cover the command with an advance approval (shell-approvals.ts routineCommand). hardened = the native side runs it as a reading git command, with the repository's program settings switched off (agent/git.rs is_read_only_git). Every routine git command must be hardened; both test suites read this file. plain = how both layers split a plain command into words (splitPlainCommand / plain_words); null when the command is not one plain command.",
+  "_doc": "readers = the programs the approval layer may treat as a routine read (shell-approvals.ts routineReadingPrograms); the native side runs each with the reading rules (agent/shell.rs READING_PROGRAMS). Git commands typed into run_shell. routine = the approval layer may cover the command with an advance approval (shell-approvals.ts routineCommand). hardened = the native side runs it as a reading git command, with the repository's program settings switched off (agent/git.rs is_read_only_git). Every routine git command must be hardened; both test suites read this file. plain = how both layers split a plain command into words (splitPlainCommand / plain_words); null when the command is not one plain command.",
+  "readers": ["pwd", "whoami", "ls", "cat", "head", "tail", "wc", "stat", "diff", "grep", "rg", "find"],
   "cases": [
     { "command": "git status", "routine": true, "hardened": true },
     { "command": "  git status --short", "routine": true, "hardened": true },
@@ -7,6 +8,9 @@
     { "command": "git log -p -n 3", "routine": true, "hardened": true },
     { "command": "git log --format='%h %s'", "routine": true, "hardened": true },
     { "command": "git show HEAD", "routine": true, "hardened": true },
+    { "command": "git log --remerge-diff -n 1", "routine": false, "hardened": true },
+    { "command": "git show --diff-merges=remerge HEAD", "routine": false, "hardened": true },
+    { "command": "git log -m -p -n 1", "routine": true, "hardened": true },
     { "command": "git diff --stat", "routine": true, "hardened": true },
     { "command": "git blame src/a.rs", "routine": true, "hardened": true },
     { "command": "git ls-files", "routine": true, "hardened": true },

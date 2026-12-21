@@ -135,6 +135,9 @@ export interface ApprovalPayload {
   /** Shell, code and AppleScript: a person approved running this one call
    *  without the shell sandbox. Bound into the token. */
   unsandboxed?: boolean;
+  /** Shell: a person approved this exact command in the approval dialog.
+   *  Bound into the token. */
+  asked?: boolean;
 }
 
 /**
@@ -803,6 +806,7 @@ export const api = {
       approval: await mintApproval("agent_run_shell", {
         command,
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
+        asked: opts?.asked === true || undefined,
       }),
     }),
   agentCancelShell: (opId: string) =>
@@ -1275,11 +1279,17 @@ export const api = {
 
   // Task queue. task_create runs `sh -c` like agent_run_shell, so it goes
   // through the same command-bound approval gate (SEC-HIGH 2026-05-30).
-  taskCreate: async (command: string, cwd?: string) =>
+  // `asked`: a person approved this exact command in the dialog (bound into
+  // the token, as for agent_run_shell).
+  taskCreate: async (command: string, cwd?: string, asked?: boolean) =>
     invoke<TaskInfo>("task_create", {
       command,
       cwd: cwd ?? null,
-      approval: await mintApproval("task_create", { command }),
+      asked: asked === true || null,
+      approval: await mintApproval("task_create", {
+        command,
+        asked: asked === true || undefined,
+      }),
     }),
   taskStatus: (id: string) => invoke<TaskInfo>("task_status", { id }),
   taskList: () => invoke<TaskInfo[]>("task_list"),

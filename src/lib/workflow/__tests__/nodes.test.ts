@@ -43,7 +43,7 @@ interface ShellReply {
 }
 const shellCalls: Array<{
   command: string;
-  opts?: { cwd?: string; timeout_secs?: number };
+  opts?: { cwd?: string; timeout_secs?: number; asked?: boolean };
 }> = [];
 let shellResponder: (cmd: string) => ShellReply = () => ({
   stdout: "",
@@ -60,7 +60,7 @@ vi.mock("../../tauri-api", async () => ({
     agentRunShell: vi.fn(
       async (
         command: string,
-        opts?: { cwd?: string; timeout_secs?: number },
+        opts?: { cwd?: string; timeout_secs?: number; asked?: boolean },
       ) => {
         shellCalls.push({ command, opts });
         return shellResponder(command);
@@ -661,6 +661,26 @@ describe("Critic node — the verify command is gated like run_shell", () => {
     } finally {
       clearProjectChanges();
     }
+  });
+
+  it("runs as asked only when a person allowed it in the dialog", async () => {
+    responder = (o) =>
+      lastUser(o).includes("Candidate answer") ? "SCORE: 10" : "draft1";
+    await runWorkflowNode(
+      ctx(
+        critic,
+        approving({
+          requestConfirmation: async () => ({ approve: true, reason: "user_allow" }),
+        }),
+      ),
+    );
+    expect(shellCalls).toHaveLength(1);
+    expect(shellCalls[0].opts?.asked).toBe(true);
+    shellCalls.length = 0;
+    // An approval callback (an unattended card) does not count as asked.
+    await runWorkflowNode(ctx(critic, approving()));
+    expect(shellCalls).toHaveLength(1);
+    expect(shellCalls[0].opts?.asked).toBeUndefined();
   });
 
   it("runs and is audited once approved", async () => {
