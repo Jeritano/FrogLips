@@ -54,22 +54,35 @@ export function toOpenAiMessages(messages: Message[]): OpenAiMessage[] {
     // `arguments` to a string: the OpenAI spec (which MLX's OpenAI-compatible
     // server enforces) defines it as string, and some models round-trip the
     // field as a parsed object which the server then rejects.
+    // Only the fields the spec defines are sent, and a call without a text
+    // name is left out, as on the Ollama path.
     if (m.tool_calls?.length) {
-      const normalized = m.tool_calls.map((tc) => ({
-        ...tc,
-        function: {
-          ...tc.function,
-          arguments:
-            typeof tc.function.arguments === "string"
-              ? tc.function.arguments
-              : JSON.stringify(tc.function.arguments ?? {}),
-        },
-      }));
-      return {
-        role: "assistant",
-        content: m.content ?? "",
-        tool_calls: normalized,
-      };
+      const normalized = m.tool_calls
+        .filter(
+          (tc) =>
+            tc?.function &&
+            typeof tc.function.name === "string" &&
+            tc.function.name.length > 0,
+        )
+        .map((tc) => ({
+          ...(typeof tc.id === "string" ? { id: tc.id } : {}),
+          type: "function",
+          function: {
+            name: tc.function.name,
+            arguments:
+              typeof tc.function.arguments === "string"
+                ? tc.function.arguments
+                : JSON.stringify(tc.function.arguments ?? {}),
+          },
+        }));
+      if (normalized.length > 0) {
+        return {
+          role: "assistant",
+          content: m.content ?? "",
+          tool_calls: normalized,
+        };
+      }
+      return { role: "assistant", content: m.content ?? "" };
     }
     if (m.role === "tool") {
       return { role: "tool", content: m.content, tool_call_id: m.tool_call_id };

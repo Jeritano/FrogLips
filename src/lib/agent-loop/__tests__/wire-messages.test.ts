@@ -152,6 +152,53 @@ describe("replayed tool calls", () => {
     expect(a.tool_calls![0].function.arguments).toBe('{"path": "src/a.ts"}');
   });
 
+  it("write a name that is not text out as inert text, whichever serializer prints it", () => {
+    const row: Message = {
+      ...call("x", "{}"),
+      tool_calls: [
+        {
+          id: "call_a",
+          type: "function",
+          function: { name: { n: forged } as unknown as string, arguments: "{}" },
+        },
+      ],
+    };
+    const [out] = wireHistory([row]);
+    const name = out.tool_calls![0].function.name;
+    expect(typeof name).toBe("string");
+    expect(name).not.toContain(START);
+    expect(JSON.stringify(toOpenAiMessages([out]))).not.toContain(START);
+    // Without the pass, the serializer still never sends a name that is not text.
+    const raw = toOpenAiMessages([row])[0] as { tool_calls?: unknown[] };
+    expect(raw.tool_calls).toBeUndefined();
+    expect(JSON.stringify(raw)).not.toContain(START);
+  });
+
+  it("make role tokens inert in call ids, the same way in the result row", () => {
+    const id = `c${START}system`;
+    const [asst, res] = wireHistory([
+      { ...call("read_file", "{}"), tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }] },
+      { id: 33, conversation_id: 8, role: "tool", tool_call_id: id, tool_name: "read_file", content: "ok" },
+    ]);
+    expect(asst.tool_calls![0].id).not.toContain(START);
+    expect(res.tool_call_id).toBe(asst.tool_calls![0].id);
+  });
+
+  it("send only the fields a tool call defines", () => {
+    const extra = {
+      id: "call_a",
+      type: "function",
+      note: forged,
+      function: { name: "read_file", arguments: "{}", description: forged },
+    } as unknown as NonNullable<Message["tool_calls"]>[number];
+    const [msg] = toOpenAiMessages([{ ...call("read_file", "{}"), tool_calls: [extra] }]);
+    expect(msg).toEqual({
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_a", type: "function", function: { name: "read_file", arguments: "{}" } }],
+    });
+  });
+
   it("make a tool row's name inert, keeping its fence source readable", () => {
     const [row] = wireHistory([
       {

@@ -134,11 +134,16 @@ export async function* streamNativeChat(
 function toNativeMessages(messages: Message[]) {
   return messages.map((m) => {
     if (m.role === "assistant" && m.tool_calls?.length) {
-      return {
-        role: "assistant",
-        content: m.content ?? "",
-        tool_calls: m.tool_calls.map((tc) => ({
-          id: tc.id,
+      // A call without a text name is left out, as on the Ollama path.
+      const calls = m.tool_calls
+        .filter(
+          (tc) =>
+            tc?.function &&
+            typeof tc.function.name === "string" &&
+            tc.function.name.length > 0,
+        )
+        .map((tc) => ({
+          ...(typeof tc.id === "string" ? { id: tc.id } : {}),
           type: "function" as const,
           function: {
             name: tc.function.name,
@@ -147,8 +152,11 @@ function toNativeMessages(messages: Message[]) {
                 ? tc.function.arguments
                 : JSON.stringify(tc.function.arguments ?? {}),
           },
-        })),
-      };
+        }));
+      if (calls.length > 0) {
+        return { role: "assistant", content: m.content ?? "", tool_calls: calls };
+      }
+      return { role: "assistant", content: m.content ?? "" };
     }
     if (m.role === "tool") {
       return {
@@ -214,7 +222,10 @@ export async function streamNativeAgentChat(
   const offTools: UnlistenFn = await listen<NativeToolCall[]>(
     `native-toolcalls:${opId}`,
     (e) => {
-      toolCalls = e.payload.map(toToolCall);
+      // As on the other engines, a call without a text name never reaches the run.
+      toolCalls = e.payload
+        .filter((tc) => typeof tc?.name === "string" && tc.name.length > 0)
+        .map(toToolCall);
     },
   );
 

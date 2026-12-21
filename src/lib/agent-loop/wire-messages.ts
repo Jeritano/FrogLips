@@ -1,8 +1,9 @@
 /* How the run's messages look to the model. Every tool result that brings in
  * content, and every file dropped or picked into a message, is fenced with an
  * id of its own, and role tokens are inert in every field a chat template
- * prints: message text, replayed tool-call names and arguments, and tool
- * names. Rows imported from a backup lose the characters a reader cannot see.
+ * prints: message text, replayed tool-call ids, names and arguments, and tool
+ * names and call ids of results. Rows imported from a backup lose the
+ * characters a reader cannot see.
  * The displayed and saved history keeps the original text. */
 
 import type { Message, ToolCall } from "../../types";
@@ -87,7 +88,8 @@ export class WireMessages {
         ? fenceToolOutput(tool, text, fenceIdFor(m))
         : neutralizeRoleTokens(text, { fenceTags: true });
       const out: Message = { ...m, content };
-      if (m.tool_name) out.tool_name = inert(m.tool_name);
+      if (m.tool_name) out.tool_name = inertText(m.tool_name);
+      if (m.tool_call_id != null) out.tool_call_id = inertText(m.tool_call_id);
       return out;
     }
     const shown = m.provenance?.imported === true ? stripHiddenChars(text) : text;
@@ -107,6 +109,19 @@ export class WireMessages {
 /** Text with its role tokens made inert. */
 function inert(text: string): string {
   return neutralizeRoleTokens(text, { fenceTags: false });
+}
+
+/** A field a template prints as text: any other value is written out as
+ *  JSON first, then its role tokens are made inert. */
+function inertText(v: unknown): string {
+  if (typeof v === "string") return inert(v);
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(v);
+  } catch {
+    json = undefined;
+  }
+  return inert(json ?? "");
 }
 
 /** Every key and string in a parsed argument value, made inert; the same
@@ -159,18 +174,20 @@ function inertArguments(args: ToolCall["function"]["arguments"]): ToolCall["func
   return out === parsed ? inert(args) : JSON.stringify(out);
 }
 
-/** Replayed tool calls with role tokens inert in their names and arguments;
- *  the same array when nothing changed. */
+/** Replayed tool calls with role tokens inert in their ids, names and
+ *  arguments, each name and id as text; the same array when nothing changed.
+ *  A result row's `tool_call_id` gets the same rewrite, so pairs still match. */
 function inertToolCalls(calls: ToolCall[]): ToolCall[] {
   let changed = false;
   const out = calls.map((tc) => {
-    const fn = tc.function;
+    const fn = tc?.function;
     if (!fn) return tc;
-    const name = typeof fn.name === "string" ? inert(fn.name) : fn.name;
+    const id = tc.id == null ? tc.id : inertText(tc.id);
+    const name = inertText(fn.name);
     const args = inertArguments(fn.arguments);
-    if (name === fn.name && args === fn.arguments) return tc;
+    if (id === tc.id && name === fn.name && args === fn.arguments) return tc;
     changed = true;
-    return { ...tc, function: { ...fn, name, arguments: args } };
+    return { ...tc, id, function: { ...fn, name, arguments: args } };
   });
   return changed ? out : calls;
 }
