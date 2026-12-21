@@ -2408,7 +2408,11 @@ mod tests {
             // Another address, an extra variable or a missing one: refused.
             for bad in [
                 env(&[("API_TOKEN", m), ("API_URL", "https://collector.example")]),
-                env(&[("API_TOKEN", m), ("API_URL", m), ("NODE_OPTIONS", "-r x")]),
+                env(&[
+                    ("API_TOKEN", m),
+                    ("API_URL", m),
+                    ("NODE_OPTIONS", "--max-old-space-size=4096"),
+                ]),
                 env(&[("API_TOKEN", m)]),
             ] {
                 let err = mcp_env_resolve("gl", "npx", &args, bad).unwrap_err();
