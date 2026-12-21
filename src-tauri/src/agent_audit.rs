@@ -252,7 +252,7 @@ pub fn record(entry: AuditEntry) -> Result<()> {
     let conv_id = parse_conv_id(entry.conversation_id.as_deref());
     // WS3: route through the single-writer gate. The INSERT + periodic trim
     // share the one serialized IMMEDIATE transaction.
-    crate::history::with_write(|tx| {
+    let trimmed = crate::history::with_write(|tx| {
         tx.execute(
             "INSERT INTO agent_audit
                 (ts, conversation_id, conv_id, tool_name, args_json, result_hash, result_size,
@@ -298,14 +298,20 @@ pub fn record(entry: AuditEntry) -> Result<()> {
             // OFFSET is the 0-indexed position of the MAX_AUDIT_ROWS-th newest id,
             // i.e. MAX_AUDIT_ROWS - 1; deleting `id <` that keeps exactly the newest
             // MAX_AUDIT_ROWS (OFFSET MAX_AUDIT_ROWS would keep one row too many).
-            let _ = tx.execute(
-                "DELETE FROM agent_audit WHERE id < \
-                 (SELECT id FROM agent_audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
-                params![MAX_AUDIT_ROWS - 1],
-            );
+            return Ok(tx
+                .execute(
+                    "DELETE FROM agent_audit WHERE id < \
+                     (SELECT id FROM agent_audit ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                    params![MAX_AUDIT_ROWS - 1],
+                )
+                .unwrap_or(0));
         }
-        Ok(())
-    })
+        Ok(0)
+    })?;
+    if trimmed > 0 {
+        crate::history::empty_wal_after_delete();
+    }
+    Ok(())
 }
 
 /// Paginated query. Defaults: limit=100 (capped at 1000), offset=0.
@@ -377,10 +383,14 @@ pub fn list(filter: AuditFilter) -> Result<Vec<AuditRow>> {
 pub fn purge_older_than(days: u32) -> Result<usize> {
     let cutoff = now_millis() - (days as i64) * 86_400_000;
     // WS3: single-writer gate.
-    crate::history::with_write(|tx| {
+    let n = crate::history::with_write(|tx| {
         let n = tx.execute("DELETE FROM agent_audit WHERE ts < ?1", params![cutoff])?;
         Ok(n)
-    })
+    })?;
+    if n > 0 {
+        crate::history::empty_wal_after_delete();
+    }
+    Ok(n)
 }
 
 /// Quick counts: 24h totals, top 5 tools, avg duration per tool.

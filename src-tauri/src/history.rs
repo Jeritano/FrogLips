@@ -459,11 +459,25 @@ pub(crate) fn test_migrated_in_memory() -> Connection {
 /// Largest write-ahead log left on disk after a checkpoint.
 const WAL_KEEP_BYTES: i64 = 4 * 1024 * 1024;
 
+/// How long a pooled connection waits for another connection's lock.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(5000);
+
+/// Longest one try at emptying the log waits for readers on an older
+/// snapshot. Writes queue behind it, so it stays short.
+const WAL_EMPTY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Pauses before the later tries made while a reader keeps the log in use.
+/// After the last one a later delete, the maintenance pass or the next start
+/// (the startup schema connection empties it as it closes) does.
+const WAL_RETRY_PAUSES_SECS: [u64; 5] = [1, 5, 15, 60, 300];
+
 /// Deleted and overwritten content is zeroed in the database file, overflow
 /// and freed pages included (databases attached later inherit this), and the
 /// write-ahead log is cut back to [`WAL_KEEP_BYTES`] after checkpoints. Older
-/// copies of deleted text can stay in the log until it is emptied, which the
-/// delete paths do at once (see [`empty_wal_after_delete`]).
+/// copies of deleted text stay in the log until it is emptied. Deletes and
+/// blanking of chats, memories, document indexes, agent runs, round-table
+/// outcomes, Flows, Flow runs and skills, and tool-call records ask for that
+/// at once (see [`empty_wal_after_delete`]); the maintenance pass does too.
 pub(crate) fn erase_deleted_content(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "PRAGMA secure_delete=ON; PRAGMA journal_size_limit={WAL_KEEP_BYTES};"
@@ -472,29 +486,98 @@ pub(crate) fn erase_deleted_content(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Copy the write-ahead log into the database and empty it, so copies of
 /// just-deleted text written to the log earlier go too. Returns whether the
-/// log was emptied; a reader still on an older snapshot leaves it for the next
-/// delete or maintenance pass.
+/// log was emptied; a reader still on an older snapshot keeps it in use.
 pub(crate) fn empty_wal(conn: &Connection) -> rusqlite::Result<bool> {
     let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     Ok(busy == 0)
 }
 
-/// [`empty_wal`] after chat text was deleted or blanked. Holds the writer
-/// gate so no write waits on the checkpoint and fails; best-effort. Like
-/// [`with_write`], it takes its connection before the gate.
-pub(crate) fn empty_wal_after_delete() {
-    let outcome = get_db().and_then(|conn| with_write_lock(|| Ok(empty_wal(&conn)?)));
-    match outcome {
-        Ok(true) => {}
-        Ok(false) => crate::diagnostics::info(
+/// One try at [`empty_wal`] that waits at most [`WAL_EMPTY_WAIT`] for other
+/// connections. Holds the writer gate, so app writes queue briefly instead of
+/// failing; takes its connection before the gate like [`with_write`].
+fn empty_wal_briefly() -> bool {
+    let outcome = get_db().and_then(|conn| {
+        with_write_lock(|| {
+            conn.busy_timeout(WAL_EMPTY_WAIT)?;
+            let emptied = empty_wal(&conn);
+            conn.busy_timeout(BUSY_WAIT)?;
+            Ok(emptied?)
+        })
+    });
+    outcome.unwrap_or_else(|e| {
+        crate::diagnostics::warn_with(
             "history",
-            "write-ahead log still in use; it is emptied on a later delete or maintenance pass",
-        ),
-        Err(e) => crate::diagnostics::warn_with(
-            "history",
-            "write-ahead log not emptied after a delete",
+            "write-ahead log not emptied",
             serde_json::json!({ "error": e.to_string() }),
-        ),
+        );
+        false
+    })
+}
+
+/// Whether a retry thread runs, and whether another try is still wanted.
+#[derive(Default)]
+struct WalRetry {
+    running: bool,
+    wanted: bool,
+}
+
+static WAL_RETRY: Lazy<parking_lot::Mutex<WalRetry>> = Lazy::new(Default::default);
+
+/// Empty the log after stored text was deleted or blanked, so earlier copies
+/// written to it go too. Never stalls writes for more than a moment: while a
+/// reader keeps the log in use, later tries run on one background thread.
+/// Call it after the write that deleted, outside any write gate.
+pub(crate) fn empty_wal_after_delete() {
+    #[cfg(test)]
+    WAL_EMPTY_ASKS.with(|n| n.set(n.get() + 1));
+    if !empty_wal_briefly() {
+        retry_empty_wal();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`empty_wal_after_delete`] made on this thread.
+    static WAL_EMPTY_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: calls of [`empty_wal_after_delete`] made on this thread so far.
+#[cfg(test)]
+pub(crate) fn wal_empty_asks() -> usize {
+    WAL_EMPTY_ASKS.with(|n| n.get())
+}
+
+fn retry_empty_wal() {
+    {
+        let mut s = WAL_RETRY.lock();
+        s.wanted = true;
+        if s.running {
+            return;
+        }
+        s.running = true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("wal-empty".into())
+        .spawn(|| {
+            for pause in WAL_RETRY_PAUSES_SECS {
+                std::thread::sleep(std::time::Duration::from_secs(pause));
+                WAL_RETRY.lock().wanted = false;
+                let emptied = empty_wal_briefly();
+                let mut s = WAL_RETRY.lock();
+                s.wanted |= !emptied;
+                if !s.wanted {
+                    s.running = false;
+                    return;
+                }
+            }
+            WAL_RETRY.lock().running = false;
+            crate::diagnostics::info(
+                "history",
+                "write-ahead log still in use; a later delete, the maintenance pass or the next start empties it",
+            );
+        });
+    if spawned.is_err() {
+        WAL_RETRY.lock().running = false;
     }
 }
 
@@ -511,7 +594,6 @@ impl ManageConnection for SqliteManager {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;
              -- Maturity review P0 #6 + P1 #19. cache_size negative value
              -- is KiB rather than pages (here ~16 MiB resident per conn);
              -- mmap_size 256 MiB lets large `messages`/`memories` scans
@@ -524,6 +606,7 @@ impl ManageConnection for SqliteManager {
              PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;",
         )?;
+        conn.busy_timeout(BUSY_WAIT)?;
         erase_deleted_content(&conn)?;
         // P0 #6: bump prepared-statement cache so the busy code paths
         // (list_messages, search_text, memory recall) don't reparse SQL
@@ -2697,7 +2780,9 @@ pub fn latest_unfinished_run(conv_id: i64) -> Result<Option<RunCheckpoint>> {
 /// blanked here: tool output and typed answers do not outlive the run. The rows
 /// stay as content-free tombstones so a late checkpoint write cannot re-open the
 /// run; `cleanup_finished_runs` trims them. Returns the number of rows flipped.
-pub fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
+///
+/// This is the write alone; [`close_run_and_clean_up`] also empties the log.
+fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
     if run_id.trim().is_empty() {
         anyhow::bail!("run_id must not be empty");
     }
@@ -2710,11 +2795,27 @@ pub fn close_run(run_id: &str, conv_id: i64) -> Result<usize> {
         )?;
         Ok(n)
     })
-    .inspect(|&n| {
-        if n > 0 {
-            empty_wal_after_delete();
+}
+
+/// [`close_run`] then [`cleanup_finished_runs`], emptying the log once at the
+/// end. A failed cleanup is logged and does not fail the close.
+pub fn close_run_and_clean_up(run_id: &str, conv_id: i64) -> Result<usize> {
+    let flipped = close_run(run_id, conv_id)?;
+    let cleaned = match clean_up_finished_runs() {
+        Ok((changed, _)) => changed,
+        Err(e) => {
+            crate::diagnostics::warn_with(
+                "history",
+                "cleanup_finished_runs failed after close (non-fatal)",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+            0
         }
-    })
+    };
+    if flipped + cleaned > 0 {
+        empty_wal_after_delete();
+    }
+    Ok(flipped)
 }
 
 /// How long an unfinished run stays resumable. After this its checkpoint is
@@ -2737,6 +2838,16 @@ const FINISHED_RUNS_KEEP: i64 = 200;
 /// Forward-only: only rows explicitly marked `run_done = 1` are eligible — an
 /// in-flight or NULL-flagged (pre-v30) run is never deleted.
 pub fn cleanup_finished_runs() -> Result<usize> {
+    let (changed, deleted) = clean_up_finished_runs()?;
+    if changed > 0 {
+        empty_wal_after_delete();
+    }
+    Ok(deleted)
+}
+
+/// The writes of [`cleanup_finished_runs`], without emptying the log. Returns
+/// (rows blanked or deleted, rows deleted).
+fn clean_up_finished_runs() -> Result<(usize, usize)> {
     let mut blanked = 0usize;
     let deleted = with_write(|tx| {
         // An open run nobody resumed within the window is closed like a
@@ -2779,10 +2890,7 @@ pub fn cleanup_finished_runs() -> Result<usize> {
         }
         Ok(deleted)
     })?;
-    if blanked + deleted > 0 {
-        empty_wal_after_delete();
-    }
-    Ok(deleted)
+    Ok((blanked + deleted, deleted))
 }
 
 /// Hard ceiling on how many messages one `list_messages` call returns. A
@@ -4084,6 +4192,19 @@ mod tests {
         assert!(!file_has(&path, "walmarker9"));
     }
 
+    /// The log holds no copy of `marker`, waiting while another test's
+    /// reader keeps it in use (the retry thread then empties it).
+    fn log_clears(path: &Path, marker: &str) -> bool {
+        let wal = wal_of(path);
+        for _ in 0..300 {
+            if !file_has(&wal, marker) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+
     #[test]
     fn deleting_a_conversation_leaves_no_copy_in_the_log() {
         let marker = format!("convwal{}", std::process::id());
@@ -4094,12 +4215,139 @@ mod tests {
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
             .unwrap();
         let path = db_path().unwrap();
+        let asks = wal_empty_asks();
         delete_conversation(conv).unwrap();
-        assert!(
-            !file_has(&wal_of(&path), &marker),
-            "deleted text left in the log"
-        );
+        assert_eq!(wal_empty_asks(), asks + 1);
+        assert!(log_clears(&path, &marker), "deleted text left in the log");
         assert!(!file_has(&path, &marker), "deleted text left in the file");
+    }
+
+    #[test]
+    fn a_reader_on_an_old_snapshot_holds_up_neither_deletes_nor_writes() {
+        use std::time::{Duration, Instant};
+        let marker = format!("readerwal{}", std::process::id());
+        let conv = create_conversation("__test_wal_reader", None).unwrap();
+        add_message(conv, "user", &format!("{marker} ").repeat(500), None, None).unwrap();
+        let path = db_path().unwrap();
+        // A long read (a backup, an export, a search) holds an older snapshot.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        let other = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            let t = Instant::now();
+            let id = create_conversation("__test_wal_reader_other", None).unwrap();
+            (t.elapsed(), id)
+        });
+        let t = Instant::now();
+        delete_conversation(conv).unwrap();
+        let took = t.elapsed();
+        let (other_took, other_id) = other.join().unwrap();
+        assert!(took < Duration::from_secs(2), "delete waited {took:?}");
+        assert!(
+            other_took < Duration::from_secs(2),
+            "a write waited {other_took:?}"
+        );
+        // Once the reader is done, the log is emptied without another delete.
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        assert!(log_clears(&path, &marker), "deleted text left in the log");
+        delete_conversation(other_id).unwrap();
+    }
+
+    #[test]
+    fn closing_a_run_empties_the_log_once() {
+        let conv = create_conversation(&format!("__test_close_once_{}", std::process::id()), None)
+            .unwrap();
+        let turn = CheckpointTurn {
+            turn_index: 0,
+            role: "tool".into(),
+            content: "tool output".into(),
+            tool_call_id: Some("c1".into()),
+            tool_name: Some("read_file".into()),
+            model: None,
+        };
+        let run = format!("run:close-once:{}", std::process::id());
+        let stale = format!("run:close-once-stale:{}", std::process::id());
+        checkpoint_run(&run, conv, std::slice::from_ref(&turn)).unwrap();
+        checkpoint_run(&stale, conv, std::slice::from_ref(&turn)).unwrap();
+        get_db()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - ?1
+                 WHERE conversation_id = ?2 AND run_id = ?3",
+                params![RUN_RESUME_WINDOW_SECS + 60, conv, stale],
+            )
+            .unwrap();
+        let asks = wal_empty_asks();
+        assert_eq!(close_run_and_clean_up(&run, conv).unwrap(), 1);
+        assert_eq!(
+            wal_empty_asks(),
+            asks + 1,
+            "closing and cleaning up ask once"
+        );
+        // Nothing left to change: no ask at all.
+        assert_eq!(close_run_and_clean_up(&run, conv).unwrap(), 0);
+        assert_eq!(wal_empty_asks(), asks + 1);
+        delete_conversation(conv).unwrap();
+    }
+
+    #[test]
+    fn other_deletes_of_stored_text_empty_the_log() {
+        let tag = std::process::id();
+        let asks = wal_empty_asks;
+        // A saved round-table outcome deleted by the user.
+        let rt = crate::roundtable::save_run(None, "t", "topic", 1, "{}").unwrap();
+        let before = asks();
+        crate::roundtable::delete_run(rt).unwrap();
+        assert_eq!(asks(), before + 1, "round-table delete");
+        // A Flow with recorded runs; the retention trim of old runs too.
+        let wf = crate::workflows::save_workflow(
+            None,
+            &format!("__test_wal_flow_{tag}"),
+            r#"{"cards":[],"edges":[]}"#,
+        )
+        .unwrap();
+        let before = asks();
+        for _ in 0..250 {
+            crate::workflows::record_run(wf, "ok", "{}").unwrap();
+        }
+        assert_eq!(asks(), before, "no run trimmed yet");
+        crate::workflows::record_run(wf, "ok", "{}").unwrap();
+        assert_eq!(asks(), before + 1, "run trim");
+        // A Flow skill deleted, and old versions trimmed when it is rewritten.
+        let steps = r#"[{"tool":"read_file","args":{"path":"/tmp/x"}}]"#;
+        crate::workflow_skills::save(wf, "wal_skill", "d", steps, false).unwrap();
+        let before = asks();
+        for _ in 0..crate::workflow_skills::HISTORY_CAP_PER_SKILL {
+            crate::workflow_skills::save(wf, "wal_skill", "d", steps, true).unwrap();
+        }
+        assert_eq!(asks(), before, "no old version trimmed yet");
+        crate::workflow_skills::save(wf, "wal_skill", "d", steps, true).unwrap();
+        assert_eq!(asks(), before + 1, "skill version trim");
+        crate::workflow_skills::delete(wf, "wal_skill").unwrap();
+        assert_eq!(asks(), before + 2, "skill delete");
+        crate::workflows::delete_workflow(wf).unwrap();
+        assert_eq!(asks(), before + 3, "Flow delete");
+        // Tool-call records purged by age.
+        crate::agent_audit::record(crate::agent_audit::AuditEntry {
+            ts: 1_000,
+            conversation_id: Some(format!("__test_wal_audit_{tag}")),
+            tool_name: "read_file".into(),
+            args_json: "{}".into(),
+            result_body: String::new(),
+            duration_ms: 1,
+            approval: "auto".into(),
+            outcome: "ok".into(),
+            error_kind: None,
+            workflow_run_id: None,
+        })
+        .unwrap();
+        let before = asks();
+        assert!(crate::agent_audit::purge_older_than(365 * 30).unwrap() >= 1);
+        assert_eq!(asks(), before + 1, "audit purge");
     }
 
     #[test]

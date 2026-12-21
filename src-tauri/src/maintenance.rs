@@ -11,7 +11,8 @@
 //!   2. archive — move messages older than `archive_age_days` (for
 //!      conversations with NO recent activity) to `db.archive.sqlite`. The
 //!      move + delete is ONE atomic IMMEDIATE transaction via `with_write`.
-//!   3. reclaim — `wal_checkpoint(TRUNCATE)`, `ANALYZE`, FTS `optimize`.
+//!   3. reclaim — `ANALYZE`, FTS `optimize`, then the WAL is emptied
+//!      (`wal_checkpoint(TRUNCATE)`, brief and retried while readers hold it).
 //!      Full `VACUUM` is NEVER run here — only via the explicit opt-in command.
 //!   4. report — bytes before/after + rows archived/trimmed per phase.
 //!
@@ -531,17 +532,16 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
 
 fn run_reclaim_phase() -> PhaseResult {
     let result: Result<()> = (|| {
+        // ANALYZE refreshes the planner stats after the trims/archive churned
+        // row counts. FTS 'optimize' merges the index b-trees. Then the WAL is
+        // copied back into the main DB and emptied, taking the text the trims
+        // and archive moves deleted with it; that waits only briefly for
+        // readers and retries in the background, so app writes never stall.
         let conn = get_db()?;
-        // Checkpoint the WAL back into the main DB (TRUNCATE resets the WAL file
-        // to zero bytes). ANALYZE refreshes the planner stats after the trims/
-        // archive churned row counts. FTS 'optimize' merges the index b-trees.
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .context("wal_checkpoint")?;
         // ANALYZE writes the sqlite_stat tables, so it is a writer and MUST
         // hold the single-writer gate (WS3) — otherwise it opens its own
         // autocommit txn that can collide with a concurrent IMMEDIATE writer
-        // and block up to busy_timeout (5s) / fail SQLITE_BUSY. wal_checkpoint
-        // above is a checkpoint, not a txn-writer, so it stays outside.
+        // and block up to busy_timeout (5s) / fail SQLITE_BUSY.
         let _ = history::with_write_lock(|| {
             conn.execute_batch("ANALYZE;").context("analyze")?;
             Ok(())
@@ -551,6 +551,8 @@ fn run_reclaim_phase() -> PhaseResult {
             tx.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES ('optimize');")?;
             Ok(())
         });
+        drop(conn);
+        history::empty_wal_after_delete();
         Ok(())
     })();
     match result {

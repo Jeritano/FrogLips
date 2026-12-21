@@ -254,7 +254,8 @@ pub fn save(
     let now = now_unix();
     // WS3: single-writer gate. Collision read + history push + trim + upsert all
     // run on the one serialized IMMEDIATE transaction; an early Err rolls back.
-    crate::history::with_write(|tx| {
+    let mut trimmed = 0usize;
+    let id = crate::history::with_write(|tx| {
         // Look up the existing row, if any. The UNIQUE(workflow_id, name) index
         // backs the lookup.
         let existing: Option<(i64, String, String, String)> = tx
@@ -297,7 +298,7 @@ pub fn save(
                 // Trim history beyond the cap. The OFFSET-LIMIT trick selects ids
                 // older than the most recent `HISTORY_CAP_PER_SKILL`; SQLite's
                 // `LIMIT -1 OFFSET N` form means "all rows past the first N".
-                tx.execute(
+                trimmed = tx.execute(
                     "DELETE FROM workflow_skills_history
                      WHERE id IN (
                         SELECT id FROM workflow_skills_history
@@ -318,7 +319,11 @@ pub fn save(
             }
         };
         Ok(id)
-    })
+    })?;
+    if trimmed > 0 {
+        crate::history::empty_wal_after_delete();
+    }
+    Ok(id)
 }
 
 /// List the skills for a workflow, summary form only (no `steps_json`).
@@ -381,7 +386,9 @@ pub fn delete(workflow_id: i64, name: &str) -> Result<()> {
             params![workflow_id, name],
         )?;
         Ok(())
-    })
+    })?;
+    crate::history::empty_wal_after_delete();
+    Ok(())
 }
 
 /// Bump `invocation_count` and stamp `last_used_at = now` for a skill. Used

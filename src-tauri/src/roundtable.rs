@@ -93,7 +93,7 @@ pub fn save_run(
         );
     }
     // WS3: single-writer gate. INSERT + retention trim share the txn.
-    crate::history::with_write(|tx| {
+    let (id, trimmed) = crate::history::with_write(|tx| {
         tx.execute(
             "INSERT INTO roundtable_runs (table_id, name, topic, turns, transcript_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -103,7 +103,7 @@ pub fn save_run(
         // Retention, scoped to THIS source table. `table_id IS ?1` matches the NULL
         // (ad-hoc) bucket too, so ad-hoc runs trim among themselves and never evict
         // a named table's history.
-        tx.execute(
+        let trimmed = tx.execute(
             "DELETE FROM roundtable_runs
              WHERE table_id IS ?1
                AND id NOT IN (
@@ -114,8 +114,12 @@ pub fn save_run(
                )",
             params![table_id, RUNS_RETAIN],
         )?;
-        Ok(id)
-    })
+        Ok((id, trimmed))
+    })?;
+    if trimmed > 0 {
+        crate::history::empty_wal_after_delete();
+    }
+    Ok(id)
 }
 
 /// List outcome summaries, newest first. `None` lists ALL; `Some(id)` filters to
@@ -188,7 +192,9 @@ pub fn delete_run(id: i64) -> Result<()> {
     crate::history::with_write(|tx| {
         tx.execute("DELETE FROM roundtable_runs WHERE id = ?1", params![id])?;
         Ok(())
-    })
+    })?;
+    crate::history::empty_wal_after_delete();
+    Ok(())
 }
 
 #[cfg(test)]
