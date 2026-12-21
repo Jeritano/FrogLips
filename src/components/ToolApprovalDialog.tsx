@@ -225,7 +225,8 @@ export function ToolApprovalDialog({
         <div className="agent-confirm-chip danger" data-testid="agent-confirm-delete">
           ⚠ {args.recursive === true ? "Recursively delete" : "Delete"}{" "}
           <code>{typeof args.path === "string" ? args.path : "?"}</code> — cannot be
-          undone unless captured by agent_undo
+          undone unless captured by agent_undo. If this is a link, only the link is
+          removed, not what it points to.
         </div>
       )}
       {toolName === "agent_undo" && (

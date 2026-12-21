@@ -191,4 +191,12 @@ describe("ToolApprovalDialog", () => {
     act(() => ack.click());
     expect(allow().disabled).toBe(false);
   });
+
+  it("says a delete removes a link itself, not what it points to", () => {
+    const { queue } = mount();
+    act(() => void queue().request("delete_path", { path: "/w/build" }, "destructive"));
+    const chip = q('[data-testid="agent-confirm-delete"]');
+    expect(chip?.textContent).toContain("/w/build");
+    expect(chip?.textContent).toContain("only the link is removed");
+  });
 });
