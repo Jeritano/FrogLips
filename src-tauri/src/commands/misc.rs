@@ -172,8 +172,8 @@ pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), S
             .map(|c| c.root_path)
             .ok_or_else(|| anyhow::anyhow!("corpus '{corpus_name}' not found"))?;
 
-        let root_canon = std::fs::canonicalize(&root_path)
-            .map_err(|e| anyhow::anyhow!("corpus root '{root_path}' not accessible: {e}"))?;
+        // The folder that was indexed, not whatever a link there leads to now.
+        let root_canon = crate::rag::stored_root_unchanged(std::path::Path::new(&root_path))?;
 
         // Join the RAG-stored relative path, then canonicalize the result so
         // any `..` segment or intermediate symlink is collapsed before the
@@ -840,6 +840,14 @@ fn validate_settings_patch(
                     crate::custom_backend::check_key_transport(base, allow)?;
                 }
             }
+            let ids = arr
+                .iter()
+                .filter_map(|b| b.get("id").and_then(|v| v.as_str()));
+            if let Some(id) = settings::duplicate_id(ids) {
+                return Err(format!(
+                    "custom_backends: id '{id}' is used by more than one backend; each needs its own id"
+                ));
+            }
         }
     }
 
@@ -863,6 +871,14 @@ fn validate_settings_patch(
                 if !(base.starts_with("http://") || base.starts_with("https://")) {
                     return Err(format!("saved_apis[{i}] base_url must be http(s)"));
                 }
+            }
+            let ids = arr
+                .iter()
+                .filter_map(|a| a.get("id").and_then(|v| v.as_str()));
+            if let Some(id) = settings::duplicate_id(ids) {
+                return Err(format!(
+                    "saved_apis: id '{id}' is used by more than one saved API; each needs its own id"
+                ));
             }
         }
     }
@@ -1427,6 +1443,25 @@ mod settings_validation_tests {
             r#"{"custom_backends":[{"id":"a","name":"n","base_url":"https://x","model":"m"}]}"#
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn rejects_entries_that_share_an_id() {
+        let two = r#"{"custom_backends":[
+            {"id":"a","name":"n","base_url":"https://x","model":"m","api_key":"__keychain__"},
+            {"id":"A ","name":"n","base_url":"https://y","model":"m","api_key":"__keychain__"}]}"#;
+        let e = validate_settings_patch(&obj(two)).unwrap_err();
+        assert!(e.contains("more than one backend"), "{e}");
+        let apis = r#"{"saved_apis":[
+            {"id":"s1","name":"n","base_url":"https://x"},
+            {"id":"s1","name":"m","base_url":"https://y"}]}"#;
+        assert!(validate_settings_patch(&obj(apis)).is_err());
+        let fine = r#"{"custom_backends":[
+            {"id":"a","name":"n","base_url":"https://x","model":"m"},
+            {"id":"b","name":"n","base_url":"https://y","model":"m"}],
+            "saved_apis":[{"id":"s1","name":"n","base_url":"https://x"},
+            {"id":"s2","name":"n","base_url":"https://y"}]}"#;
+        assert!(validate_settings_patch(&obj(fine)).is_ok());
     }
 }
 

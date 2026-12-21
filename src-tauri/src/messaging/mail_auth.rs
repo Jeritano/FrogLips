@@ -14,37 +14,75 @@ pub struct RawHeader {
     pub value: String,
 }
 
-/// Most header fields considered in one message.
+/// Most header fields read from one message.
 const MAX_HEADERS: usize = 2000;
 
-/// Split a raw header block into unfolded fields. Stops at the first blank
-/// line; lines without a colon are ignored.
-pub fn split_header_block(raw: &[u8]) -> Vec<RawHeader> {
+/// Every line ends the same way: all CRLF or all LF, and no CR stands alone.
+fn one_line_ending(raw: &[u8]) -> bool {
+    let (mut crlf, mut lf) = (false, false);
+    for (i, &b) in raw.iter().enumerate() {
+        match b {
+            b'\r' if raw.get(i + 1) != Some(&b'\n') => return false,
+            b'\n' if i > 0 && raw[i - 1] == b'\r' => crlf = true,
+            b'\n' => lf = true,
+            _ => {}
+        }
+    }
+    !(crlf && lf)
+}
+
+/// Split a raw header block into unfolded fields, up to the first blank line.
+/// `None` when the block cannot be read one way only: mixed or lone line
+/// endings, anything but line breaks after the first blank line (the server
+/// sent more header than that line ends), more than [`MAX_HEADERS`] fields, a
+/// line that is neither a field nor the continuation of one, or a line of only
+/// spaces (which some readers take as the end of the block). Callers refuse
+/// such mail, so every check sees every field.
+pub fn split_header_block(raw: &[u8]) -> Option<Vec<RawHeader>> {
+    if !one_line_ending(raw) {
+        return None;
+    }
     let text = String::from_utf8_lossy(raw);
     let mut out: Vec<RawHeader> = Vec::new();
-    for line in text.split('\n') {
+    let mut rest: Option<&str> = Some(&text);
+    while let Some(here) = rest {
+        let line = match here.split_once('\n') {
+            Some((line, next)) => {
+                rest = Some(next);
+                line
+            }
+            None => {
+                rest = None;
+                here
+            }
+        };
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
+            if rest.is_some_and(|n| n.bytes().any(|b| b != b'\r' && b != b'\n')) {
+                return None;
+            }
             break;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some(last) = out.last_mut() {
-                last.value.push(' ');
-                last.value.push_str(line.trim());
+            let last = out.last_mut()?;
+            let more = line.trim();
+            if more.is_empty() {
+                return None;
             }
+            last.value.push(' ');
+            last.value.push_str(more);
             continue;
         }
-        if out.len() >= MAX_HEADERS {
-            break;
+        let (name, value) = line.split_once(':')?;
+        if name.trim().is_empty() || out.len() >= MAX_HEADERS {
+            return None;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            out.push(RawHeader {
-                name: name.trim().to_string(),
-                value: value.trim().to_string(),
-            });
-        }
+        out.push(RawHeader {
+            name: name.trim().to_string(),
+            value: value.trim().to_string(),
+        });
     }
-    out
+    Some(out)
 }
 
 /// Number of fields named `name` (case-insensitive).
@@ -230,8 +268,85 @@ fn id_matches(id: &str, trusted: &[String]) -> bool {
             .any(|t| id == t || id.ends_with(&format!(".{t}")))
 }
 
+/// One DKIM-Signature field, reduced to what the replay checks need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimSignature {
+    /// Signing domain (`d=`), lowercase.
+    pub domain: String,
+    /// Header fields the signature covers (`h=`), lowercase.
+    pub signed: Vec<String>,
+    /// The signature (`b=`) as a verifier decodes it (see [`signature_bytes`]).
+    pub signature: Vec<u8>,
+    /// An `l=` tag is present: only the first part of the body is signed.
+    pub partial_body: bool,
+}
+
+/// The bytes of a base64 `b=` value as a lenient verifier reads them:
+/// characters outside the alphabet are skipped, reading stops at `=`, and
+/// unused trailing bits are dropped. Copies that spell one signature
+/// differently therefore give the same bytes.
+pub fn signature_bytes(b64: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in b64.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+/// The DKIM-Signature fields of a header block, in message order.
+pub fn dkim_signatures(headers: &[RawHeader]) -> Vec<DkimSignature> {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("DKIM-Signature"))
+        .map(|h| {
+            let mut sig = DkimSignature {
+                domain: String::new(),
+                signed: Vec::new(),
+                signature: Vec::new(),
+                partial_body: false,
+            };
+            for tag in h.value.split(';') {
+                let Some((k, v)) = tag.split_once('=') else {
+                    continue;
+                };
+                let v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "d" => sig.domain = v.trim_end_matches('.').to_ascii_lowercase(),
+                    "h" => {
+                        sig.signed = v
+                            .split(':')
+                            .map(str::to_ascii_lowercase)
+                            .filter(|f| !f.is_empty())
+                            .collect()
+                    }
+                    "b" => sig.signature = signature_bytes(&v),
+                    "l" => sig.partial_body = true,
+                    _ => {}
+                }
+            }
+            sig
+        })
+        .collect()
+}
+
 /// Relaxed alignment between a DKIM signing domain and the From domain.
-fn dkim_aligned(d: &str, from_domain: &str) -> bool {
+pub fn dkim_aligned(d: &str, from_domain: &str) -> bool {
     let d = d.trim_end_matches('.');
     if d.is_empty() || !d.contains('.') {
         return false;
@@ -239,6 +354,80 @@ fn dkim_aligned(d: &str, from_domain: &str) -> bool {
     d == from_domain
         || from_domain.ends_with(&format!(".{d}"))
         || d.ends_with(&format!(".{from_domain}"))
+}
+
+/// `d` may be aligned with `from_domain` under DMARC relaxed alignment. Every
+/// pair the receiving server can align shares its last two labels, so this
+/// accepts all of them (and some it would not).
+pub fn may_align(d: &str, from_domain: &str) -> bool {
+    let last_two = |s: &str| -> Option<String> {
+        let labels: Vec<&str> = s.trim_end_matches('.').rsplit('.').take(2).collect();
+        (labels.len() == 2 && labels.iter().all(|l| !l.is_empty()))
+            .then(|| format!("{}.{}", labels[1], labels[0]).to_ascii_lowercase())
+    };
+    dkim_aligned(d, from_domain)
+        || matches!((last_two(d), last_two(from_domain)), (Some(a), Some(b)) if a == b)
+}
+
+/// The results of the first Authentication-Results header written by a
+/// trusted server: `None` when there is none, `Some(None)` when it cannot be
+/// read one way only.
+fn trusted_results(headers: &[RawHeader], trusted: &[String]) -> Option<Option<Vec<ResInfo>>> {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Authentication-Results"))
+        .map(|h| parse_auth_results(&h.value))
+        .find(|(id, _)| id_matches(id, trusted))
+        .map(|(_, results)| results)
+}
+
+fn prop(r: &ResInfo, key: &str) -> Option<String> {
+    r.props
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+/// The DKIM signatures that may vouch for the From domain: every
+/// DKIM-Signature field whose `d=` [`may_align`] with it. `Err` names a
+/// passing signature the trusted server reports that no DKIM-Signature field
+/// in `headers` carries, since then the block reads differently here.
+pub fn vouching_signatures(
+    headers: &[RawHeader],
+    trusted: &[String],
+    from_domain: &str,
+) -> Result<Vec<DkimSignature>, String> {
+    let sigs = dkim_signatures(headers);
+    let Some(Some(results)) = trusted_results(headers, trusted) else {
+        return Err("your mail server's Authentication-Results line could not be read".into());
+    };
+    for r in results
+        .iter()
+        .filter(|r| r.method == "dkim" && r.result == "pass")
+    {
+        let d = prop(r, "header.d").map(|d| d.trim_end_matches('.').to_string());
+        let i = prop(r, "header.i").and_then(|i| {
+            i.rsplit('@')
+                .next()
+                .map(|d| d.trim_end_matches('.').to_string())
+        });
+        let carried = sigs.iter().any(|s| match (&d, &i) {
+            (Some(d), _) => s.domain == *d,
+            (None, Some(i)) => *i == s.domain || i.ends_with(&format!(".{}", s.domain)),
+            (None, None) => true,
+        });
+        if !carried {
+            let named = d.or(i).unwrap_or_else(|| "an unnamed domain".into());
+            return Err(format!(
+                "your mail server reports a passing DKIM signature from {named} that is not among its DKIM-Signature lines"
+            ));
+        }
+    }
+    let from_domain = from_domain.trim().to_ascii_lowercase();
+    Ok(sigs
+        .into_iter()
+        .filter(|s| may_align(&s.domain, &from_domain))
+        .collect())
 }
 
 /// Decide whether the message's From domain is authenticated by the trusted
@@ -254,22 +443,11 @@ pub fn evaluate(headers: &[RawHeader], trusted: &[String], from_domain: &str) ->
     if from_domain.is_empty() {
         return AuthVerdict::Fail;
     }
-    let found = headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("Authentication-Results"))
-        .map(|h| parse_auth_results(&h.value))
-        .find(|(id, _)| id_matches(id, trusted));
-    let Some((_, results)) = found else {
+    let Some(results) = trusted_results(headers, trusted) else {
         return AuthVerdict::NoTrustedResult;
     };
     let Some(results) = results else {
         return AuthVerdict::Fail;
-    };
-    let prop = |r: &ResInfo, key: &str| -> Option<String> {
-        r.props
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
     };
     // A DMARC result is the server's verdict on the From domain: when present
     // it alone decides, and more than one is ambiguous.
@@ -307,7 +485,7 @@ mod tests {
     use super::*;
 
     fn hs(raw: &str) -> Vec<RawHeader> {
-        split_header_block(raw.as_bytes())
+        split_header_block(raw.as_bytes()).expect("readable header block")
     }
 
     fn ids(s: &str) -> Vec<String> {
@@ -315,10 +493,29 @@ mod tests {
     }
 
     #[test]
-    fn unfolds_and_stops_at_body() {
-        let h = hs("From: a@b.c\r\nSubject: one\r\n two\r\n\r\nX-Not: header\r\n");
+    fn unfolds_and_stops_at_the_blank_line() {
+        let h = hs("From: a@b.c\r\nSubject: one\r\n two\r\n\r\n");
         assert_eq!(h.len(), 2);
         assert_eq!(h[1].value, "one two");
+        // Extra line breaks after the blank line, or none at all, read the same.
+        assert_eq!(hs("From: a@b.c\r\n\r\n\r\n").len(), 1);
+        assert_eq!(hs("From: a@b.c\r\n").len(), 1);
+        assert_eq!(hs("From: a@b.c\nTo: d@e.f\n\n").len(), 2);
+    }
+
+    #[test]
+    fn header_that_goes_on_past_its_blank_line_is_refused() {
+        // The server sent more header than the first blank line ends: a
+        // reader that stops there would miss the rest.
+        for bad in [
+            "From: a@b.c\r\n\r\nX-Not: header\r\n",
+            "From: a@b.c\r\n\nDKIM-Signature: d=b.c; h=from\r\n\r\n",
+            "From: a@b.c\nTo: d@e.f\r\n\r\n",
+            "From: a@b.c\rTo: d@e.f\r\n\r\n",
+            "From: a@b.c\r\n\r\r\n",
+        ] {
+            assert!(split_header_block(bad.as_bytes()).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -491,6 +688,101 @@ mod tests {
             evaluate(&h, &ids("dmarc=pass"), "sender.example"),
             AuthVerdict::NoTrustedResult
         );
+    }
+
+    #[test]
+    fn dkim_signature_tags_are_read_across_folds() {
+        let h = hs("DKIM-Signature: v=1; a=rsa-sha256; d=Example.org; s=s1;\r\n\th=From:To:Date:\r\n Message-ID; bh=AAAA;\r\n b=abc\r\n def=\r\nFrom: a@example.org\r\n\r\n");
+        let sigs = dkim_signatures(&h);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].domain, "example.org");
+        assert_eq!(sigs[0].signed, vec!["from", "to", "date", "message-id"]);
+        assert_eq!(sigs[0].signature, signature_bytes("abcdef=="));
+        assert!(!sigs[0].partial_body);
+        let l = hs("DKIM-Signature: v=1; d=example.org; l=200; h=from; b=QUJD\r\n\r\n");
+        assert!(dkim_signatures(&l)[0].partial_body);
+    }
+
+    #[test]
+    fn every_signature_that_may_align_vouches() {
+        // Relaxed alignment pairs share the organisational domain; siblings
+        // and parents count, other registrable domains do not.
+        for (d, from) in [
+            ("b.example.org", "a.example.org"),
+            ("example.org", "a.example.org"),
+            ("x.a.example.org", "a.example.org"),
+            ("EXAMPLE.org.", "example.org"),
+        ] {
+            assert!(may_align(d, from), "{d} / {from}");
+        }
+        for (d, from) in [
+            ("example.net", "example.org"),
+            ("org", "example.org"),
+            ("", "example.org"),
+        ] {
+            assert!(!may_align(d, from), "{d} / {from}");
+        }
+        let h = hs(concat!(
+            "Authentication-Results: mx.example.net; dkim=pass header.d=b.example.org; dkim=pass header.i=@esp.example; dmarc=pass header.from=a.example.org\r\n",
+            "DKIM-Signature: v=1; d=b.example.org; h=from:date; b=QUJD\r\n",
+            "DKIM-Signature: v=1; d=esp.example; h=from; b=RUZH\r\n",
+            "From: a@a.example.org\r\n\r\n"
+        ));
+        let v = vouching_signatures(&h, &ids("mx.example.net"), "a.example.org").unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].domain, "b.example.org");
+        // A passing domain no DKIM-Signature field carries, or a passing
+        // result with no domain and no field at all, is refused.
+        let hidden = hs(concat!(
+            "Authentication-Results: mx.example.net; dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org\r\n",
+            "DKIM-Signature: v=1; d=a.example.org; h=from:to:date; b=QUJD\r\n",
+            "From: a@a.example.org\r\n\r\n"
+        ));
+        let e = vouching_signatures(&hidden, &ids("mx.example.net"), "a.example.org").unwrap_err();
+        assert!(e.contains("b.example.org"), "{e}");
+        let bare = hs("Authentication-Results: mx.example.net; dkim=pass; dmarc=pass header.from=a.example.org\r\nFrom: a@a.example.org\r\n\r\n");
+        assert!(vouching_signatures(&bare, &ids("mx.example.net"), "a.example.org").is_err());
+        // DMARC passed on SPF with no signature at all: nothing to hold.
+        let spf = hs("Authentication-Results: mx.example.net; spf=pass smtp.mailfrom=a.example.org; dmarc=pass header.from=a.example.org\r\nFrom: a@a.example.org\r\n\r\n");
+        assert_eq!(
+            vouching_signatures(&spf, &ids("mx.example.net"), "a.example.org"),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn one_signature_spelled_differently_decodes_the_same() {
+        assert_eq!(signature_bytes("QUJD"), b"ABC");
+        assert_eq!(signature_bytes("QUJDRA=="), b"ABCD");
+        // Stray characters, text after the padding, and unused low bits in
+        // the last character do not change what a verifier reads.
+        for spelling in ["QU.JD!RA==", "QUJDRA==junk", "QUJDRB==", "QUJDRA"] {
+            assert_eq!(signature_bytes(spelling), b"ABCD", "{spelling}");
+        }
+        assert_ne!(signature_bytes("QUJDRQ=="), b"ABCD");
+    }
+
+    #[test]
+    fn header_blocks_that_read_more_than_one_way_are_refused() {
+        let ok = "From: a@example.org\r\nTo: b@example.org\r\n\r\n";
+        assert_eq!(split_header_block(ok.as_bytes()).map(|h| h.len()), Some(2));
+        // Exactly the cap is still read; one field more is refused, so no
+        // check can be made to miss a field placed after the cap.
+        let at_cap = "X: y\r\n".repeat(MAX_HEADERS);
+        assert_eq!(
+            split_header_block(at_cap.as_bytes()).map(|h| h.len()),
+            Some(MAX_HEADERS)
+        );
+        let over = format!("{at_cap}To: b@example.org\r\n\r\n");
+        assert!(split_header_block(over.as_bytes()).is_none());
+        for bad in [
+            "From: a@example.org\r\nnot a field\r\nTo: b@example.org\r\n\r\n",
+            "From: a@example.org\r\n   \r\nTo: b@example.org\r\n\r\n",
+            " To: b@example.org\r\nFrom: a@example.org\r\n\r\n",
+            ": empty name\r\n\r\n",
+        ] {
+            assert!(split_header_block(bad.as_bytes()).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

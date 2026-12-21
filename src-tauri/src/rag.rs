@@ -270,6 +270,9 @@ pub(crate) const RAG_FTS: &str = "rag_chunks_fts";
 /// the CREATE itself succeeds; callers treat any error as "sparse unavailable"
 /// and fall back to dense-only.
 fn ensure_fts_table(conn: &rusqlite::Connection) -> Result<()> {
+    if crate::history::table_exists(conn, RAG_FTS)? {
+        return Ok(());
+    }
     conn.execute_batch(&format!(
         "CREATE VIRTUAL TABLE IF NOT EXISTS {RAG_FTS} USING fts5(
             text,
@@ -278,7 +281,7 @@ fn ensure_fts_table(conn: &rusqlite::Connection) -> Result<()> {
             tokenize=\"porter unicode61 tokenchars '_'\"
          );"
     ))?;
-    Ok(())
+    crate::history::fts_erase_on_delete(conn, RAG_FTS)
 }
 
 /// FTS5 shadow table holding one row per indexed chunk id. Unlike the virtual
@@ -1089,7 +1092,91 @@ fn flush_pending(
     Ok(())
 }
 
+/// How an ingest root is checked before anything under it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootRule {
+    /// A folder the user picked: inside the workspace and not protected.
+    Chosen,
+    /// A recorded root read again with no one asked: as `Chosen`, and still
+    /// the very folder recorded (not replaced by a link, not moved).
+    Stored,
+    #[cfg(test)]
+    Unchecked,
+}
+
+/// The canonical folder `root` may be read from under `rule`.
+pub(crate) fn checked_root(root: &Path, rule: RootRule) -> Result<PathBuf> {
+    #[cfg(test)]
+    if rule == RootRule::Unchecked {
+        return std::fs::canonicalize(root)
+            .with_context(|| format!("canonicalize root '{}'", root.display()));
+    }
+    if rule == RootRule::Stored {
+        stored_root_unchanged(root)?;
+    }
+    crate::agent::confine_ingest_root(root).map_err(anyhow::Error::msg)
+}
+
+/// A recorded corpus root is still the folder that was recorded: it is not a
+/// link now, and it resolves to itself.
+pub(crate) fn stored_root_unchanged(root: &Path) -> Result<PathBuf> {
+    // Without a trailing `/`, which would make the lookup follow a final link.
+    let root: PathBuf = root.components().collect();
+    let root = root.as_path();
+    let shown = root.display();
+    let meta = std::fs::symlink_metadata(root)
+        .with_context(|| format!("corpus folder '{shown}' is not accessible"))?;
+    let canon = std::fs::canonicalize(root)
+        .with_context(|| format!("corpus folder '{shown}' is not accessible"))?;
+    if meta.file_type().is_symlink() || canon != root {
+        let how = if meta.file_type().is_symlink() {
+            "has been replaced by a link to"
+        } else {
+            "now leads to"
+        };
+        anyhow::bail!(
+            "corpus folder '{shown}' {how} '{}', so it was not read. To index that folder, add it by its own path",
+            canon.display()
+        );
+    }
+    Ok(canon)
+}
+
+/// The rule for a request to index `root` as corpus `name`: the corpus's
+/// recorded folder, spelled as recorded, is a re-index of that folder and is
+/// held to [`RootRule::Stored`], so it is never followed to somewhere else.
+fn rule_for_request(name: &str, root: &Path, rule: RootRule) -> Result<RootRule> {
+    if rule != RootRule::Chosen {
+        return Ok(rule);
+    }
+    let recorded: Option<String> = get_db()?
+        .query_row(
+            "SELECT root_path FROM rag_corpora WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let same = recorded.is_some_and(|r| Path::new(&r).components().eq(root.components()));
+    Ok(if same { RootRule::Stored } else { rule })
+}
+
+/// Index the folder the user picked (see [`RootRule::Chosen`]).
 pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
+    ingest_with(opts, RootRule::Chosen)
+}
+
+/// Re-index a corpus from its recorded root (see [`RootRule::Stored`]).
+pub fn refresh_corpus(opts: IngestOpts) -> Result<IngestReport> {
+    ingest_with(opts, RootRule::Stored)
+}
+
+/// Index any folder, skipping the root checks.
+#[cfg(test)]
+pub(crate) fn ingest_folder_unchecked(opts: IngestOpts) -> Result<IngestReport> {
+    ingest_with(opts, RootRule::Unchecked)
+}
+
+fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     validate_name(&opts.name)?;
     // Acquire the per-name ingest mutex for the full ingest run. Two
     // concurrent calls for the same corpus serialize here; calls for
@@ -1102,8 +1189,8 @@ pub fn ingest_folder(opts: IngestOpts) -> Result<IngestReport> {
     if !root.is_dir() {
         anyhow::bail!("root '{}' is not a directory", opts.root);
     }
-    let root_canon = std::fs::canonicalize(&root)
-        .with_context(|| format!("canonicalize root '{}'", opts.root))?;
+    let rule = rule_for_request(&opts.name, &root, rule)?;
+    let root_canon = checked_root(&root, rule)?;
 
     let glob_norm: Option<String> = opts
         .glob
@@ -1955,7 +2042,8 @@ pub fn list_corpora() -> Result<Vec<CorpusInfo>> {
 /// any tracked file changed/disappeared, or a new ingestable file appeared.
 /// Pure read + `stat` (no embedding, no DB writes), so it is cheap enough to
 /// poll. A missing root, or a corpus that produced zero fingerprints, is
-/// reported as NOT stale (nothing actionable / can't compare).
+/// reported as NOT stale (nothing actionable / can't compare). A root that
+/// became a link or now resolves elsewhere is an error, not walked.
 pub fn corpus_stale(name: &str) -> Result<bool> {
     validate_name(name)?;
     let conn = get_db()?;
@@ -1976,6 +2064,9 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
         // flag it as stale (a delete is a separate, explicit user action).
         return Ok(false);
     }
+    // A folder that became a link, or moved, is not walked and not offered
+    // for a re-index: the error says where it leads now.
+    let root_canon = stored_root_unchanged(&root)?;
 
     // Last-ingest fingerprints keyed by the same relative path ingest stores.
     let mut fingerprints: HashMap<String, (i64, i64)> = HashMap::new();
@@ -1998,7 +2089,6 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
     let matcher = match glob.as_deref() {
         Some(g) => Some(
             globset::Glob::new(g)
@@ -2118,7 +2208,9 @@ pub fn delete_corpus(name: &str) -> Result<()> {
         }
         tx.execute("DELETE FROM rag_corpora WHERE name = ?1", params![name])?;
         Ok(())
-    })
+    })?;
+    crate::history::empty_wal_after_delete();
+    Ok(())
 }
 
 /* ─────────────────────────── Tests ──────────────────────────────────── */
@@ -2373,7 +2465,7 @@ mod tests {
             "alphaunique alphaunique alphaunique filler text here",
         )
         .unwrap();
-        let r1 = ingest_folder(opts()).expect("first ingest");
+        let r1 = ingest_folder_unchecked(opts()).expect("first ingest");
         assert!(r1.chunks_created >= 1);
         let c1 = list_corpora()
             .unwrap()
@@ -2384,7 +2476,7 @@ mod tests {
 
         // Re-ingest with entirely different content.
         std::fs::write(&file, "betaunique betaunique betaunique filler text here").unwrap();
-        let r2 = ingest_folder(opts()).expect("re-ingest");
+        let r2 = ingest_folder_unchecked(opts()).expect("re-ingest");
 
         // Count reflects ONLY the new generation, not old+new.
         let c2 = list_corpora()
@@ -2465,11 +2557,11 @@ mod tests {
             glob: None,
         };
 
-        let r1 = ingest_folder(opts()).expect("first ingest");
+        let r1 = ingest_folder_unchecked(opts()).expect("first ingest");
         assert!(r1.chunks_created >= 1);
 
         // Second ingest without touching the file — same (mtime, size).
-        let r2 = ingest_folder(opts()).expect("unchanged re-ingest");
+        let r2 = ingest_folder_unchecked(opts()).expect("unchanged re-ingest");
         assert_eq!(
             r2.chunks_created, r1.chunks_created,
             "carry-forward must reproduce the same chunk count"
@@ -2504,15 +2596,15 @@ mod tests {
             root: dir.to_string_lossy().into_owned(),
             glob: None,
         };
-        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 1);
+        assert_eq!(ingest_folder_unchecked(opts()).unwrap().files_indexed, 1);
         assert!(!corpus_stale(&name).unwrap());
-        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 1);
+        assert_eq!(ingest_folder_unchecked(opts()).unwrap().files_indexed, 1);
         assert!(!corpus_stale(&name).unwrap());
 
         // Once it changes it is tried again.
         std::fs::write(&bad, crate::parse_helper::tests::text_pdf("barrenfixed")).unwrap();
         assert!(corpus_stale(&name).unwrap());
-        assert_eq!(ingest_folder(opts()).unwrap().files_indexed, 2);
+        assert_eq!(ingest_folder_unchecked(opts()).unwrap().files_indexed, 2);
         assert!(search(&name, "barrenfixed", 5).unwrap().len() == 1);
 
         let _ = delete_corpus(&name);
@@ -2536,7 +2628,7 @@ mod tests {
             root: dir.to_string_lossy().into_owned(),
             glob: None,
         };
-        ingest_folder(opts()).expect("first ingest");
+        ingest_folder_unchecked(opts()).expect("first ingest");
 
         // Fresh after ingest → not stale.
         assert!(
@@ -2556,7 +2648,7 @@ mod tests {
         assert!(corpus_stale(&name).unwrap(), "modified file must be stale");
 
         // Re-ingest → not stale again.
-        ingest_folder(opts()).expect("re-ingest");
+        ingest_folder_unchecked(opts()).expect("re-ingest");
         assert!(
             !corpus_stale(&name).unwrap(),
             "re-ingested corpus must not be stale"
@@ -2588,7 +2680,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("docs")).unwrap();
         std::fs::write(dir.join("docs/a.md"), "globdoc globdoc globdoc content").unwrap();
         std::fs::write(dir.join("private.txt"), "excludedtoken excluded content").unwrap();
-        ingest_folder(IngestOpts {
+        ingest_folder_unchecked(IngestOpts {
             name: name.clone(),
             root: dir.to_string_lossy().into_owned(),
             glob: Some("**/*.md".into()),
@@ -2641,7 +2733,7 @@ mod tests {
             root: dir.to_string_lossy().into_owned(),
             glob: None,
         };
-        ingest_folder(opts()).expect("first ingest");
+        ingest_folder_unchecked(opts()).expect("first ingest");
         let cid: i64 = get_db()
             .unwrap()
             .query_row(
@@ -2660,7 +2752,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let r = ingest_folder(opts()).expect("second ingest");
+        let r = ingest_folder_unchecked(opts()).expect("second ingest");
         let stored: i64 = get_db()
             .unwrap()
             .query_row(
@@ -2694,7 +2786,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("doc.txt"), "zqindexedword zqindexedword body text").unwrap();
-        ingest_folder(IngestOpts {
+        ingest_folder_unchecked(IngestOpts {
             name: indexed.clone(),
             root: dir.to_string_lossy().into_owned(),
             glob: None,
@@ -2812,7 +2904,7 @@ mod tests {
             root: dir.to_string_lossy().into_owned(),
             glob: None,
         };
-        ingest_folder(opts).expect("ingest");
+        ingest_folder_unchecked(opts).expect("ingest");
 
         // Query the exact error code — the sparse (BM25) leg must surface the
         // chunk even when dense ranking alone would under-rank it.

@@ -251,6 +251,10 @@ pub struct EmailChannel {
     /// shows DMARC or aligned DKIM pass for the From domain. Empty = no mail
     /// is accepted.
     pub auth_serv_id: String,
+    /// Other addresses that deliver into this mailbox (aliases, forwarding
+    /// addresses), comma separated. Mail must name the account's own address
+    /// or one of these in To or Cc.
+    pub also_addressed_as: String,
 }
 
 /// DB/storage maintenance policy (WS4). All fields carry conservative
@@ -1065,8 +1069,15 @@ pub fn load() -> Settings {
     };
 
     let mut migrated = false;
+    // An id two entries share gets no key: either could be the one it was
+    // entered for.
+    let shared = ambiguous_key_accounts(&s);
     if let Some(backends) = s.custom_backends.as_mut() {
         for b in backends.iter_mut() {
+            if shared.contains(&b.id) {
+                b.api_key = None;
+                continue;
+            }
             match b.api_key.as_deref() {
                 // Already redacted/blank on disk → pull the real key from Keychain.
                 Some("") | Some(REDACTED_MARKER) | None => {
@@ -1092,6 +1103,10 @@ pub fn load() -> Settings {
     if let Some(apis) = s.saved_apis.as_mut() {
         for a in apis.iter_mut() {
             let acct = format!("api:{}", a.id);
+            if shared.contains(&acct) {
+                a.api_key = None;
+                continue;
+            }
             match a.api_key.as_deref() {
                 Some("") | Some(REDACTED_MARKER) | None => {
                     a.api_key = resolve(&acct);
@@ -1169,8 +1184,40 @@ fn entry_origin(raw: &str) -> Option<String> {
     crate::redact::endpoint_origin(raw).filter(|o| !o.starts_with("unparsed:"))
 }
 
+/// The first id in `ids` that another entry also uses, compared trimmed and
+/// ignoring ASCII case. Such entries would share one stored key.
+pub fn duplicate_id<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.into_iter()
+        .find(|id| !seen.insert(id.trim().to_ascii_lowercase()))
+}
+
+/// Ids used by more than one entry of `ids` (see [`duplicate_id`]), exactly as
+/// written.
+fn shared_ids<'a>(ids: impl Iterator<Item = &'a str> + Clone) -> Vec<&'a str> {
+    let mut count = std::collections::BTreeMap::<String, usize>::new();
+    for id in ids.clone() {
+        *count.entry(id.trim().to_ascii_lowercase()).or_default() += 1;
+    }
+    ids.filter(|id| count[&id.trim().to_ascii_lowercase()] > 1)
+        .collect()
+}
+
+/// Accounts of per-entry keys that more than one entry would use. No stored
+/// key is given to, kept for, or saved from such an entry.
+fn ambiguous_key_accounts(s: &Settings) -> std::collections::BTreeSet<String> {
+    let backends = s.custom_backends.iter().flatten().map(|b| b.id.as_str());
+    let apis = s.saved_apis.iter().flatten().map(|a| a.id.as_str());
+    shared_ids(backends)
+        .into_iter()
+        .map(str::to_string)
+        .chain(shared_ids(apis).into_iter().map(|id| format!("api:{id}")))
+        .collect()
+}
+
 /// Accounts of the per-entry keys (custom backends, saved APIs) mapped to the
-/// origin each key is bound to.
+/// origin each key is bound to. An account more than one entry uses is bound
+/// to nothing.
 fn entry_key_origins(s: &Settings) -> std::collections::BTreeMap<String, Option<String>> {
     let mut m = std::collections::BTreeMap::new();
     for b in s.custom_backends.iter().flatten() {
@@ -1178,6 +1225,9 @@ fn entry_key_origins(s: &Settings) -> std::collections::BTreeMap<String, Option<
     }
     for a in s.saved_apis.iter().flatten() {
         m.insert(format!("api:{}", a.id), entry_origin(&a.base_url));
+    }
+    for acct in ambiguous_key_accounts(s) {
+        m.insert(acct, None);
     }
     m
 }
@@ -1576,6 +1626,7 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
     }
     let prev_entries = previous.as_ref().map(entry_key_origins).unwrap_or_default();
     let new_entries = entry_key_origins(s);
+    let shared = ambiguous_key_accounts(s);
     // Whether a stored key for `acct` may stay with the entry as it is now:
     // the entry must have existed on disk with the same origin.
     let same_origin = |acct: &str| match (prev_entries.get(acct), new_entries.get(acct)) {
@@ -1587,6 +1638,17 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
                  key: &mut Option<String>,
                  dropped: &mut std::collections::BTreeSet<String>| {
         match key.take() {
+            // Two entries with this id would share the key: none is kept.
+            Some(_) if shared.contains(acct) => {
+                keychain_delete(acct);
+                dropped.insert(acct.to_string());
+                crate::diagnostics::warn_with(
+                    "settings",
+                    "stored API key removed: more than one entry uses this id",
+                    serde_json::json!({ "account": acct }),
+                );
+                *key = Some(String::new());
+            }
             // A fresh plaintext key → store it. If Keychain refuses, KEEP the
             // plaintext on disk so the key isn't lost — user can re-save once
             // Keychain access is restored. Infra audit M11.
@@ -2123,6 +2185,93 @@ mod tests {
             assert_eq!(moved.custom_backends.unwrap()[0].api_key, None);
             assert!(load().custom_backends.unwrap()[0].api_key.is_none());
         });
+    }
+
+    #[test]
+    fn a_shared_id_never_carries_a_key() {
+        with_tempdir(|_dir| {
+            let s = Settings {
+                custom_backends: Some(vec![backend(
+                    "dup1",
+                    "https://api.good.example/v1",
+                    Some("sk-dup-key"),
+                )]),
+                ..Default::default()
+            };
+            save(&s).expect("save");
+            // A second entry with the same id ahead of the original: the key is
+            // dropped, not kept for either.
+            let mut twin = s.clone();
+            twin.custom_backends = Some(vec![
+                backend("dup1", "https://other.example", Some(REDACTED_MARKER)),
+                backend("dup1", "https://api.good.example/v1", Some(REDACTED_MARKER)),
+            ]);
+            save_reflecting(&mut twin).expect("save twin");
+            assert_eq!(keychain_get("dup1"), None);
+            assert!(twin
+                .custom_backends
+                .unwrap()
+                .iter()
+                .all(|b| b.api_key.is_none()));
+            // A fresh key typed into a shared id is not stored either.
+            let fresh = Settings {
+                custom_backends: Some(vec![
+                    backend("dup2", "https://other.example", Some("sk-new")),
+                    backend("DUP2 ", "https://api.good.example", None),
+                ]),
+                ..Default::default()
+            };
+            save(&fresh).expect("save fresh");
+            assert_eq!(keychain_get("dup2"), None);
+        });
+    }
+
+    #[test]
+    fn a_key_stored_for_a_shared_id_is_not_loaded() {
+        with_tempdir(|dir| {
+            assert!(keychain_set("dup3", "sk-shared"));
+            assert!(keychain_set("api:dup4", "sk-shared-api"));
+            let api = |url: &str| SavedApi {
+                id: "dup4".into(),
+                name: "x".into(),
+                base_url: url.into(),
+                auth_header: default_auth_header(),
+                auth_template: default_auth_template(),
+                description: None,
+                api_key: Some(String::new()),
+            };
+            let on_disk = Settings {
+                custom_backends: Some(vec![
+                    backend("dup3", "https://other.example", Some("")),
+                    backend("dup3", "https://api.good.example", Some("")),
+                    backend("solo3", "https://api.good.example", Some("")),
+                ]),
+                saved_apis: Some(vec![api("https://other.example"), api("https://a.example")]),
+                ..Default::default()
+            };
+            std::fs::write(
+                dir.join("settings.json"),
+                serde_json::to_string(&on_disk).unwrap(),
+            )
+            .unwrap();
+            assert!(keychain_set("solo3", "sk-solo"));
+            let loaded = load();
+            let b = loaded.custom_backends.unwrap();
+            assert!(b[0].api_key.is_none() && b[1].api_key.is_none());
+            assert_eq!(b[2].api_key.as_deref(), Some("sk-solo"));
+            assert!(loaded
+                .saved_apis
+                .unwrap()
+                .iter()
+                .all(|a| a.api_key.is_none()));
+        });
+    }
+
+    #[test]
+    fn duplicate_ids_are_found_trimmed_and_ignoring_case() {
+        assert_eq!(duplicate_id(["a", "b", "c"]), None);
+        assert_eq!(duplicate_id(["groq", "x", " Groq"]), Some(" Groq"));
+        assert_eq!(shared_ids(["a", "b", "A"].into_iter()), vec!["a", "A"]);
     }
 
     #[test]

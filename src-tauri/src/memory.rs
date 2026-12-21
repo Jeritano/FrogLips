@@ -545,10 +545,13 @@ pub fn delete_memory(id: i64) -> Result<()> {
         tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         Ok(())
     })?;
-    let mut cache = EMB_CACHE.write();
-    if let Some(map) = cache.as_mut() {
-        map.remove(&id);
+    {
+        let mut cache = EMB_CACHE.write();
+        if let Some(map) = cache.as_mut() {
+            map.remove(&id);
+        }
     }
+    crate::history::empty_wal_after_delete();
     Ok(())
 }
 

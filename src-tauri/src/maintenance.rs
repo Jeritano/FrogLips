@@ -11,7 +11,8 @@
 //!   2. archive — move messages older than `archive_age_days` (for
 //!      conversations with NO recent activity) to `db.archive.sqlite`. The
 //!      move + delete is ONE atomic IMMEDIATE transaction via `with_write`.
-//!   3. reclaim — `wal_checkpoint(TRUNCATE)`, `ANALYZE`, FTS `optimize`.
+//!   3. reclaim — `ANALYZE`, FTS `optimize`, then the WAL is emptied
+//!      (`wal_checkpoint(TRUNCATE)`, brief and retried while readers hold it).
 //!      Full `VACUUM` is NEVER run here — only via the explicit opt-in command.
 //!   4. report — bytes before/after + rows archived/trimmed per phase.
 //!
@@ -531,17 +532,16 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
 
 fn run_reclaim_phase() -> PhaseResult {
     let result: Result<()> = (|| {
+        // ANALYZE refreshes the planner stats after the trims/archive churned
+        // row counts. FTS 'optimize' merges the index b-trees. Then the WAL is
+        // copied back into the main DB and emptied, taking the text the trims
+        // and archive moves deleted with it; that waits only briefly for
+        // readers and retries in the background, so app writes never stall.
         let conn = get_db()?;
-        // Checkpoint the WAL back into the main DB (TRUNCATE resets the WAL file
-        // to zero bytes). ANALYZE refreshes the planner stats after the trims/
-        // archive churned row counts. FTS 'optimize' merges the index b-trees.
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .context("wal_checkpoint")?;
         // ANALYZE writes the sqlite_stat tables, so it is a writer and MUST
         // hold the single-writer gate (WS3) — otherwise it opens its own
         // autocommit txn that can collide with a concurrent IMMEDIATE writer
-        // and block up to busy_timeout (5s) / fail SQLITE_BUSY. wal_checkpoint
-        // above is a checkpoint, not a txn-writer, so it stays outside.
+        // and block up to busy_timeout (5s) / fail SQLITE_BUSY.
         let _ = history::with_write_lock(|| {
             conn.execute_batch("ANALYZE;").context("analyze")?;
             Ok(())
@@ -551,6 +551,8 @@ fn run_reclaim_phase() -> PhaseResult {
             tx.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES ('optimize');")?;
             Ok(())
         });
+        drop(conn);
+        history::empty_wal_after_delete();
         Ok(())
     })();
     match result {
@@ -585,6 +587,9 @@ pub struct RefreshReport {
     pub checked: usize,
     /// Chunks re-created across all refreshed corpora.
     pub chunks: usize,
+    /// Corpora left alone because their folder is no longer the one recorded
+    /// or is outside the workspace now.
+    pub skipped: usize,
 }
 
 /// Re-ingest every corpus whose source folder has drifted since its last
@@ -619,6 +624,21 @@ pub fn refresh_stale_corpora() -> RefreshReport {
         if !c.filter_known {
             continue;
         }
+        // A folder that is gone has nothing to refresh; one that is now a link,
+        // or outside the workspace, is never read without the user.
+        let root = std::path::Path::new(&c.root_path);
+        if std::fs::symlink_metadata(root).is_err() {
+            continue;
+        }
+        if let Err(e) = crate::rag::checked_root(root, crate::rag::RootRule::Stored) {
+            report.skipped += 1;
+            crate::diagnostics::warn_with(
+                "maintenance",
+                "stale-refresh: corpus folder failed its checks — corpus skipped",
+                serde_json::json!({ "corpus": c.name, "error": e.to_string() }),
+            );
+            continue;
+        }
         let stale = match crate::rag::corpus_stale(&c.name) {
             Ok(s) => s,
             Err(e) => {
@@ -633,7 +653,7 @@ pub fn refresh_stale_corpora() -> RefreshReport {
         if !stale {
             continue;
         }
-        match crate::rag::ingest_folder(crate::rag::IngestOpts {
+        match crate::rag::refresh_corpus(crate::rag::IngestOpts {
             name: c.name.clone(),
             root: c.root_path.clone(),
             glob: c.glob.clone(),
@@ -1436,13 +1456,140 @@ mod tests {
     /// W2-RAG (2026-06-15): the stale-corpus sweep re-ingests a corpus whose
     /// source folder drifted, and leaves a fresh one untouched. Uses a unique
     /// corpus name + temp dir so it coexists with the shared dev DB.
+    /// A workspace folder for the duration of a test; cleared on drop.
+    struct TestWorkspace {
+        _lock: parking_lot::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+    }
+
+    impl TestWorkspace {
+        fn new() -> Self {
+            let lock = crate::agent::workspace::WS_TEST_LOCK.lock();
+            let dir = tempfile::tempdir().unwrap();
+            let canon = std::fs::canonicalize(dir.path()).unwrap();
+            crate::agent::workspace::set_root_for_tests(Some(canon.to_string_lossy().into_owned()))
+                .unwrap();
+            Self { _lock: lock, dir }
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            std::fs::canonicalize(self.dir.path()).unwrap()
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            crate::agent::workspace::reset_for_tests();
+        }
+    }
+
+    #[test]
+    fn refresh_skips_a_corpus_whose_folder_became_a_link_or_left_the_workspace() {
+        let _guard = maint_test_lock();
+        let ws = TestWorkspace::new();
+        let tag = format!("{}_link", std::process::id());
+        let name = format!("__test_refresh_{tag}");
+        let dir = ws.path().join("docs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.txt"), "linkcheck original body text").unwrap();
+        crate::rag::ingest_folder(crate::rag::IngestOpts {
+            name: name.clone(),
+            root: dir.to_string_lossy().into_owned(),
+            glob: None,
+        })
+        .expect("seed ingest");
+        let recorded = |n: &str| {
+            crate::rag::list_corpora()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.name == n)
+                .unwrap()
+                .root_path
+        };
+        let root_before = recorded(&name);
+
+        // The folder is replaced by a link to another folder of the same
+        // workspace, so only the link rule can keep it from being read.
+        let elsewhere = ws.path().join("other");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("note.txt"),
+            "linkedsecretword should never be indexed",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let linked_hits = || {
+            crate::rag::search(&name, "linkedsecretword", 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.snippet.contains("linkedsecretword"))
+        };
+
+        let report = refresh_stale_corpora();
+        assert!(report.skipped >= 1, "{report:?}");
+        assert_eq!(
+            recorded(&name),
+            root_before,
+            "recorded folder must not move"
+        );
+        assert!(!linked_hits(), "linked folder must not be indexed");
+        let opts = |root: &str| crate::rag::IngestOpts {
+            name: name.clone(),
+            root: root.to_string(),
+            glob: None,
+        };
+        assert!(crate::rag::refresh_corpus(opts(&root_before)).is_err());
+        // The staleness badge does not invite a re-index of the link, and the
+        // re-index button (which sends the recorded folder back) refuses it,
+        // however the recorded path is spelled.
+        assert!(crate::rag::corpus_stale(&name).is_err());
+        for spelling in [root_before.clone(), format!("{root_before}/")] {
+            let e = crate::rag::ingest_folder(opts(&spelling)).unwrap_err();
+            assert!(e.to_string().contains("link"), "{e}");
+        }
+        assert_eq!(recorded(&name), root_before);
+        assert!(!linked_hits());
+
+        // Adding the folder the link leads to, by its own path, is the user's
+        // choice and indexes it.
+        let target = std::fs::canonicalize(&elsewhere).unwrap();
+        crate::rag::ingest_folder(opts(&target.to_string_lossy())).expect("chosen folder");
+        assert_eq!(recorded(&name), target.to_string_lossy());
+        assert!(linked_hits());
+
+        // A real folder, but the workspace is now somewhere else.
+        std::fs::write(
+            target.join("doc.txt"),
+            "linkcheck a longer changed body text",
+        )
+        .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(
+            std::fs::canonicalize(other.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ))
+        .unwrap();
+        let report = refresh_stale_corpora();
+        assert!(report.skipped >= 1, "{report:?}");
+        let hits = crate::rag::search(&name, "longer", 5).unwrap();
+        assert!(
+            !hits.iter().any(|h| h.snippet.contains("longer")),
+            "{hits:?}"
+        );
+
+        let _ = crate::rag::delete_corpus(&name);
+    }
+
     #[test]
     fn refresh_stale_corpora_reingests_drifted_corpus() {
         let _guard = maint_test_lock();
+        let ws = TestWorkspace::new();
         let tag = format!("{}_refr", std::process::id());
         let name = format!("__test_refresh_{tag}");
-        let dir = std::env::temp_dir().join(format!("maint_refresh_{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = ws.path().join(format!("maint_refresh_{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("doc.txt");
         std::fs::write(&file, "refreshcheck refreshcheck original body text").unwrap();
@@ -1481,6 +1628,5 @@ mod tests {
 
         // Cleanup.
         let _ = crate::rag::delete_corpus(&name);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

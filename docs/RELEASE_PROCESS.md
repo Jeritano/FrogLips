@@ -352,15 +352,24 @@ integrity for in-place updates.
 
 The updater key and the Apple credentials must **not** be stored as repository
 secrets: anyone who can push a workflow file could read them, which defeats the
-point of signing. `.github/workflows/release.yml` is manual-only and runs its
-jobs in the `release` environment. If CI signing is ever wanted, put the
-secrets in that environment only, with a required reviewer and a deployment
-rule limited to `v*` tags. Naming the environment in the workflow protects
-nothing by itself: GitHub creates a missing environment on first use with no
-reviewers or branch rules, and repository-level secrets stay visible to it, so
-the protected environment has to be created in the repository settings first.
-The workflow pins every action to a full commit SHA
-and uses no build cache in the job that holds signing material.
+point of signing. Releases are cut locally, so CI needs none of them.
+
+`.github/workflows/release.yml` is manual-only. Its `build` job compiles an
+unsigned app with no environment and no secrets, so no build script,
+dependency or bundler step ever sees signing material. The `sign` job runs only
+for `v*` tags, in the `release` environment, and gives each secret only to the
+step that uses it: the certificate to the keychain import, the Apple ID
+credentials to signing and notarization, and the updater key to the updater
+signature. `publish` (also in `release`) uses the updater key only to sign
+`SHA256SUMS`.
+
+If CI signing is ever wanted, put the secrets in the `release` environment
+only, with a required reviewer and a deployment rule limited to `v*` tags.
+Naming the environment in the workflow protects nothing by itself: GitHub
+creates a missing environment on first use with no reviewers or branch rules,
+and repository-level secrets stay visible to it, so the protected environment
+has to be created in the repository settings first. The workflow pins every
+action to a full commit SHA and uses no build cache.
 
 ## Troubleshooting builds
 

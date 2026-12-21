@@ -20,6 +20,8 @@ interface FieldDef {
   placeholder?: string;
   numeric?: boolean;
   hint?: string;
+  /** Not needed to enable the channel; listed under "Optional". */
+  optional?: boolean;
 }
 interface ChannelSpec {
   id: string;
@@ -120,7 +122,14 @@ const CHANNELS: ChannelSpec[] = [
         key: "auth_serv_id",
         label: "Trusted mail server",
         placeholder: "mx.google.com",
-        hint: "The server name your provider writes first in the Authentication-Results header of mail you receive (Gmail: mx.google.com). The From line of an email can be forged, so mail is accepted only when this server confirms the sender's domain (DMARC or aligned DKIM pass); anyone who can send as that domain passes. Microsoft 365 and Outlook.com write no server name there and are not supported yet. Required: without it all incoming mail is ignored.",
+        hint: "The server name your provider writes first in the Authentication-Results header of mail you receive (Gmail: mx.google.com). The From line of an email can be forged, so mail is accepted only when this server confirms the sender's domain (DMARC or aligned DKIM pass); anyone who can send as that domain passes. A message also has to name this mailbox in To or Cc (a Bcc copy is ignored), reach it within 30 minutes of being written, and is run only once, so a copy of someone else's mail or of an old message sent again is ignored. The sender's provider must sign the From, To (or Cc) and Date lines; Outlook.com and Microsoft 365 usually leave To unsigned, so mail sent from them is ignored, and as the receiving mailbox they write no server name there, so they are not supported yet. Required: without it all incoming mail is ignored.",
+      },
+      {
+        key: "also_addressed_as",
+        label: "Also addressed as",
+        placeholder: "alias@example.com",
+        optional: true,
+        hint: "Other addresses that deliver into this mailbox, such as aliases or forwarding addresses, comma separated. Mail must name the email address above or one of these in To or Cc. Gmail dot and googlemail.com spellings and +tags of the address above are recognised without listing them.",
       },
     ],
     creds: "Use your provider's IMAP/SMTP hosts. For Gmail, create an App Password (2FA required).",
@@ -296,6 +305,25 @@ export function MessagingView() {
     [search],
   );
 
+  const requiredFields = chanFields.filter((f) => !f.optional);
+  const optionalFields = chanFields.filter((f) => f.optional);
+  const renderField = (f: FieldDef) => (
+    <div className="msg-field" key={f.key}>
+      <div className="msg-field-meta">
+        <div className="msg-field-name">{f.label}</div>
+        {f.hint && <div className="msg-field-desc">{f.hint}</div>}
+      </div>
+      <input
+        type="text"
+        className="msg-field-input"
+        placeholder={f.placeholder}
+        value={fieldDraft[f.key] ?? ""}
+        onChange={(e) => setFieldDraft((d) => ({ ...d, [f.key]: e.target.value }))}
+        data-testid={`messaging-field-${f.key}`}
+      />
+    </div>
+  );
+
   const allowedCount = (cfg.allowed_user_ids ?? []).length;
   const needsAuthServer =
     chan.id === "email" && !String(cfg.auth_serv_id ?? "").trim();
@@ -404,23 +432,7 @@ export function MessagingView() {
                 />
               </div>
 
-              {(chan.fields ?? []).map((f) => (
-                <div className="msg-field" key={f.key}>
-                  <div className="msg-field-meta">
-                    <div className="msg-field-name">{f.label}</div>
-                    {f.hint && <div className="msg-field-desc">{f.hint}</div>}
-                  </div>
-                  <input
-                    type="text"
-                    className="msg-field-input"
-                    placeholder={f.placeholder}
-                    value={fieldDraft[f.key] ?? ""}
-                    onChange={(e) =>
-                      setFieldDraft((d) => ({ ...d, [f.key]: e.target.value }))
-                    }
-                  />
-                </div>
-              ))}
+              {requiredFields.map(renderField)}
 
               <div className="msg-section">Allowed senders (required)</div>
               <div className="msg-field">
@@ -441,6 +453,13 @@ export function MessagingView() {
                   data-testid="messaging-allowed-input"
                 />
               </div>
+
+              {optionalFields.length > 0 && (
+                <>
+                  <div className="msg-section">Optional</div>
+                  {optionalFields.map(renderField)}
+                </>
+              )}
 
               {chan.groups && (
                 <>

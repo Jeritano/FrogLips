@@ -7,8 +7,16 @@
 //! are fetched first. The body is downloaded only for a message with exactly
 //! one From address that is allowlisted, whose domain the trusted receiving
 //! server authenticated (DMARC or aligned DKIM pass), and that is under the
-//! size cap. The body is parsed on a separate large-stack thread under a time
-//! budget, so malformed mail cannot crash or stall the app. Mail that is not
+//! size cap. Because a signed message stays valid when it is delivered again,
+//! it must also name this mailbox in To or Cc, have been written at most 30
+//! minutes before the server received it, and not be a copy of a message
+//! already run (Message-IDs and signatures are remembered beside the cursor);
+//! every DKIM signature whose domain may align with the From domain must sign
+//! the From, To or Cc and Date lines and the whole body. A header block that
+//! can be read more than one way, or that hides a signature the server
+//! checked, is refused. The body is parsed on
+//! a separate large-stack thread under a time budget, so malformed mail
+//! cannot crash or stall the app. Mail that is not
 //! accepted is left unread. Send: SMTP through the proxy-aware dialer, marked
 //! as an automatic reply. `ctx.token` / `token` is the account PASSWORD; the
 //! username + host/port config come from `ctx.fields` / `fields`.
@@ -59,6 +67,13 @@ const PARSE_STACK_BYTES: usize = 256 * 1024 * 1024;
 const PARSE_BUDGET: Duration = Duration::from_secs(30);
 /// Parse threads allowed to run at once (a timed-out parse keeps its thread).
 const MAX_PARSES_IN_FLIGHT: usize = 2;
+/// Longest a message may have been written before it reached the mailbox.
+const MAX_AGE_SECS: i64 = 30 * 60;
+/// How far a message's Date may be ahead of its arrival (clock skew).
+const MAX_SKEW_SECS: i64 = 10 * 60;
+/// How long, and how many, handled messages are remembered.
+const HANDLED_KEEP_SECS: i64 = 2 * 24 * 3600;
+const HANDLED_MAX: usize = 4096;
 
 const SETUP_HINT: &str = "set “Trusted mail server” in the Email channel to the server name your provider writes first in the Authentication-Results header (Gmail: mx.google.com; Microsoft 365 and Outlook.com write no server name there and are not supported yet)";
 
@@ -238,6 +253,9 @@ pub(crate) struct Accepted {
     pub from_name: String,
     pub subject: String,
     pub message_id: Option<String>,
+    /// Hashed Message-ID and DKIM signatures; a message carrying any key
+    /// already handled is a copy sent again.
+    pub replay_keys: Vec<String>,
 }
 
 /// Verdict on a message from its size and headers alone.
@@ -257,6 +275,21 @@ struct HeaderInfo {
     subject: String,
     message_id: Option<String>,
     automated: bool,
+    /// Addresses in To and in Cc, lowercase.
+    to: Vec<String>,
+    cc: Vec<String>,
+    /// The Date line as a Unix time.
+    date: Option<i64>,
+}
+
+fn addresses(a: Option<&mail_parser::Address>) -> Vec<String> {
+    a.map(|a| {
+        a.iter()
+            .filter_map(|x| x.address())
+            .map(|x| x.trim().to_lowercase())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn read_header_info(header: &[u8]) -> Option<HeaderInfo> {
@@ -273,28 +306,219 @@ fn read_header_info(header: &[u8]) -> Option<HeaderInfo> {
     let automated = is_automated(&m, &addr.to_lowercase());
     Some(HeaderInfo {
         subject: m.subject().unwrap_or("").trim().chars().take(200).collect(),
-        message_id: m.message_id().map(str::to_string),
+        message_id: m
+            .message_id()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         addr,
         name,
         automated,
+        to: addresses(m.to()),
+        cc: addresses(m.cc()),
+        date: m.date().filter(|d| d.is_valid()).map(|d| d.to_timestamp()),
     })
+}
+
+/// Most extra addresses read from “Also addressed as”.
+const MAX_ALSO_ADDRESSED: usize = 20;
+
+/// The addresses mail for this mailbox may name in To or Cc: the account's
+/// own address first, then the ones listed under “Also addressed as”.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnAddresses(Vec<String>);
+
+impl OwnAddresses {
+    pub(crate) fn new(own: &str, also: &str) -> Self {
+        let mut list = vec![own.trim().to_lowercase()];
+        for a in also.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let a = a.trim().to_lowercase();
+            let plain = a
+                .split_once('@')
+                .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty() && !d.contains('@'));
+            if plain && !list.contains(&a) && list.len() <= MAX_ALSO_ADDRESSED {
+                list.push(a);
+            }
+        }
+        Self(list)
+    }
+
+    /// The account's own address (lowercase).
+    fn primary(&self) -> &str {
+        &self.0[0]
+    }
+
+    /// `addr` reaches this mailbox.
+    fn named_by(&self, addr: &str) -> bool {
+        self.0.iter().any(|own| addressed_to(addr, own))
+    }
+}
+
+/// `addr` is `own`, the same mailbox with a `+tag`, or for Gmail the same
+/// address with other dots or the googlemail.com domain.
+fn addressed_to(addr: &str, own_lc: &str) -> bool {
+    if addr == own_lc {
+        return true;
+    }
+    let (Some((local, domain)), Some((own_local, own_domain))) =
+        (addr.rsplit_once('@'), own_lc.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let base = |l: &str| l.split_once('+').map_or(l, |(b, _)| b).to_string();
+    let gmail = |d: &str| d == "gmail.com" || d == "googlemail.com";
+    if gmail(own_domain) {
+        return gmail(domain)
+            && !own_local.contains('+')
+            && base(local).replace('.', "") == own_local.replace('.', "");
+    }
+    domain == own_domain && !own_local.contains('+') && base(local) == own_local
+}
+
+/// Refuse a message that passed sender authentication but may be a copy of
+/// other mail sent again: a DKIM signature stays valid when a message is
+/// redelivered byte for byte, so the message must name this mailbox, be
+/// fresh when it arrives, and every signature that may vouch for its sender
+/// must sign the lines these checks read and the whole body. Returns those
+/// signatures.
+fn replay_check(
+    fields: &[mail_auth::RawHeader],
+    info: &HeaderInfo,
+    arrived: Option<i64>,
+    own: &OwnAddresses,
+    trusted: &[String],
+    from_domain: &str,
+) -> Result<Vec<mail_auth::DkimSignature>, String> {
+    for name in ["To", "Cc", "Date", "Message-ID"] {
+        if mail_auth::count_named(fields, name) > 1 {
+            return Err(format!("it has more than one {name} line"));
+        }
+    }
+    if info.message_id.is_none() {
+        return Err("it has no Message-ID line".into());
+    }
+    let Some(date) = info.date else {
+        return Err("it has no readable Date line".into());
+    };
+    let in_to = info.to.iter().any(|a| own.named_by(a));
+    let in_cc = info.cc.iter().any(|a| own.named_by(a));
+    if !in_to && !in_cc {
+        return Err(format!(
+            "it is not addressed to {} in its To or Cc line (copies of mail sent to others are refused; list other addresses of this mailbox under “Also addressed as”)",
+            own.primary()
+        ));
+    }
+    let Some(arrived) = arrived else {
+        return Err("the mail server did not say when it arrived".into());
+    };
+    if arrived - date > MAX_AGE_SECS || date - arrived > MAX_SKEW_SECS {
+        return Err(format!(
+            "its Date is not within {} minutes of when it reached the mailbox (old mail sent again is refused)",
+            MAX_AGE_SECS / 60
+        ));
+    }
+    let vouching = mail_auth::vouching_signatures(fields, trusted, from_domain)?;
+    if vouching.iter().any(|s| s.partial_body) {
+        return Err(
+            "its DKIM signature covers only the start of the body (an l= tag), so text could have been added after it".into(),
+        );
+    }
+    // The signature must fix who the message is for and when it was written;
+    // a copy is caught by its Message-ID or its signature (see replay_keys).
+    let recipient = if in_to { "to" } else { "cc" };
+    let needed = ["from", recipient, "date"];
+    let uncovered = vouching
+        .iter()
+        .any(|s| !needed.iter().all(|n| s.signed.iter().any(|f| f == n)));
+    if uncovered {
+        return Err(format!(
+            "its DKIM signature does not sign its From, {} and Date lines, so a copy could be readdressed to this mailbox. Mail from providers that leave these lines unsigned (Outlook.com and Microsoft 365 usually leave To unsigned) cannot be accepted",
+            if in_to { "To" } else { "Cc" }
+        ));
+    }
+    Ok(vouching)
+}
+
+/// Short hash of one replay key.
+fn handled_key(kind: &str, value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(b"\n");
+    h.update(value);
+    h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The keys a copy of this message would share with it: its Message-ID and
+/// each signature that may vouch for its sender, as a verifier decodes it.
+fn replay_keys(message_id: &str, vouching: &[mail_auth::DkimSignature]) -> Vec<String> {
+    let mut keys = vec![handled_key("id", message_id.to_lowercase().as_bytes())];
+    for s in vouching.iter().filter(|s| !s.signature.is_empty()) {
+        keys.push(handled_key("sig", &s.signature));
+    }
+    keys
+}
+
+/// Messages already run, by replay key with the time each was recorded. Kept
+/// beside the cursor, so a restart still refuses a copy of one.
+#[derive(Default)]
+struct Handled {
+    entries: Vec<(i64, String)>,
+}
+
+impl Handled {
+    fn load(now: i64) -> Self {
+        let mut h = Self::parse(&super::load_state("email", "handled").unwrap_or_default());
+        h.prune(now);
+        h
+    }
+
+    fn parse(text: &str) -> Self {
+        let entries = text
+            .lines()
+            .filter_map(|l| {
+                let (t, k) = l.trim().split_once(' ')?;
+                Some((t.parse().ok()?, k.to_string()))
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn seen(&self, keys: &[String]) -> bool {
+        self.entries.iter().any(|(_, k)| keys.contains(k))
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.entries.retain(|(t, _)| now - *t < HANDLED_KEEP_SECS);
+        let over = self.entries.len().saturating_sub(HANDLED_MAX);
+        self.entries.drain(..over);
+    }
+
+    fn record(&mut self, keys: &[String], now: i64) {
+        self.entries.extend(keys.iter().map(|k| (now, k.clone())));
+        self.prune(now);
+        let text: String = self
+            .entries
+            .iter()
+            .map(|(t, k)| format!("{t} {k}\n"))
+            .collect();
+        super::save_state("email", "handled", &text);
+    }
 }
 
 /// Decide from size + headers whether a message may be downloaded and run.
 pub(crate) fn screen_message(
     header: &[u8],
     size: Option<u32>,
-    own_lc: &str,
+    arrived: Option<i64>,
+    own: &OwnAddresses,
     trusted: &[String],
     allowed: impl Fn(&str) -> bool,
 ) -> Screen {
     if header.len() >= MAX_HEADER_BYTES {
-        return Screen::Block(None);
-    }
-    let fields = mail_auth::split_header_block(header);
-    // More than one From makes "who sent this" ambiguous between this check
-    // and the receiving server's.
-    if mail_auth::count_named(&fields, "From") != 1 {
         return Screen::Block(None);
     }
     let info = std::panic::catch_unwind(|| read_header_info(header))
@@ -303,11 +527,27 @@ pub(crate) fn screen_message(
     let Some(info) = info else {
         return Screen::Block(None);
     };
+    // Every check below must read the same fields as the parser and the
+    // receiving server; a block that can be read another way is refused.
+    let Some(fields) = mail_auth::split_header_block(header) else {
+        let from = info.addr.to_lowercase();
+        return Screen::Block(allowed(&from).then(|| {
+            format!(
+                "A message from {} was ignored: its header lines can be read in more than one way.",
+                info.addr
+            )
+        }));
+    };
+    // More than one From makes "who sent this" ambiguous between this check
+    // and the receiving server's.
+    if mail_auth::count_named(&fields, "From") != 1 {
+        return Screen::Block(None);
+    }
     let from_lc = info.addr.to_lowercase();
     let Some((_, domain)) = from_lc.rsplit_once('@') else {
         return Screen::Block(None);
     };
-    if from_lc == own_lc || info.automated {
+    if from_lc == own.primary() || info.automated {
         return Screen::Drop;
     }
     if !allowed(&from_lc) {
@@ -320,23 +560,34 @@ pub(crate) fn screen_message(
         )));
     }
     match mail_auth::evaluate(&fields, trusted, domain) {
-        AuthVerdict::Pass => Screen::Accept(Accepted {
-            from: info.addr.clone(),
-            from_name: info.name.clone().unwrap_or_else(|| info.addr.clone()),
-            from_lc: from_lc.clone(),
-            subject: info.subject,
-            message_id: info.message_id,
-        }),
-        AuthVerdict::NotConfigured => Screen::Block(Some(format!(
-            "Mail from {addr} was ignored: {SETUP_HINT}."
-        ))),
-        AuthVerdict::NoTrustedResult => Screen::Block(Some(format!(
+        AuthVerdict::Pass => {}
+        AuthVerdict::NotConfigured => {
+            return Screen::Block(Some(format!(
+                "Mail from {addr} was ignored: {SETUP_HINT}."
+            )))
+        }
+        AuthVerdict::NoTrustedResult => return Screen::Block(Some(format!(
             "Mail from {addr} was ignored: it carries no Authentication-Results header from your trusted mail server. Check the “Trusted mail server” setting (Microsoft 365 and Outlook.com write no server name there and are not supported yet)."
         ))),
-        AuthVerdict::Fail => Screen::Block(Some(format!(
+        AuthVerdict::Fail => return Screen::Block(Some(format!(
             "Mail from {addr} was ignored: your mail server could not confirm it came from {domain} (no DMARC or aligned DKIM pass)."
         ))),
     }
+    let vouching = match replay_check(&fields, &info, arrived, own, trusted, domain) {
+        Ok(v) => v,
+        Err(why) => {
+            return Screen::Block(Some(format!("A message from {addr} was ignored: {why}.")))
+        }
+    };
+    let message_id = info.message_id.clone().unwrap_or_default();
+    Screen::Accept(Accepted {
+        from: info.addr.clone(),
+        from_name: info.name.clone().unwrap_or_else(|| info.addr.clone()),
+        from_lc: from_lc.clone(),
+        subject: info.subject,
+        replay_keys: replay_keys(&message_id, &vouching),
+        message_id: info.message_id,
+    })
 }
 
 fn count_ci(hay: &[u8], needle: &[u8]) -> usize {
@@ -531,7 +782,7 @@ struct Account {
     host: String,
     port: u16,
     username: String,
-    own_lc: String,
+    own: OwnAddresses,
     trusted: Vec<String>,
     key: String,
 }
@@ -580,20 +831,31 @@ pub async fn run(mut ctx: GwCtx) {
         return idle(format!("Incoming mail is ignored: {SETUP_HINT}.")).await;
     }
 
+    if !username.contains('@') {
+        return idle(
+            "Incoming mail is ignored: set “Email address” to the mailbox's full address. Replies are sent from it, and mail not addressed to it is refused.".into(),
+        )
+        .await;
+    }
+
     set_username("email", Some(username.clone()));
     let acct = Account {
         key: account_key(&host, port, &username),
         host,
         port,
-        own_lc: username.to_lowercase(),
+        own: OwnAddresses::new(
+            &username,
+            &field_str(&ctx.fields, "also_addressed_as").unwrap_or_default(),
+        ),
         username,
         trusted,
     };
     let mut backoff = super::Backoff::new();
     let mut notice: Option<String> = None;
+    let mut handled = Handled::load(super::now_unix());
 
     loop {
-        match poll_once(&ctx, &acct).await {
+        match poll_once(&ctx, &acct, &mut handled).await {
             Ok(out) => {
                 notice = carry_notice(notice, out);
                 set_error("email", notice.clone());
@@ -611,7 +873,11 @@ pub async fn run(mut ctx: GwCtx) {
 }
 
 /// One IMAP poll cycle.
-async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
+async fn poll_once(
+    ctx: &GwCtx,
+    acct: &Account,
+    handled: &mut Handled,
+) -> Result<PollOutcome, String> {
     let mut session = imap_login(&acct.host, acct.port, &acct.username, &ctx.token).await?;
     let mailbox = tokio::time::timeout(Duration::from_secs(20), session.select("INBOX"))
         .await
@@ -674,7 +940,7 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         let head = match fetch_uid(
             &mut session,
             uid,
-            &format!("(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"),
+            &format!("(UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"),
         )
         .await
         {
@@ -700,7 +966,14 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
             Part::Found(n) => Some(n),
             _ => None,
         };
-        let screen = screen_message(&header, size, &acct.own_lc, &acct.trusted, |a| {
+        // When the server received it (INTERNALDATE), which the sender cannot set.
+        let arrived = match pick_part(&head, uid, uid_of, |f| {
+            f.internal_date().map(|d| d.timestamp())
+        }) {
+            Part::Found(t) => Some(t),
+            _ => None,
+        };
+        let screen = screen_message(&header, size, arrived, &acct.own, &acct.trusted, |a| {
             ctx.allowed.contains(a)
         });
         let msg = match screen {
@@ -718,6 +991,15 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
             }
             Screen::Accept(m) => m,
         };
+        if handled.seen(&msg.replay_keys) {
+            advance(uid);
+            bump_blocked("email");
+            out.notice = Some(format!(
+                "A message from {} was ignored: it is a copy of a message that was already run.",
+                msg.from
+            ));
+            continue;
+        }
         // Rate limit (also re-checks the allowlist).
         if !accept(ctx, &msg.from_lc) {
             out.notice = Some(format!(
@@ -727,7 +1009,9 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
             advance(uid);
             continue;
         }
-        let body = match fetch_uid(&mut session, uid, "BODY.PEEK[]").await {
+        // One byte past the cap, so an understated size is still refused.
+        let query = format!("BODY.PEEK[]<0.{}>", MAX_MESSAGE_BYTES + 1);
+        let body = match fetch_uid(&mut session, uid, &query).await {
             Ok(b) => b,
             Err(e) => failed_read!(uid, &msg.from, e),
         };
@@ -775,6 +1059,7 @@ async fn poll_once(ctx: &GwCtx, acct: &Account) -> Result<PollOutcome, String> {
         };
         advance(uid);
         clear_retry();
+        handled.record(&msg.replay_keys, super::now_unix());
         mark_seen(&mut session, uid).await;
         remember_reply(&msg.from_lc, msg.message_id.clone(), &msg.subject);
         let subject = if msg.subject.is_empty() {
@@ -989,13 +1274,35 @@ mod tests {
     use super::*;
 
     const TRUSTED: &str = "mx.example.net";
+    /// The Date line of the test messages, as a Unix time.
+    const SENT: i64 = 1_797_847_200;
+    const DATE: &str = "Mon, 21 Dec 2026 10:00:00 +0000";
 
     fn hdr(extra: &str) -> Vec<u8> {
         format!(
             "Authentication-Results: mx.example.net; dmarc=pass header.from=example.org\r\n\
-             {extra}From: Owner <owner@example.org>\r\nSubject: hello\r\nMessage-ID: <abc@example.org>\r\n\r\n"
+             {extra}From: Owner <owner@example.org>\r\nTo: Bot <bot@example.net>\r\n\
+             Date: {DATE}\r\nSubject: hello\r\nMessage-ID: <abc@example.org>\r\n\r\n"
         )
         .into_bytes()
+    }
+
+    /// Screen a message that arrived when it was sent.
+    fn screen(
+        header: &[u8],
+        size: Option<u32>,
+        own_lc: &str,
+        trusted: &[String],
+        allowed: impl Fn(&str) -> bool,
+    ) -> Screen {
+        let own = OwnAddresses::new(own_lc, "");
+        screen_message(header, size, Some(SENT), &own, trusted, allowed)
+    }
+
+    /// Screen a message for bot@example.net arriving at `arrived`.
+    fn screen_at(h: &[u8], arrived: Option<i64>) -> Screen {
+        let own = OwnAddresses::new("bot@example.net", "");
+        screen_message(h, Some(10), arrived, &own, &trusted(), allow_owner)
     }
 
     fn allow_owner(a: &str) -> bool {
@@ -1004,7 +1311,7 @@ mod tests {
 
     #[test]
     fn authenticated_allowed_sender_is_accepted() {
-        let s = screen_message(
+        let s = screen(
             &hdr(""),
             Some(1000),
             "bot@example.net",
@@ -1026,7 +1333,7 @@ mod tests {
         let forged =
             b"Authentication-Results: mx.example.net; dmarc=fail header.from=example.org\r\n\
             From: owner@example.org\r\n\r\n";
-        let s = screen_message(
+        let s = screen(
             forged,
             Some(1000),
             "bot@example.net",
@@ -1035,7 +1342,7 @@ mod tests {
         );
         assert!(matches!(s, Screen::Block(Some(_))), "{s:?}");
         // No trusted server configured: fail closed with a setup hint.
-        let s2 = screen_message(&hdr(""), Some(1000), "bot@example.net", &[], allow_owner);
+        let s2 = screen(&hdr(""), Some(1000), "bot@example.net", &[], allow_owner);
         assert!(
             matches!(&s2, Screen::Block(Some(n)) if n.contains("Trusted mail server")),
             "{s2:?}"
@@ -1044,7 +1351,7 @@ mod tests {
 
     #[test]
     fn two_from_headers_are_refused() {
-        let s = screen_message(
+        let s = screen(
             &hdr("From: second@other.example\r\n"),
             Some(1000),
             "bot@example.net",
@@ -1056,7 +1363,7 @@ mod tests {
             b"Authentication-Results: mx.example.net; dmarc=pass header.from=example.org\r\n\
             From: owner@example.org, other@example.org\r\n\r\n";
         assert_eq!(
-            screen_message(
+            screen(
                 multi,
                 Some(1000),
                 "bot@example.net",
@@ -1071,7 +1378,7 @@ mod tests {
     fn strangers_large_and_automated_mail_are_not_downloaded() {
         let stranger = |_: &str| false;
         assert_eq!(
-            screen_message(
+            screen(
                 &hdr(""),
                 Some(1000),
                 "bot@example.net",
@@ -1080,7 +1387,7 @@ mod tests {
             ),
             Screen::Block(None)
         );
-        let big = screen_message(
+        let big = screen(
             &hdr(""),
             Some(MAX_MESSAGE_BYTES + 1),
             "bot@example.net",
@@ -1088,7 +1395,7 @@ mod tests {
             allow_owner,
         );
         assert!(matches!(big, Screen::Block(Some(_))));
-        let no_size = screen_message(
+        let no_size = screen(
             &hdr(""),
             None,
             "bot@example.net",
@@ -1096,7 +1403,7 @@ mod tests {
             allow_owner,
         );
         assert!(matches!(no_size, Screen::Block(Some(_))));
-        let auto = screen_message(
+        let auto = screen(
             &hdr("Auto-Submitted: auto-replied\r\n"),
             Some(10),
             "bot@example.net",
@@ -1104,7 +1411,7 @@ mod tests {
             allow_owner,
         );
         assert_eq!(auto, Screen::Drop);
-        let own = screen_message(
+        let own = screen(
             &hdr(""),
             Some(10),
             "owner@example.org",
@@ -1114,12 +1421,334 @@ mod tests {
         assert_eq!(own, Screen::Drop);
     }
 
+    fn trusted() -> Vec<String> {
+        vec![TRUSTED.into()]
+    }
+
+    /// A header from the owner with the given To/Cc block, DKIM line and Date.
+    /// The trusted server reports the signature as passing when there is one.
+    fn mail(rcpt: &str, dkim: &str, date: &str) -> Vec<u8> {
+        let results = if dkim.is_empty() {
+            "dmarc=pass header.from=example.org"
+        } else {
+            "dkim=pass header.d=example.org; dmarc=pass header.from=example.org"
+        };
+        mail_with(results, "owner@example.org", rcpt, dkim, date)
+    }
+
+    /// As [`mail`], with the trusted server's results and the From address given.
+    fn mail_with(results: &str, from: &str, rcpt: &str, dkim: &str, date: &str) -> Vec<u8> {
+        format!(
+            "Authentication-Results: mx.example.net; {results}\r\n\
+             {dkim}From: Owner <{from}>\r\n{rcpt}Date: {date}\r\n\
+             Subject: hello\r\nMessage-ID: <m1@example.org>\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn note(s: &Screen) -> String {
+        match s {
+            Screen::Block(Some(n)) => n.clone(),
+            other => panic!("expected a refusal with a note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copies_of_other_mail_and_old_mail_are_refused() {
+        let at = screen_at;
+        // A signed reply the owner sent to someone else, delivered here.
+        let to_other = mail("To: someone@evil.example\r\n", "", DATE);
+        assert!(note(&at(&to_other, Some(SENT))).contains("not addressed to bot@example.net"));
+        // The right mailbox, but written long before it arrived, or far ahead.
+        let ok = mail("To: bot@example.net\r\n", "", DATE);
+        assert!(note(&at(&ok, Some(SENT + 31 * 60))).contains("minutes"));
+        assert!(note(&at(&ok, Some(SENT - 11 * 60))).contains("minutes"));
+        // No arrival time from the server: refused.
+        assert!(note(&at(&ok, None)).contains("arrived"));
+        // A second Date or To line, or none at all, is refused.
+        let two_dates = mail(
+            "To: bot@example.net\r\nDate: Mon, 21 Dec 2026 11:00:00 +0000\r\n",
+            "",
+            DATE,
+        );
+        assert!(note(&at(&two_dates, Some(SENT))).contains("more than one Date"));
+        let two_to = mail("To: bot@example.net\r\nTo: x@example.net\r\n", "", DATE);
+        assert!(note(&at(&two_to, Some(SENT))).contains("more than one To"));
+        let no_date = mail("To: bot@example.net\r\n", "", "not a date");
+        assert!(note(&at(&no_date, Some(SENT))).contains("Date"));
+        let no_id = String::from_utf8(ok.clone())
+            .unwrap()
+            .replace("Message-ID: <m1@example.org>\r\n", "");
+        assert!(note(&at(no_id.as_bytes(), Some(SENT))).contains("Message-ID"));
+        // An aligned signature that leaves To unsigned lets a copy name this
+        // mailbox, so it is refused, and the note names the providers.
+        let loose = mail(
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=From:Date:Subject:Message-ID:Content-Type:MIME-Version; b=QUJD\r\n",
+            DATE,
+        );
+        let n = note(&at(&loose, Some(SENT)));
+        assert!(
+            n.contains("does not sign") && n.contains("Outlook.com"),
+            "{n}"
+        );
+        // Cc-only delivery needs a signed Cc line.
+        let cc_unsigned = mail(
+            "To: a@example.org\r\nCc: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date:message-id; b=QUJD\r\n",
+            DATE,
+        );
+        assert!(note(&at(&cc_unsigned, Some(SENT))).contains("Cc"));
+        // A signature over only the start of the body lets text be added.
+        let partial = mail(
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; l=10; h=from:to:date; b=QUJD\r\n",
+            DATE,
+        );
+        assert!(note(&at(&partial, Some(SENT))).contains("l= tag"));
+        // A signature from a sibling subdomain of the From domain vouches
+        // under relaxed alignment, so it must sign To as well; an extra
+        // signature that does sign To does not stand in for it.
+        let own = OwnAddresses::new("bot@example.net", "");
+        let sib = |h: &[u8]| {
+            screen_message(h, Some(10), Some(SENT), &own, &trusted(), |a| {
+                a == "owner@a.example.org"
+            })
+        };
+        let sibling_results =
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org";
+        let sibling = |dkim: &str| {
+            mail_with(
+                sibling_results,
+                "owner@a.example.org",
+                "To: bot@example.net\r\n",
+                dkim,
+                DATE,
+            )
+        };
+        let loose_sib =
+            "DKIM-Signature: v=1; d=b.example.org; s=s; h=from:date:message-id:subject; b=QUJD\r\n";
+        assert!(note(&sib(&sibling(loose_sib))).contains("does not sign"));
+        let decoy = format!(
+            "DKIM-Signature: v=1; d=a.example.org; s=s; h=from:to:date; b=RUZH\r\n{loose_sib}"
+        );
+        assert!(note(&sib(&sibling(&decoy))).contains("does not sign"));
+    }
+
+    #[test]
+    fn signatures_the_server_checked_must_be_visible() {
+        let own = OwnAddresses::new("bot@example.net", "");
+        let sib = |h: &[u8]| {
+            screen_message(h, Some(10), Some(SENT), &own, &trusted(), |a| {
+                a == "owner@a.example.org"
+            })
+        };
+        // The server verified a signature this header shows no trace of.
+        let hidden = mail_with(
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org",
+            "owner@a.example.org",
+            "To: bot@example.net\r\n",
+            "",
+            DATE,
+        );
+        assert!(note(&sib(&hidden)).contains("not among its DKIM-Signature lines"));
+        // A sibling-domain signature over From, To and Date is accepted, and
+        // a copy of it is recognised by that signature.
+        let good = mail_with(
+            "dkim=pass header.d=b.example.org; dmarc=pass header.from=a.example.org",
+            "owner@a.example.org",
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=b.example.org; s=s; h=from:to:date; b=QUJD\r\n",
+            DATE,
+        );
+        match sib(&good) {
+            Screen::Accept(a) => assert_eq!(a.replay_keys.len(), 2),
+            other => panic!("expected accept, got {other:?}"),
+        }
+        // A signature identified only by its i= domain is matched to its d=,
+        // and a sending service's own signature (not aligned) need not sign To.
+        let esp = mail_with(
+            "dkim=pass header.i=@mail.example.org; dkim=pass header.d=esp.example; dmarc=pass header.from=example.org",
+            "owner@example.org",
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date; b=QUJD\r\n\
+             DKIM-Signature: v=1; d=esp.example; s=s; h=from:subject; b=RUZH\r\n",
+            DATE,
+        );
+        match screen_at(&esp, Some(SENT)) {
+            Screen::Accept(a) => assert_eq!(a.replay_keys.len(), 2),
+            other => panic!("expected accept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_cut_short_by_a_mixed_line_ending_is_refused() {
+        // A field after a bare-LF blank line inside the header the server sent.
+        let ok = String::from_utf8(mail(
+            "To: bot@example.net\r\n",
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date; b=QUJD\r\n",
+            DATE,
+        ))
+        .unwrap();
+        assert!(matches!(
+            screen_at(ok.as_bytes(), Some(SENT)),
+            Screen::Accept(_)
+        ));
+        let cut = ok.replacen(
+            "\r\n\r\n",
+            "\r\n\nDKIM-Signature: v=1; d=example.org; s=t; h=from:date; b=RUZH\r\n\r\n",
+            1,
+        );
+        assert!(note(&screen_at(cut.as_bytes(), Some(SENT))).contains("more than one way"));
+    }
+
+    #[test]
+    fn padding_the_header_cannot_hide_the_signature_or_recipient() {
+        // The owner's signature leaves To unsigned; pushing it and the To
+        // line past the field cap must not let the message through.
+        let dkim =
+            "DKIM-Signature: v=1; d=example.org; s=s; h=from:date:message-id:subject; b=QUJD\r\n";
+        let padded = format!(
+            "Authentication-Results: mx.example.net; dkim=pass header.d=example.org; dmarc=pass header.from=example.org\r\n\
+             From: Owner <owner@example.org>\r\nDate: {DATE}\r\nMessage-ID: <m1@example.org>\r\n\
+             {}{dkim}To: bot@example.net\r\n\r\n",
+            "X:\r\n".repeat(2000)
+        );
+        assert!(padded.len() < MAX_HEADER_BYTES);
+        let n = note(&screen_at(padded.as_bytes(), Some(SENT)));
+        assert!(n.contains("more than one way"), "{n}");
+        // A stranger's unreadable header is refused without a note.
+        let own = OwnAddresses::new("bot@example.net", "");
+        assert_eq!(
+            screen_message(
+                padded.as_bytes(),
+                Some(10),
+                Some(SENT),
+                &own,
+                &trusted(),
+                |_| false
+            ),
+            Screen::Block(None)
+        );
+        // Some padding under the cap changes nothing: the usual checks run.
+        let light = padded.replacen(&"X:\r\n".repeat(2000), &"X:\r\n".repeat(50), 1);
+        assert!(note(&screen_at(light.as_bytes(), Some(SENT))).contains("does not sign"));
+        let signed = light.replace("h=from:date:message-id:subject", "h=from:to:date");
+        assert!(matches!(
+            screen_at(signed.as_bytes(), Some(SENT)),
+            Screen::Accept(_)
+        ));
+    }
+
+    #[test]
+    fn fresh_mail_to_this_mailbox_is_accepted() {
+        let own = "bot@example.net";
+        let at = |h: &[u8], arrived: i64| screen_at(h, Some(arrived));
+        let signed = "DKIM-Signature: v=1; d=example.org; s=s;\r\n h=from:to:cc:date:message-id:subject; b=QUJD\r\n  REVG\r\n";
+        // Message-ID need not be signed: a copy still shares the signature.
+        let no_id = "DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date:subject; b=QUJD\r\n";
+        for (rcpt, dkim, arrived) in [
+            ("To: Bot <bot@example.net>\r\n", "", SENT + 5 * 60),
+            ("To: bot+frog@example.net\r\n", signed, SENT),
+            (
+                "To: a@example.org\r\nCc: BOT@example.net\r\n",
+                signed,
+                SENT + 60,
+            ),
+            ("To: bot@example.net\r\n", signed, SENT - 5 * 60),
+            ("To: bot@example.net\r\n", no_id, SENT),
+        ] {
+            match at(&mail(rcpt, dkim, DATE), arrived) {
+                Screen::Accept(a) => {
+                    let want = if dkim.is_empty() { 1 } else { 2 };
+                    assert_eq!(a.replay_keys.len(), want, "{rcpt}");
+                }
+                other => panic!("{rcpt}: expected accept, got {other:?}"),
+            }
+        }
+        // Another mailbox that only shares the start of the address is not this one.
+        assert!(!addressed_to("bot2@example.net", own));
+        assert!(!addressed_to("bot+x@other.example", own));
+    }
+
+    #[test]
+    fn other_addresses_of_this_mailbox_are_recognised() {
+        let own = OwnAddresses::new("bot@example.net", "Frog@Example.org, not-an-address; x@");
+        assert_eq!(own.0, vec!["bot@example.net", "frog@example.org"]);
+        let at = |h: &[u8]| screen_message(h, Some(10), Some(SENT), &own, &trusted(), allow_owner);
+        assert!(matches!(
+            at(&mail("To: frog@example.org\r\n", "", DATE)),
+            Screen::Accept(_)
+        ));
+        assert!(
+            note(&at(&mail("To: toad@example.org\r\n", "", DATE))).contains("Also addressed as")
+        );
+        // Gmail ignores dots and treats googlemail.com as gmail.com.
+        let g = "bot.frog@gmail.com";
+        for a in ["botfrog@gmail.com", "b.o.t.f.r.o.g+x@googlemail.com", g] {
+            assert!(addressed_to(a, g), "{a}");
+        }
+        for a in [
+            "botfrogs@gmail.com",
+            "botfrog@example.com",
+            "bot.frog@gmail.co",
+        ] {
+            assert!(!addressed_to(a, g), "{a}");
+        }
+        // Elsewhere dots matter.
+        assert!(!addressed_to("b.ot@example.net", "bot@example.net"));
+    }
+
+    #[test]
+    fn a_copy_of_a_handled_message_is_recognised_after_a_restart() {
+        let keys_of = |h: &[u8]| match screen_at(h, Some(SENT)) {
+            Screen::Accept(m) => m.replay_keys,
+            other => panic!("{other:?}"),
+        };
+        let a = mail("To: bot@example.net\r\n", "", DATE);
+        let keys = keys_of(&a);
+        let now = super::super::now_unix();
+        let mut h = Handled::default();
+        assert!(!h.seen(&keys));
+        h.record(&keys, now);
+        assert!(h.seen(&keys));
+        // Stored beside the cursor and read back.
+        assert!(Handled::load(now).seen(&keys));
+        // A copy with a new Message-ID and its signature spelled differently
+        // (stray characters, other unused bits) is still the same message.
+        let dkim =
+            |b: &str| format!("DKIM-Signature: v=1; d=example.org; s=s; h=from:to:date; b={b}\r\n");
+        let signed = mail("To: bot@example.net\r\n", &dkim("QUJDRA=="), DATE);
+        let mut h2 = Handled::default();
+        h2.record(&keys_of(&signed), now);
+        let copy = String::from_utf8(mail("To: bot@example.net\r\n", &dkim("QU.JD RB=="), DATE))
+            .unwrap()
+            .replace("<m1@example.org>", "<other@example.org>");
+        assert!(h2.seen(&keys_of(copy.as_bytes())));
+        let unrelated = String::from_utf8(mail("To: bot@example.net\r\n", &dkim("QUJDRQ=="), DATE))
+            .unwrap()
+            .replace("<m1@example.org>", "<other@example.org>");
+        assert!(!h2.seen(&keys_of(unrelated.as_bytes())));
+        // Old entries are forgotten, and the store stays bounded.
+        let mut old = Handled::parse(&format!("{} {}\n", now - HANDLED_KEEP_SECS - 1, keys[0]));
+        old.prune(now);
+        assert!(!old.seen(&keys));
+        let mut many = Handled::default();
+        for i in 0..HANDLED_MAX + 5 {
+            many.entries.push((now, format!("k{i}")));
+        }
+        many.prune(now);
+        assert_eq!(many.entries.len(), HANDLED_MAX);
+        assert!(!many.seen(&["k0".to_string()]));
+        super::super::save_state("email", "handled", "");
+    }
+
     #[test]
     fn oversized_header_block_is_refused() {
         let mut h = hdr("");
         h.extend(std::iter::repeat_n(b'x', MAX_HEADER_BYTES));
         assert_eq!(
-            screen_message(
+            screen(
                 &h,
                 Some(10),
                 "bot@example.net",

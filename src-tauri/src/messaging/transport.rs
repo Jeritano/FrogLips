@@ -130,6 +130,16 @@ pub async fn dial(host: &str, port: u16, reach: Reach) -> Result<TcpStream, Stri
     Ok(tcp)
 }
 
+/// WebSocket limits: no frame or message larger than [`MAX_JSON_BYTES`] is
+/// buffered.
+fn ws_limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(MAX_JSON_BYTES),
+        max_frame_size: Some(MAX_JSON_BYTES),
+        ..Default::default()
+    }
+}
+
 /// Connect a WebSocket (`wss://`, or `ws://` to loopback only) through
 /// [`dial`] with the shared TLS configuration. `reach` is [`Reach::Public`]
 /// for URLs a platform handed out, [`Reach::Lan`] for a server the user set up.
@@ -152,7 +162,12 @@ pub async fn ws_connect(url: &str, reach: Reach) -> Result<WsStream, String> {
     let connector = tokio_tungstenite::Connector::Rustls(tls_config());
     let (ws, _resp) = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio_tungstenite::client_async_tls_with_config(url, tcp, None, Some(connector)),
+        tokio_tungstenite::client_async_tls_with_config(
+            url,
+            tcp,
+            Some(ws_limits()),
+            Some(connector),
+        ),
     )
     .await
     .map_err(|_| "websocket handshake timed out".to_string())?
@@ -248,6 +263,32 @@ mod tests {
             .unwrap_err();
         assert!(e.starts_with("big:"), "{e}");
         assert!(!e.contains("AAEsecretTokenValue"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn websocket_messages_are_read_within_a_cap() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (c, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(c).await.unwrap();
+            ws.send(Message::Text("small".into())).await.unwrap();
+            let _ = ws
+                .send(Message::Binary(vec![0u8; MAX_JSON_BYTES + 1]))
+                .await;
+        });
+        let mut ws = ws_connect(&format!("ws://127.0.0.1:{port}/"), Reach::Lan)
+            .await
+            .unwrap();
+        let first = ws.next().await.unwrap().unwrap();
+        assert_eq!(first, Message::Text("small".into()));
+        let big = ws.next().await;
+        assert!(
+            matches!(big, Some(Err(_))),
+            "an oversized message must fail, not be buffered"
+        );
     }
 
     #[tokio::test]

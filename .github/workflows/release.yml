@@ -1,12 +1,15 @@
 name: Release builds
 
-# Builds + publishes the macOS (Apple Silicon) binary on tag push.
+# Builds + publishes the macOS (Apple Silicon) binary for a v* tag.
 # Froglips is a native macOS app — `native-mistralrs` (mistralrs + candle +
 # Metal) is the only backend, so there is a single build target.
 #
-# The build job signs the bundle (via TAURI_SIGNING_PRIVATE_KEY), uploads the
-# artifacts, then `publish` assembles the updater `latest.json` manifest and
-# attaches everything to the GitHub release.
+# `build` compiles an UNSIGNED app with no secrets at all: it runs every build
+# script, dependency and bundler step, so it never sees signing material.
+# `sign` (release environment, v* tags only) then signs, notarizes and staples
+# the app and the DMG and writes the updater signature; each secret is given
+# only to the one step that uses it. `publish` assembles the updater
+# `latest.json` manifest and attaches everything to the GitHub release.
 #
 # The local dev path (`scripts/release.sh`) produces the same artifact shape
 # (DMG + .app.tar.gz + .sig), so either path can ship a release.
@@ -15,11 +18,10 @@ on:
   # Releases are cut LOCALLY via `scripts/release.sh` (build + Developer-ID sign
   # + Apple notarize + `gh release` upload) — that is the supported path, and
   # signing keys belong on the maintainer's machine, not in repository secrets.
-  # This workflow is manual-only. Its jobs run in the `release` environment;
-  # signing material for them belongs only in that environment's secrets,
-  # protected by a required reviewer and limited to v* tags, never in
-  # repository secrets. Without a signing key the build yields no signed
-  # archive and publish stops with "missing signed mac-arm64 artifact".
+  # This workflow is manual-only. Signing material for it belongs only in the
+  # `release` environment's secrets, protected by a required reviewer and
+  # limited to v* tags, never in repository secrets. Without a signing key the
+  # sign job fails and nothing is published.
   workflow_dispatch: {}
 
 # Two simultaneous tag pushes (e.g. an accidental re-push, or a fast retag)
@@ -40,7 +42,7 @@ jobs:
     # compromised step in this job cannot push to the repo.
     permissions:
       contents: read
-    environment: release
+    # No environment and no secrets: this job runs third-party build code.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -51,8 +53,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      # No build or npm cache in this job: it holds signing material, and a
-      # cache written by another run must not feed the signed build.
+      # No build or npm cache: a cache written by another run must not feed a
+      # release build.
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -62,82 +64,159 @@ jobs:
       - name: npm ci
         run: npm ci
 
-      - name: Build Tauri app
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Developer ID signing + notarization. The Tauri bundler imports the
-          # base64 .p12 into a temporary keychain itself when APPLE_CERTIFICATE
-          # is set, signs with hardened runtime, submits to the notary service,
-          # and staples — same env contract as scripts/release.sh.
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      # Only the .app, unsigned and without updater artifacts (those need the
+      # updater key, which this job never has). The DMG is made after signing.
+      - name: Build unsigned app
         run: |
-          npm run tauri build -- --features native-mistralrs --target aarch64-apple-darwin -- --locked
+          npm run tauri build -- --features native-mistralrs --target aarch64-apple-darwin \
+            --bundles app --no-sign \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
 
-      # The bundler has a deterministic defect (observed on every notarized
-      # build so far, 2026-06-09/10): it notarizes + staples the .app, then a
-      # later bundling step re-signs it AD-HOC — stripping Developer ID +
-      # hardened runtime and unbinding the ticket. Detect, repair (re-sign →
-      # re-notarize → re-staple → rebuild DMG + updater tarball), and hard-gate
-      # on Gatekeeper acceptance. Mirrors the self-heal in scripts/release.sh.
-      - name: Verify + self-heal notarization
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # A tarball keeps the bundle's permissions and links through the upload.
+      - name: Pack unsigned app
         shell: bash
         run: |
           set -euo pipefail
           BASE="src-tauri/target/aarch64-apple-darwin/release/bundle"
           [ -d "$BASE" ] || BASE="src-tauri/target/release/bundle"
-          APP="$BASE/macos/Froglips.app"
+          mkdir -p unsigned
+          tar -czf unsigned/Froglips-unsigned.tgz -C "$BASE/macos" Froglips.app
+          ls -la unsigned
+
+      - name: Upload unsigned app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: froglips-unsigned
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    permissions:
+      contents: read
+    environment: release
+    env:
+      WORK: ${{ github.workspace }}/signing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # Only for the pinned Tauri CLI's `signer sign`; no install scripts run.
+      - name: npm ci (no scripts)
+        run: npm ci --ignore-scripts
+
+      - name: Download unsigned app
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: froglips-unsigned
+          path: unsigned
+
+      - name: Unpack and check version
+        shell: bash
+        run: |
+          set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
-          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF##*/v}" != "$VERSION" ]]; then
+          if [ "${GITHUB_REF##*/v}" != "$VERSION" ]; then
             echo "::error::tag ${GITHUB_REF##*/} does not match package.json version $VERSION"
             exit 1
           fi
+          mkdir -p "$WORK/out"
+          tar -xzf unsigned/Froglips-unsigned.tgz -C "$WORK"
+          test -d "$WORK/Froglips.app"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-          sig_ok=1
-          codesign -dvv "$APP" 2>&1 | grep -q "Authority=Developer ID Application" || sig_ok=0
-          xcrun stapler validate "$APP" >/dev/null 2>&1 || sig_ok=0
-          if [ "$sig_ok" -ne 1 ]; then
-            echo "Bundler clobbered the Developer ID signature — repairing"
-            codesign --force --options runtime --timestamp \
-              --entitlements src-tauri/Entitlements.plist \
-              --sign "$APPLE_SIGNING_IDENTITY" "$APP"
-            ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
-            xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
-              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" --wait
-            xcrun stapler staple "$APP"
+      # The certificate goes into a throwaway keychain, removed at the end.
+      - name: Import signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/froglips-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          CERT="$RUNNER_TEMP/froglips-signing.p12"
+          trap 'rm -f "$CERT"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -f pkcs12 \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
-            DMG="$BASE/dmg/Froglips_${VERSION}_aarch64.dmg"
-            rm -f "$DMG"
-            hdiutil create -volname "Froglips" -srcfolder "$APP" -ov -format UDZO "$DMG"
-            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
-            xcrun notarytool submit "$DMG" \
-              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" --wait
-            xcrun stapler staple "$DMG"
+      # Same signature, notarization and DMG as scripts/release.sh.
+      - name: Sign and notarize app and DMG
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$WORK/Froglips.app"
+          codesign --force --options runtime --timestamp \
+            --entitlements src-tauri/Entitlements.plist \
+            --keychain "$SIGNING_KEYCHAIN" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$APP"
 
-            TARBALL="$BASE/macos/Froglips.app.tar.gz"
-            rm -f "$TARBALL" "$TARBALL.sig"
-            tar -czf "$TARBALL" -C "$BASE/macos" Froglips.app
-            # Signer CLI: env var carries key CONTENT; do not mix with
-            # --private-key-path (see scripts/release.sh). --app-version binds
-            # the version into the signed trusted comment.
-            npx --no-install tauri signer sign --app-version "$VERSION" "$TARBALL"
-          fi
+          STAGE="$RUNNER_TEMP/dmg-stage"
+          mkdir -p "$STAGE"
+          ditto "$APP" "$STAGE/Froglips.app"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="$WORK/out/Froglips_${VERSION}_aarch64.dmg"
+          hdiutil create -volname "Froglips" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          codesign --force --timestamp --keychain "$SIGNING_KEYCHAIN" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+
+      # Signer CLI: the env var carries key CONTENT; do not mix with
+      # --private-key-path (see scripts/release.sh). --app-version binds the
+      # version into the signed trusted comment.
+      - name: Updater archive and signature
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL="$WORK/out/Froglips.app.tar.gz"
+          tar -czf "$TARBALL" -C "$WORK" Froglips.app
+          npx --no-install tauri signer sign --app-version "$VERSION" "$TARBALL"
+
+      - name: Verify signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$WORK/Froglips.app"
+          codesign -dvv "$APP" 2>&1 | grep -q "Authority=Developer ID Application"
+          xcrun stapler validate "$APP"
+          xcrun stapler validate "$WORK/out/Froglips_${VERSION}_aarch64.dmg"
           # The updater refuses a signature that does not name this version.
-          SIG="$BASE/macos/Froglips.app.tar.gz.sig"
+          SIG="$WORK/out/Froglips.app.tar.gz.sig"
           if ! base64 --decode < "$SIG" | grep '^trusted comment:' | tr '\t' '\n' | grep -qx "version:${VERSION}"; then
             echo "::error::updater signature is not bound to version ${VERSION}"
             exit 1
@@ -146,34 +225,27 @@ jobs:
             echo "::error::Gatekeeper does not accept the build as Notarized Developer ID"
             exit 1
           }
+          ls -la "$WORK/out"
           echo "Notarization verified"
 
-      - name: Collect bundle artifacts
+      - name: Remove signing keychain
+        if: always()
         shell: bash
         run: |
-          set -e
-          DEST="dist-artifacts"
-          mkdir -p "$DEST"
-          BASE="src-tauri/target/aarch64-apple-darwin/release/bundle"
-          [ -d "$BASE" ] || BASE="src-tauri/target/release/bundle"
-          echo "Scanning $BASE"
-          find "$BASE" -maxdepth 4 -type f \( \
-            -name '*.dmg' -o \
-            -name '*.app.tar.gz' -o \
-            -name '*.app.tar.gz.sig' \
-          \) -print -exec cp {} "$DEST/" \;
-          ls -la "$DEST"
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
 
-      - name: Upload build artifacts
+      - name: Upload signed artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: froglips-aarch64-apple-darwin
-          path: dist-artifacts/
+          path: signing/out/
           if-no-files-found: error
           retention-days: 14
 
   publish:
-    needs: build
+    needs: sign
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
@@ -184,9 +256,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download all artifacts
+      # The signed set only; the unsigned build artifact is never published.
+      - name: Download signed artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: froglips-aarch64-apple-darwin
           path: all-artifacts
 
       - name: Flatten artifacts
@@ -249,7 +323,7 @@ jobs:
           MAC_ARM_SIG=$(find_one '*.app.tar.gz.sig')
 
           # Fail loudly instead of publishing a manifest with an empty
-          # `platforms` map. A missing signature here means the build job ran
+          # `platforms` map. A missing signature here means the sign job ran
           # without the release environment's signing key — shipping the
           # resulting latest.json would silently break the in-app updater for
           # everyone on the previous version.

@@ -543,7 +543,9 @@ pub fn delete_workflow(id: i64) -> Result<()> {
         )?;
         tx.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
         Ok(())
-    })
+    })?;
+    crate::history::empty_wal_after_delete();
+    Ok(())
 }
 
 /// Number of historical runs kept per workflow. Anything older is pruned on
@@ -570,7 +572,7 @@ pub fn record_run(workflow_id: i64, status: &str, results_json: &str) -> Result<
     // WS3: single-writer gate. Insert + retention-prune in ONE serialized txn
     // so the table can't be left in a half-pruned state if the second statement
     // fails (matches delete_workflow's transactional cleanup).
-    crate::history::with_write(|tx| {
+    let (id, trimmed) = crate::history::with_write(|tx| {
         tx.execute(
             "INSERT INTO workflow_runs (workflow_id, started_at, status, results_json)
              VALUES (?1, ?2, ?3, ?4)",
@@ -578,7 +580,7 @@ pub fn record_run(workflow_id: i64, status: &str, results_json: &str) -> Result<
         )?;
         let id = tx.last_insert_rowid();
         // Trim the oldest rows beyond the retention window for this workflow.
-        tx.execute(
+        let trimmed = tx.execute(
             "DELETE FROM workflow_runs
              WHERE workflow_id = ?1
                AND id NOT IN (
@@ -589,8 +591,12 @@ pub fn record_run(workflow_id: i64, status: &str, results_json: &str) -> Result<
                )",
             params![workflow_id, RUNS_RETAIN],
         )?;
-        Ok(id)
-    })
+        Ok((id, trimmed))
+    })?;
+    if trimmed > 0 {
+        crate::history::empty_wal_after_delete();
+    }
+    Ok(id)
 }
 
 /// Maximum number of recent runs returned per workflow.

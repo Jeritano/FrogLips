@@ -119,21 +119,9 @@ pub async fn agent_run_latest_checkpoint(
 /// they never fail the close the caller asked for.
 #[tauri::command]
 pub async fn agent_run_close(run_id: String, conv_id: i64) -> Result<usize, String> {
-    blocking(move || {
-        let flipped = history::close_run(&run_id, conv_id)?;
-        // Bounded cleanup of long-dead finished sets. Best-effort: a failure
-        // (db locked, etc.) must not fail the close the caller relies on to
-        // stop re-offering this run.
-        if let Err(e) = history::cleanup_finished_runs() {
-            crate::diagnostics::warn_with(
-                "history",
-                "cleanup_finished_runs failed after close (non-fatal)",
-                serde_json::json!({ "error": e.to_string() }),
-            );
-        }
-        Ok(flipped)
-    })
-    .await
+    // The cleanup of long-dead finished sets is best-effort: its failure never
+    // fails the close the caller relies on to stop re-offering this run.
+    blocking(move || history::close_run_and_clean_up(&run_id, conv_id)).await
 }
 
 #[tauri::command]

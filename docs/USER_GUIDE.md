@@ -202,6 +202,9 @@ stale corpus is also refreshed on the app's daily maintenance pass, always with
 its recorded filter; this button is the on-demand path. Corpora indexed before
 filters were recorded show **filter not recorded**: they are never refreshed
 automatically, and the ↻ button asks which filter to use before re-ingesting.
+If the recorded folder has since been replaced by a link, or now resolves to
+another place, neither the button nor the maintenance pass reads it; the error
+names where it leads, and you can add that folder by its own path to index it.
 
 **Click-to-open hits:** the **Test search (debug)** box runs the real retriever
 against a corpus and lists the top hits with their relevance score and a
