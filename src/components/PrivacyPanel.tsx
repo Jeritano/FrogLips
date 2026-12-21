@@ -309,8 +309,9 @@ export function PrivacyPanel({
           <p className="privacy-muted">
             Private context is added to messages sent to a cloud model, or to
             a model on another machine in your network, only if you switch it
-            on here. Models on this Mac always get it. In agent mode the memory
-            and knowledge-search tools follow the same switches.
+            on here. Models known to run on this Mac always get it; an Ollama
+            model Froglips cannot place counts as a cloud model. In agent mode
+            the memory and knowledge-search tools follow the same switches.
           </p>
           {SHARE_ROWS.map((r) => (
             <label key={r.kind} className="privacy-share-row">
