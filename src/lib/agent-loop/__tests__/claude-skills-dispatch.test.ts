@@ -6,6 +6,7 @@
 //   - load_claude_skill returns not_found for an unknown name
 //   - load_claude_skill returns disabled when the row's enabled flag is false
 //   - load_claude_skill handles null / unparseable allowed_tools_json
+//     (unreadable: no tools declared, so the limit holds)
 //
 // Both arms are read-only; no approval flow is exercised here.
 
@@ -153,7 +154,9 @@ describe("load_claude_skill", () => {
     expect(parsed.body).toContain("PDF Extractor");
   });
 
-  it("leaves allowed_tools undefined when allowed_tools_json is unparseable", async () => {
+  // A stored limit that cannot be read declares no tools: the run keeps only
+  // the skill tools rather than losing the limit.
+  it("declares no tools when allowed_tools_json is unparseable", async () => {
     mocks.claudeSkillGet.mockResolvedValue(
       row({ allowed_tools_json: "not json {" }),
     );
@@ -162,10 +165,10 @@ describe("load_claude_skill", () => {
     });
     const parsed = JSON.parse(out);
     expect(parsed.ok).toBe(true);
-    expect(parsed.allowed_tools).toBeUndefined();
+    expect(parsed.allowed_tools).toEqual([]);
   });
 
-  it("leaves allowed_tools undefined when allowed_tools_json is not an array of strings", async () => {
+  it("declares no tools when allowed_tools_json is not a list", async () => {
     mocks.claudeSkillGet.mockResolvedValue(
       row({ allowed_tools_json: JSON.stringify({ Read: true }) }),
     );
@@ -174,6 +177,16 @@ describe("load_claude_skill", () => {
     });
     const parsed = JSON.parse(out);
     expect(parsed.ok).toBe(true);
-    expect(parsed.allowed_tools).toBeUndefined();
+    expect(parsed.allowed_tools).toEqual([]);
+  });
+
+  it("keeps the names of a list that also holds other values", async () => {
+    mocks.claudeSkillGet.mockResolvedValue(
+      row({ allowed_tools_json: JSON.stringify(["Read", 5]) }),
+    );
+    const out = await executeTool("load_claude_skill", {
+      name: "pdf-extractor",
+    });
+    expect(JSON.parse(out).allowed_tools).toEqual(["Read"]);
   });
 });

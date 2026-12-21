@@ -38,7 +38,11 @@ import {
   narrowPermissions,
   type ToolPermissions,
 } from "./permissions";
-import { skillLimitsFromResult, skillToolSet } from "./skill-limits";
+import {
+  declaredSkillNames,
+  skillLimitsFromResult,
+  skillToolSet,
+} from "./skill-limits";
 import { recall, saveMemory } from "../memory-client";
 import { notSharedResult, privateContextAllowedFor } from "../cloud-sharing";
 import {
@@ -4430,24 +4434,10 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             message: `Skill '${skillName}' is disabled.`,
           });
         }
-        // The skill's frontmatter `allowed_tools` is stored as a JSON string.
-        // Surface it as a parsed array to the model when it parses cleanly;
-        // a null column or unparseable value leaves the field undefined so
-        // the caller can omit it from its planning.
-        let allowedTools: string[] | undefined;
-        if (row.allowed_tools_json) {
-          try {
-            const parsed = JSON.parse(row.allowed_tools_json);
-            if (
-              Array.isArray(parsed) &&
-              parsed.every((x) => typeof x === "string")
-            ) {
-              allowedTools = parsed as string[];
-            }
-          } catch {
-            /* leave undefined — malformed frontmatter is silently dropped */
-          }
-        }
+        // The declared tools, read as the pinned path reads them: absent when
+        // the skill declares none, empty when the stored value is unreadable,
+        // so the run's limit (skillLimitsFromResult) never falls away.
+        const allowedTools = declaredSkillNames(row.allowed_tools_json) ?? undefined;
         return JSON.stringify({
           ok: true,
           name: row.name,

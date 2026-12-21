@@ -389,13 +389,15 @@ async function injectClaudeSkillsContext(
       try {
         const row = await api.claudeSkillGet(s.name);
         if (!row || !row.enabled) continue;
+        // The limit is taken before the body goes in, so a body never
+        // reaches the run without the limit it declares.
+        const declared = declaredSkillTools(row.allowed_tools_json);
+        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
         // Pinned bodies are instructions the user chose; hidden characters
         // would make them read differently to the model than on screen.
         parts.push(
           `\n\n--- Claude Skill: ${row.name} ---\n${stripHiddenChars(row.body_md)}`,
         );
-        const declared = declaredSkillTools(row.allowed_tools_json);
-        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
       } catch (e) {
         logDiag({
           level: "warn",
