@@ -941,7 +941,19 @@ async fn spawn_ollama_daemon() -> Result<()> {
 
 /// The `ollama serve` command [`spawn_ollama_daemon`] runs.
 fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
-    ollama_daemon_command_with(std::ffi::OsStr::new("ollama"), keep_alive)
+    let program = ollama_program()?;
+    ollama_daemon_command_with(program.as_os_str(), keep_alive)
+}
+
+/// The `ollama` program the app runs, by absolute path (see `programs.rs`).
+pub(crate) fn ollama_program() -> Result<std::path::PathBuf> {
+    crate::programs::find("ollama").ok_or_else(|| {
+        anyhow!(crate::programs::not_found_message(
+            "ollama",
+            None,
+            "Install it with Homebrew (brew install ollama) or from ollama.com.",
+        ))
+    })
 }
 
 /// [`ollama_daemon_command`] with another program, for tests.

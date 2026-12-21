@@ -328,7 +328,17 @@ impl ProtectedRows {
         let m = manifest();
         let mut links = Vec::new();
         let read = rows_and_real_locations(m.absolute_read(), m.home_read(), home, &mut links);
-        let write = rows_and_real_locations(m.absolute_write(), m.home_write(), home, &mut links);
+        // Folders the programs the app runs outside the sandbox load code from.
+        let runtime: Vec<String> = crate::programs::runtime_folders(home)
+            .into_iter()
+            .filter_map(|p| p.to_str().map(str::to_string))
+            .collect();
+        let write = rows_and_real_locations(
+            m.absolute_write().chain(runtime.iter().map(String::as_str)),
+            m.home_write(),
+            home,
+            &mut links,
+        );
         let sandbox_deny = rows_and_real_locations(
             m.absolute_sandbox_deny(),
             m.home_sandbox_deny(),
@@ -601,6 +611,31 @@ impl SecurityManifest {
         cb.prefixes.iter().any(|x| folded.starts_with(x.as_str()))
             || cb.suffixes.iter().any(|x| folded.ends_with(x.as_str()))
             || cb.exact.contains(&folded)
+    }
+
+    /// The credential name rules as file-name globs (`.env*`, `*.p12`,
+    /// `credentials`), for programs that skip files by name. Glob characters
+    /// in a rule are escaped. With `any_case`, each ASCII letter becomes a
+    /// `[xX]` class for programs that match case-sensitively.
+    pub fn credential_name_globs(&self, any_case: bool) -> Vec<String> {
+        let lit = |s: &str| -> String {
+            s.chars()
+                .flat_map(|c| match c {
+                    '*' | '?' | '[' | ']' | '\\' => vec!['\\', c],
+                    c if any_case && c.is_ascii_alphabetic() => {
+                        vec!['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']
+                    }
+                    c => vec![c],
+                })
+                .collect()
+        };
+        let cb = &self.credential_basenames;
+        cb.prefixes
+            .iter()
+            .map(|p| format!("{}*", lit(p)))
+            .chain(cb.suffixes.iter().map(|s| format!("*{}", lit(s))))
+            .chain(cb.exact.iter().map(|e| lit(e)))
+            .collect()
     }
 
     /// `$HOME`-relative subpaths the Seatbelt cage denies for shell children.

@@ -133,6 +133,10 @@ const STATUS_INVALID: u8 = 1;
 const EXIT_CRASHED: i32 = 81;
 const EXIT_MEMORY: i32 = 82;
 const EXIT_CPU: i32 = 83;
+/// The child could not give up files and network, so it did not read its input.
+const EXIT_NO_SANDBOX: i32 = 84;
+const NO_SANDBOX: &str =
+    "the macOS sandbox could not be applied to the parser, so the document was not parsed";
 
 /// At most this many children at once; more callers wait their turn.
 const MAX_CHILDREN: usize = 3;
@@ -207,7 +211,16 @@ pub fn parse_blocking(job: Job, input: Vec<u8>) -> Result<Parsed, ParseError> {
     let answer = reader.join().unwrap_or_default();
     match status {
         None => Err(ParseError::TooHostile("took too long to process")),
-        Some(status) => read_answer(status, answer),
+        Some(status) => {
+            let r = read_answer(status, answer);
+            if status.code() == Some(EXIT_NO_SANDBOX) {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    crate::diagnostics::warn_with("parser", NO_SANDBOX, serde_json::json!({}));
+                });
+            }
+            r
+        }
     }
 }
 
@@ -223,6 +236,7 @@ fn read_answer(status: ExitStatus, mut answer: Vec<u8>) -> Result<Parsed, ParseE
         Some(0) => {}
         Some(EXIT_MEMORY) => return Err(ParseError::TooHostile("needs too much memory")),
         Some(EXIT_CPU) => return Err(ParseError::TooHostile("took too long to process")),
+        Some(EXIT_NO_SANDBOX) => return Err(ParseError::Unavailable(NO_SANDBOX.to_string())),
         _ => {
             return Err(ParseError::TooHostile(
                 "is malformed and stopped the parser",
@@ -377,7 +391,9 @@ fn confine(limits: &Limits) {
     if watcher.is_err() {
         exit_now(EXIT_CRASHED);
     }
-    drop_privileges();
+    if !drop_privileges() {
+        exit_now(EXIT_NO_SANDBOX);
+    }
 }
 
 extern "C" fn on_fatal_signal(sig: libc::c_int) {
@@ -434,26 +450,41 @@ fn peak_memory() -> u64 {
 }
 
 /// Give up files, network and every other system service for good. Pipes that
-/// are already open keep working. An extra layer on top of the limits, so a
-/// system that does not offer it still gets a parser.
+/// are already open keep working. False when the sandbox could not be applied
+/// (for example when this app was itself started inside one); the child then
+/// refuses to parse.
 #[cfg(target_os = "macos")]
-fn drop_privileges() {
+fn drop_privileges() -> bool {
+    apply_sandbox(c"(version 1)(deny default)")
+}
+
+#[cfg(target_os = "macos")]
+fn apply_sandbox(profile: &std::ffi::CStr) -> bool {
     extern "C" {
         fn sandbox_init(
             profile: *const libc::c_char,
             flags: u64,
             error: *mut *mut libc::c_char,
         ) -> libc::c_int;
+        fn sandbox_free_error(error: *mut libc::c_char);
     }
     let mut err = std::ptr::null_mut();
-    // SAFETY: a static profile string and a valid out-pointer.
+    // SAFETY: a NUL-terminated profile and a valid out-pointer; the error
+    // string, when set, is freed with the matching call.
     unsafe {
-        sandbox_init(c"(version 1)(deny default)".as_ptr(), 0, &mut err);
+        let rc = sandbox_init(profile.as_ptr(), 0, &mut err);
+        if !err.is_null() {
+            sandbox_free_error(err);
+        }
+        rc == 0
     }
 }
 
+/// No such sandbox off macOS; the process limits still apply.
 #[cfg(not(target_os = "macos"))]
-fn drop_privileges() {}
+fn drop_privileges() -> bool {
+    true
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -467,9 +498,9 @@ pub(crate) mod tests {
         match std::env::var(CHILD_ENV) {
             Ok(job) if job == "files" => {
                 let before = std::fs::File::open("/etc/hosts").is_ok();
-                drop_privileges();
+                let applied = drop_privileges();
                 let after = std::fs::File::open("/etc/hosts").is_ok();
-                exit_now(if before && !after { 0 } else { 1 });
+                exit_now(if applied && before && !after { 0 } else { 1 });
             }
             Ok(job) => child_main(&job),
             Err(_) => {}
@@ -486,6 +517,41 @@ pub(crate) mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    /// Started inside another sandbox, the child cannot apply its own, and
+    /// refuses the document instead of parsing it with the outer rights.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_refuses_to_parse_when_its_sandbox_cannot_be_applied() {
+        if !std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            return;
+        }
+        let inner = child_command(Job::HtmlText).unwrap();
+        let mut outer = Command::new("/usr/bin/sandbox-exec");
+        outer
+            .args(["-p", "(version 1)(allow default)"])
+            .arg(inner.get_program())
+            .args(inner.get_args())
+            .env_clear();
+        for (k, v) in inner.get_envs() {
+            if let Some(v) = v {
+                outer.env(k, v);
+            }
+        }
+        let mut child = outer
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"<p>hi").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_NO_SANDBOX));
+        match read_answer(out.status, out.stdout) {
+            Err(ParseError::Unavailable(m)) => assert!(m.contains("sandbox"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn html(input: impl Into<String>) -> Result<Parsed, ParseError> {

@@ -398,7 +398,7 @@ pub struct ProcessList {
 }
 
 pub async fn list_processes(filter: Option<String>) -> Result<ProcessList, String> {
-    let mut cmd = tokio::process::Command::new("ps");
+    let mut cmd = tokio::process::Command::new("/bin/ps");
     // L6: filter to the CURRENT uid (matches the doc) instead of `-A` (all
     // users) — on a shared host `-A` disclosed other users' process basenames.
     // RSS is in KiB on macOS.
@@ -508,7 +508,7 @@ pub async fn kill_process(req: KillRequest) -> Result<KillResult, String> {
         "TERM" | "KILL" | "HUP" | "INT" | "QUIT" | "USR1" | "USR2" => sig.clone(),
         _ => "TERM".into(),
     };
-    let mut cmd = tokio::process::Command::new("kill");
+    let mut cmd = tokio::process::Command::new("/bin/kill");
     cmd.arg(format!("-{sig_arg}"))
         .arg(req.pid.to_string())
         .stdout(Stdio::null())

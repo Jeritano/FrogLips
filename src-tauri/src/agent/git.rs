@@ -329,6 +329,45 @@ fn fence(s: &str) -> String {
     crate::agent::injection_scan::scan_and_wrap(s).0
 }
 
+/// Says which changed files were left out of a diff because the file tools
+/// may not read them. Names come from the repository: only plain ones are shown.
+fn left_out_note(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = names
+        .iter()
+        .map(|n| {
+            let plain = n.len() <= 80
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+            if plain {
+                n.as_str()
+            } else {
+                "a file with an unusual name"
+            }
+        })
+        .take(5)
+        .collect();
+    let more = names.len().saturating_sub(shown.len());
+    Some(format!(
+        "Left out {} changed file(s) that the file tools may not read (credentials or \
+         protected folders): {}{}.",
+        names.len(),
+        shown.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+fn join_notes(notes: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let all: Vec<String> = notes.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join(" "))
+}
+
 /// Build the result handed to the model. Both streams carry text a repository
 /// controls (messages, file names, branch names, refs), so both are scanned and
 /// fenced here, for every git tool.
@@ -425,6 +464,56 @@ impl Repo {
             MAX_SHELL_OUTPUT,
         )
         .await
+    }
+
+    /// Run a diff-printing command (`args`, without pathspecs) so that no file
+    /// the read tools refuse (credential files by name, protected folders)
+    /// appears in it. The files `list` (the same diff) changes are listed
+    /// first; refused ones are left out by pathspec, which also keeps them out
+    /// of rename pairs. Also returns a note on what was left out.
+    async fn read_diff(
+        &self,
+        args: &[&str],
+        list: &[&str],
+    ) -> Result<(Output, Option<String>), String> {
+        let mut list: Vec<&str> = list.to_vec();
+        list.extend_from_slice(&["--no-renames", "--name-only", "-z", "--"]);
+        let listed = run_git(
+            &self.cwd,
+            &list,
+            &self.overrides,
+            Access::Read,
+            MAX_CONFIG_BYTES,
+        )
+        .await?;
+        if listed.stdout.len() >= MAX_CONFIG_BYTES {
+            return Err(refused(
+                "too many files changed to check which may be shown, so git was not run",
+            ));
+        }
+        let mut refused_names = Vec::new();
+        if listed.code == 0 {
+            for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+                use std::os::unix::ffi::OsStrExt;
+                let path = self.work_tree.join(std::ffi::OsStr::from_bytes(name));
+                if !super::fs::is_protected_read_path(&path) {
+                    continue;
+                }
+                let name = std::str::from_utf8(name).map_err(|_| {
+                    refused("a file the tools may not read has a name git cannot be given here")
+                })?;
+                refused_names.push(name.to_string());
+            }
+        }
+        let specs: Vec<String> = refused_names
+            .iter()
+            .map(|n| format!(":(top,exclude,literal){n}"))
+            .collect();
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--");
+        full.extend(specs.iter().map(String::as_str));
+        let out = self.read(&full).await?;
+        Ok((out, left_out_note(&refused_names)))
     }
 
     /// Explains results that differ from the user's own git because a content
@@ -559,7 +648,13 @@ pub async fn git_diff(path: Option<String>, staged: Option<bool>) -> Result<GitR
     if staged.unwrap_or(false) {
         args.push("--staged");
     }
-    read_tool(cwd, &args, true).await
+    let repo = match Repo::open(&cwd).await {
+        Ok(repo) => repo,
+        Err(answer) => return answer,
+    };
+    let (out, left_out) = repo.read_diff(&args, &args).await?;
+    let note = join_notes([left_out, repo.filter_note()]);
+    Ok(finish(&cwd, out, note))
 }
 
 pub async fn git_log(path: Option<String>, limit: Option<u32>) -> Result<GitResult, String> {
@@ -592,19 +687,33 @@ pub async fn git_show(reference: String, path: Option<String>) -> Result<GitResu
         )));
     }
     let cwd = resolve_git_cwd(path, false)?;
+    let repo = match Repo::open(&cwd).await {
+        Ok(repo) => repo,
+        Err(answer) => return answer,
+    };
+    // Only commits (and tags of commits): a blob or a tree of one would print
+    // a file's content with no name to check.
+    let commit = format!("{reference}^{{commit}}");
+    let found = repo
+        .read(&["rev-parse", "--verify", "--quiet", &commit])
+        .await?;
+    if found.code != 0 {
+        return Err(err_string(ToolError::invalid(
+            "git_show shows a commit; this reference does not name one",
+        )));
+    }
     let mut args = vec!["show"];
     args.extend_from_slice(DIFF_FLAGS);
     // A fixed format and merge style: the repository's own `format.pretty` can
-    // ask for a signature check. The trailing `--` marks `reference` as a
-    // revision even when a file has the same name.
-    args.extend_from_slice(&[
-        "--no-show-signature",
-        "--format=medium",
-        "--cc",
-        &reference,
-        "--",
-    ]);
-    read_tool(cwd, &args, false).await
+    // ask for a signature check. `reference` is followed by `--` (added with
+    // the pathspecs), which marks it as a revision even when a file has the
+    // same name.
+    let mut list = args.clone();
+    args.extend_from_slice(&["--no-show-signature", "--format=medium", "--cc", &reference]);
+    // Listed from the commit itself, so a tag's own text is not read as names.
+    list.extend_from_slice(&["--format=", "--cc", &commit]);
+    let (out, left_out) = repo.read_diff(&args, &list).await?;
+    Ok(finish(&cwd, out, left_out))
 }
 
 pub async fn git_branches(path: Option<String>) -> Result<GitResult, String> {
@@ -677,20 +786,17 @@ pub(super) async fn diff_no_index(
 // line, so they keep the user's own settings (signing, global filters) and only
 // switch off what the repository itself configures to start a program.
 
-/// Settings that stop git itself from starting a program on a reading command.
-const SHELL_FIXED_OVERRIDES: [(&str, &str); 7] = [
-    // As for the git tools: a bare repository is used only when named, so the
-    // settings listed below are always those of the repository git will use.
-    ("safe.bareRepository", "explicit"),
-    ("core.fsmonitor", "false"),
-    ("core.pager", "cat"),
-    ("core.hooksPath", "/dev/null"),
-    ("log.showSignature", "false"),
-    ("diff.submodule", "short"),
-    ("status.submoduleSummary", "false"),
-];
+/// The git tools' fixed settings without the ones for the user's own signing
+/// setup, which a reading command typed by the user may use.
+fn shell_fixed_settings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FIXED_SETTINGS
+        .iter()
+        .copied()
+        .filter(|(k, _)| !k.starts_with("gpg.") && *k != "commit.gpgSign")
+}
 
-/// Subcommands that only read. `stash` and `worktree` count with `list` only.
+/// Subcommands that only read. `stash` and `worktree` count with `list` only,
+/// `remote` only when it lists the remotes.
 const READ_ONLY_SUBCOMMANDS: [&str; 11] = [
     "status",
     "log",
@@ -705,17 +811,63 @@ const READ_ONLY_SUBCOMMANDS: [&str; 11] = [
     "remote",
 ];
 
-/// True when `command` starts as a reading git command (`git status …`).
+/// The subcommand of a reading git command and the byte offset where its head
+/// (`git status`, `git stash list`) ends. Words are split on spaces and tabs
+/// only, as `sh` does, and each head word must be spelled exactly: a quoted,
+/// escaped, prefixed or optioned form (`git 'log'`, `git -C x log`) is not a
+/// reading command. The approval layer applies the same rule
+/// (`shell-git-fixture.json`).
+fn reading_git_head(command: &str) -> Option<(&str, usize)> {
+    let blank = |b: u8| b == b' ' || b == b'\t';
+    let bytes = command.as_bytes();
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while words.len() < 3 {
+        while i < bytes.len() && blank(bytes[i]) {
+            i += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !blank(bytes[i]) {
+            i += 1;
+        }
+        words.push((start, i));
+    }
+    let word = |n: usize| words.get(n).map(|&(s, e)| &command[s..e]);
+    if word(0) != Some("git") {
+        return None;
+    }
+    let sub = word(1)?;
+    let end = match sub {
+        "stash" | "worktree" if word(2) == Some("list") => words[2].1,
+        "stash" | "worktree" => return None,
+        _ if READ_ONLY_SUBCOMMANDS.contains(&sub) => words[1].1,
+        _ => return None,
+    };
+    // Other `remote` forms contact the remote or change the config.
+    if sub == "remote"
+        && !command[end..]
+            .split([' ', '\t'])
+            .filter(|w| !w.is_empty())
+            .all(|w| w == "-v" || w == "--verbose")
+    {
+        return None;
+    }
+    Some((sub, end))
+}
+
+/// True when `command` starts as a reading git command (`git status …`), and
+/// so runs with the protections of [`read_only_overrides`].
 pub(super) fn is_read_only_git(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    if words.next() != Some("git") {
-        return false;
-    }
-    match words.next() {
-        Some("stash") | Some("worktree") => words.next() == Some("list"),
-        Some(sub) => READ_ONLY_SUBCOMMANDS.contains(&sub),
-        None => false,
-    }
+    reading_git_head(command).is_some()
+}
+
+/// Environment variables a reading git command may not be given: they choose
+/// which git runs and which settings it reads, past the protections here.
+pub(super) fn steers_git(key: &str) -> bool {
+    key.starts_with("GIT_") || matches!(key, "PATH" | "HOME" | "XDG_CONFIG_HOME")
 }
 
 /// The options for a reading subcommand that keep git from starting external
@@ -731,27 +883,26 @@ fn reading_flags(sub: &str, show_submodule_diff: bool) -> &'static str {
     }
 }
 
-/// Insert the protective options of [`reading_flags`] right after the
-/// subcommand of a reading `git status/diff/show/log/blame` command.
+/// Insert the protective options of [`reading_flags`] right after the head of
+/// a reading `git status/diff/show/log/blame` command.
 pub(super) fn without_external_programs(command: &str) -> String {
-    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^(\s*git\s+(status|diff|show|log|blame))(\s|$)").unwrap()
-    });
-    let Some(c) = RE.captures(command) else {
+    let Some((sub, head)) = reading_git_head(command) else {
         return command.to_string();
     };
-    let head = c.get(1).map_or(0, |m| m.end());
+    if !matches!(sub, "status" | "diff" | "show" | "log" | "blame") {
+        return command.to_string();
+    }
     // `--sub` is the shortest abbreviation git accepts for `--submodule`.
     let asks_submodule_diff = command[head..]
         .split_whitespace()
         .any(|w| w.starts_with("--sub"));
-    let flags = reading_flags(&c[2], asks_submodule_diff);
+    let flags = reading_flags(sub, asks_submodule_diff);
     format!("{}{}{}", &command[..head], flags, &command[head..])
 }
 
 /// The inert value for a repository setting that would start a program, or
-/// None when the key cannot. Driver names come from the repository, so these
-/// are matched by shape.
+/// None when the key cannot. Driver and remote names come from the
+/// repository, so these are matched by shape.
 fn neutral_value(key: &str) -> Option<&'static str> {
     let k = key.to_ascii_lowercase();
     if let Some(rest) = k.strip_prefix("filter.") {
@@ -769,8 +920,21 @@ fn neutral_value(key: &str) -> Option<&'static str> {
     if k.starts_with("diff.") && k.ends_with(".textconv") {
         return Some("cat");
     }
+    // Used only with an explicit --ext-diff, which the flags above leave out.
+    if k == "diff.external" || (k.starts_with("diff.") && k.ends_with(".command")) {
+        return Some("true");
+    }
     if k.starts_with("pager.") {
         return Some("false");
+    }
+    if let Some(rest) = k.strip_prefix("remote.") {
+        if rest.ends_with(".uploadpack") {
+            return Some("git-upload-pack");
+        }
+        if rest.ends_with(".receivepack") {
+            return Some("git-receive-pack");
+        }
+        return None;
     }
     match k.as_str() {
         "gpg.program" | "gpg.openpgp.program" => Some("gpg"),
@@ -792,7 +956,7 @@ fn config_hook_name(key: &str) -> Option<&str> {
 }
 
 /// Run `git config <args>` in `cwd` through [`run_git`] and return its output
-/// lines, or None when it fails.
+/// lines, or None when it fails or its output reaches the cap.
 async fn git_config_lines(cwd: &Path, args: &[&str]) -> Option<Vec<String>> {
     let mut argv = vec!["config"];
     argv.extend_from_slice(args);
@@ -822,55 +986,508 @@ fn repository_scoped_names(lines: &[String]) -> Vec<String> {
 }
 
 /// Setting names in the repository's own config and its per-worktree config
-/// (with their includes).
-async fn local_config_names(cwd: &Path) -> Vec<String> {
+/// (with their includes). None when they cannot all be listed.
+async fn local_config_names(cwd: &Path) -> Option<Vec<String>> {
     let scoped = ["--includes", "--show-scope", "--name-only", "--list"];
     if let Some(lines) = git_config_lines(cwd, &scoped).await {
-        return repository_scoped_names(&lines);
+        return Some(repository_scoped_names(&lines));
     }
     // git before 2.26 has no --show-scope: ask for each scope by itself.
     let mut out = Vec::new();
     for scope in ["--local", "--worktree"] {
         let args = [scope, "--includes", "--name-only", "--list"];
-        out.extend(git_config_lines(cwd, &args).await.unwrap_or_default());
+        out.extend(git_config_lines(cwd, &args).await?);
     }
-    out
+    Some(out)
 }
 
 /// Config overrides for a reading git command run in `cwd`: the fixed set,
 /// plus an inert value for every program-starting setting the repository
-/// defines itself.
-pub(super) async fn read_only_overrides(cwd: Option<&Path>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = SHELL_FIXED_OVERRIDES
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+/// defines itself. Refuses when the repository's settings cannot be listed in
+/// full, since the command would then run with some of them active.
+pub(super) async fn read_only_overrides(
+    cwd: Option<&Path>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = shell_fixed_settings()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     let here = match cwd {
         Some(c) => c.to_path_buf(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
     };
-    for name in local_config_names(&here).await {
+    let names = local_config_names(&here).await.ok_or_else(|| {
+        refused(
+            "the git config here could not be read in full (it may be too large), so this git \
+             command was not run. The user can run it in their own terminal.",
+        )
+    })?;
+    for name in names {
         if let Some(v) = neutral_value(&name) {
             out.push((name, v.to_string()));
         } else if let Some(hook) = config_hook_name(&name) {
             out.push((format!("hook.{hook}.enabled"), "false".to_string()));
         }
     }
-    out
+    Ok(out)
 }
 
-/// Apply `overrides` to every git process `cmd` starts, and ignore the
-/// system-wide config and inherited git settings.
+/// Apply `overrides` and the git tools' fixed environment to every git process
+/// `cmd` starts: no system config, no inherited git settings, no lazy fetch
+/// of missing objects and no network protocol at all.
 pub(super) fn apply_overrides(cmd: &mut Command, overrides: &[(String, String)]) {
-    for k in ["GIT_CONFIG_PARAMETERS", "GIT_EXTERNAL_DIFF", "GIT_PAGER"] {
-        cmd.env_remove(k);
+    let given: Vec<std::ffi::OsString> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for key in std::env::vars_os().map(|(k, _)| k).chain(given) {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_") && !KEPT_GIT_ENV.contains(&name.as_ref()) {
+            cmd.env_remove(&key);
+        }
     }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.envs(FIXED_ENV.iter().copied())
         .env("GIT_CONFIG_COUNT", overrides.len().to_string());
     for (i, (k, v)) in overrides.iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), k)
             .env(format!("GIT_CONFIG_VALUE_{i}"), v);
     }
+}
+
+/// One word of a plain command and the byte offset where it ends.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Word {
+    pub text: String,
+    pub end: usize,
+}
+
+/// The words of `command` when it is one plain command, split as `sh` splits
+/// it: spaces and tabs separate, simple quotes group. None for operators,
+/// redirects, substitutions, variables, escapes, globs, braces, comments, a
+/// leading `~`, unbalanced quotes or any other space. The approval layer
+/// splits the same way (`splitPlainCommand`, `shell-git-fixture.json`).
+pub(super) fn plain_words(command: &str) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for (i, ch) in command.char_indices() {
+        let blank = ch == ' ' || ch == '\t';
+        if matches!(ch, '\n' | '\r' | '\0') || (!blank && (ch.is_whitespace() || ch == '\u{feff}'))
+        {
+            return None;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if q == '"' && matches!(ch, '$' | '`' | '\\' | '!') {
+                return None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if blank {
+            if started {
+                words.push(Word {
+                    text: std::mem::take(&mut cur),
+                    end: i,
+                });
+            }
+            started = false;
+        } else if ";&|<>`$\\(){}*?[]#!".contains(ch) || (ch == '~' && !started) {
+            return None;
+        } else {
+            cur.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(Word {
+            text: cur,
+            end: command.len(),
+        });
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+/// `word` quoted for `sh`.
+pub(super) fn sh_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// `git log` options that print no file content. With any other option the
+/// log may show changes, so it gets the same exclusions as a diff.
+fn log_option_prints_names_only(opt: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--oneline",
+        "--graph",
+        "--all",
+        "--reverse",
+        "--no-merges",
+        "--merges",
+        "--first-parent",
+        "--abbrev-commit",
+        "--no-abbrev-commit",
+        "--no-color",
+        "--color",
+        "--decorate",
+        "--no-decorate",
+        "--topo-order",
+        "--date-order",
+        "--author-date-order",
+        "--stat",
+        "--shortstat",
+        "--numstat",
+        "--name-only",
+        "--name-status",
+        "--summary",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--no-walk",
+        "--left-right",
+        "--boundary",
+        "--relative-date",
+        "--parents",
+        "--children",
+        "--source",
+        "--no-renames",
+        "-s",
+        "--no-patch",
+        "--compact-summary",
+        "-i",
+        "-E",
+        "-F",
+        "--all-match",
+        "--invert-grep",
+        "--regexp-ignore-case",
+        "--extended-regexp",
+        "--fixed-strings",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=dirty",
+        "--ignore-submodules=all",
+        "-n",
+    ];
+    const WITH_VALUE: &[&str] = &[
+        "--format=",
+        "--pretty=",
+        "--date=",
+        "--since=",
+        "--until=",
+        "--after=",
+        "--before=",
+        "--author=",
+        "--committer=",
+        "--grep=",
+        "--max-count=",
+        "--skip=",
+        "--decorate=",
+        "--color=",
+        "--stat=",
+        "--abbrev=",
+        "--branches=",
+        "--tags=",
+        "--remotes=",
+        "--glob=",
+        "--exclude=",
+        "--min-parents=",
+        "--max-parents=",
+        "--encoding=",
+    ];
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    EXACT.contains(&opt)
+        || WITH_VALUE.iter().any(|w| opt.starts_with(w))
+        || opt.strip_prefix("-n").is_some_and(digits)
+        || opt.strip_prefix('-').is_some_and(digits)
+}
+
+/// Pathspecs that leave out every file the read tools refuse: credential
+/// files by name anywhere, and protected folders inside the work tree.
+fn refused_file_specs(work_tree: Option<&Path>) -> Vec<String> {
+    let m = crate::security_manifest::manifest();
+    let mut specs: Vec<String> = m
+        .credential_name_globs(false)
+        .into_iter()
+        .map(|g| format!(":(top,exclude,glob,icase)**/{g}"))
+        .collect();
+    if let Some(top) = work_tree {
+        let rows = crate::security_manifest::protected_rows();
+        for row in &rows.read {
+            if let Ok(rel) = row.strip_prefix(top) {
+                if let Some(rel) = rel.to_str().filter(|r| !r.is_empty()) {
+                    specs.push(format!(":(top,exclude,literal){rel}"));
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn refuses_reading(what: &str) -> String {
+    refused(format!(
+        "{what}, which the file tools may not read, so this git command was not run. The user \
+         can run it in their own terminal."
+    ))
+}
+
+/// True when the file `word` names in `cwd` is one the read tools refuse,
+/// by its own name or by where a link leads.
+pub(super) fn names_refused_file(cwd: &Path, word: &str) -> bool {
+    let p = cwd.join(word);
+    super::fs::is_protected_read_path(&p)
+        || std::fs::canonicalize(&p).is_ok_and(|real| super::fs::is_protected_read_path(&real))
+}
+
+/// `show` and `diff` options that add every object a set of refs, the
+/// reflog or the index names; `show` prints a file object among them whole.
+fn adds_named_objects(opt: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--all",
+        "--bisect",
+        "--alternate-refs",
+        "--indexed-objects",
+        "--reflog",
+        "--stdin",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--default",
+    ];
+    const WITH_VALUE: &[&str] = &[
+        "--branches=",
+        "--tags=",
+        "--remotes=",
+        "--glob=",
+        "--default=",
+    ];
+    EXACT.contains(&opt) || WITH_VALUE.iter().any(|w| opt.starts_with(w))
+}
+
+/// Log options that make git show changes outside the pathspecs given:
+/// whole commits (`--full-diff`) or a file's earlier names (`--follow`).
+const PAST_THE_PATHSPECS: &[&str] = &["--full-diff", "--follow"];
+
+/// The type of the object `name` names (`blob`, `tree`, `commit`), tags
+/// peeled; None when it names none.
+async fn object_type(cwd: &Path, name: &str, overrides: &[(String, String)]) -> Option<String> {
+    let mut name = name.to_string();
+    for _ in 0..2 {
+        let out = run_git(
+            cwd,
+            &["cat-file", "-t", &name],
+            overrides,
+            Access::Read,
+            4096,
+        )
+        .await
+        .ok()?;
+        if out.code != 0 {
+            return None;
+        }
+        let kind = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if kind != "tag" {
+            return Some(kind);
+        }
+        name = format!("{name}^{{}}");
+    }
+    None
+}
+
+/// The objects a revision argument names: both ends of a range, without the
+/// `^`, `^!`, `^@` and `^-` markers.
+fn revision_ends(word: &str) -> Vec<&str> {
+    let word = word.strip_prefix('^').unwrap_or(word);
+    let mut base = word;
+    for marker in ["^!", "^@"] {
+        if base.ends_with(marker) {
+            base = &base[..base.len() - 2];
+        }
+    }
+    if let Some(i) = base.rfind("^-") {
+        if base[i + 2..].bytes().all(|b| b.is_ascii_digit()) {
+            base = &base[..i];
+        }
+    }
+    if base.contains(':') {
+        return vec![base];
+    }
+    let parts: Vec<&str> = if base.contains("...") {
+        base.split("...").collect()
+    } else {
+        base.split("..").collect()
+    };
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// For a plain reading `git diff/show/log/blame` command line (`line`, with
+/// the flags of [`without_external_programs`] in place), the line to run so
+/// that it prints no file the read tools refuse: such files are left out of
+/// every diff by pathspec, and a command that would print one anyway (a file
+/// object by id or through every ref, `HEAD:.env`, `blame .env`, `-L…:.env`,
+/// a diff past its pathspecs, files or folders compared outside a
+/// repository, a link to such a file) is refused. Other lines are returned as
+/// they are.
+pub(super) async fn guard_reading_output(
+    line: String,
+    cwd: &Path,
+    overrides: &[(String, String)],
+) -> Result<String, String> {
+    let Some(words) = plain_words(&line) else {
+        return Ok(line);
+    };
+    let sub = match words.get(1).map(|w| w.text.as_str()) {
+        Some(s @ ("diff" | "show" | "log" | "blame")) if words[0].text == "git" => s,
+        _ => return Ok(line),
+    };
+    let args: Vec<&str> = words[2..].iter().map(|w| w.text.as_str()).collect();
+    let dashdash = args.iter().position(|w| *w == "--");
+    let before = &args[..dashdash.unwrap_or(args.len())];
+    let options: Vec<&str> = before
+        .iter()
+        .copied()
+        .filter(|w| w.starts_with('-'))
+        .collect();
+    let positional: Vec<&str> = before
+        .iter()
+        .copied()
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+
+    let top = run_git(
+        cwd,
+        &["rev-parse", "--show-toplevel"],
+        overrides,
+        Access::Read,
+        8192,
+    )
+    .await?;
+    let work_tree = (top.code == 0)
+        .then(|| String::from_utf8_lossy(&top.stdout).trim().to_string())
+        .filter(|t| t.starts_with('/'))
+        .and_then(|t| std::fs::canonicalize(t).ok());
+    // Inside a git folder there is a repository but no work tree.
+    let in_repo = work_tree.is_some()
+        || run_git(
+            cwd,
+            &["rev-parse", "--git-dir"],
+            overrides,
+            Access::Read,
+            8192,
+        )
+        .await?
+        .code
+            == 0;
+
+    // Words that may name a file in the folder the command runs in.
+    let named: Vec<&str> = args
+        .iter()
+        .filter(|w| **w != "--")
+        .map(|w| match w.split_once('=') {
+            Some((o, v)) if o.starts_with('-') => v,
+            _ => w,
+        })
+        .filter(|w| !w.is_empty() && !w.starts_with('-'))
+        .collect();
+    let named_files = || named.iter().any(|w| names_refused_file(cwd, w));
+    let no_index = sub == "diff" && (options.contains(&"--no-index") || !in_repo);
+    if sub == "blame" || no_index {
+        if named_files() {
+            return Err(refuses_reading("it names a file"));
+        }
+        // Outside a repository git compares two folders file by file, with
+        // no pathspec to leave a file out.
+        if no_index && named.iter().any(|w| cwd.join(w).is_dir()) {
+            return Err(refuses_reading(
+                "it compares folders outside a repository, which may hold files",
+            ));
+        }
+        return Ok(line);
+    }
+    if matches!(sub, "show" | "diff") && options.iter().any(|o| adds_named_objects(o)) {
+        return Err(refuses_reading(
+            "it shows every object a set of refs or the index names, any of which may be a file",
+        ));
+    }
+    let names_only = sub == "log"
+        && options
+            .iter()
+            .all(|o| log_option_prints_names_only(o) || PAST_THE_PATHSPECS.contains(o));
+    if !names_only && options.iter().any(|o| PAST_THE_PATHSPECS.contains(o)) {
+        return Err(refuses_reading(
+            "it shows changes outside the paths it names (whole commits, or a file under its \
+             earlier names), which may include a file",
+        ));
+    }
+    // Every `-L<range>:<file>`, with its value attached or in the next word.
+    let mut line_files = Vec::new();
+    for (j, w) in before.iter().enumerate() {
+        if let Some(rest) = w.strip_prefix("-L") {
+            let value = if rest.is_empty() {
+                before.get(j + 1).copied()
+            } else {
+                Some(rest)
+            };
+            line_files.push(value.and_then(|v| v.rsplit(':').next()).unwrap_or(""));
+        }
+    }
+    if !line_files.is_empty() {
+        if line_files
+            .iter()
+            .any(|f| f.is_empty() || names_refused_file(cwd, f))
+        {
+            return Err(refuses_reading("it follows the lines of a file"));
+        }
+        return Ok(line);
+    }
+
+    // A file object prints its content with no name to leave out.
+    let mut all_checked_blobs = dashdash.is_none() && !positional.is_empty();
+    for word in &positional {
+        for end in revision_ends(word) {
+            if object_type(cwd, end, overrides).await.as_deref() != Some("blob") {
+                all_checked_blobs = false;
+                continue;
+            }
+            let Some((_, path)) = end.split_once(':') else {
+                return Err(refuses_reading(
+                    "it shows a file object by its id, which may be a file",
+                ));
+            };
+            // `:0:path` names a staged copy.
+            let path = match path.split_once(':') {
+                Some((stage, p)) if stage.len() == 1 => p,
+                _ => path,
+            };
+            let base = if path.starts_with("./") || path.starts_with("../") {
+                Some(cwd.to_path_buf())
+            } else {
+                work_tree.clone()
+            };
+            let protected = base.is_none_or(|b| super::fs::is_protected_read_path(&b.join(path)));
+            if protected {
+                return Err(refuses_reading("it shows a file"));
+            }
+        }
+    }
+
+    // Pathspecs next to two file objects are a usage error, and each was
+    // checked above.
+    if names_only || all_checked_blobs {
+        return Ok(line);
+    }
+    let specs: Vec<String> = refused_file_specs(work_tree.as_deref())
+        .iter()
+        .map(|s| sh_quote(s))
+        .collect();
+    Ok(format!("{} {}", line.trim_end(), specs.join(" ")))
 }
 
 #[cfg(test)]
@@ -1639,6 +2256,58 @@ mod tests {
     }
 
     #[test]
+    fn diffs_leave_out_files_the_read_tools_refuse() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        write(dir.join(".env"), "API_KEY=sk-dummy-123\n");
+        write(
+            dir.join("sub/.npmrc"),
+            "//registry/:_authToken=npm_dummyTOKEN\n",
+        );
+        write(dir.join("notes.md"), "plain notes\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "add files"]);
+        let added = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&dir, &["rm", "-q", ".env"]);
+        git(&dir, &["commit", "-q", "-m", "remove env"]);
+        write(
+            dir.join("sub/.npmrc"),
+            "//registry/:_authToken=npm_dummyTOKEN\nx=1\n",
+        );
+        write(dir.join("f.txt"), "seven\n");
+        let at = || Some(dir.to_string_lossy().into_owned());
+        for (what, r) in [
+            ("show added", lab.with_tools(git_show(added.clone(), at()))),
+            (
+                "show removed",
+                lab.with_tools(git_show("HEAD".into(), at())),
+            ),
+            ("diff", lab.with_tools(git_diff(at(), None))),
+        ] {
+            let r = r.unwrap();
+            assert!(!r.stdout.contains("sk-dummy"), "{what}: {}", r.stdout);
+            assert!(!r.stdout.contains("npm_dummy"), "{what}: {}", r.stdout);
+            let note = r.note.unwrap_or_default();
+            assert!(note.contains("may not read"), "{what}: {note}");
+        }
+        // Other files in the same commit and diff are still shown.
+        let show = lab.with_tools(git_show(added.clone(), at())).unwrap();
+        assert!(show.stdout.contains("+plain notes"), "{}", show.stdout);
+        assert!(show.stdout.contains("add files"), "{}", show.stdout);
+        let diff = lab.with_tools(git_diff(at(), None)).unwrap();
+        assert!(diff.stdout.contains("+seven"), "{}", diff.stdout);
+        // A blob or tree is not shown: it carries no name to check.
+        let blob = git(&dir, &["rev-parse", &format!("{added}:.env")]);
+        let r = lab.with_tools(git_show(blob.trim().into(), at()));
+        assert!(r.is_err(), "a blob was shown");
+        // Tags of commits still work.
+        git(&dir, &["tag", "-a", "v1", "-m", "release one", &added]);
+        let tag = lab.with_tools(git_show("v1".into(), at())).unwrap();
+        assert!(tag.stdout.contains("release one"), "{}", tag.stdout);
+        assert!(!tag.stdout.contains("sk-dummy"), "{}", tag.stdout);
+    }
+
+    #[test]
     fn comparing_two_files_runs_no_filter() {
         let lab = Lab::new();
         write(
@@ -1691,6 +2360,136 @@ mod tests {
         assert_eq!(c.names("filter").into_iter().collect::<Vec<_>>(), ["a.b"]);
         assert!(c.names("hook").is_empty());
     }
+
+    /// Run `command` the way run_shell runs a reading git command.
+    async fn guarded(dir: &Path, command: &str) -> Result<String, String> {
+        let overrides = read_only_overrides(Some(dir)).await?;
+        let line =
+            guard_reading_output(without_external_programs(command), dir, &overrides).await?;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &line]).current_dir(dir);
+        apply_overrides(&mut cmd, &overrides);
+        let out = cmd.output().await.unwrap();
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    #[test]
+    fn reading_git_in_the_shell_prints_no_file_the_read_tools_refuse() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        write(dir.join(".env"), "API_KEY=sk-dummy-123\n");
+        write(dir.join("sub/.npmrc"), "//r/:_authToken=npm_dummyTOKEN\n");
+        write(dir.join("notes.md"), "plain notes\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "add files"]);
+        let added = git(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        write(dir.join(".env"), "API_KEY=sk-dummy-456\n");
+        git(&dir, &["commit", "-q", "-am", "env only"]);
+        write(dir.join(".env"), "API_KEY=sk-dummy-789\n");
+        write(dir.join("f.txt"), "seven\n");
+        let blob = git(&dir, &["rev-parse", &format!("{added}:.env")])
+            .trim()
+            .to_string();
+        git(&dir, &["tag", "file-tag", &blob]);
+        std::os::unix::fs::symlink(".env", dir.join("conf")).unwrap();
+        let run = |c: &str| lab.with_tools(guarded(&dir, c));
+        for c in [
+            "git log -p",
+            "git log -p -n 3",
+            "git log --all -p --cc",
+            "git log -p -- '*env'",
+            "git log -p -- ':(icase).ENV'",
+            "git log -U1",
+            "git show",
+            &format!("git show {added}"),
+            &format!("git show {added} -- .env sub"),
+            "git show HEAD -- '.en?'",
+            "git diff",
+            "git diff HEAD~2",
+            &format!("git diff {added}~1 {added}"),
+            "git diff --stat -p HEAD~2",
+        ] {
+            let out = run(c).unwrap();
+            assert!(!out.contains("sk-dummy"), "{c}: {out}");
+            assert!(!out.contains("npm_dummy"), "{c}: {out}");
+        }
+        for c in [
+            "git log -L1,1:.env".to_string(),
+            "git log -L 1,1:sub/.npmrc".to_string(),
+            format!("git show {blob}"),
+            "git show file-tag".to_string(),
+            format!("git show {added}:.env"),
+            "git show :.env".to_string(),
+            format!("git diff {blob} HEAD:notes.md"),
+            "git blame .env".to_string(),
+            "git blame --contents=.env f.txt".to_string(),
+            "git diff --no-index notes.md .env".to_string(),
+            "git diff --no-index -- . sub".to_string(),
+            "git log -p --full-diff".to_string(),
+            "git log -p --full-diff -- notes.md".to_string(),
+            format!("git show --full-diff {added}"),
+            "git log --follow -p -- .".to_string(),
+            "git log --follow -p -- sub".to_string(),
+            "git show --tags".to_string(),
+            "git show --all".to_string(),
+            "git show --glob='refs/tags/*'".to_string(),
+            "git show --indexed-objects".to_string(),
+            "git diff --indexed-objects".to_string(),
+            "git log -L1,1:notes.md -L1,1:.env".to_string(),
+            "git log -L1,1:notes.md -L 1,1:sub/.npmrc".to_string(),
+            "git blame --contents=conf f.txt".to_string(),
+            "git log -L1,1:conf".to_string(),
+        ] {
+            let r = run(&c);
+            assert!(r.is_err(), "{c}: {r:?}");
+        }
+        // Outside a repository, folders are not compared and links are judged
+        // by where they lead.
+        let plain = lab.root.join("plain");
+        write(plain.join("a/.env"), "API_KEY=sk-dummy-a\n");
+        write(plain.join("b/.env"), "API_KEY=sk-dummy-b\n");
+        write(plain.join("a/x.txt"), "left\n");
+        write(plain.join("b/x.txt"), "right\n");
+        std::os::unix::fs::symlink(".env", plain.join("a/conf")).unwrap();
+        let outside = |c: &str| lab.with_tools(guarded(&plain, c));
+        for c in ["git diff a b", "git diff x a", "git diff a/conf b/x.txt"] {
+            let r = outside(c);
+            assert!(r.is_err(), "{c}: {r:?}");
+        }
+        let two_files = outside("git diff a/x.txt b/x.txt").unwrap();
+        assert!(two_files.contains("+right"), "{two_files}");
+        // Everything else reads as before.
+        let show = run(&format!("git show {added}")).unwrap();
+        assert!(
+            show.contains("+plain notes") && show.contains("add files"),
+            "{show}"
+        );
+        assert!(run("git diff").unwrap().contains("+seven"));
+        let log = run("git log --oneline").unwrap();
+        assert!(
+            log.contains("env only") && log.contains("first commit"),
+            "{log}"
+        );
+        assert!(run("git log -p -n 5").unwrap().contains("+two"));
+        assert!(run(&format!("git show {added}:notes.md"))
+            .unwrap()
+            .contains("plain notes"));
+        assert!(run("git blame notes.md").unwrap().contains("plain notes"));
+        assert!(run("git log -L1,1:f.txt").unwrap().contains("+two"));
+        assert!(run("git show HEAD:sub").unwrap().contains(".npmrc"));
+        // Two file objects are compared as before, with nothing appended.
+        let blobs = run("git diff HEAD~3:f.txt HEAD~2:f.txt").unwrap();
+        assert!(blobs.contains("-one") && blobs.contains("+two"), "{blobs}");
+        // Logs that print names only may still follow a file.
+        let names = run("git log --follow --oneline -- f.txt").unwrap();
+        assert!(names.contains("second commit"), "{names}");
+        let all = run("git log --all -p").unwrap();
+        assert!(!all.contains("sk-dummy") && all.contains("+two"), "{all}");
+    }
 }
 
 /// The protections for reading git commands typed into `run_shell`.
@@ -1721,6 +2520,51 @@ mod shell_git_tests {
         ] {
             assert!(!is_read_only_git(c), "{c}");
         }
+    }
+
+    /// The cases both approval layers are tested against.
+    #[test]
+    fn the_shared_fixture_matches_and_every_routine_command_is_hardened() {
+        let raw = include_str!("../../shell-git-fixture.json");
+        let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() > 40);
+        for c in cases {
+            let command = c["command"].as_str().unwrap();
+            let hardened = c["hardened"].as_bool().unwrap();
+            let routine = c["routine"].as_bool().unwrap();
+            assert_eq!(is_read_only_git(command), hardened, "{command:?}");
+            assert!(
+                !routine || hardened,
+                "routine but not hardened: {command:?}"
+            );
+        }
+    }
+
+    /// The word split both approval layers share.
+    #[test]
+    fn plain_commands_split_like_the_approval_layer() {
+        let raw = include_str!("../../shell-git-fixture.json");
+        let fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for c in fixture["plain"].as_array().unwrap() {
+            let command = c["command"].as_str().unwrap();
+            let want: Option<Vec<String>> = serde_json::from_value(c["words"].clone()).unwrap();
+            let got = plain_words(command).map(|w| w.into_iter().map(|w| w.text).collect());
+            assert_eq!(got, want, "{command:?}");
+        }
+        let w = plain_words("rg  -n x").unwrap();
+        assert_eq!((w[0].end, w[1].end), (2, 6));
+    }
+
+    #[test]
+    fn a_quoted_or_prefixed_git_command_gets_no_inserted_flags() {
+        for c in ["git 'log' -p", "git \"show\" HEAD", "git -C x log -p"] {
+            assert_eq!(without_external_programs(c), c);
+        }
+        assert_eq!(
+            without_external_programs("git\tlog -p"),
+            "git\tlog --no-ext-diff --no-textconv --ignore-submodules=dirty -p"
+        );
     }
 
     #[test]
@@ -1761,6 +2605,17 @@ mod shell_git_tests {
         assert_eq!(neutral_value("gpg.ssh.program"), Some("ssh-keygen"));
         assert_eq!(neutral_value("gpg.ssh.defaultKeyCommand"), Some("false"));
         assert_eq!(neutral_value("pager.log"), Some("false"));
+        assert_eq!(
+            neutral_value("remote.origin.uploadpack"),
+            Some("git-upload-pack")
+        );
+        assert_eq!(
+            neutral_value("remote.x.y.receivePack"),
+            Some("git-receive-pack")
+        );
+        assert_eq!(neutral_value("diff.external"), Some("true"));
+        assert_eq!(neutral_value("diff.x.command"), Some("true"));
+        assert_eq!(neutral_value("remote.origin.url"), None);
         assert_eq!(neutral_value("user.name"), None);
         assert_eq!(neutral_value("core.bare"), None);
     }
@@ -1816,7 +2671,7 @@ mod shell_git_tests {
         let mut cmd = tokio::process::Command::new("git");
         cmd.args(["diff", "--stat"]).current_dir(dir);
         if harden {
-            apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await);
+            apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await.unwrap());
         }
         let out = cmd.output().await.unwrap();
         assert!(out.status.success());
@@ -1859,7 +2714,7 @@ mod shell_git_tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &line]).current_dir(dir);
         if harden {
-            apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await);
+            apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await.unwrap());
         } else {
             cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         }
@@ -1958,7 +2813,7 @@ mod shell_git_tests {
     #[tokio::test]
     async fn the_shell_overrides_use_a_bare_repository_only_when_named() {
         let dir = tempfile::tempdir().unwrap();
-        let o = read_only_overrides(Some(dir.path())).await;
+        let o = read_only_overrides(Some(dir.path())).await.unwrap();
         assert!(o
             .iter()
             .any(|(k, v)| k == "safe.bareRepository" && v == "explicit"));
@@ -1972,7 +2827,7 @@ mod shell_git_tests {
         let (dir, _marker) = hostile_repo();
         run_git(dir.path(), &["config", "hook.lint.command", "true"]);
         run_git(dir.path(), &["config", "hook.lint.event", "pre-commit"]);
-        let o = read_only_overrides(Some(dir.path())).await;
+        let o = read_only_overrides(Some(dir.path())).await.unwrap();
         assert!(o
             .iter()
             .any(|(k, v)| k == "hook.lint.enabled" && v == "false"));
@@ -1986,5 +2841,144 @@ mod shell_git_tests {
         let (dir, marker) = hostile_repo();
         diff_in(dir.path(), false).await;
         assert!(marker.exists(), "test repository is not set up as expected");
+    }
+
+    /// Run `command` the way `run_shell` runs it, and return the output even
+    /// when git fails.
+    async fn shell_out(dir: &std::path::Path, command: &str) -> std::process::Output {
+        let line = without_external_programs(command);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", &line]).current_dir(dir);
+        apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await.unwrap());
+        cmd.output().await.unwrap()
+    }
+
+    /// A repository marked as a partial clone, with one object missing, whose
+    /// remote runs a program when git asks it for that object.
+    fn partial_clone_missing_an_object() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("fetched");
+        let d = dir.path();
+        run_git(d, &["init", "-q", "."]);
+        std::fs::write(d.join("f.txt"), "content only here\n").unwrap();
+        run_git(d, &["add", "."]);
+        run_git(
+            d,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        let blob = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD:f.txt"])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let blob = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+        std::fs::remove_file(d.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let pack = format!("sh -c 'touch {}; exit 1'", marker.display());
+        for (k, v) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", "/nonexistent"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", pack.as_str()),
+        ] {
+            run_git(d, &["config", k, v]);
+        }
+        (dir, marker)
+    }
+
+    #[tokio::test]
+    async fn a_reading_command_does_not_fetch_a_missing_object() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = partial_clone_missing_an_object();
+        for c in ["git show HEAD", "git log -p -n 1", "git blame f.txt"] {
+            shell_out(dir.path(), c).await;
+            assert!(!marker.exists(), "the remote's program ran on {c}");
+        }
+        // A command that needs no missing object still works.
+        let out = shell_out(dir.path(), "git log --oneline").await;
+        assert!(String::from_utf8_lossy(&out.stdout).contains("init"));
+        let mut plain = tokio::process::Command::new("git");
+        plain
+            .args(["show", "HEAD"])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let _ = plain.output().await.unwrap();
+        assert!(marker.exists(), "test repository is not set up as expected");
+    }
+
+    #[tokio::test]
+    async fn a_config_too_large_to_list_refuses_instead_of_running_unprotected() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = hostile_repo();
+        let config = dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[pad]\n");
+        for i in 0..40_000 {
+            text.push_str(&format!("\tpadding-key-number-{i:06}-xxxxxxxx = 1\n"));
+        }
+        std::fs::write(&config, text).unwrap();
+        let r = read_only_overrides(Some(dir.path())).await;
+        let err = r.expect_err("a config past the cap must refuse");
+        assert!(err.contains("could not be read in full"), "{err}");
+        assert!(!marker.exists());
+        // An ordinary repository still gets its overrides.
+        let (ok, _m) = hostile_repo();
+        assert!(read_only_overrides(Some(ok.path())).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_shell_twin_gets_the_git_tools_fetch_and_protocol_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("/usr/bin/true");
+        cmd.env("GIT_DIR", "/elsewhere")
+            .env("GIT_EXTERNAL_DIFF", "x");
+        apply_overrides(
+            &mut cmd,
+            &read_only_overrides(Some(dir.path())).await.unwrap(),
+        );
+        let env: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for (k, v) in [
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_ALLOW_PROTOCOL", "none"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ] {
+            assert_eq!(env.get(k), Some(&Some(v.to_string())), "{k}");
+        }
+        assert_eq!(env.get("GIT_DIR"), Some(&None));
+        assert_eq!(env.get("GIT_EXTERNAL_DIFF"), Some(&None));
+        let settings: Vec<(String, String)> = read_only_overrides(Some(dir.path())).await.unwrap();
+        for (k, v) in [
+            ("protocol.allow", "never"),
+            ("core.sshCommand", NO_PROGRAM),
+            ("submodule.recurse", "false"),
+            ("safe.bareRepository", "explicit"),
+        ] {
+            assert!(settings.iter().any(|(a, b)| a == k && b == v), "{k}");
+        }
+        // The user's own signing setup is left alone.
+        assert!(!settings.iter().any(|(k, _)| k.starts_with("gpg.")));
+        assert!(steers_git("GIT_CONFIG_GLOBAL") && steers_git("PATH"));
+        assert!(!steers_git("LANG"));
     }
 }

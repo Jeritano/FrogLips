@@ -11,18 +11,26 @@ export interface RoutineCommand {
   runsProjectCode: boolean;
 }
 
+/** Word separators, as `sh` splits: spaces and tabs only. */
+const BLANK = /^[ \t]$/;
+/** Any other space or line break; a command holding one is not plain. The
+ *  native side (`plain_words` in agent/git.rs) refuses the same set. */
+const OTHER_SPACE = /^[\s\u0085]$/;
+
 /**
  * Split into words, honouring simple quotes. Returns null for anything that is
  * not a single plain command: operators, redirects, substitutions, variables,
- * escapes, globs, braces, or unbalanced quotes.
+ * escapes, globs, braces, unbalanced quotes, or whitespace `sh` does not split
+ * on.
  */
 export function splitPlainCommand(command: string): string[] | null {
   const words: string[] = [];
   let cur = "";
   let started = false;
   let quote: "'" | '"' | null = null;
-  for (const ch of command.trim()) {
+  for (const ch of command) {
     if (ch === "\n" || ch === "\r" || ch === "\0") return null;
+    if (OTHER_SPACE.test(ch) && !BLANK.test(ch)) return null;
     if (quote) {
       if (ch === quote) quote = null;
       else if (quote === '"' && /[$`\\!]/.test(ch)) return null;
@@ -32,11 +40,14 @@ export function splitPlainCommand(command: string): string[] | null {
     if (ch === "'" || ch === '"') {
       quote = ch;
       started = true;
-    } else if (/\s/.test(ch)) {
+    } else if (BLANK.test(ch)) {
       if (started) words.push(cur);
       cur = "";
       started = false;
     } else if (/[;&|<>`$\\(){}*?[\]#!]/.test(ch)) {
+      return null;
+    } else if (ch === "~" && !started) {
+      // `sh` expands a leading `~` to a home folder.
       return null;
     } else {
       cur += ch;
@@ -66,22 +77,39 @@ function isDeniedOption(word: string, rule: Rule): boolean {
   });
 }
 
-/** Is this argument safe to pass: inside the project, and not a credential or
- *  settings file? */
-function staysInProject(word: string, workspaceRoot: string | null): boolean {
-  let value = word;
-  if (word.startsWith("-")) {
-    const eq = word.indexOf("=");
-    // `-f/path` hides a path in the option itself.
-    if (eq < 0) return !word.includes("/");
-    value = word.slice(eq + 1);
-  }
+/** Is this path inside the project, and not a credential or settings file? */
+function pathStaysInProject(value: string, workspaceRoot: string | null): boolean {
   if (value.split("/").includes("..") || isSensitivePath(value, workspaceRoot))
     return false;
   if (value.startsWith("~")) return false;
   if (!value.startsWith("/")) return true;
   const root = workspaceRoot?.replace(/\/+$/, "");
   return !!root && (value === root || value.startsWith(`${root}/`));
+}
+
+/** Is this argument safe to pass: inside the project, and not a credential or
+ *  settings file? Every text after a colon is read as a file name too
+ *  (`HEAD:.env`, `-L1,9:.env`, `-L:name:.env`). */
+function staysInProject(word: string, workspaceRoot: string | null): boolean {
+  let value = word;
+  if (word.startsWith("-")) {
+    const eq = word.indexOf("=");
+    const colon = word.indexOf(":");
+    if (eq >= 0) {
+      value = word.slice(eq + 1);
+    } else {
+      // `-f/path` hides a path in the option itself.
+      const head = colon < 0 ? word : word.slice(0, colon);
+      if (head.includes("/")) return false;
+      if (colon < 0) return true;
+      value = word.slice(colon + 1);
+    }
+  }
+  if (!pathStaysInProject(value, workspaceRoot)) return false;
+  for (let i = value.indexOf(":"); i >= 0; i = value.indexOf(":", i + 1)) {
+    if (!pathStaysInProject(value.slice(i + 1), workspaceRoot)) return false;
+  }
+  return true;
 }
 
 /** Is a working folder given with a command inside the project? */
@@ -112,6 +140,25 @@ const GIT_OUTPUT = [
   ...GIT_SUBMODULES,
 ];
 
+/** Options that add every object a set of refs, the reflog or the index
+ *  names. `git show` prints a file object among them whole. */
+const GIT_ALL_OBJECTS = [
+  "--all",
+  "--branches",
+  "--tags",
+  "--remotes",
+  "--glob",
+  "--bisect",
+  "--alternate-refs",
+  "--indexed-objects",
+  "--reflog",
+  "--stdin",
+  "--default",
+];
+/** Log options that show changes outside the paths given: whole commits, or
+ *  a file under its earlier names. */
+const GIT_PAST_PATHSPECS = ["--full-diff", "--follow"];
+
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
   pwd: { only: [] },
@@ -123,9 +170,11 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   wc: { deny: ["--files0-from"] },
   stat: {},
   diff: {},
-  grep: {},
+  // Options that follow links while walking folders: a link's name says
+  // nothing about the file it leads to.
+  grep: { deny: ["-R", "-S", "-O", "--dereference-recursive"] },
   rg: {
-    deny: ["--pre", "--pre-glob", "--hostname-bin", "--search-zip", "-z"],
+    deny: ["--pre", "--pre-glob", "--hostname-bin", "--search-zip", "-z", "-L", "--follow"],
   },
   find: {
     singleDashNames: true,
@@ -143,14 +192,16 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
       "-f",
     ],
   },
-  "git status": { deny: GIT_SUBMODULES },
-  "git log": { deny: GIT_OUTPUT },
-  "git diff": { deny: GIT_OUTPUT },
-  "git show": { deny: GIT_OUTPUT },
+  // -v and -vv add the staged and unstaged changes in full.
+  "git status": { deny: [...GIT_SUBMODULES, "-v", "--verbose"] },
+  "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS] },
+  "git diff": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS] },
+  "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, "--full-diff"] },
   "git blame": { deny: ["--contents"] },
   "git ls-files": {},
   "git rev-parse": {},
-  "git describe": {},
+  // --dirty and --broken check each submodule with the submodule's own config.
+  "git describe": { deny: ["--dirty", "--broken"] },
   "git branch": {
     only: ["-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current"],
   },
@@ -234,6 +285,37 @@ function lookup(words: string[]): { key: string; rule: Rule; rest: string[] } | 
 }
 
 /**
+ * True when `command` begins with exactly the words of `key`, unquoted and
+ * separated by spaces or tabs. The native side recognises a reading git
+ * command only in that spelling and protects only that one
+ * (`src-tauri/shell-git-fixture.json`), so no other spelling is routine.
+ */
+function headSpelledPlainly(command: string, key: string): boolean {
+  return key.split(" ").every((w, i) => rawWords(command)[i] === w);
+}
+
+/** `command` split on spaces and tabs, quotes left in place. */
+function rawWords(command: string): string[] {
+  return command.replace(/^[ \t]+/, "").split(/[ \t]+/);
+}
+
+/**
+ * A git path argument git may read as a pattern rather than as a name: a glob
+ * or escape (git matches pathspecs itself, quoted or not), or pathspec magic
+ * and index paths (`:(icase)…`, `:!…`, `:.env`).
+ */
+function gitPattern(word: string): boolean {
+  return /[*?[\]\\]/.test(word) || word.startsWith(":");
+}
+
+/** The words git may read as revisions or paths: every word that is not an
+ *  option, and every word after `--`. Option values are checked as paths. */
+function gitPathWords(rest: string[]): string[] {
+  const end = rest.indexOf("--");
+  return rest.filter((w, i) => (end >= 0 && i > end) || !w.startsWith("-"));
+}
+
+/**
  * The table entry `command` falls under, or null when it has to be confirmed
  * each time. `workspaceRoot` lets absolute paths inside the project through.
  */
@@ -271,6 +353,16 @@ export function routineCommand(
   const hit = lookup(words);
   if (!hit) return null;
   const { key, rule, rest } = hit;
+  if (program === "git") {
+    if (!headSpelledPlainly(command, key)) return null;
+    if (gitPathWords(rest).some(gitPattern)) return null;
+    // A fixed argument list is checked as typed: the native side matches
+    // `git remote -v` by its spelling, quotes included.
+    if (rule.only) {
+      const raw = rawWords(command).filter((w) => w !== "").slice(words.length - rest.length);
+      if (raw.length !== rest.length || raw.some((w, i) => w !== rest[i])) return null;
+    }
+  }
   if (rule.only && !rest.every((w) => rule.only!.includes(w))) return null;
   if (rest.some((w) => isDeniedOption(w, rule))) return null;
   if (!inProject(rest)) return null;

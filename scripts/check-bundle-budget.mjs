@@ -114,7 +114,10 @@ const CHUNK_BUDGETS = [
   // security manifest, untrusted-content fencing and the run settings that
   // carry those limits. Part of it moved here from the Workflows chunk, which
   // shrank. Boot graphs are unchanged by it (still lazy).
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 430 * KB },
+  // 430→440 KB (v0.14.37, second pass): ~433 KB with the stricter routine
+  // shell and git command rules, pasted-text and held-answer handling, and
+  // typed tool arguments on the chat path.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 440 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

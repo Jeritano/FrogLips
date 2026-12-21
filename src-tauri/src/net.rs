@@ -15,9 +15,11 @@
 //! Privacy panel shows that list. Programs the app starts (the Ollama service,
 //! the Hugging Face downloader, llmpm installs) get the proxy through
 //! [`proxy_env`] when they start, use it only if they support it, and keep what
-//! they started with. The agent's shell and code children get it too, and
-//! their sandbox refuses direct connections while a proxy is set
-//! (`agent/shell.rs`). The MLX server and llmpm serve always run offline.
+//! they started with. The agent's shell and code children, and the programs an
+//! AppleScript starts with `do shell script`, get it too, and their sandbox
+//! refuses direct connections while a proxy is set (`agent/shell.rs`). The
+//! apps an AppleScript drives are not in that sandbox. The MLX server and
+//! llmpm serve always run offline.
 //!
 //! What a proxy does and does not give: it hides the IP address. Cloud APIs
 //! still see the account and the content, and timing or browser fingerprints
@@ -66,6 +68,8 @@ pub use relay::*;
 pub const NOT_PROXIED: &[&str] = &[
     "model downloads through an Ollama service Froglips did not start, such as the Ollama \
      app (Ollama Cloud chats through it ask first, or are refused when nobody can answer)",
+    "apps an AppleScript from the agent tells to open a page or connect, such as a browser \
+     (every AppleScript call asks first)",
 ];
 
 /// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell

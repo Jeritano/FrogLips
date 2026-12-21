@@ -251,20 +251,23 @@ fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> 
 /* ── Finding Python ───────────────────────────────────────────────────── */
 
 fn server_script() -> Result<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        let candidate = home.join(".venvs/mlx/bin/mlx_lm.server");
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    which("mlx_lm.server").context("mlx_lm.server not found. Install it with: pip install mlx-lm")
+    server_program().ok_or_else(|| {
+        let own = dirs::home_dir().map(|h| h.join(".venvs/mlx/bin/mlx_lm.server"));
+        anyhow!(crate::programs::not_found_message(
+            "mlx_lm.server",
+            own.as_deref(),
+            "Install it with: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
+        ))
+    })
+}
+
+/// `mlx_lm.server`, the app's own environment first (see `programs.rs`).
+pub(crate) fn server_program() -> Option<PathBuf> {
+    crate::programs::find("mlx_lm.server")
 }
 
 fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
+    crate::programs::find(name)
 }
 
 /// The Python that a pip-installed console script runs under.
@@ -303,28 +306,7 @@ pub(crate) fn python_for(script: &Path) -> Result<PathBuf> {
         })
 }
 
-/// Parse the interpreter out of a script head: a plain `#!/path/python`, an
-/// `env` line, or the `sh` form pip writes when the path is long or has spaces.
-fn interpreter_in(head: &str) -> Option<PathBuf> {
-    let mut lines = head.lines();
-    let first = lines.next()?.strip_prefix("#!")?.trim();
-    if first.starts_with("/bin/sh") {
-        let exec = lines.next()?.trim().strip_prefix("'''exec'")?.trim_start();
-        let path = match exec.strip_prefix('"') {
-            Some(rest) => rest.split('"').next()?,
-            None => exec.split_whitespace().next()?,
-        };
-        return Some(PathBuf::from(path));
-    }
-    let mut words = first.split_whitespace();
-    let program = words.next()?;
-    if program.ends_with("/env") {
-        return words
-            .find(|w| !w.starts_with('-') && !w.contains('='))
-            .map(PathBuf::from);
-    }
-    Some(PathBuf::from(program))
-}
+use crate::programs::interpreter_in;
 
 /* ── Child process ────────────────────────────────────────────────────── */
 
@@ -345,7 +327,10 @@ fn child_env() -> Vec<(OsString, OsString)> {
         ("HF_HUB_DISABLE_TELEMETRY", "1"),
         ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
         ("HF_TOKEN_PATH", "/dev/null"),
-    ] {
+    ]
+    .iter()
+    .chain(crate::programs::LIBRARY_CONFIG_ENV)
+    {
         env.push((k.into(), v.into()));
     }
     env
@@ -371,6 +356,8 @@ fn sandbox_profile(home: &Path) -> String {
         ));
     }
     p.push_str(")\n");
+    // Nor may it start work outside the cage (other apps, schedulers).
+    p.push_str(crate::agent::shell::ESCAPE_RULES);
     p
 }
 
@@ -768,7 +755,9 @@ mod tests {
         let offline = || {
             let env = child_env();
             let has = |k: &str, v: &str| env.iter().any(|(a, b)| a == k && b == v);
-            has("HF_HUB_OFFLINE", "1") && has("TRANSFORMERS_OFFLINE", "1")
+            has("HF_HUB_OFFLINE", "1")
+                && has("TRANSFORMERS_OFFLINE", "1")
+                && has("OPENSSL_CONF", "/dev/null")
         };
         assert!(offline());
         crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
@@ -1104,6 +1093,19 @@ mod tests {
         // The real folder behind a linked credential store is denied too.
         let real = std::fs::canonicalize(elsewhere.path()).unwrap();
         assert!(profile.contains(&format!("(subpath \"{}\")", real.display())));
+        // No other app may be opened or scripted from inside it.
+        for rule in [
+            "(deny appleevent-send)",
+            "(deny lsopen)",
+            "/usr/bin/osascript",
+        ] {
+            assert!(profile.contains(rule), "missing {rule}");
+        }
+        let accepted = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(accepted || !Path::new("/usr/bin/sandbox-exec").exists());
     }
 
     #[test]

@@ -298,7 +298,7 @@ pub fn db_unavailable_notice() -> Option<String> {
 fn os_description() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let detail = std::process::Command::new("sw_vers")
+    let detail = std::process::Command::new("/usr/bin/sw_vers")
         .output()
         .ok()
         .filter(|o| o.status.success())

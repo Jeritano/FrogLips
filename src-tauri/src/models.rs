@@ -153,7 +153,8 @@ fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    let mut spawned = std::process::Command::new("ollama")
+    let ollama = crate::backend_process::ollama_program()?;
+    let mut spawned = std::process::Command::new(ollama)
         .arg("list")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -483,7 +484,7 @@ pub fn delete_mlx_model(repo_id: &str) -> Result<()> {
 
 pub fn delete_ollama_model(name: &str) -> Result<()> {
     use std::process::Stdio;
-    let output = std::process::Command::new("ollama")
+    let output = std::process::Command::new(crate::backend_process::ollama_program()?)
         .arg("rm")
         // `--` end-of-options guard, matching the pull path. The name is
         // already charset-validated upstream, but this keeps `rm` symmetric

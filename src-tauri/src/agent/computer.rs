@@ -154,7 +154,7 @@ pub async fn screenshot() -> Result<Value, String> {
 
     // Capture: -x silent, -t png. Main display only (consistent coordinate
     // space). No -i so it can never block on interactive selection.
-    let status = tokio::process::Command::new("screencapture")
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
         .arg("-x")
         .arg("-t")
         .arg("png")
@@ -171,7 +171,7 @@ pub async fn screenshot() -> Result<Value, String> {
 
     // Downscale to cap vision-token cost. Best-effort: if sips is unavailable
     // or errors, fall through with the full-resolution capture.
-    let _ = tokio::process::Command::new("sips")
+    let _ = tokio::process::Command::new("/usr/bin/sips")
         .arg("-Z")
         .arg(MAX_SHOT_EDGE.to_string())
         .arg(&path_str)
