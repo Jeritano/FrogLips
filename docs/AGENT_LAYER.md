@@ -566,8 +566,12 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Imported Claude Skills reach a run only on opt-in.** Interactive chat
   offers enabled skills; a flow card does only when its tool list names
   `load_claude_skill`; remote chat-platform runs and subagents never do. A
-  skill's declared `allowed-tools` narrows the run whether it was loaded,
-  pinned, or is already in the history being resumed.
+  skill's declared `allowed-tools` narrows the run whether it was loaded
+  (directly or by a step of a replayed workflow skill, which also limits that
+  replay's later steps), pinned, or is already in the history being resumed.
+  Hidden characters (invisible, direction and control marks) are removed from
+  a skill body before the model reads it, loaded or pinned, and the import
+  review says how many it held.
 - **Replayed workflow skills obey the card's limits.** A saved workflow
   *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
   with the run's permissions, so a step the card could not call directly

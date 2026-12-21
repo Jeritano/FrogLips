@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { diffLines } from "../lib/text-diff";
+import { stripHiddenChars } from "../lib/agent-loop/untrusted-fence";
 import type { ClaudeSkillPreview, ClaudeSkillRow } from "../types";
 
 /**
@@ -65,6 +66,11 @@ export function SkillImportReview({
       existing && preview ? diffLines(existing.body_md, preview.body_md) : null,
     [existing, preview],
   );
+  // Characters the reviewer cannot see; the agent never receives them.
+  const hiddenCount = useMemo(() => {
+    const body = preview?.body_md ?? "";
+    return [...body].length - [...stripHiddenChars(body)].length;
+  }, [preview]);
   const toolsLabel = (t: string[] | null) =>
     t == null ? "no limit declared" : t.length ? t.join(", ") : "none";
 
@@ -151,6 +157,13 @@ export function SkillImportReview({
                     : "The stored copy will be replaced; its on/off and pin settings are kept."
                   : "New skills start turned off. Turn it on in the list when you are ready to use it."}
               </div>
+              {hiddenCount > 0 && (
+                <div className="cs-body-meta-note" role="note" data-testid="skill-review-hidden">
+                  The text holds {hiddenCount} hidden character{hiddenCount === 1 ? "" : "s"} (invisible,
+                  direction or control marks) that do not show below. They are removed before the
+                  agent reads the skill.
+                </div>
+              )}
             </div>
             {existing ? (
               bodyDiff ? (

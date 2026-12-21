@@ -35,8 +35,10 @@ import { isMcpToolName } from "./mcp-tools";
 import {
   DEFAULT_PERMISSIONS,
   checkToolPermission,
+  narrowPermissions,
   type ToolPermissions,
 } from "./permissions";
+import { skillLimitsFromResult, skillToolSet } from "./skill-limits";
 import { recall, saveMemory } from "../memory-client";
 import { notSharedResult, privateContextAllowedFor } from "../cloud-sharing";
 import {
@@ -53,7 +55,7 @@ import {
 import type { ExecuteToolOptions } from "./dispatch";
 import type { ContentOrigin } from "./egress";
 import type { RiskRule } from "./risk";
-import { sanitizePromptLine } from "./untrusted-fence";
+import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
 import { requestMethod } from "./tool-args";
 
@@ -4160,6 +4162,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         });
 
         const stepResults: Array<Record<string, unknown>> = [];
+        // A Claude skill loaded by a step limits the steps after it, as a
+        // direct load limits the run; the runner applies it to the run too.
+        let stepOptions: ExecuteToolOptions = options;
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i];
           if (
@@ -4176,7 +4181,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           }
           // Checked again at replay: the saved row may be older than the
           // rules, or come from a card that had more tools.
-          const refused = refuseSkillStep(step.tool, options.permissions);
+          const refused = refuseSkillStep(step.tool, stepOptions.permissions);
           if (refused) {
             stepResults.push({
               step_index: i,
@@ -4206,8 +4211,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           const stepStart = performance.now();
           try {
             // `options` carries the run's limits; executeTool applies them.
-            const result = await executeTool(step.tool, mergedArgs, options);
+            const result = await executeTool(step.tool, mergedArgs, stepOptions);
             resultBody = result;
+            for (const declared of skillLimitsFromResult(step.tool, result)) {
+              stepOptions = {
+                ...stepOptions,
+                permissions: narrowPermissions(
+                  stepOptions.permissions ?? DEFAULT_PERMISSIONS,
+                  skillToolSet(declared),
+                ),
+              };
+            }
             try {
               const decoded = JSON.parse(result);
               parsed =
@@ -4438,7 +4452,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           ok: true,
           name: row.name,
           description: row.description,
-          body: row.body_md,
+          // As on the pinned path: the model reads what the reviewer saw.
+          body: stripHiddenChars(row.body_md),
           allowed_tools: allowedTools,
           source_path: row.source_path,
         });

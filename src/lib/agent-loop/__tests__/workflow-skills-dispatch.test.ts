@@ -68,6 +68,17 @@ vi.mock("../../tauri-api", () => ({
       truncated: false,
       binary: false,
     })),
+    claudeSkillGet: vi.fn(async (name: string) => ({
+      id: 1,
+      name,
+      description: "d",
+      source_path: "/sk",
+      enabled: true,
+      pinned: false,
+      body_md: "Read only.",
+      allowed_tools_json: JSON.stringify(["Read"]),
+      imported_at: 1,
+    })),
     agentListDir: vi.fn(async (path: string) => ({
       path,
       entries: [],
@@ -114,6 +125,7 @@ beforeEach(() => {
   __resetSkillInvocations();
   (api.agentReadFile as ReturnType<typeof vi.fn>).mockClear();
   (api.agentRunShell as ReturnType<typeof vi.fn>).mockClear();
+  (api.agentListDir as ReturnType<typeof vi.fn>).mockClear();
 });
 
 describe("workflow_save_skill", () => {
@@ -491,6 +503,29 @@ describe("workflow_invoke_skill", () => {
       await executeTool("workflow_invoke_skill", { name: "s" }, { permissions }),
     );
     expect(out.steps[0].kind).toBe("tool_disabled");
+  });
+
+  it("holds the steps after a loaded Claude skill to that skill's tools", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(
+        JSON.stringify([
+          { tool: "load_claude_skill", args: { name: "reader" } },
+          { tool: "read_file", args: { path: "/a" } },
+          { tool: "list_dir", args: { path: "/a" } },
+        ]),
+      ),
+    );
+    const permissions = resolvePermissions({
+      toolAllowlist: ["workflow_invoke_skill", "load_claude_skill", "read_file", "list_dir"],
+    });
+    const out = JSON.parse(
+      await executeTool("workflow_invoke_skill", { name: "s" }, { permissions }),
+    );
+    expect(out.steps[0]).toMatchObject({ tool: "load_claude_skill", ok: true });
+    expect(out.steps[1].tool).toBe("read_file");
+    expect(out.steps[1].ok).not.toBe(false);
+    expect(out.steps[2]).toMatchObject({ tool: "list_dir", ok: false, kind: "tool_not_allowed" });
+    expect(api.agentListDir).not.toHaveBeenCalled();
   });
 
   it("runs a step the card may call", async () => {

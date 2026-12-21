@@ -460,6 +460,50 @@ describe("runAgentLoop — Claude Skills injection", () => {
     );
   });
 
+  it("re-applies the limit of a skill a replayed workflow skill loaded", async () => {
+    const f = singleTurnFetch();
+    vi.stubGlobal("fetch", f);
+    const collected: Message[][] = [];
+    const metrics = { last: null as AgentMetrics | null };
+    const opts = baseOpts(collected, metrics);
+    await runAgentLoop({
+      ...opts,
+      messages: [
+        { conversation_id: 1, role: "user", content: "run the saved skill" },
+        {
+          conversation_id: 1,
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "c1",
+              type: "function",
+              function: { name: "workflow_invoke_skill", arguments: '{"name":"s"}' },
+            },
+          ],
+        },
+        {
+          conversation_id: 1,
+          role: "tool",
+          tool_call_id: "c1",
+          tool_name: "workflow_invoke_skill",
+          content: JSON.stringify({
+            ok: false,
+            skill: "s",
+            steps: [
+              { step_index: 0, tool: "load_claude_skill", ok: true, allowed_tools: ["Read"] },
+              { step_index: 1, tool: "web_fetch", ok: false, kind: "tool_not_allowed" },
+            ],
+          }),
+        },
+        { conversation_id: 1, role: "user", content: "continue" },
+      ],
+    });
+    expect(advertisedTools(f)).toEqual(
+      ["list_claude_skills", "load_claude_skill", "read_file"].sort(),
+    );
+  });
+
   it("leaves the tool list alone when no skill declares a limit", async () => {
     const f = singleTurnFetch();
     vi.stubGlobal("fetch", f);

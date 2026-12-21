@@ -1,6 +1,7 @@
 import { isOllamaCloudModel } from "../model-locality";
 import {
   declaredSkillTools,
+  skillLimitsFromResult,
   skillLimitsInHistory,
   skillToolSet,
 } from "./skill-limits";
@@ -2131,32 +2132,15 @@ async function runLeasedAgentLoop(
                 }),
                 signal,
               );
-              // Skill allowlist ENFORCEMENT (review finding 2026-06): when a
-              // skill with a declared allowed_tools loads, narrow the run's tool
-              // gate to that set, intersected with the existing grant (least
-              // privilege). The permission gate above then blocks any call the
-              // skill didn't authorize, here and in skill replay and subagents. Skill meta-tools stay
-              // callable so the model can still load/refresh skills.
-              if (fnName === "load_claude_skill") {
-                try {
-                  const r = JSON.parse(result) as {
-                    ok?: boolean;
-                    allowed_tools?: unknown;
-                  };
-                  const declared = r?.ok
-                    ? declaredSkillTools(r.allowed_tools)
-                    : null;
-                  if (declared) {
-                    permissions = narrowPermissions(
-                      permissions,
-                      skillToolSet(declared),
-                    );
-                    tools = permittedTools();
-                  }
-                } catch {
-                  /* malformed result — leave the gate unchanged */
-                }
+              // A skill with declared allowed tools narrows the run's gate,
+              // intersected with the existing grant, whether it was loaded
+              // directly or by a replayed workflow skill. Skill meta-tools
+              // stay callable so the model can still load/refresh skills.
+              const limits = skillLimitsFromResult(fnName, result);
+              for (const declared of limits) {
+                permissions = narrowPermissions(permissions, skillToolSet(declared));
               }
+              if (limits.length > 0) tools = permittedTools();
               if (ckey != null) {
                 // Only cache responses that don't look like errors — caching
                 // a transient `{ok:false}` would mask a retry.
