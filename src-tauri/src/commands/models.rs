@@ -338,7 +338,7 @@ pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<St
     // `ollama signin` (opens the browser, waits for the user to authenticate)
     // and retry once — so the whole flow happens through the Pull button with
     // no terminal commands.
-    let is_cloud = name.contains(":cloud") || name.ends_with("-cloud");
+    let is_cloud = crate::backend_process::is_ollama_cloud_tag(&name);
     match run_ollama_pull_once(&app, &name).await {
         Ok((true, _)) => Ok(format!("Pulled {name}")),
         Ok((false, stderr)) => {

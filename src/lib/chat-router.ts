@@ -27,6 +27,7 @@ import { streamNativeChat } from "./native-client";
 import { embed } from "./memory-client";
 import { logDiag } from "./diagnostics";
 import { isCloudModel } from "./model-locality";
+import { admitOllamaCloudChat } from "./inference-gate";
 
 export interface ChatRoute {
   id: string;
@@ -642,6 +643,9 @@ export function makeClassifier(
   return async (prompt: string): Promise<string> => {
     // Ollama (and the default/unknown backend) → native /api/chat, thinking off.
     if (!status.backend || status.backend === "ollama") {
+      // Classifying sends the message to the active model: an Ollama Cloud
+      // model while a proxy is set needs the same clearance as the chat.
+      await admitOllamaCloudChat(status.model, { askPerson: true, signal });
       try {
         const res = await fetch(`${OLLAMA_BASE}/api/chat`, {
           method: "POST",
@@ -690,6 +694,7 @@ export function makeClassifier(
       stream = streamChat(status, msgs, {
         maxTokens: CLASSIFY_MAX_TOKENS,
         signal,
+        askPerson: true,
       });
     }
     let acc = "";

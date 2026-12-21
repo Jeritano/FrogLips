@@ -1,4 +1,5 @@
 import { isOllamaCloudModel } from "./model-locality";
+import { admitOllamaCloudChat } from "./inference-gate";
 import type { Message, ServerStatus, ToolCall } from "../types";
 import {
   finalizeToolCalls,
@@ -99,8 +100,17 @@ export async function* streamChat(
     topP?: number;
     maxTokens?: number;
     signal?: AbortSignal;
+    /** A person at this window can be asked (see `admitOllamaCloudChat`). */
+    askPerson?: boolean;
   } = {},
 ): AsyncGenerator<ChatChunk> {
+  if (status.backend !== "mlx") {
+    // Ollama Cloud models while a proxy is set: see inference-gate.ts.
+    await admitOllamaCloudChat(status.model, {
+      askPerson: opts.askPerson,
+      signal: opts.signal,
+    });
+  }
   const body: Record<string, unknown> = {
     model: status.model,
     stream: true,

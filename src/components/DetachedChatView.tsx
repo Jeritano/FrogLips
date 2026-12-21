@@ -8,6 +8,7 @@ import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
 import { ChatWindow } from "./ChatWindow";
 import { AskUserHost } from "./AskUserHost";
+import { OllamaCloudRouteHost } from "./OllamaCloudRouteHost";
 import { ErrorBar } from "./ErrorBar";
 
 /**
@@ -147,6 +148,7 @@ export function DetachedChatView({ conversationId }: Props) {
       data-conv-id={conversation.id}
     >
       <AskUserHost />
+      <OllamaCloudRouteHost />
       <main className="main detached-main">
         <header>
           <ModelPicker status={status} onStatusChange={setStatus} />

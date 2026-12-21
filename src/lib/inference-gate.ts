@@ -1,4 +1,9 @@
-import { modelLocation, registerCustomBackendHosts } from "./model-locality";
+import {
+  isOllamaCloudModel,
+  modelLocation,
+  registerCustomBackendHosts,
+} from "./model-locality";
+import { api, type OllamaServiceStatus } from "./tauri-api";
 
 /* ── Local-inference admission control (item 1) ─────────────────────────────
  *
@@ -243,3 +248,143 @@ export { registerCustomBackendHosts };
 /** The process-wide inference gate. Local routes share this single instance so
  *  the budget is global across chat-agent, flows, and all subagents. */
 export const inferenceGate = new InferenceGate(resolveSlots());
+
+/* ── Ollama Cloud models while a proxy is set ─────────────────────────────────
+ *
+ * An Ollama Cloud model is answered by ollama.com, and that request is made by
+ * the Ollama service with whatever proxy the service was started with. Only the
+ * service Froglips started with the proxy in effect is known to use it; any
+ * other one (such as the Ollama app) sends from the real IP address. So while
+ * a proxy is set, a chat with such a model goes ahead only when that service is
+ * current, or when a person agreed for this session (per proxy setting).
+ * Nobody to ask = refused. While outbound is held it is always refused.
+ * Every Ollama chat call site goes through `admitOllamaCloudChat`.
+ */
+
+/** A chat with an Ollama Cloud model that was not sent; the message says why. */
+export class OllamaCloudRouteRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OllamaCloudRouteRefused";
+  }
+}
+
+/** What a person is asked before an Ollama Cloud chat goes out without the
+ *  proxy. */
+export interface OllamaCloudQuestion {
+  model: string;
+  /** Why the request would not use the proxy, from the native status. */
+  reason: string;
+}
+
+/** Shows the question and resolves with the person's answer; resolves false
+ *  when `signal` aborts (everyone waiting for it stopped). */
+export type OllamaCloudAsker = (
+  question: OllamaCloudQuestion,
+  signal: AbortSignal,
+) => Promise<boolean>;
+
+let cloudAsker: OllamaCloudAsker | null = null;
+/** Proxy settings (by hash) a person allowed Ollama Cloud chats for. */
+const approvedProxies = new Set<string>();
+let pendingQuestion: {
+  key: string;
+  answer: Promise<boolean>;
+  waiters: number;
+  withdraw: AbortController;
+} | null = null;
+
+/** Register the window's dialog for the question. Returns the unregister fn.
+ *  Without one, nothing can be asked and such chats are refused. */
+export function setOllamaCloudAsker(fn: OllamaCloudAsker): () => void {
+  cloudAsker = fn;
+  return () => {
+    if (cloudAsker === fn) cloudAsker = null;
+  };
+}
+
+/** Forget the answers given this session (tests; a changed proxy setting gets
+ *  its own answer anyway). */
+export function forgetOllamaCloudApprovals(): void {
+  approvedProxies.clear();
+  pendingQuestion?.withdraw.abort();
+  pendingQuestion = null;
+}
+
+function refusal(model: string, reason: string): OllamaCloudRouteRefused {
+  return new OllamaCloudRouteRefused(
+    `Not sent: "${model}" runs on Ollama Cloud, and ${reason}`,
+  );
+}
+
+/** Ask once for everyone waiting on the same proxy setting. */
+function askOnce(
+  key: string,
+  question: OllamaCloudQuestion,
+  ask: OllamaCloudAsker,
+): NonNullable<typeof pendingQuestion> {
+  if (pendingQuestion && pendingQuestion.key === key) return pendingQuestion;
+  pendingQuestion?.withdraw.abort();
+  const withdraw = new AbortController();
+  const answer = ask(question, withdraw.signal)
+    .catch(() => false)
+    .then((ok) => {
+      if (ok && !withdraw.signal.aborted) approvedProxies.add(key);
+      if (pendingQuestion?.answer === answer) pendingQuestion = null;
+      return ok && !withdraw.signal.aborted;
+    });
+  pendingQuestion = { key, answer, waiters: 0, withdraw };
+  return pendingQuestion;
+}
+
+/**
+ * Before an Ollama chat with `model`: throws `OllamaCloudRouteRefused` when
+ * the model runs on Ollama Cloud and the request would not go through the
+ * proxy that is set. `askPerson` = a person is at this window and can answer;
+ * they are asked once per session and proxy setting. Local models pass
+ * without a check.
+ */
+export async function admitOllamaCloudChat(
+  model: string | null | undefined,
+  opts: { askPerson?: boolean; signal?: AbortSignal } = {},
+): Promise<void> {
+  if (!model || !isOllamaCloudModel(model)) return;
+  let status: OllamaServiceStatus;
+  try {
+    status = await api.ollamaServiceStatus();
+  } catch (e) {
+    throw refusal(
+      model,
+      `Froglips could not check whether the Ollama service uses the proxy (${String(e)}).`,
+    );
+  }
+  const reason = status?.cloud_bypass;
+  if (!reason) return;
+  if (status.held) throw refusal(model, reason);
+  const key = status.proxy_id ?? "";
+  if (approvedProxies.has(key)) return;
+  const ask = cloudAsker;
+  if (!opts.askPerson || !ask) throw refusal(model, reason);
+  if (opts.signal?.aborted) throw refusal(model, reason);
+
+  const q = askOnce(key, { model, reason }, ask);
+  q.waiters += 1;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<boolean>((resolve) => {
+    onAbort = () => resolve(false);
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  let ok: boolean;
+  try {
+    ok = await Promise.race([q.answer, aborted]);
+  } finally {
+    if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
+    q.waiters -= 1;
+    // Nobody waits for the answer any more: take the question down.
+    if (q.waiters === 0 && pendingQuestion === q) {
+      q.withdraw.abort();
+      pendingQuestion = null;
+    }
+  }
+  if (!ok) throw refusal(model, reason);
+}

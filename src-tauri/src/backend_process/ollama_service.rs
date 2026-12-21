@@ -52,6 +52,60 @@ pub struct OllamaServiceStatus {
     pub proxy_matches: bool,
     /// All of the above: the running service is ours and up to date.
     pub current: bool,
+    /// A proxy is set (or outbound is held).
+    pub proxy_set: bool,
+    /// Why nothing but this Mac may be reached now, if outbound is held.
+    pub held: Option<String>,
+    /// Hash of the proxy in effect, so an answer given for one proxy setting is
+    /// not reused for another. The URL itself is not sent, since it may carry a
+    /// password.
+    pub proxy_id: Option<String>,
+    /// Why a chat with an Ollama Cloud model would not go through the proxy
+    /// now, as a sentence for the user; `None` when it would, or no proxy is
+    /// set. See [`cloud_bypass`].
+    pub cloud_bypass: Option<String>,
+}
+
+/// Fill in the proxy fields of `s` and say why an Ollama Cloud chat through
+/// the service listening now would not use the proxy. The service makes those
+/// requests itself, with the proxy it was started with: only the service
+/// Froglips started with the proxy in effect is known to use it.
+pub(crate) fn with_cloud_route(
+    mut s: OllamaServiceStatus,
+    proxy_now: Option<&str>,
+    held: Option<&str>,
+) -> OllamaServiceStatus {
+    s.proxy_set = proxy_now.is_some();
+    s.held = held.map(str::to_string);
+    s.proxy_id = fingerprint(proxy_now);
+    s.cloud_bypass = cloud_bypass(&s);
+    s
+}
+
+/// See [`OllamaServiceStatus::cloud_bypass`].
+fn cloud_bypass(s: &OllamaServiceStatus) -> Option<String> {
+    if let Some(reason) = &s.held {
+        return Some(format!("nothing may leave this Mac yet. {reason}."));
+    }
+    if !s.proxy_set || (s.current && s.listening) {
+        return None;
+    }
+    let ours = s.started_by_froglips && s.alive && s.is_ollama;
+    Some(
+        if !s.listening {
+            "a proxy is set, but no Ollama service is running, so Froglips cannot tell \
+             whether one would use the proxy. Start the model from Froglips, then try again."
+        } else if ours {
+            "a proxy is set, but the Ollama service Froglips started still has an earlier \
+             proxy setting and has not restarted yet. Try again in a moment."
+        } else {
+            "a proxy is set, but the Ollama service running now was not started by Froglips \
+             (for example it is the Ollama app), so it does not use the proxy and Ollama Cloud \
+             requests would go out from your real IP address. Quit that Ollama service and \
+             start the model from Froglips, or clear the proxy in the Privacy panel."
+        }
+        .to_string(),
+    )
 }
 
 /// What [`restart_if_off_proxy`] did.
@@ -175,6 +229,7 @@ fn judge(
         is_ollama,
         proxy_matches,
         current: alive && is_ollama && proxy_matches,
+        ..OllamaServiceStatus::default()
     }
 }
 
@@ -394,6 +449,61 @@ mod tests {
             exe: PathBuf::from(exe),
             start,
         }
+    }
+
+    #[test]
+    fn ollama_cloud_chats_go_ahead_only_through_our_service_on_the_proxy_in_effect() {
+        let ollama = running("/opt/homebrew/bin/ollama", (100, 7));
+        let listening = |s: OllamaServiceStatus| OllamaServiceStatus {
+            listening: true,
+            ..s
+        };
+        // Ours, on the proxy in effect: nothing in the way.
+        let ours = listening(judge(
+            Some(&started(Some(TOR))),
+            Some(&ollama),
+            "ollama",
+            Some(TOR),
+        ));
+        let s = with_cloud_route(ours.clone(), Some(TOR), None);
+        assert!(s.proxy_set && s.held.is_none() && s.cloud_bypass.is_none());
+        assert_eq!(s.proxy_id, fingerprint(Some(TOR)));
+        // No proxy: whichever service runs is fine.
+        let other = listening(OllamaServiceStatus::default());
+        let s = with_cloud_route(other.clone(), None, None);
+        assert!(!s.proxy_set && s.proxy_id.is_none() && s.cloud_bypass.is_none());
+        // A service Froglips did not start, such as the Ollama app.
+        let why = with_cloud_route(other, Some(TOR), None)
+            .cloud_bypass
+            .unwrap();
+        assert!(
+            why.contains("not started by Froglips") && why.contains("real IP"),
+            "{why}"
+        );
+        // Ours, but started with another proxy and not restarted yet.
+        let stale = listening(judge(
+            Some(&started(None)),
+            Some(&ollama),
+            "ollama",
+            Some(TOR),
+        ));
+        let why = with_cloud_route(stale, Some(TOR), None)
+            .cloud_bypass
+            .unwrap();
+        assert!(why.contains("earlier proxy setting"), "{why}");
+        // Ours on paper, but nothing listens.
+        let down = OllamaServiceStatus {
+            listening: false,
+            ..ours.clone()
+        };
+        let why = with_cloud_route(down, Some(TOR), None)
+            .cloud_bypass
+            .unwrap();
+        assert!(why.contains("no Ollama service is running"), "{why}");
+        // While outbound is held nothing goes, not even through our service.
+        let s = with_cloud_route(ours, Some("socks5h://127.0.0.1:1"), Some("held for now"));
+        assert_eq!(s.held.as_deref(), Some("held for now"));
+        assert!(s.cloud_bypass.unwrap().contains("held for now"));
     }
 
     #[test]

@@ -173,6 +173,7 @@ function openStream(
       maxTokens,
       numCtx: sendCtx,
       keepAlive,
+      askPerson: true,
     });
   }
   // MLX loopback / `:cloud` ollama (the OpenAI-compat /v1 path).
@@ -182,6 +183,7 @@ function openStream(
     temperature,
     topP: top_p,
     maxTokens,
+    askPerson: true,
   });
 }
 

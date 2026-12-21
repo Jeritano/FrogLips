@@ -67,6 +67,8 @@ export async function streamSeatTurn(
         temperature,
         maxTokens,
         signal,
+        // Roundtables are started by the person in this window.
+        askPerson: true,
       });
       break;
     default: {

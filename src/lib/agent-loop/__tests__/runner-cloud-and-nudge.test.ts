@@ -53,6 +53,8 @@ vi.mock("../../tauri-api", () => {
       agentCancelShell: vi.fn(async () => {}),
       agentAuditRecord: auditMock,
       agentSessionMetricsRecord: metricsMock,
+      // No proxy set: Ollama Cloud chats go ahead (see inference-gate.ts).
+      ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
     },
   };
 });

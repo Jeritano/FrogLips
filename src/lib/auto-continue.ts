@@ -5,6 +5,7 @@ import { logDiag } from "./diagnostics";
 import { estimateMessagesTokens } from "./agent-loop/context-manager";
 import { resolveContextTokens } from "./model-context-lookup";
 import { isCloudModel, isOllamaCloudModel } from "./model-locality";
+import { admitOllamaCloudChat } from "./inference-gate";
 import { fenceUntrustedData, stripRoleFraming } from "./agent-loop/untrusted-fence";
 import type { Conversation, Message, ServerStatus } from "../types";
 
@@ -114,6 +115,9 @@ export async function summarizeConversation(
   ];
 
   if (status.backend === "ollama") {
+    // Summarizing is started by the person in this window; an Ollama Cloud
+    // model while a proxy is set needs the same clearance as the chat.
+    await admitOllamaCloudChat(status.model, { askPerson: true, signal });
     // Local models get an explicit window and output cap so the daemon does
     // not silently cut the head of the prompt; the cloud passthrough rejects
     // an options payload, so it gets none.

@@ -1,5 +1,6 @@
 import { hasCredentialShape } from "./secret-redact";
 import { api } from "./tauri-api";
+import { admitOllamaCloudChat } from "./inference-gate";
 import { logDiag } from "./diagnostics";
 import { withTimeout as withTimeoutBase } from "./signal-utils";
 import type { Memory, MemoryMode, MemoryScope, RagHit } from "../types";
@@ -311,6 +312,9 @@ async function embedUncached(
   if (!(await embeddingsReady(signal))) return null;
   const to = withTimeout(signal, MEMORY_FETCH_TIMEOUT_MS);
   try {
+    // An embedding model on Ollama Cloud while a proxy is set: see
+    // inference-gate.ts. Nobody is asked from here.
+    await admitOllamaCloudChat(EMBED_MODEL(), { signal });
     const res = await fetch(`${OLLAMA_BASE}/api/embeddings`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -560,6 +564,8 @@ export async function extractFacts(
   const exchange = `USER: ${userMsg}\n\nASSISTANT: ${assistantMsg}`;
   const to = withTimeout(signal, MEMORY_FETCH_TIMEOUT_MS);
   try {
+    // Runs after the turn, unattended: see inference-gate.ts.
+    await admitOllamaCloudChat(model, { signal });
     const res = await fetch(`${OLLAMA_BASE}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

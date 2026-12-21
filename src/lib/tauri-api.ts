@@ -48,6 +48,15 @@ export interface OllamaServiceStatus {
   proxy_matches: boolean;
   /** All of the above. */
   current: boolean;
+  /** A proxy is set (or outbound is held). */
+  proxy_set: boolean;
+  /** Why nothing but this Mac may be reached now, if outbound is held. */
+  held: string | null;
+  /** Hash of the proxy in effect (never the URL). */
+  proxy_id: string | null;
+  /** Why an Ollama Cloud chat would not go through the proxy now; null when
+   *  it would, or no proxy is set. */
+  cloud_bypass: string | null;
 }
 
 /** Arguments of one Hugging Face model-list request. */

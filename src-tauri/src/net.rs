@@ -64,8 +64,8 @@ pub use relay::*;
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.
 pub const NOT_PROXIED: &[&str] = &[
-    "model downloads and cloud models through an Ollama service Froglips did not start, \
-     such as the Ollama app",
+    "model downloads through an Ollama service Froglips did not start, such as the Ollama \
+     app (Ollama Cloud chats through it ask first, or are refused when nobody can answer)",
 ];
 
 /// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell

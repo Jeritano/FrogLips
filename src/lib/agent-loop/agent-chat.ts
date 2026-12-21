@@ -28,6 +28,7 @@ import { streamMlxAgentChat } from "../mlx-client";
 import { streamNativeAgentChat } from "../native-client";
 import { streamCustomAgentChat } from "../custom-client";
 import {
+  admitOllamaCloudChat,
   shouldBypassInferenceGate,
   withInferenceSlot,
 } from "../inference-gate";
@@ -171,6 +172,17 @@ export async function streamAgentChat(
       onContentChunk,
     );
   };
+
+  if (backend === "ollama") {
+    // Ollama Cloud models while a proxy is set: see inference-gate.ts. A run
+    // may ask only when its egress rule lets a person answer (absent = an
+    // interactive run); Flow cards and remote runs are refused.
+    await admitOllamaCloudChat(opts.model, {
+      askPerson:
+        opts.egressPolicy === undefined || opts.egressPolicy.mode === "ask",
+      signal,
+    });
+  }
 
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= RETRY_MAX; attempt++) {

@@ -2,6 +2,7 @@ import type { Message } from "../types";
 import type { ChatChunk, ReplyUsage } from "./mlx-client";
 import { toOllamaMessages } from "./agent-loop/ollama-client";
 import { withInactivityTimeout } from "./signal-utils";
+import { admitOllamaCloudChat } from "./inference-gate";
 
 /*
  * Plain-chat client for LOCAL Ollama via the native /api/chat endpoint
@@ -32,6 +33,8 @@ export interface OllamaPlainOpts {
   /** Ollama keep_alive ("5m" | "30m" | "-1"). */
   keepAlive?: string;
   signal?: AbortSignal;
+  /** A person at this window can be asked (see `admitOllamaCloudChat`). */
+  askPerson?: boolean;
 }
 
 export async function* streamOllamaPlain(
@@ -41,6 +44,11 @@ export async function* streamOllamaPlain(
   messages: Message[],
   opts: OllamaPlainOpts = {},
 ): AsyncGenerator<ChatChunk> {
+  // Ollama Cloud models while a proxy is set: see inference-gate.ts.
+  await admitOllamaCloudChat(model, {
+    askPerson: opts.askPerson,
+    signal: opts.signal,
+  });
   const options: Record<string, unknown> = {};
   if (opts.numCtx != null) options.num_ctx = opts.numCtx;
   if (opts.maxTokens != null) options.num_predict = opts.maxTokens;

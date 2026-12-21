@@ -9,6 +9,8 @@ vi.mock("../tauri-api", () => ({
     addMessage: (...a: unknown[]) => addMessage(...a),
     updateConversationParams: (...a: unknown[]) => updateConversationParams(...a),
     modelMetadata: vi.fn(async () => null),
+    // No proxy set: Ollama Cloud chats go ahead (see inference-gate.ts).
+    ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
   },
 }));
 

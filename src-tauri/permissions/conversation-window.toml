@@ -135,6 +135,7 @@ commands.allow = [
   "native_load_model",
   "native_unload_model",
   "ollama_library_fetch",
+  "ollama_service_status",
   "open_external",
   "openrouter_has_key",
   "openrouter_list_models",

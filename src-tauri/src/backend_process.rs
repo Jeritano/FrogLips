@@ -1019,10 +1019,59 @@ async fn ollama_port_open(port: u16) -> bool {
 /// Whether the running Ollama service is one Froglips started with the proxy
 /// setting in effect.
 pub async fn ollama_service_status() -> OllamaServiceStatus {
-    match ollama_service::Service::real() {
+    let s = match ollama_service::Service::real() {
         Some(service) => ollama_service::status(&service).await,
-        None => OllamaServiceStatus::default(),
+        None => OllamaServiceStatus {
+            listening: ollama_port_open(OLLAMA_PORT).await,
+            ..OllamaServiceStatus::default()
+        },
+    };
+    let proxy = crate::net::proxy_url();
+    let held = crate::net::outbound_hold();
+    ollama_service::with_cloud_route(s, proxy.as_deref(), held.as_deref())
+}
+
+/// Why a chat with an Ollama Cloud model would not go through the proxy now
+/// (see [`OllamaServiceStatus::cloud_bypass`]); `None` when it would.
+pub async fn ollama_cloud_bypass() -> Option<String> {
+    ollama_service_status().await.cloud_bypass
+}
+
+/// An Ollama model name that runs on ollama.com rather than this Mac.
+pub fn is_ollama_cloud_tag(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains(":cloud") || m.ends_with("-cloud")
+}
+
+/// Whether `model` runs on ollama.com: a cloud tag, or an installed model the
+/// service lists as remote. Errors when the list cannot be read.
+pub async fn ollama_model_is_remote(model: &str) -> Result<bool> {
+    if is_ollama_cloud_tag(model) {
+        return Ok(true);
     }
+    let name = model.to_string();
+    let listed = tokio::task::spawn_blocking(crate::models::list_ollama_models)
+        .await
+        .context("read the Ollama model list")??;
+    Ok(listed.iter().any(|m| m.id == name && m.remote))
+}
+
+/// Refuse an Ollama chat that would reach ollama.com without the proxy: the
+/// model runs on Ollama Cloud and [`ollama_cloud_bypass`] names a reason. For
+/// chats that nobody can be asked about.
+pub async fn check_ollama_cloud_route(model: &str) -> Result<()> {
+    let Some(reason) = ollama_cloud_bypass().await else {
+        return Ok(());
+    };
+    let remote = ollama_model_is_remote(model).await.with_context(|| {
+        format!("Not sent: could not check whether \"{model}\" runs on Ollama Cloud")
+    })?;
+    if remote {
+        return Err(anyhow!(
+            "Not sent: \"{model}\" runs on Ollama Cloud, and {reason}"
+        ));
+    }
+    Ok(())
 }
 
 /// After the proxy setting or the outbound hold changed (`before` is the
@@ -1098,6 +1147,49 @@ mod tests {
         assert!(err.starts_with("settings could not be read"), "{err}");
         crate::net::resume_outbound();
         assert!(ollama_daemon_command(None).is_ok());
+    }
+
+    #[test]
+    fn ollama_cloud_tags_are_recognised() {
+        for m in ["kimi-k2:cloud", "gpt-oss:120b-cloud", " Qwen3:CLOUD "] {
+            assert!(is_ollama_cloud_tag(m), "{m}");
+        }
+        for m in ["llama3.2:3b", "cloudy-model:7b", ""] {
+            assert!(!is_ollama_cloud_tag(m), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ollama_cloud_chat_is_refused_while_a_proxy_is_set_and_the_service_is_not_ours() {
+        // No record of a service Froglips started: whatever listens is not ours.
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".to_string()));
+        let err = check_ollama_cloud_route("kimi-k2:cloud")
+            .await
+            .unwrap_err()
+            .to_string();
+        crate::net::set_proxy(None);
+        assert!(
+            err.starts_with("Not sent: \"kimi-k2:cloud\" runs on Ollama Cloud"),
+            "{err}"
+        );
+        assert!(err.contains("a proxy is set"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn without_a_proxy_ollama_cloud_chats_go_ahead() {
+        crate::net::set_proxy(None);
+        assert!(ollama_cloud_bypass().await.is_none());
+        assert!(check_ollama_cloud_route("kimi-k2:cloud").await.is_ok());
+    }
+
+    #[test]
+    fn the_quick_prompt_checks_the_cloud_route_before_it_sends() {
+        let qp = include_str!("quick_prompt.rs");
+        let body = &qp[qp.find("async fn stream_ollama(").unwrap()..];
+        let check = body
+            .find("crate::backend_process::check_ollama_cloud_route(&model).await?;")
+            .unwrap();
+        assert!(check < body.find(".post(&url)").unwrap());
     }
 
     #[test]

@@ -1328,6 +1328,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                         maxTokens: chatParams.max_tokens ?? undefined,
                         numCtx: sendCtx,
                         keepAlive,
+                        askPerson: true,
                       },
                     )
                   : streamChat(effStatus, plainHistory, {
@@ -1335,6 +1336,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                       temperature: chatParams.temperature ?? undefined,
                       topP: chatParams.top_p ?? undefined,
                       maxTokens: chatParams.max_tokens ?? undefined,
+                      askPerson: true,
                     });
         for await (const chunk of stream) {
           if (chunk.done) {

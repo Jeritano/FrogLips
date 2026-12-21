@@ -480,7 +480,10 @@ export function PrivacyPanel({
             after Froglips quits; Froglips restarts it when the proxy setting
             changes and at its next launch if the setting differs. An Ollama
             service started another way, such as the Ollama app, keeps its own
-            setting until it has been quit and started again.
+            setting until it has been quit and started again. Ollama Cloud
+            models are answered through that service, so while a proxy is set
+            Froglips asks once per session before sending to them through a
+            service that does not use it, and refuses when nobody can answer.
           </p>
           <p className="privacy-muted">
             Honest scope: this hides your IP from the sites these requests

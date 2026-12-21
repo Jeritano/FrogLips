@@ -8,6 +8,18 @@ import { streamCustomAgentChat } from "../../custom-client";
 // The custom / OpenRouter agent path is routed through Rust, not `fetch`, so the
 // retry tests above (which stub `fetch`) never exercise it. Mock the client so
 // we can feed the EXACT Rust-formatted 5xx string and assert the retry fires.
+// No proxy set: Ollama Cloud chats go ahead (see inference-gate.ts).
+vi.mock("../../tauri-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../tauri-api")>();
+  return {
+    ...real,
+    api: {
+      ...real.api,
+      ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
+    },
+  };
+});
+
 vi.mock("../../custom-client", () => ({
   streamCustomAgentChat: vi.fn(),
 }));

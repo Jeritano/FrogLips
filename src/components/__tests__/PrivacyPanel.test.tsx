@@ -399,6 +399,9 @@ describe("PrivacyPanel proxy coverage", () => {
     expect(container.textContent).toContain(
       "started another way, such as the Ollama app, keeps its own setting",
     );
+    expect(container.textContent).toContain(
+      "Froglips asks once per session before sending to them through a service that does not use it, and refuses when nobody can answer",
+    );
   });
 
   it("keeps a saved choice when the pause cannot be recorded for the next launch", async () => {

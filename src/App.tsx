@@ -76,6 +76,7 @@ import {
 } from "./lib/workflow/run-context";
 import { ScheduledWorkflowRunner } from "./lib/workflow/use-scheduled-run";
 import { AskUserHost } from "./components/AskUserHost";
+import { OllamaCloudRouteHost } from "./components/OllamaCloudRouteHost";
 import {
   RoundtableRunProvider,
   useRoundtableRun,
@@ -1022,6 +1023,9 @@ function App() {
       <ScheduledWorkflowRunner status={status} />
       {/* Questions from agent runs in this window (chats and Flow cards). */}
       <AskUserHost />
+      {/* Ollama Cloud chats while a proxy is set and the Ollama service does
+          not use it. */}
+      <OllamaCloudRouteHost />
       {/* Window drag strip — sits at the very top of the window, behind
           everything else (low z-index, pointer-events transparent except
           on this element). titleBarStyle: Overlay strips the OS drag bar

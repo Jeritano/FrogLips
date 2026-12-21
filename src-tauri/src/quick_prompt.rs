@@ -349,6 +349,9 @@ async fn stream_ollama(
     model: String,
     prompt: String,
 ) -> Result<String> {
+    // An Ollama Cloud model is answered by ollama.com through the service,
+    // which may not use the proxy. Nobody can be asked from here.
+    crate::backend_process::check_ollama_cloud_route(&model).await?;
     let url = format!(
         "http://{}:{}/api/chat",
         crate::backend_process::OLLAMA_HOST,
