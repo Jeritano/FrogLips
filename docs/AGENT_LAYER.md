@@ -123,7 +123,9 @@ path. A successful tool call resets the counter.
 > (`wire-messages.ts`). Chat-template role tokens of every supported model
 > family are made inert in all tool results and messages (a zero-width breaker
 > after the first character). A plain-chat send that follows an agent turn
-> re-sends that turn's tool results the same way (`wireHistory`). The stored
+> re-sends that turn's tool results the same way (`wireHistory`). The body of
+> a file dropped or picked into a message goes out the same way, in both
+> modes, under its `--- file:` header, with `source="attached-file"`. The stored
 > transcript keeps the original text,
 > and file text the model copies back into an edit is restored before it is
 > written. The environment block of the system prompt, which survives preset

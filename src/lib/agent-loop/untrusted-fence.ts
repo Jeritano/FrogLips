@@ -1,7 +1,8 @@
 /* ── Untrusted-data fencing ────────────────────────────────────────────────
  *
  * The one place that decides how text the user did not write reaches a model:
- *   - tool results (fenced on the wire, see `ToolResultFencer`),
+ *   - tool results and files dropped or picked into a message (fenced on the
+ *     wire, see `WireMessages`),
  *   - subagent answers, Flow card hand-offs and remote chat messages
  *     (`fenceUntrustedData`),
  *   - third-party one-liners such as MCP and skill descriptions
@@ -181,13 +182,24 @@ export function fenceUntrustedData(
   return fence(stripRoleFraming(text), source, id);
 }
 
-/** One tool result as the model receives it: inert tokens, inside a fence. */
-export function fenceToolOutput(tool: string, body: string, id: string): string {
+/** Content kept byte for byte apart from inert tokens, inside a fence. */
+function fenceContent(body: string, source: string, id: string): string {
   return fence(
     neutralizeSmuggledMarkers(neutralizeRoleTokens(body, { fenceTags: true })),
-    `tool:${tool}`,
+    source,
     id,
   );
+}
+
+/** One tool result as the model receives it: inert tokens, inside a fence. */
+export function fenceToolOutput(tool: string, body: string, id: string): string {
+  return fenceContent(body, `tool:${tool}`, id);
+}
+
+/** A file the user dropped or picked into a message, as the model receives
+ *  it: inert tokens, inside a fence. */
+export function fenceAttachedFile(body: string, id: string): string {
+  return fenceContent(body, "attached-file", id);
 }
 
 /**

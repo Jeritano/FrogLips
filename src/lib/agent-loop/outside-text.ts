@@ -44,6 +44,29 @@ export function skippedAttachment(name: string): string {
   return `\n\n--- file: ${cleanName(name)} ${SKIPPED_NOTE} ---\n`;
 }
 
+/** One inserted file, header and closer with the same id, body between. */
+const FILE_BLOCK = new RegExp(
+  `^(--- file: [^\\n]*? \\[([0-9a-f]{${ID_HEX}})\\] ---)\\n([\\s\\S]*?)\\n(--- end file \\[\\2\\] ---)$`,
+  "gmu",
+);
+
+/**
+ * `text` with the body of every inserted file replaced by `fence(body, i)`,
+ * `i` counting the files from 0. Headers, closers and the text around the
+ * files stay as they are.
+ */
+export function mapAttachmentBodies(
+  text: string,
+  fence: (body: string, index: number) => string,
+): string {
+  let i = 0;
+  return String(text ?? "").replace(
+    FILE_BLOCK,
+    (_m, header: string, _id: string, body: string, closer: string) =>
+      `${header}\n${fence(body, i++)}\n${closer}`,
+  );
+}
+
 export interface UserTextParts {
   /** What the user typed. When the markers do not pair up, only the text
    *  before the first marker that fails to pair. */

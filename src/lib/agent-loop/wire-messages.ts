@@ -1,10 +1,13 @@
 /* How the run's messages look to the model. Every tool result that brings in
- * content is fenced with an id of its own, and role tokens are inert in every
- * message. The displayed and saved history keeps the original text. */
+ * content, and every file dropped or picked into a message, is fenced with an
+ * id of its own, and role tokens are inert in every message. The displayed
+ * and saved history keeps the original text. */
 
 import type { Message } from "../../types";
 import { contentOriginOf } from "./egress";
+import { mapAttachmentBodies } from "./outside-text";
 import {
+  fenceAttachedFile,
   fenceToolOutput,
   neutralizeRoleTokens,
   newFenceId,
@@ -37,10 +40,12 @@ function rowKey(m: Message): string | null {
   return null;
 }
 
-/** The fence id of a row: the same on every send of this session. */
-function fenceIdFor(m: Message): string {
-  const key = rowKey(m);
-  if (!key) return newFenceId();
+/** The fence id of a row, or of its `part`-th inserted file: the same on
+ *  every send of this session. */
+function fenceIdFor(m: Message, part?: number): string {
+  const row = rowKey(m);
+  if (!row) return newFenceId();
+  const key = part == null ? row : `${row}#file${part}`;
   let id = sessionFenceIds.get(key);
   if (id) {
     // Refresh its place so rows still in use are dropped last.
@@ -80,7 +85,13 @@ export class WireMessages {
         : neutralizeRoleTokens(text, { fenceTags: true });
       return { ...m, content };
     }
-    const content = neutralizeRoleTokens(text, { fenceTags: false });
+    // App fences in a user turn (reference data) stay live; a file's own
+    // fence tags are made inert inside its fence.
+    const files =
+      m.role === "user"
+        ? mapAttachmentBodies(text, (body, i) => fenceAttachedFile(body, fenceIdFor(m, i)))
+        : text;
+    const content = neutralizeRoleTokens(files, { fenceTags: false });
     return content === text ? m : { ...m, content };
   }
 }
