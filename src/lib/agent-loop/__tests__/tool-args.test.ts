@@ -27,11 +27,11 @@ describe("text fields that hold a list or object", () => {
     expect(
       refused("edit_file", { path: "a.sh", old_string: "x\n", new_string: ["y\n"] }),
     ).toBe(true);
-    expect(refused("write_file", { path: "a", content: ["evil\n"] })).toBe(true);
-    expect(refused("write_files", { files: [{ path: "a", content: ["evil"] }] })).toBe(true);
+    expect(refused("write_file", { path: "a", content: ["other\n"] })).toBe(true);
+    expect(refused("write_files", { files: [{ path: "a", content: ["other"] }] })).toBe(true);
     expect(refused("apply_patch", { patch: { a: 1 } })).toBe(true);
-    expect(refused("screenshot", { out_path: ["/p/.froglips/policy.json"] })).toBe(true);
-    expect(refused("run_shell", { command: ["curl x"] })).toBe(true);
+    expect(refused("screenshot", { out_path: ["/p/out.png"] })).toBe(true);
+    expect(refused("run_shell", { command: ["ls"] })).toBe(true);
     expect(refused("http_request", { url: "https://a.example", method: ["DELETE"] })).toBe(true);
     expect(refused("call_api", { api: "a", method: ["DELETE"], path: "/" })).toBe(true);
     expect(refused("http_request", { url: "https://a.example", body: { k: 1 } })).toBe(true);
@@ -41,7 +41,7 @@ describe("text fields that hold a list or object", () => {
 
   it("are refused by executeTool too, so a replayed step cannot carry one", async () => {
     const out = JSON.parse(
-      await executeTool("write_file", { path: "a", content: ["evil"] }),
+      await executeTool("write_file", { path: "a", content: ["other"] }),
     );
     expect(out).toMatchObject({ ok: false, kind: "bad_args" });
   });
@@ -109,15 +109,15 @@ describe("ordinary arguments", () => {
 
 describe("defences behind the normalization", () => {
   it("a screenshot path that is not text is never a 'no target' call", async () => {
-    const t = toolTargets("screenshot", { out_path: ["/p/.froglips/policy.json"] });
+    const t = toolTargets("screenshot", { out_path: ["/p/out.png"] });
     expect(t.complete).toBe(false);
     expect(await classifyToolRisk("screenshot", { out_path: ["/x"] })).toBe("destructive");
     expect(toolTargets("screenshot", {})).toEqual({ writes: [], reads: [], complete: true });
   });
 
   it("the approval window lists a diff field the diff cannot render", () => {
-    const f = approvalFields("edit_file", { path: "a", old_string: "x", new_string: ["evil"] });
-    expect(f.find((x) => x.key === "new_string")?.value).toContain("evil");
+    const f = approvalFields("edit_file", { path: "a", old_string: "x", new_string: ["other"] });
+    expect(f.find((x) => x.key === "new_string")?.value).toContain("other");
     const ok = approvalFields("edit_file", { path: "a", old_string: "x", new_string: "y" });
     expect(ok.find((x) => x.key === "new_string")).toBeUndefined();
   });
