@@ -105,6 +105,8 @@ export interface SubagentHandle {
   abortController: AbortController;
   /** Depth at which this subagent was spawned — used by registry inspection. */
   depth: number;
+  /** Stop signal of the run that started it; only that run may list or join it. */
+  owner: AbortSignal;
 }
 
 /** Module-level registry of all spawned-async subagents (in-memory only). */
@@ -191,6 +193,8 @@ function buildSubOpts(
     mcpServerConfigs: parent.mcpServerConfigs,
     projectPolicy: parent.projectPolicy,
     workflowRunId: parent.workflowRunId,
+    // A helper works on the scratchpad of the Flow run that started it.
+    workflowPad: parent.workflowPad,
     // Shared by reference: what the child reads counts for the parent too. The
     // child's prompt was written by a model, so it names no hosts.
     egressPolicy: parent.egressPolicy,
@@ -467,6 +471,7 @@ export async function spawnSubagentAsync(
     prompt_preview: prompt.length > 80 ? `${prompt.slice(0, 80)}...` : prompt,
     abortController: childAbort,
     depth,
+    owner: parent.signal,
   };
   registry.set(id, handle);
   pruneOldHandles();
@@ -479,6 +484,15 @@ export async function spawnSubagentAsync(
   });
 }
 
+/** The handle for `id`, or undefined when `owner` is given and did not start it. */
+function ownedHandle(
+  id: string,
+  owner: AbortSignal | undefined,
+): SubagentHandle | undefined {
+  const h = registry.get(id);
+  return h && (!owner || h.owner === owner) ? h : undefined;
+}
+
 export interface AwaitResultEntry {
   id: string;
   status: "done" | "error" | "timeout" | "cancelled" | "unknown";
@@ -488,17 +502,19 @@ export interface AwaitResultEntry {
 /**
  * Block until all listed subagents finish, or until timeoutMs elapses.
  * Returns a per-id status entry. Finished agents always include their
- * full result string; timed-out ones keep running in the background.
+ * full result string; timed-out ones keep running until the run that started
+ * them ends. With `owner`, ids another run started read as unknown.
  */
 export async function awaitSubagents(
   ids: string[],
   timeoutMs: number,
+  owner?: AbortSignal,
 ): Promise<string> {
   pruneOldHandles();
   if (!Array.isArray(ids) || ids.length === 0) {
     return JSON.stringify({ ok: true, results: [] });
   }
-  const handles = ids.map((id) => ({ id, handle: registry.get(id) }));
+  const handles = ids.map((id) => ({ id, handle: ownedHandle(id, owner) }));
 
   let timeoutHit = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -574,11 +590,13 @@ export interface SubagentSnapshot {
   depth: number;
 }
 
-/** Snapshot of every currently-tracked subagent (running + recent). */
-export function listSubagents(): string {
+/** Snapshot of the tracked subagents (running + recent); with `owner`, only
+ *  those that run started. */
+export function listSubagents(owner?: AbortSignal): string {
   pruneOldHandles();
   const items: SubagentSnapshot[] = [];
   for (const h of registry.values()) {
+    if (owner && h.owner !== owner) continue;
     items.push({
       id: h.id,
       status: h.status,

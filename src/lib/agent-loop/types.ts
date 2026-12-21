@@ -6,6 +6,7 @@ import type {
 } from "../../types";
 import type { CheckpointTurn } from "../tauri-api";
 import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
+import type { ScratchpadRun } from "../workflow/scratchpad";
 
 export type AgentStatus = "idle" | "thinking" | "tool" | "done" | "error";
 
@@ -291,6 +292,12 @@ export interface AgentRunOptions {
    * omitted for interactive chat turns.
    */
   workflowRunId?: number | null;
+  /**
+   * Handle of the Flow run a card belongs to, from the workflow runner. Only a
+   * run holding the handle of the pad in use may call the workflow-only tools;
+   * subagents inherit it. Absent outside a Flow.
+   */
+  workflowPad?: ScratchpadRun | null;
   /**
    * RESUME: prior agent turns rehydrated from a durable checkpoint, to continue
    * an interrupted long run. When present (and non-empty) the runner appends

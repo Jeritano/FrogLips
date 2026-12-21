@@ -588,3 +588,49 @@ describe("runWorkflow — what each card run is told about itself", () => {
     expect(states[1]).toEqual({ carries: [], named: ["status.example.com"] });
   });
 });
+
+describe("runWorkflow — what a card's run holds for the run's length only", () => {
+  it("each card holds the run's scratchpad handle, which ends with the run", async () => {
+    const { isActiveRun } = await import("../scratchpad");
+    const pads: unknown[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      pads.push(opts.workflowPad);
+      expect(isActiveRun(opts.workflowPad)).toBe(true);
+      return "ok";
+    });
+    await runWorkflow(twoCardGraph, {}, { model: "m", workflowId: 7 });
+    expect(pads).toHaveLength(2);
+    expect(pads[0]).toBe(pads[1]);
+    expect(isActiveRun(pads[0] as never)).toBe(false);
+  });
+
+  it("the signal a card runs under is stopped once the run ends", async () => {
+    const signals: AbortSignal[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      signals.push(opts.signal);
+      expect(opts.signal.aborted).toBe(false);
+      return "ok";
+    });
+    const budgeted: WorkflowCard = { ...card("b"), nodeConfig: { maxMs: 60_000 } };
+    await runWorkflow(
+      { cards: [card("a"), budgeted], edges: [{ from: "a", to: "b" }] },
+      {},
+      { model: "m" },
+    );
+    expect(signals).toHaveLength(2);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("Stop from the caller still reaches the cards", async () => {
+    const ctrl = new AbortController();
+    let seen: AbortSignal | null = null;
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seen = opts.signal;
+      ctrl.abort();
+      expect(opts.signal.aborted).toBe(true);
+      return "ok";
+    });
+    await runWorkflow(twoCardGraph, {}, { model: "m", signal: ctrl.signal });
+    expect(seen).not.toBeNull();
+  });
+});

@@ -38,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   agentAuditRecord: vi.fn<(entry: { tool_name: string }) => Promise<void>>(
     async () => undefined,
   ),
+  // These calls stand for a card of the Flow run whose pad is in use.
+  isActiveRun: vi.fn(() => true),
   // Snapshot mock — flipped between null and an active workflow per test.
   scratchpadSnapshot: vi.fn(
     () =>
@@ -85,6 +87,7 @@ vi.mock("../../tauri-api", () => ({
 
 vi.mock("../../workflow/scratchpad", () => ({
   snapshot: mocks.scratchpadSnapshot,
+  isActiveRun: mocks.isActiveRun,
 }));
 
 // Real skill-invocations module — we want the actual counter behaviour

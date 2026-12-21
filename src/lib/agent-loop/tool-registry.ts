@@ -2925,7 +2925,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Run a fresh agent in an isolated context to handle a sub-task. Default mode 'sync' awaits the sub-agent and returns its final text. Pass mode='async' for parallel fan-out — returns {subagent_id, status:'running'} immediately; join with await_subagents. Max recursion depth 3.",
+        "Run a fresh agent in an isolated context to handle a sub-task. Default mode 'sync' awaits the sub-agent and returns its final text. Pass mode='async' for parallel fan-out — returns {subagent_id, status:'running'} immediately; join with await_subagents. Async subagents still running when this run ends are stopped. Max recursion depth 3.",
       parameters: {
         type: "object",
         properties: {
@@ -2963,7 +2963,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Block until all listed subagent_ids finish (or timeout). Returns per-id {id, status, result}. Finished subagents include their full answer; timed-out ones keep running in the background.",
+        "Block until all listed subagent_ids finish (or timeout). Returns per-id {id, status, result}. Finished subagents include their full answer; timed-out ones keep running until this run ends.",
       parameters: {
         type: "object",
         properties: {

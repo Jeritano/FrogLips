@@ -5,7 +5,9 @@ import type { McpServerConfig } from "../../types";
 import { api } from "../tauri-api";
 import { COMPUTER_USE_TOOLS } from "./dispatch";
 import { isMcpToolName, parseMcpToolName } from "./mcp-tools";
+import { REGISTRY_BY_NAME } from "./tool-registry";
 import type { RunOrigin } from "./types";
+import { isActiveRun, type ScratchpadRun } from "../workflow/scratchpad";
 
 export interface ToolPermissions {
   /** Tools the run may call; null = no allowlist in effect. */
@@ -16,6 +18,8 @@ export interface ToolPermissions {
   disabledMcpServers: ReadonlySet<string>;
   /** Whether desktop-control (cu_*) tools are enabled on this machine. */
   computerUse: boolean;
+  /** The Flow run this run belongs to; null outside a Flow. */
+  flowRun: ScratchpadRun | null;
 }
 
 export interface PermissionSources {
@@ -23,13 +27,19 @@ export interface PermissionSources {
   disabledTools?: readonly string[] | null;
   mcpServerConfigs?: readonly McpServerConfig[] | null;
   computerUseEnabled?: boolean;
+  /** Handle of the Flow run the caller belongs to, if any. */
+  workflowPad?: ScratchpadRun | null;
 }
 
 export type PermissionCheck =
   | { ok: true }
   | {
       ok: false;
-      kind: "tool_not_allowed" | "tool_disabled" | "computer_use_disabled";
+      kind:
+        | "tool_not_allowed"
+        | "tool_disabled"
+        | "computer_use_disabled"
+        | "not_in_workflow";
       message: string;
     };
 
@@ -43,6 +53,7 @@ export function resolvePermissions(src: PermissionSources): ToolPermissions {
         .map((s) => s.name),
     ),
     computerUse: src.computerUseEnabled === true,
+    flowRun: src.workflowPad ?? null,
   };
 }
 
@@ -119,10 +130,24 @@ export function isUnattendedRun(
 /** Permissions for a call made outside any run: no lists, no desktop control. */
 export const DEFAULT_PERMISSIONS: ToolPermissions = resolvePermissions({});
 
+/** True for the tools that act on a Flow run's scratchpad and saved skills. */
+export function isWorkflowOnlyTool(name: string): boolean {
+  return REGISTRY_BY_NAME.get(name)?.scope === "workflow-only";
+}
+
 export function checkToolPermission(
   perms: ToolPermissions,
   name: string,
 ): PermissionCheck {
+  // Only the cards of the Flow run whose pad is in use (and their helpers) may
+  // read or change that run's scratchpad and skills.
+  if (isWorkflowOnlyTool(name) && !isActiveRun(perms.flowRun)) {
+    return {
+      ok: false,
+      kind: "not_in_workflow",
+      message: `Tool '${name}' works only inside a running Flow card.`,
+    };
+  }
   if (perms.allow && !perms.allow.has(name)) {
     return {
       ok: false,

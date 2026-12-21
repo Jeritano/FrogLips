@@ -3,6 +3,7 @@ import type { OpenAIToolDef } from "./mcp-tools";
 import { isToolPermitted, resolvePermissions } from "./permissions";
 import type { ToolFitness } from "../model-capabilities";
 import type { McpServerConfig } from "../../types";
+import type { ScratchpadRun } from "../workflow/scratchpad";
 
 /* ── Dynamic system prompt ── */
 
@@ -27,6 +28,9 @@ export function buildSystemPrompt(
   disabledTools: string[] = [],
   mcpServerConfigs: McpServerConfig[] = [],
   computerUseEnabled = false,
+  /** Handle of the Flow run the caller belongs to; the workflow-only tools are
+   *  listed only for it. */
+  workflowPad: ScratchpadRun | null = null,
 ): string {
   // Weak tool-callers (small/abliterated models) tend to narrate or emit
   // near-JSON. A short, explicit format reminder measurably lifts their
@@ -40,6 +44,7 @@ export function buildSystemPrompt(
     disabledTools,
     mcpServerConfigs,
     computerUseEnabled,
+    workflowPad,
   });
   const builtIn = TOOLS.map((t) => t.function.name).filter((name) =>
     isToolPermitted(permissions, name),
