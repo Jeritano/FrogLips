@@ -90,7 +90,7 @@ async fn is_direct_room(client: &reqwest::Client, hs: &str, token: &str, room_id
     if !resp.status().is_success() {
         return false;
     }
-    let Ok(v) = resp.json::<Value>().await else {
+    let Ok(v) = resp.json_capped::<Value>("joined_members").await else {
         return false;
     };
     v.get("joined")
@@ -274,9 +274,14 @@ pub async fn run(ctx: GwCtx) {
     }
 }
 
-/// Reply body: `m.notice`, which bots (including this one) never answer.
+/// Reply body: `m.notice`, which bots (including this one) never answer. An
+/// empty `m.mentions` mentions nobody, and `@room` in the text is broken.
 pub(crate) fn send_payload(part: &str) -> Value {
-    serde_json::json!({ "msgtype": "m.notice", "body": part })
+    serde_json::json!({
+        "msgtype": "m.notice",
+        "body": super::defang::break_room_mentions(part),
+        "m.mentions": {},
+    })
 }
 
 pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
@@ -320,6 +325,14 @@ mod tests {
     #[test]
     fn replies_are_notices() {
         assert_eq!(send_payload("hi")["msgtype"], json!("m.notice"));
+        assert_eq!(send_payload("hi")["body"], json!("hi"));
+    }
+
+    #[test]
+    fn replies_mention_nobody() {
+        let p = send_payload("@room wake up");
+        assert_eq!(p["m.mentions"], json!({}));
+        assert!(!p["body"].as_str().unwrap().contains("@room"));
     }
 
     #[test]

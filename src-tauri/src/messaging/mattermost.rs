@@ -281,6 +281,15 @@ pub async fn run(ctx: GwCtx) {
     }
 }
 
+/// Create-post body. Room-wide mentions (`@channel`, `@all`, `@here`) are
+/// broken, so the post notifies nobody beyond the conversation.
+pub(crate) fn send_payload(target: &str, part: &str) -> Value {
+    serde_json::json!({
+        "channel_id": target,
+        "message": super::defang::break_room_mentions(part),
+    })
+}
+
 pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
     let base = server_base(fields)?;
     let client = super::transport::http_client(30)?;
@@ -289,7 +298,7 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
         let resp = client
             .post(&url)
             .bearer_auth(token)
-            .json(&serde_json::json!({ "channel_id": target, "message": part }))
+            .json(&send_payload(target, &part))
             .send()
             .await
             .map_err(|e| net_err("create post failed", e))?;
@@ -313,6 +322,17 @@ mod tests {
             data["mentions"] = json!(m);
         }
         json!({ "event": "posted", "data": data })
+    }
+
+    #[test]
+    fn payload_cannot_mention_the_room() {
+        let p = send_payload("c1", "@channel @ALL @here: read this, mail me@here.example");
+        let m = p["message"].as_str().unwrap();
+        for w in ["@channel", "@all", "@here:"] {
+            assert!(!m.to_lowercase().contains(w), "{m}");
+        }
+        assert!(m.ends_with("me@here.example"), "{m}");
+        assert_eq!(p["channel_id"], json!("c1"));
     }
 
     #[test]

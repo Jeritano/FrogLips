@@ -12,8 +12,9 @@
 //! which admits direct messages only unless the channel opted in to groups
 //! (and then only when the bot is mentioned). The gateway refuses to start a
 //! channel with an empty allowlist (fail closed). Replies are sent only to a
-//! conversation an allowed sender opened, with links defanged. Secrets (bot
-//! tokens / passwords) live in the Keychain (`messaging:<channel>`), never in
+//! conversation an allowed sender opened, with links defanged and room-wide
+//! mentions broken (Discord, Slack and Matrix replies mention nobody at all).
+//! Secrets (bot tokens / passwords) live in the Keychain (`messaging:<channel>`), never in
 //! events or settings, and are scrubbed from every status and error string.
 
 mod defang;
@@ -964,6 +965,33 @@ mod tests {
                 "install_default",
             ] {
                 assert!(!src.contains(bad), "{name}.rs uses {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn connectors_read_response_bodies_only_within_a_cap() {
+        // Bodies go through transport::CappedBody; reqwest's own readers
+        // buffer whatever the server sends.
+        let files = [
+            ("telegram", include_str!("telegram.rs")),
+            ("discord", include_str!("discord.rs")),
+            ("slack", include_str!("slack.rs")),
+            ("mattermost", include_str!("mattermost.rs")),
+            ("matrix", include_str!("matrix.rs")),
+            ("email", include_str!("email.rs")),
+        ];
+        for (name, src) in files {
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for bad in [
+                ".json::<",
+                ".json().await",
+                ".text().await",
+                ".bytes().await",
+                ".bytes_stream(",
+                ".chunk().await",
+            ] {
+                assert!(!code.contains(bad), "{name}.rs reads a body with {bad}");
             }
         }
     }

@@ -270,9 +270,95 @@ pub fn defang_reply(text: &str) -> String {
     break_markdown(&out)
 }
 
+/// Words that notify everyone in a room when written right after `@`
+/// (Slack, Mattermost, Matrix and Discord spellings).
+const ROOM_WIDE_MENTIONS: &[&str] = &["channel", "here", "everyone", "all", "room"];
+
+/// Put a zero-width space after the `@` of every room-wide mention (`@here`,
+/// `@channel`, `@everyone`, `@all`, `@room`, any case), so no platform reads
+/// it as one. An `@` inside a word, as in an e-mail address, is left alone.
+pub(crate) fn break_room_mentions(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
+        out.push(c);
+        if c != '@' || (i > 0 && chars[i - 1].is_alphanumeric()) {
+            continue;
+        }
+        let rest = &chars[i + 1..];
+        let hit = ROOM_WIDE_MENTIONS.iter().any(|w| {
+            let n = w.chars().count();
+            rest.len() >= n
+                && rest[..n]
+                    .iter()
+                    .zip(w.chars())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b)
+                && rest
+                    .get(n)
+                    .is_none_or(|c| !(c.is_alphanumeric() || *c == '_'))
+        });
+        if hit {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+/// Escape text for a Slack message: `&`, `<` and `>` become entities, so no
+/// `<!here>`, `<!channel>`, `<@user>` or `<url|label>` sequence is honoured.
+pub(crate) fn slack_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_wide_mentions_are_broken_and_addresses_kept() {
+        for s in [
+            "@here look",
+            "@channel",
+            "hey @Everyone!",
+            "(@all) now",
+            "ping @room.",
+            "@here.example",
+            "@ALL, please",
+        ] {
+            let d = break_room_mentions(s);
+            for w in ROOM_WIDE_MENTIONS {
+                assert!(
+                    !d.to_lowercase().contains(&format!("@{w}")),
+                    "{s:?} -> {d:?}"
+                );
+            }
+        }
+        for s in [
+            "Mail bob@here.com or ann@all.example",
+            "@alice and @allison and @heresy",
+            "@all_hands is a group name",
+            "no mentions",
+        ] {
+            assert_eq!(break_room_mentions(s), s);
+        }
+    }
+
+    #[test]
+    fn slack_control_sequences_are_escaped() {
+        let e = slack_escape("<!channel> <!here|here> <@U123> <https://x.example|x> a & b");
+        assert!(!e.contains('<') && !e.contains('>'), "{e}");
+        assert!(e.contains("&lt;!channel&gt;"), "{e}");
+        assert!(e.contains("a &amp; b"), "{e}");
+    }
 
     #[test]
     fn breaks_links_that_carry_data() {

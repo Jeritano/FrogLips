@@ -284,13 +284,16 @@ fn handle_event(ctx: &GwCtx, event: &Value, bot_user_id: &str) {
     emit(ctx, &m.channel, &m.user, &m.user, &m.text);
 }
 
-/// chat.postMessage body with link and media unfurling off.
+/// chat.postMessage body with link and media unfurling off. The text is
+/// escaped and room-wide mentions are broken, so it can notify nobody.
 pub(crate) fn send_payload(target: &str, part: &str) -> Value {
     serde_json::json!({
         "channel": target,
-        "text": part,
+        "text": super::defang::slack_escape(&super::defang::break_room_mentions(part)),
         "unfurl_links": false,
         "unfurl_media": false,
+        "link_names": false,
+        "parse": "none",
     })
 }
 
@@ -328,6 +331,20 @@ mod tests {
         let p = send_payload("C1", "hi");
         assert_eq!(p["unfurl_links"], json!(false));
         assert_eq!(p["unfurl_media"], json!(false));
+        assert_eq!(p["text"], json!("hi"));
+    }
+
+    #[test]
+    fn payload_cannot_mention_the_room() {
+        let p = send_payload(
+            "C1",
+            "<!channel> <!here> <!everyone> <!subteam^S1> <@U1> @here go",
+        );
+        let text = p["text"].as_str().unwrap();
+        assert!(!text.contains('<') && !text.contains('>'), "{text}");
+        assert!(!text.contains("@here"), "{text}");
+        assert_eq!(p["link_names"], json!(false));
+        assert_eq!(p["parse"], json!("none"));
     }
 
     #[test]
