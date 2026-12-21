@@ -1187,6 +1187,9 @@ mod tests {
             ".venvs/mlx/lib/python3.12/site-packages/x.pth",
             ".venvs/other/bin/python",
             ".llmpm/venv/bin/llmpm",
+            // What the launchers' next install fetches.
+            ".npmrc",
+            ".config/uv/uv.toml",
         ] {
             assert!(rows.blocks_write(&home.join(p)), "{p}");
         }

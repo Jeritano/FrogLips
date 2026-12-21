@@ -186,6 +186,7 @@
       { "path": ".pip", "read": false, "write": true, "sandboxDeny": false },
       { "path": ".config/pip", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Application Support/pip", "read": false, "write": true, "sandboxDeny": false },
+      { "path": ".config/uv/uv.toml", "read": false, "write": true, "sandboxDeny": false },
       { "path": ".vscode/extensions", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Application Support/Code/User", "read": false, "write": true, "sandboxDeny": false },
       { "path": "Library/Application Support/Cursor/User", "read": false, "write": true, "sandboxDeny": false },
