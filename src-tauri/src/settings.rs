@@ -126,14 +126,17 @@ pub struct Settings {
     /// real key, not into the forward-compat bag.
     #[serde(default)]
     pub messaging: MessagingConfig,
-    /// Anonymizing egress proxy (2026-06-23): when set, ALL outbound HTTP (web
-    /// tools, cloud model APIs, HuggingFace, MCP, updater) routes through this
-    /// proxy URL — typically Tor (`socks5h://127.0.0.1:9050`). Loopback is never
-    /// proxied, so local Ollama/MLX backends keep working. `None`/empty = direct.
-    /// Applied to the `net` factory on load + save. See `net.rs` for the (honest)
-    /// scope + limits.
+    /// Outbound proxy URL, typically Tor (`socks5h://127.0.0.1:9050`). Every
+    /// client from `net.rs` uses it: web tools, cloud model APIs, model catalogs
+    /// and the updater. Loopback is never proxied, so local Ollama/MLX backends
+    /// keep working. `None`/empty = direct. Applied on load and save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_proxy: Option<String>,
+    /// The proxy URL the user confirmed cannot reach their local network. Web
+    /// tools need it for a proxy that resolves names and is not Tor. It counts
+    /// only while it equals `web_proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_proxy_confirmed: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -357,6 +360,14 @@ pub struct CustomBackend {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Whether this server may be on this Mac or the local network. Unset means
+    /// it was saved before this choice existed, and keeps the old yes. Off
+    /// still allows an address that itself is local, such as `192.168.1.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_lan: Option<bool>,
+    /// The user agreed to send the key over plain http, readable on the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_http_key: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -499,7 +510,7 @@ fn write_secrets(map: &std::collections::BTreeMap<String, String>) -> bool {
 
 /// Masked marker returned to the webview in place of a real API key — the
 /// frontend never needs the plaintext, only whether a key is set.
-const REDACTED_MARKER: &str = "__keychain__";
+pub const REDACTED_MARKER: &str = "__keychain__";
 
 /// Whether to keep API keys in a 0600 file instead of the macOS Keychain.
 /// L16: this used to key off `FROGLIPS_SETTINGS_DIR`, so relocating the config
@@ -715,6 +726,11 @@ pub fn settings_path_for_diagnostics() -> Option<PathBuf> {
     settings_path()
 }
 
+/// Where [`load`] moves a settings file it cannot parse.
+pub fn quarantine_path(settings: &std::path::Path) -> PathBuf {
+    settings.with_file_name("settings.json.corrupt")
+}
+
 /// Load settings with API keys resolved from the Keychain. Performs a
 /// one-time migration: any plaintext key still present in settings.json is
 /// moved into the Keychain and blanked on disk.
@@ -736,7 +752,7 @@ pub fn load() -> Settings {
             // with defaults against a now-absent path (a fresh file is
             // written on the next save).
             Err(e) => {
-                let quarantine = p.with_file_name("settings.json.corrupt");
+                let quarantine = quarantine_path(&p);
                 let _ = std::fs::rename(&p, &quarantine);
                 crate::diagnostics::warn_with(
                     "settings",
@@ -834,9 +850,10 @@ pub fn lock_for_update() -> std::sync::MutexGuard<'static, ()> {
 /// Persist settings. API keys are written to the macOS Keychain and replaced
 /// with an empty placeholder in settings.json so no secret is stored cleartext.
 pub fn save(s: &Settings) -> std::io::Result<()> {
-    // Apply the anonymizing proxy immediately so new HTTP clients pick it up
-    // without a restart (long-lived Lazy clients still need one — see net.rs).
-    crate::net::set_proxy(s.web_proxy.clone());
+    // Applies to the next request; cached clients are tied to their proxy.
+    // Settings without a proxy keep the active one (see net::proxy_for_save).
+    let (proxy, confirmed) =
+        crate::net::proxy_for_save(s.web_proxy.clone(), s.web_proxy_confirmed.clone());
     let Some(p) = settings_path() else {
         return Ok(());
     };
@@ -845,6 +862,8 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     }
     // Clone so we can strip keys for disk without disturbing the caller's copy.
     let mut on_disk = s.clone();
+    on_disk.web_proxy = proxy;
+    on_disk.web_proxy_confirmed = confirmed;
     if let Some(backends) = on_disk.custom_backends.as_mut() {
         for b in backends.iter_mut() {
             match b.api_key.take() {
@@ -1021,6 +1040,33 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_save_from_settings_that_failed_to_load_keeps_the_proxy() {
+        with_tempdir(|dir| {
+            let tor = Some("socks5h://127.0.0.1:9050".to_string());
+            // The proxy as startup applied it, then the file breaks mid-session.
+            crate::net::set_proxy(tor.clone());
+            std::fs::write(dir.join("settings.json"), b"{\"web_proxy\":").unwrap();
+            let mut s = load();
+            assert_eq!(s.web_proxy, None);
+            s.setup_complete = Some(true);
+            save(&s).expect("save");
+            assert_eq!(crate::net::proxy_url(), tor);
+            let back = load();
+            assert_eq!(back.web_proxy, tor);
+            assert_eq!(back.setup_complete, Some(true));
+            // Turning it off is the user's explicit choice, and that sticks.
+            crate::net::set_proxy(None);
+            save(&Settings {
+                web_proxy: None,
+                ..back
+            })
+            .expect("save");
+            assert_eq!(load().web_proxy, None);
+            assert!(!crate::net::proxy_enabled());
+        });
+    }
+
     /// `atomic_write` must replace the target's contents and must never
     /// leave a `.tmp-` file behind on success.
     #[test]
@@ -1116,6 +1162,7 @@ mod tests {
                     base_url: "https://example.com".into(),
                     model: "m".into(),
                     api_key: Some("sk-secret-value".into()),
+                    ..Default::default()
                 }]),
                 ..Default::default()
             };
@@ -1211,6 +1258,7 @@ mod tests {
                     base_url: "https://example.com".into(),
                     model: "m".into(),
                     api_key: Some("sk-secret-value".into()),
+                    ..Default::default()
                 }]),
                 ..Default::default()
             };

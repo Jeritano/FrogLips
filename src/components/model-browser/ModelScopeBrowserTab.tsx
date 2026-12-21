@@ -24,10 +24,47 @@ interface MsModel {
   cover: string | null; // optional banner URL
 }
 
-/** Org avatar with graceful fallback to the initial-letter chip on load error. */
+/** Loaded card images by address, shared by every card that shows the same org
+ *  avatar. Bounded so a long browsing session does not keep every picture. */
+const imageCache = new Map<string, Promise<string | null>>();
+const IMAGE_CACHE_MAX = 300;
+
+function loadImage(url: string): Promise<string | null> {
+  let p = imageCache.get(url);
+  if (!p) {
+    p = api.modelscopeImage(url).catch(() => null);
+    if (imageCache.size >= IMAGE_CACHE_MAX) {
+      const oldest = imageCache.keys().next().value;
+      if (oldest !== undefined) imageCache.delete(oldest);
+    }
+    imageCache.set(url, p);
+  }
+  return p;
+}
+
+/** A ModelScope image, loaded through the app. `null` until it arrives or
+ *  when it cannot be loaded. */
+function useMsImage(url: string | null): string | null {
+  const [data, setData] = useState<string | null>(null);
+  useEffect(() => {
+    setData(null);
+    if (!url) return;
+    let live = true;
+    void loadImage(url).then((d) => {
+      if (live) setData(d);
+    });
+    return () => {
+      live = false;
+    };
+  }, [url]);
+  return data;
+}
+
+/** Org avatar with graceful fallback to the initial-letter chip. */
 function MsAvatar({ src, initial }: { src: string | null; initial: string }) {
+  const data = useMsImage(src);
   const [broken, setBroken] = useState(false);
-  if (!src || broken) {
+  if (!data || broken) {
     return (
       <div className="hfl-avatar" aria-hidden>
         {initial}
@@ -37,12 +74,16 @@ function MsAvatar({ src, initial }: { src: string | null; initial: string }) {
   return (
     <img
       className="hfl-avatar-img"
-      src={src}
+      src={data}
       alt=""
-      loading="lazy"
       onError={() => setBroken(true)}
     />
   );
+}
+
+function MsCover({ src }: { src: string }) {
+  const data = useMsImage(src);
+  return data ? <img className="hfl-cover" src={data} alt="" /> : null;
 }
 
 /**
@@ -70,7 +111,7 @@ export function ModelScopeBrowserTab({
   const getSettings = useSettingsGetter();
   const updateSettings = useUpdateSettings();
 
-  // Proxied through Rust (ModelScope's API sends no CORS headers).
+  // Through Rust: the proxy applies, and ModelScope's API sends no CORS headers.
   const load = useCallback(async (q: string) => {
     setLoading(true);
     setErr(null);
@@ -109,6 +150,7 @@ export function ModelScopeBrowserTab({
           base_url: MS_INFERENCE_BASE,
           model: repo,
           api_key: token.trim(),
+          allow_lan: false,
         };
         await updateSettings({
           custom_backends: [...existing.filter((b) => b.id !== cb.id), cb],
@@ -196,14 +238,7 @@ export function ModelScopeBrowserTab({
             const isConnected = connected === repo;
             return (
               <div className="hfl-card" key={repo}>
-                {m.cover && (
-                  <img
-                    className="hfl-cover"
-                    src={m.cover}
-                    alt=""
-                    loading="lazy"
-                  />
-                )}
+                {m.cover && <MsCover src={m.cover} />}
                 <div className="hfl-card-head">
                   <MsAvatar src={m.avatar} initial={initial} />
                   <div className="hfl-card-id" title={repo}>

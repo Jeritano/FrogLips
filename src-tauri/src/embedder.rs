@@ -57,6 +57,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::time::Duration;
 
+use crate::net::{read_json_capped_blocking, read_text_capped_blocking, ERROR_BODY_BYTES};
+
 pub const HASHED_ID: &str = "hashed-v1";
 pub const OLLAMA_MODEL: &str = "nomic-embed-text";
 /// Fingerprint for the (partial) in-process candle embedder. Stored in
@@ -69,6 +71,8 @@ const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
 /// Chunks per `/api/embed` call. Ollama handles large batches fine; 64 keeps
 /// per-request latency and payload size sane for 512-char chunks.
 const BATCH: usize = 64;
+/// A full batch of embeddings is about 1 MiB of JSON.
+const MAX_BODY: usize = 32 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const EMBED_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -147,7 +151,7 @@ impl Embedder {
 fn probe_client() -> &'static reqwest::blocking::Client {
     static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        crate::net::blocking_client_builder()
+        crate::net::loopback_blocking_client_builder()
             .timeout(PROBE_TIMEOUT)
             .build()
             .expect("build probe client")
@@ -157,7 +161,7 @@ fn probe_client() -> &'static reqwest::blocking::Client {
 fn embed_client() -> &'static reqwest::blocking::Client {
     static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        crate::net::blocking_client_builder()
+        crate::net::loopback_blocking_client_builder()
             .timeout(EMBED_TIMEOUT)
             .build()
             .expect("build embed client")
@@ -181,7 +185,7 @@ fn ollama_has_embed_model() -> bool {
     if !resp.status().is_success() {
         return false;
     }
-    let Ok(tags) = resp.json::<Tags>() else {
+    let Ok(tags) = read_json_capped_blocking::<Tags>(resp, MAX_BODY) else {
         return false;
     };
     tags.models.iter().any(|m| m.name.starts_with(OLLAMA_MODEL))
@@ -207,11 +211,12 @@ fn ollama_embed_batch(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
             .context("POST /api/embed")?;
         if !resp.status().is_success() {
             let st = resp.status();
-            let body = resp.text().unwrap_or_default();
+            let body = read_text_capped_blocking(resp, ERROR_BODY_BYTES);
             let snippet: String = body.chars().take(200).collect();
             anyhow::bail!("ollama embed failed ({st}): {snippet}");
         }
-        let parsed: EmbedResp = resp.json().context("parse /api/embed response")?;
+        let parsed: EmbedResp =
+            read_json_capped_blocking(resp, MAX_BODY).context("parse /api/embed response")?;
         if parsed.embeddings.len() != chunk.len() {
             anyhow::bail!(
                 "ollama embed returned {} vectors for {} inputs",

@@ -25,8 +25,7 @@ import { api, MAIN_WINDOW_ONLY, type RunCheckpoint } from "../lib/tauri-api";
 import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib/memory-client";
 import type { ConfirmDecision } from "../lib/agent-loop";
 import type { ConfirmContext } from "../lib/agent-loop/types";
-import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { checkForUpdate } from "../lib/updater";
 import type { AgentMetrics, AgentStatus } from "../lib/agent-loop";
 import type {
   ChatImage,
@@ -630,13 +629,14 @@ export function ChatWindow({
         return;
       }
       setUpdateMsg(`Update available: v${upd.version}. Downloading…`);
-      await upd.downloadAndInstall();
+      // Installs, then relaunches the app.
+      await upd.install();
       setUpdateMsg("Installed. Relaunching…");
-      await relaunch();
     } catch (e) {
       // Updates are installed from the main window only.
       setUpdateMsg(
-        String(e).includes("not allowed")
+        String(e).includes("not allowed") ||
+          String(e).includes(MAIN_WINDOW_ONLY)
           ? MAIN_WINDOW_ONLY
           : `Update failed: ${e}`,
       );

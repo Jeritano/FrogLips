@@ -5,6 +5,7 @@ use super::fs::{
     MAX_READ_BYTES,
 };
 use super::injection_scan;
+use crate::parse_helper::{self, Job};
 
 /* ── find_definition / find_references ───────────────────────────────────── */
 
@@ -73,14 +74,9 @@ pub struct PdfResult {
 
 pub async fn read_pdf(path: String, limit: Option<u64>) -> Result<PdfResult, String> {
     let resolved = validate_for_read(&path).map_err(err_string)?;
-    // Pre-read size cap (sec audit 2026-06). read_pdf previously slurped the
-    // whole file with no bound and handed it to pdf-extract, whose FlateDecode
-    // inflation is unbounded — a small compression-bomb PDF can expand to GBs and
-    // OOM the app (the `limit` arg only truncates OUTPUT text). read_file and the
-    // RAG ingest path both pre-cap by file size; this path didn't. Reject
-    // oversized input up front. (Bounds the compressed input; the residual
-    // expansion-ratio risk is a recoverable local self-DoS, and extraction runs
-    // on a blocking thread whose panics are isolated into a tool error.)
+    // Bounds the file itself, read without following links. What it inflates
+    // to, and how deep it nests, is bounded by the parser child (see
+    // parse_helper).
     const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
     let bytes = super::safe_io::read_async(&resolved, MAX_PDF_BYTES)
         .await
@@ -91,29 +87,27 @@ pub async fn read_pdf(path: String, limit: Option<u64>) -> Result<PdfResult, Str
         ))));
     }
     let total = bytes.len() as u64;
-    // pdf-extract is sync + can block — push to a blocking thread.
-    let extracted = tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&bytes))
+    let parsed = parse_helper::parse(Job::PdfText, bytes)
         .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(ToolError::invalid(format!("pdf extract failed: {e}"))))?;
+    let full_len = parsed.total_len;
+    let mut content = parsed.into_text();
     let cap = limit.unwrap_or(MAX_READ_BYTES as u64) as usize;
-    let truncated = extracted.len() > cap;
-    let bytes_read = extracted.len().min(cap) as u64;
-    let content = if truncated {
-        // Clamp to a char boundary so slicing non-Latin text never panics mid-codepoint.
-        let mut boundary = cap.min(extracted.len());
-        while boundary > 0 && !extracted.is_char_boundary(boundary) {
+    if content.len() > cap {
+        // Cut on a character boundary.
+        let mut boundary = cap;
+        while !content.is_char_boundary(boundary) {
             boundary -= 1;
         }
-        let mut s = extracted[..boundary].to_string();
-        s.push_str(&format!(
-            "\n[... truncated — full text is {} chars]",
-            extracted.len()
+        content.truncate(boundary);
+    }
+    let bytes_read = content.len() as u64;
+    let truncated = bytes_read < full_len;
+    if truncated {
+        content.push_str(&format!(
+            "\n[... truncated — full text is {full_len} bytes]"
         ));
-        s
-    } else {
-        extracted
-    };
+    }
     // PDFs are often pulled from the web or user-shared sources — scan the
     // extracted text for prompt-injection patterns before handing it back
     // to the agent.

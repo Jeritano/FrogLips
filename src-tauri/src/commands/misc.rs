@@ -794,6 +794,13 @@ fn validate_settings_patch(
                 if !(base.starts_with("http://") || base.starts_with("https://")) {
                     return Err(format!("custom_backends[{i}] base_url must be http(s)"));
                 }
+                // Only when a key is being entered, so a list with an older
+                // entry can still be saved. Every request checks it again.
+                let new_key = o.get("api_key").and_then(|v| v.as_str());
+                if new_key.is_some_and(|k| !k.is_empty() && k != settings::REDACTED_MARKER) {
+                    let allow = o.get("allow_http_key").and_then(|v| v.as_bool());
+                    crate::custom_backend::check_key_transport(base, allow)?;
+                }
             }
         }
     }
@@ -962,6 +969,13 @@ pub fn settings_set(
         }
     }
     let updated: settings::Settings = serde_json::from_value(current).map_err(|e| e.to_string())?;
+    // Only a patch that names the proxy changes it; other saves keep it.
+    if patch_obj.contains_key("web_proxy") {
+        crate::net::set_proxy(updated.web_proxy.clone());
+    }
+    if patch_obj.contains_key("web_proxy_confirmed") {
+        crate::net::set_confirmed_proxy(updated.web_proxy_confirmed.clone());
+    }
     settings::save(&updated).map_err(|e| e.to_string())?;
     // Code review M5: notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
@@ -993,16 +1007,19 @@ pub fn setup_complete_set(value: bool) -> Result<(), String> {
     settings::save(&s).map_err(|e| e.to_string())
 }
 
-/// Egress-proxy status for the header indicator: whether an anonymizing proxy is
-/// configured and, if so, whether its host:port answers right now. `reachable`
-/// is null when no proxy is set.
+/// Proxy status for the Privacy panel.
 #[tauri::command]
-pub async fn web_proxy_status() -> serde_json::Value {
-    serde_json::json!({
-        "enabled": crate::net::proxy_enabled(),
-        "url": crate::net::proxy_url(),
-        "reachable": crate::net::proxy_reachable().await,
-    })
+pub async fn web_proxy_status() -> crate::net::ProxyStatus {
+    crate::net::proxy_status().await
+}
+
+/// Let connections leave this Mac again after the user saved their proxy
+/// choice in the Privacy panel, ending a hold from an unreadable settings file
+/// on this launch and the next ones.
+#[tauri::command]
+pub fn web_proxy_resume() -> Result<(), String> {
+    crate::health::clear("network");
+    crate::net::end_proxy_choice_hold(settings::settings_path_for_diagnostics().as_deref())
 }
 
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */
@@ -1238,6 +1255,20 @@ mod settings_validation_tests {
                 "real settings key wrongly rejected: {patch}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_backend_key_over_plain_http_needs_the_users_choice() {
+        let patch = |key: &str, extra: &str| {
+            obj(&format!(
+                r#"{{"custom_backends":[{{"id":"b","name":"B","base_url":"http://192.168.1.5:8000","model":"m","api_key":"{key}"{extra}}}]}}"#
+            ))
+        };
+        assert!(validate_settings_patch(&patch("sk-1", "")).is_err());
+        assert!(validate_settings_patch(&patch("sk-1", r#","allow_http_key":true"#)).is_ok());
+        // Without a new key the list still saves.
+        assert!(validate_settings_patch(&patch("", "")).is_ok());
+        assert!(validate_settings_patch(&patch("__keychain__", "")).is_ok());
     }
 
     #[test]

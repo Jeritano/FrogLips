@@ -393,6 +393,12 @@ export interface CustomBackend {
   base_url: string;
   model: string;
   api_key?: string | null;
+  /** May lead to this Mac or the local network. Unset: saved before this
+   *  choice existed, which keeps that. False: only an address that itself is
+   *  local (192.168.1.5, nas.local). */
+  allow_lan?: boolean | null;
+  /** Agreed to send the key over plain http, readable on the network. */
+  allow_http_key?: boolean | null;
 }
 
 export interface SavedApi {
@@ -476,10 +482,12 @@ export interface AppSettings {
    *  Bot token lives in the Keychain, never here — this holds only the enable
    *  flag + allowed-sender allowlist. Absent (legacy/fresh) → gateway off. */
   messaging?: MessagingConfig | null;
-  /** Anonymizing egress proxy (e.g. `socks5h://127.0.0.1:9050` for Tor). When
-   *  set, all outbound HTTP routes through it; loopback (local backends) is
-   *  never proxied. Empty/absent = direct. See net.rs for the honest scope. */
+  /** Outbound proxy (e.g. `socks5h://127.0.0.1:9050` for Tor). Requests from
+   *  the app's Rust side use it; loopback (local backends) is never proxied.
+   *  Empty/absent = direct. See net.rs for what is covered. */
   web_proxy?: string | null;
+  /** The proxy URL the user confirmed cannot reach their local network. */
+  web_proxy_confirmed?: string | null;
 }
 
 /** Per-channel messaging gateway config. Secrets (tokens/passwords) live in the

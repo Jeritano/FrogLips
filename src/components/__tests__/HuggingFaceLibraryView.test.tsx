@@ -2,17 +2,25 @@
  * Tests for the new HuggingFaceLibraryView.
  *
  * We mount the view directly (NOT through ModelBrowser) so we can drive
- * the props in isolation. The app's HF catalog command is mocked to
- * return predictable repos and report URL params we can assert on.
+ * the props in isolation. The Hugging Face command is stubbed to return
+ * predictable repos and record the requests we can assert on. The webview
+ * itself never fetches the catalog.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
-const hfApiGet = vi.hoisted(() => vi.fn());
-vi.mock("../../lib/tauri-api", () => ({ api: { hfApiGet } }));
-
 import { HuggingFaceLibraryView } from "../HuggingFaceLibraryView";
+import { hfCalls, setHfAnswers } from "./hf-command-stub";
+
+vi.mock("../../lib/tauri-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/tauri-api")>();
+  const hf = await import("./hf-command-stub");
+  return {
+    ...real,
+    api: { ...real.api, hfListModels: hf.hfListModels, hfRepoFiles: hf.hfRepoFiles },
+  };
+});
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -63,15 +71,11 @@ const SAMPLE_MODELS = [
 
 /** Answers the app's HF catalog command; `calls` holds the full URLs. */
 function mockFetch() {
-  const calls: string[] = [];
-  const fn = hfApiGet.mockImplementation(async (path: string) => {
-    calls.push(`https://huggingface.co${path}`);
-    return { status: 200, total_count: 2898041, body: SAMPLE_MODELS };
-  });
+  setHfAnswers({ models: SAMPLE_MODELS, total: 2898041 });
   globalThis.fetch = vi.fn(async () => {
     throw new Error("the webview must not fetch HF directly");
   }) as unknown as typeof fetch;
-  return { fn, calls };
+  return { calls: hfCalls };
 }
 
 async function flush() {
@@ -104,14 +108,11 @@ function mountView(
 }
 
 describe("HuggingFaceLibraryView", () => {
-  let originalFetch: typeof fetch | undefined;
   beforeEach(() => {
-    originalFetch = globalThis.fetch;
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
   afterEach(() => {
     vi.useRealTimers();
-    if (originalFetch) globalThis.fetch = originalFetch;
   });
 
   it("renders sidebar + toolbar skeleton on first mount, then cards once fetch resolves", async () => {

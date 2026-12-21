@@ -194,45 +194,6 @@ fn strip_ansi_and_progress(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod hf_api_tests {
-    use super::hf_api_url;
-
-    #[test]
-    fn catalog_routes_are_fetched_from_huggingface() {
-        for path in [
-            "/api/models",
-            "/api/models?limit=60&search=qwen&filter=mlx%2Cgguf",
-            "/api/models/Qwen/Qwen2.5-0.5B/tree/main",
-            "/api/models/org/name@main",
-        ] {
-            let url = hf_api_url(path).unwrap();
-            assert_eq!(url.host_str(), Some("huggingface.co"), "{path}");
-            assert_eq!(url.scheme(), "https");
-        }
-    }
-
-    #[test]
-    fn anything_else_is_refused() {
-        for path in [
-            "",
-            "/",
-            "/api/whoami-v2",
-            "/api/modelsx",
-            "/api/models/../whoami-v2",
-            "/api/models/%2e%2e/whoami-v2",
-            "/api/models//evil.example",
-            "@evil.example/api/models",
-            ".evil.example/api/models",
-            ":8443/api/models",
-            "/api/models\\..\\x",
-            "/api/models#frag",
-        ] {
-            assert!(hf_api_url(path).is_err(), "{path}");
-        }
-    }
-}
-
-#[cfg(test)]
 mod strip_tests {
     use super::strip_ansi_and_progress;
 
@@ -366,6 +327,8 @@ fn emit_pull_frame(
 #[tauri::command]
 pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<String, String> {
     validate_ollama_name(&name)?;
+    // Downloads wait while the proxy choice is unknown.
+    crate::net::check_not_held()?;
     // Cloud models (`<name>:cloud`) aren't a local download — Ollama serves
     // them remotely and the pull only resolves once the user is signed in to
     // ollama.com. If the first pull fails with an auth error, run
@@ -565,6 +528,8 @@ fn hf_download_env(cmd: &mut tokio::process::Command) {
 #[tauri::command]
 pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     validate_hf_repo(&repo_id)?;
+    // Downloads wait while the proxy choice is unknown.
+    crate::net::check_not_held()?;
     // Single-flight: mark this repo as downloading and hold the guard for the
     // whole pull. Refuse if a download is already in flight for it — a second
     // concurrent downloader races the same `.incomplete` blobs and corrupts the
@@ -616,95 +581,6 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
         }
     }
     Err(last_err)
-}
-
-/// Largest Hugging Face catalog answer accepted.
-const HF_API_MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// A Hugging Face catalog answer: HTTP status, the `x-total-count` header, and
-/// the JSON body (null unless the status is a success).
-#[derive(serde::Serialize)]
-pub struct HfApiAnswer {
-    status: u16,
-    total_count: Option<u64>,
-    body: serde_json::Value,
-}
-
-/// The huggingface.co URL for a model-catalog route (`/api/models...`), or an
-/// error for anything else.
-fn hf_api_url(path: &str) -> Result<reqwest::Url, String> {
-    let route = path.split(['?', '#']).next().unwrap_or_default();
-    let catalog = route == "/api/models" || route.starts_with("/api/models/");
-    if !catalog || route.contains("..") || route.contains("//") || route.contains('\\') {
-        return Err("only Hugging Face model catalog routes can be fetched".into());
-    }
-    let url = reqwest::Url::parse(&format!("https://huggingface.co{path}"))
-        .map_err(|e| format!("bad Hugging Face route: {e}"))?;
-    let still_catalog = url.path() == "/api/models" || url.path().starts_with("/api/models/");
-    match url.host_str() {
-        Some("huggingface.co") if still_catalog && url.fragment().is_none() => Ok(url),
-        _ => Err("only Hugging Face model catalog routes can be fetched".into()),
-    }
-}
-
-/// GETs a Hugging Face model-catalog route for the model browser. Goes through
-/// the configured proxy; redirects stay on huggingface.co; the body is capped.
-#[tauri::command]
-pub async fn hf_api_get(path: String) -> Result<HfApiAnswer, String> {
-    let url = hf_api_url(&path)?;
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 5 && attempt.url().host_str() == Some("huggingface.co") {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("couldn't reach HuggingFace: {e}"))?;
-    let status = resp.status();
-    let total_count = resp
-        .headers()
-        .get("x-total-count")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse().ok());
-    if !status.is_success() {
-        return Ok(HfApiAnswer {
-            status: status.as_u16(),
-            total_count,
-            body: serde_json::Value::Null,
-        });
-    }
-    if resp
-        .content_length()
-        .is_some_and(|n| n as usize > HF_API_MAX_BYTES)
-    {
-        return Err("HuggingFace answer is too large".into());
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("couldn't read the HuggingFace answer: {e}"))?
-    {
-        if buf.len() + chunk.len() > HF_API_MAX_BYTES {
-            return Err("HuggingFace answer is too large".into());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    let body = serde_json::from_slice(&buf)
-        .map_err(|e| format!("HuggingFace sent an unreadable answer: {e}"))?;
-    Ok(HfApiAnswer {
-        status: status.as_u16(),
-        total_count,
-        body,
-    })
 }
 
 /// True while a HuggingFace pull is in flight for `repo_id`. The frontend uses

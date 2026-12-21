@@ -53,6 +53,8 @@ pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
 /// `backend_process` but kept local so this module has no cross-dep on the
 /// process layer for a plain discovery call.
 const OLLAMA_API_BASE: &str = "http://127.0.0.1:11434";
+/// Far above any real answer from the daemon.
+const OLLAMA_MAX_BODY: usize = 32 * 1024 * 1024;
 
 /// Discover installed Ollama models. Prefers the daemon's HTTP API
 /// (`GET /api/tags`) — it's more robust than parsing `ollama list`'s
@@ -101,7 +103,7 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
     // Blocking reqwest client (the `blocking` feature is already enabled in
     // Cargo.toml). list_ollama_models runs inside a `blocking(...)` task, so a
     // synchronous client is correct here and avoids spinning up a runtime.
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::net::loopback_blocking_client_builder()
         .timeout(Duration::from_secs(5))
         .build()
         .context("failed to build ollama http client")?;
@@ -115,7 +117,8 @@ fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
             resp.status()
         ));
     }
-    let parsed: TagsResponse = resp.json().context("invalid /api/tags JSON")?;
+    let parsed: TagsResponse = crate::net::read_json_capped_blocking(resp, OLLAMA_MAX_BODY)
+        .context("invalid /api/tags JSON")?;
     let mut out: Vec<ModelEntry> = parsed
         .models
         .into_iter()
@@ -284,7 +287,7 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         capabilities: Option<Vec<String>>,
     }
 
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::net::loopback_blocking_client_builder()
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
@@ -296,7 +299,7 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
     if !resp.status().is_success() {
         return None;
     }
-    let parsed: ShowResponse = resp.json().ok()?;
+    let parsed: ShowResponse = crate::net::read_json_capped_blocking(resp, OLLAMA_MAX_BODY).ok()?;
 
     // Context: prefer the Modelfile `num_ctx` (the active window), else the
     // architectural `*.context_length`.

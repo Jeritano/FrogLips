@@ -11,7 +11,7 @@ use crate::backend_process::ServerStatus;
 /// the model picker / setup wizard hammer this; one shared client with the 1s
 /// probe ceiling is reused for the app's lifetime. (Perf audit 2026-06.)
 static OLLAMA_PROBE_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
+    crate::net::loopback_client_builder()
         .timeout(std::time::Duration::from_secs(1))
         .build()
         .expect("build ollama-probe http client")

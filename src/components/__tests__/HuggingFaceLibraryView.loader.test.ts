@@ -1,14 +1,11 @@
 /**
  * Unit tests for the loader helpers in hf-library/loader.ts.
  *
- * Covers URL construction, fan-out for multi-task selection, and the
+ * Covers request construction, fan-out for multi-task selection, and the
  * client-side filter helpers (apps / providers / params). The catalog is
- * fetched through the app's `hfApiGet` command, never by the webview.
+ * fetched through the app's Hugging Face commands, never by the webview.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-
-const hfApiGet = vi.hoisted(() => vi.fn());
-vi.mock("../../lib/tauri-api", () => ({ api: { hfApiGet } }));
 import {
   loadHuggingFace,
   matchesApps,
@@ -17,20 +14,23 @@ import {
   extractParams,
   type HfModel,
 } from "../hf-library/loader";
+import { hfCalls, setHfAnswers } from "./hf-command-stub";
 
-function stubFetch(returnValue: HfModel[] = []): {
-  calls: string[];
-  fn: ReturnType<typeof vi.fn>;
-} {
-  const calls: string[] = [];
-  const fn = hfApiGet.mockImplementation(async (path: string) => {
-    calls.push(`https://huggingface.co${path}`);
-    return { status: 200, total_count: 5, body: returnValue };
-  });
+vi.mock("../../lib/tauri-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/tauri-api")>();
+  const hf = await import("./hf-command-stub");
+  return {
+    ...real,
+    api: { ...real.api, hfListModels: hf.hfListModels, hfRepoFiles: hf.hfRepoFiles },
+  };
+});
+
+function stubFetch(returnValue: HfModel[] = []): { calls: string[] } {
+  setHfAnswers({ models: returnValue, total: 5 });
   globalThis.fetch = vi.fn(async () => {
     throw new Error("the webview must not fetch HF directly");
   }) as unknown as typeof fetch;
-  return { calls, fn };
+  return { calls: hfCalls };
 }
 
 describe("loadHuggingFace", () => {
@@ -95,8 +95,8 @@ describe("loadHuggingFace", () => {
   });
 
   it("propagates abort via AbortSignal", async () => {
-    // A hung request: the app never answers, the abort still ends the wait.
-    hfApiGet.mockImplementation(() => new Promise(() => {}));
+    // A request that never answers; only the abort can settle it.
+    setHfAnswers({ hang: true });
     const ctrl = new AbortController();
     const p = loadHuggingFace({
       query: "",
@@ -172,11 +172,7 @@ describe("client-side filter helpers", () => {
 
 describe("catalog errors", () => {
   it("reports the HTTP status the app saw", async () => {
-    hfApiGet.mockResolvedValueOnce({
-      status: 429,
-      total_count: null,
-      body: null,
-    });
+    setHfAnswers({ error: "Hugging Face returned HTTP 429" });
     await expect(
       loadHuggingFace({
         query: "",
@@ -187,6 +183,6 @@ describe("catalog errors", () => {
         offset: 0,
         signal: new AbortController().signal,
       }),
-    ).rejects.toThrow("HF API 429");
+    ).rejects.toThrow("Hugging Face returned HTTP 429");
   });
 });

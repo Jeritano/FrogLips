@@ -23,7 +23,6 @@
     "core:window:allow-close",
     "core:window:allow-set-focus",
     "main-window",
-    "updater:default",
     "process:default",
     "process:allow-restart",
     "dialog:default",

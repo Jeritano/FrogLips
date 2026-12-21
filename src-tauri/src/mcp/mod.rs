@@ -44,41 +44,7 @@ const STDERR_CAP: usize = 16 * 1024;
 /// but a sane upper bound so a misbehaving server can't OOM us.
 const MAX_RESULT_BYTES: usize = 512 * 1024;
 
-/// Deserialize a JSON response body with a hard byte cap (streaming chunks,
-/// aborts before buffering more than `max`). `resp.json()` / `.bytes()` buffer
-/// the entire body first, so a hostile server could force a huge allocation;
-/// this caps it. Used by the OAuth handshake (discovery/registration/token)
-/// where the peer is attacker-influenced. Sec audit (2026-06).
-pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
-    mut resp: reqwest::Response,
-    max: usize,
-) -> anyhow::Result<T> {
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("response body read")? {
-        if buf.len() + chunk.len() > max {
-            anyhow::bail!("response exceeds {max} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buf).context("response JSON parse")
-}
-
-/// Read a response body to a lossy UTF-8 string with a hard byte cap, for
-/// ERROR-path diagnostics (a snippet of a non-2xx body). `resp.text()` buffers
-/// the whole body first, so a hostile authorization server could force an
-/// unbounded allocation on the failure branch — the success branch already
-/// uses `read_json_capped`. Best-effort: returns whatever was read (caps by
-/// stopping early), never errors. Sec audit (2026-06, round 3).
-pub(crate) async fn read_text_capped(mut resp: reqwest::Response, max: usize) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if buf.len() + chunk.len() > max {
-            break; // cap reached — keep the prefix we have for the message
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
+pub(crate) use crate::net::{read_json_capped, read_text_capped};
 
 /// Version advertised in the `MCP-Protocol-Version` header on the remote
 /// (streamable-HTTP) transport. Independent of the `protocolVersion` sent in
@@ -1122,53 +1088,11 @@ async fn finish_start(handle: Arc<ServerHandle>, name: String) -> Result<Vec<Too
 /// metadata hostnames). Loopback + LAN are allowed so a locally-hosted MCP
 /// server (`http://127.0.0.1:port/mcp`) works — same posture as the
 /// custom-backend SSRF guard.
-/// True if `ip` is in the SSRF-blocked address space: cloud-metadata,
-/// link-local, unspecified, multicast, limited-broadcast, or the
-/// reserved/future / benchmarking / protocol-assignment ranges. Loopback
-/// (`127.0.0.0/8`, `::1`) and RFC1918 LAN (`10/8`, `172.16/12`, `192.168/16`)
-/// are deliberately NOT blocked so a locally-hosted MCP server works — same
-/// posture as the custom-backend SSRF guard. `169.254.0.0/16` (link-local)
-/// already covers the AWS/GCP/Azure metadata IP `169.254.169.254`; Alibaba's
-/// `100.100.100.200` is added explicitly because it lives in the CGNAT range,
-/// not link-local. The broadcast / reserved-range additions keep this guard in
-/// lockstep with `agent::web::is_safe_v4` (audit A29) — these ranges are never a
-/// legitimate MCP endpoint, so blocking them costs nothing and closes the
-/// divergence a discovery URL could otherwise probe. LOW (security, 2026-06).
+/// True if `ip` can never be an MCP server: cloud metadata and the reserved
+/// ranges. This Mac and the local network are fine. Shared with custom backends
+/// and the web tools, see `net::ip_allowed`.
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || oct == [100, 100, 100, 200]
-                // Reserved/non-global ranges std's predicates miss (A29):
-                // 240.0.0.0/4 (reserved/future), 198.18.0.0/15 (benchmarking,
-                // RFC2544), 192.0.0.0/24 (IETF protocol assignments).
-                || oct[0] >= 240
-                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-        }
-        IpAddr::V6(v6) => {
-            // Canonicalize IPv4-in-IPv6 forms FIRST: `::ffff:a.b.c.d`
-            // (mapped) and `::a.b.c.d` (compatible) route to the embedded v4
-            // address, so they must be subjected to the v4 block list — else
-            // `::ffff:169.254.169.254` reaches cloud metadata (SSRF bypass).
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                // `to_ipv4()` also matches `::ffff:0:0/96`; the mapped case is
-                // already handled above, so this covers `::a.b.c.d` compatible.
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            let segs = v6.segments();
-            let link_local = (segs[0] & 0xffc0) == 0xfe80;
-            link_local || v6.is_unspecified() || v6.is_multicast()
-        }
-    }
+    !crate::net::ip_allowed(&ip, crate::net::Reach::Lan)
 }
 
 /// Build an SSRF-hardened HTTP client for ONE url: validate the scheme/host,
@@ -1200,30 +1124,16 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
 /// block + metadata-hostname block. This is the first gate; the authoritative
 /// SSRF defense is [`resolve_pinned_addrs`], which resolves the hostname and
 /// rechecks every resolved IP (and pins the connection to them).
-fn validate_remote_url(raw: &str) -> Result<()> {
-    use std::net::IpAddr;
+pub(crate) fn validate_remote_url(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
     match url.scheme() {
         "http" | "https" => {}
         s => bail!("unsupported url scheme '{s}' (http/https only)"),
     }
     let host = url.host_str().ok_or_else(|| anyhow!("url has no host"))?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            bail!("host {host} is not an allowed address");
-        }
-    } else {
-        let h = host.trim_end_matches('.').to_ascii_lowercase();
-        const METADATA_HOSTS: &[&str] = &[
-            "metadata",
-            "metadata.google.internal",
-            "instance-data",
-            "instance-data.ec2.internal",
-        ];
-        if METADATA_HOSTS.contains(&h.as_str()) {
-            bail!("host {host} is not allowed");
-        }
+    // The address and metadata-name rules shared with custom backends.
+    if !crate::net::host_allowed(host, crate::net::Reach::Lan) {
+        bail!("host {host} is not an allowed address");
     }
     Ok(())
 }
@@ -1641,6 +1551,28 @@ mod tests {
         assert!(validate_remote_url("not a url").is_err());
         // Alibaba metadata IP (CGNAT range, not link-local) is blocked too.
         assert!(validate_remote_url("https://100.100.100.200/").is_err());
+    }
+
+    #[test]
+    fn remote_hosts_follow_the_shared_check() {
+        for host in [
+            "metadata",
+            "metadata.goog",
+            "METADATA.google.internal.",
+            "instance-data.ec2.internal",
+            "169.254.169.254",
+            "[fe80::1]",
+            "localhost",
+            "nas.local",
+            "192.168.1.5",
+            "mcp.example.com",
+        ] {
+            let ours = validate_remote_url(&format!("https://{host}/mcp")).is_ok();
+            let shared = crate::net::host_allowed(host, crate::net::Reach::Lan);
+            assert_eq!(ours, shared, "{host}");
+        }
+        assert!(validate_remote_url("https://metadata.goog/").is_err());
+        assert!(validate_remote_url("http://nas.local:8000/mcp").is_ok());
     }
 
     #[test]

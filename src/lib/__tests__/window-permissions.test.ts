@@ -26,6 +26,8 @@ const MAIN_ONLY = new Set([
   "llmpm_install",
   "llmpm_serve",
   "llmpm_stop",
+  "app_update_check",
+  "app_update_install",
 ]);
 
 function resolveImport(from: string, spec: string): string | null {

@@ -11,7 +11,6 @@ import { Button, Input, Spinner } from "./ui";
 import { Download, Heart } from "lucide-react";
 import { PIPELINE_COLOR } from "./hf-library/constants";
 import { extractParams, type HfModel } from "./hf-library/loader";
-import { hfGet } from "../lib/hf-api";
 
 const LLMPM_BACKEND_ID = "llmpm-local";
 
@@ -189,16 +188,14 @@ export function LlmpmPanel({
     setSearching(true);
     setSearchErr(null);
     try {
-      const params = new URLSearchParams({
-        limit: "60",
+      const res = await api.hfListModels({
+        limit: 60,
         sort: "downloads",
-        direction: "-1",
-        filter: "gguf",
-        full: "true",
+        filter: ["gguf"],
+        full: true,
+        search: q.trim(),
       });
-      if (q.trim()) params.set("search", q.trim());
-      const { data } = await hfGet<HfModel[]>(`/api/models?${params}`);
-      setHits(Array.isArray(data) ? data : []);
+      setHits(Array.isArray(res.models) ? (res.models as HfModel[]) : []);
     } catch (err) {
       setSearchErr(
         err instanceof Error ? err.message : "couldn't reach HuggingFace",
@@ -249,6 +246,8 @@ export function LlmpmPanel({
             base_url: status.base_url,
             model: repo,
             api_key: null,
+            // The llmpm server runs on this Mac.
+            allow_lan: true,
           };
           await updateSettings({
             custom_backends: [

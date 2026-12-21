@@ -1,6 +1,7 @@
 /* ── Auto-update check ───────────────────────────────────────────────────────
  *
- * Thin wrapper over @tauri-apps/plugin-updater. A check surfaces a tasteful
+ * The check and the install run in Rust (app_update_check / app_update_install),
+ * so they use the proxy from the Privacy panel. A check surfaces a tasteful
  * "update available" affordance; it NEVER auto-downloads.
  *
  * Outcome contract (so callers can tell the three cases apart instead of
@@ -17,6 +18,7 @@
  */
 
 import { logDiag } from "./diagnostics";
+import { api } from "./tauri-api";
 
 export interface UpdateInfo {
   version: string;
@@ -25,10 +27,9 @@ export interface UpdateInfo {
 }
 
 export async function checkForUpdate(): Promise<UpdateInfo | null> {
-  let update: Awaited<ReturnType<typeof import("@tauri-apps/plugin-updater").check>>;
+  let update: { version: string } | null;
   try {
-    const { check } = await import("@tauri-apps/plugin-updater");
-    update = await check();
+    update = await api.appUpdateCheck();
   } catch (err) {
     // Endpoint unreachable / offline / dev build / private-repo manifest not
     // yet hosted. Log it, then re-throw so a manual check can report "Update
@@ -43,10 +44,11 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
     throw err instanceof Error ? err : new Error(String(err));
   }
   if (!update) return null;
+  const { version } = update;
   return {
-    version: update.version,
+    version,
     install: async () => {
-      await update.downloadAndInstall();
+      await api.appUpdateInstall(version);
       try {
         const { relaunch } = await import("@tauri-apps/plugin-process");
         await relaunch();

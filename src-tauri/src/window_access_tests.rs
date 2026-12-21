@@ -50,6 +50,8 @@ const MAIN_ONLY: &[&str] = &[
     "llmpm_install",
     "llmpm_serve",
     "llmpm_stop",
+    "app_update_check",
+    "app_update_install",
 ];
 
 #[test]

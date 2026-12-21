@@ -1,9 +1,7 @@
-//! ModelScope catalog proxy. The ModelScope model APIs
-//! (`PUT modelscope.cn/api/v1/dolphin/models` and the inference list) do not
-//! send CORS headers, so the webview can't fetch them directly (unlike
-//! HuggingFace). We proxy here through reqwest and hand back a trimmed,
-//! typed model list with avatar/cover image URLs so the frontend can render
-//! cards matching the ModelScope site.
+//! ModelScope catalog. Requests run here so they use the proxy, and because the
+//! ModelScope model APIs (`PUT modelscope.cn/api/v1/dolphin/models` and the
+//! inference list) send no CORS headers. The frontend gets a trimmed, typed
+//! model list, and loads the avatar/cover images through `modelscope_image`.
 //!
 //! Inference is unrelated to this command — a ModelScope model is *used* via
 //! its OpenAI-compatible endpoint (`api-inference.modelscope.cn/v1`) registered
@@ -11,6 +9,8 @@
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+
+use crate::net::{self, SharedClient};
 
 #[derive(Serialize, Clone, Default)]
 pub struct MsModel {
@@ -34,43 +34,77 @@ pub struct MsModel {
     pub cover: Option<String>,
 }
 
-/// Goes through the configured proxy like every other outbound client.
-fn ms_client() -> Result<reqwest::Client, String> {
-    crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client: {e}"))
+static CLIENT: SharedClient = SharedClient::new(|b| {
+    b.timeout(std::time::Duration::from_secs(15))
+        .redirect(net::redirects_within(is_modelscope_host))
+});
+
+fn is_modelscope_host(host: &str) -> bool {
+    host == "modelscope.cn" || host.ends_with(".modelscope.cn")
 }
 
-/// Cap on a single ModelScope response body. This is the only outbound HTTP
-/// surface in the app that previously did an unbounded `resp.json()`; a
-/// compromised/MITM'd host could OOM us. 8 MiB is far above any real
-/// model-catalog page.
+/// Far above any real model-catalog page.
 const MS_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Cap on the per-org dolphin fan-out so a response listing hundreds of
 /// distinct orgs can't trigger a burst of hundreds of parallel PUTs.
 const MS_MAX_ORG_FANOUT: usize = 16;
 
-/// Bounded JSON read — streams the body and aborts past `MS_MAX_BYTES`.
-async fn read_json_capped(resp: reqwest::Response) -> Result<serde_json::Value, String> {
-    if let Some(len) = resp.content_length() {
-        if len as usize > MS_MAX_BYTES {
-            return Err(format!("ModelScope response too large ({len} bytes)"));
-        }
-    }
-    let mut resp = resp;
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
+async fn read_json(resp: reqwest::Response) -> Result<serde_json::Value, String> {
+    net::read_json_capped(resp, MS_MAX_BYTES)
         .await
-        .map_err(|e| format!("ModelScope body error: {e}"))?
-    {
-        if buf.len() + chunk.len() > MS_MAX_BYTES {
-            return Err("ModelScope response exceeds size cap".into());
-        }
-        buf.extend_from_slice(&chunk);
+        .map_err(|e| format!("ModelScope: {e}"))
+}
+
+const IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A page of cards asks for many images at once; load a few at a time.
+static IMAGE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+
+/// Load a card image from ModelScope and return it as a `data:` URL.
+#[tauri::command]
+pub async fn modelscope_image(url: String) -> Result<String, String> {
+    let url = image_url(&url)?;
+    let _slot = IMAGE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    let resp = CLIENT
+        .get()
+        .map_err(|e| e.to_string())?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("ModelScope image failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("ModelScope returned HTTP {}", resp.status()));
     }
-    serde_json::from_slice(&buf).map_err(|e| format!("ModelScope bad JSON: {e}"))
+    let bytes = net::read_limited(resp, IMAGE_MAX_BYTES)
+        .await
+        .map_err(|e| format!("ModelScope image: {e}"))?;
+    let kind = image_type(&bytes).ok_or("ModelScope image has an unknown format")?;
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{kind};base64,{data}"))
+}
+
+fn image_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|e| format!("bad image url: {e}"))?;
+    let known = url.host_str().is_some_and(is_modelscope_host) && url.port().is_none();
+    if url.scheme() != "https" || !known {
+        return Err("not a ModelScope image".into());
+    }
+    Ok(url)
+}
+
+/// The type of a picture by its first bytes; the server's word is not taken.
+fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// One dolphin catalog search by `name`, returning the raw model objects.
@@ -94,7 +128,7 @@ async fn dolphin_search(
     if !resp.status().is_success() {
         return Err(format!("ModelScope returned HTTP {}", resp.status()));
     }
-    let v: serde_json::Value = read_json_capped(resp).await?;
+    let v: serde_json::Value = read_json(resp).await?;
     // The model array lives at Data.Model.Models (older builds: Data.Models).
     Ok(v["Data"]["Model"]["Models"]
         .as_array()
@@ -150,7 +184,7 @@ async fn inference_models(client: &reqwest::Client) -> Result<Vec<(String, i64)>
     if !resp.status().is_success() {
         return Err(format!("ModelScope returned HTTP {}", resp.status()));
     }
-    let v: serde_json::Value = read_json_capped(resp).await?;
+    let v: serde_json::Value = read_json(resp).await?;
     let mut out = Vec::new();
     for m in v["data"].as_array().cloned().unwrap_or_default() {
         let id = m["id"].as_str().unwrap_or_default().to_string();
@@ -172,29 +206,13 @@ async fn inference_models(client: &reqwest::Client) -> Result<Vec<(String, i64)>
 ///   * Query → the dolphin catalog search (richer metadata) by name.
 #[tauri::command]
 pub async fn modelscope_search(query: Option<String>) -> Result<Vec<MsModel>, String> {
-    let mut out = search(query).await?;
-    if crate::net::proxy_enabled() {
-        without_images(&mut out);
-    }
-    Ok(out)
-}
-
-/// Drops image URLs: the webview loads them directly, outside the proxy.
-fn without_images(models: &mut [MsModel]) {
-    for m in models {
-        m.avatar = None;
-        m.cover = None;
-    }
-}
-
-async fn search(query: Option<String>) -> Result<Vec<MsModel>, String> {
     let name = query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let client = ms_client()?;
+    let client = CLIENT.get().map_err(|e| e.to_string())?;
 
     // ── Search: dolphin by name (already carries avatar/cover/downloads/stars) ──
     if let Some(q) = name {
@@ -285,4 +303,33 @@ async fn search(query: Option<String>) -> Result<Vec<MsModel>, String> {
             .then_with(|| a.repo.cmp(&b.repo))
     });
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_load_from_modelscope_only() {
+        assert!(image_url("https://resouces.modelscope.cn/avatar/a.png").is_ok());
+        assert!(image_url("https://modelscope.cn/a.jpg").is_ok());
+        for bad in [
+            "http://modelscope.cn/a.png",
+            "https://modelscope.cn.example.com/a.png",
+            "https://evilmodelscope.cn/a.png",
+            "https://modelscope.cn:8443/a.png",
+            "https://127.0.0.1/a.png",
+            "file:///etc/hosts",
+        ] {
+            assert!(image_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_pictures_count_as_images() {
+        assert_eq!(image_type(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"<svg onload=x>"), None);
+        assert_eq!(image_type(b""), None);
+    }
 }

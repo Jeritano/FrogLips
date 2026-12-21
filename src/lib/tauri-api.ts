@@ -15,6 +15,60 @@ function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
   });
 }
 
+/** Proxy status for the Privacy panel. */
+export interface ProxyStatus {
+  enabled: boolean;
+  url: string | null;
+  /** Whether the proxy answers; null when none is set. */
+  reachable: boolean | null;
+  /** The proxy looks names up, so none are looked up on this Mac. */
+  remote_dns: boolean;
+  /** Web tools wait for the user to confirm this proxy cannot reach the
+   *  local network. */
+  needs_confirmation: boolean;
+  /** Why nothing but this Mac may be reached until the proxy choice is saved. */
+  held: string | null;
+  /** Outbound paths that do not use the proxy yet. */
+  not_covered: string[];
+}
+
+/** Arguments of one Hugging Face model-list request. */
+export interface HfModelQuery {
+  search?: string;
+  /** Empty means the site's own order (trending). */
+  sort?: string;
+  task?: string | null;
+  filter?: string[];
+  inference?: boolean;
+  full?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+/** Settle with `p`, or reject as soon as `signal` aborts. The command itself
+ *  still finishes in the background; its result is dropped. */
+export function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
  * `src-tauri/src/commands/agent.rs`. Only the fields a given tool family
@@ -340,8 +394,29 @@ export const api = {
   /** Current serve status. */
   llmpmServeStatus: () => invoke<LlmpmServeStatus>("llmpm_serve_status"),
 
-  /** Search the ModelScope text-gen catalog (proxied through Rust — their API
-   *  sends no CORS headers so the webview can't fetch it directly). */
+  /** One page of the Hugging Face model list. */
+  hfListModels: (query: HfModelQuery, signal?: AbortSignal) =>
+    abortable(
+      invoke<{ models: unknown[]; total_count: number | null }>(
+        "hf_list_models",
+        { query },
+      ),
+      signal,
+    ),
+  /** Top-level files of a Hugging Face model repo. */
+  hfRepoFiles: (repo: string, signal?: AbortSignal) =>
+    abortable(invoke<unknown[]>("hf_repo_files", { repo }), signal),
+  /** A ModelScope card image as a `data:` URL. */
+  modelscopeImage: (url: string) =>
+    invoke<string>("modelscope_image", { url }),
+  /** Look for an app update; null when up to date. */
+  appUpdateCheck: () =>
+    invoke<{ version: string } | null>("app_update_check"),
+  /** Download and install the version the last check found. */
+  appUpdateInstall: (version: string) =>
+    invoke<void>("app_update_install", { version }),
+
+  /** Search the ModelScope text-gen catalog. */
   modelscopeSearch: (query?: string) =>
     invoke<
       {
@@ -365,13 +440,6 @@ export const api = {
   pullOllamaModel: (name: string) =>
     invoke<string>("pull_ollama_model", { name }),
   pullHfModel: (repoId: string) => invoke<string>("pull_hf_model", { repoId }),
-  /** GET a Hugging Face model-catalog route (`/api/models...`) through the
-   *  app, so the proxy setting applies. `body` is null on an error status. */
-  hfApiGet: (path: string) =>
-    invoke<{ status: number; total_count: number | null; body: unknown }>(
-      "hf_api_get",
-      { path },
-    ),
   // True while a HuggingFace pull is in flight for this repo. Used to refuse
   // auto-starting a model that is still downloading (which would spawn a second
   // racing downloader and corrupt the pull).
@@ -1200,12 +1268,10 @@ export const api = {
   settingsGet: () => invoke<AppSettings>("settings_get"),
   settingsSet: (patch: Partial<AppSettings>) =>
     invoke<AppSettings>("settings_set", { patch }),
-  // Anonymizing-egress-proxy status for the Privacy panel indicator:
-  // { enabled, url, reachable } (reachable is null when no proxy is set).
-  webProxyStatus: () =>
-    invoke<{ enabled: boolean; url: string | null; reachable: boolean | null }>(
-      "web_proxy_status",
-    ),
+  // Proxy status for the Privacy panel (reachable is null when no proxy is set).
+  webProxyStatus: () => invoke<ProxyStatus>("web_proxy_status"),
+  // Lets connections leave this Mac again after the proxy choice was saved.
+  webProxyResume: () => invoke<void>("web_proxy_resume"),
 
   // First-run setup wizard
   setupCompleteGet: () => invoke<boolean>("setup_complete_get"),

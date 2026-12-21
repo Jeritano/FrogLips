@@ -123,8 +123,7 @@ impl MlxEndpoint {
 pub fn loopback_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_proxy()
+        crate::net::loopback_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build loopback http client")
@@ -760,6 +759,26 @@ mod tests {
     use super::*;
     use reqwest::{Method, StatusCode};
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[test]
+    fn the_server_stays_offline_with_or_without_a_proxy() {
+        let offline = || {
+            let env = child_env();
+            let has = |k: &str, v: &str| env.iter().any(|(a, b)| a == k && b == v);
+            has("HF_HUB_OFFLINE", "1") && has("TRANSFORMERS_OFFLINE", "1")
+        };
+        assert!(offline());
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
+        assert!(offline());
+        // No proxy setting reaches it: it never connects anywhere.
+        assert!(!child_env()
+            .iter()
+            .any(|(k, _)| k.to_string_lossy().to_ascii_uppercase().contains("PROXY")));
+        crate::net::set_proxy(None);
+        crate::net::hold_outbound("settings could not be read");
+        assert!(offline());
+        crate::net::resume_outbound();
+    }
 
     async fn first_event(child: &mut Child) -> GuardEvent {
         let mut line = String::new();

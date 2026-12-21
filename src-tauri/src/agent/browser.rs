@@ -6,17 +6,25 @@
 //!
 //! ## Safety model
 //!
-//! - URLs passed to `browser_navigate` must pass the same SSRF allowlist used
-//!   by `agent::web::web_fetch`: no loopback / RFC1918 / link-local / `.local`
-//!   / `.internal` hosts, and the hostname must resolve to addresses that all
-//!   fall in safe ranges. Closes the obvious "drive the agent to
-//!   `http://localhost:1313/admin` and click stuff" hole.
+//! - URLs passed to `browser_navigate` must pass the same checks as
+//!   `agent::web::web_fetch`: http(s) or `data:`, a web port, and a public
+//!   address. That gives a clear error before Chrome starts.
+//! - Chrome itself connects only through a [`crate::net::Relay`] on loopback:
+//!   every connection it opens, including redirects, subresources, iframes and
+//!   WebSockets, is checked there like a web-tool request and made to the
+//!   address that was checked, or through the proxy from the Privacy panel.
+//!   Chrome looks up no names itself, and loopback goes through the relay too.
 //! - The browser binary is **not** bundled — chromiumoxide spawns whatever
 //!   Chrome/Chromium it finds on `PATH`. The tool description surfaces this.
 //! - One persistent browser instance per process. The page is treated like a
 //!   REPL — agent can navigate, click, fill, screenshot. `browser_close`
 //!   drops the instance. The Tauri exit handler also force-closes on app
 //!   shutdown via [`shutdown_browser`].
+//! - The address of the open page is checked again before and after every
+//!   action, because a page can navigate on its own or after a click.
+//! - Once a run holds content it did not write, the main frame is held to the
+//!   site it opened: a move to another site is stopped before it is sent and
+//!   comes back to the agent as `redirect_to`.
 //! - There is no escape hatch. No `skip_safety`, no `--no-sandbox` flag
 //!   plumbed in, no localhost override.
 
@@ -76,57 +84,39 @@ pub struct BrowserTextResult {
 // ─── SSRF pre-flight (shared between enabled / disabled builds so tests can
 // exercise it without compiling chromiumoxide) ─────────────────────────────
 
-/// Pre-flight check for a URL the agent wants to navigate to. Re-uses the
-/// same allowlist that `web_fetch` enforces. Returns `Ok(())` if the URL is
-/// safe to hand off to CDP, otherwise a user-facing error string.
-/// Returns the parsed URL plus the validated-safe resolved addresses (empty for
-/// `data:` URLs). The caller PINS Chrome's resolver to these addresses so the
-/// browser can't re-resolve the host at connect time to an internal address —
-/// closing the DNS-rebinding TOCTOU. Without that pin the validation here is
-/// best-effort only (validate-time DNS != Chrome's connect-time DNS).
+/// Check a URL the agent wants to open, with the rules of `web_fetch`.
+/// `data:` URLs carry their content and reach nothing themselves.
 #[allow(dead_code)] // tests + enabled-backend reach this; disabled-backend doesn't.
-pub async fn validate_navigate_url(
-    url_str: &str,
-) -> Result<(url::Url, Vec<std::net::SocketAddr>), String> {
+pub async fn validate_navigate_url(url_str: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(url_str)
         .map_err(|e| err_string(ToolError::invalid(format!("bad url: {e}"))))?;
-    // CDP can drive `file://`, `chrome://`, `data:` URLs to bypass network —
-    // restrict to http(s) and data: (data: is harmless, useful for tests).
-    let addrs = match url.scheme() {
+    match url.scheme() {
         "http" | "https" => {
-            let host = url.host_str().unwrap_or("").to_string();
-            if !super::web::is_safe_public_host(&host) {
-                return Err(err_string(ToolError::Protected {
-                    message: format!(
-                        "host '{host}' is private/loopback/link-local — blocked to prevent SSRF"
-                    ),
-                }));
-            }
-            let port = url.port_or_known_default().unwrap_or(443);
-            // L6: gate the destination port like web_fetch/http_request do —
-            // don't let the agent drive Chrome to public-IP service ports
-            // (6379/22/…). Standard web ports only for navigation.
-            if !super::web::web_port_allowed(port) {
-                return Err(err_string(ToolError::Protected {
-                    message: format!(
-                        "destination port {port} not allowed for navigation (SSRF / port-scan guard)"
-                    ),
-                }));
-            }
-            // Resolve and verify every A/AAAA record lands in a safe range.
-            super::web::resolve_to_safe_addrs(&host, port).await?
+            super::web::route_public(&url, &super::web::web_port_allowed).await?;
         }
-        "data" => {
-            // data: URLs carry their payload inline; no network reach.
-            Vec::new()
-        }
+        "data" => {}
         other => {
             return Err(err_string(ToolError::invalid(format!(
                 "scheme '{other}' not allowed (use http/https/data:)"
             ))));
         }
-    };
-    Ok((url, addrs))
+    }
+    Ok(url)
+}
+
+/// Chrome flags that send every connection through the relay on `relay_port`.
+#[allow(dead_code)]
+fn chrome_network_args(relay_port: u16) -> Vec<String> {
+    vec![
+        format!("--proxy-server=socks5://127.0.0.1:{relay_port}"),
+        // Chrome sends loopback addresses directly unless told otherwise.
+        "--proxy-bypass-list=<-loopback>".to_string(),
+        // Names go to the relay; Chrome looks nothing up itself.
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string(),
+        // WebRTC and QUIC could otherwise connect around the relay.
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        "--disable-quic".to_string(),
+    ]
 }
 
 #[cfg(feature = "browser-automation")]
@@ -147,12 +137,11 @@ mod backend {
         handler: tokio::task::JoinHandle<()>,
         /// Task that decides every main-frame page load (see [`hold_site`]).
         nav_guard: tokio::task::JoinHandle<()>,
-        /// The host this session's Chrome was launched pinned to (via
-        /// `--host-resolver-rules`), or `None` if launched without a pin (only
-        /// reachable for a `data:`-first navigation). When the next navigate
-        /// targets a different host we MUST relaunch so Chrome resolves the new
-        /// host to OUR validated IP, not whatever it re-resolves at connect time.
-        pinned_host: Option<String>,
+        /// Every connection Chrome makes goes through this; dropping it ends
+        /// them all.
+        _relay: crate::net::Relay,
+        /// The proxy setting this Chrome was started under.
+        proxy: Option<String>,
     }
 
     static SESSION: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
@@ -260,73 +249,104 @@ mod backend {
         session.nav_guard.abort();
     }
 
-    /// Lock the session, (re)launching Chrome so it is pinned to `pin` (a
-    /// validated `(host, ip)`). Reuses the existing browser only when it was
-    /// already launched pinned to the SAME host (or `pin` is `None`, e.g. a
-    /// `data:` URL). Relaunching on host change is what makes the resolver pin
-    /// effective — `--host-resolver-rules` is a launch-time flag.
-    async fn ensure_session_for(
-        pin: Option<(&str, std::net::IpAddr)>,
-    ) -> Result<tokio::sync::MutexGuard<'static, Option<Session>>, String> {
+    /// Lock the session, starting Chrome again unless it already runs under
+    /// the current proxy setting.
+    async fn ensure_session() -> Result<tokio::sync::MutexGuard<'static, Option<Session>>, String> {
+        let proxy = crate::net::proxy_url();
         let mut guard = SESSION.lock().await;
-        let want_host = pin.map(|(h, _)| h.to_string());
-        let reuse = match (guard.as_ref(), &want_host) {
-            // Existing session already pinned to the requested host → reuse.
-            (Some(s), Some(h)) => s.pinned_host.as_deref() == Some(h.as_str()),
-            // No host to pin (data: URL) → reuse whatever's there.
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if !reuse {
-            if let Some(mut old) = guard.take() {
-                close_session(&mut old).await;
-            }
-            let mut builder = BrowserConfig::builder().request_timeout(Duration::from_secs(30));
-            if let Some((host, ip)) = pin {
-                // Force Chrome to resolve `host` to the exact IP we validated.
-                // Closes the DNS-rebind TOCTOU: Chrome can't re-resolve to an
-                // internal/metadata address between our check and its connect.
-                builder = builder.arg(format!("--host-resolver-rules=MAP {host} {ip}"));
-            }
-            let config = builder
-                .build()
-                .map_err(|e| err_string(ToolError::io(format!("browser config: {e}"))))?;
-            let (browser, mut handler) = Browser::launch(config).await.map_err(|e| {
-                err_string(ToolError::io(format!(
-                    "could not launch Chrome (is it installed and on PATH?): {e}"
-                )))
-            })?;
-            let task = tokio::spawn(async move {
-                while let Some(ev) = handler.next().await {
-                    // Swallow handler errors — they'd otherwise spam the log
-                    // and the browser becomes unusable anyway when the
-                    // underlying ws goes away.
-                    let _ = ev;
-                }
-            });
-            let page = browser
-                .new_page("about:blank")
-                .await
-                .map_err(|e| err_string(ToolError::io(format!("new page: {e}"))))?;
-            let nav_guard = match install_nav_guard(&page).await {
-                Ok(t) => t,
-                Err(e) => {
-                    let mut browser = browser;
-                    let _ = browser.close().await;
-                    let _ = browser.wait().await;
-                    task.abort();
-                    return Err(e);
-                }
-            };
-            *guard = Some(Session {
-                browser,
-                page,
-                handler: task,
-                nav_guard,
-                pinned_host: want_host,
-            });
+        if guard.as_ref().is_some_and(|s| s.proxy == proxy) {
+            return Ok(guard);
         }
+        if let Some(mut old) = guard.take() {
+            close_session(&mut old).await;
+        }
+        crate::net::check_tunnel_proxy()
+            .map_err(|e| err_string(ToolError::invalid(format!("browser tool: {e}"))))?;
+        let relay = crate::net::Relay::start(super::super::web::web_port_allowed)
+            .await
+            .map_err(|e| err_string(ToolError::io(format!("browser relay: {e}"))))?;
+        let mut builder = BrowserConfig::builder().request_timeout(Duration::from_secs(30));
+        for arg in chrome_network_args(relay.port()) {
+            builder = builder.arg(arg);
+        }
+        let config = builder
+            .build()
+            .map_err(|e| err_string(ToolError::io(format!("browser config: {e}"))))?;
+        let (browser, mut handler) = Browser::launch(config).await.map_err(|e| {
+            err_string(ToolError::io(format!(
+                "could not launch Chrome (is it installed and on PATH?): {e}"
+            )))
+        })?;
+        let task = tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                // Swallow handler errors — they'd otherwise spam the log
+                // and the browser becomes unusable anyway when the
+                // underlying ws goes away.
+                let _ = ev;
+            }
+        });
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .map_err(|e| err_string(ToolError::io(format!("new page: {e}"))))?;
+        let nav_guard = match install_nav_guard(&page).await {
+            Ok(t) => t,
+            Err(e) => {
+                let mut browser = browser;
+                let _ = browser.close().await;
+                let _ = browser.wait().await;
+                task.abort();
+                return Err(e);
+            }
+        };
+        *guard = Some(Session {
+            browser,
+            page,
+            handler: task,
+            nav_guard,
+            _relay: relay,
+            proxy,
+        });
         Ok(guard)
+    }
+
+    /// Error unless the open page is one the agent may see: an allowed web
+    /// address, a `data:` page or a blank one. A page that is not is left.
+    async fn check_page(session: &Session) -> Result<(), String> {
+        let current = session.page.url().await.ok().flatten().unwrap_or_default();
+        let allowed = match current.as_str() {
+            "" | "about:blank" => Ok(()),
+            u if u.starts_with("data:") => Ok(()),
+            u => validate_navigate_url(u).await.map(|_| ()),
+        };
+        if let Err(e) = allowed {
+            let _ = session.page.goto("about:blank").await;
+            return Err(err_string(ToolError::PermissionDenied {
+                message: format!("the page moved to a blocked address: {e}"),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Run one action on the open page, checking where the page is before and
+    /// after, so nothing from a blocked page reaches the agent.
+    async fn on_page<T>(
+        act: impl for<'a> FnOnce(
+            &'a Page,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>,
+        >,
+    ) -> Result<T, String> {
+        let guard = lock_session().await;
+        let session = guard.as_ref().ok_or_else(|| {
+            err_string(ToolError::invalid(
+                "no browser session — call browser_navigate first",
+            ))
+        })?;
+        check_page(session).await?;
+        let out = act(&session.page).await?;
+        check_page(session).await?;
+        Ok(out)
     }
 
     /// Lock an EXISTING session for a follow-up action (click/fill/etc) without
@@ -339,16 +359,8 @@ mod backend {
         url_str: String,
         stay_on_host: bool,
     ) -> Result<BrowserNavigateResult, String> {
-        let (url, addrs) = validate_navigate_url(&url_str).await?;
-        // Build the resolver pin from the FIRST validated address (all of them
-        // already passed is_safe_ip in resolve_to_safe_addrs). `data:` URLs have
-        // no host/addrs → no pin.
-        let host_pin: Option<(String, std::net::IpAddr)> = match (url.host_str(), addrs.first()) {
-            (Some(h), Some(a)) if url.scheme() != "data" => Some((h.to_string(), a.ip())),
-            _ => None,
-        };
-        let mut guard =
-            ensure_session_for(host_pin.as_ref().map(|(h, ip)| (h.as_str(), *ip))).await?;
+        let url = validate_navigate_url(&url_str).await?;
+        let mut guard = ensure_session().await?;
         let session = guard.as_mut().expect("session present after ensure");
         // With `stay_on_host`, the page may not move itself to another site.
         hold_site(stay_on_host.then(|| url.host_str().unwrap_or("").to_string()));
@@ -384,18 +396,8 @@ mod backend {
             .ok()
             .flatten()
             .unwrap_or_else(|| url.to_string());
-        // Audit A03: the resolver pin only covers the INITIAL host. A redirect
-        // (or meta-refresh) to a DIFFERENT host is resolved freely by Chrome and
-        // could land on an internal/metadata IP (SSRF). Re-validate the landed
-        // URL; if it resolves unsafe, do NOT hand its content back — close the
-        // page and fail. (The fetch already happened in-browser, but the
-        // attacker never receives the internal response through the tool.)
-        // L7: re-validate the FULL landed URL whenever it's http(s) — not only
-        // on a host change. The old host-only trigger skipped a same-host
-        // redirect to a different (now port-gated) port or an https→http
-        // downgrade. This still validates host + port + resolved IPs of the
-        // final URL. (Full per-hop interception of Chrome's own redirect chain
-        // is a larger CDP change, deferred for this alpha feature.)
+        // The relay already refused anything outside the rules; this check
+        // turns a blocked landing page into a clear error.
         if landed.starts_with("http") {
             if let Err(e) = validate_navigate_url(&landed).await {
                 let _ = session.page.goto("about:blank").await;
@@ -424,26 +426,26 @@ mod backend {
         })
     }
 
+    async fn find(page: &Page, selector: &str) -> Result<chromiumoxide::element::Element, String> {
+        page.find_element(selector.to_string()).await.map_err(|e| {
+            err_string(ToolError::invalid(format!(
+                "selector '{selector}' not found: {e}"
+            )))
+        })
+    }
+
     pub async fn click(selector: String, stay_on_host: bool) -> Result<BrowserOkResult, String> {
-        let mut guard = lock_session().await;
-        let session = guard.as_mut().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no browser session — call browser_navigate first",
-            ))
-        })?;
-        let el = session
-            .page
-            .find_element(selector.clone())
-            .await
-            .map_err(|e| {
-                err_string(ToolError::invalid(format!(
-                    "selector '{selector}' not found: {e}"
-                )))
-            })?;
-        hold_current_site(&session.page, stay_on_host).await;
-        el.click()
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("click: {e}"))))?;
+        on_page(|page| {
+            Box::pin(async move {
+                let el = find(page, &selector).await?;
+                hold_current_site(page, stay_on_host).await;
+                el.click()
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("click: {e}"))))?;
+                Ok(())
+            })
+        })
+        .await?;
         Ok(BrowserOkResult {
             ok: true,
             redirect_to: take_refused(),
@@ -455,28 +457,20 @@ mod backend {
         value: String,
         stay_on_host: bool,
     ) -> Result<BrowserOkResult, String> {
-        let mut guard = lock_session().await;
-        let session = guard.as_mut().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no browser session — call browser_navigate first",
-            ))
-        })?;
-        let el = session
-            .page
-            .find_element(selector.clone())
-            .await
-            .map_err(|e| {
-                err_string(ToolError::invalid(format!(
-                    "selector '{selector}' not found: {e}"
-                )))
-            })?;
-        hold_current_site(&session.page, stay_on_host).await;
-        el.click()
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("focus: {e}"))))?;
-        el.type_str(&value)
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("type: {e}"))))?;
+        on_page(|page| {
+            Box::pin(async move {
+                let el = find(page, &selector).await?;
+                hold_current_site(page, stay_on_host).await;
+                el.click()
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("focus: {e}"))))?;
+                el.type_str(&value)
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("type: {e}"))))?;
+                Ok(())
+            })
+        })
+        .await?;
         Ok(BrowserOkResult {
             ok: true,
             redirect_to: take_refused(),
@@ -484,17 +478,14 @@ mod backend {
     }
 
     pub async fn screenshot() -> Result<BrowserScreenshotResult, String> {
-        let mut guard = lock_session().await;
-        let session = guard.as_mut().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no browser session — call browser_navigate first",
-            ))
-        })?;
-        let png = session
-            .page
-            .screenshot(chromiumoxide::page::ScreenshotParams::default())
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("screenshot: {e}"))))?;
+        let png = on_page(|page| {
+            Box::pin(async move {
+                page.screenshot(chromiumoxide::page::ScreenshotParams::default())
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("screenshot: {e}"))))
+            })
+        })
+        .await?;
         use base64::Engine;
         Ok(BrowserScreenshotResult {
             base64: base64::engine::general_purpose::STANDARD.encode(png),
@@ -502,27 +493,21 @@ mod backend {
     }
 
     pub async fn get_text(selector: Option<String>) -> Result<BrowserTextResult, String> {
-        let mut guard = lock_session().await;
-        let session = guard.as_mut().ok_or_else(|| {
-            err_string(ToolError::invalid(
-                "no browser session — call browser_navigate first",
-            ))
-        })?;
         let sel = selector.unwrap_or_else(|| "body".into());
-        let el = session.page.find_element(sel.clone()).await.map_err(|e| {
-            err_string(ToolError::invalid(format!(
-                "selector '{sel}' not found: {e}"
-            )))
-        })?;
-        let text = el
-            .inner_text()
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("inner_text: {e}"))))?
-            .unwrap_or_default();
-        // Cap the response so a giant page doesn't blow the context. Sec
-        // re-review M-NEW-3: a raw byte-index slice panics if MAX lands
-        // inside a multi-byte UTF-8 sequence. Walk back to the previous
-        // char boundary.
+        let text = on_page(|page| {
+            Box::pin(async move {
+                let text = find(page, &sel)
+                    .await?
+                    .inner_text()
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("inner_text: {e}"))))?
+                    .unwrap_or_default();
+                Ok(text)
+            })
+        })
+        .await?;
+        // Cap the response so a giant page doesn't blow the context. Cut on a
+        // character boundary.
         const MAX: usize = 65_536;
         let truncated_text = if text.len() > MAX {
             let mut cut = MAX;
@@ -676,18 +661,71 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_data_url() {
-        let (url, addrs) = validate_navigate_url("data:text/html,<title>hi</title>")
+        let url = validate_navigate_url("data:text/html,<title>hi</title>")
             .await
             .unwrap();
         assert_eq!(url.scheme(), "data");
-        // data: URLs have no host → no addresses to pin.
-        assert!(addrs.is_empty());
     }
 
-    /// Navigate to a `data:` URL and confirm the title parses. Avoids any
-    /// real-network dependence. Only runs when the feature is enabled AND a
-    /// Chrome binary is reachable — otherwise we skip the network/IO half
-    /// and just check the validator path.
+    #[test]
+    fn chrome_connects_only_through_the_relay() {
+        let args = chrome_network_args(4321);
+        assert!(args.contains(&"--proxy-server=socks5://127.0.0.1:4321".to_string()));
+        assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
+        assert!(
+            args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_string())
+        );
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("MAP ") && !a.contains("MAP *")));
+    }
+
+    #[tokio::test]
+    async fn a_dead_proxy_is_refused_before_chrome_starts() {
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:1".into()));
+        let err = validate_navigate_url("https://example.com/")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not answering"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_may_reach_the_local_network_is_refused() {
+        // Answers like a SOCKS5 proxy that is not Tor.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut hello = [0u8; 3];
+                if s.read_exact(&mut hello).await.is_ok() {
+                    let _ = s.write_all(&[5, 0]).await;
+                    let mut req = [0u8; 14];
+                    let _ = s.read_exact(&mut req).await;
+                    let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                }
+            }
+        });
+        let proxy = format!("socks5h://127.0.0.1:{port}");
+        crate::net::set_proxy(Some(proxy.clone()));
+        let err = validate_navigate_url("https://example.com/")
+            .await
+            .unwrap_err();
+        assert!(err.contains("Privacy panel"), "{err}");
+        crate::net::set_confirmed_proxy(Some(proxy));
+        assert!(validate_navigate_url("https://example.com/").await.is_ok());
+    }
+
+    #[test]
+    fn an_https_proxy_stops_the_browser_tool_with_a_clear_message() {
+        crate::net::set_proxy(Some("https://proxy.example:443".into()));
+        let err = crate::net::check_tunnel_proxy().unwrap_err();
+        assert!(err.contains("socks5h://"), "{err}");
+    }
+
+    /// Navigate to a `data:` URL whose frames point at a server on this Mac:
+    /// the title parses, and Chrome never reaches the server. Only runs when
+    /// the feature is enabled AND a Chrome binary is reachable.
     #[cfg(feature = "browser-automation")]
     #[tokio::test]
     async fn navigate_data_url_title() {
@@ -698,11 +736,27 @@ mod tests {
             eprintln!("skipping: no chrome/chromium binary on PATH");
             return;
         }
-        let res = navigate("data:text/html,<title>hi</title><body>x".into(), false).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reached.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let page = format!(
+            "data:text/html,<title>hi</title><body>x\
+             <iframe src=\"http://127.0.0.1:{port}/\"></iframe>\
+             <img src=\"http://localhost:{port}/a.png\">"
+        );
+        let res = navigate(page, false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         // Tear down regardless of outcome so other tests aren't affected.
         let _ = close().await;
         let r = res.expect("navigate should succeed for data: URL");
         assert_eq!(r.title, "hi");
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The browser session is shared by the whole process: one test at a time.

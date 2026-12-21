@@ -26,6 +26,7 @@ mod models;
 mod native_inference;
 mod net;
 mod ollama_library;
+mod parse_helper;
 mod policy;
 mod quick_prompt;
 mod rag;
@@ -116,6 +117,9 @@ fn ensure_path_for_gui() {
 }
 
 pub fn run() {
+    // A parser child does its one job and exits here, before any app state.
+    parse_helper::run_if_child();
+
     // Install the process-global panic hook before anything else so panics
     // during startup are captured. Covers all threads, including Tokio workers.
     crash_log::install();
@@ -131,10 +135,30 @@ pub fn run() {
     // (deleted, renamed, disk not mounted) it is kept as "unavailable": the agent
     // gets no filesystem reach until it returns or the user picks another one.
     // Name the path AND the error so the user can see why.
+    // Read before load(), which moves a file it cannot parse aside.
+    let settings_file = settings::settings_path_for_diagnostics();
+    let saved = settings_file
+        .as_ref()
+        .filter(|p| p.exists())
+        .map(std::fs::read_to_string);
     let persisted = settings::load();
-    // Apply the anonymizing egress proxy (if configured) BEFORE any HTTP client
-    // is built, so every outbound request from this launch routes through it.
+    // Apply the outbound proxy (if configured) before any HTTP client is built,
+    // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());
+    net::set_confirmed_proxy(persisted.web_proxy_confirmed.clone());
+    // A proxy choice that may have been lost stops outbound traffic on this and
+    // later launches until the user saves one, instead of silently going direct.
+    let lost = settings_file.as_deref().is_some_and(|file| {
+        let quarantine = settings::quarantine_path(file);
+        net::hold_if_proxy_choice_lost(file, &quarantine, saved, persisted.web_proxy.as_deref())
+    });
+    if lost {
+        health::set(
+            "network",
+            health::HealthState::Failed,
+            net::LOST_PROXY_CHOICE,
+        );
+    }
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
@@ -663,11 +687,15 @@ pub fn run() {
             commands::llmpm::llmpm_stop,
             commands::llmpm::llmpm_serve_status,
             commands::modelscope::modelscope_search,
+            commands::modelscope::modelscope_image,
+            commands::huggingface::hf_list_models,
+            commands::huggingface::hf_repo_files,
+            commands::updater::app_update_check,
+            commands::updater::app_update_install,
             commands::models::list_all_models,
             commands::models::model_metadata,
             commands::models::pull_ollama_model,
             commands::models::pull_hf_model,
-            commands::models::hf_api_get,
             commands::models::model_download_active,
             commands::models::ollama_library_fetch,
             commands::models::delete_ollama_model,
@@ -795,6 +823,7 @@ pub fn run() {
             commands::misc::settings_get,
             commands::misc::settings_set,
             commands::misc::web_proxy_status,
+            commands::misc::web_proxy_resume,
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,

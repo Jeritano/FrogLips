@@ -185,8 +185,8 @@ export async function installTauriMock(page: Page, opts: MockOptions = {}) {
           case "plugin:event|emit":
             return null;
 
-          /* — Updater plugin (Check now) — */
-          case "plugin:updater|check":
+          /* — App updates (Check now) — */
+          case "app_update_check":
             return null;
 
           /* — Process plugin — */

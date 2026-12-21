@@ -366,6 +366,8 @@ impl ServerState {
                             }
                         }
                     }
+                    // Waiting for the user's proxy choice: say so, not "unreachable".
+                    Err(e) if crate::net::outbound_hold().is_some() => return Err(e),
                     Err(e) => {
                         crate::diagnostics::warn_with(
                             "backend",
@@ -917,9 +919,23 @@ async fn kill_child(child: &mut Child) {
 /// user-launched ollama, and the lesser evil vs an orphaned runner holding
 /// gigabytes of VRAM.
 fn spawn_ollama_daemon() -> Result<()> {
-    let keep = crate::settings::load()
-        .ollama_keep_alive
-        .unwrap_or_else(|| "30m".to_string());
+    let _child = ollama_daemon_command(crate::settings::load().ollama_keep_alive)?
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+        .context("spawn `ollama serve` (is ollama installed?)")?;
+    Ok(())
+}
+
+/// The `ollama serve` command [`spawn_ollama_daemon`] runs.
+fn ollama_daemon_command(keep_alive: Option<String>) -> Result<Command> {
+    // The daemon outlives the app and keeps the proxy it starts with, so it
+    // must not start with the stand-in used while the proxy choice is unknown.
+    crate::net::check_not_held().map_err(|reason| {
+        anyhow!("{reason}. Froglips starts the Ollama service once you have saved it")
+    })?;
+    let keep = keep_alive.unwrap_or_else(|| "30m".to_string());
     // kill_on_drop(false): dropping the handle leaves the OS process running.
     let mut cmd = Command::new("ollama");
     cmd.arg("serve")
@@ -930,16 +946,8 @@ fn spawn_ollama_daemon() -> Result<()> {
     // Route the daemon's OUTBOUND egress (e.g. `:cloud` model calls to
     // ollama.com) through the anonymizing proxy. NO_PROXY keeps the local
     // serving socket (127.0.0.1:11434) direct. No-op when no proxy is set.
-    for (k, v) in crate::net::proxy_env() {
-        cmd.env(k, v);
-    }
-    let _child = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(false)
-        .spawn()
-        .context("spawn `ollama serve` (is ollama installed?)")?;
-    Ok(())
+    cmd.envs(crate::net::proxy_env());
+    Ok(cmd)
 }
 
 /// Whether the backend liveness probe is enabled (item 5). Reads the
@@ -981,6 +989,25 @@ fn liveness_probe_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ollama_service_starts_only_with_a_known_proxy_choice() {
+        let env = |cmd: &Command| -> Vec<(String, String)> {
+            cmd.as_std()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.into(), v?.to_str()?.into())))
+                .collect()
+        };
+        crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
+        let cmd = ollama_daemon_command(None).unwrap();
+        assert!(env(&cmd).contains(&("ALL_PROXY".into(), "socks5h://127.0.0.1:9050".into())));
+        // While the choice is unknown it would keep a stand-in proxy for good.
+        crate::net::hold_outbound("settings could not be read");
+        let err = ollama_daemon_command(None).unwrap_err().to_string();
+        assert!(err.starts_with("settings could not be read"), "{err}");
+        crate::net::resume_outbound();
+        assert!(ollama_daemon_command(None).is_ok());
+    }
 
     #[test]
     fn restart_attempts_are_capped() {

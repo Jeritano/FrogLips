@@ -15,7 +15,7 @@
  *    so we apply those as client-side post-filters over `tags`.
  */
 
-import { hfGet } from "../../lib/hf-api";
+import { api, type HfModelQuery } from "../../lib/tauri-api";
 
 export interface HfModel {
   id: string;
@@ -54,12 +54,11 @@ export interface LoadResult {
   totalCount: number | null;
 }
 
-const HF_API = "/api/models";
 const MAX_CONCURRENT = 10;
 
-/** Build the query string for ONE HF call. Tasks come in as a single value
+/** Build the arguments for ONE HF call. Tasks come in as a single value
  *  (the caller fans out if the user multi-selected). */
-function buildUrl(opts: {
+function buildQuery(opts: {
   query: string;
   task: string | null;
   libraries: string[];
@@ -67,36 +66,32 @@ function buildUrl(opts: {
   sort: string;
   offset: number;
   limit: number;
-}): string {
-  const p = new URLSearchParams();
-  // The website's default sort is "trending"; the HF API accepts an empty
-  // sort to mean trending so we only emit `sort=` for non-trending values.
-  if (opts.sort && opts.sort !== "trending") {
-    p.set("sort", opts.sort);
-    p.set("direction", "-1");
-  }
-  p.set("limit", String(opts.limit));
-  if (opts.offset > 0) p.set("offset", String(opts.offset));
-  if (opts.query.trim()) p.set("search", opts.query.trim());
-  if (opts.task) p.set("pipeline_tag", opts.task);
-  if (opts.libraries.length > 0) p.set("filter", opts.libraries.join(","));
-  if (opts.inference) p.set("inference", "warm");
-  return `${HF_API}?${p.toString()}`;
+}): HfModelQuery {
+  return {
+    // The website's default sort is "trending"; the HF API takes an empty sort
+    // to mean trending.
+    sort: opts.sort && opts.sort !== "trending" ? opts.sort : "",
+    limit: opts.limit,
+    offset: opts.offset,
+    search: opts.query.trim(),
+    task: opts.task,
+    filter: opts.libraries,
+    inference: opts.inference,
+  };
 }
 
 async function fetchOne(
-  url: string,
+  query: HfModelQuery,
   signal: AbortSignal,
 ): Promise<{
   models: HfModel[];
   totalCount: number | null;
 }> {
-  const { data, totalCount } = await hfGet<HfModel[]>(url, signal);
+  const res = await api.hfListModels(query, signal);
+  const total = res.total_count;
   return {
-    models: Array.isArray(data) ? data : [],
-    totalCount: Number.isFinite(totalCount as number)
-      ? (totalCount as number)
-      : null,
+    models: Array.isArray(res.models) ? (res.models as HfModel[]) : [],
+    totalCount: typeof total === "number" && Number.isFinite(total) ? total : null,
   };
 }
 
@@ -118,7 +113,7 @@ export async function loadHuggingFace(opts: LoadOpts): Promise<LoadResult> {
   // MAX_CONCURRENT so a wide multi-select doesn't trigger 30 simultaneous
   // network calls.
   if (opts.tasks.length <= 1) {
-    const url = buildUrl({
+    const query = buildQuery({
       query: opts.query,
       task: opts.tasks[0] ?? null,
       libraries: opts.libraries,
@@ -127,14 +122,14 @@ export async function loadHuggingFace(opts: LoadOpts): Promise<LoadResult> {
       offset: opts.offset,
       limit,
     });
-    return fetchOne(url, opts.signal);
+    return fetchOne(query, opts.signal);
   }
 
   const tasks = opts.tasks.slice(0, MAX_CONCURRENT);
   const results = await Promise.all(
     tasks.map((t) =>
       fetchOne(
-        buildUrl({
+        buildQuery({
           query: opts.query,
           task: t,
           libraries: opts.libraries,

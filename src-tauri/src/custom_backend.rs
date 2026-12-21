@@ -11,10 +11,9 @@
 //! Two reasons the chat request is made from Rust (`reqwest`) instead of a
 //! frontend `fetch()`:
 //!
-//!   1. **CSP.** The Tauri webview's `connect-src` allows only loopback and
-//!      the app's IPC. Arbitrary
-//!      user-entered cloud hosts would be blocked, and we can't statically
-//!      whitelist an open-ended set.
+//!   1. **One way out.** The webview's `connect-src` only allows this Mac, so
+//!      every request to the internet goes through `net` and its proxy and
+//!      address checks.
 //!   2. **Secret hygiene.** The API key stays in the Keychain → Rust →
 //!      provider. It never crosses the IPC boundary into the webview, so a
 //!      compromised renderer (or a devtools session) can't read it. The
@@ -31,26 +30,26 @@
 //! independently without a shared-helper coupling.
 
 use anyhow::{anyhow, Context, Result};
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 
+use crate::net::{self, Reach, RouteError, SharedClient};
 use crate::settings;
 
-/// Process-static HTTP client for custom-backend calls. Redirects disabled
-/// (a POST to a chat endpoint should never 30x; following one could leak the
-/// Authorization header to an unexpected host). 180 s timeout matches the
-/// quick-prompt client — cloud first-token latency on a cold model can be
-/// several seconds.
-static CUSTOM_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    crate::net::client_builder()
-        .timeout(Duration::from_secs(180))
+/// Cloud first-token latency on a cold model can be several seconds, and a long
+/// reply streams for a while.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Client for the OpenRouter catalogue.
+static CATALOGUE_HTTP: SharedClient = SharedClient::new(|b| {
+    b.timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build custom-backend http client")
 });
+
+/// The OpenRouter catalogue is about 1 MiB.
+const CATALOGUE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hard cap on the accumulated reply, mirroring the quick-prompt ceiling.
 /// A hostile or buggy endpoint could stream unbounded bytes; 8 MiB is far
@@ -258,193 +257,130 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
 pub const OPENROUTER_ID: &str = "openrouter";
 const OPENROUTER_BASE: &str = "https://openrouter.ai/api";
 
-/// Resolve a backend id to `(base_url, model, key)`. The OpenRouter
-/// built-in uses a fixed base + its dedicated Keychain key and relies on
-/// the per-call `model` override (it has no single stored model). User
-/// custom backends come from `settings.custom_backends`.
-fn resolve_backend(id: &str) -> Result<(String, String, Option<String>)> {
+/// Everything needed to call a backend.
+struct Backend {
+    base: String,
+    model: String,
+    key: Option<String>,
+    /// Whether its address may be on this Mac or the local network.
+    reach: Reach,
+}
+
+/// Look up a backend by id. The OpenRouter built-in uses a fixed base + its
+/// dedicated Keychain key and relies on the per-call `model` override (it has
+/// no single stored model). User custom backends come from
+/// `settings.custom_backends`.
+fn resolve_backend(id: &str) -> Result<Backend> {
     if id == OPENROUTER_ID {
-        return Ok((
-            OPENROUTER_BASE.to_string(),
-            String::new(), // model always supplied via override for OpenRouter
-            settings::keychain_get(OPENROUTER_ID),
-        ));
+        return Ok(Backend {
+            base: OPENROUTER_BASE.to_string(),
+            model: String::new(),
+            key: settings::keychain_get(OPENROUTER_ID),
+            reach: Reach::Public,
+        });
     }
-    let s = settings::load();
-    let backend = s
+    let backend = settings::load()
         .custom_backends
         .unwrap_or_default()
         .into_iter()
         .find(|b| b.id == id)
         .ok_or_else(|| anyhow!("unknown custom backend id: {id}"))?;
+    // The on-disk api_key is the redacted marker after migration; the real
+    // secret lives in the Keychain keyed by the backend id.
+    let key = settings::keychain_get(id).filter(|k| !k.is_empty());
+    configured_backend(backend, key)
+}
+
+fn configured_backend(backend: settings::CustomBackend, key: Option<String>) -> Result<Backend> {
     let base = backend.base_url.trim_end_matches('/').to_string();
     if !(base.starts_with("https://") || base.starts_with("http://")) {
         return Err(anyhow!("custom backend base_url must be http(s): {base}"));
     }
-    // SEC-MED F3 (2026-05-30): a renderer/XSS could register a custom backend
-    // pointing at a cloud-metadata / link-local endpoint and use the
-    // Rust-side fetch as an SSRF proxy that bypasses the webview CSP. Block
-    // the genuine SSRF targets. We deliberately ALLOW loopback (127/8, ::1)
-    // and private/LAN ranges because self-hosted local model servers
-    // (vLLM / LM Studio / llama.cpp / a box on the LAN) are a primary
-    // supported use case for custom backends.
     reject_ssrf_base(&base)?;
-    // The on-disk api_key is the redacted marker after migration; the real
-    // secret lives in the Keychain keyed by the backend id.
-    let key = settings::keychain_get(id);
-    Ok((base, backend.model, key))
+    if key.is_some() {
+        check_key_transport(&base, backend.allow_http_key)
+            .map_err(|e| anyhow!("backend '{}': {e}", backend.name))?;
+    }
+    let host = base_host(&base)?;
+    let local = lan_allowed(backend.allow_lan, &host);
+    Ok(Backend {
+        base,
+        model: backend.model,
+        key,
+        reach: if local { Reach::Lan } else { Reach::Public },
+    })
 }
 
-/// Reject base URLs whose host is a link-local / unspecified / multicast IP
-/// literal or a known cloud-metadata hostname — none of which is ever a valid
-/// model server, and all of which are classic SSRF/metadata targets. Loopback
-/// and RFC1918/LAN are intentionally permitted (local model servers).
+/// Whether a backend at `host` may lead to this Mac or the local network. Unset
+/// means saved before the choice existed, when that was always allowed. Off
+/// still allows an address that itself names a local machine.
+fn lan_allowed(allow_lan: Option<bool>, host: &str) -> bool {
+    allow_lan.unwrap_or(true) || net::is_local_host(host)
+}
+
+/// Refuse to send a key to `base` where others on the network could read it,
+/// unless the user agreed to that for this backend.
+pub fn check_key_transport(base: &str, allow_http_key: Option<bool>) -> Result<(), String> {
+    let url = url::Url::parse(base).map_err(|e| format!("invalid base_url: {e}"))?;
+    if net::key_may_travel(&url) || allow_http_key == Some(true) {
+        return Ok(());
+    }
+    Err(
+        "the API key would be sent unencrypted over http://. Use an https:// address, or turn \
+         on \"Send key unencrypted\" for this backend in Settings"
+            .to_string(),
+    )
+}
+
+fn base_host(base: &str) -> Result<String> {
+    let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
+    url.host_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("custom backend base_url has no host"))
+}
+
+/// Reject base URLs that can never be a model server, such as cloud-metadata
+/// and reserved addresses. Local addresses are fine here: local model servers
+/// are the common case.
 fn reject_ssrf_base(base: &str) -> Result<()> {
-    use std::net::IpAddr;
-    let url = reqwest::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("custom backend base_url has no host"))?;
-    // `host_str` may keep brackets for an IPv6 literal; strip for parsing.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        // Single source of truth for the blocked-IP classes (shared with the
-        // resolve+pin path) so the literal pre-check and the resolved check can
-        // never drift.
-        let blocked = custom_ip_blocked(&ip);
-        if blocked {
-            return Err(anyhow!(
-                "custom backend host {host} is not an allowed address"
-            ));
-        }
-    } else {
-        // Hostname — block the well-known cloud-metadata names.
-        let h = host.trim_end_matches('.').to_ascii_lowercase();
-        const METADATA_HOSTS: &[&str] = &[
-            "metadata",
-            "metadata.google.internal",
-            "instance-data",
-            "instance-data.ec2.internal",
-        ];
-        if METADATA_HOSTS.contains(&h.as_str()) {
-            return Err(anyhow!("custom backend host {host} is not allowed"));
-        }
+    let host = base_host(base)?;
+    if !net::host_allowed(&host, Reach::Lan) {
+        return Err(anyhow!(
+            "custom backend host {host} is not an allowed address"
+        ));
     }
     Ok(())
 }
 
-/// True if a (resolved) IP is in the SSRF-blocked space for a custom backend:
-/// link-local (incl. AWS/GCP/Azure metadata 169.254.169.254), the Alibaba
-/// metadata IP 100.100.100.200 (CGNAT range, not link-local), unspecified,
-/// multicast, and the IPv4-in-IPv6 forms of those. Loopback + RFC1918/LAN are
-/// deliberately ALLOWED — local model servers are the common case. Kept in
-/// lockstep with `mcp::is_blocked_ip`.
-fn custom_ip_blocked(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    fn v4_blocked(v4: &std::net::Ipv4Addr) -> bool {
-        v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_multicast()
-            || v4.octets() == [100, 100, 100, 200]
-    }
-    match ip {
-        IpAddr::V4(v4) => v4_blocked(v4),
-        IpAddr::V6(v6) => {
-            // Canonicalize IPv4-in-IPv6 forms FIRST (mapped, then compatible).
-            if let Some(m) = v6.to_ipv4_mapped() {
-                return v4_blocked(&m);
-            }
-            if let Some(m) = v6.to_ipv4() {
-                return v4_blocked(&m);
-            }
-            let segs = v6.segments();
-            ((segs[0] & 0xffc0) == 0xfe80) || v6.is_unspecified() || v6.is_multicast()
-        }
-    }
+/// A client that connects to `base` only at addresses within `reach`, or leaves
+/// the name to the proxy.
+async fn client_for(base: &str, reach: Reach) -> Result<reqwest::Client> {
+    let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
+    let host = base_host(base)?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let route = net::route_to(&host, port, reach)
+        .await
+        .map_err(|e| match e {
+            RouteError::Blocked(m) if reach == Reach::Public => anyhow!(
+                "{m}. If this server is on your own network, turn on \"Local network\" for this \
+             backend in Settings"
+            ),
+            e => anyhow!("{e}"),
+        })?;
+    Ok(net::pinned_client(&host, &route, REQUEST_TIMEOUT)?)
 }
 
-/// Build a per-request HTTP client pinned to the base URL's resolved
-/// address(es). Unlike the literal-only `reject_ssrf_base` pre-check, this
-/// RESOLVES the hostname and rejects any name that points into the blocked
-/// space (`attacker.example` → A-record `169.254.169.254`), then pins reqwest's
-/// resolver to exactly those validated addresses so a DNS rebind between the
-/// check and the connect can't swap in a blocked IP (TOCTOU). Loopback + LAN
-/// stay allowed. Mirrors the MCP transport's `build_pinned_client` posture.
-/// Pinned-client cache (perf review C4, 2026-06-09). Rebuilding the client
-/// per message re-ran DNS + TCP + TLS from scratch — ~30-120ms added to
-/// time-to-first-token on EVERY cloud send, and no connection pooling across
-/// turns. Entries expire after `PINNED_CLIENT_TTL`, at which point the host
-/// is re-resolved and re-validated — the DNS-rebind window is bounded by the
-/// TTL, and a cached client can only ever connect to the addresses it
-/// validated at build time (the pin travels with the client), so the SSRF
-/// posture is unchanged.
-static PINNED_CLIENT_CACHE: Lazy<
-    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, reqwest::Client)>>,
-> = Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-const PINNED_CLIENT_TTL: Duration = Duration::from_secs(60);
-
-async fn pinned_client_for(base: &str) -> Result<reqwest::Client> {
-    if let Ok(cache) = PINNED_CLIENT_CACHE.lock() {
-        if let Some((built, client)) = cache.get(base) {
-            if built.elapsed() < PINNED_CLIENT_TTL {
-                return Ok(client.clone());
-            }
-        }
-    }
-    let client = build_pinned_client_for(base).await?;
-    if let Ok(mut cache) = PINNED_CLIENT_CACHE.lock() {
-        // Opportunistic sweep: the key space is tiny (one entry per
-        // configured backend base URL), but don't let removed backends
-        // accumulate stale TLS pools forever.
-        cache.retain(|_, (built, _)| built.elapsed() < PINNED_CLIENT_TTL);
-        cache.insert(
-            base.to_string(),
-            (std::time::Instant::now(), client.clone()),
+/// What to tell the user when `base` cannot be reached.
+fn unreachable_message(base: &str, e: &reqwest::Error) -> String {
+    let host = base_host(base).unwrap_or_default();
+    let mut msg = format!("could not reach {host}: {e}");
+    if net::proxy_enabled() && net::is_local_host(&host) && !net::is_loopback_host(&host) {
+        msg.push_str(
+            ". Requests go through the proxy set in the Privacy panel, which usually cannot \
+             reach your local network",
         );
     }
-    Ok(client)
-}
-
-async fn build_pinned_client_for(base: &str) -> Result<reqwest::Client> {
-    use std::net::{IpAddr, SocketAddr};
-    let url = reqwest::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("custom backend base_url has no host"))?
-        .to_string();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-
-    let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<IpAddr>() {
-        if custom_ip_blocked(&ip) {
-            return Err(anyhow!(
-                "custom backend host {host} is not an allowed address"
-            ));
-        }
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
-            .await
-            .map_err(|e| anyhow!("resolve custom backend host {host}: {e}"))?
-            .collect();
-        if resolved.is_empty() {
-            return Err(anyhow!("custom backend host {host} did not resolve"));
-        }
-        if let Some(bad) = resolved.iter().find(|sa| custom_ip_blocked(&sa.ip())) {
-            return Err(anyhow!(
-                "custom backend host {host} resolves to a blocked address ({})",
-                bad.ip()
-            ));
-        }
-        resolved
-    };
-
-    crate::net::client_builder()
-        .timeout(Duration::from_secs(180))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(bare, &addrs)
-        .build()
-        .map_err(|e| anyhow!("build pinned custom-backend client: {e}"))
+    msg
 }
 
 /// Stream a chat completion from a custom OpenAI-compatible backend. Emits
@@ -488,9 +424,8 @@ pub async fn chat_stream(
 
 /// Stream a TOOL-CALLING chat completion from a custom OpenAI-compatible
 /// backend (agent loop + Flows). Identical to [`chat_stream`] in every respect
-/// — it reuses ALL of `resolve_backend` / `reject_ssrf_base` /
-/// `pinned_client_for` / cancel-token / body-cap, with zero SSRF or Keychain
-/// change — the only difference is that `params.tools` is populated, so the
+/// — it reuses ALL of `resolve_backend` / `client_for` / cancel-token /
+/// body-cap — the only difference is that `params.tools` is populated, so the
 /// request body carries `tools` and the model can stream `delta.tool_calls`
 /// (emitted over `custom-toolcall:{op_id}`). Kept as a distinct entry point so
 /// the content-only `custom_chat_stream` command stays byte-identical for the
@@ -515,7 +450,12 @@ async fn chat_stream_inner(
     model_override: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let (base, stored_model, mut key) = resolve_backend(backend_id)?;
+    let Backend {
+        base,
+        model: stored_model,
+        mut key,
+        reach,
+    } = resolve_backend(backend_id)?;
     if backend_id == crate::commands::llmpm::BACKEND_ID {
         // Only while the llmpm server started by this app still holds the
         // port, and with that launch's secret.
@@ -536,19 +476,18 @@ async fn chat_stream_inner(
     let url = format!("{base}/v1/chat/completions");
     let body = build_request_body(&model, &messages, &params);
 
-    // Per-request client pinned to the validated, resolved address(es) of the
-    // user's base URL — resolves the hostname (catching names that point at
-    // metadata/link-local) and closes the DNS-rebind TOCTOU. (The literal
-    // pre-check in `reject_ssrf_base` ran earlier in `resolve_backend`.)
-    let client = pinned_client_for(&base).await?;
+    let client = client_for(&base, reach).await?;
     let mut req = client.post(&url).json(&body);
     if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
         req = req.bearer_auth(k);
     }
-    let resp = req.send().await.context("POST chat completions")?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow!(unreachable_message(&base, &e)))?;
     if !resp.status().is_success() {
         let st = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = net::read_text_capped(resp, net::ERROR_BODY_BYTES).await;
         // Trim the body so a giant HTML error page doesn't bloat the event.
         let snippet: String = txt.chars().take(500).collect();
         return Err(anyhow!("custom backend {st}: {snippet}"));
@@ -709,10 +648,11 @@ pub struct OpenRouterModel {
 
 /// Fetch the live OpenRouter model catalogue. Public endpoint — no key
 /// needed to LIST (only to chat). Bounded + trimmed so the IPC payload
-/// stays small. Routed through Rust (not a webview fetch) because the
-/// Tauri CSP doesn't whitelist openrouter.ai.
+/// stays small.
 pub async fn list_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
-    let resp = CUSTOM_HTTP
+    let resp = CATALOGUE_HTTP
+        .get()
+        .map_err(|e| e.to_string())?
         .get(format!("{OPENROUTER_BASE}/v1/models"))
         .send()
         .await
@@ -720,8 +660,7 @@ pub async fn list_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
     if !resp.status().is_success() {
         return Err(format!("openrouter models endpoint: {}", resp.status()));
     }
-    let json: serde_json::Value = resp
-        .json()
+    let json: serde_json::Value = net::read_json_capped(resp, CATALOGUE_MAX_BYTES)
         .await
         .map_err(|e| format!("parse openrouter models: {e}"))?;
     let data = json
@@ -965,8 +904,122 @@ mod tests {
             "http://metadata.google.internal/",         // GCP metadata host
             "http://metadata/computeMetadata/v1/",      // short metadata host
             "http://[fe80::1]/",                        // IPv6 link-local
+            "http://240.0.0.1/",
+            "http://198.18.0.1/",
+            "http://192.0.0.8/",
+            "http://100.100.100.200/",
+            "http://[fd00:ec2::254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[2002:a9fe:a9fe::1]/",
         ] {
             assert!(reject_ssrf_base(base).is_err(), "should block {base}");
+        }
+    }
+
+    /// Custom backends and MCP servers refuse exactly the same addresses.
+    #[test]
+    fn same_address_rules_as_mcp_servers() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "100.100.100.200",
+            "240.0.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "8.8.8.8",
+            "::1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+        ] {
+            let host = if ip.contains(':') {
+                format!("[{ip}]")
+            } else {
+                ip.to_string()
+            };
+            let backend_blocks = reject_ssrf_base(&format!("http://{host}/")).is_err();
+            let mcp_blocks = crate::mcp::validate_remote_url(&format!("http://{host}/")).is_err();
+            assert_eq!(backend_blocks, mcp_blocks, "{ip}");
+        }
+    }
+
+    fn backend(base: &str) -> settings::CustomBackend {
+        settings::CustomBackend {
+            id: "b".into(),
+            name: "Box".into(),
+            base_url: base.into(),
+            model: "m".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_local_address_is_its_own_permission_but_a_public_name_is_not() {
+        let reach = |b| configured_backend(b, None).unwrap().reach;
+        for base in [
+            "http://192.168.1.5:8000",
+            "http://nas.local",
+            "http://box:1",
+            "http://localhost",
+        ] {
+            let mut b = backend(base);
+            b.allow_lan = Some(false);
+            assert_eq!(reach(b), Reach::Lan, "{base}");
+        }
+        let mut b = backend("https://llm.example.com");
+        b.allow_lan = Some(false);
+        assert_eq!(reach(b.clone()), Reach::Public);
+        b.allow_lan = Some(true);
+        assert_eq!(reach(b), Reach::Lan);
+    }
+
+    #[test]
+    fn backends_saved_before_the_choice_keep_reaching_the_local_network() {
+        // Tailscale and router names look public but lead to the user's network.
+        for base in ["http://gpu.tailnet.ts.net:8000", "http://nas.fritz.box"] {
+            let b = backend(base);
+            assert_eq!(b.allow_lan, None);
+            assert_eq!(
+                configured_backend(b, None).unwrap().reach,
+                Reach::Lan,
+                "{base}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_goes_over_plain_http_only_by_choice() {
+        let key = || Some("sk-1".to_string());
+        for base in ["http://192.168.1.5:8000", "http://api.example.com"] {
+            let mut b = backend(base);
+            let err = configured_backend(b.clone(), key())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("unencrypted"), "{err}");
+            assert!(configured_backend(b.clone(), None).is_ok());
+            b.allow_http_key = Some(true);
+            assert!(configured_backend(b, key()).is_ok());
+        }
+        for base in ["https://api.example.com", "http://127.0.0.1:1234"] {
+            assert!(configured_backend(backend(base), key()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_use_the_proxy_chosen_last_and_look_nothing_up() {
+        use crate::net::test_support::{response, FakeServer};
+        let base = "http://backend.invalid";
+        for _ in 0..2 {
+            // A second proxy right after the first must take over at once.
+            let proxy = FakeServer::as_proxy(|_| response("200 OK", b"")).await;
+            let client = client_for(base, Reach::Public).await.unwrap();
+            client.get(base).send().await.unwrap();
+            assert_eq!(proxy.requests().len(), 1);
         }
     }
 
