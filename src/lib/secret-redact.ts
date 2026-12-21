@@ -4,13 +4,17 @@
  * the shared security manifest (`secretPatterns`), the same source the Rust
  * redactor (src-tauri/src/redact.rs) compiles.
  */
-import securityManifest from "../../src-tauri/security-manifest.json";
+// Named import through its own module id: this file sits in every window's
+// boot graph (diagnostics), so only `secretPatterns` is bundled here instead
+// of the whole manifest (protected paths etc. stay in the lazy chunks that
+// use them). Same JSON file, same values.
+import { secretPatterns } from "../../src-tauri/security-manifest.json?secret-patterns";
 
 /** What a masked value is replaced with (same as `MASK` in redact.rs). */
 export const SECRET_MASK = "<redacted>";
 const MASK = SECRET_MASK;
 
-const sp = securityManifest.secretPatterns;
+const sp = secretPatterns;
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

@@ -108,7 +108,13 @@ const CHUNK_BUDGETS = [
   { prefix: "markdown-", label: "markdown base renderer", maxBytes: 100 * KB },
   { prefix: "vendor-", label: "react vendor", maxBytes: 230 * KB },
   { prefix: "App-", label: "lazy App shell", maxBytes: 100 * KB },
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 360 * KB },
+  // ChatWindow 360→430 KB (v0.14.37): +~55 KB of safety code the chat path now
+  // runs itself — the tool approval dialog and queue, shell/path approval
+  // checks, the network egress policy, protected-path rows from the shared
+  // security manifest, untrusted-content fencing and the run settings that
+  // carry those limits. Part of it moved here from the Workflows chunk, which
+  // shrank. Boot graphs are unchanged by it (still lazy).
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 430 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

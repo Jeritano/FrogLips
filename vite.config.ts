@@ -95,6 +95,20 @@ export default defineConfig(async () => ({
         //   All three still load when a chat view mounts (renderMarkdown is
         //   synchronous), but they no longer ship to the Quick Prompt window,
         //   and a katex/grammar version bump no longer busts the others' cache.
+        // The chat tree is a SHARED chunk (App and the detached window both
+        // import ChatWindow statically), and Rollup names a shared chunk after
+        // whichever module happens to execute last in it — any small host
+        // component imported after ChatWindow renamed it. Name it by content
+        // so the bundle-budget gate on `ChatWindow-*` keeps finding it.
+        // Naming only; chunk composition is unchanged.
+        chunkFileNames(chunk: { moduleIds: readonly string[] }) {
+          const isChat = chunk.moduleIds.some((id) =>
+            id.replace(/\\/g, "/").endsWith("/src/components/ChatWindow.tsx"),
+          );
+          return isChat
+            ? "assets/ChatWindow-[hash].js"
+            : "assets/[name]-[hash].js";
+        },
         manualChunks(id: string) {
           if (id.includes("node_modules/katex")) return "katex";
           if (id.includes("node_modules/highlight.js")) return "highlight";
