@@ -312,6 +312,8 @@ pub struct ProtectedRows {
     pub startup_code: Vec<StartupCodeFolder>,
     /// Folded name endings no gate writes anywhere (`.zwc`).
     pub name_suffixes: Vec<String>,
+    /// Folded name globs no gate writes anywhere (`.zshrc`, `.zcompdump*`).
+    pub names_anywhere: Vec<String>,
 }
 
 fn rows_and_real_locations(mut out: Vec<PathBuf>, links: &mut Vec<PathBuf>) -> Vec<PathBuf> {
@@ -393,32 +395,76 @@ pub(crate) const XDG_VARS: &[(&str, &str)] = &[
     ("XDG_STATE_HOME", ".local/state"),
 ];
 
-/// One variable reference in a startup file's value, expanded with `known`
-/// (`$NAME`, `${NAME}`, `${NAME:-word}`, `~` at the start). None when the
-/// value runs a command or names a variable that is not known.
-fn expand_shell_value(raw: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// At most this many values one startup-file word expands to.
+const MAX_ALTERNATIVES: usize = 16;
+
+/// Every value `a` followed by every value `b`, capped.
+fn joined(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in a {
+        for y in b {
+            if out.len() < MAX_ALTERNATIVES {
+                out.push(format!("{x}{y}"));
+            }
+        }
+    }
+    out
+}
+
+/// A zsh history modifier (`:h`, `:t`, `:A`) applied to `v`.
+fn shell_modifier(v: &str, m: char) -> String {
+    let p = Path::new(v);
+    match m {
+        'h' => p
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        't' => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        'r' => match v.rfind('.') {
+            Some(i) if !v[i..].contains('/') => v[..i].to_string(),
+            _ => v.to_string(),
+        },
+        _ => v.to_string(),
+    }
+}
+
+/// The values a word of a startup file's value can take, expanded with
+/// `known` the way the shell would (`$NAME`, `${NAME}`, `${NAME:-word}`,
+/// `${NAME:+word}`, zsh's `${NAME:h}`, `~` at the start, `{a,b}`). A
+/// reference that may be unset counts both ways. Empty when the value runs
+/// a command or names a variable that is not known.
+fn expand_shell_value(raw: &str, known: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
     fn word(
         chars: &[char],
         i: &mut usize,
-        known: &dyn Fn(&str) -> Option<String>,
+        known: &dyn Fn(&str) -> Vec<String>,
         end: Option<char>,
-    ) -> Option<String> {
-        let mut out = String::new();
+    ) -> Option<Vec<String>> {
+        let first = *i;
+        let mut outs = vec![String::new()];
         let mut quote: Option<char> = None;
+        let push = |outs: &mut Vec<String>, s: &str| {
+            for o in outs.iter_mut() {
+                o.push_str(s);
+            }
+        };
         while *i < chars.len() {
             let c = chars[*i];
             if quote.is_none() && Some(c) == end {
-                return Some(out);
+                return Some(outs);
             }
             match c {
                 '\'' if quote.is_none() => {
                     *i += 1;
+                    let mut lit = String::new();
                     while *i < chars.len() && chars[*i] != '\'' {
-                        out.push(chars[*i]);
+                        lit.push(chars[*i]);
                         *i += 1;
                     }
-                    *i += 1;
-                    continue;
+                    push(&mut outs, &lit);
                 }
                 '"' if quote.is_none() => quote = Some('"'),
                 '"' if quote == Some('"') => quote = None,
@@ -426,18 +472,55 @@ fn expand_shell_value(raw: &str, known: &dyn Fn(&str) -> Option<String>) -> Opti
                 '\\' => {
                     *i += 1;
                     if let Some(&n) = chars.get(*i) {
-                        out.push(n);
+                        push(&mut outs, &n.to_string());
                     }
                 }
-                '~' if out.is_empty() && *i == 0 => match known("HOME") {
-                    Some(h) if chars.get(1).is_none_or(|n| *n == '/') => out.push_str(&h),
-                    _ => return None,
+                '~' if *i == first && quote.is_none() => {
+                    let home = known("HOME");
+                    match home.first() {
+                        Some(h) if chars.get(*i + 1).is_none_or(|n| *n == '/') => {
+                            push(&mut outs, h)
+                        }
+                        _ => return None,
+                    }
+                }
+                '{' if quote.is_none() => match brace_parts(chars, *i) {
+                    Some((parts, close)) => {
+                        let mut alts = Vec::new();
+                        for part in parts {
+                            let mut j = 0;
+                            alts.extend(word(&part, &mut j, known, None)?);
+                        }
+                        outs = joined(&outs, &alts);
+                        *i = close;
+                    }
+                    None => push(&mut outs, "{"),
                 },
                 '$' => {
                     *i += 1;
                     let braced = chars.get(*i) == Some(&'{');
                     if braced {
                         *i += 1;
+                        // zsh's name for the file being read.
+                        for idiom in ["(%):-%x}", "(%):-%N}"] {
+                            let n = idiom.chars().count();
+                            if chars
+                                .get(*i..*i + n)
+                                .is_some_and(|w| w.iter().copied().eq(idiom.chars()))
+                            {
+                                *i += n - 1;
+                                let vals = known("0");
+                                if vals.is_empty() {
+                                    return None;
+                                }
+                                outs = joined(&outs, &vals);
+                                break;
+                            }
+                        }
+                        if chars.get(*i) == Some(&'}') {
+                            *i += 1;
+                            continue;
+                        }
                     } else if chars.get(*i) == Some(&'(') {
                         return None;
                     }
@@ -451,36 +534,104 @@ fn expand_shell_value(raw: &str, known: &dyn Fn(&str) -> Option<String>) -> Opti
                     if name.is_empty() {
                         return None;
                     }
-                    let value = known(&name).filter(|v| !v.is_empty());
+                    let mut vals: Vec<String> =
+                        known(&name).into_iter().filter(|v| !v.is_empty()).collect();
                     if !braced {
-                        out.push_str(&value?);
+                        if vals.is_empty() {
+                            return None;
+                        }
+                        outs = joined(&outs, &vals);
                         continue;
                     }
-                    let fallback = match (chars.get(*i), chars.get(*i + 1)) {
-                        (Some('}'), _) => None,
-                        (Some(':'), Some('-' | '=')) => {
-                            *i += 2;
-                            Some(word(chars, i, known, Some('}'))?)
+                    // zsh modifiers: `${0:A:h}`.
+                    while chars.get(*i) == Some(&':')
+                        && chars.get(*i + 1).is_some_and(|m| "AaPhtre".contains(*m))
+                    {
+                        let m = chars[*i + 1];
+                        vals = vals.iter().map(|v| shell_modifier(v, m)).collect();
+                        *i += 2;
+                    }
+                    let alts = match (chars.get(*i), chars.get(*i + 1)) {
+                        (Some('}'), _) => vals,
+                        (Some(':'), Some('-' | '=')) | (Some('-' | '='), _) => {
+                            *i += if chars[*i] == ':' { 2 } else { 1 };
+                            let fallback = word(chars, i, known, Some('}'))?;
+                            vals.into_iter().chain(fallback).collect()
                         }
-                        (Some('-' | '='), _) => {
-                            *i += 1;
-                            Some(word(chars, i, known, Some('}'))?)
+                        (Some(':'), Some('+')) | (Some('+'), _) => {
+                            *i += if chars[*i] == ':' { 2 } else { 1 };
+                            let close = matching_close(chars, *i)?;
+                            // Set: the word; unset: nothing. Both may hold.
+                            let mut alts =
+                                word(&chars[*i..close], &mut 0, known, None).unwrap_or_default();
+                            alts.push(String::new());
+                            *i = close;
+                            alts
                         }
                         _ => return None,
                     };
-                    if chars.get(*i) != Some(&'}') {
+                    if chars.get(*i) != Some(&'}') || alts.is_empty() {
                         return None;
                     }
-                    out.push_str(&value.or(fallback)?);
+                    outs = joined(&outs, &alts);
                 }
-                c => out.push(c),
+                c => push(&mut outs, &c.to_string()),
             }
             *i += 1;
         }
-        (end.is_none() && quote.is_none()).then_some(out)
+        (end.is_none() && quote.is_none()).then_some(outs)
     }
     let chars: Vec<char> = raw.chars().collect();
-    word(&chars, &mut 0, known, None)
+    let mut out = word(&chars, &mut 0, known, None).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|v| seen.insert(v.clone()));
+    out
+}
+
+/// The index of the `}` that closes a `${` whose word starts at `from`.
+fn matching_close(chars: &[char], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (j, &c) in chars.iter().enumerate().skip(from) {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') if depth == 0 => return Some(j),
+            (None, '}') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The comma-separated parts of a brace expansion `{a,b}` starting at
+/// `chars[open]`, and the index of its closing brace. None when it is no
+/// such expansion (one part, or not closed).
+fn brace_parts(chars: &[char], open: usize) -> Option<(Vec<Vec<char>>, usize)> {
+    let mut parts = vec![Vec::new()];
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (j, &c) in chars.iter().enumerate().skip(open + 1) {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') if depth == 0 => {
+                return (parts.len() > 1).then_some((parts, j));
+            }
+            (None, '}') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                parts.push(Vec::new());
+                continue;
+            }
+            (None, c) if c.is_whitespace() => return None,
+            _ => {}
+        }
+        parts.last_mut()?.push(c);
+    }
+    None
 }
 
 /// A shell word: quoted and unquoted parts joined in any order.
@@ -488,7 +639,8 @@ const SHELL_WORD: &str = r#"(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|)'"]+)+"#;
 
 /// `NAME=value` and `NAME+=value` assignments (also after `export`,
 /// `typeset` and the like) and fish's `set -gx NAME value` in a shell or fish
-/// startup file for the names in `wanted`, with their raw values.
+/// startup file for the names in `wanted` (every name when it is empty),
+/// with their raw values.
 fn shell_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a str)> {
     static SH: OnceLock<regex::Regex> = OnceLock::new();
     static WORDS: OnceLock<regex::Regex> = OnceLock::new();
@@ -509,7 +661,7 @@ fn shell_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a st
                 let (Some(n), Some(v)) = (c.get(1), c.get(2)) else {
                     continue;
                 };
-                if wanted.contains(&n.as_str()) {
+                if wanted.is_empty() || wanted.contains(&n.as_str()) {
                     out.push((n.as_str(), v.as_str()));
                 }
             }
@@ -519,7 +671,8 @@ fn shell_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a st
 }
 
 /// `${NAME:=word}` and `${NAME=word}` expansions, which assign `word` when
-/// `NAME` is unset (`: ${ZDOTDIR:=$HOME/.zsh}`), for the names in `wanted`.
+/// `NAME` is unset (`: ${ZDOTDIR:=$HOME/.zsh}`), for the names in `wanted`
+/// (every name when it is empty).
 fn default_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -552,7 +705,7 @@ fn default_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a 
             }
             end += 1;
         }
-        if depth == 0 && wanted.contains(&name) {
+        if depth == 0 && !name.is_empty() && (wanted.is_empty() || wanted.contains(&name)) {
             out.push((name, &text[value_at..end]));
         }
     }
@@ -665,6 +818,126 @@ fn source_targets(text: &str) -> Vec<&str> {
         .flat_map(|l| {
             re.captures_iter(l)
                 .filter_map(|c| c.get(1))
+                .collect::<Vec<_>>()
+        })
+        .map(|m| m.as_str())
+        .collect()
+}
+
+/// `text` with every backslash-newline pair removed, as the shell joins a
+/// line continued with `\`.
+fn joined_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let slashes = body.chars().rev().take_while(|c| *c == '\\').count();
+        if slashes % 2 == 1 && line.ends_with('\n') {
+            out.push_str(&body[..body.len() - 1]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// The words a `for NAME in WORDS` or zsh `for NAME (WORDS)` loop gives its
+/// variable, raw, with zsh glob qualifiers (`*.zsh(N)`) removed.
+fn loop_assignments(text: &str) -> Vec<(&str, String)> {
+    static LOOP: OnceLock<regex::Regex> = OnceLock::new();
+    let re = LOOP.get_or_init(|| {
+        regex::Regex::new(r"(?:^|[\s;&|(){}])for\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\s+in\s+|\()")
+            .expect("loop pattern")
+    });
+    let mut out = Vec::new();
+    for line in text.lines().take(20_000) {
+        for c in re.captures_iter(line) {
+            let (Some(all), Some(name)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let rest = &line[all.end()..];
+            let list = if all.as_str().ends_with('(') {
+                let mut depth = 1usize;
+                let end = rest
+                    .char_indices()
+                    .find(|(_, ch)| {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map_or(rest.len(), |(j, _)| j);
+                &rest[..end]
+            } else {
+                let end = rest.find([';', '\n']).unwrap_or(rest.len());
+                let list = &rest[..end];
+                list.find(" do ").map_or(list, |j| &list[..j])
+            };
+            for w in shell_words(list) {
+                out.push((name.as_str(), without_glob_qualifier(&w)));
+            }
+        }
+    }
+    out
+}
+
+/// A glob word without a trailing zsh qualifier (`(N)`, `(.N)`, `(-.)`).
+fn without_glob_qualifier(w: &str) -> String {
+    let tail_start = w.rfind('/').map_or(0, |i| i + 1);
+    let tail = &w[tail_start..];
+    match tail.rfind('(') {
+        Some(j) if tail.ends_with(')') && tail[..j].contains(['*', '?', '[']) => {
+            w[..tail_start + j].to_string()
+        }
+        _ => w.to_string(),
+    }
+}
+
+/// What a startup file sources through a command's output (`source <(cat
+/// f)`, `eval "$(cat f)"`, `source <(/path/tool init)`): the files `cat`
+/// prints, or the program that prints the code, raw.
+fn substituted_sources(text: &str) -> Vec<&str> {
+    static SUB: OnceLock<regex::Regex> = OnceLock::new();
+    let re = SUB.get_or_init(|| {
+        regex::Regex::new(r#"(?:^|[\s;&|(){}])(?:source|\.|eval)\s+["']?(?:<|\$)\(\s*([^)]*)\)"#)
+            .expect("substitution pattern")
+    });
+    let mut out = Vec::new();
+    for line in text.lines().take(20_000) {
+        for c in re.captures_iter(line) {
+            let Some(cmd) = c.get(1) else {
+                continue;
+            };
+            let words: Vec<&str> = cmd.as_str().split_whitespace().collect();
+            let Some(first) = words.first() else {
+                continue;
+            };
+            if *first == "cat" || first.ends_with("/cat") {
+                out.extend(words[1..].iter().filter(|w| !w.starts_with('-')));
+            } else if first.contains('/') {
+                out.push(*first);
+            }
+        }
+    }
+    out
+}
+
+/// Folders zsh plugin managers are told to keep plugins in through
+/// `zstyle` (`zstyle ':znap:*' repos-dir ~/plugins`), raw.
+fn zstyle_folders(text: &str) -> Vec<&str> {
+    static ZSTYLE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = ZSTYLE.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r#"(?:^|[\s;&|(){{}}])zstyle\s+(?:-\S+\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+([A-Za-z0-9_-]*(?:dir|home|path)[A-Za-z0-9_-]*)\s+({SHELL_WORD})"#
+        ))
+        .expect("zstyle pattern")
+    });
+    text.lines()
+        .take(20_000)
+        .flat_map(|l| {
+            re.captures_iter(l)
+                .filter_map(|c| c.get(2))
                 .collect::<Vec<_>>()
         })
         .map(|m| m.as_str())
@@ -809,16 +1082,90 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// At most this many values are kept for one variable.
+const MAX_VALUES: usize = 16;
+
+/// The files a named startup file stands for: itself, or the entries of
+/// its folder a `*` in its name matches.
+fn startup_files_named(p: &Path) -> Vec<PathBuf> {
+    let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Vec::new();
+    };
+    let Some(dir) = p.parent() else {
+        return Vec::new();
+    };
+    if dir.to_string_lossy().contains('*') {
+        return Vec::new();
+    }
+    if !name.contains('*') {
+        return vec![p.to_path_buf()];
+    }
+    let glob = fold_name(&name);
+    files_in(dir)
+        .into_iter()
+        .filter(|f| {
+            f.file_name()
+                .is_some_and(|n| glob_name(&glob, &fold_name(&n.to_string_lossy())))
+        })
+        .collect()
+}
+
+/// `p` with the glob characters `?` and `[...]` widened to `*`, so a row
+/// made from it covers every name the shell's glob could match.
+fn widened_glob(p: &Path) -> PathBuf {
+    let mut out = String::new();
+    let mut in_class = false;
+    for c in p.to_string_lossy().chars() {
+        match c {
+            '[' if !in_class => {
+                in_class = true;
+                out.push('*');
+            }
+            ']' if in_class => in_class = false,
+            _ if in_class => {}
+            '?' => out.push('*'),
+            c => out.push(c),
+        }
+    }
+    PathBuf::from(out)
+}
+
+/// The account name of this user, from the password database.
+fn login_name() -> Option<String> {
+    // SAFETY: getuid has no preconditions; getpwuid returns a pointer to a
+    // static entry or null, read at once before any other call.
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    }
+}
+
 /// Values of the variables that move `runsLater` bases: the app's own
-/// environment and every value the shells' startup files assign, plus the
-/// folders zsh reads its startup files from, and what those files and git's
-/// config files name: the folders put on `PATH` or `fpath`, the files
-/// sourced, git's included files, hook and template folders and programs.
+/// environment and every value the shells' startup files assign (to any
+/// name, so a helper variable leads on), plus the folders zsh reads its
+/// startup files from, and what those files and git's config files name:
+/// the folders put on `PATH` or `fpath`, the files sourced, git's included
+/// files, hook and template folders and programs.
 struct BaseVars {
     home: Option<PathBuf>,
+    /// Absolute paths each variable may hold (a `:` list split up).
     values: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    /// Every expanded value each variable may hold, as text.
+    strings: std::collections::BTreeMap<String, Vec<String>>,
+    /// `$USER` and `$LOGNAME`.
+    users: Vec<String>,
+    /// The file being read, for zsh's `$0`.
+    current: Option<PathBuf>,
     zsh_dirs: Vec<PathBuf>,
-    /// Folders named as program or function folders.
+    /// Folders put on `PATH` or `fpath`.
+    path_dirs: Vec<PathBuf>,
+    /// Other folders named as program, hook or plug-in folders.
     named_dirs: Vec<PathBuf>,
     /// Files named as code to source, include or run.
     named_files: Vec<PathBuf>,
@@ -830,7 +1177,11 @@ impl BaseVars {
         BaseVars {
             home: home.map(Path::to_path_buf),
             values: Default::default(),
+            strings: Default::default(),
+            users: Vec::new(),
+            current: None,
             zsh_dirs,
+            path_dirs: Vec::new(),
             named_dirs: Vec::new(),
             named_files: Vec::new(),
         }
@@ -857,6 +1208,15 @@ impl BaseVars {
                 v.add(name, &val);
             }
         }
+        for u in ["USER", "LOGNAME"]
+            .iter()
+            .filter_map(|k| env(k).and_then(|s| s.into_string().ok()))
+            .chain(login_name())
+        {
+            if !u.is_empty() && !u.contains('/') && !v.users.contains(&u) {
+                v.users.push(u);
+            }
+        }
         let mut files: Vec<PathBuf> = SYSTEM_STARTUP_FILES.iter().map(PathBuf::from).collect();
         if let Some(h) = home {
             files.extend(HOME_STARTUP_FILES.iter().map(|f| h.join(f)));
@@ -875,7 +1235,7 @@ impl BaseVars {
                     files.extend(files_in(&d.join(sub)));
                 }
             }
-            files.extend(v.named_files.iter().cloned());
+            files.extend(v.named_files.iter().flat_map(|f| startup_files_named(f)));
             let mut fresh: Vec<PathBuf> = Vec::new();
             for f in &files {
                 if !read.contains(f) && !fresh.contains(f) {
@@ -891,7 +1251,7 @@ impl BaseVars {
                 }
                 read.push(f.clone());
                 if let Some(text) = startup_text(&f) {
-                    v.take_shell_file(&text, &wanted);
+                    v.take_shell_file(&text, &f);
                 }
             }
         }
@@ -902,36 +1262,79 @@ impl BaseVars {
         v
     }
 
-    /// What one shell startup file assigns, puts on `PATH` and sources.
-    fn take_shell_file(&mut self, text: &str, wanted: &[&str]) {
-        let assigned: Vec<(&str, &str)> = shell_assignments(text, wanted)
+    /// What one shell startup file at `file` assigns (to any name, a loop
+    /// variable included), puts on `PATH` and sources. Continued lines are
+    /// joined first, and assignments are taken in file order, twice, so a
+    /// helper set after its first use still counts.
+    fn take_shell_file(&mut self, text: &str, file: &Path) {
+        let text = joined_lines(text);
+        let text = text.as_str();
+        self.current = Some(file.to_path_buf());
+        let at = |s: &str| s.as_ptr() as usize - text.as_ptr() as usize;
+        let mut assigned: Vec<(usize, &str, String)> = shell_assignments(text, &[])
             .into_iter()
-            .chain(default_assignments(text, wanted))
+            .chain(default_assignments(text, &[]))
+            .map(|(n, raw)| (at(raw), n, raw.to_string()))
+            .chain(
+                loop_assignments(text)
+                    .into_iter()
+                    .map(|(n, raw)| (at(n), n, raw)),
+            )
             .collect();
-        for (name, raw) in assigned {
-            let val = expand_shell_value(raw, &|n| self.known(n));
-            if let Some(val) = val {
-                self.add(name, &val);
+        assigned.sort_by_key(|(off, _, _)| *off);
+        for _ in 0..2 {
+            for (_, name, raw) in &assigned {
+                for val in expand_shell_value(raw, &|n| self.known(n)) {
+                    self.add(name, &val);
+                }
             }
         }
         for raw in path_list_entries(text) {
-            if let Some(p) = self.absolute(&raw) {
+            for p in self.absolute_list(&raw) {
+                push_new(&mut self.path_dirs, p);
+            }
+        }
+        for raw in zstyle_folders(text) {
+            for p in self.absolute(raw) {
                 push_new(&mut self.named_dirs, p);
             }
         }
-        for raw in source_targets(text) {
-            if let Some(p) = self.absolute(raw) {
-                push_new(&mut self.named_files, p);
+        for raw in source_targets(text)
+            .into_iter()
+            .chain(substituted_sources(text))
+        {
+            for p in self.absolute(raw) {
+                push_new(&mut self.named_files, widened_glob(&p));
             }
         }
+        self.current = None;
     }
 
-    /// `raw` expanded the way a startup file's shell would, when that gives
-    /// an absolute path.
-    fn absolute(&self, raw: &str) -> Option<PathBuf> {
-        let val = expand_shell_value(raw, &|n| self.known(n))?;
-        let p = Path::new(val.trim());
-        p.is_absolute().then(|| lexical_path(p))
+    /// `raw` expanded the way a startup file's shell would: every value it
+    /// may take that is an absolute path.
+    fn absolute(&self, raw: &str) -> Vec<PathBuf> {
+        expand_shell_value(raw, &|n| self.known(n))
+            .into_iter()
+            .filter_map(|val| {
+                let p = Path::new(val.trim());
+                p.is_absolute().then(|| lexical_path(p))
+            })
+            .collect()
+    }
+
+    /// One entry of a `:` list, expanded: every absolute folder it may add
+    /// (an expansion may itself hold a `:`).
+    fn absolute_list(&self, raw: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for val in expand_shell_value(raw, &|n| self.known(n)) {
+            for piece in val.split(':') {
+                let p = Path::new(piece.trim());
+                if p.is_absolute() {
+                    push_new(&mut out, lexical_path(p));
+                }
+            }
+        }
+        out
     }
 
     /// The folders `/etc/paths` and `/etc/paths.d` put on the login `PATH`.
@@ -965,7 +1368,7 @@ impl BaseVars {
                 continue;
             };
             if k.trim().eq_ignore_ascii_case("prefix") {
-                if let Some(p) = self.absolute(val.trim()) {
+                for p in self.absolute(val.trim()) {
                     self.add("NPM_CONFIG_PREFIX", &p.to_string_lossy());
                 }
             }
@@ -1006,18 +1409,22 @@ impl BaseVars {
             // git reads a relative include path from the including file's folder.
             let included: Vec<PathBuf> = includes
                 .iter()
-                .filter_map(|raw| {
-                    self.absolute(raw).or_else(|| {
-                        let rel = Path::new(raw);
-                        let plain = !raw.is_empty() && !raw.starts_with(['~', '$']);
-                        (plain && rel.is_relative())
-                            .then(|| here.as_ref().map(|d| lexical_path(&d.join(rel))))
-                            .flatten()
-                    })
+                .flat_map(|raw| {
+                    let found = self.absolute(raw);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                    let rel = Path::new(raw);
+                    let plain = !raw.is_empty() && !raw.starts_with(['~', '$']);
+                    (plain && rel.is_relative())
+                        .then(|| here.as_ref().map(|d| lexical_path(&d.join(rel))))
+                        .flatten()
+                        .into_iter()
+                        .collect()
                 })
                 .collect();
-            let folders: Vec<PathBuf> = folders.iter().filter_map(|r| self.absolute(r)).collect();
-            let programs: Vec<PathBuf> = programs.iter().filter_map(|r| self.absolute(r)).collect();
+            let folders: Vec<PathBuf> = folders.iter().flat_map(|r| self.absolute(r)).collect();
+            let programs: Vec<PathBuf> = programs.iter().flat_map(|r| self.absolute(r)).collect();
             for p in included {
                 push_new(&mut self.named_files, p.clone());
                 todo.push(p);
@@ -1031,30 +1438,49 @@ impl BaseVars {
         }
     }
 
-    fn known(&self, name: &str) -> Option<String> {
-        let home = || self.home.as_ref().map(|h| h.to_string_lossy().into_owned());
-        if name == "HOME" {
-            return home();
+    /// The values `name` may hold in a startup file: home, the account
+    /// name, the file being read for `0`, else what was assigned. The folder
+    /// lists (`PATH`) count as unknown, so only the entries a file adds to
+    /// them are read.
+    fn known(&self, name: &str) -> Vec<String> {
+        match name {
+            "HOME" => self
+                .home
+                .iter()
+                .map(|h| h.to_string_lossy().into_owned())
+                .collect(),
+            "USER" | "LOGNAME" => self.users.clone(),
+            "0" => self
+                .current
+                .iter()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect(),
+            n if PATH_LIST_VARS.contains(&n) => Vec::new(),
+            n => self.strings.get(n).cloned().unwrap_or_default(),
         }
-        self.values
-            .get(name)
-            .and_then(|v| v.first())
-            .map(|p| p.to_string_lossy().into_owned())
     }
 
+    /// Record that `name` may hold `value`; each absolute entry of it (a
+    /// `:` list, as `GOPATH`) is a folder the variable may name.
     fn add(&mut self, name: &str, value: &str) {
-        let p = Path::new(value.trim());
-        let p = match (p.strip_prefix("~"), &self.home) {
-            (Ok(rest), Some(h)) => h.join(rest),
-            _ => p.to_path_buf(),
-        };
-        if !p.is_absolute() {
-            return;
+        let texts = self.strings.entry(name.to_string()).or_default();
+        if texts.len() < MAX_VALUES && !texts.iter().any(|t| t == value) {
+            texts.push(value.to_string());
         }
-        let p = lexical_path(&p);
-        let list = self.values.entry(name.to_string()).or_default();
-        if !list.contains(&p) {
-            list.push(p);
+        for piece in value.split(':') {
+            let p = Path::new(piece.trim());
+            let p = match (p.strip_prefix("~"), &self.home) {
+                (Ok(rest), Some(h)) => h.join(rest),
+                _ => p.to_path_buf(),
+            };
+            if !p.is_absolute() {
+                continue;
+            }
+            let p = lexical_path(&p);
+            let list = self.values.entry(name.to_string()).or_default();
+            if list.len() < MAX_VALUES && !list.contains(&p) {
+                list.push(p);
+            }
         }
     }
 
@@ -1089,6 +1515,26 @@ impl BaseVars {
                 .home
                 .as_ref()
                 .is_some_and(|h| h.starts_with(p) && !(home_ok && h == p))
+    }
+
+    /// The git checkout in home's hidden folders or `~/Library` that holds
+    /// the sourced file `f` (a plug-in or framework clone), when there is one
+    /// below home that may be kept whole.
+    fn tool_checkout(&self, f: &Path) -> Option<PathBuf> {
+        let h = self.home.as_ref()?;
+        let rest = f.strip_prefix(h).ok()?;
+        let first = rest.components().next()?.as_os_str().to_string_lossy();
+        if !(first.starts_with('.') || first == "Library") {
+            return None;
+        }
+        let shared =
+            |a: &Path| a == h.as_path() || SHARED_HOME_FOLDERS.iter().any(|s| a == h.join(s));
+        f.ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(h) && !shared(a))
+            .find(|a| a.join(".git").exists())
+            .filter(|a| self.keeps_folder(a))
+            .map(Path::to_path_buf)
     }
 
     /// A folder a startup or config file names that is kept as a whole-folder
@@ -1175,6 +1621,288 @@ impl BaseVars {
     }
 }
 
+/// Folders in home that many tools share, never kept whole for one of them.
+const SHARED_HOME_FOLDERS: &[&str] = &[
+    ".config",
+    ".cache",
+    ".local",
+    ".local/share",
+    ".local/state",
+    "Library",
+    "Library/Application Support",
+    "Library/Caches",
+    "Library/Preferences",
+];
+
+/// The folder the user chose for the agent to work in, when it is a
+/// project: not home or a folder above it, and not in home's hidden folders
+/// or `~/Library`, where tools keep what they run.
+fn agent_project_root(home: Option<&Path>) -> Option<PathBuf> {
+    let root = PathBuf::from(crate::agent::get_workspace_root()?);
+    let root = without_data_volume_prefix(&root);
+    // `/` is no project.
+    root.parent()?;
+    if let Some(h) = home {
+        if path_under(h, &root) {
+            return None;
+        }
+        if let Ok(rest) = root.strip_prefix(h) {
+            let first = rest.components().next()?.as_os_str().to_string_lossy();
+            if first.starts_with('.') || fold_name(&first) == "library" {
+                return None;
+            }
+        }
+    }
+    Some(root)
+}
+
+/// Entries this many levels below a protected folder are looked at for links.
+const LINK_SCAN_DEPTH: usize = 2;
+/// At most this many entries of one protected folder, and of all of them,
+/// are looked at.
+const LINK_SCAN_PER_FOLDER: usize = 1024;
+const LINK_SCAN_MAX: usize = 40_000;
+
+/// `p` cannot be locked for one tool's sake: `/`, home or a folder above it,
+/// one of home's own user folders or a folder many tools share.
+fn too_wide_to_lock(p: &Path, home: Option<&Path>) -> bool {
+    if p.parent().is_none() {
+        return true;
+    }
+    let Some(h) = home else {
+        return false;
+    };
+    if path_under(h, p) {
+        return true;
+    }
+    let Ok(rest) = p.strip_prefix(h) else {
+        return false;
+    };
+    let rest = rest.to_string_lossy();
+    let folded = fold_name(&rest);
+    crate::programs::USER_FOLDERS
+        .iter()
+        .chain(SHARED_HOME_FOLDERS)
+        .any(|u| fold_name(u) == folded)
+}
+
+/// True when `p` lies in home's hidden folders or `~/Library` (where tools
+/// install themselves), or outside home.
+fn in_tool_area(p: &Path, home: Option<&Path>) -> bool {
+    let Some(h) = home else {
+        return true;
+    };
+    let Ok(rest) = p.strip_prefix(h) else {
+        return !path_under(p, h);
+    };
+    rest.components().next().is_some_and(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c.starts_with('.') || fold_name(&c) == "library"
+    })
+}
+
+/// True when this user could change `p`: it, or the folder it would be
+/// made in, is writable.
+fn user_can_change(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let writable = |d: &Path| {
+        std::ffi::CString::new(d.as_os_str().as_bytes())
+            // SAFETY: a valid NUL-terminated path.
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+    };
+    writable(p)
+        || p.ancestors()
+            .skip(1)
+            .find(|a| std::fs::symlink_metadata(a).is_ok())
+            .is_some_and(writable)
+}
+
+/// The links inside protected folders and where they lead: each one's real
+/// target, unless already protected, with the links on the way. For the
+/// folders the shells search for programs, also the code each entry runs
+/// (its interpreter, environment or package) and the install folder a link
+/// leads into, where those lie in a tool's own folders. What lies in the
+/// project the user chose for the agent stays writable: it is that
+/// project's own code and build output.
+struct LinkScan<'a> {
+    home: Option<&'a Path>,
+    rows: &'a ProtectedRows,
+    project: Option<PathBuf>,
+    budget: usize,
+    /// Folders known to be, or not to be, links.
+    linked: std::collections::HashMap<PathBuf, bool>,
+    targets: Vec<PathBuf>,
+    passed: Vec<PathBuf>,
+}
+
+impl<'a> LinkScan<'a> {
+    fn new(home: Option<&'a Path>, rows: &'a ProtectedRows, project: Option<&Path>) -> Self {
+        LinkScan {
+            home,
+            rows,
+            project: project.map(Path::to_path_buf),
+            budget: LINK_SCAN_MAX,
+            linked: Default::default(),
+            targets: Vec::new(),
+            passed: Vec::new(),
+        }
+    }
+
+    /// True when a folder between `base` and `p` (both lexical) is a link,
+    /// so `p` may lead elsewhere.
+    fn has_link_above(&mut self, p: &Path, base: &Path) -> bool {
+        for a in p.ancestors().skip(1) {
+            if !a.starts_with(base) || a == base {
+                return false;
+            }
+            let link = *self.linked.entry(a.to_path_buf()).or_insert_with(|| {
+                std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+            });
+            if link {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Scan the program folders `programs`, then every other protected
+    /// folder and the folders the patterns cover. Only program folders in
+    /// home have their programs' code looked up: the shared prefixes are
+    /// protected whole, with the code their programs load.
+    fn run(&mut self, programs: &[PathBuf]) {
+        let home = self.home;
+        let is_program = |d: &Path| {
+            home.is_some_and(|h| d.starts_with(h))
+                && (programs.iter().any(|p| p == d)
+                    || d.file_name()
+                        .is_some_and(|n| ["bin", "sbin", "shims"].contains(&&*n.to_string_lossy())))
+        };
+        let mut roots: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        for r in self.rows.write.iter().chain(&self.rows.sandbox_deny) {
+            if std::fs::symlink_metadata(r).is_ok_and(|m| m.is_dir()) {
+                roots.push((r.clone(), r.clone(), is_program(r)));
+            }
+        }
+        for pat in &self.rows.startup_code {
+            let base: PathBuf = pat
+                .raw
+                .iter()
+                .take_while(|c| !c.contains('*'))
+                .fold(PathBuf::from("/"), |p, c| p.join(c));
+            for dir in pat.existing() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten().take(LINK_SCAN_PER_FOLDER) {
+                    let p = e.path();
+                    if pat.covers(&p) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                        let program = is_program(&p);
+                        roots.push((p, base.clone(), program));
+                    }
+                }
+            }
+        }
+        // Program folders first, so the budget covers them; each folder once.
+        roots.sort_by_key(|(_, _, program)| !*program);
+        let mut done = std::collections::HashSet::new();
+        for (root, base, program) in roots {
+            if self.budget == 0 {
+                break;
+            }
+            if done.insert(root.clone()) {
+                self.scan(&root, &base, program);
+            }
+        }
+    }
+
+    fn scan(&mut self, root: &Path, base: &Path, program: bool) {
+        let mut todo = vec![(root.to_path_buf(), 0usize)];
+        let mut seen = 0usize;
+        while let Some((dir, depth)) = todo.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                if self.budget == 0 || seen >= LINK_SCAN_PER_FOLDER {
+                    return;
+                }
+                self.budget -= 1;
+                seen += 1;
+                let Ok(kind) = e.file_type() else {
+                    continue;
+                };
+                let p = e.path();
+                if kind.is_symlink() {
+                    self.follow(&p, base, program);
+                } else if program && kind.is_file() {
+                    self.code_of(&p);
+                } else if kind.is_dir() && !program && depth + 1 < LINK_SCAN_DEPTH {
+                    todo.push((p, depth + 1));
+                }
+            }
+        }
+    }
+
+    /// The link `p` in a protected folder whose base is `base`.
+    fn follow(&mut self, p: &Path, base: &Path, program: bool) {
+        // One step that stays inside the protected folder needs no more.
+        if let Ok(to) = std::fs::read_link(p) {
+            let lexical = lexical_path(&p.parent().unwrap_or(p).join(&to));
+            if lexical.starts_with(base) && !self.has_link_above(&lexical, base) {
+                return;
+            }
+        }
+        let (real, passed) = link_chain(p);
+        for l in passed {
+            if l != p && !self.rows.cage_blocks_write(&l) {
+                push_new(&mut self.passed, l);
+            }
+        }
+        self.keep(real.clone());
+        if program {
+            if let Some(dir) = real.parent().filter(|d| in_tool_area(d, self.home)) {
+                self.keep(dir.to_path_buf());
+            }
+            self.code_of(p);
+        }
+    }
+
+    /// The code the program at `p` runs, where it lies in a tool's folders.
+    fn code_of(&mut self, p: &Path) {
+        for f in crate::programs::code_folders(p, self.home) {
+            if in_tool_area(&f, self.home) {
+                self.keep(f);
+            }
+        }
+    }
+
+    fn keep(&mut self, p: PathBuf) {
+        let in_project = self.project.as_deref().is_some_and(|r| path_under(&p, r));
+        if !in_project
+            && !too_wide_to_lock(&p, self.home)
+            && user_can_change(&p)
+            && !self.rows.cage_blocks_write(&p)
+        {
+            push_new(&mut self.targets, p);
+        }
+    }
+}
+
+/// The single names of the `anywhere` groups, folded: protected in every
+/// folder.
+pub fn names_anywhere() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in manifest().runs_later.groups.iter().filter(|g| g.anywhere) {
+        for p in g.paths.iter().filter(|p| !p.is_empty() && !p.contains('/')) {
+            let f = fold_name(p);
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 /// Push `p` unless `list` holds it.
 fn push_new(list: &mut Vec<PathBuf>, p: PathBuf) {
     if !list.contains(&p) {
@@ -1199,10 +1927,17 @@ struct RunsLaterRows {
     write: Vec<PathBuf>,
     sandbox_deny: Vec<PathBuf>,
     globs: Vec<StartupCodeFolder>,
+    /// Folders the shells search for programs, whose entries' targets and
+    /// code are protected with them.
+    program_dirs: Vec<PathBuf>,
 }
 
 impl RunsLaterRows {
-    fn expand(home: Option<&Path>, env: &dyn Fn(&str) -> Option<OsString>) -> Self {
+    fn expand(
+        home: Option<&Path>,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        project: Option<&Path>,
+    ) -> Self {
         let groups = &manifest().runs_later.groups;
         let vars = BaseVars::read(home, groups, env);
         let mut rows = RunsLaterRows::default();
@@ -1224,16 +1959,40 @@ impl RunsLaterRows {
                 }
             }
         }
-        // What the startup and git config files themselves name.
+        // What the startup and git config files themselves name. A folder
+        // on PATH inside the project the user chose for the agent holds that
+        // project's own build output, which its builds must replace.
         let named = RunsLaterGroup::default();
+        let in_project = |d: &Path| project.is_some_and(|r| path_under(d, r));
+        for d in vars.path_dirs.iter().filter(|d| !in_project(d)) {
+            if vars.keeps_folder(d) {
+                rows.add(d.clone(), &named, &mut globs);
+                rows.program_dirs.push(d.clone());
+            }
+        }
         for d in &vars.named_dirs {
             if vars.keeps_folder(d) {
                 rows.add(d.clone(), &named, &mut globs);
             }
         }
         for f in &vars.named_files {
-            if !vars.too_wide(f, false) {
-                rows.add(f.clone(), &named, &mut globs);
+            if vars.too_wide(f, false) {
+                continue;
+            }
+            // A recursive glob covers its whole folder.
+            let comps = raw_components(f);
+            if let Some(i) = comps.iter().position(|c| c.contains("**")) {
+                let dir = comps[..i].iter().fold(PathBuf::from("/"), |p, c| p.join(c));
+                if vars.keeps_folder(&dir) {
+                    rows.add(dir, &named, &mut globs);
+                    continue;
+                }
+            }
+            rows.add(f.clone(), &named, &mut globs);
+            // A file sourced from a tool's checkout (a plug-in, a framework)
+            // sources the rest of that checkout.
+            if let Some(root) = vars.tool_checkout(f) {
+                rows.add(root, &named, &mut globs);
             }
         }
         rows.globs = globs
@@ -1275,7 +2034,8 @@ impl RunsLaterRows {
 /// the shell's pre-made folders are chosen from.
 pub fn rows_in_home(home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let m = manifest();
-    let later = RunsLaterRows::expand(Some(home), &|k| std::env::var_os(k));
+    let project = agent_project_root(Some(home));
+    let later = RunsLaterRows::expand(Some(home), &|k| std::env::var_os(k), project.as_deref());
     let rows: Vec<PathBuf> = m
         .home_write()
         .chain(m.home_sandbox_deny())
@@ -1366,8 +2126,18 @@ impl ProtectedRows {
 
     /// [`Self::for_home`] with the app's environment read through `env`.
     pub fn for_home_with_env(home: Option<&Path>, env: &dyn Fn(&str) -> Option<OsString>) -> Self {
+        Self::for_home_in_project(home, env, agent_project_root(home).as_deref())
+    }
+
+    /// [`Self::for_home_with_env`] with `project` as the folder the user
+    /// chose for the agent.
+    fn for_home_in_project(
+        home: Option<&Path>,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        project: Option<&Path>,
+    ) -> Self {
         let m = manifest();
-        let later = RunsLaterRows::expand(home, env);
+        let later = RunsLaterRows::expand(home, env, project);
         let in_home = |rel: &str| home.map(|h| h.join(rel));
         let mut links = Vec::new();
         let read = rows_and_real_locations(
@@ -1418,6 +2188,23 @@ impl ProtectedRows {
             }
             startup_code.push(pat);
         }
+        // Writing through a link inside a protected folder changes the file
+        // it leads to, which the sandbox judges where it really is.
+        let partial = ProtectedRows {
+            write: write.clone(),
+            sandbox_deny: sandbox_deny.clone(),
+            startup_code: startup_code.clone(),
+            ..Default::default()
+        };
+        let mut scan = LinkScan::new(home, &partial, project);
+        scan.run(&later.program_dirs);
+        let (targets, passed) = (scan.targets, scan.passed);
+        for t in rows_and_real_locations(targets, &mut links) {
+            push_new(&mut write, t);
+        }
+        for l in passed {
+            push_new(&mut links, l);
+        }
         // Each rule costs the sandbox time to load: drop rows another row or
         // pattern already covers.
         prune_covered(&mut write, &startup_code);
@@ -1434,6 +2221,7 @@ impl ProtectedRows {
                 .iter()
                 .map(|s| fold_name(s))
                 .collect(),
+            names_anywhere: names_anywhere(),
         }
     }
 
@@ -1443,25 +2231,35 @@ impl ProtectedRows {
         self.read.iter().any(|r| path_under(p, r)) || manifest().is_credential_basename(p)
     }
 
-    /// Write gate: everything the read gate blocks, `.git` folders, every
-    /// write row, the links on the way to a row, startup-code entries and
-    /// entries named with a protected ending.
+    /// Write gate: everything the read gate blocks, `.git` folders, and
+    /// everything the shell cage denies ([`Self::cage_blocks_write`]).
     pub fn blocks_write(&self, p: &Path) -> bool {
         let p = &without_data_volume_prefix(p);
-        self.blocks_read(p)
-            || manifest().in_write_protected_dir(p)
-            || self.write.iter().any(|r| path_under(p, r))
+        self.blocks_read(p) || manifest().in_write_protected_dir(p) || self.cage_blocks_write(p)
+    }
+
+    /// What the shell cage's profile denies writing, and only that: every
+    /// write and `sandboxDeny` row, the links on the way to a row,
+    /// startup-code entries and entries with a protected name or ending.
+    /// Credential names and `.git` folders are refused by the file tools
+    /// only, so they do not count here.
+    pub fn cage_blocks_write(&self, p: &Path) -> bool {
+        let p = &without_data_volume_prefix(p);
+        self.write
+            .iter()
+            .chain(&self.sandbox_deny)
+            .any(|r| path_under(p, r))
             || self
                 .links
                 .iter()
                 .any(|l| path_under(p, l) && path_under(l, p))
             || self.startup_code.iter().any(|f| f.covers(p))
-            || self.has_protected_suffix(p)
+            || self.has_protected_name(p)
     }
 
     /// True when `p` is, or is inside, an entry whose folded name ends with
-    /// one of [`Self::name_suffixes`].
-    pub fn has_protected_suffix(&self, p: &Path) -> bool {
+    /// one of [`Self::name_suffixes`] or matches [`Self::names_anywhere`].
+    pub fn has_protected_name(&self, p: &Path) -> bool {
         p.components().any(|c| {
             let Component::Normal(n) = c else {
                 return false;
@@ -1470,6 +2268,7 @@ impl ProtectedRows {
             self.name_suffixes
                 .iter()
                 .any(|s| name.ends_with(s.as_str()))
+                || self.names_anywhere.iter().any(|g| glob_name(g, &name))
         })
     }
 
@@ -1599,6 +2398,10 @@ pub struct RunsLaterGroup {
     /// Program names whose copy runs code from the bases.
     #[serde(default)]
     pub dispatchers: Vec<String>,
+    /// The group's single names are write-protected in every folder, as the
+    /// folder its tool reads them from can be any.
+    #[serde(default)]
+    pub anywhere: bool,
 }
 
 /// One injection role-framing token shared by the Rust scanner and the TS
@@ -1993,8 +2796,11 @@ mod tests {
         assert!(!rows.blocks_write(&h.join("store/dotfiles/README.md")));
     }
 
+    /// The Python user site is protected whole: every Python outside an
+    /// environment imports from it ahead of its own packages. A project's
+    /// own site-packages is not.
     #[test]
-    fn python_startup_files_are_protected_and_packages_are_not() {
+    fn python_user_site_is_protected_whole() {
         let rows = ProtectedRows::for_home(Some(Path::new("/Users/u")));
         let w = |p: &str| rows.blocks_write(Path::new(p));
         for p in [
@@ -2011,26 +2817,29 @@ mod tests {
             "/Users/u/.zshrc.d/10-path.zsh",
             // The user site's program folder is on the user's PATH.
             "/Users/u/Library/Python/3.9/bin/flask",
+            // Any module there may be imported in place of another one, as
+            // one a protected .pth line imports.
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/__init__.py",
+            "/Users/u/Library/Python/3.9/lib/python/site-packages/_distutils_hack/__init__.py",
+            "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
+            "/Users/u/.local/lib/libtool.dylib",
+            "/Users/u/Library/Python/3.14",
         ] {
             assert!(w(p), "{p}");
         }
         for p in [
-            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/__init__.py",
-            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests-2.0.dist-info/RECORD",
-            "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
             "/Users/u/.jupyter/lab/user-settings/x.json",
             "/Users/u/project/site-packages/x.pth",
+            "/Users/u/project/.venv/lib/python3.12/site-packages/x/__init__.py",
         ] {
             assert!(!w(p), "{p}");
         }
-        let lvl = |p: &str| rows.holds_startup_code(Path::new(p));
-        assert!(lvl("/Users/u/Library/Python/3.9/lib/python/site-packages"));
-        assert!(lvl("/Users/u/Library/Python"));
-        assert!(lvl("/Users/u/.local/lib"));
-        assert!(!lvl(
-            "/Users/u/Library/Python/3.9/lib/python/site-packages/requests"
-        ));
-        assert!(!lvl("/Users/u/projects"));
+        // PYTHONUSERBASE moves it.
+        let env = |k: &str| (k == "PYTHONUSERBASE").then(|| OsString::from("/srv/pyuser"));
+        let moved = ProtectedRows::for_home_with_env(Some(Path::new("/Users/u")), &env);
+        assert!(moved.blocks_write(Path::new("/srv/pyuser/lib/python/site-packages/x.py")));
+        assert!(moved.blocks_write(Path::new("/srv/pyuser/bin/x")));
+        assert!(!moved.blocks_write(Path::new("/srv/pyuser/notes.txt")));
     }
 
     /// The folders Node falls back to for a missing package are protected in
@@ -2195,6 +3004,28 @@ mod tests {
             "/Users/u/.cache/huggingface/modules/transformers_modules/x.py",
             "/Users/u/Library/Application Support/com.joseph.froglips/model.gguf",
             "/Users/u/.llmpm/models/a/b/config.json",
+            // ZDOTDIR may name any folder, so zsh's names count in all.
+            "/Users/u/projects/app/.zshrc",
+            "/Users/u/dots/zsh/.ZLOGIN",
+            "/Users/u/x/.zcompdump-host-5.9",
+            "/Users/u/x/.zsh_sessions/a.session",
+            // Plug-in managers' folders, wherever zsh reads from.
+            "/Users/u/.zcomet/repos/x/x.zsh",
+            "/Users/u/.znap/x",
+            "/Users/u/.zsh-snap/x",
+            "/Users/u/.zplugin/plugins/x",
+            "/Users/u/Library/Caches/antibody/x",
+            "/Users/u/.fzf/bin/fzf",
+            // Editor code caches and plug-in state beside protected sources.
+            "/Users/u/.cache/nvim/luac/x",
+            "/Users/u/.local/state/nvim/lazy/pkg-cache.lua",
+            "/Users/u/Library/Application Support/Sublime Text/Installed Packages/x.sublime-package",
+            "/Users/u/Library/Application Support/Sublime Text 3/Packages/User/x.py",
+            "/Users/u/Library/Application Support/Sublime Merge/Packages/x.py",
+            "/Users/u/Library/Jupyter/labextensions/x/package.json",
+            "/Users/u/Library/Jupyter/nbextensions/x.js",
+            "/Users/u/.local/share/jupyter/labextensions/x",
+            "/Users/u/.jupyter/custom/custom.js",
         ] {
             assert!(w(p), "{p}");
         }
@@ -2212,7 +3043,7 @@ mod tests {
             "/Users/u/.volta/cache/x",
             "/Users/u/miniconda3/envs/a/bin/python",
             "/Users/u/.config/zsh-notes",
-            "/Users/u/projects/app/.zshrc",
+            "/Users/u/projects/app/zshrc.sample",
             "/Users/u/projects/app/init.gradle.kts",
             "/Users/u/Documents/notes.txt",
         ] {
@@ -2224,25 +3055,47 @@ mod tests {
 
     #[test]
     fn startup_file_values_expand_like_the_shell_or_are_skipped() {
-        let known = |n: &str| match n {
-            "HOME" => Some("/Users/u".to_string()),
-            "XDG_CONFIG_HOME" => None,
-            "SET" => Some("/x".to_string()),
-            _ => None,
+        let known = |n: &str| -> Vec<String> {
+            match n {
+                "HOME" => vec!["/Users/u".to_string()],
+                "SET" => vec!["/x".to_string()],
+                "0" => vec!["/Users/u/.zsh/plugin/p.zsh".to_string()],
+                _ => Vec::new(),
+            }
         };
         let e = |s: &str| expand_shell_value(s, &known);
+        let one = |s: &str| vec![s.to_string()];
+        assert_eq!(e("$HOME/.config/zsh"), one("/Users/u/.config/zsh"));
+        assert_eq!(e("\"${HOME}/z sh\""), one("/Users/u/z sh"));
+        assert_eq!(e("~/dots"), one("/Users/u/dots"));
         assert_eq!(
-            e("$HOME/.config/zsh").as_deref(),
-            Some("/Users/u/.config/zsh")
+            e("${XDG_CONFIG_HOME:-$HOME/.config}/zsh"),
+            one("/Users/u/.config/zsh")
         );
-        assert_eq!(e("\"${HOME}/z sh\"").as_deref(), Some("/Users/u/z sh"));
-        assert_eq!(e("~/dots").as_deref(), Some("/Users/u/dots"));
+        // A variable that may be unset counts both ways.
         assert_eq!(
-            e("${XDG_CONFIG_HOME:-$HOME/.config}/zsh").as_deref(),
-            Some("/Users/u/.config/zsh")
+            e("${SET:-/y}/a"),
+            vec!["/x/a".to_string(), "/y/a".to_string()]
         );
-        assert_eq!(e("${SET:-/y}/a").as_deref(), Some("/x/a"));
-        assert_eq!(e("'$HOME'").as_deref(), Some("$HOME"));
+        assert_eq!(e("'$HOME'"), one("$HOME"));
+        // `${X:+word}`: the word when set, nothing when not.
+        assert_eq!(
+            e("${SET:+${SET}:}/b"),
+            vec!["/x:/b".to_string(), "/b".to_string()]
+        );
+        assert_eq!(e("${PATH:+${PATH}:}/b"), one("/b"));
+        // zsh's name for the file being read, with its modifiers.
+        assert_eq!(e("${0:A:h}/lib.zsh"), one("/Users/u/.zsh/plugin/lib.zsh"));
+        assert_eq!(e("${${(%):-%x}:h}"), Vec::<String>::new());
+        assert_eq!(e("${(%):-%x}"), one("/Users/u/.zsh/plugin/p.zsh"));
+        // Brace expansion.
+        assert_eq!(
+            e("~/.{aliases,functions}"),
+            vec![
+                "/Users/u/.aliases".to_string(),
+                "/Users/u/.functions".to_string()
+            ]
+        );
         for skipped in [
             "$(brew --prefix)/z",
             "`pwd`",
@@ -2250,7 +3103,7 @@ mod tests {
             "${UNKNOWN}",
             "\"open",
         ] {
-            assert_eq!(e(skipped), None, "{skipped}");
+            assert!(e(skipped).is_empty(), "{skipped}");
         }
         let text = "[[ -z $ZDOTDIR ]] && export ZDOTDIR=\"$HOME/.zsh.d\"\n\
                     typeset -x RUSTUP_HOME=~/r OTHER=1\nset -gx VOLTA_HOME /v\n# ZDOTDIR=no\n";
@@ -2360,10 +3213,15 @@ mod tests {
                     ZDOTDIR=${ZDOTDIR:-${XDG_CONFIG_HOME:=$HOME/.cfg}/zsh}\n";
         let mut got: Vec<(&str, &str)> = shell_assignments(text, &["ZDOTDIR"]);
         got.extend(default_assignments(text, &["ZDOTDIR", "XDG_CONFIG_HOME"]));
-        let known = |n: &str| (n == "HOME").then(|| "/h".to_string());
+        let known = |n: &str| -> Vec<String> {
+            (n == "HOME")
+                .then(|| "/h".to_string())
+                .into_iter()
+                .collect()
+        };
         let mut values: Vec<String> = got
             .iter()
-            .filter_map(|(_, raw)| expand_shell_value(raw, &known))
+            .flat_map(|(_, raw)| expand_shell_value(raw, &known))
             .collect();
         values.sort();
         values.dedup();
@@ -2384,6 +3242,242 @@ mod tests {
                 !rows.blocks_write(&home.join(dir).join("notes.txt")),
                 "{line}"
             );
+        }
+    }
+
+    /// Helper variables, the account name, continued lines, loops, brace
+    /// expansion, sourced command output and the `${X:+...}` idiom all lead
+    /// to the files and folders they name; the other files next to those
+    /// stay writable.
+    #[test]
+    fn startup_files_are_followed_through_helpers_loops_and_continued_lines() {
+        let (_t, home) = throwaway_home();
+        let h = home.display().to_string();
+        let user_root = home.join("users");
+        write(
+            &home,
+            ".zshenv",
+            "DOTFILES=\"$HOME/.dotfiles\"; export ZDOTDIR=\"$DOTFILES/zsh\"\n",
+        );
+        write(
+            &home,
+            ".dotfiles/zsh/.zshrc",
+            &format!(
+                "DOTS=$HOME/dots; source $DOTS/aliases.zsh\n\
+                 for f in ~/dots/conf.d/*.zsh(N); do source $f; done\n\
+                 for g (~/dots/more/*.zsh) source $g\n\
+                 export \\\n  PATH=\"$HOME/cont/bin:$PATH\"\n\
+                 zdot=$HOME/lower; source $zdot/x.zsh\n\
+                 source <(cat ~/subst/init.zsh)\n\
+                 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh\n\
+                 for file in ~/.{{dotaliases,dotfuncs}}; do source \"$file\"; done\n\
+                 OMZ_BASE=$HOME/fw; export ZSH=$OMZ_BASE/omz\n\
+                 WASMTIME_HOME=$HOME/.wasmtime; PATH=$WASMTIME_HOME/bin:$PATH\n\
+                 export ANDROID_HOME=$HOME/Android/sdk; PATH=$PATH:$ANDROID_HOME/platform-tools\n\
+                 export DENO_INSTALL=\"$HOME/tools/deno\"\n\
+                 export GOPATH=$HOME/ga:$HOME/gb\n\
+                 export ZDOTDIR2=/x; source {}/$USER/u.zsh\n\
+                 zstyle ':znap:*' repos-dir ~/zplugins\n\
+                 for z in ~/deep/**/*.zsh; do source $z; done\n",
+                user_root.display()
+            ),
+        );
+        write(
+            &home,
+            ".fzf.zsh",
+            &format!(
+                "if [[ ! \"$PATH\" == *{h}/.fzf/bin* ]]; then\n  \
+                 PATH=\"${{PATH:+${{PATH}}:}}{h}/fzfbin\"\nfi\n"
+            ),
+        );
+        let env = |k: &str| (k == "USER").then(|| OsString::from("someone"));
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &env);
+        let w = |p: &str| rows.blocks_write(&home.join(p));
+        for p in [
+            ".dotfiles/zsh/.zlogin",
+            ".dotfiles/zsh/.zshrc.d/x",
+            "dots/aliases.zsh",
+            "dots/conf.d/a.zsh",
+            "dots/conf.d/new.zsh",
+            "dots/more/b.zsh",
+            "cont/bin/git",
+            "lower/x.zsh",
+            "subst/init.zsh",
+            "fzfbin/fzf",
+            ".dotaliases",
+            ".dotfuncs",
+            "fw/omz/plugins/x/x.plugin.zsh",
+            ".wasmtime/bin/wasmtime",
+            "Android/sdk/platform-tools/adb",
+            "tools/deno/bin/x",
+            "ga/bin/x",
+            "gb/bin/x",
+            "users/someone/u.zsh",
+            "zplugins/p/p.plugin.zsh",
+            "deep/a/b/c.zsh",
+        ] {
+            assert!(w(p), "{p}");
+        }
+        for p in [
+            "dots/README.md",
+            "dots/conf.d/notes.txt",
+            "cont/src/x",
+            "lower/other.txt",
+            "Android/sdk/emulator/x",
+            "ga/src/x",
+            "notes.txt",
+        ] {
+            assert!(!w(p), "{p}");
+        }
+        assert!(rows.blocks_write(&home.join(".dotfiles/zsh/.zshrc")));
+    }
+
+    /// A file sourced from a tool's git checkout in home's hidden folders
+    /// brings the rest of that checkout; a sourced file in a project does
+    /// not lock the project.
+    #[test]
+    fn a_checkout_a_startup_file_sources_from_is_protected_whole() {
+        let (_t, home) = throwaway_home();
+        write(&home, ".plugins/zsh-x/.git/HEAD", "ref\n");
+        write(
+            &home,
+            ".plugins/zsh-x/x.plugin.zsh",
+            "source ${0:A:h}/lib/a.zsh\n",
+        );
+        write(&home, "work/proj/.git/HEAD", "ref\n");
+        write(&home, "work/proj/env.sh", "\n");
+        write(&home, ".config/.git/HEAD", "ref\n");
+        write(&home, ".config/tool/init.zsh", "\n");
+        write(
+            &home,
+            ".zshrc",
+            "source ~/.plugins/zsh-x/x.plugin.zsh\nsource ~/work/proj/env.sh\n\
+             source ~/.config/tool/init.zsh\n",
+        );
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &no_env);
+        let w = |p: &str| rows.blocks_write(&home.join(p));
+        for p in [
+            ".plugins/zsh-x/lib/a.zsh",
+            ".plugins/zsh-x/functions/_x",
+            "work/proj/env.sh",
+            ".config/tool/init.zsh",
+        ] {
+            assert!(w(p), "{p}");
+        }
+        for p in [
+            "work/proj/src/main.rs",
+            ".config/other/x.json",
+            ".plugins/other",
+        ] {
+            assert!(!w(p), "{p}");
+        }
+    }
+
+    /// Writing through a link in a protected folder changes where it leads,
+    /// so the link's target is protected too, and in a program folder the
+    /// install folder it leads into; a link that stays inside is left as it
+    /// is.
+    #[test]
+    fn the_targets_of_links_in_protected_folders_are_protected() {
+        use std::os::unix::fs::symlink;
+        let (_t, home) = throwaway_home();
+        write(&home, ".local/share/claude/versions/1.0.0", "bin");
+        write(&home, ".hx/node/bin/node", "bin");
+        write(&home, "tools/t.sh", "#!/bin/sh\n");
+        write(&home, "tools/other.sh", "#!/bin/sh\n");
+        write(&home, "dotfiles/fish/f.fish", "\n");
+        write(&home, ".config/fish/config.fish", "\n");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(home.join(".config/fish/functions")).unwrap();
+        symlink(
+            home.join(".local/share/claude/versions/1.0.0"),
+            home.join(".local/bin/claude"),
+        )
+        .unwrap();
+        symlink(home.join(".hx/node/bin/node"), home.join(".local/bin/node")).unwrap();
+        symlink("claude", home.join(".local/bin/c")).unwrap();
+        symlink(home.join("tools/t.sh"), home.join("bin/t")).unwrap();
+        symlink(
+            home.join("dotfiles/fish/f.fish"),
+            home.join(".config/fish/functions/f.fish"),
+        )
+        .unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &no_env);
+        let w = |p: &str| rows.blocks_write(&home.join(p));
+        for p in [
+            ".local/share/claude/versions/1.0.0",
+            ".local/share/claude/versions/1.0.1",
+            ".hx/node/bin/node",
+            ".hx/node/bin/npm",
+            "tools/t.sh",
+            "dotfiles/fish/f.fish",
+        ] {
+            assert!(w(p), "{p}");
+            assert!(rows.cage_blocks_write(&home.join(p)), "{p}");
+        }
+        for p in [
+            "tools/other.sh",
+            "dotfiles/README.md",
+            ".local/share/claude/notes",
+            ".hx/node/lib/x",
+        ] {
+            assert!(!w(p), "{p}");
+        }
+    }
+
+    /// A folder on PATH, or a link target, inside the project the user chose
+    /// for the agent stays writable: its builds replace it. Outside that
+    /// project the same spelling is protected.
+    #[test]
+    fn program_folders_inside_the_chosen_project_stay_writable() {
+        use std::os::unix::fs::symlink;
+        let (_t, home) = throwaway_home();
+        let proj = home.join("work/app");
+        write(&home, "work/app/node_modules/.bin/tsc", "x");
+        write(&home, "work/app/tools/run.sh", "x");
+        write(&home, "work/other/bin/x", "x");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        symlink(proj.join("tools/run.sh"), home.join("bin/run")).unwrap();
+        write(
+            &home,
+            ".zshrc",
+            "export PATH=$HOME/work/app/node_modules/.bin:$HOME/work/other/bin:$PATH\n",
+        );
+        let inside = ProtectedRows::for_home_in_project(Some(&home), &no_env, Some(&proj));
+        assert!(!inside.blocks_write(&proj.join("node_modules/.bin/tsc")));
+        assert!(!inside.blocks_write(&proj.join("tools/run.sh")));
+        assert!(inside.blocks_write(&home.join("work/other/bin/x")));
+        let none = ProtectedRows::for_home_in_project(Some(&home), &no_env, None);
+        assert!(none.blocks_write(&proj.join("node_modules/.bin/tsc")));
+        assert!(none.blocks_write(&proj.join("tools/run.sh")));
+    }
+
+    /// The cage-only check counts what the sandbox profile denies, not what
+    /// only the file tools refuse (credential names, `.git` folders).
+    #[test]
+    fn the_cage_check_counts_only_what_the_sandbox_denies() {
+        let (_t, home) = throwaway_home();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &no_env);
+        let proj = home.join("proj");
+        for p in [
+            proj.join(".git/node"),
+            proj.join(".git/config"),
+            proj.join(".froglips/x"),
+            proj.join(".env.cjs"),
+            proj.join("x.p12"),
+        ] {
+            assert!(rows.blocks_write(&p), "{p:?}");
+            assert!(!rows.cage_blocks_write(&p), "{p:?}");
+        }
+        for p in [
+            home.join(".zshrc"),
+            proj.join(".zshrc"),
+            proj.join("x.zwc"),
+            home.join(".local/bin/x"),
+            home.join("Library/LaunchAgents/a.plist"),
+        ] {
+            assert!(rows.cage_blocks_write(&p), "{p:?}");
         }
     }
 

@@ -214,7 +214,9 @@ pub fn not_found_message(name: &str, also: Option<&Path>, install: &str) -> Stri
 /// An executable file, owned by root or this user and writable by no one else,
 /// that the agent sandbox cannot replace: the path, the file it leads to and
 /// every folder it loads code from ([`code_folders`]) are in a folder this
-/// user cannot write, or are write-protected.
+/// user cannot write, or are write-denied in the sandbox itself (what only the
+/// file tools refuse, such as `.git` folders and credential names, does not
+/// count).
 pub fn trusted(p: &Path) -> bool {
     let rows = crate::security_manifest::protected_rows();
     trusted_in(p, dirs::home_dir().as_deref(), &rows)
@@ -231,7 +233,8 @@ fn trusted_in(
     let Ok(real) = std::fs::canonicalize(p) else {
         return false;
     };
-    let guarded = |x: &Path| rows.blocks_write(x) || x.parent().is_some_and(|d| !writable_by_me(d));
+    let guarded =
+        |x: &Path| rows.cage_blocks_write(x) || x.parent().is_some_and(|d| !writable_by_me(d));
     guarded(p) && guarded(&real) && code_folders(p, home).iter().all(|d| fixed_in(d, rows))
 }
 
@@ -254,7 +257,7 @@ pub fn has_parent_step(p: &Path) -> bool {
 
 fn fixed_in(dir: &Path, rows: &crate::security_manifest::ProtectedRows) -> bool {
     let fixed = |d: &Path| {
-        rows.blocks_write(d)
+        rows.cage_blocks_write(d)
             || rows.guards_every_entry_of(d)
             || match std::fs::symlink_metadata(d) {
                 Ok(m) => m.uid() == 0 && !writable_by_me(d),
@@ -281,6 +284,12 @@ const FOLDER_LIST_VARS: &[&str] = &[
     "GEM_PATH",
     "GEM_HOME",
     "PERL5LIB",
+    "PERLLIB",
+    "JULIA_DEPOT_PATH",
+    "JULIA_LOAD_PATH",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
 ];
 
 /// Further `:`-separated lists of files a program loads code or settings
@@ -324,7 +333,18 @@ const STARTUP_FILE_VARS: &[&str] = &[
     "GEMRC",
     "BUNDLE_USER_CONFIG",
     "BUNDLE_USER_HOME",
+    "BUNDLE_GEMFILE",
+    "BUNDLE_PATH",
+    "BUNDLE_APP_CONFIG",
     "CONDARC",
+    "CONDA_PREFIX",
+    "VIRTUAL_ENV",
+    "UV_PROJECT_ENVIRONMENT",
+    "PYTHONEXECUTABLE",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "R_PROFILE_USER",
+    "R_ENVIRON_USER",
 ];
 
 /// Variables naming a program to run, alone or as the first word of a
@@ -342,10 +362,52 @@ const PROGRAM_VARS: &[&str] = &[
     "PAGER",
     "BROWSER",
     "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
+    "RUSTDOC",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTDOC",
     "CC",
     "CXX",
     "PYTHON",
+    "UV_PYTHON",
+    "GIT_PROXY_COMMAND",
+    "GIT_SEQUENCE_EDITOR",
+];
+
+/// A program variable by pattern: Cargo's per-target runner and linker and
+/// its credential providers.
+fn is_program_var(key: &str) -> bool {
+    PROGRAM_VARS.contains(&key)
+        || (key.starts_with("CARGO_TARGET_")
+            && (key.ends_with("_RUNNER") || key.ends_with("_LINKER")))
+        || key == "CARGO_HOST_LINKER"
+        || (key.starts_with("CARGO_") && key.contains("CREDENTIAL_PROVIDER"))
+}
+
+/// Variables that set git configuration directly; any key there can name a
+/// program git runs.
+fn sets_git_config(key: &str) -> bool {
+    key == "GIT_CONFIG_PARAMETERS"
+        || key == "GIT_CONFIG_COUNT"
+        || key.starts_with("GIT_CONFIG_KEY_")
+        || key.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Package indexes and link folders an installer fetches code from; a
+/// `file:` URL or a plain path there names a local folder.
+const SOURCE_VARS: &[&str] = &[
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "UV_INDEX",
+    "UV_FIND_LINKS",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
+    "GOPROXY",
 ];
 
 /// Variables holding interpreter or tool options, some of which load code
@@ -360,6 +422,10 @@ const OPTION_VARS: &[&str] = &[
     "MAVEN_OPTS",
     "GRADLE_OPTS",
     "GOFLAGS",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
 ];
 
 /// npm's settings by variable, read in any letter case (`npm_config_cache`).
@@ -370,13 +436,45 @@ fn npm_setting(key: &str) -> Option<String> {
         .then(|| key[11..].to_ascii_lowercase().replace('-', "_"))
 }
 
+/// Yarn's settings by variable (`YARN_YARN_PATH` runs that file).
+fn yarn_setting(key: &str) -> bool {
+    key.len() > 5 && key.starts_with("YARN_")
+}
+
+/// The local folders a package-source value names: `file:` URLs and, for
+/// the find-links variables, plain paths. Err for a `file:` URL that does
+/// not parse.
+fn local_sources(key: &str, value: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in value.split(|c: char| c.is_whitespace() || c == ',' || c == '|') {
+        // `name=url` names an index.
+        let url = match part.split_once('=') {
+            Some((name, rest)) if !name.contains('/') && !name.contains(':') => rest,
+            _ => part,
+        };
+        if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+            let path = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .ok_or_else(|| url.to_string())?;
+            out.push(path.to_string_lossy().into_owned());
+        } else if key.ends_with("FIND_LINKS") && !url.is_empty() && !url.contains("://") {
+            out.push(url.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Why a variable in the environment of a program the app starts outside the
 /// sandbox would let that program run code the sandbox can change, or None.
-/// Covered: the search-path and file-list variables, the start-file, config
-/// and tool-folder variables, programs named by variable, interpreter and
-/// tool options that name a path, npm's settings, and every variable that
-/// moves an inventory base (`HOME`, the XDG folders, `CARGO_HOME`,
-/// `RUSTUP_HOME`, `NVM_DIR`, a `RUSTUP_TOOLCHAIN` path, ...). A path must be
+/// Covered: the search-path and file-list variables, the start-file, config,
+/// environment and tool-folder variables, programs named by variable (Cargo's
+/// runners, linkers and wrappers too), interpreter, tool and compiler options
+/// that name a path, package indexes and link folders given as `file:` URLs
+/// or paths, npm's and Yarn's settings, and every variable that moves an
+/// inventory base (`HOME`, the XDG folders, `CARGO_HOME`, `RUSTUP_HOME`,
+/// `NVM_DIR`, a `RUSTUP_TOOLCHAIN` path, ...). Variables that set git
+/// configuration directly are refused. A path must be
 /// absolute, have no `..` step and lie out of the sandbox's reach, or, for a
 /// base variable, be a place the inventory already protects that variable's
 /// files at. A list may not hold an empty entry, which means the current folder.
@@ -416,6 +514,13 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
+    if sets_git_config(key) {
+        return Some(format!(
+            "its variable {key} sets git configuration, which can name programs git runs; \
+             put that setting in a git config file Froglips protects, or leave {key} out"
+        ));
+    }
+    let mut owned: Vec<String> = Vec::new();
     let mut paths: Vec<&str> = Vec::new();
     if FOLDER_LIST_VARS.contains(&key) || FILE_LIST_VARS.contains(&key) {
         for d in value.split(':') {
@@ -434,10 +539,19 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
         paths.push(value);
     } else if key == "RUSTUP_TOOLCHAIN" {
         paths.extend(Some(value).filter(|v| v.contains('/')));
-    } else if PROGRAM_VARS.contains(&key) {
+    } else if is_program_var(key) {
         let first = value.split_whitespace().next().unwrap_or("");
         if first.contains('/') {
             paths.push(first);
+        }
+    } else if SOURCE_VARS.contains(&key) {
+        match local_sources(key, value) {
+            Ok(found) => owned = found,
+            Err(bad) => return not_absolute(&bad),
+        }
+    } else if yarn_setting(key) {
+        if value.contains('/') && !value.contains("://") {
+            paths.push(value);
         }
     } else if let Some(setting) = npm_setting(key) {
         if setting == "node_options" {
@@ -447,8 +561,8 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
         if value.contains('/') && !value.contains("://") {
             paths.push(value);
         }
-    } else if OPTION_VARS.contains(&key) {
-        for word in value.split_whitespace() {
+    } else if OPTION_VARS.contains(&key) || is_target_flags(key) {
+        for word in value.split(|c: char| c.is_whitespace() || c == '\x1f') {
             let path = word.rsplit(['=', ':']).next().unwrap_or(word);
             if word.contains('/') && !path.starts_with('/') {
                 return not_absolute(word);
@@ -458,7 +572,15 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
             }
         }
     }
-    paths.into_iter().find_map(check)
+    paths
+        .into_iter()
+        .chain(owned.iter().map(String::as_str))
+        .find_map(check)
+}
+
+/// Cargo's per-target compiler flags (`CARGO_TARGET_<triple>_RUSTFLAGS`).
+fn is_target_flags(key: &str) -> bool {
+    key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS")
 }
 
 /// The interpreter that the script at `p` runs when its `env` line is looked
@@ -1131,7 +1253,9 @@ mod tests {
         // uv's cache stays writable.
         assert!(!rows.blocks_write(&home.join(".cache/uv/archive-v0/x.py")));
         // The environment's base Python does not read the user's own packages.
-        assert!(!rows.blocks_write(&home.join("Library/Python/3.99/lib/x.py")));
+        assert!(
+            !code_folders(&env.join("bin/hf"), Some(&home)).contains(&home.join("Library/Python"))
+        );
         for p in [
             env.join("bin/hf"),
             home.join(".local/bin/llmpm"),
@@ -1305,15 +1429,22 @@ mod tests {
         let base = root.join("pythons/3.99/bin/python3.99");
         exe(&base, 0o755);
         let chosen = venv(&home.join(".venvs/mlx"), &base);
-        // Another copy later in the order, in an environment of its own.
+        // Another copy, in an environment of its own that no protected
+        // program folder leads to.
         let other_env = root.join("other-env");
         let other = venv(&other_env, &base);
-        link(&other, &home.join(".local/bin/hf"));
+        link(&other, &root.join("loose/hf"));
         let rows = rows_for(&home);
         assert!(trusted_in(&chosen, Some(&home), &rows));
         assert!(rows.blocks_write(&root.join("pythons/3.99/lib/os.py")));
         assert!(!rows.blocks_write(&other_env.join("lib/python3.99/site-packages/x.pth")));
-        assert!(!trusted_in(&home.join(".local/bin/hf"), Some(&home), &rows));
+        assert!(!trusted_in(&root.join("loose/hf"), Some(&home), &rows));
+        // Linked from ~/.local/bin, the user's own terminal runs it from
+        // there, so its environment is protected too.
+        link(&other, &home.join(".local/bin/hf"));
+        let rows = rows_for(&home);
+        assert!(rows.blocks_write(&other_env.join("lib/python3.99/site-packages/x.pth")));
+        assert!(trusted_in(&home.join(".local/bin/hf"), Some(&home), &rows));
     }
 
     #[test]
@@ -1338,10 +1469,12 @@ mod tests {
             proj.join("src/tool/main.py"),
             proj.join("README.md"),
             proj.join(".venv/lib/python3.99/site-packages/dep/x.py"),
-            proj.join(".venv/bin/python3"),
         ] {
             assert!(!rows.blocks_write(&p), "{p:?}");
         }
+        // The link llmpm's own environment reaches its Python through may
+        // not be repointed.
+        assert!(rows.blocks_write(&proj.join(".venv/bin/python3")));
         for p in [
             home.join(".local/bin/llmpm"),
             home.join(".llmpm/venv/bin/llmpm"),
@@ -1423,6 +1556,28 @@ mod tests {
             ..Default::default()
         };
         assert!(!trusted_in(&cargo, Some(&home), &only_bin));
+    }
+
+    /// A program counts as out of the sandbox's reach only where the sandbox
+    /// itself denies writes; a `.git` folder, which only the file tools
+    /// refuse, does not.
+    #[test]
+    fn only_what_the_sandbox_denies_makes_a_program_trusted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("home");
+        let in_git = root.join("p/.git/node");
+        let in_froglips = root.join("p/.froglips/node");
+        let guarded = home.join(".local/bin/node");
+        for p in [&in_git, &in_froglips, &guarded] {
+            exe(p, 0o755);
+        }
+        let rows = rows_for(&home);
+        assert!(rows.blocks_write(&in_git) && rows.blocks_write(&in_froglips));
+        assert!(!trusted_in(&in_git, Some(&home), &rows));
+        assert!(!trusted_in(&in_froglips, Some(&home), &rows));
+        assert!(!out_of_sandbox_reach(&root.join("p/.git")));
+        assert!(trusted_in(&guarded, Some(&home), &rows));
     }
 
     #[test]
@@ -1507,6 +1662,57 @@ mod tests {
             ("ZDOTDIR", o.clone()),
             // A folder that does not exist yet, in a folder anyone may fill.
             ("PATH", format!("{o}/not/made/yet")),
+            // What only the file tools refuse is still writable in the cage.
+            ("PATH", format!("{o}/p/.git:/usr/bin")),
+            ("PATH", format!("{o}/p/.froglips")),
+            ("NODE_OPTIONS", format!("--require={o}/p/.git/x.js")),
+            ("NODE_OPTIONS", format!("--require={o}/p/.env.cjs")),
+            ("NODE_OPTIONS", format!("--require={o}/p/x.p12")),
+            ("PYTHONPATH", format!("{o}/p/.git")),
+            ("PYTHONSTARTUP", format!("{o}/p/.envrc.py")),
+            ("BASH_ENV", format!("{o}/p/.env")),
+            ("GIT_CONFIG_GLOBAL", format!("{o}/p/.git/cfg")),
+            // Variables that pick an interpreter, environment or program.
+            ("UV_PYTHON", format!("{o}/py/bin/python3")),
+            ("UV_PROJECT_ENVIRONMENT", format!("{o}/venv")),
+            ("UV_PROJECT_ENVIRONMENT", ".venv".to_string()),
+            ("VIRTUAL_ENV", format!("{o}/venv")),
+            ("CONDA_PREFIX", format!("{o}/conda")),
+            ("PYTHONEXECUTABLE", format!("{o}/py")),
+            ("PERLLIB", format!("/usr/lib:{o}/perl")),
+            ("BUNDLE_GEMFILE", format!("{o}/Gemfile")),
+            ("GIT_DIR", format!("{o}/p/.git")),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
+                format!("{o}/run"),
+            ),
+            ("CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER", format!("{o}/ld")),
+            ("CARGO_BUILD_RUSTC_WRAPPER", format!("{o}/wrap")),
+            ("CARGO_REGISTRY_CREDENTIAL_PROVIDER", format!("{o}/cred")),
+            ("RUSTFLAGS", format!("-C linker={o}/ld")),
+            ("YARN_YARN_PATH", format!("{o}/yarn.cjs")),
+            ("GIT_PROXY_COMMAND", format!("{o}/proxy")),
+            // Package sources given as local folders.
+            ("UV_INDEX_URL", format!("file://{o}/index")),
+            ("UV_DEFAULT_INDEX", format!("file://{o}/index")),
+            ("UV_INDEX", format!("local=file://{o}/index")),
+            ("PIP_INDEX_URL", format!("file://{o}/index")),
+            (
+                "PIP_EXTRA_INDEX_URL",
+                format!("https://pypi.org/simple file://{o}/i"),
+            ),
+            ("UV_FIND_LINKS", format!("{o}/wheels")),
+            ("PIP_FIND_LINKS", format!("file://{o}/wheels")),
+            (
+                "GOPROXY",
+                format!("https://proxy.golang.org,file://{o}/mods,direct"),
+            ),
+            ("UV_INDEX_URL", "file://otherhost/x".to_string()),
+            // Settings git takes straight from the environment.
+            ("GIT_CONFIG_COUNT", "1".to_string()),
+            ("GIT_CONFIG_KEY_0", "core.sshCommand".to_string()),
+            ("GIT_CONFIG_VALUE_0", "x".to_string()),
+            ("GIT_CONFIG_PARAMETERS", "'core.pager=x'".to_string()),
         ] {
             assert!(launch_env_problem(k, &v).is_some(), "{k}={v}");
         }
@@ -1529,6 +1735,17 @@ mod tests {
             ("GIT_CONFIG_GLOBAL", h(".gitconfig")),
             ("EDITOR", "vim".to_string()),
             ("PATH", String::new()),
+            ("UV_PYTHON", "3.12".to_string()),
+            ("UV_INDEX_URL", "https://pypi.org/simple".to_string()),
+            ("GOPROXY", "https://proxy.golang.org,direct".to_string()),
+            ("PIP_FIND_LINKS", "https://example.org/wheels".to_string()),
+            (
+                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
+                "qemu-aarch64".to_string(),
+            ),
+            ("RUSTFLAGS", "-C target-cpu=native".to_string()),
+            ("YARN_ENABLE_TELEMETRY", "0".to_string()),
+            ("VIRTUAL_ENV", "/usr/local/venv".to_string()),
         ] {
             assert_eq!(launch_env_problem(k, &v), None, "{k}={v}");
         }

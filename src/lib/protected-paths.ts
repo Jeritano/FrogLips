@@ -47,6 +47,7 @@ type Group = {
   dirs?: string[];
   paths: string[];
   except?: string[];
+  anywhere?: boolean;
 };
 /** A folder pattern whose matching entries are protected, below home
  *  (`home`) or absolute. */
@@ -162,6 +163,16 @@ const ABSOLUTE_ANCESTORS: ReadonlySet<string> = new Set(
 /** One folded name glob as a regex body: `*` matches within one name. */
 const globRe = (g: string) => g.split("*").map(escapeRe).join("[^/]*");
 
+/** Names protected in every folder: the single names of the inventory's
+ *  `anywhere` groups (zsh reads its startup files from whatever folder
+ *  ZDOTDIR names), as whole-name regexes. */
+const NAMES_ANYWHERE: readonly RegExp[] = (
+  securityManifest.runsLater.groups as Group[]
+)
+  .filter((g) => g.anywhere)
+  .flatMap((g) => g.paths.filter((p) => p && !p.includes("/")))
+  .map((n) => new RegExp(`^${globRe(foldName(n))}$`));
+
 const STARTUP_FOLDERS: readonly StartupFolder[] = RUNS_LATER.folders;
 
 /** A startup-code folder's names below its root as regex bodies. */
@@ -202,7 +213,11 @@ export function matchesProtectedPath(folded: string): boolean {
   return (
     folded
       .split("/")
-      .some((name) => NAME_SUFFIXES.some((s) => name.endsWith(s))) ||
+      .some(
+        (name) =>
+          NAME_SUFFIXES.some((s) => name.endsWith(s)) ||
+          NAMES_ANYWHERE.some((re) => re.test(name)),
+      ) ||
     HOME_TOKEN_RES.some((re) => re.test(folded)) ||
     HOME_ONLY_RES.some((re) => re.test(folded)) ||
     STARTUP_ENTRY_RES.some(

@@ -49,37 +49,52 @@ describe("protected-paths", () => {
     }
   });
 
-  it("protects code-on-start entries in startup folders, not packages", () => {
+  it("protects code-on-start entries and the whole Python user site", () => {
     for (const p of [
       "/Users/u/Library/Python/3.9/lib/python/site-packages/evil.pth",
       "/Users/u/Library/Python/3.12/lib/python/site-packages/usercustomize.py",
       "~/Library/Python/3.9/lib/python/site-packages/sitecustomize/__init__.py",
       "/Users/u/.local/lib/python3.12/site-packages/x.PTH",
+      "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/api.py",
+      "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
       "/Users/u/.jupyter/jupyter_server_config.py",
+      "/Users/u/.jupyter/custom/custom.js",
+      "/Users/u/Library/Jupyter/labextensions/x/package.json",
       "/Users/u/.psqlrc",
       "/Users/u/.zshrc.d/path.zsh",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
     }
     for (const p of [
-      "/Users/u/Library/Python/3.9/lib/python/site-packages/requests/api.py",
-      "/Users/u/.local/lib/python3.12/site-packages/a/b.pth",
       "/Users/u/.jupyter/lab/user-settings/x.json",
       "/Users/u/project/site-packages/x.pth",
+      "/Users/u/project/.venv/lib/python3.12/site-packages/a/b.py",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
     }
-    expect(
-      holdsProtectedPath(
-        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages"),
-      ),
-    ).toBe(true);
-    expect(holdsProtectedPath(foldPath("/Users/u/.local/lib"))).toBe(true);
-    expect(
-      holdsProtectedPath(
-        foldPath("/Users/u/Library/Python/3.9/lib/python/site-packages/requests"),
-      ),
-    ).toBe(false);
+    expect(holdsProtectedPath(foldPath("/Users/u/Library"))).toBe(true);
+    expect(holdsProtectedPath(foldPath("/Users/u/project/.venv"))).toBe(false);
+  });
+
+  it("protects zsh's startup names in every folder", () => {
+    for (const p of [
+      "/Users/u/projects/app/.zshrc",
+      "/Users/u/dots/zsh/.ZPROFILE",
+      "/tmp/x/.zlogin",
+      "/Users/u/a/.zshenv",
+      "/Users/u/a/.zlogout",
+      "/Users/u/a/.zcompdump-host-5.9",
+      "/Users/u/a/.zsh_history",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
+    }
+    for (const p of [
+      "/Users/u/projects/app/zshrc",
+      "/Users/u/projects/app/.zshrc.sample",
+      "/Users/u/projects/app/.bashrc",
+    ]) {
+      expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
+    }
   });
 
   it("protects Node's fallback module folders in home, not in projects", () => {
@@ -154,6 +169,8 @@ describe("protected-paths", () => {
       "../../.zshrc",
       "/Users/u/proj/.envrc",
       "/Users/u/proj/.claude/settings.json",
+      "/Users/u/proj/.yarnrc",
+      "/Users/u/proj/.huskyrc",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(true);
     }

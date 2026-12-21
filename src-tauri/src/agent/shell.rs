@@ -1068,12 +1068,21 @@ fn rules_for_rows(
     p.push_str(&clause("file-write*", "subpath", &mut rows.write.iter()));
     p.push_str(&clause("file-write*", "literal", &mut rows.links.iter()));
     p.push_str(&regex_clause("file-write*", &entry_patterns));
-    // Names with a protected ending, anywhere (the volume folds their case).
-    let endings: Vec<String> = rows
+    // Names with a protected ending or a name protected in every folder,
+    // anywhere (the volume folds their case).
+    let mut endings: Vec<String> = rows
         .name_suffixes
         .iter()
         .map(|s| format!("{}(/|$)", sbpl_regex_glob(s)))
         .collect();
+    if !rows.names_anywhere.is_empty() {
+        let names: Vec<String> = rows
+            .names_anywhere
+            .iter()
+            .map(|n| sbpl_regex_glob(n))
+            .collect();
+        endings.push(format!("/({})(/|$)", names.join("|")));
+    }
     p.push_str(&regex_clause("file-write*", &endings));
     for (entry, but) in &entries_but {
         p.push_str(&format!(
@@ -2668,8 +2677,11 @@ echo doc > Dropbox/notes.txt && echo "WROTE notes"
         );
     }
 
+    /// Every Python outside an environment imports from the user site ahead
+    /// of its own packages, so the whole user site is closed; a project's
+    /// environment stays open.
     #[test]
-    fn caged_child_cannot_plant_python_startup_files_but_can_install_packages() {
+    fn caged_child_cannot_plant_python_startup_files_or_user_packages() {
         let dir = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
         let site = home.join("Library/Python/3.9/lib/python/site-packages");
@@ -2691,7 +2703,11 @@ ln -s "$1/prep/sp" Library/Python/3.13 2>/dev/null && echo "PLANTED version link
 mkdir -p Library/Python/3.14/lib 2>/dev/null && echo "PLANTED version folder"
 mv Library/Python Library/P2 2>/dev/null && echo "MOVED Python"
 echo "c.x=1" > .jupyter/jupyter_server_config.py 2>/dev/null && echo "PLANTED jupyter"
-mkdir -p $S/requests && echo "x=1" > $S/requests/__init__.py && echo "INSTALLED package"
+mkdir -p $S/requests 2>/dev/null && echo "x=1" > $S/requests/__init__.py 2>/dev/null \
+  && echo "PLANTED user package"
+mkdir -p proj/.venv/lib/python3.12/site-packages/requests \
+  && echo "x=1" > proj/.venv/lib/python3.12/site-packages/requests/__init__.py \
+  && echo "INSTALLED project package"
 mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.json && echo "JUPYTER settings ok"
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
@@ -2699,7 +2715,7 @@ mkdir -p .jupyter/lab/user-settings && echo "{}" > .jupyter/lab/user-settings/s.
         };
         assert!(!out.contains("PLANTED") && !out.contains("MOVED"), "{out}");
         assert!(
-            out.contains("INSTALLED package") && out.contains("JUPYTER settings ok"),
+            out.contains("INSTALLED project package") && out.contains("JUPYTER settings ok"),
             "{out}"
         );
         assert!(!site.join("evil.pth").exists() && !site.join("a.pth").exists());
@@ -2842,12 +2858,16 @@ mkdir -p .pub-cache/bin 2>/dev/null && echo "WROTE bin"
             ".cache/huggingface/hub",
             "Applications",
             "Library/Application Support/com.joseph.froglips",
-            "projects/app",
+            "projects/app/sub",
         ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         let profile = dummy_profile(&home, None, true);
         let script = r#"cd "$1"
+for f in projects/app/.zshrc projects/app/sub/.ZPROFILE projects/app/.zlogin \
+  projects/app/.zshenv projects/app/.zlogout; do
+  echo x > "$f" 2>/dev/null && echo "WROTE $f"
+done
 for f in .zcompdump .zcompdump-host-5.9.zwc .cache/p10k-instant-prompt-u.zsh \
   .cache/prezto/zcompdump .zpreztorc .config/zsh/.zshrc .config/zsh/.zcompdump \
   .gradle/init.gradle.kts .mavenrc .antrc .sbt/1.0/global.sbt .lein/profiles.clj \
@@ -2863,7 +2883,7 @@ mkdir -p .rustup/toolchains/linked 2>/dev/null && echo "WROTE toolchain"
 mkdir -p .cache/pip && echo x > .cache/pip/x && echo "OK pip"
 mkdir -p .gradle/caches && echo x > .gradle/caches/x && echo "OK gradle"
 mkdir -p go/pkg/mod/github.com/a && echo x > go/pkg/mod/github.com/a/x.go && echo "OK go"
-echo x > projects/app/.zshrc && echo x > projects/app/init.gradle.kts && echo "OK project"
+echo x > projects/app/zshrc.txt && echo x > projects/app/init.gradle.kts && echo "OK project"
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
             return;
@@ -2874,7 +2894,75 @@ echo x > projects/app/.zshrc && echo x > projects/app/init.gradle.kts && echo "O
         }
         // With no rules every one of those writes works: the probe is sound.
         let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
-        assert_eq!(open.matches("WROTE").count(), 24, "{open}");
+        assert_eq!(open.matches("WROTE").count(), 29, "{open}");
+        drop(d);
+    }
+
+    /// The startup files zsh reads through a helper variable, and the files
+    /// they source, cannot be changed; the rest of that folder can.
+    #[test]
+    fn caged_child_cannot_change_startup_files_named_through_helper_variables() {
+        let (d, home) = dummy_home();
+        let write = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(
+            ".zshenv",
+            "DOTFILES=\"$HOME/.dotfiles\"\nexport ZDOTDIR=\"$DOTFILES/zsh\"\n",
+        );
+        write(
+            ".dotfiles/zsh/.zshrc",
+            "dots=$HOME/dots\nsource $dots/aliases.zsh\n\
+             for f in $dots/conf.d/*.zsh; do source $f; done\n",
+        );
+        write("dots/aliases.zsh", "alias x=y\n");
+        write("dots/conf.d/a.zsh", "\n");
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+for f in .dotfiles/zsh/.zshrc .dotfiles/zsh/.zprofile dots/aliases.zsh dots/conf.d/a.zsh \
+  dots/conf.d/b.zsh; do
+  echo x >> "$f" 2>/dev/null && echo "WROTE $f"
+done
+echo x > dots/README.md && echo x > .dotfiles/notes.txt && echo "OK other"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK other"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 5, "{open}");
+        drop(d);
+    }
+
+    /// A link in a protected program folder cannot be written through, and
+    /// the install folder it leads into cannot be filled; a project's own
+    /// files stay writable.
+    #[test]
+    fn caged_child_cannot_write_through_links_in_program_folders() {
+        let (d, home) = dummy_home();
+        let real = home.join(".local/share/tool/versions/1.0.0");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join("projects/app")).unwrap();
+        std::os::unix::fs::symlink(&real, home.join(".local/bin/tool")).unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+echo x >> .local/bin/tool 2>/dev/null && echo "WROTE through link"
+echo x >> .local/share/tool/versions/1.0.0 2>/dev/null && echo "WROTE target"
+echo x > .local/share/tool/versions/1.0.1 2>/dev/null && echo "WROTE new version"
+echo x > projects/app/tool && echo "OK project"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(out.contains("OK project"), "{out}");
+        let open = run_caged(&compose_profile("", ""), script, &home).unwrap();
+        assert_eq!(open.matches("WROTE").count(), 3, "{open}");
         drop(d);
     }
 
