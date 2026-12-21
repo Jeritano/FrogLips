@@ -35,10 +35,12 @@ export interface VerifyOutcome {
   tail: string;
 }
 
-/** Why the command may not run, or null when it may. */
+/** Why the command may not run, or null when it may. `asked` is set when
+ *  a person approved it in the dialog. */
 async function refusal(
   ctx: NodeRunContext,
   cmd: string,
+  asked: { value: boolean },
 ): Promise<{ kind: string; message: string } | null> {
   const { base } = ctx;
   // Only text the user could read in full when approving it may run.
@@ -76,6 +78,7 @@ async function refusal(
   const decision = await base.requestConfirmation(SHELL_TOOL, args, risk);
   if (decision.approve && decision.reason === "user_allow") {
     noteCommandApproved(workspaceRoot, cmd);
+    asked.value = true;
   }
   if (decision.approve) return null;
   return {
@@ -114,8 +117,9 @@ export async function runVerifyCommand(
     });
 
   let refused: { kind: string; message: string } | null;
+  const asked = { value: false };
   try {
-    refused = await refusal(ctx, cmd);
+    refused = await refusal(ctx, cmd, asked);
   } catch (e) {
     refused = { kind: "risk_check_failed", message: errMsg(e) };
   }
@@ -148,6 +152,8 @@ export async function runVerifyCommand(
       {
         cwd: ctx.base.workspaceRoot ?? undefined,
         timeout_secs: VERIFY_TIMEOUT_SECS,
+        // A command a person approved in the dialog may read what it names.
+        ...(asked.value ? { asked: true } : {}),
       },
       opId,
     );

@@ -176,7 +176,7 @@ describe("arguments outside the schema", () => {
     const [name, args] = confirm.mock.calls[0] as [string, Record<string, unknown>];
     expect(name).toBe("task_create");
     expect(args).toEqual({ command: "make all" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined);
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined, true);
   });
 
   it("declared arguments pass unchanged", async () => {
@@ -187,7 +187,7 @@ describe("arguments outside the schema", () => {
     const confirm = allow();
     await runAgentLoop(opts("build", confirm));
     expect(confirm.mock.calls[0][1]).toEqual({ command: "make all", cwd: "/w" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w");
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w", true);
   });
 });
 

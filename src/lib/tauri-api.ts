@@ -1279,11 +1279,17 @@ export const api = {
 
   // Task queue. task_create runs `sh -c` like agent_run_shell, so it goes
   // through the same command-bound approval gate (SEC-HIGH 2026-05-30).
-  taskCreate: async (command: string, cwd?: string) =>
+  // `asked`: a person approved this exact command in the dialog (bound into
+  // the token, as for agent_run_shell).
+  taskCreate: async (command: string, cwd?: string, asked?: boolean) =>
     invoke<TaskInfo>("task_create", {
       command,
       cwd: cwd ?? null,
-      approval: await mintApproval("task_create", { command }),
+      asked: asked === true || null,
+      approval: await mintApproval("task_create", {
+        command,
+        asked: asked === true || undefined,
+      }),
     }),
   taskStatus: (id: string) => invoke<TaskInfo>("task_status", { id }),
   taskList: () => invoke<TaskInfo[]>("task_list"),

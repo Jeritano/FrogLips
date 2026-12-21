@@ -27,6 +27,7 @@ const m = vi.hoisted(() => ({
     duration_ms: 1,
     timed_out: false,
   })),
+  taskCreate: vi.fn(async () => ({ id: "t1" })),
   settings: vi.fn(async (): Promise<Record<string, unknown>> => ({ saved_apis: [] })),
   skills: vi.fn(async (): Promise<unknown[]> => []),
   mcpServers: vi.fn(async (): Promise<{ name: string }[]> => []),
@@ -39,6 +40,7 @@ vi.mock("../../tauri-api", () => ({
     agentReadFile: m.readFile,
     agentWebFetch: m.webFetch,
     agentRunShell: m.runShell,
+    taskCreate: m.taskCreate,
     agentClassifyShell: vi.fn(async () => "normal"),
     agentClassifyApplescript: vi.fn(async () => "normal"),
     agentClassifyHttp: vi.fn(async () => "normal"),
@@ -205,6 +207,17 @@ describe("shell commands a person was asked about", () => {
     await runAgentLoop(opts("go", answer({ approve: true })));
     expect(m.runShell).toHaveBeenCalledTimes(1);
     expect(shellOptsOf(0)?.asked).toBeUndefined();
+  });
+
+  it("a background task runs as asked the same way", async () => {
+    m.taskCreate.mockClear();
+    backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
+    await runAgentLoop(opts("start it", answer({ approve: true, reason: "user_allow" })));
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true);
+    m.taskCreate.mockClear();
+    backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
+    await runAgentLoop(opts("start it", answer({ approve: true })));
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined);
   });
 });
 

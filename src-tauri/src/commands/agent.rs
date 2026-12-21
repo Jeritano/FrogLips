@@ -1285,6 +1285,7 @@ pub fn agent_stop_watch(id: String, approval: String) -> Result<(), String> {
 pub fn task_create(
     command: String,
     cwd: Option<String>,
+    asked: Option<bool>,
     approval: String,
 ) -> Result<task_queue::TaskInfo, String> {
     // SEC-HIGH (2026-05-30): task_create runs the command through `sh -c`
@@ -1298,10 +1299,11 @@ pub fn task_create(
         &approval,
         ApprovalPayload {
             command: Some(command.clone()),
+            asked,
             ..Default::default()
         },
     )?;
-    task_queue::create(command, cwd)
+    task_queue::create(command, cwd, asked == Some(true))
 }
 
 #[tauri::command]
@@ -1991,13 +1993,16 @@ mod binding_tests {
             asked: Some(true),
             ..caged_clone(&plain)
         };
-        let a = binding_for("agent_run_shell", &plain).unwrap();
-        assert_ne!(a, binding_for("agent_run_shell", &asked).unwrap());
         let not_set = ApprovalPayload {
             asked: Some(false),
             ..caged_clone(&plain)
         };
-        assert_eq!(a, binding_for("agent_run_shell", &not_set).unwrap());
+        // A background task runs the same way.
+        for tool in ["agent_run_shell", "task_create"] {
+            let a = binding_for(tool, &plain).unwrap();
+            assert_ne!(a, binding_for(tool, &asked).unwrap(), "{tool}");
+            assert_eq!(a, binding_for(tool, &not_set).unwrap(), "{tool}");
+        }
     }
 
     fn caged_clone(p: &ApprovalPayload) -> ApprovalPayload {

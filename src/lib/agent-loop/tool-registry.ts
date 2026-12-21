@@ -2300,11 +2300,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.taskCreate(
-          String(args.command ?? ""),
-          args.cwd ? String(args.cwd) : undefined,
-        );
+      run: async (args, options) => {
+        const command = String(args.command ?? "");
+        const cwd = args.cwd ? String(args.cwd) : undefined;
+        // As for run_shell: a command a person approved in the dialog may
+        // read what it names.
+        const r =
+          options.personApproved === true
+            ? await api.taskCreate(command, cwd, true)
+            : await api.taskCreate(command, cwd);
         return JSON.stringify(r);
       },
     },

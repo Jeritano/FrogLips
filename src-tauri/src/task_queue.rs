@@ -86,7 +86,10 @@ fn rand_seed() -> u32 {
 /// still sees recent runs.
 const AUTO_PRUNE_AFTER_SECS: u64 = 30 * 60;
 
-pub fn create(command: String, cwd: Option<String>) -> Result<TaskInfo, String> {
+/// Start `command` in the background in `cwd`. `asked` is set only when a
+/// person approved this exact command in the approval dialog (see
+/// [`ShellOpts::asked`]).
+pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskInfo, String> {
     // Opportunistic auto-prune of long-completed tasks before we count
     // against the cap. Best-effort; no error path matters here.
     let _ = prune(AUTO_PRUNE_AFTER_SECS);
@@ -150,7 +153,7 @@ pub fn create(command: String, cwd: Option<String>) -> Result<TaskInfo, String> 
             env: None,
             timeout_secs: None,
             allow_unsandboxed: None,
-            asked: None,
+            asked: asked.then_some(true),
         };
         let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
         tokio::select! {
