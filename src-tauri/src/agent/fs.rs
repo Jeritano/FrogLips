@@ -3585,6 +3585,8 @@ mod tests {
 
     #[test]
     fn a_write_after_the_check_does_not_follow_a_swapped_folder() {
+        // Writes record undo entries; tests that use the stack hold this lock.
+        let _g = WS_TEST_LOCK.lock();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let (checked, elsewhere) = (root.join("checked"), root.join("elsewhere"));

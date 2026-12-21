@@ -725,6 +725,14 @@ mod tests {
         crate::agent::snapshot::undo_last()
     }
 
+    /// Undo entries recorded for `path`.
+    fn recorded(path: &Path) -> Vec<crate::agent::snapshot::UndoEntry> {
+        crate::agent::snapshot::list_undo()
+            .into_iter()
+            .filter(|e| e.path == s(path))
+            .collect()
+    }
+
     /// A recursive delete is one undo entry, and undoing it recreates the
     /// folder: subfolders (empty ones too), file contents and permissions.
     #[test]
@@ -747,7 +755,7 @@ mod tests {
             let r = block_on(delete_path(s(&proj), true)).unwrap();
             assert!(r.was_dir && r.undo, "{:?}", r.undo_note);
             assert!(!proj.exists());
-            let rows = crate::agent::snapshot::list_undo();
+            let rows = recorded(&proj);
             assert_eq!(rows.len(), 1);
             assert!(rows[0].folder);
 
@@ -768,7 +776,7 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o111, 0o111, "{mode:o}");
             assert!(proj.join("empty").is_dir());
-            assert!(crate::agent::snapshot::list_undo().is_empty());
+            assert!(recorded(&proj).is_empty());
         });
     }
 
@@ -791,7 +799,7 @@ mod tests {
                 "new"
             );
             assert!(!proj.join("keep.txt").exists());
-            assert_eq!(crate::agent::snapshot::list_undo().len(), 1);
+            assert_eq!(recorded(&proj).len(), 1);
             std::fs::rename(&proj, root.join("moved")).unwrap();
             undo().unwrap();
             assert_eq!(
@@ -815,7 +823,7 @@ mod tests {
             assert!(!proj.exists());
             assert!(!r.undo);
             assert!(r.undo_note.unwrap().contains("link"));
-            assert!(crate::agent::snapshot::list_undo().is_empty());
+            assert!(recorded(&proj).is_empty());
         });
     }
 
