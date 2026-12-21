@@ -503,7 +503,13 @@ On **Installed**, click **+ Add manually** and choose a type:
 - **Local (stdio)** — a **name**, a **command** (e.g. `npx`), space-separated
   **args** (e.g. `-y @modelcontextprotocol/server-filesystem ~/dir`), and an
   optional **env JSON** field. Local servers run with your full user
-  privileges — only add commands you trust. The command and args are saved in
+  privileges — only add commands you trust. The command runs only from a copy
+  the agent's shell sandbox cannot change (Homebrew, the system folders,
+  `~/.local/bin`); a copy found elsewhere, such as one installed with nvm, is
+  refused with a message naming it. `npx`, `uvx`, `bunx` and `deno` keep the
+  packages they download in Froglips' own data folder, so a server's first
+  start downloads its package (and, for `uvx`, a Python) even if you have it
+  installed already. The command and args are saved in
   Froglips's settings file; the env values are stored in the **macOS
   Keychain** (the settings file only notes that a value is set). Saved values
   are given only to the same command and arguments: if those change, the

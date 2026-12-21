@@ -941,6 +941,7 @@ pub async fn confirm_local_start(
     name: &str,
     launch: &LocalLaunch,
 ) -> std::result::Result<(), String> {
+    server_program(&launch.command).map_err(|e| format!("'{name}' was not started: {e}"))?;
     let identity = launch.identity();
     let questions = local_start_questions(name, launch, &identity, confirm::room(app))?;
     for q in [&questions.consent, &questions.proxy].into_iter().flatten() {
@@ -1114,13 +1115,108 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "XDG_DATA_HOME",
 ];
 
+/// Where the package launchers a local server starts through (npx, uvx,
+/// bunx, deno) keep the packages they fetch and run: a folder inside the
+/// app's own data folder, which the agent sandbox cannot write, so nothing a
+/// sandboxed command does can change what a server runs.
+fn launchers_dir() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|h| h.join("Library/Application Support/com.joseph.froglips/launchers"))
+}
+
+/// [`launchers_dir`], made if missing, private to this user.
+fn prepare_launchers_dir() -> std::result::Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = launchers_dir().ok_or("the home folder is unknown")?;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
+        .map_err(|e| {
+            format!(
+                "its package folder {} could not be made: {e}",
+                dir.display()
+            )
+        })?;
+    Ok(dir)
+}
+
+/// Settings for the package launchers, under `dir` ([`launchers_dir`]): no
+/// user, project or global configuration, packages fetched into and run
+/// from `dir` only (no global installs, no Python found elsewhere on the
+/// Mac, whose own files the sandbox could change).
+fn launcher_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
+    let at = |sub: &str| dir.join(sub).to_string_lossy().into_owned();
+    vec![
+        ("NPM_CONFIG_GLOBALCONFIG", "/dev/null".into()),
+        ("NPM_CONFIG_PREFIX", at("npm-global")),
+        ("NPM_CONFIG_CACHE", at("npm")),
+        ("UV_NO_CONFIG", "1".into()),
+        ("UV_CACHE_DIR", at("uv-cache")),
+        ("UV_TOOL_DIR", at("uv-tools")),
+        ("UV_PYTHON_INSTALL_DIR", at("uv-python")),
+        ("UV_PYTHON_PREFERENCE", "only-managed".into()),
+        ("BUN_INSTALL_CACHE_DIR", at("bun")),
+        ("BUN_INSTALL_GLOBAL_DIR", at("bun-global")),
+        ("BUN_TMPDIR", at("bun-tmp")),
+        ("DENO_DIR", at("deno")),
+    ]
+}
+
+/// True when the server's own variable `user` sets `default`. npm reads its
+/// `npm_config_` variables in any letter case.
+fn names_same(user: &str, default: &str) -> bool {
+    let npm = |s: &str| {
+        s.get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("npm_config_"))
+    };
+    if npm(default) {
+        npm(user) && user.eq_ignore_ascii_case(default)
+    } else {
+        user == default
+    }
+}
+
+/// The file a local server's `command` runs. A program name is looked up the
+/// way the app finds its own programs (`programs::locate`), never through a
+/// `PATH` folder the agent sandbox can write; a name or an absolute path runs
+/// only when neither the file nor the code it loads can be changed from the
+/// sandbox (`programs::trusted`).
+fn server_program(command: &str) -> std::result::Result<std::path::PathBuf, String> {
+    use crate::programs::{locate, not_found_message, trusted, Found};
+    const INSTALL: &str = "Install it with Homebrew, start the server through npx or uvx \
+                           installed that way, or set its command to the absolute path of a \
+                           copy installed where the agent sandbox cannot change it.";
+    if !command.contains('/') {
+        return match locate(command) {
+            Found::Trusted(p) => Ok(p),
+            Found::Untrusted(p) => Err(not_found_message(command, Some(&p), INSTALL)),
+            Found::Missing => Err(not_found_message(command, None, INSTALL)),
+        };
+    }
+    let path = std::path::Path::new(command);
+    if !path.is_absolute() {
+        return Err("its command must be a program name or an absolute path".into());
+    }
+    if trusted(path) {
+        return Ok(path.to_path_buf());
+    }
+    if !path.is_file() {
+        return Err(format!("{command} does not exist or is not a file"));
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| command.to_string());
+    Err(not_found_message(&name, Some(path), INSTALL))
+}
+
 /// The complete environment of a local server: the allowlisted app variables
 /// (`inherited` reads them), the OpenSSL settings every program the app starts
-/// gets unless the server's confirmed variables name their own, then the
-/// server's own `env` map (validated), then the proxy variables. With a
-/// proxy, the server's map can't change or unset the proxy.
+/// gets and `defaults` (the launcher settings), each unless the server's
+/// confirmed variables name their own, then the server's own `env` map
+/// (validated), then the proxy variables. With a proxy, the server's map
+/// can't change or unset the proxy.
 fn child_env(
     user_env: Option<&HashMap<String, String>>,
+    defaults: &[(&'static str, String)],
     proxy: &[(&'static str, String)],
     inherited: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, String)>> {
@@ -1128,11 +1224,14 @@ fn child_env(
         .iter()
         .filter_map(|k| inherited(k).map(|v| (k.to_string(), v)))
         .collect();
+    let own = |k: &str| user_env.is_some_and(|e| e.keys().any(|u| names_same(u, k)));
     out.extend(
         crate::programs::LIBRARY_CONFIG_ENV
             .iter()
-            .filter(|(k, _)| !user_env.is_some_and(|e| e.contains_key(*k)))
-            .map(|(k, v)| (k.to_string(), v.to_string())),
+            .map(|(k, v)| (*k, v.to_string()))
+            .chain(defaults.iter().map(|(k, v)| (*k, v.clone())))
+            .filter(|(k, _)| !own(k))
+            .map(|(k, v)| (k.to_string(), v)),
     );
     if let Some(env_map) = user_env {
         for (k, v) in env_map {
@@ -1198,6 +1297,10 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     let LocalLaunch {
         command, args, env, ..
     } = launch;
+    // Checked before a running copy is stopped, so a refused start changes nothing.
+    let started = |e: String| anyhow!("'{name}' was not started: {e}");
+    let program = server_program(&command).map_err(started)?;
+    let launchers = prepare_launchers_dir().map_err(started)?;
 
     // Stop any existing server with the same name (idempotent restart).
     if let Some(existing) = REGISTRY.write().remove(&name) {
@@ -1220,12 +1323,13 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
         json!({
             "server": name,
             "command": command,
+            "program": program,
             "args": safe_args,
             "env_keys": env.as_ref().map(|e| e.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         }),
     );
 
-    let mut cmd = Command::new(&command);
+    let mut cmd = Command::new(&program);
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1249,9 +1353,19 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     } else {
         Vec::new()
     };
-    cmd.envs(child_env(env.as_ref(), &proxy_pairs, |k| {
-        std::env::var(k).ok()
-    })?);
+    // Programs it starts by name are found in the order the app checked them.
+    let search_path = crate::programs::search_path()
+        .to_string_lossy()
+        .into_owned();
+    cmd.envs(child_env(
+        env.as_ref(),
+        &launcher_env(&launchers),
+        &proxy_pairs,
+        |k| match k {
+            "PATH" => Some(search_path.clone()),
+            _ => std::env::var(k).ok(),
+        },
+    )?);
 
     let mut child = cmd
         .spawn()
@@ -2538,6 +2652,7 @@ pub async fn stop_local_servers_off_proxy() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn remote_url_scheme_and_ssrf() {
@@ -2862,6 +2977,117 @@ done
 
         stop_server(&name).await.unwrap();
         assert!(!list_servers().iter().any(|s| s.name == name));
+    }
+
+    /// A confirmed launch of a program in a folder the agent sandbox can write
+    /// is refused before anything runs; the system copy found by name runs.
+    #[tokio::test]
+    async fn a_server_program_the_sandbox_could_change_is_not_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("server");
+        let marker = dir.path().join("ran");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\n{}", marker.display(), STDIO_SERVER),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = program.to_string_lossy().into_owned();
+        let name = "program-test-1";
+        confirm_launch(name, &command, &[], None);
+        let err = start_server(name.into(), command.clone(), vec![], None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("was not started"), "{err}");
+        assert!(
+            err.contains(&command) && err.contains("sandbox can change"),
+            "{err}"
+        );
+        assert!(!marker.exists(), "the program ran");
+        assert!(!list_servers().iter().any(|s| s.name == name));
+        for bad in ["bin/server", "./server"] {
+            assert!(server_program(bad).is_err(), "{bad}");
+        }
+        assert!(server_program("/no/such/froglips-server").is_err());
+        assert!(server_program("no-such-program-froglips").is_err());
+
+        // A name is looked up where the app looks for its own programs.
+        let found = server_program("sh").unwrap();
+        assert!(found == Path::new("/bin/sh") || found == Path::new("/usr/bin/sh"));
+        let script = dir.path().join("server.sh");
+        std::fs::write(&script, STDIO_SERVER).unwrap();
+        let args = vec![script.to_string_lossy().into_owned()];
+        let name = "program-test-2";
+        confirm_launch(name, "sh", &args, None);
+        start_server(name.into(), "sh".into(), args, None)
+            .await
+            .expect("the system shell starts by name");
+        stop_server(name).await.unwrap();
+    }
+
+    /// Launchers keep packages in the app's own folder and read no user or
+    /// global configuration; the server's confirmed variables still win, and
+    /// npm's in any letter case.
+    #[test]
+    fn local_servers_fetch_packages_into_the_apps_own_folder() {
+        let dir = Path::new("/Users/u/Library/Application Support/com.joseph.froglips/launchers");
+        let inherited = |k: &str| (k == "PATH").then(|| "/usr/bin".to_string());
+        let get = |env: &[(String, String)], k: &str| {
+            env.iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        let env = child_env(None, &launcher_env(dir), &[], inherited).unwrap();
+        let under = |k: &str| {
+            let v = get(&env, k);
+            assert_eq!(v.len(), 1, "{k}");
+            assert!(Path::new(&v[0]).starts_with(dir), "{k}: {v:?}");
+        };
+        for k in [
+            "NPM_CONFIG_CACHE",
+            "NPM_CONFIG_PREFIX",
+            "UV_CACHE_DIR",
+            "UV_TOOL_DIR",
+            "UV_PYTHON_INSTALL_DIR",
+            "BUN_INSTALL_CACHE_DIR",
+            "BUN_INSTALL_GLOBAL_DIR",
+            "BUN_TMPDIR",
+            "DENO_DIR",
+        ] {
+            under(k);
+        }
+        assert_eq!(get(&env, "NPM_CONFIG_GLOBALCONFIG"), vec!["/dev/null"]);
+        assert_eq!(get(&env, "UV_NO_CONFIG"), vec!["1"]);
+        assert_eq!(get(&env, "UV_PYTHON_PREFERENCE"), vec!["only-managed"]);
+        assert_eq!(get(&env, "PATH"), vec!["/usr/bin"]);
+
+        let own: HashMap<String, String> = [
+            ("npm_config_cache".to_string(), "/srv/npm".to_string()),
+            ("DENO_DIR".to_string(), "/srv/deno".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let env = child_env(Some(&own), &launcher_env(dir), &[], inherited).unwrap();
+        assert!(get(&env, "NPM_CONFIG_CACHE").is_empty());
+        assert_eq!(get(&env, "npm_config_cache"), vec!["/srv/npm"]);
+        assert_eq!(get(&env, "DENO_DIR"), vec!["/srv/deno"]);
+        under_all(&env, dir, "UV_CACHE_DIR");
+
+        // The folder is one the agent sandbox and the file tools cannot write.
+        let rows = crate::security_manifest::ProtectedRows::for_home(Some(Path::new("/Users/u")));
+        assert!(rows.blocks_write(&dir.join("npm/_npx/0a1b/node_modules/pkg/index.js")));
+        assert!(names_same("Npm_Config_Prefix", "NPM_CONFIG_PREFIX"));
+        assert!(!names_same("openssl_conf", "OPENSSL_CONF"));
+    }
+
+    fn under_all(env: &[(String, String)], dir: &Path, k: &str) {
+        assert!(env
+            .iter()
+            .filter(|(n, _)| n == k)
+            .all(|(_, v)| Path::new(v).starts_with(dir)));
     }
 
     #[tokio::test]
@@ -3705,7 +3931,7 @@ done
             ("ALL_PROXY", "socks5h://127.0.0.1:9050".to_string()),
             ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
         ];
-        let env = child_env(Some(&user), &proxy, inherited).unwrap();
+        let env = child_env(Some(&user), &[], &proxy, inherited).unwrap();
         let get = |k: &str| {
             env.iter()
                 .filter(|(n, _)| n == k)
@@ -3717,14 +3943,14 @@ done
         assert_eq!(get("ALL_PROXY"), vec!["socks5h://127.0.0.1:9050"]);
         assert!(get("no_proxy").is_empty() && get("HTTPS_PROXY").is_empty());
         // Without a proxy the server's own map is passed as saved.
-        let env = child_env(Some(&user), &[], inherited).unwrap();
+        let env = child_env(Some(&user), &[], &[], inherited).unwrap();
         assert!(env.iter().any(|(k, v)| k == "no_proxy" && v == "*"));
         assert!(!env.iter().any(|(k, _)| k == "ALL_PROXY"));
         // Dynamic-linker keys are still refused.
         let bad: HashMap<String, String> = [("DYLD_INSERT_LIBRARIES".to_string(), "x".to_string())]
             .into_iter()
             .collect();
-        assert!(child_env(Some(&bad), &[], inherited).is_err());
+        assert!(child_env(Some(&bad), &[], &[], inherited).is_err());
     }
 
     /// A local server reads no OpenSSL config file or provider module unless
@@ -3738,7 +3964,7 @@ done
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>()
         };
-        let env = child_env(None, &[], inherited).unwrap();
+        let env = child_env(None, &[], &[], inherited).unwrap();
         for (k, v) in crate::programs::LIBRARY_CONFIG_ENV {
             assert_eq!(get(&env, k), vec![v.to_string()], "{k}");
         }
@@ -3746,7 +3972,7 @@ done
             [("OPENSSL_CONF".to_string(), "/etc/ssl/corp.cnf".to_string())]
                 .into_iter()
                 .collect();
-        let env = child_env(Some(&own), &[], inherited).unwrap();
+        let env = child_env(Some(&own), &[], &[], inherited).unwrap();
         assert_eq!(get(&env, "OPENSSL_CONF"), vec!["/etc/ssl/corp.cnf"]);
         assert_eq!(get(&env, "OPENSSL_MODULES"), vec!["/var/empty"]);
     }

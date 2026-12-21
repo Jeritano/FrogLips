@@ -124,6 +124,20 @@ fn search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `PATH` for a program the app starts outside the sandbox: the folders in
+/// the order [`find`] searches them, so a name that program runs (such as the
+/// interpreter of an `env` line) leads to the copy [`trusted`] judged.
+pub fn search_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in search_dirs(dirs::home_dir().as_deref()) {
+        let joinable = !d.as_os_str().as_encoded_bytes().contains(&b':');
+        if joinable && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
 /// What a lookup of a program name found.
 pub enum Found {
     Trusted(PathBuf),
@@ -1182,6 +1196,18 @@ mod tests {
         exe(&kept, 0o755);
         let _system = SystemDirs::new(vec![home.join(".cargo/bin")]);
         assert!(trusted_in(&tool, Some(&home), &rows));
+    }
+
+    #[test]
+    fn the_search_path_lists_the_lookup_folders_in_order() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let b = t.path().join("b");
+        let _system = SystemDirs::new(vec![a.clone(), b.clone(), a.clone()]);
+        let path = search_path();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(&dirs[..2], &[a.clone(), b]);
+        assert_eq!(dirs.iter().filter(|d| **d == a).count(), 1);
     }
 
     #[test]
