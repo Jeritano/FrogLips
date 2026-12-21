@@ -123,18 +123,18 @@ fn set_private(path: &Path) -> Result<()> {
 
 /* ── Backup ── */
 
-/// Full-text indexes whose deleted entries are merged out of a backup copy.
-const FTS_TABLES: &[&str] = &["messages_fts", crate::rag::RAG_FTS];
-
-/// In the backup copy at `path`: merge each full-text index so terms of
-/// deleted rows are dropped, then VACUUM so the freed pages go too.
+/// In the backup copy at `path`: rebuild each full-text index from the rows
+/// it should hold (visible messages only), so no terms of deleted, blanked or
+/// hidden rows remain, then VACUUM so the freed pages go too.
 fn purge_index_leftovers(path: &Path) -> Result<()> {
     let c = Connection::open(path).context("open backup copy")?;
-    for t in FTS_TABLES {
-        if crate::history::table_exists(&c, t)? {
-            c.execute_batch(&format!("INSERT INTO {t}({t}) VALUES ('optimize');"))
-                .with_context(|| format!("merge {t} in backup"))?;
-        }
+    if crate::history::table_exists(&c, "messages_fts")? {
+        crate::history::reindex_visible_messages(&c).context("rebuild messages_fts in backup")?;
+    }
+    let rag = crate::rag::RAG_FTS;
+    if crate::history::table_exists(&c, rag)? {
+        c.execute_batch(&format!("INSERT INTO {rag}({rag}) VALUES ('rebuild');"))
+            .with_context(|| format!("rebuild {rag} in backup"))?;
     }
     c.execute_batch("VACUUM;").context("compact backup")?;
     Ok(())
@@ -1300,5 +1300,50 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok, "ok");
+    }
+
+    #[test]
+    fn backup_index_holds_no_checkpoint_text() {
+        let marker = format!("checkpointmarker{}", std::process::id());
+        let conv = crate::history::create_conversation("__test_backup_runs", None).unwrap();
+        // A checkpoint row whose words reached the index (as an earlier full
+        // rebuild did), then blanked when its run closed.
+        let row = crate::history::with_write(|tx| {
+            tx.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at, run_id, turn_index, run_done)
+                 VALUES (?1, 'tool', ?2, 0, 'run:backup-test', 0, 1)",
+                rusqlite::params![conv, marker],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO messages_fts(rowid, content) VALUES (?1, ?2)",
+                rusqlite::params![id, marker],
+            )?;
+            tx.execute("UPDATE messages SET content = '' WHERE id = ?1", [id])?;
+            Ok(id)
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("b.sqlite");
+        let made = backup_database(&backup);
+        // Put the live index back as it was before checking.
+        crate::history::with_write(|tx| {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', ?1, ?2)",
+                rusqlite::params![row, marker],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        crate::history::delete_conversation(conv).unwrap();
+        made.expect("backup");
+        let bytes = std::fs::read(&backup).unwrap();
+        assert!(
+            !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            "checkpoint text must not be in the backup index"
+        );
+        let c = Connection::open(&backup).unwrap();
+        c.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+            .expect("backup index consistent");
     }
 }

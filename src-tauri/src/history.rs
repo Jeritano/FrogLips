@@ -456,6 +456,13 @@ pub(crate) fn test_migrated_in_memory() -> Connection {
 
 /* ── Connection pool ── */
 
+/// Deleted and overwritten content is zeroed in the file, overflow and freed
+/// pages included, so deleted chat text does not linger on disk. Databases
+/// attached later inherit the setting.
+pub(crate) fn erase_deleted_content(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA secure_delete=ON;")
+}
+
 pub(crate) struct SqliteManager {
     path: PathBuf,
 }
@@ -480,11 +487,9 @@ impl ManageConnection for SqliteManager {
              PRAGMA cache_size=-16000;
              PRAGMA mmap_size=268435456;
              PRAGMA synchronous=NORMAL;
-             PRAGMA temp_store=MEMORY;
-             -- Deleted rows are zeroed in their b-tree pages where that costs
-             -- no extra I/O, so deleted chat text does not linger in the file.
-             PRAGMA secure_delete=FAST;",
+             PRAGMA temp_store=MEMORY;",
         )?;
+        erase_deleted_content(&conn)?;
         // P0 #6: bump prepared-statement cache so the busy code paths
         // (list_messages, search_text, memory recall) don't reparse SQL
         // every call. Default cap is 16; bumping to 64 covers every hot
@@ -1157,14 +1162,13 @@ const MIGRATIONS: &[Migration] = &[
     // FTS5 'delete' command for a posting that was never inserted, pushing the
     // index toward "database disk image is malformed". This rung DROPs both
     // triggers and recreates them with the guards (`old.run_id IS NULL` on _ad,
-    // `new.run_id IS NULL` on _au), then runs `INSERT INTO
-    // messages_fts(messages_fts) VALUES('rebuild')` ONCE to rebuild the
-    // external-content index from the live `messages` rows — repairing any
+    // `new.run_id IS NULL` on _au), then rebuilds the index ONCE from the
+    // visible `messages` rows (`reindex_visible_messages`) — repairing any
     // inconsistency a prior unguarded delete-posting introduced. Forward-only +
-    // idempotent: DROP IF EXISTS + CREATE IF NOT EXISTS, and `rebuild` is a pure
-    // re-derivation of the index (no stored message/checkpoint data is rewritten
-    // or destroyed). A fresh DB already has the guarded triggers from the v18
-    // rung, so re-running this rung against it just re-asserts them + rebuilds.
+    // idempotent: DROP IF EXISTS + CREATE IF NOT EXISTS, and the reindex is a
+    // pure re-derivation of the index (no stored message/checkpoint data is
+    // rewritten or destroyed). A fresh DB already has the guarded triggers from
+    // the v18 rung, so re-running this rung against it re-asserts them + reindexes.
     Migration {
         version: 32,
         apply: |conn| {
@@ -1181,10 +1185,9 @@ const MIGRATIONS: &[Migration] = &[
                     INSERT INTO messages_fts(messages_fts, rowid, content)
                     VALUES ('delete', old.id, old.content);
                     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-                 END;
-                 INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
+                 END;",
             )?;
-            Ok(())
+            reindex_visible_messages(conn)
         },
     },
     // v33 — data hygiene. (a) RAG corpora record their glob filter and last
@@ -1226,6 +1229,21 @@ const MIGRATIONS: &[Migration] = &[
                 "DELETE FROM memories WHERE scope = 'conversation' AND conversation_id IS NULL",
                 [],
             )?;
+            Ok(())
+        },
+    },
+    // v34 — the message index holds visible rows only. Earlier rebuilds also
+    // indexed agent checkpoint rows, whose words then stayed in the index after
+    // the rows were blanked or deleted; the index is rebuilt from visible rows.
+    // Both keyword indexes now drop a deleted row's terms at once.
+    Migration {
+        version: 34,
+        apply: |conn| {
+            reindex_visible_messages(conn)?;
+            fts_erase_on_delete(conn, "messages_fts")?;
+            if table_exists(conn, crate::rag::RAG_FTS)? {
+                fts_erase_on_delete(conn, crate::rag::RAG_FTS)?;
+            }
             Ok(())
         },
     },
@@ -1347,6 +1365,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 
 fn setup_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    erase_deleted_content(conn)?;
     // Numbered migration ladder keyed on PRAGMA user_version. A fresh DB runs
     // every rung from 0; an existing DB runs only the rungs above its recorded
     // version. Both converge on `latest_version()`.
@@ -1377,9 +1396,10 @@ pub(crate) fn ensure_messages_fts(conn: &Connection) -> Result<()> {
          -- them, so surfacing them in message search would break the v28 'visible
          -- conversation is unchanged' invariant and leak transient tool-result
          -- text the user never sees. `WHEN new.run_id IS NULL` keeps shadows out
-         -- of the index. (Query-side run_id filters in search_messages_fts /
-         -- search_messages are the robust backstop, since `rebuild`/optimize
-         -- re-scan all rows regardless of this trigger guard.)
+         -- of the index, and `reindex_visible_messages` (never a plain
+         -- 'rebuild', which reads every row) fills it from visible rows only.
+         -- Query-side run_id filters in search_messages_fts / search_messages
+         -- stay as the backstop.
          --
          -- The DELETE/UPDATE triggers carry the MATCHING guard: a shadow row was
          -- never inserted into the index, so issuing the external-content FTS5
@@ -1390,7 +1410,7 @@ pub(crate) fn ensure_messages_fts(conn: &Connection) -> Result<()> {
          -- UPDATE OF content never changes run_id, so old/new agree). A row that
          -- toggled across the NULL boundary is handled by the v18 INSERT/DELETE
          -- pair, not content UPDATEs. (Older DBs created the unguarded _ad/_au;
-         -- the v32 rung drops+recreates them and runs one `rebuild` to repair.)
+         -- the v32 rung drops+recreates them and reindexes once to repair.)
          CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages
          WHEN new.run_id IS NULL BEGIN
             INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
@@ -1405,9 +1425,32 @@ pub(crate) fn ensure_messages_fts(conn: &Connection) -> Result<()> {
             INSERT INTO messages_fts(messages_fts, rowid, content)
             VALUES ('delete', old.id, old.content);
             INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-         END;
-         INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');",
+         END;",
     )?;
+    reindex_visible_messages(conn)
+}
+
+/// Rebuild `messages_fts` from visible rows only: agent checkpoint rows
+/// (`run_id` set) are left out, and every other posting is dropped first.
+pub(crate) fn reindex_visible_messages(conn: &Connection) -> Result<()> {
+    let visible = if column_exists(conn, "messages", "run_id")? {
+        " WHERE run_id IS NULL"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
+        "INSERT INTO messages_fts(messages_fts) VALUES ('delete-all');
+         INSERT INTO messages_fts(rowid, content) SELECT id, content FROM messages{visible};"
+    ))?;
+    Ok(())
+}
+
+/// Have `table` (an FTS5 index) remove a deleted row's terms from the index
+/// at once, rather than leaving them until segments are merged.
+pub(crate) fn fts_erase_on_delete(conn: &Connection, table: &str) -> Result<()> {
+    conn.execute_batch(&format!(
+        "INSERT INTO {table}({table}, rank) VALUES ('secure-delete', 1);"
+    ))?;
     Ok(())
 }
 
@@ -3871,6 +3914,146 @@ mod tests {
             has_idx, 1,
             "conv_id index must be (re)created by the v24 rung"
         );
+    }
+
+    fn fts_terms(conn: &Connection) -> Vec<String> {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.msg_terms USING fts5vocab(main, messages_fts, row);",
+        )
+        .unwrap();
+        let mut stmt = conn.prepare("SELECT term FROM temp.msg_terms").unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<String>>>().unwrap()
+    }
+
+    #[test]
+    fn v34_rung_drops_checkpoint_rows_from_the_message_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).expect("build full schema");
+        conn.execute(
+            "INSERT INTO conversations (title, created_at) VALUES ('t', 0)",
+            [],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at, run_id)
+             VALUES (?1, 'user', 'visible needle row', 0, NULL)",
+            params![cid],
+        )
+        .unwrap();
+        for (run, done) in [("run:closed", 1), ("run:open", 0)] {
+            conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at, run_id, turn_index, run_done)
+                 VALUES (?1, 'tool', 'shadowsecret tool output', 0, ?2, 0, ?3)",
+                params![cid, run, done],
+            )
+            .unwrap();
+        }
+        // An install that ran the earlier full rebuild indexed every row.
+        conn.execute_batch(
+            "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+             UPDATE messages SET content = '' WHERE run_id = 'run:closed';
+             PRAGMA user_version = 33;",
+        )
+        .unwrap();
+        assert!(fts_terms(&conn).iter().any(|t| t == "shadowsecret"));
+
+        run_migrations(&conn).expect("upgrade across v34");
+        assert_eq!(user_version(&conn), latest_version());
+        assert!(
+            !fts_terms(&conn).iter().any(|t| t == "shadowsecret"),
+            "checkpoint text must leave the index"
+        );
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'needle'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "visible rows stay searchable");
+        conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+            .expect("index consistent after v34");
+        let erase: i64 = conn
+            .query_row(
+                "SELECT v FROM messages_fts_config WHERE k = 'secure-delete'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(erase, 1);
+    }
+
+    #[test]
+    fn deleted_and_blanked_text_is_erased_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let erases = |c: &Connection, schema: &str| -> i64 {
+            c.query_row(&format!("PRAGMA {schema}.secure_delete"), [], |r| r.get(0))
+                .unwrap()
+        };
+        {
+            let c = Connection::open(&path).unwrap();
+            setup_schema(&c).unwrap();
+            assert_eq!(erases(&c, "main"), 1, "migrations run with erasing on");
+        }
+        let conn = SqliteManager { path: path.clone() }.connect().unwrap();
+        assert_eq!(erases(&conn, "main"), 1);
+        let other = dir.path().join("other.sqlite");
+        conn.execute_batch(&format!("ATTACH DATABASE '{}' AS arch", other.display()))
+            .unwrap();
+        assert_eq!(erases(&conn, "arch"), 1, "an attached database erases too");
+        conn.execute_batch("DETACH DATABASE arch").unwrap();
+
+        conn.execute(
+            "INSERT INTO conversations (title, created_at) VALUES ('t', 0)",
+            [],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+        // Large enough to spill onto overflow pages.
+        let gone = "erasedmarker7 ".repeat(3000);
+        let blank = "blankedmarker7 ".repeat(3000);
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at)
+             VALUES (?1, 'user', ?2, 0)",
+            params![cid, gone],
+        )
+        .unwrap();
+        let deleted = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at, run_id, turn_index, run_done)
+             VALUES (?1, 'tool', ?2, 0, 'run:x', 0, 1)",
+            params![cid, blank],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at)
+             VALUES (?1, 'user', 'kept words', 0)",
+            params![cid],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let has = |marker: &str| {
+            let bytes = std::fs::read(&path).unwrap();
+            bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+        };
+        assert!(has("erasedmarker7") && has("blankedmarker7"));
+
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![deleted])
+            .unwrap();
+        conn.execute(
+            "UPDATE messages SET content = '' WHERE run_id = 'run:x'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert!(!has("erasedmarker7"), "deleted text left in the file");
+        assert!(!has("blankedmarker7"), "blanked text left in the file");
+        assert!(has("kept words"));
     }
 
     /// REGRESSION (v32 — external-content FTS corruption): the v18 messages_fts

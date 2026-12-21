@@ -270,6 +270,9 @@ pub(crate) const RAG_FTS: &str = "rag_chunks_fts";
 /// the CREATE itself succeeds; callers treat any error as "sparse unavailable"
 /// and fall back to dense-only.
 fn ensure_fts_table(conn: &rusqlite::Connection) -> Result<()> {
+    if crate::history::table_exists(conn, RAG_FTS)? {
+        return Ok(());
+    }
     conn.execute_batch(&format!(
         "CREATE VIRTUAL TABLE IF NOT EXISTS {RAG_FTS} USING fts5(
             text,
@@ -278,7 +281,7 @@ fn ensure_fts_table(conn: &rusqlite::Connection) -> Result<()> {
             tokenize=\"porter unicode61 tokenchars '_'\"
          );"
     ))?;
-    Ok(())
+    crate::history::fts_erase_on_delete(conn, RAG_FTS)
 }
 
 /// FTS5 shadow table holding one row per indexed chunk id. Unlike the virtual
