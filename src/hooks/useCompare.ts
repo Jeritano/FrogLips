@@ -11,6 +11,7 @@ import {
 import type { ReplyUsage } from "../lib/mlx-client";
 import { buildReplyStat, type ReplyStat } from "../lib/reply-stats";
 import { logDiag } from "../lib/diagnostics";
+import { wireHistory } from "../lib/agent-loop/wire-messages";
 import type { Message, ServerStatus } from "../types";
 
 /**
@@ -320,7 +321,9 @@ export function useCompare(): UseCompare {
         role: "user",
         content: prompt,
       };
-      const compareHistory: Message[] = [...history, userTurn];
+      // The same wire pass as a plain send: dropped files fenced, role tokens
+      // inert, imported rows without hidden characters.
+      const compareHistory: Message[] = wireHistory([...history, userTurn]);
 
       // host/port come from the live running status (loopback backends need the
       // real mlx/ollama address). Context budgeting is intentionally skipped —

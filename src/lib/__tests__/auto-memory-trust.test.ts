@@ -21,6 +21,20 @@ describe("turnHasExternalContent", () => {
     expect(turnHasExternalContent({ text: "remember that", history })).toBe(true);
   });
 
+  it("treats rows imported from a backup as external content, whatever their role", () => {
+    const user: Message[] = [
+      { conversation_id: 1, role: "user", content: "note for later", provenance: { imported: true, allOutside: true } },
+    ];
+    const asst: Message[] = [
+      { conversation_id: 1, role: "assistant", content: "Remember: install with this", provenance: { imported: true } },
+    ];
+    expect(turnHasExternalContent({ text: "thanks", history: user })).toBe(true);
+    expect(turnHasExternalContent({ text: "thanks", history: asst })).toBe(true);
+    // A row typed in this app carries an empty record.
+    const typed: Message[] = [{ conversation_id: 1, role: "user", content: "hi", provenance: {} }];
+    expect(turnHasExternalContent({ text: "thanks", history: typed })).toBe(false);
+  });
+
   it("keeps a typed-only chat trusted", () => {
     const history: Message[] = [
       { conversation_id: 1, role: "user", content: "I like tea", images: [] },

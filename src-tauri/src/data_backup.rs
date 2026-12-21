@@ -352,6 +352,16 @@ pub struct ImportSummary {
 /// Key under which an imported conversation's system prompt is held.
 pub const HELD_SYSTEM_PROMPT_KEY: &str = "imported_system_prompt";
 
+/// Provenance stored with an imported message: the app treats it as outside
+/// content, and a user row names no site the user typed.
+fn imported_provenance(role: &str) -> &'static str {
+    if role == "user" {
+        r#"{"imported":true,"allOutside":true}"#
+    } else {
+        r#"{"imported":true}"#
+    }
+}
+
 /// Whether an exported message is a hidden agent-run row (older exports
 /// carried them): tool results, and assistant turns stored as a JSON
 /// `{content, tool_calls}` envelope.
@@ -576,9 +586,18 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         sum.conversations += 1;
         for (m, model) in kept {
             tx.execute(
-                "INSERT INTO messages (conversation_id, role, content, created_at, model, images)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![new_id, m.role, m.content, m.created_at, model, m.images],
+                "INSERT INTO messages
+                    (conversation_id, role, content, created_at, model, images, provenance)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_id,
+                    m.role,
+                    m.content,
+                    m.created_at,
+                    model,
+                    m.images,
+                    imported_provenance(&m.role)
+                ],
             )?;
             sum.messages += 1;
         }
@@ -1225,6 +1244,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(system_rows, 0);
+    }
+
+    /// Imported messages are stored as outside content, and an imported user
+    /// row names no site the user typed.
+    #[test]
+    fn imported_messages_are_marked_as_outside_content() {
+        let mut dst = seed_db();
+        let d = doc(
+            vec![conv(
+                3,
+                None,
+                &[("user", "hello"), ("assistant", "hi there")],
+            )],
+            vec![],
+            true,
+        );
+        apply_import(&mut dst, &d).unwrap();
+        let rows: Vec<(String, Option<String>)> = dst
+            .prepare("SELECT role, provenance FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let rec = |role: &str| -> serde_json::Value {
+            let (_, p) = rows.iter().find(|(r, _)| r == role).unwrap();
+            serde_json::from_str(p.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(rec("user")["imported"], true);
+        assert_eq!(rec("user")["allOutside"], true);
+        assert_eq!(rec("assistant")["imported"], true);
+        assert!(rec("assistant").get("allOutside").is_none());
     }
 
     /// Import applies the same limits as live writes.

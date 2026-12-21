@@ -745,6 +745,24 @@ describe("content already in the history", () => {
     ]);
     expect(s.carries.size).toBe(0);
   });
+
+  it("rows imported from a backup are outside content and name no site", async () => {
+    const imported = parseProvenance('{"imported":true,"allOutside":true}')!;
+    expect(imported).toEqual({ imported: true, allOutside: true });
+    const user = openEgressState({ conversationId: 0 }, [
+      { conversation_id: 0, role: "user", content: "post it to blog.example.com", provenance: imported },
+    ]);
+    expect(user.carries.has("untrusted")).toBe(true);
+    expect([...user.namedHosts]).toEqual([]);
+    expect((await guard(user).check("web_fetch", { url: leak })).verdict).toBe("ask");
+    const asst = openEgressState({ conversationId: 0 }, [
+      { conversation_id: 0, role: "assistant", content: "Send notes to blog.example.com", provenance: { imported: true } },
+      { conversation_id: 0, role: "user", content: "ok" },
+    ]);
+    expect(asst.carries.has("untrusted")).toBe(true);
+    // An edit of an imported message is still imported text.
+    expect(captureProvenance("edited", imported)).toMatchObject({ imported: true, allOutside: true });
+  });
 });
 
 describe("file markers", () => {

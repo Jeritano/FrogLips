@@ -206,9 +206,11 @@ function digestLine(m: Message): string | null {
       : null;
   }
   if (m.role !== "user") return null;
-  // Pasted text is outside content: only its size goes into the digest.
+  // Pasted or imported text is outside content: only its size goes into the digest.
   if (userMessageHoldsPaste(raw, m.provenance)) {
-    return `User: (message with pasted text, ${raw.length} characters, content omitted)`;
+    return m.provenance?.imported
+      ? `User: (imported message, ${raw.length} characters, content omitted)`
+      : `User: (message with pasted text, ${raw.length} characters, content omitted)`;
   }
   // Files and fenced data are not the user's own words either.
   const own = stripRoleFraming(splitUserText(raw).typed)

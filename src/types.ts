@@ -189,7 +189,8 @@ export interface Message {
   tool_name?: string;
   /** Image attachments (vision-capable models only). Persisted as JSON. */
   images?: ChatImage[];
-  /** User messages: what in the text the user did not type. Persisted as JSON. */
+  /** User messages: what in the text the user did not type. Persisted as JSON.
+   *  Rows imported from a backup carry one whatever their role. */
   provenance?: MessageProvenance;
 }
 
@@ -197,6 +198,9 @@ export interface Message {
 export interface MessageProvenance {
   /** The message holds text pasted or dropped into a chat box. */
   pasted?: boolean;
+  /** The row came from an imported backup file: none of it was typed or
+   *  produced in this app. */
+  imported?: boolean;
   /** Sites that appeared in pasted or attached text; they are not named by the user. */
   outsideHosts?: string[];
   /** No site in the message counts as named (too many to list, or unknown). */

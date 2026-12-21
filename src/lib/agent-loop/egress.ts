@@ -289,6 +289,8 @@ export function openEgressState(
     if (m.role === "user" && !savedPrompt && userMessageHoldsPaste(text, m.provenance)) {
       noteOrigins(state, LOCAL_AND_OUTSIDE);
     }
+    // A row from an imported backup is outside content, whatever its role.
+    if (m.provenance?.imported === true) noteOrigins(state, LOCAL_AND_OUTSIDE);
     if (fresh && i === latestUser) {
       noteUserText(state, text, savedPrompt, m.provenance);
     }

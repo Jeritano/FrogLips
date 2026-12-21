@@ -26,7 +26,9 @@ export function compareContext(history: Message[]): Message[] {
       conversation_id: m.conversation_id,
       role: m.role,
       content: m.content,
+      ...(m._tmpKey ? { _tmpKey: m._tmpKey } : {}),
       ...(m.images ? { images: m.images } : {}),
+      ...(m.provenance ? { provenance: m.provenance } : {}),
     });
   }
   return out;

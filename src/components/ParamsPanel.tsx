@@ -2,6 +2,9 @@ import { useEffect, useId, useState } from "react";
 import { X } from "lucide-react";
 import type { ConversationParams } from "../types";
 import { emptyParams, paramsAreEmpty } from "../lib/conversation-params";
+import { countHiddenChars } from "../lib/hidden-text";
+import { acceptedImportText } from "../lib/agent-loop/untrusted-fence";
+import { VisibleText } from "./VisibleText";
 
 interface Props {
   /** Current persisted/active params for the conversation. */
@@ -56,6 +59,9 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
   function setSystem(raw: string) {
     commit({ ...draft, system_prompt: raw.trim() === "" ? null : raw });
   }
+
+  const held = draft.imported_system_prompt ?? "";
+  const heldHidden = held ? countHiddenChars(held) : 0;
 
   return (
     <div
@@ -135,8 +141,14 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
             This conversation was imported with a system prompt. It is not used
             until you accept it.
           </span>
+          {heldHidden > 0 && (
+            <span data-testid="param-imported-hidden">
+              It holds {heldHidden} hidden character{heldHidden === 1 ? "" : "s"},
+              marked below. They are removed if you use it.
+            </span>
+          )}
           <pre className="params-imported-prompt">
-            {draft.imported_system_prompt}
+            <VisibleText text={held} />
           </pre>
           <div className="params-panel-actions">
             <button
@@ -144,13 +156,16 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
               className="agent-toggle"
               data-testid="param-imported-accept"
               disabled={disabled}
-              onClick={() =>
+              onClick={() => {
+                // Only what the review showed, with no hidden characters or
+                // chat-template framing, becomes the system prompt.
+                const accepted = acceptedImportText(held);
                 commit({
                   ...draft,
-                  system_prompt: draft.imported_system_prompt ?? null,
+                  system_prompt: accepted.trim() === "" ? null : accepted,
                   imported_system_prompt: null,
-                })
-              }
+                });
+              }}
             >
               Use as system prompt
             </button>

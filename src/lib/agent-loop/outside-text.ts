@@ -169,6 +169,7 @@ export function parseProvenance(raw: unknown): MessageProvenance | null {
     : [];
   return {
     ...(o.pasted === true ? { pasted: true } : {}),
+    ...(o.imported === true ? { imported: true } : {}),
     ...(o.allOutside === true ? { allOutside: true } : {}),
     ...(hosts.length > 0 ? { outsideHosts: hosts } : {}),
   };
