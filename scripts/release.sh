@@ -154,7 +154,9 @@ fi
 # bottom is then redundant but harmless for the local copy.
 # Auto-source local notarization creds when present (developer machine).
 # The file lives OUTSIDE the repo (~/.tauri, chmod 600) and is never
-# committed, and the same values are never stored as repository secrets.
+# committed. The same values must not be stored as repository secrets (see
+# docs/RELEASE_PROCESS.md, CI secrets); the CI release refuses to run while
+# they are.
 if [[ "$LOCAL_BUILD" -ne 1 && -z "${APPLE_SIGNING_IDENTITY:-}" && -f "$HOME/.tauri/froglips-notary.env" ]]; then
   # shellcheck source=/dev/null
   source "$HOME/.tauri/froglips-notary.env"
