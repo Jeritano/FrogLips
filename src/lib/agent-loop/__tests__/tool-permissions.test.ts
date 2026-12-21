@@ -28,6 +28,7 @@ import { isSensitivePath, patchPaths, toolTargets } from "../tool-targets";
 import { approvedByList, routineCommand } from "../shell-approvals";
 import {
   coveredByAdvanceApproval,
+  mayChangeProjectFiles,
   policyDecisionFor,
   rememberableCommand,
 } from "../approvals";
@@ -394,6 +395,25 @@ describe("policyDecisionFor", () => {
       policyDecisionFor(policy, "run_shell", { command: "npm test" }, "normal", WS, unasked);
     expect(decide(false)).toBe("auto");
     expect(decide(true)).toBe("needs-confirm");
+  });
+
+  it("knows which calls may change project files", () => {
+    const changes = (name: string, args: Record<string, unknown> = {}, mcp = false) =>
+      mayChangeProjectFiles(name, args, WS, mcp);
+    for (const [name, args] of [
+      ["edit_file", { path: "a.ts" }],
+      ["run_code", { code: "1" }],
+      ["applescript_run", { script: "x" }],
+      ["task_create", { command: "make" }],
+      ["run_shell", { command: "sed -i '' s/a/b/ package.json" }],
+    ] as const) {
+      expect(changes(name, { ...args }), `${name} ${JSON.stringify(args)}`).toBe(true);
+    }
+    expect(changes("mcp__fs__write", {}, true)).toBe(true);
+    expect(changes("run_shell", { command: "git status" })).toBe(false);
+    expect(changes("run_shell", { command: "npm test" })).toBe(false);
+    expect(changes("read_file", { path: "a.ts" })).toBe(false);
+    expect(changes("web_fetch", { url: "https://a.example" })).toBe(false);
   });
 
   const user = (p: Partial<ProjectPolicy>): ProjectPolicy => ({

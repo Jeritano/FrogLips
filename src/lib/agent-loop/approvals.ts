@@ -239,6 +239,24 @@ export function mayRunRewrittenCode(
 }
 
 /**
+ * True when this call may change files in the project with content nobody
+ * reviewed: file tools, code, MCP tools and non-routine commands. A routine
+ * command runs the project's code as it already is.
+ */
+export function mayChangeProjectFiles(
+  fnName: string,
+  args: Record<string, unknown>,
+  workspaceRoot: string | null,
+  isMcp: boolean,
+): boolean {
+  if (isMcp || isFileTool(fnName)) return true;
+  if (fnName === SHELL_TOOL) {
+    return routineCommand(String(args.command ?? ""), workspaceRoot) == null;
+  }
+  return RUNS_ARBITRARY_CODE.has(fnName);
+}
+
+/**
  * True when an advance approval covers this call. Irreversible tools and
  * anything above normal risk are never covered.
  */

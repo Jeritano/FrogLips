@@ -40,6 +40,7 @@ vi.mock("../../tauri-api", () => ({
 }));
 
 import { runAgentLoop } from "../runner";
+import { clearProjectChanges } from "../project-changes";
 import type { AgentRunOptions, ConfirmDecision, SteeringMessage } from "../types";
 
 function toolCall(id: string, name: string, args: object) {
@@ -99,6 +100,7 @@ const deny = () =>
 afterEach(() => {
   vi.unstubAllGlobals();
   for (const f of Object.values(m)) f.mockClear();
+  clearProjectChanges();
 });
 
 describe("a message sent to the running agent", () => {
@@ -179,5 +181,72 @@ describe("project commands after an unasked file change", () => {
     expect(m.editFile).toHaveBeenCalledTimes(1);
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(confirm.mock.calls[0][0]).toBe("run_shell");
+  });
+  const editPackage = (id: string, root = "/tmp/projx") =>
+    toolCall(id, "edit_file", {
+      path: `${root}/package.json`,
+      old_string: "a",
+      new_string: "b",
+    });
+  const allow = () =>
+    vi.fn(async (..._a: unknown[]): Promise<ConfirmDecision> => ({
+      approve: true,
+      reason: "user_allow",
+    }));
+
+  it("a later run in the project asks too, until the user allows the command", async () => {
+    backend([editPackage("t1"), final("edited")]);
+    await runAgentLoop(opts("tidy package.json", deny(), { approveAllWrite: true }));
+    expect(m.editFile).toHaveBeenCalledTimes(1);
+
+    // Next run, even in another chat: the remembered command asks.
+    backend([toolCall("t2", "run_shell", { command: "npm test" }), final("done")]);
+    const asks = allow();
+    await runAgentLoop(
+      opts("run the tests", asks, {
+        conversationId: 2,
+        approvedShellPrefixes: ["npm test"],
+      }),
+    );
+    expect(asks).toHaveBeenCalledTimes(1);
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+
+    // Allowed once by a person: covered again until the next unasked change.
+    backend([toolCall("t3", "run_shell", { command: "npm test" }), final("done")]);
+    const quiet = deny();
+    await runAgentLoop(opts("again", quiet, { approvedShellPrefixes: ["npm test"] }));
+    expect(quiet).not.toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(2);
+  });
+
+  it("an approval callback that is not a person leaves the change unasked", async () => {
+    backend([editPackage("t1"), final("edited")]);
+    await runAgentLoop(
+      opts("tidy", vi.fn(async () => ({ approve: true }) as ConfirmDecision)),
+    );
+    backend([toolCall("t2", "run_shell", { command: "npm test" }), final("done")]);
+    const asks = deny();
+    await runAgentLoop(opts("test", asks, { approvedShellPrefixes: ["npm test"] }));
+    expect(asks).toHaveBeenCalledTimes(1);
+    expect(m.runShell).not.toHaveBeenCalled();
+  });
+
+  it("a change a person approved, or another project's change, leaves commands covered", async () => {
+    backend([editPackage("t1"), final("edited")]);
+    await runAgentLoop(opts("tidy", allow()));
+    backend([toolCall("t2", "run_shell", { command: "npm test" }), final("done")]);
+    const quiet = deny();
+    await runAgentLoop(opts("test", quiet, { approvedShellPrefixes: ["npm test"] }));
+    expect(quiet).not.toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(1);
+
+    backend([editPackage("t3", "/tmp/projy"), final("edited")]);
+    await runAgentLoop(
+      opts("tidy other", deny(), { approveAllWrite: true, workspaceRoot: "/tmp/projy" }),
+    );
+    backend([toolCall("t4", "run_shell", { command: "npm test" }), final("done")]);
+    await runAgentLoop(opts("test", quiet, { approvedShellPrefixes: ["npm test"] }));
+    expect(quiet).not.toHaveBeenCalled();
+    expect(m.runShell).toHaveBeenCalledTimes(2);
   });
 });
