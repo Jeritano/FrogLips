@@ -2013,6 +2013,46 @@ echo fine > notes.txt && echo "WROTE notes"
         assert!(!home.join(".zlogin").exists());
     }
 
+    /// The folders the app runs programs from outside the cage stay as they
+    /// are; ordinary build and package caches next to them stay writable.
+    #[test]
+    fn caged_child_cannot_change_the_folders_the_app_runs_programs_from() {
+        let (_d, home) = dummy_home();
+        for d in [
+            ".local/bin",
+            ".cargo/bin",
+            ".cargo/registry",
+            ".venvs/mlx/bin",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join(".venvs/mlx/bin/mlx_lm.server"), "real").unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let script = r#"cd "$1"
+echo x > .local/bin/ollama 2>/dev/null && echo "WROTE local"
+echo x > .cargo/bin/cargo 2>/dev/null && echo "WROTE cargo"
+echo x > .venvs/mlx/bin/mlx_lm.server 2>/dev/null && echo "WROTE mlx"
+mv .venvs/mlx .venvs/old 2>/dev/null && echo "WROTE moved"
+mkdir -p .venvs/other/bin 2>/dev/null && echo "WROTE venv"
+mkdir -p .llmpm/venv/bin 2>/dev/null && echo "WROTE llmpm"
+mv .venvs gone 2>/dev/null && echo "WROTE gone"
+echo x > .cargo/registry/cache && echo "OK registry"
+echo x > .local/notes && echo "OK share"
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        assert!(!out.contains("WROTE"), "{out}");
+        assert!(
+            out.contains("OK registry") && out.contains("OK share"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".venvs/mlx/bin/mlx_lm.server")).unwrap(),
+            "real"
+        );
+    }
+
     /// A home without the folders above several protected rows, and with a
     /// startup file that is a link into a dotfiles folder.
     fn sparse_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
