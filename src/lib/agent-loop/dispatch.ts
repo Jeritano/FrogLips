@@ -22,6 +22,7 @@ import { toolTargets } from "./tool-targets";
 import { restoreCopiedText } from "./wire-messages";
 import { maskAllHeld } from "./held-answers";
 import { argText, coerceFields, requestMethod } from "./tool-args";
+import { ownValue } from "../own-key";
 
 // Re-exported for importers that resolve them from `./dispatch`.
 export { classifyToolRisk } from "./risk";
@@ -530,7 +531,7 @@ export function cancelActiveShell(key?: ShellTrackKey | null): boolean {
  * (`content`, `old_string`, `new_string`) are truncated client-side so the
  * DB never holds whole-file write blobs.
  */
-const ARG_TRUNCATE_FIELDS: Record<string, string[]> = {
+const ARG_TRUNCATE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   write_file: ["content"],
   edit_file: ["old_string", "new_string"],
   multi_edit: [], // each edit's old_string/new_string handled below
@@ -604,7 +605,7 @@ export function redactArgsForAudit(
   // pattern test can tell in advance that nothing needs masking. Secret
   // redaction runs first, then bulky-field truncation on top.
   const copy = redactValue({ ...args }) as Record<string, unknown>;
-  const fields = ARG_TRUNCATE_FIELDS[name] ?? [];
+  const fields = ownValue(ARG_TRUNCATE_FIELDS, name) ?? [];
   for (const f of fields) {
     const v = copy[f];
     if (typeof v === "string") copy[f] = truncateString(v, 256);

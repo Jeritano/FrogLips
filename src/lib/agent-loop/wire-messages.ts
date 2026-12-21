@@ -4,6 +4,7 @@
  * and saved history keeps the original text. */
 
 import type { Message } from "../../types";
+import { ownValue } from "../own-key";
 import { contentOriginOf } from "./egress";
 import { mapAttachmentBodies } from "./outside-text";
 import {
@@ -141,6 +142,6 @@ export function restoreCopiedText(
   };
   if (tool === "multi_edit") return listOf("edits", ["old_string", "new_string"]);
   if (tool === "write_files") return listOf("files", ["content"]);
-  const fields = COPIED_TEXT_FIELDS[tool];
+  const fields = ownValue(COPIED_TEXT_FIELDS, tool);
   return fields ? restore(args, fields) : args;
 }
