@@ -322,6 +322,30 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
   });
 
+  it("shows text a model would read but the boxes do not, and can remove it", async () => {
+    const hidden = String.fromCodePoint(0xe0068, 0xe0069) + "\u200B";
+    const h = await mount(
+      baseCard({ needsReview: true, prompt: `do a thing \u{1F600}${hidden}`, systemPrompt: "plain" }),
+    );
+    const review = h.container.querySelector('[data-testid="wf-review-hidden"]');
+    expect(review?.textContent).toContain("3 hidden characters");
+    expect(review?.textContent).toContain('"hi"');
+    const notes = h.container.querySelectorAll('[data-testid="wf-hidden-chars"]');
+    expect(notes).toHaveLength(1);
+    expect(notes[0].querySelectorAll('[data-testid="hidden-char"]')).toHaveLength(2);
+    await click(notes[0].querySelector("button")!);
+    expect(h.container.querySelector('[data-testid="wf-hidden-chars"]')).toBeNull();
+    expect((await save(h)).prompt).toBe("do a thing \u{1F600}");
+    await h.cleanup();
+  });
+
+  it("an ordinary card shows no hidden-character notes", async () => {
+    const h = await mount(baseCard({ needsReview: true, prompt: "Ship it \u{1F680}\u2764\uFE0F" }));
+    expect(h.container.querySelector('[data-testid="wf-review-hidden"]')).toBeNull();
+    expect(h.container.querySelector('[data-testid="wf-hidden-chars"]')).toBeNull();
+    await h.cleanup();
+  });
+
   it("does not show the banner when needsReview is absent", async () => {
     const h = await mount(baseCard({ needsReview: false }));
     expect(h.container.querySelector(".wf-review-banner")).toBeNull();

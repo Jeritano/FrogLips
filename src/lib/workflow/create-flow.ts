@@ -38,6 +38,8 @@ import type {
   WorkflowNodeType,
 } from "../../types";
 import { verifyCommandProblem } from "./command-text";
+import { withVisibleText } from "./card-text";
+import { stripHiddenChars } from "../hidden-text";
 import { NODE_META } from "./node-handlers/metadata";
 
 export const MAX_FLOW_STEPS = 12;
@@ -271,7 +273,9 @@ function buildFlow(
       };
     }
     const instructions =
-      typeof step.instructions === "string" ? step.instructions.trim() : "";
+      typeof step.instructions === "string"
+        ? stripHiddenChars(step.instructions).trim()
+        : "";
     if (!instructions) {
       return {
         ok: false,
@@ -287,8 +291,10 @@ function buildFlow(
     // Mint the card from a FRESH literal (buildCard never spreads `step`). A
     // builder may instead return a {ok:false} result to reject the step (e.g.
     // advanced's bad-nodeType gate) — propagate it unchanged.
-    const built = buildCard({ role, title, instructions, step, index: i });
-    if ("ok" in built) return built;
+    const minted = buildCard({ role, title, instructions, step, index: i });
+    if ("ok" in minted) return minted;
+    // Stored as the editor will show it.
+    const built = withVisibleText(minted);
     cards.push(built);
     if (i > 0) edges.push({ from: cards[i - 1].id, to: built.id });
   }

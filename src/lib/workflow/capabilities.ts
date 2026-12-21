@@ -14,6 +14,7 @@ import type { AgentRunOptions } from "../agent-loop/types";
 import { intersectAllowlists as intersectRunAllowlists } from "../agent-loop/allowlist";
 import { hostsNamedIn as hostsNamedByUser } from "../agent-loop/egress";
 import { FlowBlockedError } from "./review";
+import { stripHiddenChars } from "../hidden-text";
 
 type Presets = ReturnType<typeof loadAllPresets>;
 
@@ -194,9 +195,10 @@ export function assertAnySiteAllowed(
 }
 
 /** Hosts the card's own prompt names, read exactly as the run's site rule
- *  reads a saved prompt (links and bare host names, outside quoted data). */
+ *  reads a saved prompt (links and bare host names, outside quoted data),
+ *  from the text the run sends: without hidden characters. */
 export function hostsNamedIn(text: string): string[] {
-  return hostsNamedByUser(text, true);
+  return hostsNamedByUser(stripHiddenChars(text), true);
 }
 
 /**
