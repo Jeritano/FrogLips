@@ -289,3 +289,169 @@ describe("checkpointed ask_user answers", () => {
     expect(turns[2].content).toContain("Bearer blue");
   });
 });
+
+describe("checkpointed answers in other spellings", () => {
+  const CONV = 9;
+  let n = 0;
+
+  /** An answer, then one call per `args` entry, then a result echoing `result`. */
+  function run(answer: string, calls: Array<[string, Record<string, unknown> | string]>, result = "done"): Message[] {
+    const id = `s${++n}`;
+    return [
+      {
+        conversation_id: CONV,
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id, type: "function", function: { name: "ask_user", arguments: { question: "?" } } }],
+      },
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: JSON.stringify({ ok: true, answer }),
+        tool_call_id: id,
+        tool_name: "ask_user",
+      },
+      {
+        conversation_id: CONV,
+        role: "assistant",
+        content: "",
+        tool_calls: calls.map(([name, args], i) => ({
+          id: `${id}-${i}`,
+          type: "function" as const,
+          function: { name, arguments: args },
+        })),
+      },
+      {
+        conversation_id: CONV,
+        role: "tool",
+        content: result,
+        tool_call_id: `${id}-0`,
+        tool_name: calls[0][0],
+      },
+    ];
+  }
+
+  const stored = (msgs: Message[]) => checkpointTurnsFrom(msgs).map((t) => t.content).join("\n");
+  const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+
+  function expectRoundTrip(msgs: Message[]) {
+    const out = rehydrateCheckpointTurns(checkpointTurnsFrom(msgs), CONV);
+    expect(out[2].tool_calls).toEqual(msgs[2].tool_calls);
+    expect(out[3].content).toBe(msgs[3].content);
+  }
+
+  it("hides a password sent as Basic auth, in arguments and in a shell command", () => {
+    const secret = ["Tr0ub4", "dor-zq"].join("");
+    const basic = `Basic ${b64(`alice:${secret}`)}`;
+    const msgs = run(`password is ${secret}`, [
+      ["http_request", JSON.stringify({ url: "https://a.example", headers: { Authorization: basic } })],
+      ["http_request", { url: "https://a.example", headers: { authorization: basic } }],
+      ["run_shell", { command: `curl -H "Authorization: ${basic}" https://a.example` }],
+    ]);
+    const text = stored(msgs);
+    expect(text).not.toContain(b64(`alice:${secret}`));
+    // Re-checkpointing the same turns writes the same rows.
+    expect(checkpointTurnsFrom(msgs)).toEqual(checkpointTurnsFrom(msgs));
+    expect(text).not.toContain(secret);
+    for (const off of ["", "a", "ab"]) {
+      // No base64 run in the stored text decodes to the password.
+      for (const run of text.match(/[A-Za-z0-9+/=]{8,}/g) ?? []) {
+        let decoded = "";
+        try {
+          decoded = atob(off ? run.slice(0, run.length - (run.length % 4)) : run);
+        } catch {
+          continue;
+        }
+        expect(decoded).not.toContain(secret.slice(1, -1));
+      }
+    }
+    expectRoundTrip(msgs);
+  });
+
+  it("hides a short password's Basic auth header by its name", () => {
+    const secret = "pw9!";
+    const basic = `Basic ${b64(`bob:${secret}`)}`;
+    const msgs = run(`password: ${secret}`, [
+      ["http_request", JSON.stringify({ url: "https://a.example", headers: { Authorization: basic } })],
+    ]);
+    expect(stored(msgs)).not.toContain(b64(`bob:${secret}`));
+    expectRoundTrip(msgs);
+  });
+
+  it("hides a percent-encoded password in a URL", () => {
+    const secret = ["p@ss/", "w0rd+Xy12"].join("");
+    const lowerHex = encodeURIComponent(secret).replace(/%[0-9A-F]{2}/g, (h) => h.toLowerCase());
+    const msgs = run(
+      `password: ${secret}`,
+      [["web_fetch", { url: `https://a.example/login?pw=${encodeURIComponent(secret)}` }]],
+      `fetched https://a.example/login?pw=${lowerHex}`,
+    );
+    const text = stored(msgs);
+    expect(text).not.toContain(encodeURIComponent(secret));
+    expect(text).not.toContain(lowerHex);
+    expectRoundTrip(msgs);
+  });
+
+  it("hides a password written with shell quoting", () => {
+    const secret = ["it's-", "Secr3t99"].join("");
+    const quoted = secret.replace(/'/g, "'\\''");
+    const msgs = run(`password is ${secret}`, [
+      ["run_shell", { command: `mysql -u app -p'${quoted}' db` }],
+    ]);
+    const text = stored(msgs);
+    expect(text).not.toContain("s-Secr3t99");
+    expectRoundTrip(msgs);
+  });
+
+  it("hides a password inside JSON file content passed as JSON arguments", () => {
+    const secret = ['pa"ss', "-W0rd-77"].join("");
+    const content = JSON.stringify({ db: { password: secret } }, null, 2);
+    const msgs = run(`password: ${secret}`, [
+      ["write_file", JSON.stringify({ path: "cfg.json", content })],
+    ]);
+    const text = stored(msgs);
+    expect(text).not.toContain("ss-W0rd-77");
+    expectRoundTrip(msgs);
+  });
+
+  it("keeps arguments valid JSON when a numeric answer is a JSON number", () => {
+    const msgs = run("482913", [
+      ["read_file", '{"path":"a","limit":482913,"offset":4829130}'],
+    ], '{"ok":true,"code":482913,"size":14829131}');
+    const turns = checkpointTurnsFrom(msgs);
+    const env = JSON.parse(turns[2].content);
+    const args = JSON.parse(env.tool_calls[0].function.arguments);
+    expect(args.path).toBe("a");
+    expect(String(args.limit)).not.toContain("482913");
+    // A longer number that only contains the code is left alone.
+    expect(args.offset).toBe(4829130);
+    const result = JSON.parse(turns[3].content);
+    expect(String(result.code)).not.toContain("482913");
+    expect(result.size).toBe(14829131);
+    expectRoundTrip(msgs);
+    const out = rehydrateCheckpointTurns(turns, CONV);
+    expect(JSON.parse(out[2].tool_calls![0].function.arguments as string).limit).toBe(482913);
+  });
+
+  it("hides a numeric answer passed as a number in object arguments", () => {
+    const msgs = run("771204", [["browser_fill", { selector: "#otp", value: 771204 }]]);
+    const env = JSON.parse(checkpointTurnsFrom(msgs)[2].content);
+    expect(JSON.stringify(env)).not.toContain("771204");
+    expectRoundTrip(msgs);
+  });
+
+  it("does not hide host names or ordinary words from the answer", () => {
+    const secret = ["hunter", "22x"].join("");
+    const msgs = run(
+      `password is ${secret} on build01.example.com`,
+      [["run_shell", { command: `ssh deploy@build01.example.com 'echo ${secret}'` }]],
+      "Connected to build01.example.com",
+    );
+    const turns = checkpointTurnsFrom(msgs);
+    const text = turns.map((t) => t.content).join("\n");
+    expect(text).not.toContain(secret);
+    expect(turns[2].content).toContain("deploy@build01.example.com");
+    expect(turns[3].content).toBe("Connected to build01.example.com");
+    expectRoundTrip(msgs);
+  });
+});
