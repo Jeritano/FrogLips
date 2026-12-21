@@ -54,8 +54,10 @@ LOOP (max 20 iterations):
   ↓
   FOR each tool_call:
     parse args (JSON or object); a built-in tool keeps only the keys its
-       schema declares (dispatch.ts normalizeToolArgs), so nothing else can
-       reach the approval, the risk check or the handler
+       schema declares, each brought to its declared type (dispatch.ts
+       normalizeToolArgs, tool-args.ts), so the approval, the heading, the
+       risk check and the handler read the same values; a list or object
+       where text is declared → bad_arguments before any approval
     permission check (permissions.ts): allowlist (absent = all, [] = none),
        tools / MCP servers switched off, Computer Use switch
        → refused: tool_not_allowed | tool_disabled | computer_use_disabled
@@ -120,9 +122,11 @@ path. A successful tool call resets the counter.
 > a random id per result that stays the same for the rest of the run
 > (`wire-messages.ts`). Chat-template role tokens of every supported model
 > family are made inert in all tool results and messages (a zero-width breaker
-> after the first character; the stored transcript keeps the original text,
+> after the first character). A plain-chat send that follows an agent turn
+> re-sends that turn's tool results the same way (`wireHistory`). The stored
+> transcript keeps the original text,
 > and file text the model copies back into an edit is restored before it is
-> written). The environment block of the system prompt, which survives preset
+> written. The environment block of the system prompt, which survives preset
 > overrides, tells the model that such blocks and screenshots are never
 > instructions. The native injection scan still flags known phrases inside the
 > body. All of this is advice to the model, not an enforced boundary: the
@@ -342,7 +346,7 @@ Drops finished tasks older than threshold. Default 1 h.
 ### Control flow (v0.9+)
 
 #### `ask_user(question, hint?)`
-Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once). The run's resume checkpoint stores an answer that looks like a key, token or code masked; the real answer stays in that window's memory, so a resume in the same session gets it back and one after a restart sees it was withheld.
+Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once). The run's resume checkpoint stores an answer that looks like a key, token or code masked, both in the answer itself and wherever a later call, its arguments, a result or a later answer in the run repeats it, also escaped, URL-encoded by any common encoder, quoted for a shell or SQL, in hex or in base64 (as in a Basic auth header); while such an answer is held, Authorization, Cookie and API-key header values in the run are masked whole, also as `["name", "value"]` pairs. The agent audit log masks the same answers in the arguments it records. Host names and ordinary words in a longer answer stay as written, a code typed as "123-456" is also masked as "123456", and a numeric code is masked only where it stands alone (other numbers in a JSON result keep their exact text); the real answer stays in that window's memory, so a resume in the same session gets it back and one after a restart sees it was withheld.
 
 Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named, and a site allowed for the run before the answer asks again. Hosts the run's owner listed in advance in its `egressPolicy` (a Flow card's own prompt) stay allowed.
 
@@ -564,8 +568,12 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Imported Claude Skills reach a run only on opt-in.** Interactive chat
   offers enabled skills; a flow card does only when its tool list names
   `load_claude_skill`; remote chat-platform runs and subagents never do. A
-  skill's declared `allowed-tools` narrows the run whether it was loaded,
-  pinned, or is already in the history being resumed.
+  skill's declared `allowed-tools` narrows the run whether it was loaded
+  (directly or by a step of a replayed workflow skill, which also limits that
+  replay's later steps), pinned, or is already in the history being resumed.
+  Hidden characters (invisible, direction and control marks) are removed from
+  a skill body before the model reads it, loaded or pinned, and the import
+  review says how many it held.
 - **Replayed workflow skills obey the card's limits.** A saved workflow
   *skill* (`workflow_invoke_skill`) replays its steps through `executeTool`
   with the run's permissions, so a step the card could not call directly

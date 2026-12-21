@@ -20,6 +20,8 @@ import {
 } from "./permissions";
 import { toolTargets } from "./tool-targets";
 import { restoreCopiedText } from "./wire-messages";
+import { maskAllHeld } from "./held-answers";
+import { argText, coerceFields, requestMethod } from "./tool-args";
 
 // Re-exported for importers that resolve them from `./dispatch`.
 export { classifyToolRisk } from "./risk";
@@ -109,8 +111,8 @@ export function summarizeToolCall(
   name: string,
   args: Record<string, unknown>,
 ): string {
-  const str = (k: string): string =>
-    typeof args[k] === "string" ? (args[k] as string) : "";
+  // Read the way the handlers read them (tool-args.ts).
+  const str = (k: string): string => argText(args[k]);
   const point = (x: string, y: string): string =>
     `${Number(args[x] ?? 0)}, ${Number(args[y] ?? 0)}`;
   // Every file a multi-file call touches, however many there are.
@@ -122,7 +124,7 @@ export function summarizeToolCall(
   };
   // What a request sends besides its address.
   const sentBody = (): string => {
-    const body = args.body == null ? "" : String(args.body);
+    const body = argText(args.body);
     return body ? ` — sends body: ${clampSummary(body)}` : "";
   };
   const sentQuery = (): string => {
@@ -175,9 +177,9 @@ export function summarizeToolCall(
     case "git_commit":
       return `Git commit: ${clampSummary(str("message")) || "(no message)"}`;
     case "http_request":
-      return `${str("method").toUpperCase() || "GET"} ${clampSummary(str("url")) || "(no url)"}${sentBody()}`;
+      return `${requestMethod(args)} ${clampSummary(str("url")) || "(no url)"}${sentBody()}`;
     case "call_api":
-      return `Call API ${str("api") || "(no api)"} with its saved key: ${str("method").toUpperCase() || "GET"} ${clampSummary(str("path")) || "/"}${sentQuery()}${sentBody()}`;
+      return `Call API ${str("api") || "(no api)"} with its saved key: ${requestMethod(args)} ${clampSummary(str("path")) || "/"}${sentQuery()}${sentBody()}`;
     case "web_fetch":
       return `Fetch: ${clampSummary(str("url")) || "(no url)"}`;
     case "web_search":
@@ -251,14 +253,16 @@ export function declaredProperties(
 
 /**
  * The arguments a call is judged and run with. A built-in tool keeps only the
- * keys its schema declares, so nothing undeclared can reach a summary, a risk
- * check or a handler; file text copied from a fenced read is restored to its
- * original bytes. MCP tools keep every key: their server checks them.
+ * keys its schema declares, each brought to its declared type (tool-args.ts),
+ * so a summary, a risk check, the approval window and the handler all read the
+ * same values; a value with no faithful form is refused. File text copied from
+ * a fenced read is restored to its original bytes. MCP tools keep every key:
+ * their server checks them.
  */
 export function normalizeToolArgs(
   name: string,
   args: Record<string, unknown>,
-): Record<string, unknown> {
+): { ok: true; args: Record<string, unknown> } | { ok: false; err: string } {
   let out = args;
   const props = declaredProperties(name);
   if (props) {
@@ -267,8 +271,11 @@ export function normalizeToolArgs(
     if (!keys.every(own)) {
       out = Object.fromEntries(keys.filter(own).map((k) => [k, args[k]]));
     }
+    const typed = coerceFields(props, out);
+    if (!typed.ok) return { ok: false, err: `${name}: ${typed.err}` };
+    out = typed.value;
   }
-  return restoreCopiedText(name, out);
+  return { ok: true, args: restoreCopiedText(name, out) };
 }
 
 /** `parseArgs` followed by `normalizeToolArgs`. */
@@ -277,7 +284,7 @@ export function parseToolArgs(
   raw: unknown,
 ): { ok: true; args: Record<string, unknown> } | { ok: false; err: string } {
   const p = parseArgs(raw);
-  return p.ok ? { ok: true, args: normalizeToolArgs(name, p.args) } : p;
+  return p.ok ? normalizeToolArgs(name, p.args) : p;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -644,7 +651,8 @@ export function recordAuditSafe(input: AuditInput): void {
     void api
       .agentAuditRecord({
         tool_name: input.toolName,
-        args_json: redactArgsForAudit(input.toolName, input.args),
+        // A sensitive ask_user answer repeated in the arguments is masked too.
+        args_json: redactArgsForAudit(input.toolName, maskAllHeld(input.args)),
         result_body: input.resultBody,
         duration_ms: Math.max(0, Math.round(input.durationMs)),
         approval: input.approval,
@@ -749,7 +757,7 @@ export interface ExecuteToolOptions {
 
 export async function executeTool(
   name: string,
-  args: Record<string, unknown>,
+  rawArgs: Record<string, unknown>,
   options: ExecuteToolOptions = {},
 ): Promise<string> {
   const permitted = checkToolPermission(
@@ -763,6 +771,12 @@ export async function executeTool(
       message: permitted.message,
     });
   }
+  // Every later step (dry run, egress, handler) reads the normalized values.
+  const normalized = normalizeToolArgs(name, rawArgs);
+  if (!normalized.ok) {
+    return JSON.stringify({ ok: false, kind: "bad_args", message: normalized.err });
+  }
+  const args = normalized.args;
   // Dry-run mode (sec audit round 3/4): DEFAULT-DENY execution.
   //   1. Tools with a rich preview (diffs, would_run) → structured preview.
   //   2. Explicit read-only tools → fall through and actually execute.
@@ -806,7 +820,7 @@ export async function executeTool(
     // user, so time a person takes to answer never counts against the tool.
     return await withToolCeiling(
       name,
-      runTool(name, normalizeToolArgs(name, args), options),
+      runTool(name, args, options),
     );
   } finally {
     // Failures count too: error text can quote what was read.

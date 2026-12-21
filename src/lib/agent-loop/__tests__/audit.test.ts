@@ -181,3 +181,31 @@ describe("recordAuditSafe", () => {
     await new Promise((r) => setTimeout(r, 0));
   });
 });
+
+describe("recordAuditSafe with a held ask_user answer", () => {
+  it("masks the answer wherever later arguments repeat it, from any caller", async () => {
+    const { heldRefFor } = await import("../held-answers");
+    const secret = ["Fluffy", "2024"].join("");
+    recordAuditSafe({
+      toolName: "read_file",
+      args: { path: `/tmp/${secret}` },
+      resultBody: "",
+      durationMs: 0,
+      approval: "auto",
+      outcome: "ok",
+    });
+    expect(String(recordMock.mock.calls[0]?.[0]?.args_json)).toContain(secret);
+    expect(heldRefFor("q-a", JSON.stringify({ ok: true, answer: `password is: ${secret}` }))).not.toBeNull();
+    for (const [toolName, args] of [
+      ["run_shell", { command: `mysql -u app -p${secret} db` }],
+      ["write_file", { path: ".env", content: `DB_PASS=${secret}` }],
+      ["browser_fill", { selector: "#pw", value: secret }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      recordAuditSafe({ toolName, args, resultBody: "", durationMs: 0, approval: "auto", outcome: "ok" });
+    }
+    const rows = recordMock.mock.calls.slice(1).map((c) => String(c[0]?.args_json));
+    expect(rows).toHaveLength(3);
+    for (const r of rows) expect(r).not.toContain(secret);
+    expect(JSON.parse(rows[1]).path).toBe(".env");
+  });
+});

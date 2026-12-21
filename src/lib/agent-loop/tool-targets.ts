@@ -99,8 +99,10 @@ export function toolTargets(
     case "apply_patch":
       return known(patchPaths(str("patch")));
     case "screenshot":
-      // No out_path = a generated temp file.
-      return str("out_path") ? known([str("out_path")]) : NONE;
+      // No out_path = a generated temp file; any other value must be a path.
+      return args.out_path == null || args.out_path === ""
+        ? NONE
+        : known([str("out_path")]);
     default:
       return NONE;
   }

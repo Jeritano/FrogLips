@@ -1306,6 +1306,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           // Acquisition was aborted above — don't open a stream.
           throw new DOMException("aborted", "AbortError");
         }
+        // Earlier agent tool results go out fenced, and role tokens inert in
+        // every message, as on the agent path. The shown history is unchanged.
+        // Loaded on demand: the agent layer stays out of the boot chunk.
+        plainHistory = (await import("../lib/agent-loop/wire-messages")).wireHistory(
+          plainHistory,
+        );
         // Backend dispatch. `custom` routes to a user-configured
         // OpenAI-compatible cloud endpoint; `status.model` carries the
         // CustomBackend id (the picker encodes it there for custom

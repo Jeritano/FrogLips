@@ -74,7 +74,7 @@ describe("approvalFields", () => {
     }));
     files.push({ path: "docs/last.txt", content: "x" });
     const f = approvalFields("write_files", { files });
-    expect(f[0].key).toBe("files");
+    expect(f[0].key).toBe("targets");
     expect(f[0].value.split("\n")).toEqual([
       "f0.txt",
       "f1.txt",
@@ -83,6 +83,19 @@ describe("approvalFields", () => {
     ]);
     const patch = "--- a/x.ts\n+++ b/x.ts\n@@\n-a\n+b\n--- /dev/null\n+++ b/new.ts\n@@\n+c\n";
     expect(targetPaths("apply_patch", { patch })).toEqual(["x.ts", "new.ts"]);
+  });
+
+  it("gives the file list and a raw entry listing different keys", () => {
+    const files = [{ path: "a.txt", content: "x", mode: 420 }];
+    const f = approvalFields("write_files", { files });
+    const keys = f.map((x) => x.key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toEqual(["targets", "files"]);
+    expect(f[1].value).toContain("420");
+    // Text-only entries stay with the diff preview.
+    expect(approvalFields("write_files", { files: [{ path: "a.txt", content: "x" }] }).map((x) => x.key)).toEqual([
+      "targets",
+    ]);
   });
 
   it("every value a dangerous tool runs with appears", () => {
@@ -136,9 +149,13 @@ describe("describeOrigin", () => {
 describe("arguments outside the schema", () => {
   it("are dropped for built-in tools and kept for MCP tools", () => {
     expect(normalizeToolArgs("task_create", { command: "make", title: "x" })).toEqual({
-      command: "make",
+      ok: true,
+      args: { command: "make" },
     });
-    expect(normalizeToolArgs("mcp__a__b", { q: 1, extra: 2 })).toEqual({ q: 1, extra: 2 });
+    expect(normalizeToolArgs("mcp__a__b", { q: 1, extra: 2 })).toEqual({
+      ok: true,
+      args: { q: 1, extra: 2 },
+    });
     const p = parseToolArgs("run_shell", '{"command":"ls","target":"x"}');
     expect(p).toEqual({ ok: true, args: { command: "ls" } });
   });

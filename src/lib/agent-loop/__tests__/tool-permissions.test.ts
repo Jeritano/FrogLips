@@ -214,6 +214,24 @@ describe("classifyToolRisk", () => {
       "normal",
     );
   });
+
+  it("never lets per-run trust cover a tool whose effect outlives the run", async () => {
+    const lasting: [string, Record<string, unknown>][] = [
+      ["remember", { content: "x" }],
+      ["clipboard_set", { text: "x" }],
+      ["workflow_save_skill", { name: "s", steps: [] }],
+      ["workflow_delete_skill", { name: "s" }],
+    ];
+    for (const [name, args] of lasting) {
+      const risk = await classifyToolRisk(name, args);
+      expect(risk, name).not.toBe("normal");
+      expect(coveredByAdvanceApproval(name, args, risk, { trustRun: true }), name).toBe(false);
+    }
+    // A routine project write is still covered.
+    const w = { path: "src/a.ts", content: "x" };
+    const risk = await classifyToolRisk("write_file", w, { workspaceRoot: "/p" });
+    expect(coveredByAdvanceApproval("write_file", w, risk, { trustRun: true })).toBe(true);
+  });
 });
 
 describe("routine commands", () => {

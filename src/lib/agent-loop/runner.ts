@@ -1,6 +1,7 @@
 import { isOllamaCloudModel } from "../model-locality";
 import {
   declaredSkillTools,
+  skillLimitsFromResult,
   skillLimitsInHistory,
   skillToolSet,
 } from "./skill-limits";
@@ -84,7 +85,14 @@ import {
   noteUnaskedChange,
 } from "./project-changes";
 import { withRunLease } from "../run-lease";
-import { answerLooksSensitive } from "./ask-user";
+import {
+  heldMasker,
+  heldRefFor,
+  maskSensitiveAnswer,
+  restoreHeldAnswer,
+  restoreHeldText,
+  restoreHeldValue,
+} from "./held-answers";
 
 // Re-exported for importers that resolve them from `./runner`.
 export {
@@ -95,73 +103,15 @@ export {
 
 const ASK_USER_TOOL = "ask_user";
 
-/** Most answers held in memory at once; the oldest is dropped first. */
-const HELD_ANSWER_CAP = 64;
-
-/**
- * Answers to `ask_user` that look like a password, key or one-time code (the
- * same rule the question dialog uses before sending one). The checkpoint row
- * stores a masked copy; the real answer stays only in this window's memory,
- * so resuming in the same session gets it back and a resume after a restart
- * does not. Keyed by a random reference written into the masked copy.
- */
-const heldAnswers = new Map<string, { callId: string; content: string }>();
-/** `callId + content` → reference, so re-checkpointing the same turn reuses it. */
-const heldAnswerRefs = new Map<string, string>();
-
-function holdAnswer(callId: string, content: string): string {
-  const key = `${callId}\u0000${content}`;
-  const known = heldAnswerRefs.get(key);
-  if (known) return known;
-  const b = new Uint8Array(12);
-  crypto.getRandomValues(b);
-  const ref = `held-${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
-  heldAnswerRefs.set(key, ref);
-  heldAnswers.set(ref, { callId, content });
-  while (heldAnswerRefs.size > HELD_ANSWER_CAP) {
-    const [oldKey, oldRef] = heldAnswerRefs.entries().next().value as [string, string];
-    heldAnswerRefs.delete(oldKey);
-    heldAnswers.delete(oldRef);
+/** Hold every sensitive `ask_user` answer in `msgs`; their references. */
+function holdRunAnswers(msgs: readonly Message[]): string[] {
+  const held: string[] = [];
+  for (const m of msgs) {
+    if (m.role !== "tool" || m.tool_name !== ASK_USER_TOOL) continue;
+    const ref = heldRefFor(m.tool_call_id ?? "", m.content ?? "");
+    if (ref) held.push(ref);
   }
-  return ref;
-}
-
-/** The checkpoint copy of an `ask_user` result: unchanged unless the answer
- *  looks sensitive, else masked with a reference to the copy held in memory. */
-function maskSensitiveAnswer(callId: string, content: string): string {
-  let answer: string | null = null;
-  try {
-    const r = JSON.parse(content) as { ok?: unknown; answer?: unknown } | null;
-    if (r && r.ok === true && typeof r.answer === "string") answer = r.answer;
-    else return content; // declined / stopped / limit: no typed text
-  } catch {
-    // Not the usual shape: judge the whole body.
-    answer = content;
-  }
-  if (!answerLooksSensitive(answer)) return content;
-  return JSON.stringify({
-    ok: true,
-    answer: "<withheld>",
-    withheld: true,
-    note:
-      "The user answered, but the answer looked like a password, key or code, so it was not saved with this run. " +
-      "Ask again only if you still need it.",
-    held_ref: holdAnswer(callId, content),
-  });
-}
-
-/** Inverse of {@link maskSensitiveAnswer} for a resume in the same session:
- *  the held answer when this window still has it, else the masked copy. */
-function restoreHeldAnswer(callId: string, content: string): string {
-  if (!content.startsWith("{")) return content;
-  try {
-    const r = JSON.parse(content) as { held_ref?: unknown } | null;
-    if (!r || typeof r.held_ref !== "string") return content;
-    const held = heldAnswers.get(r.held_ref);
-    return held && held.callId === callId ? held.content : content;
-  } catch {
-    return content;
-  }
+  return held;
 }
 
 /**
@@ -179,19 +129,27 @@ function restoreHeldAnswer(callId: string, content: string): string {
 export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
   const turns: CheckpointTurn[] = [];
   let turnIndex = 0;
+  // A sensitive answer is also hidden where a later call or result repeats it.
+  const held = holdRunAnswers(msgs);
+  const masker = held.length > 0 ? heldMasker(held) : null;
+  const mask = (t: string) => (masker ? masker.text(t) : t);
   for (const m of msgs) {
     if (m.role !== "assistant" && m.role !== "tool") continue;
-    let content = m.content ?? "";
-    if (m.role === "tool" && m.tool_name === ASK_USER_TOOL) {
-      content = maskSensitiveAnswer(m.tool_call_id ?? "", content);
+    let content = mask(m.content ?? "");
+    if (
+      m.role === "tool" &&
+      m.tool_name === ASK_USER_TOOL &&
+      heldRefFor(m.tool_call_id ?? "", m.content ?? "") !== null
+    ) {
+      content = maskSensitiveAnswer(m.tool_call_id ?? "", m.content ?? "");
     }
     if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
       // Encode the structured calls alongside the prelude so the shadow record
       // is lossless. Recovery (deferred) parses this back; the normal view never
       // sees checkpoint rows (run_id IS NOT NULL filtered out in list_messages).
       content = JSON.stringify({
-        content: m.content ?? "",
-        tool_calls: m.tool_calls,
+        content: mask(m.content ?? ""),
+        tool_calls: masker ? masker.value(m.tool_calls) : m.tool_calls,
       });
     }
     turns.push({
@@ -247,7 +205,7 @@ export function rehydrateCheckpointTurns(
           };
           if (Array.isArray(env.tool_calls) && env.tool_calls.length > 0) {
             content = typeof env.content === "string" ? env.content : "";
-            toolCalls = env.tool_calls as ToolCall[];
+            toolCalls = restoreHeldValue(env.tool_calls as ToolCall[]);
           }
         } catch {
           // Not an envelope (or corrupt) — keep the raw content as plain text.
@@ -257,7 +215,7 @@ export function rehydrateCheckpointTurns(
         _tmpKey: makeTmpKey(),
         conversation_id: conversationId,
         role: "assistant",
-        content,
+        content: restoreHeldText(content),
         ...(toolCalls ? { tool_calls: toolCalls } : {}),
         ...(t.model ? { model: t.model } : {}),
       });
@@ -269,8 +227,8 @@ export function rehydrateCheckpointTurns(
         role: "tool",
         content:
           t.tool_name === ASK_USER_TOOL
-            ? restoreHeldAnswer(t.tool_call_id ?? "", raw)
-            : raw,
+            ? restoreHeldText(restoreHeldAnswer(t.tool_call_id ?? "", raw))
+            : restoreHeldText(raw),
         ...(t.tool_call_id ? { tool_call_id: t.tool_call_id } : {}),
         ...(t.tool_name ? { tool_name: t.tool_name } : {}),
       });
@@ -592,6 +550,8 @@ function pushToolResult(
     tool_call_id: tc.id,
     tool_name: fnName,
   });
+  // Held before the audit row is written, which masks every held answer.
+  holdRunAnswers(msgs);
   recordAuditSafe({
     toolName: fnName,
     args: o.args ?? {},
@@ -2061,32 +2021,15 @@ async function runLeasedAgentLoop(
                 }),
                 signal,
               );
-              // Skill allowlist ENFORCEMENT (review finding 2026-06): when a
-              // skill with a declared allowed_tools loads, narrow the run's tool
-              // gate to that set, intersected with the existing grant (least
-              // privilege). The permission gate above then blocks any call the
-              // skill didn't authorize, here and in skill replay and subagents. Skill meta-tools stay
-              // callable so the model can still load/refresh skills.
-              if (fnName === "load_claude_skill") {
-                try {
-                  const r = JSON.parse(result) as {
-                    ok?: boolean;
-                    allowed_tools?: unknown;
-                  };
-                  const declared = r?.ok
-                    ? declaredSkillTools(r.allowed_tools)
-                    : null;
-                  if (declared) {
-                    permissions = narrowPermissions(
-                      permissions,
-                      skillToolSet(declared),
-                    );
-                    tools = permittedTools();
-                  }
-                } catch {
-                  /* malformed result — leave the gate unchanged */
-                }
+              // A skill with declared allowed tools narrows the run's gate,
+              // intersected with the existing grant, whether it was loaded
+              // directly or by a replayed workflow skill. Skill meta-tools
+              // stay callable so the model can still load/refresh skills.
+              const limits = skillLimitsFromResult(fnName, result);
+              for (const declared of limits) {
+                permissions = narrowPermissions(permissions, skillToolSet(declared));
               }
+              if (limits.length > 0) tools = permittedTools();
               if (ckey != null) {
                 // Only cache responses that don't look like errors — caching
                 // a transient `{ok:false}` would mask a retry.

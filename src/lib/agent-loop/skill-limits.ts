@@ -2,8 +2,9 @@ import type { Message } from "../../types";
 
 /* ── Claude Skill tool limits ───────────────────────────────────────────────
  *
- * A skill may declare `allowed-tools`. Once the skill is in a run (loaded,
- * pinned, or replayed from history on resume) the run's tool gate is narrowed
+ * A skill may declare `allowed-tools`. Once the skill is in a run (loaded
+ * directly or by a replayed workflow skill, pinned, or replayed from history
+ * on resume) the run's tool gate is narrowed
  * to those tools (`narrowPermissions` with `skillToolSet`), intersected with
  * whatever was already allowed. A declared empty list means "no tools beyond
  * the skill meta-tools".
@@ -55,27 +56,56 @@ export function skillToolSet(declared: readonly string[]): string[] {
   return [...new Set<string>([...declared, ...SKILL_META_TOOLS])];
 }
 
+/** The JSON object of a tool result, which may sit inside a data fence. */
+function resultObject(content: string): Record<string, unknown> | null {
+  try {
+    const json = content.trimStart().startsWith("{")
+      ? content
+      : content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1);
+    const r = JSON.parse(json) as unknown;
+    return r && typeof r === "object" && !Array.isArray(r)
+      ? (r as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Tool limits from skills already loaded in this conversation's history:
- * every successful `load_claude_skill` result that declared allowed tools.
+ * Tool limits a tool result brings into the run: a loaded skill's declared
+ * tools, including every skill a replayed workflow skill loaded on the way.
+ */
+export function skillLimitsFromResult(tool: string, content: string): string[][] {
+  if (tool !== "load_claude_skill" && tool !== "workflow_invoke_skill") return [];
+  const r = resultObject(content);
+  if (!r) return [];
+  const loads =
+    tool === "load_claude_skill"
+      ? [r]
+      : (Array.isArray(r.steps) ? (r.steps as unknown[]) : []).filter(
+          (s): s is Record<string, unknown> =>
+            !!s &&
+            typeof s === "object" &&
+            (s as Record<string, unknown>).tool === "load_claude_skill",
+        );
+  const out: string[][] = [];
+  for (const l of loads) {
+    if (l.ok !== true) continue;
+    const d = declaredSkillTools(l.allowed_tools);
+    if (d) out.push(d);
+  }
+  return out;
+}
+
+/**
+ * Tool limits from skills already loaded in this conversation's history,
+ * directly or through a replayed workflow skill.
  */
 export function skillLimitsInHistory(msgs: readonly Message[]): string[][] {
   const out: string[][] = [];
   for (const m of msgs) {
-    if (m.role !== "tool" || m.tool_name !== "load_claude_skill") continue;
-    try {
-      // The body may be wrapped in a data fence; read the JSON object inside.
-      const c = m.content ?? "";
-      const json = c.trimStart().startsWith("{")
-        ? c
-        : c.slice(c.indexOf("{"), c.lastIndexOf("}") + 1);
-      const r = JSON.parse(json) as { ok?: boolean; allowed_tools?: unknown };
-      if (!r?.ok) continue;
-      const d = declaredSkillTools(r.allowed_tools);
-      if (d) out.push(d);
-    } catch {
-      /* not a skill result we can read: no limit taken from it */
-    }
+    if (m.role !== "tool" || !m.tool_name) continue;
+    out.push(...skillLimitsFromResult(m.tool_name, m.content ?? ""));
   }
   return out;
 }
