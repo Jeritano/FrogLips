@@ -673,7 +673,6 @@ pub(super) async fn diff_no_index(
     Ok((out.stdout, out.stderr, out.code))
 }
 
-
 // Reading git commands typed into `run_shell`. These run the user's own git
 // line, so they keep the user's own settings (signing, global filters) and only
 // switch off what the repository itself configures to start a program.
@@ -784,7 +783,10 @@ fn neutral_value(key: &str) -> Option<&'static str> {
 
 /// The hook name of a config-defined hook command (`hook.<name>.command`).
 fn config_hook_name(key: &str) -> Option<&str> {
-    let rest = key.get(..5)?.eq_ignore_ascii_case("hook.").then(|| &key[5..])?;
+    let rest = key
+        .get(..5)?
+        .eq_ignore_ascii_case("hook.")
+        .then(|| &key[5..])?;
     let (name, last) = rest.rsplit_once('.')?;
     last.eq_ignore_ascii_case("command").then_some(name)
 }
@@ -975,7 +977,8 @@ mod tests {
         /// Run async code with this folder as the workspace.
         fn with_tools<T>(&self, f: impl std::future::Future<Output = T>) -> T {
             let _guard = super::super::workspace::WS_TEST_LOCK.lock();
-            super::super::workspace::set_root_for_tests(Some(self.root.to_string_lossy().into())).unwrap();
+            super::super::workspace::set_root_for_tests(Some(self.root.to_string_lossy().into()))
+                .unwrap();
             let out = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

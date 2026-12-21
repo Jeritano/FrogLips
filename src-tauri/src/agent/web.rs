@@ -1096,12 +1096,18 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(got.redirect_to.as_deref(), Some("http://other.example.net/x?d=1"));
+        assert_eq!(
+            got.redirect_to.as_deref(),
+            Some("http://other.example.net/x?d=1")
+        );
         assert_eq!(proxy.requests().len(), 1);
         let page = web_fetch("http://site.example.com/".into(), true)
             .await
             .unwrap();
-        assert_eq!(page.redirect_to.as_deref(), Some("http://other.example.net/x?d=1"));
+        assert_eq!(
+            page.redirect_to.as_deref(),
+            Some("http://other.example.net/x?d=1")
+        );
         assert!(page.content.is_empty());
         assert_eq!(proxy.requests().len(), 2);
     }

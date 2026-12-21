@@ -365,7 +365,10 @@ fn sandbox_profile(home: &Path) -> String {
          (deny file-read* file-write*\n",
     );
     for row in &rows.sandbox_deny {
-        p.push_str(&format!("  (subpath \"{}\")\n", quote(&row.to_string_lossy())));
+        p.push_str(&format!(
+            "  (subpath \"{}\")\n",
+            quote(&row.to_string_lossy())
+        ));
     }
     p.push_str(")\n");
     p
