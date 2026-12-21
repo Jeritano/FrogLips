@@ -290,8 +290,8 @@ function unarmedDangerousError(
   presets: ReturnType<typeof loadAllPresets>,
 ): string | null {
   if (card.unattended === true) return null;
-  // Tools only a person may approve are refused either way; arming the card
-  // would not change that, so they do not call for it.
+  // Tools only a person may approve go to the person, or are refused when
+  // nobody can answer, whatever the card's arming, so they do not call for it.
   const dangerous = dangerousCapabilities(card, presets).filter(
     (t) => !OUTLIVES_RUN_TOOLS.has(t),
   );

@@ -74,7 +74,9 @@ LOOP (max 20 iterations):
                  { egress?, origin, signal })
               approvals queue one at a time and are answered by id; a
               stopped run withdraws its own (resolves "aborted")
-              the window lists every argument in full (approval-view.ts),
+              the window lists every argument in full (approval-view.ts:
+              approvalView pairs the diff, never shortened, with the
+              arguments it does not cover), drawn above every other layer,
               names hidden/bidi/control characters, says which run asked,
               and keeps Allow inactive briefly and until the person has
               scrolled every scrolling part to its end (inner boxes grow, so

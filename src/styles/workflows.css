@@ -1275,7 +1275,7 @@
   text-overflow: ellipsis;
   min-width: 0;
 }
-/* A tool only a person may approve: refused in Flows, said beside its name. */
+/* A tool only a person may approve: "asks you" beside its name. */
 .wf-tool-item.wf-tool-item-asks {
   grid-template-columns: 1fr auto auto;
 }
