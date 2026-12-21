@@ -11,18 +11,23 @@ export interface RoutineCommand {
   runsProjectCode: boolean;
 }
 
+/** Word separators, as `sh` splits: spaces and tabs only. */
+const BLANK = /^[ \t]$/;
+
 /**
  * Split into words, honouring simple quotes. Returns null for anything that is
  * not a single plain command: operators, redirects, substitutions, variables,
- * escapes, globs, braces, or unbalanced quotes.
+ * escapes, globs, braces, unbalanced quotes, or whitespace `sh` does not split
+ * on.
  */
 export function splitPlainCommand(command: string): string[] | null {
   const words: string[] = [];
   let cur = "";
   let started = false;
   let quote: "'" | '"' | null = null;
-  for (const ch of command.trim()) {
+  for (const ch of command) {
     if (ch === "\n" || ch === "\r" || ch === "\0") return null;
+    if (/\s/.test(ch) && !BLANK.test(ch)) return null;
     if (quote) {
       if (ch === quote) quote = null;
       else if (quote === '"' && /[$`\\!]/.test(ch)) return null;
@@ -32,7 +37,7 @@ export function splitPlainCommand(command: string): string[] | null {
     if (ch === "'" || ch === '"') {
       quote = ch;
       started = true;
-    } else if (/\s/.test(ch)) {
+    } else if (BLANK.test(ch)) {
       if (started) words.push(cur);
       cur = "";
       started = false;
@@ -78,6 +83,13 @@ function staysInProject(word: string, workspaceRoot: string | null): boolean {
   }
   if (value.split("/").includes("..") || isSensitivePath(value, workspaceRoot))
     return false;
+  // `rev:path` (git show HEAD:.env) names a file too.
+  const colon = value.indexOf(":");
+  if (colon >= 0) {
+    const named = value.slice(colon + 1);
+    if (named.split("/").includes("..") || isSensitivePath(named, workspaceRoot))
+      return false;
+  }
   if (value.startsWith("~")) return false;
   if (!value.startsWith("/")) return true;
   const root = workspaceRoot?.replace(/\/+$/, "");
@@ -150,7 +162,8 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   "git blame": { deny: ["--contents"] },
   "git ls-files": {},
   "git rev-parse": {},
-  "git describe": {},
+  // --dirty and --broken check each submodule with the submodule's own config.
+  "git describe": { deny: ["--dirty", "--broken"] },
   "git branch": {
     only: ["-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current"],
   },
@@ -234,6 +247,17 @@ function lookup(words: string[]): { key: string; rule: Rule; rest: string[] } | 
 }
 
 /**
+ * True when `command` begins with exactly the words of `key`, unquoted and
+ * separated by spaces or tabs. The native side recognises a reading git
+ * command only in that spelling and protects only that one
+ * (`src-tauri/shell-git-fixture.json`), so no other spelling is routine.
+ */
+function headSpelledPlainly(command: string, key: string): boolean {
+  const raw = command.replace(/^[ \t]+/, "").split(/[ \t]+/);
+  return key.split(" ").every((w, i) => raw[i] === w);
+}
+
+/**
  * The table entry `command` falls under, or null when it has to be confirmed
  * each time. `workspaceRoot` lets absolute paths inside the project through.
  */
@@ -271,6 +295,7 @@ export function routineCommand(
   const hit = lookup(words);
   if (!hit) return null;
   const { key, rule, rest } = hit;
+  if (program === "git" && !headSpelledPlainly(command, key)) return null;
   if (rule.only && !rest.every((w) => rule.only!.includes(w))) return null;
   if (rest.some((w) => isDeniedOption(w, rule))) return null;
   if (!inProject(rest)) return null;

@@ -323,6 +323,16 @@ pub async fn run_shell(
     // A reading git command runs with the same protections as the git tools:
     // nothing the repository configures may start a program.
     let read_only_git = super::git::is_read_only_git(&command);
+    if read_only_git
+        && env_pairs
+            .iter()
+            .flatten()
+            .any(|(k, _)| super::git::steers_git(k))
+    {
+        return Err(err_string(ToolError::invalid(
+            "a reading git command takes no PATH, HOME, XDG_CONFIG_HOME or GIT_* variables",
+        )));
+    }
     let cmd_str = if read_only_git {
         super::git::without_external_programs(&command)
     } else {
@@ -333,7 +343,7 @@ pub async fn run_shell(
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let git_overrides = if read_only_git {
-            Some(super::git::read_only_overrides(cwd_path.as_deref()).await)
+            Some(super::git::read_only_overrides(cwd_path.as_deref()).await?)
         } else {
             None
         };

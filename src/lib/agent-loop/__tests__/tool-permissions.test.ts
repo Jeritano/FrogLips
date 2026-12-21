@@ -25,7 +25,12 @@ import {
   resolvePermissions,
 } from "../permissions";
 import { isSensitivePath, patchPaths, toolTargets } from "../tool-targets";
-import { approvedByList, routineCommand } from "../shell-approvals";
+import {
+  approvedByList,
+  routineCommand,
+  splitPlainCommand,
+} from "../shell-approvals";
+import shellGitFixture from "../../../../src-tauri/shell-git-fixture.json";
 import {
   coveredByAdvanceApproval,
   policyDecisionFor,
@@ -249,6 +254,46 @@ describe("routine commands", () => {
     "git diff --sub=diff",
     "git log -p --recurse-submodules",
   ])("%s is not routine", (cmd) => expect(routineCommand(cmd, WS)).toBeNull());
+
+  // The same cases the native side is tested against: a git command is
+  // routine only in the spelling the native side protects.
+  it.each(shellGitFixture.cases.map((c) => [c.command, c.routine, c.hardened] as const))(
+    "fixture: %j routine=%s",
+    (command, routine, hardened) => {
+      const r = routineCommand(command, WS);
+      expect(r !== null).toBe(routine);
+      if (r !== null && r.program === "git") expect(hardened).toBe(true);
+    },
+  );
+
+  it("quoted and prefixed git spellings are not routine and not remembered", () => {
+    for (const c of ["git 'log' -p", '"git" status', "git stat\"\"us", "git \"show\" HEAD"]) {
+      expect(routineCommand(c, WS)).toBeNull();
+      expect(approvedByList(c, ["git", "git log", "git status", "git show"], WS)).toBe(false);
+    }
+    // Quotes after the plain head are still fine.
+    expect(routineCommand("git log --grep 'fix bug'", WS)?.key).toBe("git log");
+  });
+
+  it("words split only where sh splits them", () => {
+    expect(splitPlainCommand("git\tstatus")).toEqual(["git", "status"]);
+    expect(splitPlainCommand("git\u00a0status")).toBeNull();
+    expect(splitPlainCommand("git status\u2028")).toBeNull();
+    expect(splitPlainCommand("\ngit status")).toBeNull();
+  });
+
+  it("describe asks first when it would look inside submodules", () => {
+    expect(routineCommand("git describe --tags", WS)?.key).toBe("git describe");
+    for (const c of ["git describe --dirty", "git describe --broken=x", "git describe --dir"]) {
+      expect(routineCommand(c, WS)).toBeNull();
+    }
+  });
+
+  it("a rev:path argument that names a credential file is not routine", () => {
+    expect(routineCommand("git show HEAD:.env", WS)).toBeNull();
+    expect(routineCommand("git show HEAD:sub/.npmrc", WS)).toBeNull();
+    expect(routineCommand("git show HEAD:src/main.ts", WS)?.key).toBe("git show");
+  });
 
   it("a remembered program covers its routine forms only", () => {
     expect(approvedByList("git status", ["git"], WS)).toBe(true);
