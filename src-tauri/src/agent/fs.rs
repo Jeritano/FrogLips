@@ -266,6 +266,13 @@ pub(super) fn leads_out_through_link(p: &Path) -> bool {
     })
 }
 
+/// The checks a file put back by an undo gets before it is written or
+/// removed: the gates of any change the file tools make at `path`.
+pub(crate) fn check_restore(path: &Path, removes: bool) -> Result<(), String> {
+    check_write_gates(path).map_err(|e| e.to_string())?;
+    check_project_policy(&path.to_string_lossy(), path, removes).map_err(|e| e.to_string())
+}
+
 /// Entry names that make a folder a git directory to git, folded: `HEAD`
 /// with `objects/` and `refs/`, or with a `commondir` file naming where
 /// those are.
@@ -2617,6 +2624,23 @@ mod tests {
         run(write_file(p("src/objects/a.rs"), "x\n".into())).unwrap();
         run(write_file(p("docs/HEAD"), "x\n".into())).unwrap();
         run(write_file(p("docs/HEAD"), "y\n".into())).unwrap();
+        // An undo puts a file back only where the tools could write it now.
+        use super::super::snapshot::{clear, undo_last};
+        clear();
+        dirs(&["g"]);
+        run(write_file(p("g/HEAD"), "ref: x\n".into())).unwrap();
+        run(super::super::extras::delete_path(p("g/HEAD"), false)).unwrap();
+        dirs(&["g/objects", "g/refs"]);
+        let err = undo_last().err().unwrap();
+        assert!(refused(err.clone()), "{err}");
+        assert!(!root.join("g/HEAD").exists());
+        run(write_file(p("docs/HEAD"), "z\n".into())).unwrap();
+        undo_last().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/HEAD")).unwrap(),
+            "y\n"
+        );
+        clear();
         set_root_for_tests(None).unwrap();
     }
 

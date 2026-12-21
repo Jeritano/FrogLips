@@ -206,6 +206,9 @@ pub fn undo_last() -> Result<UndoResult, String> {
         }
     }
 
+    let removes = matches!(entry.prior, PriorState::Absent);
+    super::fs::check_restore(&path, removes).map_err(|e| format!("undo refused: {e}"))?;
+
     match entry.prior {
         PriorState::Bytes(bytes) => {
             // `safe_io` refuses a symlink swapped in since the snapshot, so the
@@ -256,19 +259,27 @@ mod tests {
 
     static TEST_LOCK: PLMutex<()> = PLMutex::new(());
 
+    /// An undo writes only where the file tools may write: the workspace.
+    fn workspace_at(root: &Path) {
+        crate::agent::workspace::set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
+    }
+
     #[test]
     fn undo_restores_prior_bytes() {
         let _g = TEST_LOCK.lock();
         let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
-        let p = std::fs::canonicalize(dir.path()).unwrap().join("a.txt");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        workspace_at(&root);
+        let p = root.join("a.txt");
         std::fs::write(&p, b"hello").unwrap();
         capture(&p, "test");
         std::fs::write(&p, b"world").unwrap();
         let r = undo_last().unwrap();
         assert_eq!(r.restored_bytes, b"hello".len());
         assert_eq!(std::fs::read(&p).unwrap(), b"hello");
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
     }
 
     #[test]
@@ -277,12 +288,15 @@ mod tests {
         let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
         clear();
         let dir = tempfile::tempdir().unwrap();
-        let p = std::fs::canonicalize(dir.path()).unwrap().join("new.txt");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        workspace_at(&root);
+        let p = root.join("new.txt");
         capture(&p, "test"); // file doesn't exist → records Absent
         std::fs::write(&p, b"created").unwrap();
         let r = undo_last().unwrap();
         assert!(r.was_absent);
         assert!(!p.exists());
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
     }
 
     #[test]
