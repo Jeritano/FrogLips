@@ -242,8 +242,26 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'web_fetch' routes to api.agentWebFetch", async () => {
     await executeTool("web_fetch", { url: "https://example.com" });
-    // Outside a run nothing has been read, so redirects are followed.
-    expect(api.agentWebFetch).toHaveBeenCalledWith("https://example.com", false);
+    // Outside a run nothing has been read, so redirects are followed. The
+    // address goes in the one spelling the egress check judged.
+    expect(api.agentWebFetch).toHaveBeenCalledWith("https://example.com/", false);
+  });
+
+  it("web addresses are sent in the spelling that was checked", async () => {
+    const raw = "https://Example.com:443/S:/K|/../../post-1";
+    await executeTool("web_fetch", { url: raw });
+    expect(api.agentWebFetch).toHaveBeenLastCalledWith("https://example.com/post-1", false);
+    await executeTool("http_request", { method: "GET", url: raw });
+    expect(vi.mocked(api.agentHttpRequest).mock.lastCall?.[0].url).toBe(
+      "https://example.com/post-1",
+    );
+    await executeTool("browser_navigate", { url: raw });
+    expect(api.agentBrowserNavigate).toHaveBeenLastCalledWith("https://example.com/post-1", false);
+    // Pages carried in the address, and text that is no address, stay as given.
+    for (const url of ["data:text/plain,a/../b", "not a url"]) {
+      await executeTool("browser_navigate", { url });
+      expect(api.agentBrowserNavigate).toHaveBeenLastCalledWith(url, false);
+    }
   });
 
   it("'screenshot' routes to api.agentScreenshot", async () => {
@@ -259,7 +277,7 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'browser_navigate' routes to api.agentBrowserNavigate", async () => {
     await executeTool("browser_navigate", { url: "https://x" });
-    expect(api.agentBrowserNavigate).toHaveBeenCalledWith("https://x", false);
+    expect(api.agentBrowserNavigate).toHaveBeenCalledWith("https://x/", false);
   });
 
   it("'task_create' routes to api.taskCreate", async () => {

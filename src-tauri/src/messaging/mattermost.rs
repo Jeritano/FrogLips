@@ -273,7 +273,14 @@ pub async fn run(ctx: GwCtx) {
             if !accept(&ctx, &m.user_id) {
                 continue;
             }
-            emit(&ctx, &m.channel_id, &m.user_id, &m.user_id, &m.text);
+            emit(
+                &ctx,
+                &m.channel_id,
+                &m.user_id,
+                &m.user_id,
+                &m.text,
+                m.is_direct,
+            );
         }
 
         // Socket closed — back off (exponential, review M2) and reconnect.

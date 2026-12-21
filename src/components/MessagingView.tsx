@@ -472,7 +472,9 @@ export function MessagingView() {
                         are answered. When on, the bot also answers an allowed
                         sender in a group, but only when they @mention it, and{" "}
                         <strong>everyone in that room can read the reply</strong>,
-                        which may quote your local files.
+                        which may quote your local files. Turning it off stops
+                        group work already waiting or running, and its replies
+                        are not sent.
                       </div>
                     </div>
                     <input

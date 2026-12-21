@@ -336,7 +336,7 @@ async fn run_once(ctx: &GwCtx, bot_id: &str) -> Result<(), String> {
                     if !accept(ctx, &m.sender) {
                         continue;
                     }
-                    emit(ctx, &m.channel_id, &m.sender, &m.name, &m.text);
+                    emit(ctx, &m.channel_id, &m.sender, &m.name, &m.text, m.is_direct);
                 }
             }
             _ => {}

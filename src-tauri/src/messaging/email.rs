@@ -1069,7 +1069,7 @@ async fn poll_once(
         };
         let text = format!("Subject: {subject}\n\n{text}");
         // target == original-case reply address so send() routes the answer back.
-        emit(ctx, &msg.from, &msg.from, &msg.from_name, &text);
+        emit(ctx, &msg.from, &msg.from, &msg.from_name, &text, true);
         out.accepted += 1;
     }
 

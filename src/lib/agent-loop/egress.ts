@@ -478,6 +478,9 @@ export class EgressGuard {
     } catch {
       return false;
     }
+    // Only an address already in its one spelling (canonicalWebUrl) is judged
+    // here; any other spelling could be read differently where it is sent.
+    if (target.url !== u.href) return false;
     if (this.state.namedUrls.has(u.href)) return true;
     // The bare front page, over https on the usual port or at an origin the
     // user typed: scheme and port choices carry nothing either. Spelling

@@ -22,6 +22,7 @@ import { toolTargets } from "./tool-targets";
 import { restoreCopiedText } from "./wire-messages";
 import { maskAllHeld } from "./held-answers";
 import { argText, coerceFields, requestMethod } from "./tool-args";
+import { canonicalWebUrl, URL_ARGUMENT_TOOLS } from "./url-safety";
 
 // Re-exported for importers that resolve them from `./dispatch`.
 export { classifyToolRisk } from "./risk";
@@ -274,6 +275,11 @@ export function normalizeToolArgs(
     const typed = coerceFields(props, out);
     if (!typed.ok) return { ok: false, err: `${name}: ${typed.err}` };
     out = typed.value;
+  }
+  // A web address is judged and sent in one spelling.
+  if (URL_ARGUMENT_TOOLS.has(name) && typeof out.url === "string") {
+    const url = canonicalWebUrl(out.url);
+    if (url !== out.url) out = { ...out, url };
   }
   return { ok: true, args: restoreCopiedText(name, out) };
 }

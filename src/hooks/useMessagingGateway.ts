@@ -11,8 +11,9 @@
  * Remote input is untrusted: runs are double-locked (allowlist enforced Rust-side
  * + safe-tools allowlist + deny-all confirm) and bounded (short iteration cap,
  * per-run deadline, capped queue, rolling per-conversation history). Messages
- * are processed serially. Turning a channel off or removing a sender drops its
- * queued messages, stops its running run, and forgets its history.
+ * are processed serially. Turning a channel or its group answers off, or
+ * removing a sender, drops the queued messages that no longer qualify, stops
+ * such a running run, and forgets its history.
  */
 
 import { useEffect, useRef } from "react";
@@ -25,7 +26,7 @@ import {
   QUEUE_CAP,
   RUN_DEADLINE_MS,
   pruneQueue,
-  senderStillAllowed,
+  stillAllowed,
   type Inbound,
 } from "../lib/messaging-gateway-core";
 import { fenceUntrustedData } from "../lib/agent-loop/untrusted-fence";
@@ -97,11 +98,11 @@ export function useMessagingGateway(status: ServerStatus | null) {
   useEffect(() => {
     queueRef.current = pruneQueue(queueRef.current, messaging);
     const cur = currentRef.current;
-    if (cur && !senderStillAllowed(messaging, cur.m.channel, cur.m.sender)) {
+    if (cur && !stillAllowed(messaging, cur.m)) {
       cur.ctrl.abort(REVOKED);
     }
     for (const [key, h] of histRef.current) {
-      if (!senderStillAllowed(messaging, h.owner.channel, h.owner.sender)) {
+      if (!stillAllowed(messaging, h.owner)) {
         histRef.current.delete(key);
       }
     }
@@ -141,8 +142,9 @@ export function useMessagingGateway(status: ServerStatus | null) {
     let disposed = false;
 
     const reply = async (m: Inbound, text: string) => {
-      // Re-checked here and again in Rust: a sender removed mid-run gets nothing.
-      if (!senderStillAllowed(messagingRef.current, m.channel, m.sender)) return;
+      // Re-checked here and again in Rust: a sender removed mid-run, or a group
+      // room after group answers were turned off, gets nothing.
+      if (!stillAllowed(messagingRef.current, m)) return;
       await api.messagingSend(m.channel, m.target, m.sender, text);
     };
 
@@ -159,7 +161,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
     };
 
     const handleInbound = async (m: Inbound) => {
-      if (!senderStillAllowed(messagingRef.current, m.channel, m.sender)) return;
+      if (!stillAllowed(messagingRef.current, m)) return;
       const st = statusRef.current;
       const key = `${m.channel}:${m.target}`;
       if (!st?.running || !st.model) {
@@ -190,7 +192,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
         return;
       }
       // The channel or sender may have been removed while the folder was read.
-      if (!senderStillAllowed(messagingRef.current, m.channel, m.sender)) return;
+      if (!stillAllowed(messagingRef.current, m)) return;
       const history = histRef.current.get(key)?.msgs ?? [];
       const convId = convIdFor(key);
       const userMsg: Message = {

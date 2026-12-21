@@ -8,7 +8,7 @@
 //!
 //! SAFETY (remote input -> local agent): every connector funnels inbound through
 //! `accept()` here, which enforces the per-channel allowed-sender allowlist + a
-//! per-sender rate limit before anything is emitted, and `room_allowed()`,
+//! per-sender rate limit before anything is emitted, and `room_passes()`,
 //! which admits direct messages only unless the channel opted in to groups
 //! (and then only when the bot is mentioned). The gateway refuses to start a
 //! channel with an empty allowlist (fail closed). Replies are sent only to a
@@ -79,7 +79,7 @@ struct Registry {
     /// channel -> secret strings to scrub from status text.
     secrets: HashMap<String, Vec<String>>,
     /// (channel, target, sender) conversations opened by an accepted message.
-    seen: HashMap<String, i64>,
+    seen: HashMap<String, Opened>,
     /// channel -> the proxy its connections were opened under (`None` = direct).
     proxy_at: HashMap<String, Option<String>>,
     /// The app the channels were started for, to start them again after a
@@ -88,6 +88,15 @@ struct Registry {
 }
 
 static REG: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
+
+/// A conversation an accepted message opened.
+#[derive(Clone, Copy, Debug)]
+struct Opened {
+    /// When the last accepted message in it arrived (unix seconds).
+    at: i64,
+    /// A group room, where everyone in the room reads the reply.
+    group: bool,
+}
 
 /// Install the process-wide rustls provider once, before any networking, so
 /// libraries that use the process default get the same provider as the
@@ -141,30 +150,49 @@ impl Backoff {
     }
 }
 
-/// Validate + normalize a user-configured server base URL (Matrix homeserver,
-/// Mattermost server). Rejects plaintext `http://` to a non-localhost host —
-/// that would send the bearer token in clear and invites trivial SSRF to
-/// internal services (review M7). A bare host with no scheme is assumed https.
-/// Returns the trimmed base with any trailing '/' removed.
+/// Validate and normalize a user-configured server base URL (Matrix
+/// homeserver, Mattermost server), read with the URL parser the requests use.
+/// A bare host counts as https. Only https, or plain http to this Mac, is
+/// accepted, so the bearer token never travels unencrypted to another
+/// machine (review M7); a user name, password, query or fragment is refused.
+/// Returns the parsed address with no trailing '/'.
 pub fn normalize_base_url(raw: &str) -> Result<String, String> {
-    let t = raw.trim().trim_end_matches('/');
+    let t = raw.trim();
     if t.is_empty() {
         return Err("empty server url".into());
     }
     let lower = t.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        let is_local = host == "localhost"
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host.ends_with(".localhost");
-        if !is_local {
-            return Err(format!(
-                "refusing plaintext http:// to '{host}' — use https:// (http is only allowed to localhost)"
-            ));
-        }
+    // A value that names no scheme of its own is a host name.
+    let names_scheme =
+        lower.contains("://") || lower.starts_with("http:") || lower.starts_with("https:");
+    let text = if names_scheme {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
+    let url = url::Url::parse(&text).map_err(|e| format!("invalid server url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "the server url must start with https:// (got {}://)",
+            url.scheme()
+        ));
     }
-    Ok(t.to_string())
+    let host = url.host_str().unwrap_or_default().to_string();
+    if host.is_empty() {
+        return Err("the server url has no host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("the server url must not contain a user name or password".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("the server url must not contain '?' or '#'".into());
+    }
+    if !crate::net::key_may_travel(&url) {
+        return Err(format!(
+            "refusing plaintext http:// to '{host}' — use https:// (http is only allowed to this Mac)"
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 /// Fingerprint a channel's effective config (token + allowlist + non-secret
@@ -308,6 +336,8 @@ struct Inbound {
     sender: String,
     sender_name: String,
     text: String,
+    /// False for a group room: its work stops when group answers are turned off.
+    is_direct: bool,
 }
 
 /// Allowlist + rate-limit gate. Connectors MUST call this before emitting; it
@@ -349,11 +379,15 @@ pub fn groups_allowed(fields: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Room gate. Direct messages pass; a group message passes only when the
+/// Room rule. Direct messages pass; a group message passes only when the
 /// channel opted in to groups AND the message explicitly mentions the bot.
-/// Counts a block otherwise.
+pub fn room_passes(fields: &Value, is_direct: bool, mentions_bot: bool) -> bool {
+    is_direct || (groups_allowed(fields) && mentions_bot)
+}
+
+/// Room gate: [`room_passes`], counting a block when it fails.
 pub fn room_allowed(ctx: &GwCtx, is_direct: bool, mentions_bot: bool) -> bool {
-    if is_direct || (groups_allowed(&ctx.fields) && mentions_bot) {
+    if room_passes(&ctx.fields, is_direct, mentions_bot) {
         return true;
     }
     bump_blocked(&ctx.channel);
@@ -392,22 +426,53 @@ fn seen_key(channel: &str, target: &str, sender: &str) -> String {
     format!("{channel}\u{1f}{target}\u{1f}{sender}")
 }
 
+/// Record that an accepted message opened (or continued) a conversation. A
+/// conversation seen in a group room stays a group one.
+fn note_opened(r: &mut Registry, key: String, now: i64, is_direct: bool) {
+    if r.seen.len() > 1024 {
+        r.seen.retain(|_, o| now - o.at < SEEN_TTL_SECS);
+        if r.seen.len() > 4096 {
+            r.seen.clear();
+        }
+    }
+    let was_group = r
+        .seen
+        .get(&key)
+        .is_some_and(|o| o.group && now - o.at < SEEN_TTL_SECS);
+    let group = !is_direct || was_group;
+    r.seen.insert(key, Opened { at: now, group });
+}
+
+/// Forget the group-room conversations of `channel`, so replies still on their
+/// way to a group room are refused.
+fn forget_group_rooms(r: &mut Registry, channel: &str) {
+    let prefix = format!("{channel}\u{1f}");
+    r.seen.retain(|k, o| !(o.group && k.starts_with(&prefix)));
+}
+
 /// Emit an accepted inbound message + bump the accepted counter. Records the
-/// conversation so a reply to it is allowed while the sender stays allowed.
-pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &str) {
+/// conversation so a reply to it is allowed while the sender stays allowed,
+/// and, for a group room (`is_direct` false), while group answers stay on.
+pub fn emit(
+    ctx: &GwCtx,
+    target: &str,
+    sender: &str,
+    sender_name: &str,
+    text: &str,
+    is_direct: bool,
+) {
     let now = now_unix();
     {
         let mut r = REG.lock();
         if let Some(s) = r.status.get_mut(&ctx.channel) {
             s.messages_accepted += 1;
         }
-        if r.seen.len() > 1024 {
-            r.seen.retain(|_, ts| now - *ts < SEEN_TTL_SECS);
-            if r.seen.len() > 4096 {
-                r.seen.clear();
-            }
-        }
-        r.seen.insert(seen_key(&ctx.channel, target, sender), now);
+        note_opened(
+            &mut r,
+            seen_key(&ctx.channel, target, sender),
+            now,
+            is_direct,
+        );
     }
     let text: String = text.chars().take(MAX_INBOUND_CHARS).collect();
     let _ = ctx.app.emit(
@@ -418,6 +483,7 @@ pub fn emit(ctx: &GwCtx, target: &str, sender: &str, sender_name: &str, text: &s
             sender: sender.to_string(),
             sender_name: sender_name.chars().take(200).collect(),
             text,
+            is_direct,
         },
     );
 }
@@ -572,6 +638,9 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     // parking_lot lock across it is safe — no await under the lock.
     let mut r = REG.lock();
     r.app = Some(app.clone());
+    if !groups_allowed(&fields) {
+        forget_group_rooms(&mut r, channel);
+    }
     install(&mut r, channel, fp_for, secrets, allowed_count, || {
         tokio::spawn(supervise(GwCtx {
             app: app.clone(),
@@ -787,7 +856,8 @@ pub async fn validate(channel: &str) -> Result<String, String> {
 }
 
 /// Why a reply may not be delivered, if it may not. A reply goes only to a
-/// conversation an allowed sender opened on a channel that is still enabled.
+/// conversation an allowed sender opened on a channel that is still enabled,
+/// and to a group room only while the channel still answers in groups.
 fn reply_refusal(
     channel: &str,
     target: &str,
@@ -806,9 +876,15 @@ fn reply_refusal(
         .lock()
         .seen
         .get(&seen_key(channel, target, sender))
-        .is_some_and(|ts| now - *ts < SEEN_TTL_SECS);
-    if !opened {
+        .copied()
+        .filter(|o| now - o.at < SEEN_TTL_SECS);
+    let Some(opened) = opened else {
         return Some("no recent message from this sender here; the reply was not sent".into());
+    };
+    if opened.group && !groups_allowed(fields) {
+        return Some(format!(
+            "{channel} no longer answers in group chats; the reply was not sent"
+        ));
     }
     None
 }
@@ -845,7 +921,15 @@ mod tests {
         );
         assert_eq!(
             normalize_base_url("chat.example.com").unwrap(),
-            "chat.example.com"
+            "https://chat.example.com"
+        );
+        assert_eq!(
+            normalize_base_url("chat.example.com:8065").unwrap(),
+            "https://chat.example.com:8065"
+        );
+        assert_eq!(
+            normalize_base_url("HTTPS://Chat.Example.com/team/").unwrap(),
+            "https://chat.example.com/team"
         );
         // http to a non-localhost host is refused (token would go in clear).
         assert!(normalize_base_url("http://matrix.example.com").is_err());
@@ -853,7 +937,41 @@ mod tests {
         // http to localhost is allowed (dev / self-hosted on the same box).
         assert!(normalize_base_url("http://localhost:8065").is_ok());
         assert!(normalize_base_url("http://127.0.0.1:8008").is_ok());
+        assert!(normalize_base_url("http://[::1]:8008").is_ok());
         assert!(normalize_base_url("   ").is_err());
+    }
+
+    #[test]
+    fn plaintext_spellings_that_reach_another_host_are_refused() {
+        // Each reaches chat.example.org over plain http.
+        for raw in [
+            "http://localhost:1@chat.example.org",
+            "http://localhost:@chat.example.org",
+            "http://127.0.0.1:x@chat.example.org",
+            "http:chat.example.org",
+            "http:/chat.example.org",
+            "http:\\\\chat.example.org",
+            "HTTP:chat.example.org",
+            "ht\ttp://chat.example.org",
+            "http://localhost.chat.example.org",
+        ] {
+            let got = normalize_base_url(raw);
+            assert!(got.is_err(), "{raw:?} -> {got:?}");
+        }
+        // A sign-in part, query or fragment is refused even over https.
+        for raw in [
+            "https://user@chat.example.org",
+            "https://chat.example.org/?x=1",
+            "https://chat.example.org/#x",
+            "ws://localhost:8065",
+        ] {
+            assert!(normalize_base_url(raw).is_err(), "{raw}");
+        }
+        // The address returned is what the parser reads, so its host is checked.
+        assert_eq!(
+            normalize_base_url("http:localhost:8065").unwrap(),
+            "http://localhost:8065"
+        );
     }
 
     #[test]
@@ -938,6 +1056,11 @@ mod tests {
         assert!(!groups_allowed(&fields_off));
         assert!(groups_allowed(&fields_on));
         assert!(!groups_allowed(&Value::Null));
+        // Direct always passes; a group room needs the opt-in and a mention.
+        assert!(room_passes(&fields_off, true, false));
+        assert!(!room_passes(&fields_off, false, true));
+        assert!(!room_passes(&fields_on, false, false));
+        assert!(room_passes(&fields_on, false, true));
     }
 
     #[test]
@@ -947,9 +1070,12 @@ mod tests {
         let off = serde_json::json!({ "enabled": false });
         // Never opened: refused.
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
-        REG.lock()
-            .seen
-            .insert(seen_key("discord", "room-a", "u1"), now_unix());
+        note_opened(
+            &mut REG.lock(),
+            seen_key("discord", "room-a", "u1"),
+            now_unix(),
+            true,
+        );
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_none());
         // Channel turned off, or sender removed: refused.
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &off).is_some());
@@ -958,6 +1084,32 @@ mod tests {
         // Stopping the channel forgets the conversation.
         stop("discord");
         assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
+    }
+
+    #[test]
+    fn group_rooms_get_no_reply_once_group_answers_are_off() {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let groups = serde_json::json!({ "enabled": true, "allow_groups": true });
+        let direct_only = serde_json::json!({ "enabled": true });
+        let ch = "test-groups-off";
+        {
+            let mut r = REG.lock();
+            let now = now_unix();
+            note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
+            note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
+            // A direct message later in the same room does not make it private.
+            note_opened(&mut r, seen_key(ch, "room", "u1"), now, true);
+        }
+        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_none());
+        let why = reply_refusal(ch, "room", "u1", &allowed, &direct_only).unwrap();
+        assert!(why.contains("group"), "{why}");
+        assert!(reply_refusal(ch, "dm", "u1", &allowed, &direct_only).is_none());
+        // Starting with groups off forgets the group rooms, so turning groups
+        // back on does not revive replies already refused.
+        forget_group_rooms(&mut REG.lock(), ch);
+        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_some());
+        assert!(reply_refusal(ch, "dm", "u1", &allowed, &groups).is_none());
+        stop(ch);
     }
 
     #[test]
@@ -1040,7 +1192,7 @@ mod tests {
         crate::net::set_proxy(None);
         let (spawn_direct, direct_gone) = parked();
         assert!(install(&mut r, "discord", fp, vec![], 1, spawn_direct));
-        r.seen.insert(seen_key("discord", "room", "u1"), now_unix());
+        note_opened(&mut r, seen_key("discord", "room", "u1"), now_unix(), true);
 
         // Turning the proxy on: the open connection must not stay direct.
         crate::net::set_proxy(Some(TOR.into()));
@@ -1122,7 +1274,7 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                r.seen.insert(seen_key(c, "room", "u1"), now_unix());
+                note_opened(&mut r, seen_key(c, "room", "u1"), now_unix(), true);
             }
         }
         let started = std::sync::Arc::new(Mutex::new(Vec::new()));

@@ -406,7 +406,9 @@ export function PrivacyPanel({
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
             proxy look up site names, so this Mac never does. With plain{" "}
             <code>socks5://</code> names are looked up here. Loopback is never
-            proxied, so local Ollama/MLX keep working.
+            proxied, so local Ollama/MLX keep working. Froglips' own requests
+            use only the proxy set here: one set in macOS network settings or
+            in the environment is ignored, and blank means direct.
           </p>
           <div className="privacy-proxy-row">
             <input
@@ -441,6 +443,22 @@ export function PrivacyPanel({
             <p className="privacy-muted" role="alert" data-testid="proxy-held">
               ● Paused: {proxyStatus.held}. Enter your proxy, or leave the field
               blank to connect directly, then press Save.
+            </p>
+          )}
+          {proxyStatus && !proxyStatus.enabled && proxyStatus.system_proxy && (
+            <p className="privacy-muted" data-testid="proxy-system">
+              macOS network settings use {proxyStatus.system_proxy.label}.
+              Froglips' own requests do not: with this field blank they go out
+              directly, and fail on a network that only lets traffic out
+              through that proxy.{" "}
+              {proxyStatus.system_proxy.url ? (
+                <>
+                  To use it, enter <code>{proxyStatus.system_proxy.url}</code>{" "}
+                  and press Save.
+                </>
+              ) : (
+                <>To use a proxy, enter its address and press Save.</>
+              )}
             </p>
           )}
           {proxyStatus?.enabled && (
@@ -479,7 +497,12 @@ export function PrivacyPanel({
             Programs Froglips starts (the Ollama service, the Hugging Face
             downloader, llmpm installs and local MCP servers) get the proxy when
             they start and use it only if they support it; a local MCP server
-            starts with the proxy on only after you confirm it. Whether or not a proxy is set, the MLX
+            starts with the proxy on only after you confirm it. While the field
+            is blank, these programs, shell commands and code the agent runs,
+            and the Native engine's own downloader follow their own proxy
+            settings: one in the environment and, for Python programs such as
+            the Hugging Face downloader, the one in macOS network settings.
+            Whether or not a proxy is set, the MLX
             server looks nothing up online and loads only models already
             downloaded, and llmpm serve runs offline too. A
             program that was already running keeps the setting it started with

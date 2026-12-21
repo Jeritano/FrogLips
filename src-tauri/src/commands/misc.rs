@@ -968,6 +968,17 @@ fn validate_settings_patch(
                         }
                     }
                 }
+                // Server addresses the bot token is sent to, by the connectors' own rule.
+                let server_key = match channel.as_str() {
+                    "matrix" => Some("homeserver"),
+                    "mattermost" => Some("server_url"),
+                    _ => None,
+                };
+                if let Some(key) = server_key {
+                    let raw = c.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+                    crate::messaging::normalize_base_url(raw)
+                        .map_err(|e| format!("messaging.{channel}.{key}: {e}"))?;
+                }
             }
         }
     }
@@ -1344,6 +1355,34 @@ mod settings_validation_tests {
     }
 
     #[test]
+    fn a_chat_server_address_that_would_send_the_token_in_clear_is_not_saved() {
+        let patch = |channel: &str, key: &str, url: &str| {
+            obj(&format!(
+                r#"{{"messaging":{{"{channel}":{{"enabled":true,"allowed_user_ids":["u1"],"{key}":"{url}"}}}}}}"#
+            ))
+        };
+        for (channel, key) in [("matrix", "homeserver"), ("mattermost", "server_url")] {
+            for url in [
+                "http://localhost:1@chat.example.org",
+                "http:chat.example.org",
+            ] {
+                let err = validate_settings_patch(&patch(channel, key, url)).unwrap_err();
+                assert!(err.contains(key), "{err}");
+            }
+            for url in [
+                "https://chat.example.org",
+                "chat.example.org",
+                "http://127.0.0.1:8008",
+            ] {
+                assert!(
+                    validate_settings_patch(&patch(channel, key, url)).is_ok(),
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn round_trip_still_rejects_unknown_alongside_known() {
         // A patch mixing a valid key with a bogus one is rejected on the bogus
         // one (it lands in the serde flatten `extra` catch-all).
@@ -1660,14 +1699,14 @@ mod redaction_tests {
 /* ── Native dictation (2026-06-11) ──────────────────────────────────────
  * webkitSpeechRecognition is default-denied inside WKWebView (wry has no
  * speech permission delegate), so dictation runs app-side — see
- * dictation.rs. Spawned on a blocking thread: the first call can block up
- * to two TCC prompts long. */
+ * dictation.rs. The session starts on a blocking thread: the first call can
+ * block up to two TCC prompts long. */
 
 #[tauri::command]
 pub async fn dictation_start(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        super::blocking(move || crate::dictation::start(app).map_err(|e| anyhow::anyhow!(e))).await
+        crate::dictation::start_checked(app).await
     }
     #[cfg(not(target_os = "macos"))]
     {

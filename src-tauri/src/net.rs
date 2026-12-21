@@ -40,6 +40,13 @@
 //! Clients read the proxy when they are built. Cached ones are tied to the
 //! proxy they were built with ([`SharedClient`], [`pinned_client`]), so a
 //! changed setting applies to the next request.
+//!
+//! Clients built here use only the proxy set in the Privacy panel. A proxy in
+//! macOS network settings or in the environment is not used, so a direct
+//! client connects where its checks said and requests to this Mac never leave
+//! it. While none is set here, programs the app starts and the Native engine's
+//! own downloader follow their own proxy settings; [`system_proxy`] names the
+//! macOS one for the Privacy panel.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -53,6 +60,7 @@ mod confine;
 mod hold;
 mod read;
 mod relay;
+mod system_proxy;
 #[cfg(test)]
 pub mod test_support;
 
@@ -62,6 +70,7 @@ pub use hold::*;
 pub use read::*;
 #[cfg_attr(not(feature = "browser-automation"), allow(unused_imports))]
 pub use relay::*;
+pub use system_proxy::*;
 
 /// Outbound paths that do not use the proxy yet, in the words the Privacy
 /// panel shows. An entry goes when its feature moves onto this module.
@@ -70,6 +79,9 @@ pub const NOT_PROXIED: &[&str] = &[
      app (Ollama Cloud chats through it ask first, or are refused when nobody can answer)",
     "apps an AppleScript from the agent tells to open a page or connect, such as a browser \
      (every AppleScript call asks first)",
+    "voice dictation on a Mac that cannot recognise speech by itself, which sends the audio \
+     to Apple's speech service (it asks first while a proxy is set, does not start while \
+     outbound is held, and stops when a proxy change or a hold no longer allows it)",
 ];
 
 /// Shown with [`NOT_PROXIED`] while the proxy runs on another machine. Shell
@@ -132,6 +144,38 @@ fn with_proxy_state<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
     PROXY.with(|p| f(&mut p.borrow_mut()))
 }
 
+/// Called after the proxy or the hold changed, in the thread that changed it.
+static ROUTE_WATCHERS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Have `watch` called after every change to the proxy in effect or to the
+/// outbound hold, for work that was admitted under the earlier setting.
+pub fn on_route_change(watch: fn()) {
+    ROUTE_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(watch);
+}
+
+/// Change the proxy state; the watchers run after the change is in effect,
+/// when the proxy or the hold differs from before.
+fn update_route<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
+    let (out, changed) = with_proxy_state(|p| {
+        let before = (p.url.clone(), p.held.clone());
+        let out = f(p);
+        (out, before != (p.url.clone(), p.held.clone()))
+    });
+    if changed {
+        let watchers = ROUTE_WATCHERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for watch in watchers {
+            watch();
+        }
+    }
+    out
+}
+
 /// Loopback hosts that must never be proxied — the local inference backends.
 const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1,0.0.0.0";
 
@@ -169,7 +213,7 @@ fn non_empty(url: Option<String>) -> Option<String> {
 /// the user saves a proxy choice. Empty/whitespace clears it.
 pub fn set_proxy(url: Option<String>) {
     let url = non_empty(url);
-    with_proxy_state(|p| p.url = url);
+    update_route(|p| p.url = url);
 }
 
 /// Record which proxy URL the user confirmed cannot reach their local network.
@@ -187,7 +231,7 @@ pub fn proxy_for_save(
     url: Option<String>,
     confirmed: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    with_proxy_state(|p| {
+    update_route(|p| {
         p.url = non_empty(url).or_else(|| p.url.clone());
         p.confirmed = non_empty(confirmed).or_else(|| p.confirmed.clone());
         (p.url.clone(), p.confirmed.clone())
@@ -255,11 +299,15 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     client_builder_via(proxy_url().as_deref())
 }
 
+/// Every client this module builds starts here. Without the app's proxy it is
+/// really direct: the system proxy and proxy variables in the environment are
+/// ignored, so pinned addresses are where it connects and local traffic stays
+/// on this Mac.
 fn client_builder_via(proxy: Option<&str>) -> reqwest::ClientBuilder {
     let b = reqwest::Client::builder().user_agent(GENERIC_UA);
     match proxy {
         Some(url) => b.proxy(proxy_for(url)),
-        None => b,
+        None => b.no_proxy(),
     }
 }
 
@@ -584,6 +632,41 @@ mod tests {
         assert!(proxy_env().is_empty());
     }
 
+    thread_local! {
+        static ROUTE_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_route_change() {
+        ROUTE_CHANGES.with(|c| c.set(c.get() + 1));
+    }
+
+    #[test]
+    fn watchers_hear_every_change_to_the_proxy_or_the_hold() {
+        static WATCH: std::sync::Once = std::sync::Once::new();
+        WATCH.call_once(|| on_route_change(count_route_change));
+        let seen = || ROUTE_CHANGES.with(|c| c.get());
+        set_proxy(None);
+        resume_outbound();
+        let start = seen();
+        let tor = || Some("socks5h://127.0.0.1:9050".to_string());
+        set_proxy(tor());
+        assert_eq!(seen(), start + 1);
+        // The same setting again, or only a confirmation, changes no route.
+        set_proxy(tor());
+        assert_eq!(proxy_for_save(None, None).0, tor());
+        set_confirmed_proxy(tor());
+        assert_eq!(seen(), start + 1);
+        hold_outbound("settings could not be read");
+        assert_eq!(seen(), start + 2);
+        resume_outbound();
+        assert_eq!(seen(), start + 3);
+        proxy_for_save(Some("socks5h://127.0.0.1:9150".into()), None);
+        assert_eq!(seen(), start + 4);
+        set_proxy(None);
+        set_confirmed_proxy(None);
+        assert_eq!(seen(), start + 5);
+    }
+
     #[test]
     fn a_save_turns_the_proxy_off_only_after_the_user_cleared_it() {
         let tor = || Some("socks5h://127.0.0.1:9050".to_string());
@@ -695,6 +778,71 @@ mod tests {
         let proxy = FakeServer::as_proxy(|_| response("200 OK", b"")).await;
         assert!(get().await.is_ok());
         assert!(proxy.requests()[0].starts_with("GET http://example.invalid/x "));
+    }
+
+    const DIRECT_CHILD: &str = "net::tests::direct_clients_in_a_proxied_environment";
+
+    /// Runs only as the child of the test below, whose environment names a
+    /// proxy: every client built without the app's proxy must connect to the
+    /// site itself, never to that proxy.
+    #[tokio::test]
+    async fn direct_clients_in_a_proxied_environment() {
+        use test_support::{response, FakeServer};
+        if std::env::var("FROGLIPS_DIRECT_CHILD").is_err() {
+            return;
+        }
+        let site = FakeServer::start(|_| response("200 OK", b"site")).await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], site.port));
+        let url = format!("http://site.invalid:{}/", site.port);
+        let route = Route {
+            proxy: None,
+            addrs: vec![addr],
+        };
+        static SHARED: SharedClient = SharedClient::new(|b| b.timeout(Duration::from_secs(5)));
+        let shared = SHARED
+            .get()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{}/", site.port));
+        let clients = [
+            client_builder()
+                .resolve("site.invalid", addr)
+                .build()
+                .unwrap(),
+            pinned_client("site.invalid", &route, Duration::from_secs(5)).unwrap(),
+        ];
+        for client in clients {
+            let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert_eq!(body, "site");
+        }
+        let body = shared.send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "site");
+        assert_eq!(site.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn proxies_from_outside_the_app_are_not_used() {
+        use test_support::{response, FakeServer};
+        let proxy = FakeServer::start(|_| response("200 OK", b"proxy")).await;
+        let via = format!("http://127.0.0.1:{}", proxy.port);
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", DIRECT_CHILD, "--nocapture", "--test-threads=1"])
+            .env("FROGLIPS_DIRECT_CHILD", "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, &via);
+        }
+        let out = cmd.output().await.unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("1 passed"), "{log}");
+        assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
     }
 
     #[tokio::test]

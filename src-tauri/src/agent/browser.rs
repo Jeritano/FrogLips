@@ -359,6 +359,7 @@ mod backend {
         url_str: String,
         stay_on_host: bool,
     ) -> Result<BrowserNavigateResult, String> {
+        crate::agent::web::agent_url(&url_str)?;
         let url = validate_navigate_url(&url_str).await?;
         let mut guard = ensure_session().await?;
         let session = guard.as_mut().expect("session present after ensure");

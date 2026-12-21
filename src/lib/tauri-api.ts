@@ -34,6 +34,9 @@ export interface ProxyStatus {
   held: string | null;
   /** Outbound paths that do not use the proxy yet. */
   not_covered: string[];
+  /** While no proxy is set here: the one macOS network settings use, which
+   *  Froglips does not. `url` is that proxy as an address the field takes. */
+  system_proxy?: { label: string; url: string | null } | null;
 }
 
 /** Whether the running Ollama service is one Froglips started with the

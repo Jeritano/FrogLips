@@ -393,4 +393,7 @@ export async function admitOllamaCloudChat(
     }
   }
   if (!ok) throw refusal(model, reason);
+  // The answer covers the proxy setting it was asked about. Check the setting
+  // in effect now: a hold refuses, another proxy setting is asked about.
+  await admitOllamaCloudChat(model, opts);
 }

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::with_proxy_state;
+use super::{update_route, with_proxy_state};
 
 /// Why outbound connections wait after the settings file could not be read.
 pub const LOST_PROXY_CHOICE: &str = "Froglips could not read its settings file, so it does not \
@@ -15,12 +15,12 @@ pub const LOST_PROXY_CHOICE: &str = "Froglips could not read its settings file, 
 /// [`resume_outbound`]: used when the proxy setting could not be read.
 /// Loopback keeps working.
 pub fn hold_outbound(reason: &str) {
-    with_proxy_state(|p| p.held = Some(reason.to_string()));
+    update_route(|p| p.held = Some(reason.to_string()));
 }
 
 /// End a [`hold_outbound`], after the user saved their proxy choice.
 pub fn resume_outbound() {
-    with_proxy_state(|p| p.held = None);
+    update_route(|p| p.held = None);
 }
 
 /// Why outbound connections are stopped, if they are.

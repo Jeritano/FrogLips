@@ -281,7 +281,7 @@ fn handle_event(ctx: &GwCtx, event: &Value, bot_user_id: &str) {
     if !accept(ctx, &m.user) {
         return;
     }
-    emit(ctx, &m.channel, &m.user, &m.user, &m.text);
+    emit(ctx, &m.channel, &m.user, &m.user, &m.text, m.is_direct);
 }
 
 /// chat.postMessage body with link and media unfurling off. The text is
