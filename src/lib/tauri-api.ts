@@ -1348,11 +1348,10 @@ export const api = {
   ) => {
     // Sec review S-C1: mcp_start_server spawns an arbitrary subprocess with
     // arbitrary args + env — full user-level RCE if abused. Bind the
-    // approval to (command + sorted args + sorted env keys). The Rust side
+    // approval to (command + args + sorted env keys). The Rust side
     // recomputes the same canonical string and refuses a mismatched token.
-    // Env VALUES are not in the binding (they may rotate session to session
-    // for things like API keys) — the user is approving the program +
-    // its argv + the SET of variables it will read.
+    // The native confirmation Rust then shows covers every variable value
+    // too, so a changed value is asked about again.
     const mcpArgs = args ?? [];
     const envKeys = env ? Object.keys(env).slice().sort() : [];
     const approval = await mintApproval("mcp_start_server", {

@@ -61,8 +61,8 @@ fn write(name: &str, rec: &Record) -> bool {
     serde_json::to_string(rec).is_ok_and(|text| store::set(&account(name), &text))
 }
 
-/// Launch identity of a local server, from its start binding
-/// ([`super::launch_binding`]: program, arguments, variable names).
+/// Launch identity of a local server, from [`super::LocalLaunch::identity`]
+/// (program, arguments and every variable with its value).
 pub fn stdio_launch(binding: &str) -> String {
     format!("stdio:{binding}")
 }

@@ -20,12 +20,10 @@ pub async fn mcp_start_server(
     // `env` are all caller-supplied. Without this gate, a compromised
     // renderer (or any path that reaches the IPC) gains user-level RCE.
     //
-    // Token is bound to a SHA-256 of (command + args + env keys) so a token
-    // approved for one MCP binary cannot be silently reused to spawn a
-    // different one within the 60s TTL. Env VALUES are intentionally NOT in
-    // the binding — they may legitimately differ session to session
-    // (rotating API keys etc.); the capability the user approves is the
-    // program + its arg vector + the set of variables it will read.
+    // The token is bound to a SHA-256 of (command + args + env keys) so a
+    // token approved for one MCP binary cannot be reused to spawn a different
+    // one within the 60s TTL. The webview mints it, so the native
+    // confirmation below is what binds the launch, variable values included.
     let args_vec = args.unwrap_or_default();
     let env_map = env.unwrap_or_default();
     let Some(expected) = mcp::launch_binding(&command, &args_vec, Some(&env_map)) else {
@@ -35,16 +33,17 @@ pub async fn mcp_start_server(
         return Err("tool approval required or expired".into());
     }
     // The approval token comes from the webview, which can also save a server
-    // for the next launch. So the first run of each exact launch (and, with
-    // the anonymizing proxy on, running it under the proxy) is confirmed in a
-    // native dialog the webview cannot answer. The recorded confirmation is
-    // what lets the launch-time autostart start it later.
+    // for the next launch. So the first run of each exact launch, with every
+    // variable value it gets (and, with the anonymizing proxy on, running it
+    // under the proxy), is confirmed in a native dialog the webview cannot
+    // answer. The recorded confirmation is what lets the launch-time
+    // autostart start it later. What runs is exactly what was confirmed.
     crate::net::check_not_held().map_err(|e| format!("'{name}' was not started: {e}"))?;
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
-    let mut env_keys: Vec<String> = env_map.keys().cloned().collect();
-    env_keys.sort();
-    mcp::confirm_local_start(&app, &name, &command, &args_vec, &env_keys, &expected).await?;
-    mcp::start_server(name, command, args_vec, Some(env_map))
+    let launch = mcp::LocalLaunch::resolve(&name, command, args_vec, Some(env_map))
+        .map_err(|e| format!("'{name}' was not started: {e}"))?;
+    mcp::confirm_local_start(&app, &name, &launch).await?;
+    mcp::start_launch(name, launch)
         .await
         .map_err(|e| format!("{e:#}"))
 }

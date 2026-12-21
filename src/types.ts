@@ -595,8 +595,9 @@ export interface McpServerConfig {
   command: string;
   args?: string[];
   /** Variables. A saved value comes back as "__keychain__": the value itself
-   *  stays in the Keychain and Rust fills it in when this same command and
-   *  arguments start. A new value is sent in plaintext once, then stored. */
+   *  stays in the Keychain and Rust fills it in when this same command,
+   *  arguments and other variables start. A new value is sent in plaintext
+   *  once, then stored; changing one variable drops the saved others. */
   env?: Record<string, string>;
   enabled?: boolean;
   /** Remote (streamable-HTTP) endpoint. When set, this is a remote server and

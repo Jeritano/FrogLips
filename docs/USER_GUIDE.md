@@ -515,12 +515,19 @@ On **Installed**, click **+ Add manually** and choose a type:
   as given: an earlier browser sign-in is never quietly used in its place.
 
 The first time a server starts or connects, Froglips asks in a separate
-window whether to allow it, showing the program, its arguments and variable
-names (or the server's address). **Cancel** is the default. Only a server you
-allowed this way is started automatically when Froglips opens; one you have
-not allowed yet (for example a server saved by an older version) is skipped
-with a note in Health until you start it once from Skills & Tools. You are
-asked again if its program, arguments, variable names or address change.
+window whether to allow it, showing the program, every argument and every
+variable with its value in full (or the server's whole address and the host
+it reaches). Hidden characters are shown as codes such as `\u{202e}`. Only a
+value kept in the Keychain under a secret name, such as a token, is shown by
+name instead. A launch too long to show in full is refused; put long
+arguments in a configuration file or a script instead. **Cancel** is the
+default. Only a server you allowed this way is started automatically when
+Froglips opens; one you have not allowed yet (for example a server saved by
+an older version) is skipped with a note in Health until you start it once
+from Skills & Tools. You are asked again if its program, arguments, any
+variable or its address change. Saved variable values are used only with the
+variables they were saved with: if a server's settings change another
+variable, its saved values are dropped and must be entered again.
 
 Server names use letters, digits, `-` and single `_` between them; other
 characters are replaced with `-`. With the anonymizing proxy on (Privacy
@@ -530,7 +537,7 @@ connecting directly. A local (stdio) server is a separate program: Froglips
 gives it the proxy settings, but it could ignore them. So with the proxy on,
 starting a local server first asks you to confirm (in the same window when it
 is the server's first start; **Cancel** is the default;
-it asks again if the server's command, arguments or variable names change, or
+it asks again if the server's command, arguments or variables change, or
 after the server is removed), local servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
 it again to use it. While Froglips waits for you to save a proxy choice in
