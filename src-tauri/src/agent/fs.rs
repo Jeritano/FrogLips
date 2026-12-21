@@ -1712,6 +1712,8 @@ fn patch_lines(diff: &str) -> impl Iterator<Item = &str> {
 /// default-ignorable character (general category Cf, Default_Ignorable_Code_Point).
 /// Other readers would split or show such a header differently from this
 /// parser. `patch-header-fixture.json` lists the same ranges for both sides.
+/// [`header_has_unreadable_char`] lets joiners and selectors attached to a
+/// visible character through.
 fn is_unreadable_header_char(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(
@@ -1744,7 +1746,44 @@ fn is_unreadable_header_char(c: char) -> bool {
         )
 }
 
-/// The error for a header with a character from [`is_unreadable_header_char`].
+/// Joiners (ZWNJ, ZWJ) and text/emoji presentation selectors: part of
+/// ordinary names (Persian words, emoji), refused only where nothing visible
+/// carries them. `patch-header-fixture.json` lists them for both sides.
+fn is_header_joining_char(c: char) -> bool {
+    matches!(c as u32, 0x200C | 0x200D | 0xFE0E | 0xFE0F)
+}
+
+/// A character a joiner or selector can attach to: not white space, `/` or
+/// `.`, not itself a joiner, selector or unreadable character.
+fn is_header_base_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(c, '/' | '.')
+        && !is_header_joining_char(c)
+        && !is_unreadable_header_char(c)
+}
+
+/// Whether a header line holds a character neither side may read. A selector
+/// must follow a base character; a joiner must sit between a base character
+/// (or a selector, itself attached) and a base character. Every other
+/// character from [`is_unreadable_header_char`] is refused wherever it appears.
+fn header_has_unreadable_char(line: &str) -> bool {
+    let cs: Vec<char> = line.chars().collect();
+    let is_selector = |c: char| matches!(c, '\u{FE0E}' | '\u{FE0F}');
+    cs.iter().enumerate().any(|(i, &c)| {
+        if !is_header_joining_char(c) {
+            return is_unreadable_header_char(c);
+        }
+        let prev = i.checked_sub(1).map(|j| cs[j]);
+        if is_selector(c) {
+            return !prev.is_some_and(is_header_base_char);
+        }
+        let before = prev.is_some_and(|p| is_header_base_char(p) || is_selector(p));
+        let after = cs.get(i + 1).is_some_and(|&n| is_header_base_char(n));
+        !(before && after)
+    })
+}
+
+/// The error for a header that [`header_has_unreadable_char`] refuses.
 const UNREADABLE_HEADER_MESSAGE: &str = "a file header in the patch contains a line break, \
      control or invisible character; name each file in plain text";
 
@@ -1758,7 +1797,7 @@ enum HeaderSide {
 /// The path of a `---`/`+++` header line, or `None` for any other line. The
 /// path is the text before the first tab, trimmed, without a git `a/` or `b/`
 /// prefix; `/dev/null` is returned verbatim (create/delete sentinel). A header
-/// with a character from [`is_unreadable_header_char`] is an error.
+/// that [`header_has_unreadable_char`] refuses is an error.
 fn header_path(line: &str) -> Option<Result<(HeaderSide, String), String>> {
     let (side, rest) = if let Some(rest) = line.strip_prefix("--- ") {
         (HeaderSide::Old, rest)
@@ -1767,7 +1806,7 @@ fn header_path(line: &str) -> Option<Result<(HeaderSide, String), String>> {
     } else {
         return None;
     };
-    if line.chars().any(is_unreadable_header_char) {
+    if header_has_unreadable_char(line) {
         return Some(Err(err_string(ToolError::invalid(
             UNREADABLE_HEADER_MESSAGE,
         ))));
@@ -2274,6 +2313,113 @@ mod tests {
         ] {
             assert!(!name.chars().any(is_unreadable_header_char), "{name}");
         }
+    }
+
+    #[test]
+    fn joining_characters_and_white_space_match_the_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../patch-header-fixture.json")).unwrap();
+        let joining: Vec<u32> = fixture["joining_chars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let spaces: Vec<(u32, u32)> = fixture["white_space_ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r[0].as_u64().unwrap() as u32, r[1].as_u64().unwrap() as u32))
+            .collect();
+        let wrong: Vec<String> = (0..0x11_0000u32)
+            .filter_map(char::from_u32)
+            .filter(|&c| {
+                let cp = c as u32;
+                let space = spaces.iter().any(|&(a, b)| (a..=b).contains(&cp));
+                is_header_joining_char(c) != joining.contains(&cp)
+                    || c.is_whitespace() != space
+                    || (is_header_joining_char(c) && !is_unreadable_header_char(c))
+            })
+            .map(|c| format!("{:x}", c as u32))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn short_names_over_the_fixture_alphabet_are_refused_as_listed() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../patch-header-fixture.json")).unwrap();
+        let alphabet: Vec<char> = fixture["attach_alphabet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| char::from_u32(v.as_u64().unwrap() as u32).unwrap())
+            .collect();
+        let max_len = fixture["attach_max_len"].as_u64().unwrap() as u32;
+        let want: Vec<u32> = fixture["attach_refused"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .map(|d| d.to_digit(16).unwrap())
+            .collect();
+        let n = alphabet.len();
+        let (mut k, mut wrong) = (0usize, Vec::new());
+        for len in 1..=max_len {
+            for code in 0..n.pow(len) {
+                let name: String = (0..len)
+                    .rev()
+                    .map(|d| alphabet[code / n.pow(d) % n])
+                    .collect();
+                let listed = (want[k / 4] >> (3 - k % 4)) & 1 == 1;
+                if header_has_unreadable_char(&format!("+++ {name}")) != listed {
+                    wrong.push(
+                        name.chars()
+                            .map(|c| format!("{:x}", c as u32))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                k += 1;
+            }
+        }
+        assert_eq!(k.div_ceil(4), want.len());
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn apply_patch_creates_files_named_with_joiners_and_selectors() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        let names = [
+            "\u{2764}\u{FE0F} notes.md",
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}.md",
+            "\u{1F469}\u{200D}\u{1F4BB}.md",
+        ];
+        for name in names {
+            run(apply_patch(format!(
+                "--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+one\n"
+            )))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            run(apply_patch(format!(
+                "--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-one\n+two\n"
+            )))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), "two\n");
+        }
+        // A joiner with nothing visible on one side is still refused.
+        for name in [
+            "\u{200D}x.md",
+            "x\u{200C}.md",
+            "a\u{200D}/x.md",
+            "\u{FE0F}x.md",
+        ] {
+            let err = run(apply_patch(format!(
+                "--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+one\n"
+            )))
+            .unwrap_err();
+            assert!(err.contains("plain text"), "{name}: {err}");
+        }
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]

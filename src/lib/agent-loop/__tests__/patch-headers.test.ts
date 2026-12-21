@@ -6,6 +6,8 @@ vi.mock("../../tauri-api", () => ({ api: {} }));
 
 import fixture from "../../../../src-tauri/patch-header-fixture.json";
 import {
+  HEADER_JOINING_CHAR,
+  headerHasUnreadableChar,
   patchLines,
   readPatchHeaders,
   UNREADABLE_HEADER_CHAR,
@@ -13,7 +15,7 @@ import {
 } from "../patch-headers";
 import { patchPaths, toolTargets } from "../tool-targets";
 import { classifyToolRisk } from "../risk";
-import { targetPaths } from "../approval-view";
+import { revealHidden, targetPaths } from "../approval-view";
 import { dryRunExecute } from "../dry-run";
 
 type Case = {
@@ -120,6 +122,60 @@ describe("patch headers", () => {
         wrong.push(c.toString(16));
       }
     }
+    expect(wrong).toEqual([]);
+  });
+
+  it("let joiners and selectors through only where they attach (fixture lists)", () => {
+    const joining = fixture.joining_chars as number[];
+    const spaces = fixture.white_space_ranges as [number, number][];
+    const wrong: string[] = [];
+    for (let c = 0; c < 0x110000; c++) {
+      if (c >= 0xd800 && c <= 0xdfff) continue;
+      const ch = String.fromCodePoint(c);
+      const space = spaces.some(([a, b]) => a <= c && c <= b);
+      if (/^\p{White_Space}$/u.test(ch) !== space) wrong.push(c.toString(16));
+      if (HEADER_JOINING_CHAR.test(ch) !== joining.includes(c)) wrong.push(c.toString(16));
+      if (joining.includes(c) && !UNREADABLE_HEADER_CHAR.test(ch)) wrong.push(c.toString(16));
+    }
+    expect(wrong).toEqual([]);
+    for (const name of [
+      "\u2764\ufe0f notes.md",
+      "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.md",
+      "\u{1F469}\u200d\u{1F4BB}.md",
+    ]) {
+      expect(headerHasUnreadableChar(`+++ b/${name}`), name).toBe(false);
+      expect(targetPaths("apply_patch", { patch: twoSections(name) })).toEqual([
+        "README.md",
+        name,
+      ]);
+      // The approval window marks the joiner or selector it lets through.
+      expect(revealHidden(name).some((p) => p.hidden), name).toBe(true);
+    }
+    for (const name of ["\u200dx.md", "x.md\u200c", "a\u200d/x.md", "\ufe0fx.md"]) {
+      expect(headerHasUnreadableChar(`+++ b/${name}`), name).toBe(true);
+    }
+  });
+
+  it("refuse exactly the fixture's short names over its alphabet", () => {
+    const alphabet = (fixture.attach_alphabet as number[]).map((c) =>
+      String.fromCodePoint(c),
+    );
+    const want = fixture.attach_refused as string;
+    const wrong: string[] = [];
+    let k = 0;
+    for (let len = 1; len <= (fixture.attach_max_len as number); len++) {
+      for (let n = 0; n < alphabet.length ** len; n++, k++) {
+        let name = "";
+        for (let d = len - 1; d >= 0; d--) {
+          name += alphabet[Math.floor(n / alphabet.length ** d) % alphabet.length];
+        }
+        const listed = ((parseInt(want[k >> 2], 16) >> (3 - (k & 3))) & 1) === 1;
+        if (headerHasUnreadableChar(`+++ ${name}`) !== listed) {
+          wrong.push(Array.from(name, (c) => c.codePointAt(0)!.toString(16)).join(" "));
+        }
+      }
+    }
+    expect(Math.ceil(k / 4)).toBe(want.length);
     expect(wrong).toEqual([]);
   });
 

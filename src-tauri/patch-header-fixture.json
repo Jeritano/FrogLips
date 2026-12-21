@@ -1,6 +1,6 @@
 {
   "_comment": "Cross-language parity fixture for apply_patch headers: fs.rs (patch_lines, header_path) and src/lib/agent-loop/patch-headers.ts must read the same headers from each patch, or both find it unreadable.",
-  "_unreadable_comment": "Every code point a header may not contain, as inclusive [first, last] pairs: controls other than tab, line and paragraph separators, and every format (Cf) or default-ignorable character. Both parsers must refuse exactly these.",
+  "_unreadable_comment": "Every code point a header may not contain, as inclusive [first, last] pairs: controls other than tab, line and paragraph separators, and every format (Cf) or default-ignorable character. Both parsers refuse exactly these, except a character of joining_chars where it attaches to a visible one.",
   "unreadable_ranges": [
     [
       0,
@@ -115,6 +115,66 @@
       921599
     ]
   ],
+  "_joining_comment": "Joiners and presentation selectors, also listed in unreadable_ranges, that a header may hold where they attach to a visible character: a selector right after a base character, a joiner between a base character (or an attached selector) and a base character. A base character is not white space, not '/' or '.', and not a joiner, selector or other unreadable character. White space is the Unicode White_Space property, listed in white_space_ranges.",
+  "joining_chars": [
+    8204,
+    8205,
+    65038,
+    65039
+  ],
+  "white_space_ranges": [
+    [
+      9,
+      13
+    ],
+    [
+      32,
+      32
+    ],
+    [
+      133,
+      133
+    ],
+    [
+      160,
+      160
+    ],
+    [
+      5760,
+      5760
+    ],
+    [
+      8192,
+      8202
+    ],
+    [
+      8232,
+      8233
+    ],
+    [
+      8239,
+      8239
+    ],
+    [
+      8287,
+      8287
+    ],
+    [
+      12288,
+      12288
+    ]
+  ],
+  "_attach_comment": "Every name of 1 to attach_max_len characters drawn from attach_alphabet, shortest first and in alphabet order within a length, read as the header line '+++ ' followed by that name. attach_refused holds one bit per name, four to a hex digit, highest bit first: set where the header is refused.",
+  "attach_alphabet": [
+    97,
+    47,
+    8205,
+    65039,
+    8203,
+    128105
+  ],
+  "attach_max_len": 4,
+  "attach_refused": "38a3bffff28a39e3bf28a3bffff2bffffffffffffffffffffffffffca39e3bf28a39e3bf28a3bffff28affffff28a39efff2bffffffffca39e3bf28a39e3bf28a3bffff2bffffffffffffffffffffffffffca39e3bf2bfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca39e3bf28a3bffff28affffff28a39efff2bffffffffca39e3bf28",
   "unreadable_message": "a file header in the patch contains a line break, control or invisible character; name each file in plain text",
   "cases": [
     {
@@ -291,6 +351,208 @@
     {
       "name": "tag character in a path",
       "patch": "--- a/x.rs\n+++ b/x\udb40\udc41.rs\n@@ -1 +1 @@\n-a\n+b\n",
+      "unreadable": true
+    },
+    {
+      "name": "emoji with presentation selector",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\u2764\ufe0f notes.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "\u2764\ufe0f notes.md"
+        ]
+      ]
+    },
+    {
+      "name": "emoji with text presentation selector",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\u2764\ufe0e.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "\u2764\ufe0e.md"
+        ]
+      ]
+    },
+    {
+      "name": "Persian word with zero width non-joiner",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.md"
+        ]
+      ]
+    },
+    {
+      "name": "emoji joined with zero width joiner",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\ud83d\udc69\u200d\ud83d\udcbb.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "\ud83d\udc69\u200d\ud83d\udcbb.md"
+        ]
+      ]
+    },
+    {
+      "name": "flag sequence: selector then joiner",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/docs/\ud83c\udff3\ufe0f\u200d\ud83c\udf08/a.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "docs/\ud83c\udff3\ufe0f\u200d\ud83c\udf08/a.md"
+        ]
+      ]
+    },
+    {
+      "name": "keycap sequence",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/1\ufe0f\u20e3.md\n@@ -0,0 +1 @@\n+x\n",
+      "headers": [
+        [
+          "---",
+          "README.md"
+        ],
+        [
+          "+++",
+          "README.md"
+        ],
+        [
+          "---",
+          "/dev/null"
+        ],
+        [
+          "+++",
+          "1\ufe0f\u20e3.md"
+        ]
+      ]
+    },
+    {
+      "name": "joiner at the start of a name",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\u200dnotes.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner right after a folder separator",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/docs/\u200dnotes.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner right before a folder separator",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/docs\u200c/notes.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner at the end of a name",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/notes.md\u200d\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner before an extension dot",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/notes\u200c.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner after an extension dot",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/notes.\u200dcommand\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner before a tab",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/notes.md\u200d\t2024-01-01\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "joiner next to a space",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a \u200cb.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "two joiners in a row",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a\u200d\u200db.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "selector at the start of a name",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\ufe0fnotes.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "selector after a space",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a \ufe0fb.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "selector after a joiner",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a\u200d\ufe0fb.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "two selectors in a row",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/\u2764\ufe0f\ufe0f.md\n@@ -0,0 +1 @@\n+x\n",
+      "unreadable": true
+    },
+    {
+      "name": "selector after another invisible character",
+      "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a\u200b\ufe0f.md\n@@ -0,0 +1 @@\n+x\n",
       "unreadable": true
     }
   ]
