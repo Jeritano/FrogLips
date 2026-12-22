@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-use crate::agent::{run_shell, ShellOpts, ShellResult};
+use crate::agent::shell::run_shell_until_cancelled;
+use crate::agent::{ShellOpts, ShellResult};
 
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -155,7 +156,9 @@ pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskI
             allow_unsandboxed: None,
             asked: asked.then_some(true),
         };
-        let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
+        // No time limit: it runs until its command ends or is cancelled, and
+        // stops when the app quits.
+        let work = run_shell_until_cancelled(cmd_for_task, Some(opts), id_for_task.clone());
         tokio::select! {
             r = work => {
                 let mut e = entry_for_task.lock();
@@ -353,6 +356,59 @@ mod tests {
         clear_tasks();
         let err = cancel("nope-not-here").unwrap_err();
         assert!(err.contains("no task"));
+    }
+
+    /// A background task has no time limit: it is still running past a
+    /// command's default limit, keeps printing past the output cap, and is
+    /// stopped with what it started when cancelled.
+    #[test]
+    fn a_background_task_runs_until_cancelled() {
+        let Some(_home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_background_task_runs_until_cancelled",
+        ) else {
+            return;
+        };
+        if !crate::agent::shell::sandbox_status().active {
+            return;
+        }
+        let _g = TEST_LOCK.lock();
+        let _w = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let script = format!(
+            "echo $$ > '{w}/task.pid'; sleep 600 & echo $! > '{w}/child.pid'; \
+             while :; do head -c 4096 /dev/zero | tr '\\0' x; sleep 0.05; done",
+            w = ws.display()
+        );
+        let info = create(script, Some(ws.to_string_lossy().into()), false).unwrap();
+        let pid_in = |name: &str| -> libc::pid_t {
+            std::fs::read_to_string(ws.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        // SAFETY: signal 0 only asks whether the process exists.
+        let alive = |p: libc::pid_t| p > 0 && unsafe { libc::kill(p, 0) } == 0;
+        std::thread::sleep(std::time::Duration::from_secs(
+            crate::agent::shell::SHELL_TIMEOUT_DEFAULT_SECS + 2,
+        ));
+        let now = status(&info.id).unwrap();
+        assert_eq!(now.status, TaskStatus::Running, "{:?}", now.result);
+        let (task, child) = (pid_in("task.pid"), pid_in("child.pid"));
+        assert!(alive(task) && alive(child), "{task} {child}");
+        cancel(&info.id).unwrap();
+        for _ in 0..100 {
+            if !alive(task) && !alive(child) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive(task) && !alive(child), "outlived its cancel");
+        assert_eq!(status(&info.id).unwrap().status, TaskStatus::Cancelled);
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        clear_tasks();
     }
 
     #[test]

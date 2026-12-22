@@ -113,9 +113,13 @@ pub(crate) enum Workspace {
     /// The chosen folder.
     Folder(PathBuf),
     /// No folder chosen (or home chosen): home as spelled and where it really
-    /// is, without its settings area (hidden entries and `~/Library` apart
-    /// from iCloud Drive and cloud storage), as the file tools use it.
-    HomeWide(Vec<PathBuf>),
+    /// is (`homes`), without its settings area (hidden entries, `~/Library`
+    /// apart from iCloud Drive and cloud storage, and `settings`, the folders
+    /// the XDG variables move settings to), as the file tools use it.
+    HomeWide {
+        homes: Vec<PathBuf>,
+        settings: Vec<PathBuf>,
+    },
 }
 
 /// Every place a child may write.
@@ -177,13 +181,15 @@ impl WriteScope {
     /// `rows`, whose own temporary folder is `own`.
     pub(crate) fn current(home: Option<&Path>, rows: &ProtectedRows, own: Option<&Path>) -> Self {
         let homes: Vec<PathBuf> = home.map(home_spellings).unwrap_or_default();
+        let home_wide = || Workspace::HomeWide {
+            homes: homes.clone(),
+            settings: rows.settings_areas.clone(),
+        };
         let workspace = match super::workspace::chosen_root() {
             Err(unavailable) => Workspace::None(Some(unavailable)),
             Ok(None) if homes.is_empty() => Workspace::None(None),
-            Ok(None) => Workspace::HomeWide(homes.clone()),
-            Ok(Some(root)) if homes.iter().any(|h| path_under(h, &root)) => {
-                Workspace::HomeWide(homes.clone())
-            }
+            Ok(None) => home_wide(),
+            Ok(Some(root)) if homes.iter().any(|h| path_under(h, &root)) => home_wide(),
             Ok(Some(root)) => match cage_write_refusal(&root, home, rows, true) {
                 Some(why) => Workspace::None(Some(why)),
                 None => Workspace::Folder(root),
@@ -212,8 +218,8 @@ impl WriteScope {
     /// sockets) still refuse what they name inside them.
     pub(crate) fn rules(&self) -> String {
         let mut r = String::from("(deny file-write*)\n");
-        if let Workspace::HomeWide(homes) = &self.workspace {
-            r.push_str(&home_wide_rules(homes));
+        if let Workspace::HomeWide { homes, settings } = &self.workspace {
+            r.push_str(&home_wide_rules(homes, settings));
         }
         let mut items: Vec<String> = DEVICES
             .iter()
@@ -243,13 +249,12 @@ impl WriteScope {
     /// Whether a write to `p` falls in one of the places, before the
     /// protected rows (for the note on a refused write).
     fn allows(&self, p: &Path) -> bool {
-        let in_settings_area = |h: &Path| super::fs::in_settings_area_of(p, h);
         let workspace = match &self.workspace {
             Workspace::None(_) => false,
             Workspace::Folder(w) => path_under(p, w),
-            Workspace::HomeWide(homes) => homes
+            Workspace::HomeWide { homes, settings } => homes
                 .iter()
-                .any(|h| path_under(p, h) && !in_settings_area(h)),
+                .any(|h| path_under(p, h) && !super::fs::in_settings_area_with(p, h, settings)),
         };
         workspace
             || DEVICES.iter().any(|d| p == Path::new(d))
@@ -263,8 +268,9 @@ impl WriteScope {
     }
 }
 
-/// Allow writing in `homes`, then refuse their settings area again.
-fn home_wide_rules(homes: &[PathBuf]) -> String {
+/// Allow writing in `homes`, then refuse their settings area again,
+/// `settings` included.
+fn home_wide_rules(homes: &[PathBuf], settings: &[PathBuf]) -> String {
     let library = sbpl_regex_any_case("Library");
     let kept = format!(
         "({}|{})",
@@ -290,6 +296,12 @@ fn home_wide_rules(homes: &[PathBuf]) -> String {
              #\"{base}/{library}(/|$)\") (require-not (regex #\"{base}/{library}/{kept}(/|$)\"))))\n"
         ));
     }
+    for s in settings {
+        r.push_str(&format!(
+            "(deny file-write* (subpath {}))\n",
+            sbpl_quote(&s.to_string_lossy())
+        ));
+    }
     r
 }
 
@@ -298,26 +310,100 @@ fn home_wide_rules(homes: &[PathBuf]) -> String {
 /// Where the person adds a folder.
 pub(crate) const GRANT_PLACE: &str = "Agent settings > Folders commands may write to";
 
-/// Absolute paths in the lines of `stderr` that report a refused operation,
-/// at most a few, in order.
-fn refused_paths(stderr: &str) -> Vec<PathBuf> {
+/// Programs the profile never lets a command start, with what the person
+/// is told when one is refused.
+const REFUSED_PROGRAMS: &[(&[&str], &str)] = &[
+    (&["/usr/bin/hdiutil", "/usr/sbin/diskutil"], MOUNT_NOTE),
+    (
+        &[
+            "/usr/bin/osascript",
+            "/usr/bin/automator",
+            "/usr/bin/shortcuts",
+        ],
+        "the sandbox refuses running AppleScript, Automator workflows and Shortcuts from \
+         commands. Use the AppleScript tool, or run it in your own terminal.",
+    ),
+    (
+        &["/usr/bin/crontab", "/usr/bin/at", "/usr/bin/batch"],
+        "the sandbox refuses scheduling jobs. Schedule them in your own terminal.",
+    ),
+];
+
+const MOUNT_NOTE: &str = "the sandbox refuses attaching, mounting, unmounting and ejecting \
+     disks, images and network shares. Do it in your own terminal.";
+
+/// Words in a line of output that report a refused mount, unmount or disk
+/// service, as `hdiutil` and `diskutil` print them, and how the lines of
+/// `mount`, `umount` and the `mount_*` programs start.
+const MOUNT_REFUSALS: &[&str] = &[
+    "unable to use the diskmanagement framework",
+    "attach failed",
+    "detach failed",
+    "unmount failed",
+    "eject failed",
+    "failed to mount",
+    "no mountable file systems",
+];
+const MOUNT_PROGRAMS: &[&str] = &["mount:", "umount:", "mount_"];
+
+/// Whether lowercased `low`, one line of output, reports a refusal.
+fn reports_refusal(low: &str) -> bool {
+    low.contains("operation not permitted")
+        || low.contains("permission denied")
+        || low.contains("eperm")
+        || low.contains("unable to use the diskmanagement framework")
+}
+
+/// What the lines of `stderr` report as refused: absolute paths of refused
+/// writes (at most a few, in order), the notes for refused programs, and
+/// whether a mount or disk service was refused.
+fn refusals(stderr: &str) -> (Vec<PathBuf>, Vec<&'static str>, bool) {
     static PATH: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r#"(?:^|[\s'"`‘“(=:])(/[^\s'"`’”(),:;]+)"#).expect("valid pattern")
     });
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut programs: Vec<&'static str> = Vec::new();
+    let mut mount = false;
     for line in stderr.lines() {
         let low = line.to_ascii_lowercase();
+        if !reports_refusal(&low) {
+            continue;
+        }
+        let found: Vec<PathBuf> = PATH
+            .captures_iter(line)
+            .map(|c| PathBuf::from(c[1].trim_end_matches(['.', ']', '}', '>'])))
+            .collect();
+        // A program the profile refuses to start, not a write.
+        let refused = REFUSED_PROGRAMS.iter().find(|(names, _)| {
+            found
+                .iter()
+                .any(|p| names.iter().any(|n| p == Path::new(n)))
+        });
+        if let Some((_, note)) = refused {
+            if *note == MOUNT_NOTE {
+                mount = true;
+            } else if !programs.contains(note) {
+                programs.push(note);
+            }
+            continue;
+        }
+        let start = low.trim_start();
+        if MOUNT_REFUSALS.iter().any(|w| low.contains(w))
+            || MOUNT_PROGRAMS.iter().any(|w| start.starts_with(w))
+        {
+            mount = true;
+            continue;
+        }
         if !low.contains("operation not permitted") && !low.contains("eperm") {
             continue;
         }
-        for c in PATH.captures_iter(line) {
-            let p = PathBuf::from(c[1].trim_end_matches(['.', ']', '}', '>']));
-            if !out.contains(&p) && out.len() < 3 {
-                out.push(p);
+        for p in found {
+            if !paths.contains(&p) && paths.len() < 3 {
+                paths.push(p);
             }
         }
     }
-    out
+    (paths, programs, mount)
 }
 
 /// The nearest folder at or above `p` that exists.
@@ -389,10 +475,12 @@ fn note_with(
     home: Option<&Path>,
     rows: &ProtectedRows,
 ) -> String {
-    let mut notes: Vec<String> = refused_paths(&stderr)
+    let (paths, programs, mount) = refusals(&stderr);
+    let mut notes: Vec<String> = paths
         .iter()
         .filter_map(|p| explain(p, scope, home, rows))
         .collect();
+    notes.extend(programs.iter().map(|n| n.to_string()));
     let low = stderr.to_ascii_lowercase();
     if low.contains("could not write domain") || low.contains("failed to write domain") {
         notes.push(
@@ -401,12 +489,8 @@ fn note_with(
                 .into(),
         );
     }
-    if (low.contains("hdiutil") || low.contains("diskutil")) && low.contains("not permitted") {
-        notes.push(
-            "the sandbox refuses attaching or mounting disks and images. Do it in your own \
-             terminal."
-                .into(),
-        );
+    if mount {
+        notes.push(MOUNT_NOTE.into());
     }
     if let Workspace::None(Some(why)) = &scope.workspace {
         if !notes.is_empty() {
@@ -500,13 +584,55 @@ mod tests {
             &rows,
         );
         assert!(n.contains("app and system settings"), "{n}");
+        // As the refusals read in the sandbox: a refused program, the disk
+        // service missing, and the mount calls refused.
+        for refused in [
+            "/bin/sh: /usr/bin/hdiutil: Operation not permitted",
+            "sh: line 1: /usr/sbin/diskutil: Operation not permitted",
+            "Unable to run because unable to use the DiskManagement framework.\n\
+             Common reasons include, but are not limited to, the DiskArbitration",
+            "hdiutil: unmount failed: Operation not permitted",
+            "hdiutil: attach failed - Permission denied",
+            "umount: unmount(/Volumes/flcage): Operation not permitted",
+            "mount_hfs: Operation not permitted",
+        ] {
+            let n = note_with(refused.into(), &scope, Some(&home), &rows);
+            assert!(n.contains("mounting, unmounting"), "{refused}: {n}");
+            assert!(!n.contains("writing"), "{refused}: {n}");
+        }
         let n = note_with(
-            "hdiutil: attach failed - Operation not permitted".into(),
+            "sh: line 1: /usr/bin/osascript: Operation not permitted".into(),
             &scope,
             Some(&home),
             &rows,
         );
-        assert!(n.contains("mounting disks"), "{n}");
+        assert!(n.contains("AppleScript tool"), "{n}");
+        assert!(!n.contains("writing"), "{n}");
+        // A path that only mentions mounting is still a refused write.
+        std::fs::create_dir_all(home.join("mount_points")).unwrap();
+        let w = home.join("mount_points/x");
+        let n = note_with(
+            format!("sh: {}: Operation not permitted", w.display()),
+            &scope,
+            Some(&home),
+            &rows,
+        );
+        assert!(n.contains("writing") && !n.contains("mounting"), "{n}");
+    }
+
+    /// Every program the notes call refused is refused by the profile.
+    #[test]
+    fn refused_programs_are_the_profiles() {
+        use super::super::shell::{ESCAPE_RULES, SESSION_RULES};
+        for (names, _) in REFUSED_PROGRAMS {
+            for n in *names {
+                let lit = format!("(literal \"{n}\")");
+                assert!(
+                    ESCAPE_RULES.contains(&lit) || SESSION_RULES.contains(&lit),
+                    "{n}"
+                );
+            }
+        }
     }
 
     /// A folder the person picked is stored where it really is and put in

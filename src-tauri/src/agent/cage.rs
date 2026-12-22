@@ -148,26 +148,86 @@ fn all_pids() -> Vec<libc::pid_t> {
     pids
 }
 
-/// Stop every process that carries `name`, until none is left (one may
-/// start another while it is being stopped). Returns how many were stopped.
-fn stop_carrying(name: &str) -> usize {
-    let mut stopped = 0;
-    for _ in 0..8 {
-        let found: Vec<_> = all_pids()
-            .into_iter()
-            .filter(|&p| carries(p, name))
-            .collect();
-        if found.is_empty() {
+/// How long one stop keeps looking for processes that keep starting others.
+const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+/// A stop ends after this many looks in a row find nothing, the last one at
+/// every process; they are a moment apart, so a start under way has ended.
+const QUIET_LOOKS: usize = 2;
+
+/// Whether process `pid` is gone.
+fn gone(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    let failed = unsafe { libc::kill(pid, 0) } != 0;
+    failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Stop every process `pick` picks, unless `keep` (given the process ids of
+/// the same look) then keeps it. Each one picked is frozen at once, so it
+/// cannot start another while `keep` looks at it; one kept goes on, the
+/// others are killed at the end. A look that stops none and sees no new
+/// process vanish before it was checked (one that keeps starting a new
+/// process and exiting is always running somewhere) is quiet; looking ends
+/// after [`QUIET_LOOKS`] quiet looks in a row, the last at every process, or
+/// after [`STOP_WITHIN`]. The first look is at every process, the others only
+/// at processes not seen before. Returns how many were stopped.
+fn stop_marked(
+    pick: &dyn Fn(libc::pid_t) -> bool,
+    keep: &dyn Fn(libc::pid_t, &[libc::pid_t]) -> bool,
+) -> usize {
+    use std::collections::HashSet;
+    let started = std::time::Instant::now();
+    let mut frozen: HashSet<libc::pid_t> = HashSet::new();
+    let mut kept: HashSet<libc::pid_t> = HashSet::new();
+    let mut clear: HashSet<libc::pid_t> = HashSet::new();
+    let mut quiet = 0;
+    let mut first = true;
+    while started.elapsed() < STOP_WITHIN {
+        let every = first || quiet + 1 == QUIET_LOOKS;
+        first = false;
+        let pids = all_pids();
+        let mut calm = true;
+        for &p in &pids {
+            let seen = clear.contains(&p);
+            if frozen.contains(&p) || kept.contains(&p) || (seen && !every) {
+                continue;
+            }
+            if pick(p) {
+                // SAFETY: SIGSTOP to a process that carries the mark.
+                unsafe { libc::kill(p, libc::SIGSTOP) };
+                if keep(p, &pids) {
+                    // SAFETY: SIGCONT to the process frozen just above.
+                    unsafe { libc::kill(p, libc::SIGCONT) };
+                    kept.insert(p);
+                } else {
+                    frozen.insert(p);
+                    calm = false;
+                }
+            } else if !seen && gone(p) {
+                calm = false;
+            } else {
+                clear.insert(p);
+            }
+        }
+        quiet = if calm { quiet + 1 } else { 0 };
+        if quiet >= QUIET_LOOKS {
             break;
         }
-        for p in found {
-            // SAFETY: SIGKILL to a process id; a process already gone is fine.
-            if unsafe { libc::kill(p, libc::SIGKILL) } == 0 {
-                stopped += 1;
-            }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut stopped = 0;
+    for p in frozen {
+        // A frozen process cannot exit on its own, so the id is still its.
+        // SAFETY: SIGKILL to a process id; one already gone is fine.
+        if unsafe { libc::kill(p, libc::SIGKILL) } == 0 {
+            stopped += 1;
         }
     }
     stopped
+}
+
+/// Stop every process that carries `name`.
+fn stop_carrying(name: &str) -> usize {
+    stop_marked(&|p| carries(p, name), &|_, _| false)
 }
 
 /// Stop what is left of one command: its process group, then every process
@@ -198,32 +258,26 @@ pub fn stop_all_at_exit() {
     }
 }
 
-/// When the app starts: stop caged processes whose app is no longer running
-/// (left over after a crash). Those of another running copy of the app stay.
+/// Stop caged processes whose app is no longer running (left over after a
+/// crash), among those `also` picks. Those of a running copy of the app go
+/// on.
+fn stop_orphans(also: &dyn Fn(libc::pid_t) -> bool) -> usize {
+    let me = std::process::id() as libc::pid_t;
+    stop_marked(&|p| also(p) && carries(p, MARK_ALL), &|p, pids| {
+        pids.iter()
+            .chain(std::iter::once(&me))
+            .any(|&owner| owner != p && carries(p, &app_mark(owner as u32)))
+    })
+}
+
+/// When the app starts: stop caged processes left over after a crash.
 pub fn stop_orphans_at_start() {
-    let pids = all_pids();
-    let orphans: Vec<_> = pids
-        .iter()
-        .copied()
-        .filter(|&p| carries(p, MARK_ALL))
-        .filter(|&p| {
-            !pids
-                .iter()
-                .chain(std::iter::once(&(std::process::id() as libc::pid_t)))
-                .any(|&owner| owner != p && carries(p, &app_mark(owner as u32)))
-        })
-        .collect();
-    for p in &orphans {
-        // SAFETY: SIGKILL to a process id.
-        unsafe {
-            libc::kill(*p, libc::SIGKILL);
-        }
-    }
-    if !orphans.is_empty() {
+    let n = stop_orphans(&|_| true);
+    if n > 0 {
         crate::diagnostics::warn_with(
             "shell",
             "stopped sandboxed processes left over from an earlier run of the app",
-            serde_json::json!({ "count": orphans.len() }),
+            serde_json::json!({ "count": n }),
         );
     }
 }
@@ -283,10 +337,21 @@ fn c_string(s: &OsStr) -> Option<CString> {
     CString::new(s.as_bytes()).ok()
 }
 
-/// The environment `cmd` gives its child: the app's own, with the command's
-/// changes. Caged commands never clear the environment first.
-fn child_env(cmd: &std::process::Command) -> Vec<(OsString, OsString)> {
-    let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+/// What a caged child's environment starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvBase {
+    /// The app's own environment, with the command's changes.
+    App,
+    /// Only the variables the command sets (it cleared the environment).
+    Cleared,
+}
+
+/// The environment `cmd` gives its child, starting from `base`.
+fn child_env(cmd: &std::process::Command, base: EnvBase) -> Vec<(OsString, OsString)> {
+    let mut env: std::collections::BTreeMap<OsString, OsString> = match base {
+        EnvBase::App => std::env::vars_os().collect(),
+        EnvBase::Cleared => Default::default(),
+    };
     for (k, v) in cmd.get_envs() {
         match v {
             Some(v) => env.insert(k.to_os_string(), v.to_os_string()),
@@ -313,8 +378,8 @@ fn resolve_program(program: &OsStr, path_var: Option<&OsStr>) -> Option<PathBuf>
 }
 
 impl ExecPlan {
-    fn new(cmd: &std::process::Command, disclaim: bool) -> Option<Self> {
-        let env = child_env(cmd);
+    fn new(cmd: &std::process::Command, disclaim: bool, base: EnvBase) -> Option<Self> {
+        let env = child_env(cmd, base);
         let path_var = env
             .iter()
             .find(|(k, _)| k == "PATH")
@@ -398,13 +463,35 @@ impl ExecPlan {
 /// Make `cmd` start in its own session with the file-size and core limits
 /// and, unless `how` is [`Spawn::Scripting`], as its own responsible process,
 /// with only its standard streams open. Called last, once the command's
-/// environment is final. Without a plan (a program that cannot be found),
-/// only the session and limits apply and the start fails as it would anyway.
-pub(crate) fn prepare(cmd: &mut tokio::process::Command, how: Spawn) {
+/// arguments and environment are final; the environment starts from the
+/// app's own.
+pub(crate) fn prepare(cmd: &mut tokio::process::Command, how: Spawn) -> std::io::Result<()> {
+    prepare_with(cmd, how, EnvBase::App)
+}
+
+/// [`prepare`] for a command whose environment starts from `base`. A
+/// command that cannot be started this way (its program is found only
+/// through a relative `PATH` folder, or an argument holds a NUL) is refused
+/// rather than started with the app's permissions.
+pub(crate) fn prepare_with(
+    cmd: &mut tokio::process::Command,
+    how: Spawn,
+    base: EnvBase,
+) -> std::io::Result<()> {
     if how == Spawn::Direct {
-        return;
+        return Ok(());
     }
-    let plan = ExecPlan::new(cmd.as_std(), how == Spawn::Caged);
+    let plan = ExecPlan::new(cmd.as_std(), how == Spawn::Caged, base).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{} was not started: it must be found in a full folder path on PATH \
+                 (relative PATH folders are not searched) and its arguments and \
+                 variables may not hold a NUL character",
+                cmd.as_std().get_program().to_string_lossy()
+            ),
+        )
+    })?;
     // SAFETY: the closure runs in the forked child before exec and makes only
     // system calls (setsid, setrlimit, posix_spawn); the plan was built before
     // the fork.
@@ -421,12 +508,10 @@ pub(crate) fn prepare(cmd: &mut tokio::process::Command, how: Spawn) {
                 rlim_max: 0,
             };
             libc::setrlimit(libc::RLIMIT_CORE, &nocore);
-            match &plan {
-                Some(p) => Err(p.exec()),
-                None => Ok(()),
-            }
+            Err(plan.exec())
         });
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -444,7 +529,7 @@ mod tests {
         for (how, own) in [(Spawn::Caged, true), (Spawn::Direct, false)] {
             let mut cmd = tokio::process::Command::new("/bin/sleep");
             cmd.arg("2").kill_on_drop(true);
-            prepare(&mut cmd, how);
+            prepare(&mut cmd, how).unwrap();
             let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap() as libc::pid_t;
             let responsible = responsible_pid(pid);
@@ -462,7 +547,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/usr/bin/sandbox-exec");
         cmd.args(["-p", "(version 1)(allow default)", "/bin/sleep", "2"])
             .kill_on_drop(true);
-        prepare(&mut cmd, Spawn::Caged);
+        prepare(&mut cmd, Spawn::Caged).unwrap();
         let child = cmd.spawn().unwrap();
         let pid = child.id().unwrap() as libc::pid_t;
         // sandbox-exec replaces itself with sleep in the same process.
@@ -493,7 +578,7 @@ mod tests {
             .env_remove("HOME")
             .current_dir(t.path())
             .stdout(std::process::Stdio::piped());
-        prepare(&mut cmd, Spawn::Caged);
+        prepare(&mut cmd, Spawn::Caged).unwrap();
         let out = cmd.output().await.unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(!text.contains("LEAKED"), "{text}");
@@ -551,6 +636,134 @@ mod tests {
         stop_command(None, Some(&other));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!running(p_other));
+    }
+
+    /// Starts `script` with sh in a sandbox whose first rule is `mark_rule`.
+    fn start_marked(mark_rule: &str, script: &str) {
+        let profile = format!("(version 1)(allow default)\n{mark_rule}");
+        std::process::Command::new(super::super::shell::SANDBOX_EXEC)
+            .args(["-p", &profile, "/bin/sh", "-c", script])
+            .status()
+            .unwrap();
+    }
+
+    /// How many running processes carry `name`, over a few looks.
+    fn carrying(name: &str) -> usize {
+        (0..5)
+            .map(|_| all_pids().into_iter().filter(|&p| carries(p, name)).count())
+            .sum()
+    }
+
+    /// A process that keeps starting a new process and exiting, with no
+    /// pause or a short one, is stopped with its command: nothing carrying
+    /// the mark runs afterwards and its log stops growing.
+    #[test]
+    fn a_process_that_keeps_moving_is_stopped_with_its_command() {
+        if !sandbox_exec() || !Path::new("/usr/bin/perl").exists() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        for (i, pause) in ["0", "0.0002", "0.0005"].iter().enumerate() {
+            let mark = CageMark::new();
+            let log = t.path().join(format!("hop{i}.log"));
+            // It ends by itself after 20 s should stopping fail.
+            let script = format!(
+                "/usr/bin/perl -e 'open(my $f, \">>\", \"{}\") or die; my ($n, $e) = (0, time + 20); \
+                 while (time < $e) {{ select(undef, undef, undef, {pause}) if {pause}; \
+                 syswrite($f, \".\") unless $n++ % 64; fork && exit }}' >/dev/null 2>&1 &",
+                log.display()
+            );
+            start_marked(&mark.rule(), &script);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let size = || std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+            assert!(size() > 0, "pause {pause}: the process did not start");
+            stop_command(None, Some(&mark));
+            let before = size();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (after, left) = (size(), carrying(mark.name()));
+            if after != before || left > 0 {
+                for _ in 0..5 {
+                    stop_command(None, Some(&mark));
+                }
+            }
+            assert_eq!(left, 0, "pause {pause}: still running after its command");
+            assert_eq!(
+                after, before,
+                "pause {pause}: kept working after its command"
+            );
+        }
+    }
+
+    /// At start, a caged process whose app is gone is stopped, also one
+    /// that keeps moving; one of the running app stays.
+    #[test]
+    fn processes_left_by_an_app_that_is_gone_are_stopped_at_start() {
+        if !sandbox_exec() || !Path::new("/usr/bin/perl").exists() {
+            return;
+        }
+        let mut done = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone_app = done.id();
+        done.wait().unwrap();
+        let orphan = format!("{MARK_ALL}.run.{gone_app}.1");
+        let orphan_rule = format!(
+            "(deny mach-lookup (global-name \"{MARK_ALL}\") (global-name \"{}\") (global-name \"{orphan}\"))\n",
+            app_mark(gone_app)
+        );
+        let hop = "/usr/bin/perl -e 'my $e = time + 20; while (time < $e) { fork && exit }' \
+                   >/dev/null 2>&1 &";
+        start_marked(&orphan_rule, hop);
+        let ours = CageMark::new();
+        start_marked(&ours.rule(), "/bin/sleep 20 >/dev/null 2>&1 &");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mine = |p: libc::pid_t| carries(p, &orphan) || carries(p, ours.name());
+        stop_orphans(&mine);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let left = carrying(&orphan);
+        let kept = carrying(ours.name());
+        stop_command(None, Some(&ours));
+        if left > 0 {
+            for _ in 0..5 {
+                stop_marked(&|p| carries(p, &orphan), &|_, _| false);
+            }
+        }
+        assert_eq!(left, 0, "a process of an app that is gone kept running");
+        assert!(kept > 0, "a process of the running app was stopped");
+    }
+
+    /// A program found only through a relative `PATH` folder is refused,
+    /// not started with the app's permissions; on a full folder path it
+    /// starts. A cleared environment stays cleared.
+    #[tokio::test]
+    async fn only_programs_on_full_paths_start_caged() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        let prog = dir.join("bin/fl-probe");
+        std::fs::write(&prog, "#!/bin/sh\necho ran; env\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for how in [Spawn::Caged, Spawn::Scripting] {
+            let mut cmd = tokio::process::Command::new("fl-probe");
+            cmd.env("PATH", "bin").current_dir(&dir);
+            let refused = prepare(&mut cmd, how).unwrap_err().to_string();
+            assert!(refused.contains("relative PATH"), "{refused}");
+        }
+        let mut cmd = tokio::process::Command::new("fl-probe");
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", dir.join("bin").display()),
+            )
+            .env("FL_ONLY", "kept")
+            .stdout(std::process::Stdio::piped());
+        prepare_with(&mut cmd, Spawn::Caged, EnvBase::Cleared).unwrap();
+        let out = cmd.output().await.unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("ran") && text.contains("FL_ONLY=kept"),
+            "{text}"
+        );
+        assert!(!text.contains("HOME="), "{text}");
     }
 
     /// Marks are unique and name the app's process.

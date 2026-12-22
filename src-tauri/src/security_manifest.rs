@@ -314,6 +314,10 @@ pub struct ProtectedRows {
     pub name_suffixes: Vec<String>,
     /// Folded name globs no gate writes anywhere (`.zshrc`, `.zcompdump*`).
     pub names_anywhere: Vec<String>,
+    /// Folders in home outside its hidden entries and `~/Library` that the
+    /// XDG variables move settings to, as named and where they really are:
+    /// part of home's settings area, like `~/.config`.
+    pub settings_areas: Vec<PathBuf>,
 }
 
 fn rows_and_real_locations(mut out: Vec<PathBuf>, links: &mut Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1619,6 +1623,38 @@ impl BaseVars {
         }
         out
     }
+
+    /// The folders inside home, below it and outside its hidden entries and
+    /// `~/Library`, that an XDG variable names: tools keep their settings,
+    /// plug-ins and state there as they would in `~/.config` and the others.
+    fn moved_settings_folders(&self) -> Vec<PathBuf> {
+        let Some(h) = &self.home else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (var, _) in XDG_VARS {
+            for x in self.values.get(*var).into_iter().flatten() {
+                if !path_under(x, h) {
+                    continue;
+                }
+                let first = x
+                    .components()
+                    .skip(h.components().count())
+                    .find_map(|c| match c {
+                        std::path::Component::Normal(n) => Some(fold_name(&n.to_string_lossy())),
+                        _ => None,
+                    });
+                let Some(first) = first else {
+                    continue;
+                };
+                if first.starts_with('.') || first == "library" || out.contains(x) {
+                    continue;
+                }
+                out.push(x.clone());
+            }
+        }
+        out
+    }
 }
 
 /// Folders in home that many tools share, never kept whole for one of them.
@@ -1687,7 +1723,9 @@ pub fn cage_write_refusal(
         return Some("it is a system folder".into());
     }
     if let Some(h) = home {
-        if SHARED_HOME_FOLDERS.iter().any(|f| same(dir, &h.join(f))) {
+        if SHARED_HOME_FOLDERS.iter().any(|f| same(dir, &h.join(f)))
+            || rows.settings_areas.iter().any(|f| same(dir, f))
+        {
             return Some("many apps and tools keep their settings there".into());
         }
         if path_under(dir, &h.join("Library/Preferences")) {
@@ -2036,6 +2074,8 @@ struct RunsLaterRows {
     /// Folders the shells search for programs, whose entries' targets and
     /// code are protected with them.
     program_dirs: Vec<PathBuf>,
+    /// See [`ProtectedRows::settings_areas`].
+    settings_areas: Vec<PathBuf>,
 }
 
 impl RunsLaterRows {
@@ -2105,6 +2145,7 @@ impl RunsLaterRows {
             .into_iter()
             .map(|(folder, names, except)| StartupCodeFolder::new(folder, &names, &except))
             .collect();
+        rows.settings_areas = vars.moved_settings_folders();
         rows
     }
 
@@ -2317,7 +2358,9 @@ impl ProtectedRows {
         // pattern already covers.
         prune_covered(&mut write, &startup_code);
         prune_covered(&mut sandbox_deny, &[]);
+        let settings_areas = rows_and_real_locations(later.settings_areas.clone(), &mut links);
         ProtectedRows {
+            settings_areas,
             read,
             write,
             sandbox_deny,
@@ -3867,6 +3910,32 @@ mod tests {
         }
         assert!(!rows.blocks_write(&x.join("config/someapp/x.json")));
         assert!(!rows.blocks_write(&x.join("data/notes.txt")));
+    }
+
+    /// An XDG folder moved to a folder in home that is not hidden is part of
+    /// home's settings area, whether the app's environment or a startup file
+    /// moves it; one that stays hidden, or leaves home, adds nothing.
+    #[test]
+    fn moved_xdg_folders_join_the_settings_area() {
+        let (_t, home) = throwaway_home();
+        std::fs::write(
+            home.join(".zshrc"),
+            "export XDG_CONFIG_HOME=$HOME/cfg\nexport XDG_DATA_HOME=$HOME/.data2\n",
+        )
+        .unwrap();
+        let state = home.join("state");
+        let env = |k: &str| match k {
+            "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
+            "XDG_CACHE_HOME" => Some(OsString::from("/elsewhere/cache")),
+            _ => None,
+        };
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &env);
+        assert!(rows.settings_areas.contains(&home.join("cfg")), "{rows:?}");
+        assert!(rows.settings_areas.contains(&state), "{rows:?}");
+        assert_eq!(rows.settings_areas.len(), 2, "{:?}", rows.settings_areas);
+        // Nor can commands be allowed to write there.
+        let why = cage_write_refusal(&home.join("cfg"), Some(&home), &rows, false);
+        assert!(why.is_some_and(|w| w.contains("settings")));
     }
 
     /// The twins of protected rows: the other spellings and folders the same
