@@ -4,7 +4,7 @@ import { ShieldCheck, Lock, Cloud, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { api, type ProxyStatus } from "../lib/tauri-api";
 import { AuditLog } from "./AuditLog";
-import type { SandboxStatus, ServerStatus } from "../types";
+import type { SandboxStatus, ServerStatus, WriteFolder } from "../types";
 import {
   cloudProviderLabel,
   isCloudModel,
@@ -73,6 +73,7 @@ export function PrivacyPanel({
   >(null);
   // Shell sandbox state; null = not known (not asked yet, or the check failed).
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
+  const [writeFolders, setWriteFolders] = useState<WriteFolder[]>([]);
 
   // Outbound proxy (Tor/SOCKS). `proxy` is the editable input; `proxyStatus`
   // is the live state of whatever is currently saved.
@@ -182,6 +183,13 @@ export function PrivacyPanel({
         setSandbox(await api.agentSandboxStatus());
       } catch {
         setSandbox(null);
+      }
+      try {
+        setWriteFolders(
+          (await api.agentWriteFoldersList()).filter((f) => !f.refused),
+        );
+      } catch {
+        setWriteFolders([]);
       }
       try {
         const s = await api.settingsGet();
@@ -355,7 +363,7 @@ export function PrivacyPanel({
               data-testid="privacy-sandbox"
             >
               {sandbox.active
-                ? "Shell sandbox: on. It limits what shell commands and code the agent runs can read and change. It reduces the risk but does not remove it, so approve only commands you trust."
+                ? `Shell sandbox: on. Shell commands and code the agent runs write only in the workspace, temporary folders, package caches${writeFolders.length > 0 ? ` and ${writeFolders.map((f) => f.path).join(", ")}` : ""} (Agent settings › Folders commands may write to). They can't change startup or settings files, use the clipboard, mount or eject disks or use Froglips' macOS permissions, and what they start stops when the command ends. It reduces the risk but does not remove it, so approve only commands you trust.`
                 : `Shell sandbox: off${sandbox.reason ? ` (${sandbox.reason})` : ""}. Shell, code and AppleScript tools are refused until it is available again.`}
             </p>
           )}

@@ -701,6 +701,13 @@ export interface SandboxStatus {
   reason: string | null;
 }
 
+/** A folder the person added that sandboxed commands may write to. */
+export interface WriteFolder {
+  path: string;
+  /** Why commands may not write there now (it became protected), if so. */
+  refused: string | null;
+}
+
 export interface EditResult {
   replacements: number;
   new_size: number;

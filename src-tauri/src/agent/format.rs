@@ -727,7 +727,7 @@ async fn format_file(tool: Tool, program: &Path, file: PathBuf) -> Result<Format
         .current_dir(stage.file.parent().unwrap_or(&stage.tree))
         .stdin(std::fs::File::open(stage.input()).map_err(io_err)?)
         .kill_on_drop(true);
-    let run = capped_output(cmd, MAX_WRITE_BYTES, true);
+    let run = capped_output(cmd, MAX_WRITE_BYTES, super::cage::Spawn::Caged);
     let (out, err, mut exit_code) = match tokio::time::timeout(FORMAT_TIMEOUT, run).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(io_err(e)),

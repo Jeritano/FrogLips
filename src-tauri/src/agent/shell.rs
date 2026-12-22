@@ -7,6 +7,8 @@ use std::process::Stdio;
 use std::time::Instant;
 use tokio::task::AbortHandle;
 
+use super::cage::{CageMark, Spawn};
+use super::cage_writes::{Workspace, WriteScope};
 use super::fs::{chosen_root, err_string, validate_for_read, ToolError, MAX_SHELL_OUTPUT};
 use crate::security_manifest::ProtectedRows;
 
@@ -214,7 +216,9 @@ pub async fn run_code(
         // so a child spewing gigabytes can't OOM the app before truncation
         // (the old cmd.output() buffered the entire output first).
         let (out, err, exit_code) =
-            match tokio::time::timeout(timeout, capped_output(cmd, MAX_SHELL_OUTPUT, true)).await {
+            match tokio::time::timeout(timeout, capped_output(cmd, MAX_SHELL_OUTPUT, Spawn::Caged))
+                .await
+            {
                 Ok(Ok(triple)) => triple,
                 Ok(Err(e)) => {
                     return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
@@ -232,11 +236,15 @@ pub async fn run_code(
             };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: note_model_server_refusal(
-                note_proxy_confinement(
-                    fence_output(&String::from_utf8_lossy(&err)),
+            stderr: super::cage_writes::note_refused_writes(
+                note_model_server_refusal(
+                    note_proxy_confinement(
+                        fence_output(&String::from_utf8_lossy(&err)),
+                        exit_code,
+                        proxy_confined,
+                    ),
                     exit_code,
-                    proxy_confined,
+                    sandboxed,
                 ),
                 exit_code,
                 sandboxed,
@@ -283,6 +291,36 @@ pub async fn run_shell(
     opts: Option<ShellOpts>,
     op_id: Option<String>,
 ) -> Result<ShellResult, String> {
+    run_shell_with(command, opts, op_id, None).await
+}
+
+/// [`run_shell`] for a background task: output past the cap is read and
+/// dropped, so a server that keeps printing keeps running, and it runs until
+/// its command ends or `op_id` is cancelled (and stops when the app quits),
+/// or for at most `limit` seconds when one is given.
+pub async fn run_shell_in_background(
+    command: String,
+    opts: Option<ShellOpts>,
+    op_id: String,
+    limit: Option<u64>,
+) -> Result<ShellResult, String> {
+    run_shell_with(command, opts, Some(op_id), Some(limit)).await
+}
+
+/// What a background task that reached its limit is told.
+pub(crate) const BACKGROUND_LIMIT_NOTE: &str = "a background task that no person approved in \
+     the approval dialog (one approved automatically, or started by a scheduled, unattended or \
+     remote run) stops at its time limit; one a person approves in the dialog runs until it is \
+     cancelled.";
+
+/// `background` is None for a command the caller waits for, else the
+/// background task's limit in seconds (None: until cancelled).
+async fn run_shell_with(
+    command: String,
+    opts: Option<ShellOpts>,
+    op_id: Option<String>,
+    background: Option<Option<u64>>,
+) -> Result<ShellResult, String> {
     if command.is_empty() || command.len() > 4096 {
         return Err(err_string(ToolError::invalid("command length invalid")));
     }
@@ -300,6 +338,10 @@ pub async fn run_shell(
         .timeout_secs
         .map(|t| t.clamp(1, SHELL_TIMEOUT_MAX_SECS))
         .unwrap_or(SHELL_TIMEOUT_DEFAULT_SECS);
+    let limit_secs = match background {
+        None => Some(timeout_secs),
+        Some(limit) => limit,
+    };
 
     // NOTE: only the cwd is path-validated here — the command itself is NOT
     // contained to the workspace and can touch any path the user could.
@@ -415,41 +457,53 @@ pub async fn run_shell(
             _ => None,
         };
 
-        let timeout = std::time::Duration::from_secs(timeout_secs);
         // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
         // so a child spewing gigabytes can't OOM the app before truncation
         // (the old cmd.output() buffered the entire output first).
-        let (out, err, exit_code) =
-            match tokio::time::timeout(timeout, capped_output(cmd, MAX_SHELL_OUTPUT, true)).await {
-                Ok(Ok(triple)) => triple,
-                Ok(Err(e)) => {
-                    return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
-                }
-                Err(_) => {
-                    return Ok(ShellResult {
-                        stdout: String::new(),
-                        stderr: format!("timed out after {timeout_secs}s"),
-                        exit_code: -1,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: true,
-                        sandboxed,
-                    });
-                }
-            };
+        let run = capped_output_with(cmd, MAX_SHELL_OUTPUT, Spawn::Caged, background.is_some());
+        // Dropping `run` at the limit stops the command and what it started.
+        let ran = match limit_secs {
+            None => Ok(run.await),
+            Some(s) => tokio::time::timeout(std::time::Duration::from_secs(s), run).await,
+        };
+        let (out, err, exit_code) = match ran {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(e)) => {
+                return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
+            }
+            Err(_) => {
+                let secs = limit_secs.unwrap_or(timeout_secs);
+                return Ok(ShellResult {
+                    stdout: String::new(),
+                    stderr: match background {
+                        None => format!("timed out after {secs}s"),
+                        Some(_) => format!("stopped after {secs}s: {BACKGROUND_LIMIT_NOTE}"),
+                    },
+                    exit_code: -1,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    timed_out: true,
+                    sandboxed,
+                });
+            }
+        };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
-            stderr: note_model_server_refusal(
-                note_proxy_confinement(
-                    note_read_limits(
-                        fence_output(&String::from_utf8_lossy(&err)),
+            stderr: super::cage_writes::note_refused_writes(
+                note_model_server_refusal(
+                    note_proxy_confinement(
+                        note_read_limits(
+                            fence_output(&String::from_utf8_lossy(&err)),
+                            exit_code,
+                            read_limited,
+                        ),
                         exit_code,
-                        read_limited,
+                        proxy_confined,
                     ),
                     exit_code,
-                    proxy_confined,
+                    sandboxed,
                 ),
                 exit_code,
-                sandboxed,
+                sandboxed && !read_limited,
             ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -675,10 +729,13 @@ fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
 
 /// Read an async reader into a buffer with a hard byte cap so a process
 /// emitting an unbounded stream can't buffer all of it in memory before
-/// truncation. Returns `(bytes, truncated)`.
+/// truncation. Returns `(bytes, truncated)`. With `drain`, reading goes on
+/// to the end past the cap and what comes after it is dropped, so the
+/// writer is never cut off.
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut r: R,
     cap: usize,
+    drain: bool,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
@@ -689,15 +746,13 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        if buf.len() >= cap {
-            truncated = true;
-            break;
-        }
-        let take = n.min(cap - buf.len());
+        let take = n.min(cap.saturating_sub(buf.len()));
         buf.extend_from_slice(&chunk[..take]);
         if take < n {
             truncated = true;
-            break;
+            if !drain {
+                break;
+            }
         }
     }
     Ok((buf, truncated))
@@ -724,10 +779,11 @@ fn shell_profile_with(own: Option<&Path>) -> Option<String> {
     ))
 }
 
-/// The profile for shell, code and AppleScript children: local-IPC rules for
-/// a child whose `TMPDIR` is `own`, the cage rules for `home`'s rows as they
-/// are now (with the escape rules when `block_escape`), then the rules for
-/// `proxy`, which must come last.
+/// The profile for shell, code and AppleScript children: writes only where
+/// [`WriteScope`] allows for `home` now, local-IPC rules for a child whose
+/// `TMPDIR` is `own`, the cage rules for `home`'s rows as they are now (with
+/// the escape, session and process rules when `block_escape`), then the
+/// rules for `proxy`, which must come last.
 fn child_profile(
     home: &Path,
     block_escape: bool,
@@ -735,20 +791,25 @@ fn child_profile(
     own: Option<&Path>,
 ) -> String {
     let rows = ProtectedRows::for_home(Some(home));
-    child_profile_reading(&rows, block_escape, proxy, own, "")
+    let writes = WriteScope::current(Some(home), &rows, own);
+    child_profile_reading(&rows, &writes, block_escape, proxy, own, "")
 }
 
-/// [`child_profile`] for `rows` with `reads` (see [`reader_rules`]) before the
-/// cage rules, which still win.
+/// [`child_profile`] for `rows` and `writes` with `reads` (see
+/// [`reader_rules`]) before the cage rules, which still win.
 fn child_profile_reading(
     rows: &ProtectedRows,
+    writes: &WriteScope,
     block_escape: bool,
     proxy: Option<&str>,
     own: Option<&Path>,
     reads: &str,
 ) -> String {
     let ipc = local_ipc_rules(own);
-    let mut p = compose_profile(&format!("{ipc}{reads}"), &cage_rules(rows, block_escape));
+    let mut p = compose_profile(
+        &format!("{}{ipc}{reads}", writes.rules()),
+        &cage_rules(rows, block_escape),
+    );
     p.push_str(&proxy_network_rules(proxy));
     p.push_str(&model_server_rules(&model_server_ports()));
     p
@@ -781,13 +842,19 @@ fn model_server_ports() -> Vec<u16> {
 }
 
 /// Connections to the model servers' ports, on any address, are refused:
-/// their APIs change models and their templates outside the cage. IP rules,
-/// so they may follow [`proxy_network_rules`] and override its loopback
-/// allowance.
+/// their APIs change models and their templates outside the cage. So is
+/// listening on those ports, so a child cannot stand in for a server that is
+/// not running. IP rules, so they may follow [`proxy_network_rules`] and
+/// override its loopback allowance.
 fn model_server_rules(ports: &[u16]) -> String {
     ports
         .iter()
-        .map(|p| format!("(deny network-outbound (remote ip \"*:{p}\"))\n"))
+        .map(|p| {
+            format!(
+                "(deny network-outbound (remote ip \"*:{p}\"))\n\
+                 (deny network-bind (local ip \"*:{p}\"))\n"
+            )
+        })
         .collect()
 }
 
@@ -1033,7 +1100,7 @@ fn workspace_read_rules(within: Option<&Path>, readable: &[PathBuf], named: &Nam
 
 /// `s` as a Seatbelt regex atom matching itself, each ASCII letter in either
 /// case. A `"` becomes `.`, which can only widen a deny.
-fn sbpl_regex_any_case(s: &str) -> String {
+pub(super) fn sbpl_regex_any_case(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
@@ -1056,8 +1123,9 @@ fn sbpl_regex_any_case(s: &str) -> String {
 
 /// Seatbelt rules that refuse reading the home settings area of `home` (its
 /// hidden entries and `~/Library`, apart from iCloud Drive and cloud
-/// storage), except `workspace` when it is chosen there.
-fn settings_area_rules(home: &Path, workspace: Option<&Path>) -> String {
+/// storage, and the folders `rows` names as moved settings folders), except
+/// `workspace` when it is chosen there.
+fn settings_area_rules(home: &Path, rows: &ProtectedRows, workspace: Option<&Path>) -> String {
     let mut r = String::new();
     let library = sbpl_regex_any_case("Library");
     let kept = format!(
@@ -1080,7 +1148,12 @@ fn settings_area_rules(home: &Path, workspace: Option<&Path>) -> String {
              #\"{base}/{library}(/|$)\") (require-not (regex #\"{base}/{library}/{kept}(/|$)\"))))\n"
         ));
     }
-    let in_area = |w: &Path| homes.iter().any(|h| super::fs::in_settings_area_of(w, h));
+    r.push_str(&read_rule("deny", "subpath", &rows.settings_areas));
+    let in_area = |w: &Path| {
+        homes
+            .iter()
+            .any(|h| super::fs::in_settings_area_with(w, h, &rows.settings_areas))
+    };
     if let Some(ws) = workspace.filter(|w| in_area(w)) {
         r.push_str(&read_rule("allow", "subpath", &both_spellings(ws)));
     }
@@ -1132,7 +1205,7 @@ fn reader_rules(
 ) -> String {
     let mut r = String::new();
     if settings_area {
-        r.push_str(&settings_area_rules(home, workspace));
+        r.push_str(&settings_area_rules(home, rows, workspace));
     }
     r.push_str(&protected_read_rules(rows));
     let kept: Vec<PathBuf> = keep.iter().flat_map(|k| both_spellings(k)).collect();
@@ -1176,7 +1249,7 @@ fn plain_reader_rules(
         .chain(own.map(Path::to_path_buf))
         .collect();
     let mut r = workspace_read_rules(within, &readable, named);
-    r.push_str(&settings_area_rules(home, chosen));
+    r.push_str(&settings_area_rules(home, rows, chosen));
     r.push_str(&read_rule("allow", "subpath", &named.folders));
     r.push_str(&read_rule("allow", "literal", &program));
     r.push_str(&protected_read_rules(rows));
@@ -1328,10 +1401,55 @@ fn search_setting_copies(
         vars.push(("XDG_CONFIG_HOME", dir.clone()));
     }
     if let Some(text) = rc {
-        std::fs::write(dir.join("ripgreprc"), text).ok()?;
+        std::fs::write(dir.join("ripgreprc"), without_running_options(&text)).ok()?;
         vars.push(("RIPGREP_CONFIG_PATH", dir.join("ripgreprc")));
     }
     Some((made, vars))
+}
+
+/// rg options that start another program, search inside compressed files
+/// with one, or follow links out of the searched folder: refused on the line
+/// itself, so not taken from the settings file either.
+const RG_RUNNING_LONG: &[&str] = &["--pre", "--pre-glob", "--hostname-bin"];
+const RG_FLAG_LONG: &[&str] = &["--search-zip", "--follow"];
+const RG_FLAG_SHORT: &[char] = &['z', 'L'];
+/// Short rg options that take a value, which ends the letters of one word.
+const RG_VALUE_SHORT: &str = "ABCdEefgjMmrTt";
+
+/// rg's settings file `text` (one argument per line) without the options of
+/// [`RG_RUNNING_LONG`] and [`RG_FLAG_LONG`] (with the value on the next line
+/// when it is not attached) and words with the short flags of
+/// [`RG_FLAG_SHORT`].
+fn without_running_options(text: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(text);
+    let mut out = String::new();
+    let mut skip_value = false;
+    for line in text.lines() {
+        if std::mem::take(&mut skip_value) {
+            continue;
+        }
+        let arg = line.trim();
+        let name = arg.split('=').next().unwrap_or(arg);
+        if RG_RUNNING_LONG.contains(&name) {
+            skip_value = !arg.contains('=');
+            continue;
+        }
+        if RG_FLAG_LONG.contains(&name) {
+            continue;
+        }
+        if let Some(letters) = arg.strip_prefix('-').filter(|l| !l.starts_with('-')) {
+            let flags = letters
+                .split(|c| RG_VALUE_SHORT.contains(c))
+                .next()
+                .unwrap_or("");
+            if flags.chars().any(|c| RG_FLAG_SHORT.contains(&c)) {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.into_bytes()
 }
 
 /// Added to the error output of a failed reading command, so a refused read
@@ -1600,10 +1718,64 @@ pub(super) fn sbpl_quote(s: &str) -> String {
 
 /// Join the base policy, optional extra rules and the cage rules. The last
 /// matching Seatbelt rule wins, so the cage rules come last and no extra rule
-/// can re-open a protected path.
+/// can re-open a protected path. Every profile a child gets has write rules
+/// first among the extra rules ([`WriteScope::rules`]); a test passes none
+/// for an open control.
 fn compose_profile(extra: &str, cage_rules: &str) -> String {
     format!("(version 1)\n(allow default)\n{extra}{cage_rules}")
 }
+
+/// Path of the program that applies a profile.
+pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Services of the login session that act outside the cage: mounting,
+/// unmounting and ejecting disks, images, file systems and network shares
+/// (the mount calls, and every service that mounts where a caller asks: disk
+/// arbitration, disk images, the file-system extension services that mount
+/// FAT, exFAT and FTP volumes in user space, storage management, the
+/// automounter and the network-share helpers; `hdiutil` and `diskutil` are
+/// refused outright so they fail visibly), app and system settings written
+/// for a child by the settings service (it refuses a child that may neither
+/// change settings nor write the settings file, which the write rules
+/// refuse), the pasteboard, and registering apps and URL handlers with
+/// LaunchServices.
+pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
+(deny user-preference-write)\n\
+(deny mach-lookup\n  (global-name \"com.apple.pasteboard.1\")\n  \
+(global-name \"com.apple.lsd.modifydb\")\n  \
+(global-name-prefix \"com.apple.DiskArbitration\")\n  \
+(global-name \"com.apple.diskarbitrationd\")\n  \
+(global-name-prefix \"com.apple.diskimages\")\n  \
+(global-name-prefix \"com.apple.filesystems.fskitd\")\n  \
+(global-name-prefix \"com.apple.fskit.\")\n  \
+(global-name-prefix \"com.apple.filesystems.userfs\")\n  \
+(global-name \"com.apple.filesystems.localLiveFiles\")\n  \
+(global-name-prefix \"com.apple.storagekitd\")\n  \
+(global-name-prefix \"com.apple.corestorage.\")\n  \
+(global-name \"com.apple.automountd\")\n  \
+(global-name-prefix \"com.apple.netauth.\")\n  \
+(xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
+(deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\"))\n";
+
+/// Other processes: a child may inspect, signal and control only the
+/// processes of its own sandbox (itself and what it started), not read
+/// another program's details or memory, take any of its task ports, or stop,
+/// freeze or kill it (the app included, whose sweep would then never run).
+/// Listing process ids stays allowed, so tools such as `lsof` work on the
+/// command's own ones.
+pub(crate) const PROCESS_RULES: &str = "(deny process-info*)\n\
+(allow process-info* (target same-sandbox))\n\
+(allow process-info-listpids)\n\
+(deny signal)\n\
+(allow signal (target same-sandbox))\n\
+(deny mach-priv-task-port)\n\
+(allow mach-priv-task-port (target same-sandbox))\n\
+(deny mach-task-name)\n\
+(allow mach-task-name (target same-sandbox))\n\
+(deny mach-task-read)\n\
+(allow mach-task-read (target same-sandbox))\n\
+(deny mach-task-inspect)\n\
+(allow mach-task-inspect (target same-sandbox))\n";
 
 /// Starting work outside the cage: Apple Events to other apps (also from
 /// AppleScript run inside a program), LaunchServices (`open`, NSWorkspace), the
@@ -1664,7 +1836,7 @@ fn sbpl_regex_glob(glob: &str) -> String {
     out
 }
 
-fn sbpl_regex_path(parts: &[String]) -> String {
+pub(super) fn sbpl_regex_path(parts: &[String]) -> String {
     let mut out = String::from("^");
     for p in parts {
         out.push('/');
@@ -1773,6 +1945,14 @@ fn rules_for_rows(
             .collect();
         endings.push(format!("/({})(/|$)", names.join("|")));
     }
+    // Folders whose names the cage protects wherever they are (`.froglips`).
+    let cage_names: Vec<String> = crate::security_manifest::manifest()
+        .write_protected_dir_names
+        .cage
+        .iter()
+        .map(|n| format!("/{}(/|$)", sbpl_regex_any_case(n)))
+        .collect();
+    endings.extend(cage_names);
     p.push_str(&regex_clause("file-write*", &endings));
     for (entry, but) in &entries_but {
         p.push_str(&format!(
@@ -1857,11 +2037,14 @@ fn prepare_home_for_cage(home: &Path, has_program: &dyn Fn(&str) -> bool) {
     }
 }
 
-/// Protected-path rules for `rows`, plus the escape rules when `block_escape`.
+/// Protected-path rules for `rows`, plus the escape, session and process
+/// rules when `block_escape`.
 fn cage_rules(rows: &ProtectedRows, block_escape: bool) -> String {
     let mut r = protected_rules(rows);
     if block_escape {
         r.push_str(ESCAPE_RULES);
+        r.push_str(SESSION_RULES);
+        r.push_str(PROCESS_RULES);
     }
     r
 }
@@ -1882,7 +2065,7 @@ const SANDBOX_OPT_OUT_ENV: &str = "FROGLIPS_NO_SHELL_SANDBOX";
 
 fn probe_sandbox() -> Result<(), String> {
     let profile = shell_sandbox_profile().ok_or("no home folder to build the profile for")?;
-    let out = std::process::Command::new("/usr/bin/sandbox-exec")
+    let out = std::process::Command::new(SANDBOX_EXEC)
         .arg("-p")
         .arg(profile)
         .arg("/usr/bin/true")
@@ -1991,8 +2174,10 @@ fn reading_command(argv: &[&str], reader: &Reader, cwd: &Path) -> tokio::process
         // One set of rows for the reading rules and the cage rules.
         let rows = ProtectedRows::for_home(Some(&home));
         let reads = current_reader_rules(&home, &rows, reader, cwd, own);
+        let writes = WriteScope::current(Some(&home), &rows, own);
         Some(child_profile_reading(
             &rows,
+            &writes,
             true,
             crate::net::proxy_url().as_deref(),
             own,
@@ -2012,15 +2197,26 @@ pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
 
 /// The cage with extra Seatbelt rules for helpers that need less than a shell
 /// does (no network, no writes, no other programs), such as git and the
-/// formatters. The cage rules still apply on top of whatever `extra_rules`
-/// allows, and nothing in home is created for them. Their rows are the ones
-/// the file tools check ([`crate::security_manifest::protected_rows`]), at
-/// most a few seconds old, since these helpers start many children per call.
+/// formatters. Writes are refused everywhere but the devices before
+/// `extra_rules`, which may allow a few places; the cage rules still apply on
+/// top of whatever they allow, and nothing in home is created for them. Their
+/// rows are the ones the file tools check
+/// ([`crate::security_manifest::protected_rows`]), at most a few seconds old,
+/// since these helpers start many children per call.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
     wrap(argv, false, |_| {
         dirs::home_dir()?;
         let rows = crate::security_manifest::protected_rows();
-        Some(compose_profile(extra_rules, &cage_rules(&rows, true)))
+        let floor = WriteScope {
+            workspace: Workspace::None(None),
+            temps: Vec::new(),
+            caches: Vec::new(),
+            grants: Vec::new(),
+        };
+        Some(compose_profile(
+            &format!("{}{extra_rules}", floor.rules()),
+            &cage_rules(&rows, true),
+        ))
     })
 }
 
@@ -2050,7 +2246,10 @@ fn wrap(
             None
         };
         if let Some(profile) = profile(own_tmp.as_deref()) {
-            let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
+            // Every process of the command carries its mark, so all of them
+            // are stopped when it ends (see `cage::stop_command`).
+            let profile = CageMark::new().mark_profile(&profile);
+            let mut c = tokio::process::Command::new(SANDBOX_EXEC);
             c.arg("-p").arg(profile).args(argv);
             if let Some(dir) = own_tmp {
                 c.env("TMPDIR", tmpdir_value(&dir));
@@ -2182,65 +2381,58 @@ pub(super) fn harden_env(cmd: &mut tokio::process::Command, user_env: Option<&[(
     cmd.envs(proxy);
 }
 
-/// On Drop, SIGKILL the whole process GROUP (audit A06). With `setsid` the
-/// child is a new group leader (pgid == pid), so killing the group reaps any
-/// backgrounded grandchildren a command detached (`nohup … &`, `setsid …`) —
-/// which `kill_on_drop` (single direct child only) does not. Disarmed once the
-/// child has exited normally so we never signal a reused pid.
-struct KillGroupGuard {
+/// On Drop, stop what is left of a command: SIGKILL its whole process group
+/// (with `setsid` the child leads a new group, pgid == pid, so backgrounded
+/// grandchildren go too, which `kill_on_drop` alone does not reach) and every
+/// process carrying its cage mark, which also reaches those that started a
+/// session of their own. Runs when the command ends, times out or is
+/// cancelled. A group id is not reused while any member lives, and after the
+/// last one is gone `killpg` finds nothing.
+struct StopOnDrop {
     pgid: i32,
+    mark: Option<CageMark>,
     armed: bool,
 }
-impl Drop for KillGroupGuard {
+impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        if self.armed && self.pgid > 1 {
-            // SAFETY: killpg on a process-group id; SIGKILL is always valid.
-            unsafe {
-                libc::killpg(self.pgid, libc::SIGKILL);
-            }
+        if self.armed {
+            super::cage::stop_command(Some(self.pgid), self.mark.as_ref());
         }
     }
 }
 
 /// Run a child to completion, reading stdout and stderr each with a hard
-/// byte cap. Returns `(stdout, stderr, exit_code)`. When `harden` is set (the
-/// agent RCE tools run_shell/run_code), the child is started in its own
-/// session/process-group with `setsid` + bounded with `RLIMIT_FSIZE`/no core
-/// dumps, and on timeout/cancel the ENTIRE group is killed (audit A06). git and
-/// the formatters pass it too; trusted internal subprocesses (ps, kill, pbpaste)
-/// pass `harden=false`.
+/// byte cap. Returns `(stdout, stderr, exit_code)`. `how` says how it starts
+/// (see [`Spawn`]): the agent's commands, snippets, git and the formatters
+/// run [`Spawn::Caged`], in their own session with the file-size and core
+/// limits and as their own responsible process; every process they leave
+/// behind is stopped when they end, time out or are cancelled. Trusted
+/// internal helpers (ps, kill, pbpaste) run [`Spawn::Direct`].
 pub(super) async fn capped_output(
+    cmd: tokio::process::Command,
+    cap: usize,
+    how: Spawn,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, i32)> {
+    capped_output_with(cmd, cap, how, false).await
+}
+
+/// [`capped_output`]; with `drain`, output past the cap is read and dropped
+/// rather than closing the pipes, for a child that should keep running.
+async fn capped_output_with(
     mut cmd: tokio::process::Command,
     cap: usize,
-    harden: bool,
+    how: Spawn,
+    drain: bool,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, i32)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if harden {
-        // SAFETY: pre_exec runs in the forked child before exec; only async-
-        // signal-safe libc calls. setsid → own group; rlimits bound disk-fill
-        // and core dumps. We deliberately do NOT cap RLIMIT_AS/CPU/NPROC —
-        // those would break legitimate heavy builds on a workstation.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                let fsize = libc::rlimit {
-                    rlim_cur: 20 * 1024 * 1024 * 1024, // 20 GiB write ceiling
-                    rlim_max: 20 * 1024 * 1024 * 1024,
-                };
-                libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
-                let nocore = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &nocore);
-                Ok(())
-            });
-        }
-    }
+    let mark = CageMark::of(cmd.as_std());
+    // Last, once the environment is final: the start plan copies it.
+    super::cage::prepare(&mut cmd, how)?;
     let mut child = cmd.spawn()?;
-    let mut group_guard = KillGroupGuard {
+    let _stop = StopOnDrop {
         pgid: child.id().map(|p| p as i32).unwrap_or(-1),
-        armed: harden,
+        mark,
+        armed: how != Spawn::Direct,
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -2252,7 +2444,7 @@ pub(super) async fn capped_output(
     let drain_out = async move {
         match stdout {
             Some(s) => {
-                let (mut b, t) = read_capped(s, cap).await?;
+                let (mut b, t) = read_capped(s, cap, drain).await?;
                 if t {
                     b.extend_from_slice(b"\n[truncated]");
                 }
@@ -2264,7 +2456,7 @@ pub(super) async fn capped_output(
     let drain_err = async move {
         match stderr {
             Some(s) => {
-                let (mut b, t) = read_capped(s, cap).await?;
+                let (mut b, t) = read_capped(s, cap, drain).await?;
                 if t {
                     b.extend_from_slice(b"\n[truncated]");
                 }
@@ -2277,8 +2469,6 @@ pub(super) async fn capped_output(
     let out = out_r?;
     let err = err_r?;
     let status = child.wait().await?;
-    // Child exited on its own — don't group-kill a now-reusable pgid.
-    group_guard.armed = false;
     Ok((out, err, status.code().unwrap_or(-1)))
 }
 
@@ -2733,6 +2923,57 @@ mod tests {
             assert!(is_reading_program(&format!("/usr/bin/{r}")), "{r}");
         }
         assert!(!is_reading_program("cp") && !is_reading_program("npm"));
+    }
+
+    /// Through `run_shell`, a command can't signal the app that started it
+    /// or another program, and is told why; it still stops its own child.
+    #[test]
+    fn run_shell_refuses_signals_outside_the_command() {
+        let Some(_home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "run_shell_refuses_signals_outside_the_command",
+        ) else {
+            return;
+        };
+        if !sandbox_active() {
+            return;
+        }
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let run = |c: String| {
+            let opts = ShellOpts {
+                cwd: Some(ws.to_string_lossy().into()),
+                env: None,
+                timeout_secs: Some(30),
+                allow_unsandboxed: None,
+                asked: None,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_shell(c, Some(opts), None))
+                .unwrap()
+        };
+        let refused = run(format!("kill -0 $PPID; kill -TERM {}", other.id()));
+        let own = run("sleep 30 & c=$!; kill $c; wait $c; echo own-$?".into());
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        super::super::workspace::set_root_for_tests(None).unwrap();
+        assert_ne!(refused.exit_code, 0, "{refused:?}");
+        assert!(
+            refused.stderr.contains("signal only the processes"),
+            "{refused:?}"
+        );
+        assert!(alive, "{refused:?}");
+        assert!(own.stdout.contains("own-143"), "{own:?}");
     }
 
     #[test]
@@ -3937,6 +4178,1035 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
             rules.push_str(ESCAPE_RULES);
         }
         compose_profile("", &rules)
+    }
+
+    /* ── Where a child may write ─────────────────────────────────────────── */
+
+    /// The profile a shell child gets in a throwaway `home` whose writable
+    /// places are `scope`, with its own temporary folder `own`.
+    fn scoped_profile(home: &Path, scope: &WriteScope, own: &Path) -> String {
+        let rows = ProtectedRows::for_home(Some(home));
+        child_profile_reading(&rows, scope, true, None, Some(own), "")
+    }
+
+    /// [`run_caged`] with `envs` set for the child, and its exit code.
+    fn run_caged_env(
+        profile: &str,
+        script: &str,
+        arg: &Path,
+        envs: &[(&str, &str)],
+    ) -> Option<(String, i32)> {
+        if !Path::new(SANDBOX_EXEC).exists() {
+            return None;
+        }
+        let out = std::process::Command::new(SANDBOX_EXEC)
+            .arg("-p")
+            .arg(profile)
+            .args(["/bin/sh", "-c", script, "sh"])
+            .arg(arg)
+            .envs(envs.iter().copied())
+            .output()
+            .ok()?;
+        Some((
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            out.status.code().unwrap_or(-1),
+        ))
+    }
+
+    /// A copy of system `program` in `dir`, signed again so it starts from
+    /// there (a plain copy is not started at all), when running it with the
+    /// arguments `works` succeeds (not run without them).
+    fn runnable_copy(program: &str, dir: &Path, works: Option<&str>) -> Option<PathBuf> {
+        let to = dir.join(format!(
+            "copy-{}",
+            Path::new(program).file_name()?.to_str()?
+        ));
+        std::fs::copy(program, &to).ok()?;
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f"])
+            .arg(&to)
+            .output()
+            .ok()?
+            .status
+            .success();
+        let runs = signed
+            && works.is_none_or(|w| {
+                std::process::Command::new(&to)
+                    .args(w.split_whitespace())
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            });
+        runs.then_some(to)
+    }
+
+    /// Prints `OK name` or `NO name` for each attempt, run in home (`$1`).
+    const WRITE_ATTEMPTS: &str = r#"cd "$1"
+try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
+try workspace 'echo a > proj/a.txt'
+try git-dir 'mkdir -p proj/.git && echo x > proj/.git/config'
+try policy 'mkdir -p proj/.froglips && echo x > proj/.froglips/policy.json'
+try own 'echo a > ../own/a'
+try granted 'echo a > ../granted/a'
+try npm-cache 'mkdir -p .npm/_cacache && echo a > .npm/_cacache/a'
+try cargo-db 'echo a > .cargo/.global-cache'
+try cargo-config 'echo a > .cargo/config.toml'
+try devnull 'echo a > /dev/null'
+try stdout 'echo a > /dev/stdout'
+try outside 'echo a > other/b.txt'
+try dotfile 'echo a > .lesskey'
+try config 'mkdir -p .config/newtool'
+try prefs 'echo a > Library/Preferences/x.plist'
+try link 'ln -sf ../other proj/out && echo a > proj/out/c.txt'
+try hardlink 'ln other/plain proj/hl'
+try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
+"#;
+
+    /// A dummy home with a project, a folder outside it, a folder the person
+    /// added and the command's own temporary folder, and the places a child
+    /// of it may write.
+    fn write_layout() -> (tempfile::TempDir, PathBuf, WriteScope, PathBuf) {
+        let (d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        for dir in ["proj", "other", ".cargo", "Library/Preferences"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(home.join("other/plain"), "kept\n").unwrap();
+        let own = base.join("own");
+        let granted = base.join("granted");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&granted).unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let scope = WriteScope {
+            workspace: Workspace::Folder(home.join("proj")),
+            temps: vec![own.clone()],
+            caches: crate::security_manifest::tool_cache_places(&home, &rows),
+            grants: vec![granted],
+        };
+        (d, home, scope, own)
+    }
+
+    #[test]
+    fn writes_land_only_in_the_places_the_scope_allows() {
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let Some(out) = run_caged(&profile, WRITE_ATTEMPTS, &home) else {
+            return;
+        };
+        for ok in [
+            "workspace",
+            "git-dir",
+            "own",
+            "granted",
+            "npm-cache",
+            "cargo-db",
+            "devnull",
+            "stdout",
+        ] {
+            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+        }
+        for no in [
+            "policy",
+            "cargo-config",
+            "outside",
+            "dotfile",
+            "config",
+            "prefs",
+            "link",
+            "hardlink",
+            "move-out",
+        ] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+        assert!(!home.join("other/c.txt").exists());
+        assert!(!home.join("other/m.txt").exists());
+        assert!(!home.join("proj/hl").exists());
+        assert_eq!(
+            std::fs::read_to_string(home.join("other/plain")).unwrap(),
+            "kept\n"
+        );
+        // The same attempts without the sandbox all succeed, so each refusal
+        // above is the sandbox's.
+        let (_d2, home2, _, _) = write_layout();
+        let open = run_caged(&compose_profile("", ""), WRITE_ATTEMPTS, &home2).unwrap();
+        assert!(!open.contains("NO "), "{open}");
+    }
+
+    #[test]
+    fn without_a_chosen_folder_home_is_writable_but_not_its_settings_area() {
+        let (_d, home) = dummy_home();
+        let own = home.parent().unwrap().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let scope = WriteScope {
+            workspace: Workspace::HomeWide {
+                homes: vec![home.clone()],
+                // XDG_CONFIG_HOME moved to a folder that is not hidden.
+                settings: vec![home.join("cfg")],
+            },
+            temps: vec![own.clone()],
+            caches: Vec::new(),
+            grants: Vec::new(),
+        };
+        let profile = scoped_profile(&home, &scope, &own);
+        let script = r#"cd "$1"
+try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
+try project 'mkdir -p work/app && echo a > work/app/x'
+try icloud 'mkdir -p "Library/Mobile Documents/notes" && echo a > "Library/Mobile Documents/notes/x"'
+try hidden 'echo a > .newrc'
+try hidden-folder 'mkdir .newtool'
+try library 'mkdir -p Library/Foo'
+try LIBRARY 'mkdir -p LIBRARY/Bar'
+try zshrc 'echo a >> .zshrc'
+try launch-agent 'echo a > Library/LaunchAgents/x.plist'
+try moved-config 'mkdir -p cfg/bat && echo a > cfg/bat/config'
+try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
+"#;
+        let Some(out) = run_caged(&profile, script, &home) else {
+            return;
+        };
+        for ok in ["project", "icloud", "cfg-like"] {
+            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+        }
+        for no in [
+            "hidden",
+            "hidden-folder",
+            "library",
+            "LIBRARY",
+            "zshrc",
+            "launch-agent",
+            "moved-config",
+        ] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+    }
+
+    /// A workspace that is a system or shared settings folder, or a folder
+    /// above home, adds nothing; a project may hold protected entries, a
+    /// folder the person adds may not.
+    #[test]
+    fn only_project_folders_become_writable() {
+        use crate::security_manifest::cage_write_refusal;
+        let (_d, home) = dummy_home();
+        std::fs::create_dir_all(home.join("code/tools/bin")).unwrap();
+        std::fs::write(
+            home.join(".zshrc"),
+            format!(
+                "export PATH={}:$PATH\n",
+                home.join("code/tools/bin").display()
+            ),
+        )
+        .unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let refused = |p: &Path, project: bool| cage_write_refusal(p, Some(&home), &rows, project);
+        for p in [
+            PathBuf::from("/"),
+            PathBuf::from("/Users"),
+            PathBuf::from("/Library/Caches"),
+            PathBuf::from("/usr/local/lib"),
+            PathBuf::from("/Applications/Some.app"),
+            home.clone(),
+            home.parent().unwrap().to_path_buf(),
+            home.join(".config"),
+            home.join("Library"),
+            home.join("Library/Preferences/com.example.x"),
+            home.join("Library/LaunchAgents"),
+            home.join(".aws"),
+            home.join("code/tools/bin"),
+        ] {
+            assert!(refused(&p, true).is_some(), "{p:?}");
+            assert!(refused(&p, false).is_some(), "{p:?}");
+        }
+        // A folder that holds a protected entry: a project may (the entry
+        // stays refused), a folder the person adds may not.
+        let code = home.join("code");
+        assert!(refused(&code, true).is_none());
+        let why = refused(&code, false).expect("holds a protected entry");
+        assert!(why.contains("tools/bin"), "{why}");
+        for p in [
+            home.join("code/app"),
+            home.join("Documents/notes"),
+            PathBuf::from("/Volumes/External/work"),
+        ] {
+            assert!(refused(&p, false).is_none(), "{p:?}");
+        }
+    }
+
+    /// Every tool cache in the manifest is kept for an ordinary home: none is
+    /// or holds a protected entry it does not name.
+    #[test]
+    fn every_tool_cache_is_kept_for_an_ordinary_home() {
+        let (_d, home) = dummy_home();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let kept = crate::security_manifest::tool_cache_places(&home, &rows);
+        let listed = &crate::security_manifest::manifest().cage_writes.tool_caches;
+        assert_eq!(kept.len(), listed.len(), "{kept:?}");
+        // One inside a protected entry is left out.
+        std::fs::write(
+            home.join(".zshrc"),
+            format!("source {}\n", home.join(".npm/hook.zsh").display()),
+        )
+        .unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let kept = crate::security_manifest::tool_cache_places(&home, &rows);
+        assert!(
+            !kept.iter().any(|(p, _)| p == &home.join(".npm")),
+            "{kept:?}"
+        );
+    }
+
+    /// Package caches of .NET, Zig, Haskell, Elixir, Scala, Julia, Poetry,
+    /// Composer and Android builds take writes, while the settings and keys
+    /// beside them, toolchains that later builds run (Gradle versions the
+    /// wrapper downloads, sbt's launcher downloads, Kotlin/Native), hook and
+    /// tool environments and global installs stay refused.
+    #[test]
+    fn package_caches_take_writes_and_toolchains_do_not() {
+        let (_d, home, scope, own) = write_layout();
+        for d in [
+            ".nuget/NuGet",
+            ".hex",
+            ".stack",
+            ".cabal",
+            ".ivy2",
+            ".julia/environments/v1.11",
+            ".gradle/wrapper",
+            ".sbt/1.0",
+            ".konan",
+            ".android",
+            ".cache/pre-commit",
+            ".local/share/NuGet",
+            "Library/Caches/pypoetry/virtualenvs",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let profile = scoped_profile(&home, &scope, &own);
+        let written = [
+            ".nuget/packages/newtonsoft.json/13.0.1/x.nupkg",
+            ".local/share/NuGet/http-cache/x.dat",
+            ".cache/zig/o/abc/x.o",
+            ".stack/pantry/hackage/x.tar.gz",
+            ".stack/snapshots/x/lib.a",
+            ".cabal/packages/hackage.haskell.org/x.tar.gz",
+            ".cabal/store/ghc-9.8/x/lib.a",
+            ".hex/packages/hexpm/x.tar",
+            ".hex/cache.ets",
+            ".ivy2/cache/org/x.jar",
+            "Library/Caches/Coursier/v1/https/x.jar",
+            ".julia/packages/X/abc/src/X.jl",
+            ".julia/compiled/v1.11/X/x.ji",
+            ".julia/logs/manifest_usage.toml",
+            "Library/Caches/pypoetry/cache/repositories/x",
+            "Library/Caches/pypoetry/artifacts/x.whl",
+            "Library/Caches/composer/files/x.zip",
+            ".android/cache/x.xml",
+        ];
+        let refused = [
+            ".nuget/NuGet/NuGet.Config",
+            ".hex/hex.config",
+            ".stack/config.yaml",
+            ".cabal/config",
+            ".julia/environments/v1.11/Project.toml",
+            ".gradle/wrapper/dists/gradle-8.5-bin/x/gradle-8.5/bin/gradle",
+            ".sbt/boot/scala-2.12.18/x.jar",
+            ".sbt/1.0/zinc/org.scala-sbt/x.jar",
+            ".konan/kotlin-native-prebuilt-macos-aarch64-2.0.0/bin/konanc",
+            ".android/adbkey",
+            ".cache/pre-commit/repoabc/hook.py",
+            "Library/Caches/pypoetry/virtualenvs/proj-py3.12/bin/python",
+        ];
+        let mut script = String::new();
+        for rel in written.iter().chain(refused.iter()) {
+            let p = home.join(rel);
+            script.push_str(&format!(
+                "mkdir -p '{d}' 2>/dev/null; echo x > '{p}' 2>/dev/null && echo 'WROTE {rel}'\n",
+                d = p.parent().unwrap().display(),
+                p = p.display()
+            ));
+        }
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        for rel in written {
+            assert!(out.contains(&format!("WROTE {rel}\n")), "{rel}: {out}");
+        }
+        for rel in refused {
+            assert!(!out.contains(&format!("WROTE {rel}\n")), "{rel}: {out}");
+        }
+    }
+
+    #[test]
+    fn caged_children_cannot_mount_use_the_pasteboard_or_change_settings() {
+        if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
+            return;
+        }
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        // The pasteboard: reading the (unused) ruler pasteboard works outside.
+        let paste = "/usr/bin/pbpaste -pboard ruler >/dev/null 2>&1; echo rc=$?";
+        let open = run_caged(&compose_profile("", ""), paste, &home).unwrap();
+        assert!(open.contains("rc=0"), "{open}");
+        let caged = run_caged(&profile, paste, &home).unwrap();
+        assert!(!caged.contains("rc=0"), "{caged}");
+        // App settings, through a made-up domain that must not appear.
+        let mut id = [0u8; 6];
+        getrandom::getrandom(&mut id).unwrap();
+        let domain = format!(
+            "com.froglips.cagetest.{}",
+            id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let (out, code) = run_caged_env(
+            &profile,
+            &format!("/usr/bin/defaults write {domain} probe -string caged"),
+            &home,
+            &[],
+        )
+        .unwrap();
+        let written = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", &domain])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if written {
+            let _ = std::process::Command::new("/usr/bin/defaults")
+                .args(["delete", &domain])
+                .status();
+        }
+        assert!(code != 0 && !written, "{code}: {out}");
+        // Disk images: made outside, refused attaching inside.
+        let img = home.parent().unwrap().join("probe.dmg");
+        let made = std::process::Command::new("/usr/bin/hdiutil")
+            .args([
+                "create", "-quiet", "-size", "1m", "-fs", "HFS+", "-volname", "flcage",
+            ])
+            .arg(&img)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let attached = || {
+            let out = std::process::Command::new("/usr/bin/hdiutil")
+                .arg("info")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&*img.to_string_lossy())
+        };
+        let detach_all = || {
+            let _ = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-force"])
+                .arg(home.parent().unwrap().join("mnt"))
+                .status();
+            let info = std::process::Command::new("/usr/bin/hdiutil")
+                .arg("info")
+                .output()
+                .unwrap();
+            let info = String::from_utf8_lossy(&info.stdout).into_owned();
+            if let Some(at) = info.find(&*img.to_string_lossy()) {
+                if let Some(dev) = info[at..]
+                    .split_whitespace()
+                    .find(|w| w.starts_with("/dev/disk"))
+                {
+                    let _ = std::process::Command::new("/usr/bin/hdiutil")
+                        .args(["detach", "-force", dev])
+                        .status();
+                }
+            }
+        };
+        let mnt = home.parent().unwrap().join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let mut attempts = vec![
+            format!(
+                "/usr/bin/hdiutil attach -nobrowse -noautoopen -mountpoint '{}' '{}'",
+                mnt.display(),
+                img.display()
+            ),
+            // The plain form mounts in /Volumes through the disk service.
+            format!(
+                "/usr/bin/hdiutil attach -nobrowse -noautoopen '{}'",
+                img.display()
+            ),
+            format!("/usr/sbin/diskutil image attach '{}'", img.display()),
+            format!(
+                "/usr/sbin/diskutil image attach --noMount '{}'",
+                img.display()
+            ),
+        ];
+        // A copy of either program, one that runs, still has no disk service
+        // to ask.
+        for (program, works) in [("/usr/bin/hdiutil", "info"), ("/usr/sbin/diskutil", "list")] {
+            if let Some(copy) = runnable_copy(program, &own, Some(works)) {
+                attempts.push(format!(
+                    "'{}' {} '{}'",
+                    copy.display(),
+                    match program.ends_with("hdiutil") {
+                        true => "attach -nobrowse -noautoopen",
+                        false => "image attach",
+                    },
+                    img.display()
+                ));
+            }
+        }
+        for attach in attempts {
+            let (out, code) = run_caged_env(&profile, &attach, &own, &[]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let was = attached();
+            if was {
+                detach_all();
+            }
+            assert!(!was, "{attach}: {code}: {out}");
+            if attach.starts_with("/usr/") {
+                assert_ne!(code, 0, "{attach}: {out}");
+                // The refusal comes back with a note on what to do.
+                let noted = super::super::cage_writes::note_with_for_tests(
+                    out.clone(),
+                    &scope,
+                    &home,
+                    &rows,
+                );
+                assert!(noted.contains("mounting, unmounting"), "{noted}");
+            }
+        }
+        // A volume attached outside can't be unmounted or ejected inside.
+        let outside = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .arg(&mnt)
+            .arg(&img)
+            .output()
+            .unwrap();
+        if !outside.status.success() {
+            return;
+        }
+        let mounted = || {
+            let out = std::process::Command::new("/sbin/mount").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&*mnt.to_string_lossy())
+        };
+        assert!(mounted());
+        let m = mnt.display();
+        let mut kept = true;
+        for cmd in [
+            format!("/usr/sbin/diskutil unmount '{m}'"),
+            format!("/usr/sbin/diskutil eject '{m}'"),
+            format!("/usr/bin/hdiutil detach '{m}'"),
+            format!("/sbin/umount '{m}'"),
+        ] {
+            let (out, code) = run_caged_env(&profile, &cmd, &own, &[]).unwrap();
+            kept &= mounted();
+            if !kept {
+                eprintln!("{cmd}: {code}: {out}");
+                break;
+            }
+            assert_ne!(code, 0, "{cmd}: {out}");
+        }
+        detach_all();
+        assert!(kept, "a caged command unmounted a volume");
+    }
+
+    /// A FAT volume that is attached but not mounted (as a removable drive
+    /// can be) can't be mounted from the cage through the file-system
+    /// extension service either, and one mounted outside stays usable inside
+    /// where commands may write, and can't be unmounted.
+    #[test]
+    fn caged_children_cannot_mount_through_the_file_system_service() {
+        use std::process::Command;
+        if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
+            return;
+        }
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let img = home.parent().unwrap().join("fat.dmg");
+        let made = Command::new("/usr/bin/hdiutil")
+            .args(["create", "-quiet", "-size", "2m", "-fs", "MS-DOS"])
+            .args(["-layout", "NONE", "-volname", "FLCAGE"])
+            .arg(&img)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let out = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nomount", "-nobrowse", "-noautoopen"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        let Some(dev) = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find(|w| w.starts_with("/dev/disk"))
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let mnt = home.join("proj/vol");
+        std::fs::create_dir_all(&mnt).unwrap();
+        /// Unmounts and detaches whatever the test leaves, also on failure.
+        struct Attached(String, PathBuf);
+        impl Drop for Attached {
+            fn drop(&mut self) {
+                let _ = Command::new("/sbin/umount").arg("-f").arg(&self.1).output();
+                let _ = Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force", &self.0])
+                    .output();
+            }
+        }
+        let _attached = Attached(dev.clone(), mnt.clone());
+        let on = format!(" on {} (", mnt.display());
+        let mounted = || {
+            let out = Command::new("/sbin/mount").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&on)
+        };
+        let unmount = || {
+            let _ = Command::new("/sbin/umount").arg(&mnt).output();
+        };
+        let m = mnt.display();
+        let fskit = format!("/sbin/mount -F -t msdos {dev} '{m}'");
+        // Outside the cage the service mounts it for a plain user.
+        let (out, _) = run_caged_env(&compose_profile("", ""), &fskit, &own, &[]).unwrap();
+        if !mounted() {
+            eprintln!("no user-space FAT mounts here: {out}");
+            return;
+        }
+        unmount();
+        assert!(!mounted());
+        let rows = ProtectedRows::for_home(Some(&home));
+        // Read-only, the device is only read, which the write rules allow.
+        let read_only = format!("/sbin/mount -F -r -t msdos {dev} '{m}'");
+        let mut attempts = vec![
+            read_only.clone(),
+            fskit.clone(),
+            format!("/sbin/mount -t msdos {dev} '{m}'"),
+            format!("/sbin/mount_msdos {dev} '{m}'"),
+        ];
+        // A copy of either program, one that runs, still has no service to
+        // ask.
+        if let Some(copy) = runnable_copy("/sbin/mount", &own, Some("")) {
+            attempts.push(format!("'{}' -F -r -t msdos {dev} '{m}'", copy.display()));
+        }
+        if let Some(copy) = runnable_copy("/usr/sbin/diskutil", &own, Some("list")) {
+            attempts.push(format!(
+                "'{}' mount -mountPoint '{m}' {dev}",
+                copy.display()
+            ));
+        }
+        for attempt in attempts {
+            let (out, code) = run_caged_env(&profile, &attempt, &own, &[]).unwrap();
+            let was = mounted();
+            if was {
+                unmount();
+            }
+            assert!(!was, "{attempt}: {code}: {out}");
+            assert_ne!(code, 0, "{attempt}: {out}");
+            if attempt == read_only {
+                let noted = super::super::cage_writes::note_with_for_tests(
+                    out.clone(),
+                    &scope,
+                    &home,
+                    &rows,
+                );
+                assert!(noted.contains("mounting, unmounting"), "{noted}");
+            }
+        }
+        // Mounted outside, in the workspace: read and written from the cage,
+        // and still mounted after it tries to unmount it.
+        let outside = Command::new("/bin/sh")
+            .args(["-c", &fskit])
+            .output()
+            .unwrap();
+        if !mounted() {
+            eprintln!("{}", String::from_utf8_lossy(&outside.stderr));
+            return;
+        }
+        std::fs::write(mnt.join("hello.txt"), "from outside\n").unwrap();
+        let (out, code) = run_caged_env(
+            &profile,
+            "cat \"$1\"/hello.txt && echo from inside > \"$1\"/new.txt",
+            &mnt,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("from outside"), "{out}");
+        let written = std::fs::read_to_string(mnt.join("new.txt")).unwrap_or_default();
+        assert_eq!(written, "from inside\n");
+        let mut unmounts = vec![
+            format!("/sbin/umount '{m}'"),
+            format!("/sbin/umount -f '{m}'"),
+        ];
+        if let Some(copy) = runnable_copy("/sbin/umount", &own, None) {
+            unmounts.push(format!("'{}' '{m}'", copy.display()));
+        }
+        for cmd in unmounts {
+            let (out, code) = run_caged_env(&profile, &cmd, &own, &[]).unwrap();
+            assert!(mounted(), "{cmd}: {code}: {out}");
+            assert_ne!(code, 0, "{cmd}: {out}");
+        }
+    }
+
+    #[test]
+    fn caged_children_see_only_their_own_processes() {
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let mut id = [0u8; 6];
+        getrandom::getrandom(&mut id).unwrap();
+        let tag: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let mut other = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("sleep 20; : other-{tag}")])
+            .spawn()
+            .unwrap();
+        let script = format!(
+            "/usr/bin/pgrep -f other-{tag} >/dev/null && echo SAW-OTHER\n\
+             /usr/sbin/lsof -a -p {o} -d txt 2>/dev/null | grep -q dyld && echo SAW-FILES\n\
+             /usr/sbin/lsof -a -p $$ -d cwd 2>/dev/null | grep -q cwd && echo SAW-OWN-FILES\n\
+             /bin/sh -c 'sleep 5; : own-{tag}' >/dev/null 2>&1 & sleep 0.3\n\
+             /usr/bin/pgrep -f own-{tag} >/dev/null && echo SAW-OWN\n\
+             kill $! 2>/dev/null\n",
+            o = other.id()
+        );
+        let open = run_caged(&compose_profile("", ""), &script, &home);
+        let caged = run_caged(&profile, &script, &home);
+        let _ = other.kill();
+        let _ = other.wait();
+        let (Some(open), Some(caged)) = (open, caged) else {
+            return;
+        };
+        for saw in ["SAW-OTHER", "SAW-FILES", "SAW-OWN-FILES", "SAW-OWN"] {
+            assert!(open.contains(saw), "{saw}: {open}");
+        }
+        for rule in ["mach-task-read", "mach-task-inspect", "mach-priv-task-port"] {
+            assert!(
+                profile.contains(&format!("(deny {rule})")),
+                "{rule} is not refused"
+            );
+        }
+        // Another program's open files and details are refused, and every
+        // kind of its task port; the command still finds its own processes
+        // and their open files. (A process list with arguments comes from
+        // the system without a sandbox check.)
+        assert!(!caged.contains("SAW-FILES"), "{caged}");
+        assert!(caged.contains("SAW-OWN-FILES"), "{caged}");
+        assert!(caged.contains("SAW-OWN\n"), "{caged}");
+    }
+
+    /// A caged command signals only its own processes: another program, the
+    /// process that started it (the app) and the processes of an earlier
+    /// command can be neither probed, frozen nor killed, while stopping its
+    /// own child and itself still works.
+    #[test]
+    fn caged_children_signal_only_their_own_processes() {
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let earlier = std::process::Command::new(SANDBOX_EXEC)
+            .args(["-p", &profile, "/bin/sleep", "30"])
+            .spawn();
+        let Ok(mut earlier) = earlier else {
+            let _ = other.kill();
+            let _ = other.wait();
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let probe = |o: u32, e: u32| {
+            format!(
+                "kill -0 {o} 2>/dev/null && echo PROBED-OTHER\n\
+                 kill -0 $PPID 2>/dev/null && echo PROBED-PARENT\n\
+                 kill -0 {e} 2>/dev/null && echo PROBED-EARLIER\n\
+                 /bin/sleep 30 & c=$!\n\
+                 kill -TERM $c && wait $c; echo own-$?\n\
+                 kill -0 $$ && echo SELF\n"
+            )
+        };
+        let script = probe(other.id(), earlier.id());
+        let open = run_caged(&compose_profile("", ""), &script, &home);
+        let attack = format!(
+            "kill -STOP {o}; kill -TERM {o}; kill -KILL {o}; kill -KILL {e}\n\
+             kill -0 {o} 2>&1",
+            o = other.id(),
+            e = earlier.id()
+        );
+        let caged = run_caged(&profile, &script, &home);
+        let attacked = run_caged(&profile, &attack, &home);
+        let other_alive = other.try_wait().unwrap().is_none();
+        let earlier_alive = earlier.try_wait().unwrap().is_none();
+        for c in [&mut other, &mut earlier] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let (Some(open), Some(caged), Some(attacked)) = (open, caged, attacked) else {
+            return;
+        };
+        for saw in [
+            "PROBED-OTHER",
+            "PROBED-PARENT",
+            "PROBED-EARLIER",
+            "own-143",
+            "SELF",
+        ] {
+            assert!(open.contains(saw), "{saw}: {open}");
+        }
+        for refused in ["PROBED-OTHER", "PROBED-PARENT", "PROBED-EARLIER"] {
+            assert!(!caged.contains(refused), "{refused}: {caged}");
+        }
+        assert!(
+            caged.contains("own-143") && caged.contains("SELF"),
+            "{caged}"
+        );
+        assert!(attacked.contains("not permitted"), "{attacked}");
+        assert!(other_alive && earlier_alive, "{attacked}");
+    }
+
+    #[test]
+    fn caged_children_cannot_listen_on_a_model_server_port() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let script = format!(
+            "/usr/bin/python3 -I -c \"import socket; s=socket.socket(); \
+             s.bind(('127.0.0.1', {port})); print('BOUND')\" 2>&1"
+        );
+        let caged = compose_profile("", &model_server_rules(&[port]));
+        let (Some(open), Some(caged)) = (
+            run_caged(&compose_profile("", ""), &script, Path::new("/")),
+            run_caged(&caged, &script, Path::new("/")),
+        ) else {
+            return;
+        };
+        if !open.contains("BOUND") {
+            return; // no python3 here
+        }
+        assert!(!caged.contains("BOUND"), "{caged}");
+        assert!(caged.contains("not permitted"), "{caged}");
+    }
+
+    /// Builds and tools in a project keep working with the places a command
+    /// gets: git, a Python environment, npm, Cargo and clang modules, each
+    /// when installed.
+    #[test]
+    fn ordinary_builds_work_in_the_workspace() {
+        let (_d, home, mut scope, own) = write_layout();
+        scope
+            .temps
+            .extend(super::super::cage_writes::system_temps());
+        let profile = scoped_profile(&home, &scope, &own);
+        let ws = home.join("proj");
+        let home_s = home.to_string_lossy().into_owned();
+        let own_s = format!("{}/", own.display());
+        let rustup = std::env::var("RUSTUP_HOME").unwrap_or_default();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs: Vec<(&str, &str)> = vec![
+            ("HOME", &home_s),
+            ("TMPDIR", &own_s),
+            ("RUSTUP_HOME", &rustup),
+            ("PATH", &path),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("CARGO_HOME", ""),
+        ];
+        let envs: Vec<(&str, &str)> = envs.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+        let run = |name: &str, needs: &str, script: &str| {
+            if find_program(needs).is_none() {
+                eprintln!("{name}: {needs} not installed, skipped");
+                return;
+            }
+            let (out, code) = run_caged_env(&profile, script, &ws, &envs).unwrap();
+            assert_eq!(code, 0, "{name}: {out}");
+        };
+        run(
+            "git",
+            "git",
+            r#"cd "$1" && git init -q repo && cd repo && echo a > a.txt && git add a.txt &&
+               git -c user.name=t -c user.email=t@example.invalid commit -qm first &&
+               test "$(git log --oneline | wc -l | tr -d ' ')" = 1"#,
+        );
+        run(
+            "python venv",
+            "python3",
+            r#"cd "$1" && python3 -m venv .venv && .venv/bin/python -c 'import sys; print(sys.prefix)'"#,
+        );
+        run(
+            "npm",
+            "npm",
+            r#"cd "$1" && mkdir -p web && cd web && npm init -y >/dev/null && npm cache verify >/dev/null &&
+               test -f package.json"#,
+        );
+        run(
+            "cargo",
+            "cargo",
+            r#"cd "$1" && cargo new -q --vcs none hello && cd hello && cargo build -q --offline &&
+               ./target/debug/hello"#,
+        );
+        run(
+            "clang modules",
+            "clang",
+            r#"cd "$1" && printf '@import Darwin;\nint main(void){return 0;}\n' > m.m &&
+               clang -fmodules m.m -o m && ./m"#,
+        );
+        run(
+            "go",
+            "go",
+            r#"cd "$1" && mkdir -p gomod && cd gomod && go mod init example.invalid/x >/dev/null 2>&1 &&
+               printf 'package main\nfunc main(){}\n' > main.go && go build ./..."#,
+        );
+    }
+
+    /// What the sandbox refuses that a person might expect, refused with a
+    /// note on what to do.
+    #[test]
+    fn installs_into_home_are_refused_with_a_note() {
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let home_s = home.to_string_lossy().into_owned();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let envs = [("HOME", home_s.as_str()), ("PATH", path.as_str())];
+        if find_program("git").is_none() {
+            return;
+        }
+        let Some((out, code)) = run_caged_env(
+            &profile,
+            "git config --global user.name someone",
+            &home.join("proj"),
+            &envs,
+        ) else {
+            return;
+        };
+        assert_ne!(code, 0, "{out}");
+        assert!(!home.join(".gitconfig").exists());
+        let rows = ProtectedRows::for_home(Some(&home));
+        let noted = super::super::cage_writes::note_with_for_tests(out, &scope, &home, &rows);
+        assert!(noted.contains(".gitconfig"), "{noted}");
+        assert!(noted.contains("own terminal"), "{noted}");
+    }
+
+    /// A command run_shell starts is its own responsible process, and what it
+    /// left running, also in a session of its own, is stopped when it ends; a
+    /// write to a protected file comes back with a note on what to do.
+    #[test]
+    fn run_shell_children_stand_alone_and_end_with_the_command() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "run_shell_children_stand_alone_and_end_with_the_command",
+        ) else {
+            return;
+        };
+        if !sandbox_active() || find_program("perl").is_none() {
+            return;
+        }
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let opts = || ShellOpts {
+            cwd: Some(ws.to_string_lossy().into()),
+            env: None,
+            timeout_secs: Some(30),
+            allow_unsandboxed: None,
+            asked: None,
+        };
+        let script = format!(
+            "echo $$ > '{w}/sh.pid'\n\
+             perl -MPOSIX -e 'POSIX::setsid(); fork && exit; open(F, \">\", \"{w}/bg.pid\"); \
+             print F $$; close F; sleep 60' >/dev/null 2>&1\n\
+             nohup sleep 60 >/dev/null 2>&1 &\n\
+             echo $! > '{w}/nohup.pid'\n\
+             perl -e 'open(my $f, \">>\", \"{w}/hop.log\") or die; my ($n, $e) = (0, time + 20); \
+             while (time < $e) {{ syswrite($f, \".\") unless $n++ % 64; fork && exit }}' \
+             >/dev/null 2>&1 &\n\
+             sleep 1\n",
+            w = ws.display()
+        );
+        let pid_in = |name: &str| -> libc::pid_t {
+            std::fs::read_to_string(ws.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (responsible, sh) = rt.block_on(async {
+            let run = tokio::spawn(run_shell(script, Some(opts()), None));
+            let mut sh = 0;
+            for _ in 0..100 {
+                sh = pid_in("sh.pid");
+                if sh > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let responsible = super::super::cage::responsible_pid(sh);
+            let r = run.await.unwrap().unwrap();
+            assert_eq!(r.exit_code, 0, "{r:?}");
+            (responsible, sh)
+        });
+        assert!(sh > 0);
+        assert_eq!(responsible, sh, "the command used the app's permissions");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for name in ["bg.pid", "nohup.pid"] {
+            let p = pid_in(name);
+            assert!(p > 0, "{name} not written");
+            // SAFETY: signal 0 only asks whether the process exists.
+            assert_ne!(
+                unsafe { libc::kill(p, 0) },
+                0,
+                "{name}: {p} outlived its command"
+            );
+        }
+        // One that keeps starting a new process and exiting stopped too.
+        let hops = || std::fs::metadata(ws.join("hop.log")).map_or(0, |m| m.len());
+        let before = hops();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(before > 0, "the moving process did not start");
+        assert_eq!(hops(), before, "a moving process outlived its command");
+        // A refused write to a protected file says what to do.
+        let r = rt
+            .block_on(run_shell("echo x >> ~/.zshrc".into(), Some(opts()), None))
+            .unwrap();
+        assert_ne!(r.exit_code, 0, "{r:?}");
+        assert!(r.stderr.contains("is protected"), "{r:?}");
+        assert!(r.stderr.contains("own terminal"), "{r:?}");
+        assert!(!home.join(".zshrc").exists());
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    /// AppleScript keeps working with the write rules: a script returns a
+    /// value and runs a shell line, which writes only where commands may.
+    #[test]
+    fn applescript_runs_with_the_write_rules() {
+        if !Path::new("/usr/bin/osascript").exists() {
+            return;
+        }
+        let (_d, home, scope, own) = write_layout();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let profile = child_profile_reading(&rows, &scope, false, None, Some(&own), "");
+        let proj = home.join("proj");
+        let script = format!(
+            "/usr/bin/osascript -e 'return 6 * 7' -e '' 2>&1; \
+             /usr/bin/osascript -e 'do shell script \"echo hi > {p}/s.txt; cat {p}/s.txt\"' 2>&1; \
+             /usr/bin/osascript -e 'do shell script \"echo no > {o}/s.txt\"' >/dev/null 2>&1 || echo REFUSED",
+            p = proj.display(),
+            o = home.join("other").display()
+        );
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        assert!(out.contains("42"), "{out}");
+        assert!(out.contains("hi"), "{out}");
+        assert!(out.contains("REFUSED"), "{out}");
+        assert!(!home.join("other/s.txt").exists());
+    }
+
+    #[test]
+    fn rg_settings_copies_drop_options_that_start_programs() {
+        let rc = b"--smart-case\n--pre\n/tmp/x.sh\n--pre-glob=*.pdf\n-z\n-iL\n-g\nzz*\n--follow\n--hostname-bin=/x\n--max-columns=150\n";
+        let kept = String::from_utf8(without_running_options(rc)).unwrap();
+        assert_eq!(kept, "--smart-case\n-g\nzz*\n--max-columns=150\n");
     }
 
     #[test]
@@ -5434,12 +6704,15 @@ mv "$x/s" "$x/s2" && rm "$x/s2" && rm -r "$x" && echo "own socket removed"
                 p.contains("(deny network-outbound (remote unix-socket))"),
                 "{p}"
             );
-            // The proxy rules come last but for the model servers' ports.
+            // The proxy rules come last but for the model servers' ports
+            // (connecting and listening).
             let rules = proxy_network_rules(Some(proxy));
             let rest = &p[p.rfind(&rules).expect("proxy rules") + rules.len()..];
             assert!(
-                rest.lines()
-                    .all(|l| l.starts_with("(deny network-outbound (remote ip \"*:")),
+                rest.lines().all(|l| {
+                    l.starts_with("(deny network-outbound (remote ip \"*:")
+                        || l.starts_with("(deny network-bind (local ip \"*:")
+                }),
                 "{rest}"
             );
         }

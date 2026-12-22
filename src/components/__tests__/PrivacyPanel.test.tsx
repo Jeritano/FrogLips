@@ -15,6 +15,7 @@ const apiMocks = vi.hoisted(() => ({
     workspace_root: "/Users/me/proj" as string | null,
     unavailable: null as string | null,
   })),
+  agentWriteFoldersList: vi.fn(async () => [] as unknown[]),
   agentSandboxStatus: vi.fn(async () => ({
     active: true,
     reason: null as string | null,
@@ -254,6 +255,19 @@ describe("PrivacyPanel trust labeling", () => {
     expect(sb?.textContent).toContain("off");
     expect(sb?.textContent).toContain("sandbox-exec missing");
     expect(sb?.textContent).toContain("refused");
+  });
+
+  it("says where sandboxed commands may write, with the added folders", async () => {
+    apiMocks.agentWriteFoldersList.mockResolvedValueOnce([
+      { path: "/Users/u/site", refused: null },
+      { path: "/Users/u/old", refused: "it is protected" },
+    ]);
+    await mount(st("ollama", "llama3.1:8b"));
+    const sb = container.querySelector('[data-testid="privacy-sandbox"]');
+    expect(sb?.textContent).toContain("write only in the workspace");
+    expect(sb?.textContent).toContain("/Users/u/site");
+    expect(sb?.textContent).not.toContain("/Users/u/old");
+    expect(sb?.textContent).toContain("clipboard");
   });
 
   it("says requests to sites you did not name ask once content is read", async () => {

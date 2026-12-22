@@ -41,11 +41,11 @@ pub(crate) fn guarded_command(python: &Path) -> Command {
 pub(crate) async fn spawn_guarded(mut cmd: Command, boot: &serde_json::Value) -> Result<Child> {
     let mut line = serde_json::to_vec(boot)?;
     line.push(b'\n');
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    start_alone(&mut cmd)?;
+    let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().context("no stdin for the server")?;
     tokio::time::timeout(Duration::from_secs(30), async {
         stdin.write_all(&line).await?;
@@ -394,9 +394,13 @@ fn sandbox_profile(home: &Path) -> String {
         ));
     }
     p.push_str(")\n");
-    // Nor may it start work outside the cage (other apps, schedulers), or
-    // look a name up through the resolver's lookup service.
+    // Nor may it start work outside the cage (other apps, schedulers), use
+    // the login session's disk, settings and pasteboard services, inspect
+    // other processes, or look a name up through the resolver's lookup
+    // service.
     p.push_str(crate::agent::shell::ESCAPE_RULES);
+    p.push_str(crate::agent::shell::SESSION_RULES);
+    p.push_str(crate::agent::shell::PROCESS_RULES);
     p.push_str(crate::agent::shell::NAME_LOOKUP_SERVICE_RULE);
     p
 }
@@ -446,6 +450,15 @@ pub(crate) fn server_command(program: &Path) -> Command {
     cmd
 }
 
+/// Called last on a [`server_command`], once its arguments and environment
+/// are final: the server starts in its own session and as its own
+/// responsible process, so the macOS permissions granted to the app
+/// (Accessibility, Screen Recording and the others) are not lent to it.
+pub(crate) fn start_alone(cmd: &mut Command) -> std::io::Result<()> {
+    use crate::agent::cage::{prepare_with, EnvBase, Spawn};
+    prepare_with(cmd, Spawn::Caged, EnvBase::Cleared)
+}
+
 fn python_command(python: &Path, hub: &Path) -> Command {
     let mut cmd = server_command(python);
     cmd.env("HF_HUB_CACHE", hub);
@@ -457,12 +470,10 @@ fn python_command(python: &Path, hub: &Path) -> Command {
 async fn server_help(python: &Path, script: &Path, hub: &Path) -> String {
     static HELP: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
     HELP.get_or_try_init(|| async {
-        let run = python_command(python, hub)
-            .arg("-E")
-            .arg(script)
-            .arg("--help")
-            .stdin(Stdio::null())
-            .output();
+        let mut cmd = python_command(python, hub);
+        cmd.arg("-E").arg(script).arg("--help").stdin(Stdio::null());
+        start_alone(&mut cmd)?;
+        let run = cmd.output();
         let out = tokio::time::timeout(Duration::from_secs(30), run).await??;
         if !out.status.success() {
             bail!("--help failed");
@@ -1040,6 +1051,10 @@ mod tests {
         assert!(args.contains("test/plain"), "{args}");
         assert!(!args.contains(server.token()));
         assert!(!format!("{server:?}").contains(server.token()));
+        // It is its own responsible process: the app's permissions are not
+        // lent to it.
+        let pid = child.id().unwrap() as libc::pid_t;
+        assert_eq!(crate::agent::cage::responsible_pid(pid), pid);
 
         drop(child.stdin.take());
         tokio::time::timeout(Duration::from_secs(10), child.wait())
@@ -1152,11 +1167,14 @@ mod tests {
         // The real folder behind a linked credential store is denied too.
         let real = std::fs::canonicalize(elsewhere.path()).unwrap();
         assert!(profile.contains(&format!("(subpath \"{}\")", real.display())));
-        // No other app may be opened or scripted from inside it.
+        // No other app may be opened or scripted from inside it, nor disks
+        // mounted, settings changed or other processes inspected.
         for rule in [
             "(deny appleevent-send)",
             "(deny lsopen)",
             "/usr/bin/osascript",
+            crate::agent::shell::SESSION_RULES,
+            crate::agent::shell::PROCESS_RULES,
         ] {
             assert!(profile.contains(rule), "missing {rule}");
         }

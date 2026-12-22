@@ -156,9 +156,22 @@ pub(super) fn in_settings_area_of(p: &Path, home: &Path) -> bool {
     }
 }
 
+/// [`in_settings_area_of`], or inside one of `moved`, the folders in home
+/// the XDG variables move settings to
+/// ([`crate::security_manifest::ProtectedRows::settings_areas`]).
+pub(super) fn in_settings_area_with(p: &Path, home: &Path, moved: &[PathBuf]) -> bool {
+    in_settings_area_of(p, home)
+        || moved
+            .iter()
+            .any(|m| crate::security_manifest::path_under(p, m))
+}
+
 pub(crate) fn in_home_settings_area(p: &Path) -> bool {
     let p = crate::security_manifest::without_data_volume_prefix(p);
-    home_dirs().iter().any(|h| in_settings_area_of(&p, h))
+    let moved = crate::security_manifest::protected_rows();
+    home_dirs()
+        .iter()
+        .any(|h| in_settings_area_with(&p, h, &moved.settings_areas))
 }
 
 /// True when `root` is the home folder or a folder above it, so it does not
@@ -3218,6 +3231,29 @@ mod tests {
             );
         }
         assert!(is_protected_for_write(Path::new("/private/var/at/tabs/u")));
+    }
+
+    /// A settings folder moved into home with an XDG variable in a startup
+    /// file belongs to the settings area, for the file tools as for the
+    /// sandbox; a folder with a similar name does not.
+    #[test]
+    fn a_moved_xdg_settings_folder_is_in_the_settings_area() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_moved_xdg_settings_folder_is_in_the_settings_area",
+        ) else {
+            return;
+        };
+        std::fs::write(
+            home.join(".zshrc"),
+            "export XDG_CONFIG_HOME=\"$HOME/cfg\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join("cfg/bat")).unwrap();
+        assert!(in_home_settings_area(&home.join("cfg/bat/config")));
+        assert!(in_home_settings_area(&home.join("cfg")));
+        assert!(!in_home_settings_area(&home.join("cfgs/bat/config")));
+        assert!(!in_home_settings_area(&home.join("work/app.rs")));
     }
 
     #[test]

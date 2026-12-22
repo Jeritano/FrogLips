@@ -290,6 +290,7 @@ import type {
   ShellOpts,
   SandboxStatus,
   ShellResult,
+  WriteFolder,
   SystemInfo,
   SkillFull,
   SkillSummary,
@@ -823,6 +824,15 @@ export const api = {
     invoke<void>("agent_cancel_shell", { opId }),
   /** Whether the shell sandbox is in force, and why not when it is off. */
   agentSandboxStatus: () => invoke<SandboxStatus>("agent_sandbox_status"),
+  /** The folders the person added that sandboxed commands may write to. */
+  agentWriteFoldersList: () =>
+    invoke<WriteFolder[]>("agent_write_folders_list"),
+  /** Opens the native folder picker; the folder the person picks is added
+   *  when commands may write there. Unchanged when they cancel. */
+  agentWriteFoldersAdd: () =>
+    invoke<WriteFolder[]>("agent_write_folders_add"),
+  agentWriteFoldersRemove: (path: string) =>
+    invoke<WriteFolder[]>("agent_write_folders_remove", { path }),
   agentRunCode: async (
     language: string,
     code: string,

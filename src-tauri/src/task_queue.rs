@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-use crate::agent::{run_shell, ShellOpts, ShellResult};
+use crate::agent::shell::{run_shell_in_background, SHELL_TIMEOUT_MAX_SECS};
+use crate::agent::{ShellOpts, ShellResult};
 
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -86,10 +87,31 @@ fn rand_seed() -> u32 {
 /// still sees recent runs.
 const AUTO_PRUNE_AFTER_SECS: u64 = 30 * 60;
 
+/// How long a background task that no person approved in the approval
+/// dialog may run: as long as the longest command, so a run no one watches
+/// (approved automatically, scheduled, unattended or remote) can't leave a
+/// process running long after it ends.
+pub(crate) const UNASKED_TASK_LIMIT_SECS: u64 = SHELL_TIMEOUT_MAX_SECS;
+
+/// The time limit of a task: none when a person approved it in the dialog.
+fn task_limit(asked: bool) -> Option<u64> {
+    (!asked).then_some(UNASKED_TASK_LIMIT_SECS)
+}
+
 /// Start `command` in the background in `cwd`. `asked` is set only when a
 /// person approved this exact command in the approval dialog (see
-/// [`ShellOpts::asked`]).
+/// [`ShellOpts::asked`]); such a task runs until it ends or is cancelled,
+/// any other for at most [`UNASKED_TASK_LIMIT_SECS`].
 pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskInfo, String> {
+    create_with_limit(command, cwd, asked, task_limit(asked))
+}
+
+fn create_with_limit(
+    command: String,
+    cwd: Option<String>,
+    asked: bool,
+    limit: Option<u64>,
+) -> Result<TaskInfo, String> {
     // Opportunistic auto-prune of long-completed tasks before we count
     // against the cap. Best-effort; no error path matters here.
     let _ = prune(AUTO_PRUNE_AFTER_SECS);
@@ -155,7 +177,9 @@ pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskI
             allow_unsandboxed: None,
             asked: asked.then_some(true),
         };
-        let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
+        // It runs until its command ends, is cancelled or reaches `limit`,
+        // and stops when the app quits.
+        let work = run_shell_in_background(cmd_for_task, Some(opts), id_for_task.clone(), limit);
         tokio::select! {
             r = work => {
                 let mut e = entry_for_task.lock();
@@ -353,6 +377,123 @@ mod tests {
         clear_tasks();
         let err = cancel("nope-not-here").unwrap_err();
         assert!(err.contains("no task"));
+    }
+
+    /// A background task a person approved in the dialog has no time limit:
+    /// it is still running past a command's default limit, keeps printing
+    /// past the output cap, and is stopped with what it started when
+    /// cancelled.
+    #[test]
+    fn a_background_task_runs_until_cancelled() {
+        let Some(_home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_background_task_runs_until_cancelled",
+        ) else {
+            return;
+        };
+        if !crate::agent::shell::sandbox_status().active {
+            return;
+        }
+        let _g = TEST_LOCK.lock();
+        let _w = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let script = format!(
+            "echo $$ > '{w}/task.pid'; sleep 600 & echo $! > '{w}/child.pid'; \
+             while :; do head -c 4096 /dev/zero | tr '\\0' x; sleep 0.05; done",
+            w = ws.display()
+        );
+        let info = create(script, Some(ws.to_string_lossy().into()), true).unwrap();
+        let pid_in = |name: &str| -> libc::pid_t {
+            std::fs::read_to_string(ws.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        // SAFETY: signal 0 only asks whether the process exists.
+        let alive = |p: libc::pid_t| p > 0 && unsafe { libc::kill(p, 0) } == 0;
+        std::thread::sleep(std::time::Duration::from_secs(
+            crate::agent::shell::SHELL_TIMEOUT_DEFAULT_SECS + 2,
+        ));
+        let now = status(&info.id).unwrap();
+        assert_eq!(now.status, TaskStatus::Running, "{:?}", now.result);
+        let (task, child) = (pid_in("task.pid"), pid_in("child.pid"));
+        assert!(alive(task) && alive(child), "{task} {child}");
+        cancel(&info.id).unwrap();
+        for _ in 0..100 {
+            if !alive(task) && !alive(child) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive(task) && !alive(child), "outlived its cancel");
+        assert_eq!(status(&info.id).unwrap().status, TaskStatus::Cancelled);
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        clear_tasks();
+    }
+
+    /// A task no person approved in the dialog stops at its limit, with what
+    /// it started, and says why; one approved there has no limit.
+    #[test]
+    fn an_unasked_background_task_stops_at_its_limit() {
+        assert_eq!(task_limit(true), None);
+        assert_eq!(task_limit(false), Some(UNASKED_TASK_LIMIT_SECS));
+        let Some(_home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "an_unasked_background_task_stops_at_its_limit",
+        ) else {
+            return;
+        };
+        if !crate::agent::shell::sandbox_status().active {
+            return;
+        }
+        let _g = TEST_LOCK.lock();
+        let _w = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        crate::agent::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let script = format!(
+            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); fork && exit; \
+             open(F, \">\", $ARGV[0]); print F $$; close F; sleep 600' '{w}/gc.pid'; \
+             sleep 600",
+            w = ws.display()
+        );
+        let info =
+            create_with_limit(script, Some(ws.to_string_lossy().into()), false, Some(2)).unwrap();
+        let mut now = status(&info.id).unwrap();
+        for _ in 0..200 {
+            if !matches!(now.status, TaskStatus::Pending | TaskStatus::Running) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            now = status(&info.id).unwrap();
+        }
+        let grandchild: libc::pid_t = std::fs::read_to_string(ws.join("gc.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        // SAFETY: signal 0 only asks whether the process exists.
+        let alive = |p: libc::pid_t| p > 0 && unsafe { libc::kill(p, 0) } == 0;
+        for _ in 0..100 {
+            if !alive(grandchild) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        clear_tasks();
+        assert!(grandchild > 0, "{:?}", now.result);
+        assert!(!alive(grandchild), "outlived its limit");
+        assert_eq!(now.status, TaskStatus::Done, "{:?}", now.error);
+        let result = now.result.unwrap();
+        assert!(result.timed_out, "{result:?}");
+        assert!(
+            result
+                .stderr
+                .contains(crate::agent::shell::BACKGROUND_LIMIT_NOTE),
+            "{result:?}"
+        );
     }
 
     #[test]

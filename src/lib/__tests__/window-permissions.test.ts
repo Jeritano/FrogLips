@@ -30,6 +30,8 @@ const MAIN_ONLY = new Set([
   "llmpm_stop",
   "app_update_check",
   "app_update_install",
+  "agent_write_folders_add",
+  "agent_write_folders_remove",
 ]);
 
 function resolveImport(from: string, spec: string): string | null {

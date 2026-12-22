@@ -10,6 +10,8 @@
 #![allow(unused_imports)]
 
 pub mod browser;
+pub(crate) mod cage;
+pub mod cage_writes;
 pub mod code;
 // Gated macOS desktop "Computer Use" driver. macOS-only (CGEvent); the
 // commands that call it (commands/agent.rs) cfg-branch to an error elsewhere.
