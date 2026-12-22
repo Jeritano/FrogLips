@@ -807,28 +807,44 @@ fn check_project_policy(p: &str, resolved: &Path, removes: bool) -> Result<(), T
 /// folder that contains a protected location, which would otherwise be deleted
 /// or carried along to a path the gates do not cover.
 pub(super) fn validate_for_removal(p: &str) -> Result<PathBuf, ToolError> {
-    let (resolved, kind) = validate_entry(p, true)?;
-    // A link's own removal leaves what it points to where it is.
-    let is_link = kind.is_some_and(|k| k.is_symlink());
-    match removal_refusal(&resolved, is_link) {
+    let (resolved, _) = validate_entry(p, true)?;
+    match removal_refusal(&resolved) {
         Some(e) => Err(e),
         None => Ok(resolved),
     }
 }
 
-/// Why the entry at `resolved` may not leave its place (a delete, or the
-/// source of a move): it holds startup code or, unless it is a link, a
-/// protected location that exists.
-fn removal_refusal(resolved: &Path, is_link: bool) -> Option<ToolError> {
+/// What keeps entries from leaving `resolved` and from being moved there: it
+/// is a startup-code folder or a folder above one, or a protected location,
+/// there yet or not, sits under its path. The sandbox refuses to rename,
+/// remove or create such a place the same way.
+enum GuardedPlace {
+    StartupCode,
+    Holds(PathBuf),
+}
+
+fn guarded_place(resolved: &Path) -> Option<GuardedPlace> {
     let rows = crate::security_manifest::protected_rows();
-    let holds_protected = rows.holds_startup_code(resolved)
-        || (!is_link
-            && rows
-                .inside(resolved)
-                .any(|row| std::fs::symlink_metadata(row).is_ok()));
-    holds_protected.then(|| ToolError::Protected {
-        message: "this folder contains a protected location".into(),
-    })
+    if rows.holds_startup_code(resolved) {
+        return Some(GuardedPlace::StartupCode);
+    }
+    let row = rows.inside(resolved).next().cloned();
+    row.map(GuardedPlace::Holds)
+}
+
+/// Why the entry at `resolved` may not leave its place (a delete, or the
+/// source of a move), a link included: [`guarded_place`], so whatever a move
+/// takes away can be moved back.
+fn removal_refusal(resolved: &Path) -> Option<ToolError> {
+    let message = match guarded_place(resolved)? {
+        GuardedPlace::StartupCode => "this folder contains a protected location".into(),
+        GuardedPlace::Holds(row) => format!(
+            "this folder contains a protected location ({}, whether or not it exists \
+             yet), so the file tools leave it where it is; the user can move or remove it",
+            row.display()
+        ),
+    };
+    Some(ToolError::Protected { message })
 }
 
 /// For the place a move puts a file or folder. Acts on the entry itself, as
@@ -844,40 +860,28 @@ pub(super) fn validate_for_placement(p: &str) -> Result<PathBuf, ToolError> {
     }
 }
 
-/// Why nothing may be moved to `resolved`: it is a startup-code folder or a
-/// folder above one, or a protected location, there or not, would sit inside
-/// what lands there.
+/// Why nothing may be moved to `resolved`: [`guarded_place`].
 fn placement_refusal(resolved: &Path) -> Option<ToolError> {
-    let rows = crate::security_manifest::protected_rows();
-    if rows.holds_startup_code(resolved) {
-        return Some(ToolError::Protected {
-            message: "files in this folder run as code when a tool starts, so nothing is \
-                      moved here"
-                .into(),
-        });
-    }
-    let row = rows.inside(resolved).next()?;
-    Some(ToolError::Protected {
-        message: format!(
+    let message = match guarded_place(resolved)? {
+        GuardedPlace::StartupCode => {
+            "files in this folder run as code when a tool starts, so nothing is moved here".into()
+        }
+        GuardedPlace::Holds(row) => format!(
             "a protected location ({}) would end up inside what is moved here",
             row.display()
         ),
-    })
+    };
+    Some(ToolError::Protected { message })
 }
 
-/// The checks for an undo that moves the entry at `entry` (a link when
-/// `entry_is_link`) back to `back_to`: those of [`check_restore_together`] for
-/// both places, and those `move_path` gives the same move, so nothing
-/// protected leaves with the entry and no protected location ends up inside
-/// it at `back_to`.
-pub(crate) fn check_restore_move(
-    entry: &Path,
-    back_to: &Path,
-    entry_is_link: bool,
-) -> Result<(), String> {
+/// The checks for an undo that moves the entry at `entry` back to `back_to`:
+/// those of [`check_restore_together`] for both places, and those `move_path`
+/// gives the same move, so nothing protected leaves with the entry and no
+/// protected location ends up inside it at `back_to`.
+pub(crate) fn check_restore_move(entry: &Path, back_to: &Path) -> Result<(), String> {
     check_restore(entry, true)?;
     check_restore_together(&[back_to.to_path_buf(), entry.to_path_buf()])?;
-    if let Some(e) = removal_refusal(entry, entry_is_link) {
+    if let Some(e) = removal_refusal(entry) {
         return Err(format!("{}: {e}", entry.display()));
     }
     if let Some(e) = placement_refusal(back_to) {

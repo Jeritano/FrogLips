@@ -1436,47 +1436,77 @@ mod tests {
         });
     }
 
-    /// Undoing a move puts the folder back only where `move_path` itself
-    /// would move it: not over a place a protected location would sit inside,
-    /// whether or not that location exists. Other moves are undone as before.
+    /// A folder, or a link, that a protected location sits under (a file a
+    /// startup file loads, there yet or not) is neither moved nor deleted, so
+    /// no move leaves an undo that could never be applied. Undoing a move
+    /// puts the entry back only where `move_path` itself would move it, also
+    /// when the protected locations changed after the move. Other folders
+    /// move, and move back, as before.
     #[test]
-    fn a_move_undo_does_not_put_a_folder_over_a_protected_location() {
+    fn a_folder_a_protected_location_would_sit_in_is_neither_moved_nor_moved_back() {
         let Some(home) = crate::util::in_throwaway_home(
             module_path!(),
-            "a_move_undo_does_not_put_a_folder_over_a_protected_location",
+            "a_folder_a_protected_location_would_sit_in_is_neither_moved_nor_moved_back",
         ) else {
             return;
         };
+        // The startup file loads files that do not exist yet.
+        let zshrc = home.join(".zshrc");
+        let lines = "[ -f ~/dotfiles/local.zsh ] && source ~/dotfiles/local.zsh\n\
+                     [ -f ~/linked/x.zsh ] && source ~/linked/x.zsh\n";
+        std::fs::write(&zshrc, lines).unwrap();
         let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
         crate::agent::workspace::set_root_for_tests(Some(s(&home))).unwrap();
         crate::agent::snapshot::clear();
-        // The startup file loads a file that does not exist yet.
-        std::fs::write(
-            home.join(".zshrc"),
-            "[ -f ~/dotfiles/local.zsh ] && source ~/dotfiles/local.zsh\n",
-        )
-        .unwrap();
         let (dots, away) = (home.join("dotfiles"), home.join("dotfiles-old"));
         std::fs::create_dir_all(&dots).unwrap();
         std::fs::write(dots.join("notes.txt"), "n").unwrap();
-        let row = dots.join("local.zsh");
         let rows = crate::security_manifest::protected_rows();
-        assert!(rows.inside(&dots).any(|r| *r == row), "row not set up");
+        assert!(rows.inside(&dots).any(|r| *r == dots.join("local.zsh")));
 
-        block_on(move_path(s(&dots), s(&away), false)).unwrap();
-        std::fs::write(away.join("local.zsh"), "echo added later\n").unwrap();
+        let e = block_on(move_path(s(&dots), s(&away), false))
+            .err()
+            .unwrap();
+        assert!(e.contains("protected location"), "{e}");
+        let e = block_on(delete_path(s(&dots), true)).err().unwrap();
+        assert!(e.contains("protected location"), "{e}");
+        assert!(dots.join("notes.txt").exists() && !away.exists());
+        // A link at such a place is not taken away either.
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), home.join("linked")).unwrap();
+        let linked = home.join("linked");
+        let e = block_on(move_path(s(&linked), s(&home.join("l2")), false))
+            .err()
+            .unwrap();
+        assert!(e.contains("protected location"), "{e}");
+        assert!(block_on(delete_path(s(&linked), false)).is_err());
+        assert!(std::fs::symlink_metadata(&linked).is_ok());
+        let e = undo().err().unwrap();
+        assert!(e.contains("nothing to undo"), "{e}");
+
+        // A folder no protected location sits in moves; once the startup
+        // file loads a file in its old place, it does not go back there.
+        let (tools, tools_away) = (home.join("tools"), home.join("tools-old"));
+        std::fs::create_dir_all(&tools).unwrap();
+        block_on(move_path(s(&tools), s(&tools_away), false)).unwrap();
+        std::fs::write(
+            &zshrc,
+            format!("{lines}[ -f ~/tools/env.zsh ] && source ~/tools/env.zsh\n"),
+        )
+        .unwrap();
+        // The protected locations are looked up again after this long.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        std::fs::write(tools_away.join("env.zsh"), "echo added later\n").unwrap();
         let e = undo().err().unwrap();
         assert!(
             e.contains("protected location") && e.contains("kept"),
             "{e}"
         );
         assert!(
-            !dots.exists(),
+            !tools.exists(),
             "the folder went back over the protected file"
         );
-        assert!(away.join("local.zsh").exists());
-        // The forward move refuses the same place.
-        assert!(block_on(move_path(s(&away), s(&dots), false)).is_err());
+        assert!(tools_away.join("env.zsh").exists());
 
         // A folder no protected location sits in moves back.
         crate::agent::snapshot::clear();
