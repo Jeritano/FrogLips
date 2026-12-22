@@ -1,5 +1,7 @@
 # POSSIBILITY — Headless / CLI mode for Froglips
 
+> **Snapshot from 12 June 2026.** It may not match the current app; see the [current documentation](index.md).
+
 > **STATUS: POSSIBILITY — under consideration, NOT approved, nothing built.**
 > This is an exploration to think on, not a committed plan. No code has been
 > written. Decisions in the "Open decisions" section are unmade.

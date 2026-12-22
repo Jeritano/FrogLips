@@ -1,5 +1,7 @@
 # Security Workflows — Research + Specs (2026-06)
 
+> **Snapshot from June 2026.** It may not match the current app; see the [current documentation](index.md).
+
 Defensive/authorized security agent workflows for Froglips Flows. Five ship in the Flows gallery under the **Security** category: Security Auditor, Vuln Bug Hunter, Supply-Chain Sentinel, Exposure Monitor, Threat Model Crew.
 
 All are defensive: audit your OWN code, test AUTHORIZED targets, monitor YOUR OWN exposure. Templates touching a live target or personal data open with an authorization gate (haltWhen authorized=no).

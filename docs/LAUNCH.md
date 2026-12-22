@@ -1,5 +1,7 @@
 # Froglips — Launch Kit (v0.15 "Prove + Launch")
 
+> **Snapshot from 17 June 2026** (a draft launch kit). It may not match the current app; see the [current documentation](index.md).
+
 Draft assets for the public launch. **Nothing here is posted automatically** —
 Joseph posts, edits the voice, and picks timing. Honest by design: no claim we
 can't back up.

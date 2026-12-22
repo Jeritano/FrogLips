@@ -1,5 +1,7 @@
 # Multi-Model Router — Architecture & Design
 
+> **Design snapshot from June 2026.** It may not match the current app; see the [current documentation](index.md) (User Guide §5b describes the router as it is now).
+
 Status: **shipped — MVP + Phase 2** (2026-06). Owner: Froglips.
 
 A chat layer that, per message, picks the best-fit configured model/role and runs
