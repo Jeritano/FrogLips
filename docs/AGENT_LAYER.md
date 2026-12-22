@@ -20,10 +20,10 @@ backend via `agent-chat.ts`:
   sent through the Rust command `custom_chat_stream_tools`
   (`streamCustomAgentChat` in `custom-client.ts`).
 
-The Ollama, MLX and Native backends share **one resolved per-backend chat
-config** so agent behaviour is consistent across them; per-conversation model
-parameters (temperature / top-p / max-tokens / system-prompt) still override
-it.
+All agent backends (OpenRouter and custom included) share **one chat config**
+(`resolveAgentChatConfig`) so agent behaviour is consistent across them; per-conversation model
+parameters (temperature / top-p / max-tokens) still override it, and a
+conversation's own system prompt is sent as an extra system message.
 
 ## Lifecycle of a single agent turn
 
@@ -36,21 +36,24 @@ runAgentLoop({ model, backend, messages, workspaceRoot, preset, ... })
   ↓
 buildSystemPrompt() — preset.systemPromptOverride OR default, plus env block
   ↓
-LOOP (max 20 iterations):
+LOOP (default 80 iterations; in chat the Agent turn limit setting sets it, 5–400):
   ↓
   context-manager budgets the message array against the model context
        (truncate oversized tool results, summarize oldest turns, keep system prompt)
   ↓
   agent-chat dispatch → Ollama /api/chat OR MLX /v1/chat/completions
        OR Native (in-process mistralrs tool-calling)
+       OR OpenRouter / custom (custom_chat_stream_tools)
        { model, messages, tools, options: { temperature: 0.4 } }
-       retry 2x on 5xx with exponential backoff
+       retry up to 2x on a 5xx or network error (0.5 s, then 1 s)
   ↓
   Receive { message: { content, tool_calls? }, prompt_eval_count, eval_count }
   ↓
   metrics += eval counts
   ↓
   IF no tool_calls → push assistant message, return final text. DONE.
+     (a reply that only announces an action can first get up to 2 nudges
+     to act, and the loop continues)
   ↓
   IF all current tool_call signatures repeat recent (window=3):
      inject `duplicate_call` hint → continue loop
@@ -64,14 +67,15 @@ LOOP (max 20 iterations):
        risk check and the handler read the same values; a list or object
        where text is declared → bad_arguments before any approval
     permission check (permissions.ts): allowlist (absent = all, [] = none),
-       tools / MCP servers switched off, Computer Use switch
+       tools / MCP servers switched off, Computer Use switch, Flow-only tools
        → refused: tool_not_allowed | tool_disabled | computer_use_disabled
+          | not_in_workflow
     IF dangerous or MCP:
        risk = classifyToolRisk (risk.ts; rule declared per tool, none → asks)
        project policy (approvals.ts): deny rules on every path the call
           writes or removes (tool-targets.ts) → policy_denied
-       IF advance approval covers it (routine command | all writes | run trust,
-          normal risk only) → skip confirm
+       IF a user-level policy or an advance approval covers it (routine
+          command | all writes | run trust; normal risk only) → skip confirm
     IF it sends a request (egress.ts) after local/private/untrusted content,
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
@@ -105,24 +109,30 @@ LOOP (max 20 iterations):
 `context-manager.ts` runs before every model call. The message array is
 budgeted against the active model's context size:
 
-- The **system prompt is always kept** in full — including the tool
-  definitions, so the model never loses the schemas mid-run.
+- The **system prompt is always kept** in full; it names the tools the run
+  may call. The tool definitions go with every request in its `tools` field,
+  which the budget does not trim.
 - **Oversized tool results are truncated** in the sent copy of the
   conversation (the stored transcript is untouched).
 - The **oldest turns collapse into a synthetic summary message** once the
-  budget is exceeded. The summary keeps what the user typed (before any
-  fenced or dropped-in content) and records only the tool name and size of
-  each tool result and the length of each model reply, never their text.
+  budget is exceeded. The summary keeps up to 200 characters of what the user
+  typed in each message (not fenced or dropped-in content; a message holding
+  pasted text is recorded by its size only) and records only the tool name
+  and size of each tool result and the length of each model reply, never
+  their text.
 
-This stops long agent runs from silently overflowing small-context models and
-evicting their own tool definitions.
+The budget is an estimate (about four characters per token), so this makes it
+less likely, not impossible, that a long agent run overflows a small-context
+model and loses the start of its prompt.
 
 ## Consecutive-error budget
 
 Beyond the iteration cap, the runner tracks a **consecutive-tool-error
-budget**. If tool calls keep failing turn after turn, the loop stops with a
-clear message instead of burning every remaining iteration retrying a hopeless
-path. A successful tool call resets the counter.
+budget**. After 5 failed tool calls in a row, or 4 turns with no successful
+call, the loop tells the model to stop retrying and report; if the run still
+makes no progress, it ends with a message naming what it was stuck on instead
+of burning every remaining iteration. A successful tool call resets the
+counter.
 
 ## Tools
 
@@ -130,8 +140,8 @@ path. A successful tool call resets the counter.
 > private or untrusted content reaches the model inside
 > `<untrusted-data id="…" source="tool:<name>">…</untrusted-data id="…">`, with
 > a random id per result that stays the same for the rest of the run
-> (`wire-messages.ts`). Chat-template role tokens of every supported model
-> family are made inert in all tool results and messages (a zero-width breaker
+> (`wire-messages.ts`). The chat-template role tokens listed in the security
+> manifest (`injectionRoleTokens`) are made inert in all tool results and messages (a zero-width breaker
 > after the first character), and in the ids, names and arguments of earlier
 > tool calls; a tool call whose name is not text is dropped when it arrives. A plain-chat send that follows an agent turn
 > re-sends that turn's tool results the same way (`wireHistory`). The body of
@@ -144,6 +154,11 @@ path. A successful tool call resets the counter.
 > instructions. The native injection scan still flags known phrases inside the
 > body. All of this is advice to the model, not an enforced boundary: the
 > approval and request rules are what stop an action.
+
+Below, a tool that "requires user approval" is one in `DANGEROUS_TOOLS`: each
+call goes to the approval window unless a session approval, the per-run option,
+a user-level policy or a Flow card with auto-approve on covers it (see
+*Authorization model*).
 
 ### `read_file(path, offset?, limit?)`
 
@@ -170,7 +185,7 @@ Returns:
 
 ### `search_files(path, pattern, glob?, regex?)`
 
-Recursive line-grep. Default glob `*`. Skips `.git`, `node_modules`, `target`, `dist`, `build`, `.venv`, `venv`, `__pycache__`, `.next`, `.cache`, and dotfiles. Files >2 MiB skipped. Hard caps: 200 hits, 2000 files scanned. Set `regex: true` for Rust regex syntax; default is literal substring.
+Recursive line-grep. Default glob `*`. Skips the folders `.git`, `node_modules`, `target`, `dist`, `build`, `.venv`, `venv`, `__pycache__`, `.next`, `.cache` and every other folder whose name starts with `.`, and anything the read tools refuse or that lies outside the workspace. Files >2 MiB skipped. `context` (0-5) adds that many lines before and after each hit. Hard caps: 200 hits, 2000 files scanned. Set `regex: true` for Rust regex syntax; default is literal substring.
 
 ```json
 { "hits": [{"path": "...", "line": 42, "text": "..."}], "files_scanned": 187, "truncated_hits": false, "truncated_scan": false }
@@ -178,7 +193,7 @@ Recursive line-grep. Default glob `*`. Skips `.git`, `node_modules`, `target`, `
 
 ### `multi_edit(path, edits[])`
 
-Apply N find-and-replace edits to one file atomically. Edits accumulate in memory then a single `tokio::fs::write` lands the result. If any individual edit fails (old_string not found, ambiguous match without `replace_all`), the whole call errors out and the file is untouched. Cap: 100 edits per call. Requires user approval.
+Apply N find-and-replace edits to one file atomically. Edits accumulate in memory, then one write (the same path as `write_file`, with an undo snapshot) lands the result. If any individual edit fails (old_string not found, ambiguous match without `replace_all`), the whole call errors out and the file is untouched. Cap: 100 edits per call. Requires user approval.
 
 ```json
 [
@@ -210,7 +225,7 @@ Runs `git diff --no-color --no-ext-diff --no-textconv` (plus `--staged` when `st
 { "exists": true, "kind": "file", "size": 1234 }
 ```
 
-Does not require workspace containment — used as a probe.
+Applies the same protected-path and workspace checks as `read_file`: for a path the read tools refuse, or one outside the workspace, it answers `exists: false` instead of an error.
 
 ### `edit_file(path, old_string, new_string, replace_all?)`
 
@@ -225,21 +240,21 @@ Errors include `not_found` when `old_string` doesn't match, and `invalid_argumen
 
 ### `write_file(path, content)`
 
-Overwrite a file (creates parents). Max 1 MiB. Requires user approval. Returns `{ ok: true, path }`. A path that is a symlink, or that goes through a symlinked folder inside the workspace, is refused with the real path, so the call that changes it names (and is judged and shown as) that place; the same holds for every tool that changes a file's text, `make_dir`, `git_commit`'s working folder and the destination of `copy_path`. Links above the workspace (`/tmp`, a workspace folder that is itself a link) still lead to it.
+Create or overwrite a file. Its folder must already exist (`make_dir` creates one). Max 1 MiB. Requires user approval. Returns `{ ok: true, path }`. A path that is a symlink, or that goes through a symlinked folder inside the workspace, is refused with the real path, so the call that changes it names (and is judged and shown as) that place; the same holds for every tool that changes a file's text, `make_dir`, `git_commit`'s working folder and the destination of `copy_path`. Links above the workspace (`/tmp`, a workspace folder that is itself a link) still lead to it.
 
 ### `delete_path(path, recursive?)` / `move_path(from, to, overwrite?)`
 
-Both act on the entry the path names. A symlink is deleted, moved or (as a `move_path` destination with `overwrite`) replaced as the link itself; what it points to is never touched. A symlinked folder on the way to the entry is refused, as for `write_file`. The entry is reached through its already-opened parent folder, so a link swapped in after the check is not followed.
+Both act on the entry the path names. `delete_path` removes a folder that is not empty only with `recursive: true`, and refuses one holding more than 1000 entries in all. A symlink is deleted, moved or (as a `move_path` destination with `overwrite`) replaced as the link itself; what it points to is never touched. A symlinked folder on the way to the entry is refused, as for `write_file`. The entry is reached through its already-opened parent folder, so a link swapped in after the check is not followed.
 
-`agent_undo` can bring back what they changed. A deleted file (up to 4 MiB) or folder is one undo entry: a folder is read before it is deleted (its subfolders, and files of up to 4 MiB each and 32 MiB in all) and undo recreates it where it was, only while nothing is at that place again, and removes what it made if a step fails. Folders and files come back with exactly the permission bits they had (never setuid, setgid or sticky bits), whatever the app's umask; a file still there when its edit is undone keeps its own. A recursive delete that stops part way (a read-only subfolder, a locked file) records what it removed, and its error says so: undo writes back only what that delete removed, into the folder the delete left, and never changes what is still there; if another folder is at that place by then, the entry waits until it is moved away and then recreates the folder with what the delete removed. A folder holding a link or special file, or more than that, or one the write gates would not let undo write back (see Protected paths), is still deleted, and `delete_path`'s result says (`undo: false`, `undo_note`) that undo cannot bring it back. A move is one undo entry too: undo moves the same file, link or folder back (whatever its size, and only while nothing else is at the old place), then puts back a file of up to 4 MiB or an empty folder the move replaced; if that fails, the entry goes back where it was moved to. While undo holds what the move replaced, that copy is never thrown away: if the entry at the destination is no longer the one that was moved (it was deleted and brought back, or another tool rewrote it), the undo waits until it is moved away; once the moved entry is gone from the destination, undo puts back what it replaced there and the result's `note` says the entry itself was not moved back. When the move replaced something undo cannot hold (a larger file, a link or special file), `move_path`'s result says so in `undo_note`, and `copy_path` does the same for a replaced file over 4 MiB. An undo that cannot happen yet (something is in the way, the write gates refuse the place as it is now, a write fails) keeps its entry so it can be tried again; one that never can (a move whose entry is gone or no longer the moved one and that holds nothing it replaced, a parent folder changed) drops it. Undo runs off the window's main thread, and the toolbar shows the reason next to the Undo button when an undo does not happen, or what it could not do when it was done in part.
+`agent_undo` can bring back what they changed. A deleted file (up to 4 MiB) or folder is one undo entry: a folder is read before it is deleted (its subfolders, and files of up to 4 MiB each and 32 MiB in all, at most 1000 entries; `delete_path` refuses a larger folder) and undo recreates it where it was, only while nothing is at that place again, and removes what it made if a step fails. Folders and files that undo recreates come back with the permission bits they had, minus any setuid, setgid or sticky bit, whatever the app's umask; a file still there when its edit is undone keeps its own. A recursive delete that stops part way (a read-only subfolder, a locked file) records what it removed, and its error says so: undo writes back only what that delete removed, into the folder the delete left, and never changes what is still there; if another folder is at that place by then, the entry waits until it is moved away and then recreates the folder with what the delete removed. A folder holding a link or special file or more than those sizes, or one the write gates would not let undo write back (see Protected paths), is still deleted, and `delete_path`'s result says (`undo: false`, `undo_note`) that undo cannot bring it back. A move is one undo entry too: undo moves the same file, link or folder back (whatever its size, and only while nothing else is at the old place), then puts back a file of up to 4 MiB or an empty folder the move replaced; if that fails, the entry goes back where it was moved to. While undo holds what the move replaced, that copy is never thrown away: if the entry at the destination is no longer the one that was moved (it was deleted and brought back, or another tool rewrote it), the undo waits until it is moved away; once the moved entry is gone from the destination, undo puts back what it replaced there and the result's `note` says the entry itself was not moved back. When the move replaced something undo cannot hold (a larger file, a link or special file), `move_path`'s result says so in `undo_note`, and `copy_path` does the same for a replaced file over 4 MiB. An undo that cannot happen yet (something is in the way, the write gates refuse the place as it is now, a write fails) keeps its entry so it can be tried again; one that never can (a move whose entry is gone or no longer the moved one and that holds nothing it replaced, a parent folder changed) drops it. Undo runs off the window's main thread, and the toolbar shows the reason next to the Undo button when an undo does not happen, or what it could not do when it was done in part.
 
 ### `apply_patch(patch)`
 
-Multi-file unified diff, all or nothing. A `--- /dev/null` section only creates a new file: it is refused when the file already exists, and the write itself fails if the file appears after the check. Two sections that name one file, in any spelling macOS treats as the same name, are refused before anything is written. A `---`/`+++` header holding a control character other than tab, a line or paragraph separator, or a format or default-ignorable character is refused (a dry run reports it as failing too), and the renderer's risk check then treats the call as touching unknown files. Joiners and presentation selectors (ZWNJ, ZWJ, U+FE0E/U+FE0F, as in Persian words and emoji) are accepted where they attach to a visible character, and the approval window marks each one: a selector must follow a visible character, a joiner must sit between two (a selector may stand before it). White space, `/`, `.` and other invisible characters do not count as visible: a joiner or selector at the start of a name or right after a separator is refused, and so is a joiner right before one. Both sides read headers the same way (`patch-headers.ts`, `fs.rs`; pinned by `src-tauri/patch-header-fixture.json`).
+Multi-file unified diff. Every section is checked and applied in memory first, and nothing is written unless all of them apply; if a write then fails part way, the files written before it stay changed (each has its own undo entry). A `--- /dev/null` section only creates a new file: it is refused when the file already exists, and the write itself fails if the file appears after the check. Two sections that name one file, in any spelling macOS treats as the same name, are refused before anything is written. A `---`/`+++` header holding a control character other than tab, a line or paragraph separator, or a format or default-ignorable character is refused (a dry run reports it as failing too), and the renderer's risk check then treats the call as touching unknown files. Joiners and presentation selectors (ZWNJ, ZWJ, U+FE0E/U+FE0F, as in Persian words and emoji) are accepted where they attach to a visible character, and the approval window marks each one: a selector must follow a visible character, a joiner must sit between two (a selector may stand before it). White space, `/`, `.` and other invisible characters do not count as visible: a joiner or selector at the start of a name or right after a separator is refused, and so is a joiner right before one. Both sides read headers the same way (`patch-headers.ts`, `fs.rs`; pinned by `src-tauri/patch-header-fixture.json`).
 
 ### `run_shell(command, opts?, op_id?)`
 
-Execute via `sh -c`. `opts.cwd` is validated as readable. `opts.env` is a list of `[key, value]` tuples — keys can't contain `=` or `\0`. If no cwd is given and workspace root is set, runs from the workspace root. Timeout 30 s, output capped at 32 KiB stdout + 32 KiB stderr.
+Execute via `sh -c`; the command may be up to 4096 bytes. The agent tool passes `cwd`, `timeout_secs` and `asked`; the native command also takes `env`, a list of `[key, value]` tuples (keys can't contain `=` or `\0`), which the agent tool does not set. `cwd` is validated as readable. If no cwd is given and workspace root is set, runs from the workspace root. Timeout 30 s by default (`timeout_secs`, at most 600), output capped at 32 KiB stdout + 32 KiB stderr.
 
 Returns:
 ```json
@@ -254,9 +269,9 @@ Returns:
 
 Plain reading commands nobody was asked about in the dialog print no protected or credential file the read tools refuse; how far outside the workspace they read is set out below. A single plain command run by a program that only reads, lists or compares files (`cat`, `head`, `tail`, `less`, `grep`, `rg`, `diff`, `sort`, `ls`, `find`, `wc` and the like, wherever they are installed) runs with extra Seatbelt rules: it may read only inside the workspace (plus the system folders programs load from, the active developer folder and what `xcrun` reads to start a developer tool such as `strings`, the program file itself, also in a hidden home folder such as `~/.cargo/bin`, its own temporary folder and the ignore files of the folders above the workspace), so a link inside the workspace that leads elsewhere, also one followed while walking folders (`find -L`, `ls -L`, `grep -S`, `rg -L`), is refused where it leads; and it may not read what is in a protected row (also the rows the sandbox otherwise leaves to builds, such as `~/.gitconfig`, `~/.npmrc`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`, `~/.yarnrc.yml` and `/etc`), a file with a credential name (`.env*`, `.npmrc`, …; a folder with such a name still lists), or the home settings area unless the workspace is chosen there. A file named on the line is refused the same way, and the error output then says why: naming the path in a command the user approves reads it. A command the user approved in the dialog (not a routine, remembered, trusted-run or unattended approval; a background task and a Flow card's verify command count the same way) gets the same rules and also reads the paths it names itself, as they look in the dialog (each word, an `--option=value`, a value attached to a short option such as `-iFILE`): a named file even when the read tools refuse it (`cat .env`, `cat /etc/hosts`, `cat ~/.zshrc` and the file it links to elsewhere), a named folder outside the workspace with what is in it apart from protected and credential files, and a named folder that holds the workspace (`..`, `/`) only as a listing; a path reached through a link inside the workspace is never named this way, so what such a link leads to stays refused also while walking folders (`rg -L`, `grep -S`, `find -L`). The sandbox itself still applies. `rg` cannot open the user's git config files under these rules, so the app hands it a copy of the global ignore file they name (`core.excludesFile`, else `~/.config/git/ignore`) and of the file `RIPGREP_CONFIG_PATH` names, in the command's own temporary folder, and a search skips what the user's own `rg` skips. The rules come from the same manifest rows as the file tools, and the kernel compares names as the file system does, so a case or Unicode variant of a name is refused too. A reading git command nobody was asked about runs with the same file rules (one the user approved is left to the checks below), except that git's own config files stay readable, the settings area is left to the pathspecs below, and its reads are not held to the workspace; a file it names (`--no-index`, `blame --contents`, `-L`) must be one the read tools may read. `git diff`, `git show` and `git log` get pathspecs that leave such files out, compared without regard to case, and in a work tree that holds the user's git config file each refused tracked file is also left out by the exact spelling the index has; while the workspace is the whole home folder, the settings area is left out as well. A git line that would show one anyway is refused (a file object by id, through a set of refs or the index, `HEAD:.env`, `blame` or `-L` of one, `--full-diff`, `--follow` with diffs, files or folders compared outside a repository, `git status --verbose` while such a file has changes, since that ignores pathspecs); once the user approved the line in the dialog, a file it names itself is shown, a link to one is not. Two file objects are compared as typed. A reading git command in a repository whose `core.worktree` points at a different folder is refused, as the git tools refuse it, and so is one whose git folder (named by a `.git` file or link or a `commondir` file, also a bare one) is in a place the read tools may not read, unless it is the work tree's own (`<work tree>/.git` as a real folder, a linked worktree's git folder that names its `.git` file back, a submodule's whose `core.worktree` names it; a `.git` link never is), or that takes objects or refs from such a place through a link or an alternates file; and a merge program the repository defines does not run when a merge is redone to show it (`--remerge-diff`, or `-m` with `log.diffMerges`); `--remerge-diff` and `--diff-merges` are never routine. `rg`, recursive `grep` and `diff` skip credential files by name, with those rules after the command's own options so none of them can bring the files back, and `diff` compares links as links. A path handed to a reading program or `cp` through a link inside the workspace is refused when the link leads to a protected file or out of the workspace: the user saw only the link's name. Every word of the line counts, a search pattern and what follows a short option's letter (`-iFILE`) too, since which word a program takes as a file cannot be told from the line; only a link that is a word's last component and that `ls` (to a file, or with `-d` among the options before its first operand) or `find` (to a file, or without following links) or `stat` shows as an entry is allowed. The error names where it leads, so the command can be asked again with that path, which the user is then asked about. `find -L`/`-H`/`-follow` and `ls -L` are not routine.
 
-If `op_id` is provided, the frontend can call `agent_cancel_shell(op_id)` to abort. `cancelActiveShell()` is wired into the chat abort button so a single user "stop" kills the in-flight shell too.
+If `op_id` is provided, the frontend can call `agent_cancel_shell(op_id)` to abort. `cancelActiveShell()` is wired into the chat abort button so a single user "stop" also cancels the in-flight shell command and kills its process group.
 
-**Cancel reaches every in-flight tool, not just shell.** The agent loop wraps each tool call in `abortableToolResult`, which races it against the run's `AbortSignal` — a user Stop returns control to the loop immediately instead of blocking on the tool's own timeout (`http_request`, `web_fetch`, `browser_*`). A tool that supports active backend cancellation can additionally terminate its op via `opts.signal` so the backend work actually stops rather than running to completion in the background. After an aborted tool the loop pairs an `aborted` tool result and ends, so the assistant `tool_calls` message is never left unpaired. Without a Stop, `executeTool` still bounds every call at `TOOL_CALL_CEILING_MS` (15 min, above every native tool limit; the clock starts after any outbound-request question the user is answering). A call whose reply never arrives then comes back as `{ok: false, kind: "timeout"}` and the run continues. A saved-skill replay (`workflow_invoke_skill`) is not bounded as a whole; each of its steps is.
+**Stop returns control from every in-flight tool, not just shell.** The agent loop wraps each tool call in `abortableToolResult`, which races it against the run's `AbortSignal` — a user Stop returns control to the loop immediately instead of blocking on the tool's own timeout (`http_request`, `web_fetch`, `browser_*`). A tool that supports active backend cancellation can additionally terminate its op via `opts.signal` so the backend work actually stops rather than running to completion in the background. After an aborted tool the loop pairs an `aborted` tool result and ends, so the assistant `tool_calls` message is never left unpaired. Without a Stop, `executeTool` still bounds every call at `TOOL_CALL_CEILING_MS` (15 min, above every native tool limit; the clock starts after any outbound-request question the user is answering). A call whose reply never arrives then comes back as `{ok: false, kind: "timeout"}` and the run continues. A saved-skill replay (`workflow_invoke_skill`) is not bounded as a whole; each of its steps is.
 
 ### `read_pdf(path, limit?)`
 
@@ -268,7 +283,7 @@ Text-extract a PDF via `pdf-extract` in a short-lived child process of the app w
 `git log --oneline --decorate -n <limit>` (default 20, max 200). Read-only.
 
 #### `git_show(reference, path?)`
-`git show --no-color --format=medium <ref> --`. `reference` must match `[A-Za-z0-9._/-]+` and not start with `-` (argv-injection guard). Read-only.
+`git show --no-color --format=medium <ref> --`. `reference` must match `[A-Za-z0-9._/-]+`, be at most 128 characters and not start with `-` (argv-injection guard), and must name a commit (or a tag of one). Read-only.
 
 #### `git_branches(path?)`
 `git branch -a --no-color` — local + remote branches.
@@ -278,9 +293,9 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 ### Web tools (v0.8+)
 
-All share one address check (`net::host_allowed` / `net::ip_allowed`, also used for MCP servers and custom backends): loopback, RFC1918 private, carrier-grade NAT, link-local (incl. `169.254.169.254` metadata), reserved ranges, single-label names and local suffixes such as `.local` / `.internal` / `.lan` are rejected, including IPv4 addresses carried in IPv6 forms (mapped, compatible, NAT64, 6to4) or written in notations only resolvers read (`127.1`, `0x7f.1`). Redirects are followed manually; each hop is checked again and the connection is **pinned to that hop's validated IP set**, closing the DNS-rebinding TOCTOU. Headers and body supplied by the model are only sent again to the same origin (scheme, host and port; http to https on the same host also counts). Once the run holds content, `web_fetch`, `http_request` and `call_api` pass `stay_on_host`: a redirect to another host is not followed, and the result carries `redirect_to` so a request to that address goes through the egress check like any other. `browser_navigate`, `browser_click` and `browser_fill` pass the same flag: the browser session pauses every document load (CDP `Fetch`) and fails a main-frame load to another site before it is sent, whether it comes from a redirect, a refresh, a script or a click, and reports the address as `redirect_to`. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
+All share one address check (`net::host_allowed` / `net::ip_allowed`; MCP servers and custom backends use the same check but may also reach loopback and the local network). For the web tools, loopback, RFC1918 private, carrier-grade NAT, link-local (incl. `169.254.169.254` metadata), reserved ranges, single-label names and local suffixes such as `.local` / `.internal` / `.lan` are rejected, including IPv4 addresses carried in IPv6 forms (mapped, compatible, NAT64, 6to4) or written in notations only resolvers read (`127.1`, `0x7f.1`). Redirects are followed manually; each hop is checked again and the connection is **pinned to that hop's validated IP set**, closing the DNS-rebinding TOCTOU. Headers and body supplied by the model are only sent again to the same origin (scheme, host and port; http to https on the same host also counts). Once the run holds content, `web_fetch`, `http_request` and `call_api` pass `stay_on_host`: a redirect to another host is not followed, and the result carries `redirect_to` so a request to that address goes through the egress check like any other. `browser_navigate`, `browser_click` and `browser_fill` pass the same flag: the browser session pauses every document load (CDP `Fetch`) and fails a main-frame load to another site before it is sent, whether it comes from a redirect, a refresh, a script or a click, and reports the address as `redirect_to`. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
 
-With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
+With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy & safety panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
 
 The browser tool (off-by-default `browser-automation` feature) applies the same rules to everything Chrome loads: Chrome is started with a SOCKS relay inside the app as its only proxy, loopback included, and with no name lookups of its own. The relay checks each connection (public address, web port, the proxy rules above) and connects to the checked address or through the configured proxy. An `https://` proxy cannot carry these connections, so the browser tool refuses to start with one.
 
@@ -293,7 +308,7 @@ GET only. 15 s timeout, 1 MiB response cap. HTML (by Content-Type) is converted 
 DuckDuckGo HTML endpoint scrape — no API key. Default `n=5`, max 20. Returns `{query, hits: [{title, url, snippet}]}`.
 
 #### `http_request(method, url, headers?, body?, timeout_secs?)`
-Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other method is refused. Body capped at 1 MiB. `timeout_secs` capped at 60. Same SSRF guard. **Requires user approval** (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Any `http_request` carrying a body is treated as **elevated risk**, and `PUT`/`PATCH`/`DELETE` as destructive, so they always need explicit confirmation even when session approvals are active. `call_api` follows the same rule with the saved key always counted as authorization. Returns `{status, headers, body, bytes, truncated}`.
+Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other method is refused. Body capped at 1 MiB. `timeout_secs` defaults to 15 and is capped at 60. Same SSRF guard; headers such as `Host`, `Authorization` and `Cookie` from the model are refused. **Requires user approval** (in `DANGEROUS_TOOLS`). `GET`, `HEAD` and a `POST` without a body are normal risk; a call carrying a body is at least **privileged**, and `PUT`/`PATCH`/`DELETE` are destructive, so session approvals and the per-run option never cover them. `call_api` follows the same rule with the saved key always counted as authorization. Returns `{status, headers, body, bytes, truncated}`, plus `redirect_to` when a redirect to another host was not followed.
 
 ### macOS automation (v0.8+)
 
@@ -301,13 +316,13 @@ Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other met
 `screencapture -x -t png`. Defaults to `$TMPDIR/froglips-screenshot-<ms>.png`. With `out_path`, the image is taken in the temp dir and then written to the checked path the way file tools write (symlinks refused, undo snapshot). Returns `{path, bytes}`.
 
 #### `clipboard_get()` / `clipboard_set(text)`
-`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get never returns content a password manager marked as concealed or transient.
+`pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get refuses content that the app which copied it marked as concealed or transient (the markers password managers set).
 
 #### `open_app(name)`
 Name validated against `^[A-Za-z0-9 ._-]+$`, then looked up through LaunchServices (`NSWorkspace`) to the bundle it names, with links followed. That bundle starts by its path (`open -a <path>`), and only when it is in a place the shell sandbox may not write (`cage_blocks_write`: the system's folders, `/Applications`, `~/Applications`, Homebrew's prefix and the other protected rows), which reduces the risk that a command the agent ran planted or changed it; otherwise the error names where it is. The approval window looks the bundle up first (`agent_resolve_app`, which starts nothing) and shows its path and first signing authority before Allow works, so check both before you allow it; the result gives the path started. Showing a document (citations, search hits) follows the same rule: Preview by its id for a PDF, the user's plain-text editor otherwise. Privileged: an app runs its own code outside the sandbox, so every call asks, and no per-run trust, approve-all or policy entry covers it (a Flow card with auto-approve on runs it without asking, like its other tools).
 
 #### `show_notification(title, body)`
-`osascript -e 'display notification …'`. Both fields strip embedded `"` before AppleScript interpolation. Combined length capped at 4 KiB. Not dangerous.
+`osascript -e 'display notification …'` with a fixed script; the title and body reach it as environment variables, never as script text. Each is capped at 2048 bytes, and NUL is refused. Requires user approval (in `DANGEROUS_TOOLS`, normal risk).
 
 #### `applescript_run(script)` (v0.9+)
 Generic AppleScript execution. Script size capped at 16 KiB, 30 s timeout. **High-power** — can drive any scriptable macOS app. Dangerous (in `DANGEROUS_TOOLS` / `WRITE_TOOLS`). Returns same shape as `run_shell`.
@@ -317,7 +332,7 @@ Generic AppleScript execution. Script size capped at 16 KiB, 30 s timeout. **Hig
 Gated, vision-driven desktop control via CoreGraphics `CGEvent` (`src-tauri/src/agent/computer.rs`, macOS-only). The model perceives with `cu_screenshot` and acts in that image's **pixel coordinate space** (origin top-left); the driver maps image pixels → global display points using the captured geometry. The whole family is **OFF by default** — see *Authorization model* and `SECURITY.md` for the four gates. Every `cu_*` tool except `cu_cursor_position` is in `DANGEROUS_TOOLS` and `verify_bound`s a payload-bound approval token.
 
 #### `cu_screenshot()`
-`screencapture -x -t png` then `sips -Z 1568` downscale; returns `{ok, path, bytes, img_w, img_h, point_w, point_h}`. The base64 PNG is stripped from the tool body and re-attached as a synthetic **user** image message after the turn's tool loop (tool-role images are rejected by OpenAI-compatible backends), so vision models actually see the screen. Records the image→point geometry used by every subsequent action.
+`screencapture -x -t png` then `sips -Z 1568` downscale, in a private temporary folder that is removed straight after; returns `{ok, path, bytes, img_w, img_h, point_w, point_h, image_b64, mime}` with `path` left empty. The base64 PNG is stripped from the tool body and re-attached as a synthetic **user** image message after the turn's tool loop (tool-role images are rejected by OpenAI-compatible backends), so vision models actually see the screen. Records the image→point geometry used by every subsequent action.
 
 #### `cu_click(x, y, button?, count?)`
 Click at image-pixel `(x, y)`. `button`: `left` (default) | `right` | `middle`. `count`: 1 or 2 (double-click; sets `kCGMouseEventClickState`).
@@ -354,7 +369,7 @@ Formatting never runs project code. The formatter reads the file's text on stdin
 Fire-and-forget shell tasks. State lives in a Mutex-guarded `HashMap<id, TaskEntry>` w/ max 32 concurrent.
 
 #### `task_create(command, cwd?)`
-Spawns a tokio task wrapping `run_shell` with `op_id = task_id`. As for `run_shell`, the command counts as approved in the dialog (`asked`, bound into the approval token) only when a person allowed it there. Returns the `TaskInfo` immediately (status = `pending` or `running`). Internal cancellation oneshot is forwarded to `cancel_shell` so the child process is killed.
+Spawns a tokio task wrapping `run_shell` with `op_id = task_id`. As for `run_shell`, the command counts as approved in the dialog (`asked`, bound into the approval token) only when a person allowed it there. Returns the `TaskInfo` immediately (status = `pending` or `running`). Internal cancellation oneshot is forwarded to `cancel_shell`, so the command is stopped and its process group killed. Each task has `run_shell`'s default 30 s timeout.
 
 #### `task_status(id)`
 Returns the current `TaskInfo` snapshot.
@@ -365,20 +380,20 @@ All session tasks.
 #### `task_cancel(id)`
 Idempotent on terminal states (`done` / `failed` / `cancelled`).
 
-#### `task_prune(older_than_secs?)` (Tauri command only — not exposed to the agent)
-Drops finished tasks older than threshold. Default 1 h.
+#### Pruning (automatic — not a tool or command)
+Each `task_create` first drops tasks that finished 30 minutes or more ago.
 
 ### Control flow (v0.9+)
 
 #### `ask_user(question, hint?)`
 Pauses the agent and shows the question in the window whose run asked it (`AskUserHost`, one per window; nothing is broadcast). The dialog has its own look, names the run that asked, and keeps a fixed notice that the model wrote the question and that passwords, API keys and codes do not belong in it. Questions queue oldest first; Send is inactive for a moment and for an empty answer, and an answer that looks like a key, token or one-time code needs a second click. Question 4 KiB, hint 512 bytes, answer 16 KiB at most; ten questions per run. 10 min timeout. Returns `{ok: true, answer}`, `{ok: false, kind: "declined"}` when the user chose not to answer, or `kind: "aborted"` when the run stopped (the dialog closes at once). The run's resume checkpoint stores an answer that looks like a key, token or code masked, both in the answer itself and wherever a later call, its arguments, a result or a later answer in the run repeats it, also escaped, URL-encoded by any common encoder, quoted for a shell or SQL, in hex or in base64 (as in a Basic auth header); while such an answer is held, Authorization, Cookie and API-key header values in the run are masked whole, also as `["name", "value"]` pairs. The agent audit log masks the same answers in the arguments it records. Host names and ordinary words in a longer answer stay as written, a code typed as "123-456" is also masked as "123456", and a numeric code is masked only where it stands alone (other numbers in a JSON result keep their exact text); the real answer stays in that window's memory, so a resume in the same session gets it back and one after a restart sees it was withheld.
 
-Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named, and a site allowed for the run before the answer asks again. Hosts the run's owner listed in advance in its `egressPolicy` (a Flow card's own prompt) stay allowed.
+Once a run holds an answer, every outbound request (`web_fetch`, `web_search`, `http_request`, `call_api`, browser navigation) asks first, even to a site the user named, and a site allowed for the run before the answer asks again. Hosts the run's owner allowed in advance in its `egressPolicy` (any site, or the hosts a Flow card's own prompt names) stay allowed.
 
-Implementation: the frontend picks the id (`ask-` + 16 hex), `ask_user::prepare(id, …)` registers a oneshot sender, and `agent_ask_user` awaits it. `agent_ask_user_reply(id, answer)` answers, `agent_ask_user_cancel(id)` declines; either errors once the question is no longer waiting.
+Implementation: the frontend picks the id (`ask-` + 16 hex), `ask_user::prepare(id, …)` registers a oneshot sender, and `agent_ask_user` awaits it. `agent_ask_user_reply(id, answer)` answers and errors once the question is no longer waiting; `agent_ask_user_cancel(id)` declines, and does nothing for a question no longer waiting.
 
 #### `spawn_subagent(prompt, preset?)`
-Recursive `runAgentLoop` in an isolated context. Caps at `MAX_SUBAGENT_DEPTH = 3` to prevent runaway recursion. **Classified as a confirmation-gated tool** (in `DANGEROUS_TOOLS`) — spawning a subagent itself needs explicit user approval.
+Recursive `runAgentLoop` in an isolated context. Caps at `MAX_SUBAGENT_DEPTH = 3` to prevent runaway recursion. **Classified as a confirmation-gated tool** (in `DANGEROUS_TOOLS`, normal risk) — spawning a subagent asks first unless the per-run option, a user-level policy or a Flow card with auto-approve on covers it.
 
 Inherits parent's:
 - `model` / `backend`
@@ -388,7 +403,7 @@ Inherits parent's:
 
 Also inherits the parent's limits: `disabledTools`, `mcpServerConfigs`, `projectPolicy`, `egressPolicy` and the shared request record (`egressState`). Computer Use is not passed down.
 
-Does **not** inherit the parent's blanket approvals — `approveAllShell` / `approveAllWrite` / `approvedShellPrefixes` are deliberately not passed down, so a subagent's shell and write calls each require their own confirmation regardless of what the user approved for the parent run.
+Does **not** inherit the parent's blanket approvals — `approveAllShell` / `approveAllWrite` / `approvedShellPrefixes` are deliberately not passed down, and per-run trust starts afresh, so what the user approved for the parent run covers none of the subagent's calls; each goes through the approval gate again.
 
 Replaces parent's:
 - `messages` → `[{role: "user", content: prompt}]`
@@ -400,26 +415,25 @@ Returns `{ok, depth, preset, answer}` JSON.
 
 ## Error envelope
 
-Every tool that can fail returns a stringified JSON via the Tauri error channel:
+Native tools report most failures as a stringified JSON via the Tauri error channel:
 
 ```json
-{ "kind": "not_found", "message": "path not accessible: ..." }
+{ "kind": "protected", "message": "path is restricted" }
 ```
 
-The agent loop forwards this verbatim to the model. The system prompt instructs the model to read `kind` and adapt — e.g. on `not_found` try a different path, on `outside_workspace` stay in scope.
+The agent loop passes this to the model as `{"ok": false, "kind": ..., "message": ...}`; an error without a `kind` reaches it as `kind: "unknown"` (`formatToolError` in `dispatch.ts`). The default system prompt instructs the model to read `kind` and adapt — e.g. on `not_found` try a different path, on `outside_workspace` stay in scope.
 
 | `kind` | When |
 |---|---|
-| `not_found` | Path doesn't exist (read) or `old_string` not found (edit) |
-| `permission_denied` | OS-level denied |
-| `protected` | Path matches a hardcoded protected pattern |
-| `outside_workspace` | Workspace root is set and path falls outside |
-| `invalid_argument` | Args malformed (empty path, null bytes, `..`, too long) |
-| `too_large` | File or write exceeds 1 MiB |
-| `timeout` | The call passed `TOOL_CALL_CEILING_MS` without a reply (run_shell reports its own limit in the `timed_out` field instead) |
-| `cancelled` | User aborted |
+| `not_found` | The OS reports a file missing, or `old_string` not found (edit) |
+| `permission_denied` | OS-level denied, or the call was not approved (Deny, Stop, or a gate with nobody to ask; the reason is kept in the audit row) |
+| `protected` | Path matches a protected row or name in the manifest |
+| `outside_workspace` | Path falls outside the workspace (home when none is chosen, minus its settings area), or the chosen folder is unavailable |
+| `invalid_argument` | Args malformed or path not reachable (empty path, null bytes, `..`, too long, path not accessible) |
+| `too_large` | Content exceeds its size cap (1 MiB for writes, edits and request bodies; 2 MiB for a patch) |
+| `timeout` | The call passed `TOOL_CALL_CEILING_MS` without a reply, or a git or `format_code` call passed its own limit (run_shell reports its own limit in the `timed_out` field instead) |
+| `cancelled` | A subagent was stopped |
 | `io` | Catch-all I/O |
-| `user_denied` | User clicked Deny on the confirm dialog |
 | `bad_arguments` | Tool args were not valid JSON |
 | `duplicate_call` | Dedupe triggered |
 | `tool_not_allowed` | Allowlist gate rejected |
@@ -428,21 +442,21 @@ The agent loop forwards this verbatim to the model. The system prompt instructs 
 
 Three complementary layers:
 
-### Protected paths (always blocked)
+### Protected paths (blocked for the file tools)
 
 The list lives in `src-tauri/security-manifest.json`; the Rust gates and the renderer's risk badge both read it, so they cannot drift. File names are compared the way macOS compares them: case-insensitive, Unicode-normalized, with the characters HFS+ ignores removed, so every spelling the disk treats as the same name matches. A new hidden file whose name uses non-ASCII characters that read as a plain name is refused.
 
-Read-blocked: `/Library/Keychains`, sudo state, `/etc/sudoers`, `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/Library/Cookies`, TCC, Mail, Messages, `~/.tauri` signing keys, Froglips' own store and its WebKit storage, plaintext token stores (git, cargo, Hugging Face, Terraform, Azure, OCI, doctl, fly, wrangler, Vercel, Firebase, Vault, Postgres/MySQL, rclone, `gh`/`glab`/`hub`, gcloud, Claude/Codex CLIs), password-manager data (1Password, pass, LastPass, Bitwarden, Secretive), shell and REPL histories, and the profiles of every common browser (Chrome and its channels, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Yandex, Orion, Firefox and its forks, Thunderbird, Safari) and the Claude desktop app. File names blocked in any folder: `.env*`, `credentials*`, SSH private-key names (`id_rsa*`, `id_ed25519*`, …), `*_history`, `*.p12`/`*.pfx`/`*.p8`, `*.kdbx`, `*.keychain[-db]`, `.git-credentials`, `.netrc`, `.npmrc`, `.pgpass`, `.pypirc`, `.vault-token`, `.my.cnf`, `.mylogin.cnf`, `.dockercfg`.
+Read-blocked: `/Library/Keychains`, sudo state, `/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker/config.json`, `~/.gitconfig`, build-tool settings that can hold registry credentials (`~/.m2/settings.xml`, `~/.gradle/gradle.properties`, `~/.yarnrc.yml`), `~/Library/Keychains`, `~/Library/Cookies`, TCC, Mail, Messages, `~/.tauri` signing keys, Froglips' own store and its WebKit storage, plaintext token stores (git, cargo, Hugging Face, Terraform, Azure, OCI, doctl, fly, wrangler, Vercel, Firebase, Vault, Postgres/MySQL, rclone, `gh`/`glab`/`hub`, gcloud, Claude/Codex CLIs), password-manager data (1Password, pass, LastPass, Bitwarden, Secretive), shell and REPL histories, and the profiles of common browsers (Chrome and its channels, Chromium, Brave, Edge, Arc, Vivaldi, Opera, Yandex, Orion, Firefox and its forks, Thunderbird, Safari) and the Claude desktop app. File names blocked in any folder: `.env*`, `credentials`, `credentials.*`, SSH private-key names (`id_rsa*`, `id_ed25519*`, …), `*_history`, `*.p12`/`*.pfx`/`*.p8`, `*.kdbx`, `*.keychain[-db]`, `.git-credentials`, `.netrc`, `.npmrc`, `.pgpass`, `.pypirc`, `.vault-token`, `.my.cnf`, `.mylogin.cnf`, `.dockercfg`.
 
-Write-blocked: anything inside a `.git` folder at any depth (its config, attributes and hooks name programs git runs; change them through git), anything inside a folder that git takes for a git directory under another name (`HEAD` with `objects/` and `refs/`, or with a `commondir` file), and any change that would make a folder one, also when several files of one call make it together, or a `.froglips` folder (a project's policy and trust marker; edit them yourself), plus all of the above plus `/System`, `/etc`, `~/.aws`, `~/.config/gh`, and everything in the manifest's one inventory of what programs outside the sandbox later run or load (`runsLater`, below). It lists the files known to run code when a shell, editor or tool starts: zsh/bash/sh startup and logout files, fish, git config, vim/neovim/emacs, tmux, `~/.cargo/config*` and `~/.cargo/env*`, nvm's scripts, zsh plugin managers (Oh My Zsh, Prezto, zim, antigen, zplug, zinit), prompt and fuzzy-finder scripts (`.p10k.zsh`, starship, `.fzf.*`), iTerm2 shell integration and AutoLaunch scripts, terminal and window-manager configs (WezTerm, kitty, Alacritty, Ghostty, Hammerspoon, Karabiner, skhd, yabai, SketchyBar, AeroSpace), direnv, mise, IPython startup, REPL and database-client startup files (`.psqlrc`, `.sqliterc`, `.irbrc`, `.pryrc`, `.Rprofile`, `.Renviron`, Julia's `config`, `.ghci`, `.mongoshrc.js`), Mercurial config, PowerShell profiles, `.screenrc`, the files dotfiles commonly source (`.aliases`, `.functions`, `.exports`, `.extra`, `.zshrc.d`, `.bashrc.d`, `*.local` rc files), debugger startup files, curl/wget defaults, package-manager settings that choose where code is installed from (pip, gem, conda, yarn, uv), editor user settings and extensions (VS Code, Cursor, VSCodium and its `~/.vscode-oss`, Windsurf, Positron, Trae, Kiro, Sublime, JetBrains, Android Studio, Zed, `~/.config/vim`), Homebrew's `brew.env` (`~/.homebrew`, `~/.config/homebrew`), git's hooks and template folders (`~/.githooks`, `~/.git-templates`) and `.gitconfig.local`, `gh` extensions, Jupyter kernels (`~/Library/Jupyter/kernels`), lab and notebook extensions (in both Jupyter data folders), `~/.jupyter/custom` and IPython profiles, `~/.npm-init.js`, virtualenvwrapper's hooks, bash completion files, app scripts (`~/Library/Application Scripts`), Gradle init scripts in both spellings (`init.gradle`, `init.gradle.kts`, `init.d`), Maven's and Ant's start files, sbt's and Leiningen's global settings and plugins, Neovim's data folder, its bytecode cache (`~/.cache/nvim`) and plug-in state (`~/.local/state/nvim`), direnv's and mise's trust stores, zsh completion dumps (`.zcompdump*`), compiled zsh files (`*.zwc`, which zsh runs in place of the file beside them) in any folder, prompt and plugin-manager caches (powerlevel10k's instant prompt, prezto, antidote, sheldon, zgenom), zsh's function folders (`.zfunc`, `.zsh_functions`) and zsh's startup files in every folder zsh reads them from (home, `ZDOTDIR` from the app's environment or assigned in `/etc/zshenv`, a `.zshenv` or a `.zprofile` in any spelling, `:=` defaults included, and `~/.config/zsh`), and since `ZDOTDIR` may name any folder, zsh's startup names (`.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`, `.zcompdump*`, its history and session files) in every folder, plug-in managers' folders (zcomet, znap, zplugin, zpm, zulu, antibody's cache, `~/.fzf`), the plugin manager a variable moves (`ZSH`, `ZSH_CUSTOM`, `ZIM_HOME` and the like), and what the startup files name, read the way the shell would (every assignment, helper variables and the account name included, continued lines, `for` loop words, brace expansion, `${X:+...}` with and without its value, `source <(cat file)`): the folders their `PATH`, `path`, `fpath` and fish lines add (except a folder inside a project folder the user chose as the workspace, whose builds replace it; home, a folder above it and folders in home's hidden folders or `~/Library` are not project folders), `/etc/paths` and `/etc/paths.d`, the files they source with the folder a glob or loop reads them from, the whole git checkout of a tool in home's hidden folders or `~/Library` that a sourced file comes from, the folders `zstyle` settings name, the npm prefix `~/.npmrc` sets, and what git config includes or names (included files, `core.hooksPath`, `init.templateDir`, the programs its settings and `!` aliases run); home itself, folders above it and home's user folders are never locked whole this way. The same files are protected under `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` when those move, Claude/Codex/Cursor settings, macOS Services, login items and the other plug-in folders macOS loads on its own, cron and `at` tables. It lists the toolchains behind launchers: rustup (`~/.rustup`, the toolchains and settings its proxies in `~/.cargo/bin` run), nvm, pyenv, rbenv, nodenv, goenv, jenv, asdf, mise, fnm, Volta, SDKMAN!, opam, juliaup, ghcup, pixi, krew, Mix, pipx and uv tool environments, Go's, Bun's and Deno's installed programs and Go's downloaded toolchains (`~/go/pkg/mod/golang.org/toolchain@*`, `~/sdk/go*`), Composer's global packages, pnpm's home, conda's base environment (named environments and package caches stay writable), RVM, `~/.rubies`, rye, elan, .NET's SDK and tools, Dart's global programs, Flutter's SDK (its downloaded artifacts stay writable), the Google Cloud SDK, Xcode toolchains and Java VMs in home, corepack's package managers, npm prefixes in home (`~/.npm-global`, `~/.npm-packages`, `NPM_CONFIG_PREFIX`) and Coursier's programs, and the program folders shells put on `PATH` in home (`~/bin`, the Python user site's and gem's user `bin`, `~/.docker/bin`, yarn's global folders, the Nix profile). Folders a variable moves (`RUSTUP_HOME`, `CARGO_HOME`, `GOPATH`, `HF_HOME` and the others the inventory names) are protected where the app's environment or the shells' startup files put them, as well as at their default place; for a value that is home itself only the paths the group names below it count (`GOPATH=$HOME` protects `~/bin`, not home), and a value above home or `/` is ignored. It lists the shared program prefixes, `/opt/homebrew`, `/usr/local` and `/opt/local`, whole but for their `var` data folders: a new program there would shadow a system command for the user's terminal and for the app, and their kegs, links, libraries, shell functions and configuration (OpenSSL's config names modules to load, npm's global config a script shell, git's system config hooks) are loaded by both. It lists `/Applications` and `~/Applications` (LaunchServices opens an app found there by name), the model stores the app and its engines load models, chat templates and model code from (this app's downloads, `~/.ollama/models` or `OLLAMA_MODELS`, the Hugging Face `hub` and `modules` folders that MLX and the native engine read, llmpm's models and registry), and the folders the app itself runs programs from outside the sandbox: `~/.local/bin`, `~/.cargo/bin`, `~/.venvs` (including the MLX environment), llmpm's `~/.llmpm/venv`, each system program folder this user can write to (also at a link's real target), and a copy named by `LLMPM_BIN`. Installing into any of these goes through the user's own terminal or the app. So is the code that the copy the app runs of each program loads: its Homebrew keg and the kegs it depends on (with their `opt` links), the app bundle it is part of, and for a script the interpreter it names (the file `env` would find, a link there included) and that interpreter's code the same way, the interpreter's virtual environment or install folder (standard library and site-packages), for a Python outside an environment the user's own packages (`~/Library/Python`), for a launcher the inventory lists as a dispatcher (a rustup proxy) the toolchain folders it runs, and every folder a site-packages folder names (`.pth` path lines and `site.addsitedir` calls, editable installs, linked packages), also when such a file or folder is missing. Other copies of the same program are left alone. A copy whose code comes from a project or user folder the agent works in (inside a git work tree or holding one, `~/Documents` and home's other user folders, or home itself) is not run at all, so that folder stays writable: this is what an editable install of any of these programs does, and the error says to install it from a package into its own environment or with Homebrew. Tools cloned into home's hidden folders (pyenv, nvm) and the Homebrew prefix do not count as projects. The folders are worked out anew for each child: a program installed or upgraded later is protected from then on, and whatever was in its folders before then is trusted as it is. Every program the app starts outside the sandbox, local MCP servers included, gets `OPENSSL_CONF=/dev/null` and `OPENSSL_MODULES=/var/empty`, so OpenSSL reads no config file and loads no provider module (an MCP server's own confirmed variables may name others). Installing into those goes through the user's own terminal. The app starts those programs, and the system tools it uses, by absolute path (`programs.rs`): system and Homebrew folders first, then its own write-protected home folders, and only files owned by root or the user, writable by no one else, in a place the sandbox write-protects or this user cannot write, and loading code only from such places; a program that loads code from home itself, or that is found only through `PATH` where the sandbox can change it, is not run, and the error says where it was found and how to install it where it is. `PATH` puts the system and Homebrew folders before the home folders it adds.
+Write-blocked: anything inside a `.git` folder at any depth (its config, attributes and hooks name programs git runs; change them through git), anything inside a folder that git takes for a git directory under another name (`HEAD` with `objects/` and `refs/`, or with a `commondir` file), and any change that would make a folder one, also when several files of one call make it together, or a `.froglips` folder (a project's policy and trust marker; edit them yourself), plus all of the above plus `/System`, `/etc`, `~/.aws`, `~/.config/gh`, and everything in the manifest's one inventory of what programs outside the sandbox later run or load (`runsLater`, below). It lists the files known to run code when a shell, editor or tool starts: zsh/bash/sh startup and logout files, fish, git config, vim/neovim/emacs, tmux, `~/.cargo/config*` and `~/.cargo/env*`, nvm's scripts, zsh plugin managers (Oh My Zsh, Prezto, zim, antigen, zplug, zinit), prompt and fuzzy-finder scripts (`.p10k.zsh`, starship, `.fzf.*`), iTerm2 shell integration and AutoLaunch scripts, terminal and window-manager configs (WezTerm, kitty, Alacritty, Ghostty, Hammerspoon, Karabiner, skhd, yabai, SketchyBar, AeroSpace), direnv, mise, IPython startup, REPL and database-client startup files (`.psqlrc`, `.sqliterc`, `.irbrc`, `.pryrc`, `.Rprofile`, `.Renviron`, Julia's `config`, `.ghci`, `.mongoshrc.js`), Mercurial config, PowerShell profiles, `.screenrc`, the files dotfiles commonly source (`.aliases`, `.functions`, `.exports`, `.extra`, `.zshrc.d`, `.bashrc.d`, `*.local` rc files), debugger startup files, curl/wget defaults, package-manager settings that choose where code is installed from (pip, gem, conda, yarn, uv), editor user settings and extensions (VS Code, Cursor, VSCodium and its `~/.vscode-oss`, Windsurf, Positron, Trae, Kiro, Sublime, JetBrains, Android Studio, Zed, `~/.config/vim`), Homebrew's `brew.env` (`~/.homebrew`, `~/.config/homebrew`), git's hooks and template folders (`~/.githooks`, `~/.git-templates`) and `.gitconfig.local`, `gh` extensions, Jupyter kernels (`~/Library/Jupyter/kernels`), lab and notebook extensions (in both Jupyter data folders), `~/.jupyter/custom` and IPython profiles, `~/.npm-init.js`, virtualenvwrapper's hooks, bash completion files, app scripts (`~/Library/Application Scripts`), Gradle init scripts in both spellings (`init.gradle`, `init.gradle.kts`, `init.d`), Maven's and Ant's start files, sbt's and Leiningen's global settings and plugins, Neovim's data folder, its bytecode cache (`~/.cache/nvim`) and plug-in state (`~/.local/state/nvim`), direnv's and mise's trust stores, zsh completion dumps (`.zcompdump*`), compiled zsh files (`*.zwc`, which zsh runs in place of the file beside them) in any folder, prompt and plugin-manager caches (powerlevel10k's instant prompt, prezto, antidote, sheldon, zgenom), zsh's function folders (`.zfunc`, `.zsh_functions`) and zsh's startup files in every folder zsh reads them from (home, `ZDOTDIR` from the app's environment or assigned in `/etc/zshenv`, a `.zshenv` or a `.zprofile` in any spelling, `:=` defaults included, and `~/.config/zsh`), and since `ZDOTDIR` may name any folder, zsh's startup names (`.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`, `.zcompdump*`, its history and session files) in every folder, plug-in managers' folders (zcomet, znap, zplugin, zpm, zulu, antibody's cache, `~/.fzf`), the plugin manager a variable moves (`ZSH`, `ZSH_CUSTOM`, `ZIM_HOME` and the like), and what the startup files name, read the way the shell would (every assignment, helper variables and the account name included, continued lines, `for` loop words, brace expansion, `${X:+...}` with and without its value, `source <(cat file)`): the folders their `PATH`, `path`, `fpath` and fish lines add (except home itself, the folders above it, home's top-level user folders such as Documents, Desktop or Developer, relative entries such as `.`, and folders inside a project folder the user chose as the workspace, whose builds replace them; home, a folder above it and folders in home's hidden folders or `~/Library` are not project folders), `/etc/paths` and `/etc/paths.d`, the files they source with the folder a glob or loop reads them from, the whole git checkout of a tool in home's hidden folders or `~/Library` that a sourced file comes from, the folders `zstyle` settings name, the npm prefix `~/.npmrc` sets, and what git config includes or names (included files, `core.hooksPath`, `init.templateDir`, the programs its settings and `!` aliases run); home itself, folders above it and home's top-level user folders are never locked whole this way. The same files are protected under `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` when those move, Claude/Codex/Cursor settings, macOS Services, login items and the other plug-in folders macOS loads on its own, cron and `at` tables. It lists the toolchains behind launchers: rustup (`~/.rustup`, the toolchains and settings its proxies in `~/.cargo/bin` run), nvm, pyenv, rbenv, nodenv, goenv, jenv, asdf, mise, fnm, Volta, SDKMAN!, opam, juliaup, ghcup, pixi, krew, Mix, pipx and uv tool environments, Go's, Bun's and Deno's installed programs and Go's downloaded toolchains (`~/go/pkg/mod/golang.org/toolchain@*`, `~/sdk/go*`), Composer's global packages, pnpm's home, conda's base environment (named environments and package caches stay writable), RVM, `~/.rubies`, rye, elan, .NET's SDK and tools, Dart's global programs, Flutter's SDK (its downloaded artifacts stay writable), the Google Cloud SDK, Xcode toolchains and Java VMs in home, corepack's package managers, npm prefixes in home (`~/.npm-global`, `~/.npm-packages`, `NPM_CONFIG_PREFIX`) and Coursier's programs, and the program folders shells put on `PATH` in home (`~/bin`, the Python user site's and gem's user `bin`, `~/.docker/bin`, yarn's global folders, the Nix profile). Folders a variable moves (`RUSTUP_HOME`, `CARGO_HOME`, `GOPATH`, `HF_HOME` and the others the inventory names) are protected where the app's environment or the shells' startup files put them, as well as at their default place; for a value that is home itself only the paths the group names below it count (`GOPATH=$HOME` protects `~/bin`, not home), and a value above home or `/` is ignored. It lists the shared program prefixes, `/opt/homebrew`, `/usr/local` and `/opt/local`, whole but for their `var` data folders: a new program there would shadow a system command for the user's terminal and for the app, and their kegs, links, libraries, shell functions and configuration (OpenSSL's config names modules to load, npm's global config a script shell, git's system config hooks) are loaded by both. It lists `/Applications` and `~/Applications` (LaunchServices opens an app found there by name), the model stores the app and its engines load models, chat templates and model code from (this app's downloads, `~/.ollama/models` or `OLLAMA_MODELS`, the Hugging Face `hub` and `modules` folders that MLX and the native engine read, llmpm's models and registry), and the folders the app itself runs programs from outside the sandbox: `~/.local/bin`, `~/.cargo/bin`, `~/.venvs` (including the MLX environment), llmpm's `~/.llmpm/venv`, each system program folder this user can write to (also at a link's real target), and a copy named by `LLMPM_BIN`. Installing into any of these goes through the user's own terminal or the app. So is the code that the copy the app runs of each program loads: its Homebrew keg and the kegs it depends on (with their `opt` links), the app bundle it is part of, and for a script the interpreter it names (the file `env` would find, a link there included) and that interpreter's code the same way, the interpreter's virtual environment or install folder (standard library and site-packages), for a Python outside an environment the user's own packages (`~/Library/Python`), for a launcher the inventory lists as a dispatcher (a rustup proxy) the toolchain folders it runs, and every folder a site-packages folder names (`.pth` path lines and `site.addsitedir` calls, editable installs, linked packages), also when such a file or folder is missing. Other copies of the same program are left alone. A copy whose code comes from a project or user folder the agent works in (inside a git work tree or holding one, `~/Documents` and home's other user folders, or home itself) is not run at all, so that folder stays writable: this is what an editable install of any of these programs does, and the error says to install it from a package into its own environment or with Homebrew. Tools cloned into home's hidden folders (pyenv, nvm) and the Homebrew prefix do not count as projects. The folders are worked out anew for each child: a program installed or upgraded later is protected from then on, and whatever was in its folders before then is trusted as it is. Every program the app starts outside the sandbox, local MCP servers included, gets `OPENSSL_CONF=/dev/null` and `OPENSSL_MODULES=/var/empty`, so OpenSSL reads no config file and loads no provider module (an MCP server's own confirmed variables may name others). Installing into those goes through the user's own terminal. The app starts those programs, and the system tools it uses, by absolute path (`programs.rs`): system and Homebrew folders first, then its own write-protected home folders, and only files owned by root or the user, writable by no one else, in a place the sandbox write-protects or this user cannot write, and loading code only from such places; a program that loads code from home itself, or that is found only through `PATH` where the sandbox can change it, is not run, and the error says where it was found and how to install it where it is. `PATH` puts the system and Homebrew folders before the home folders it adds.
 
 An undo puts a file back, removes the file it created, recreates a folder or moves an entry back only after checking each place it writes or removes with the file tools' write gates and project policy, which lowers the risk of restoring into a protected place but does not rule it out, and together the entries it writes may not make a folder a git directory. A deleted folder whose contents the gates would not let undo write back (a `.git` folder inside it, for example) is still deleted, and `delete_path`'s result says undo cannot bring it back.
 
-A local MCP server's program is held to the same rule: a name is looked up in that order and only a copy in a place the sandbox write-protects or this user cannot write, with the code it loads, is started, by its absolute path; an absolute path is started only if the same holds for it. Otherwise the server is not started and the error names the file that was found. The server's `PATH` lists the folders in the same order, so an `env node` line in `npx` runs the `node` that was checked. A server's own `PATH` replaces that one (it is passed once) only when every folder in it is write-protected by the sandbox (or a folder whose every entry is protected, such as pnpm's home) or is root's and not writable by this user (a folder that does not exist yet counts only when it could not be made), with no empty entry (which means the current folder), and the interpreter the launcher's `env` line finds along it must pass the same check as the launcher. Each path is judged where it really leads: it must be absolute, a `..` step is refused, and links are followed. Write-protected here means what the sandbox profile itself denies: a folder only the file tools refuse (a `.git` or `.froglips` folder, a credential name) does not count. The same holds for its `NODE_PATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `RUBYLIB`, `GEM_PATH`, `GEM_HOME`, `PERL5LIB`, `PERLLIB`, Julia's and R's library paths, `CLASSPATH` and `KUBECONFIG` entries, for files and folders that `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONEXECUTABLE`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `UV_PROJECT_ENVIRONMENT`, `OPENSSL_CONF`, `OPENSSL_MODULES`, git's (`GIT_EXEC_PATH`, `GIT_CONFIG_GLOBAL`, `GIT_TEMPLATE_DIR`, `GIT_DIR`), Docker's, AWS's, gcloud's, uv's, pip's, Bun's, Deno's, curl's and Bundler's (`BUNDLE_GEMFILE` too) variables name, for programs `GIT_SSH_COMMAND`, `EDITOR`, `CC`, `UV_PYTHON`, Cargo's per-target runners and linkers, its rustc wrappers and the like name by path, for paths in `NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `GOFLAGS`, `RUSTFLAGS` and the Java, Maven and Gradle option variables, for `file:` URLs and paths in package-index and find-links variables (uv's, pip's, `GOPROXY`), for npm settings given as `npm_config_*` in any case and Yarn's `YARN_*` paths; variables that set git configuration directly (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`) are refused; and for every variable that moves an inventory base (`HOME`, `ZDOTDIR`, the XDG folders, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `GOPATH` and the others): such a variable may name only the place the inventory protects for it or a folder the sandbox write-protects or this user cannot write. Otherwise the server is not started and the error names the variable and the folder. The package launchers keep everything they fetch in `~/Library/Application Support/com.joseph.froglips/launchers`, which the sandbox write-protects, and read configuration only from places the sandbox write-protects or this user cannot write (the user's own `~/.npmrc` and `~/.bunfig.toml` are write-protected and still apply): npm gets that folder's cache and an empty global prefix (so a package planted in Homebrew's global `node_modules` is not run), `NPM_CONFIG_GLOBALCONFIG=/dev/null`, uv its cache, tool and Python folders there, `UV_NO_CONFIG=1` and `UV_PYTHON_PREFERENCE=only-managed` (a uv tool runs on a Python uv downloads there, not on a Homebrew or pyenv Python whose standard library the sandbox could change), bun its cache, global and temporary folders, and deno its cache. A variable the server's own confirmed settings name keeps its value when it passes the checks above, and it cannot turn `UV_NO_CONFIG` off or `UV_PYTHON_PREFERENCE` away from `only-managed`. Not covered: code a server's arguments name (a script, a project folder for `uv run` or `node`) is the user's choice and runs as it is; keep such servers outside folders the agent works in.
+A local MCP server's program is held to the same rule: a name is looked up in that order and only a copy in a place the sandbox write-protects or this user cannot write, with the code it loads, is started, by its absolute path; an absolute path is started only if the same holds for it. Otherwise the server is not started and the error names the file that was found. The server's `PATH` lists the folders in the same order, so an `env node` line in `npx` runs the `node` that was checked. A server's own `PATH` replaces that one (it is passed once) only when every folder in it is write-protected by the sandbox (or a folder whose every entry is protected, such as pnpm's home) or is root's and not writable by this user (a folder that does not exist yet counts only when it could not be made), with no empty entry (which means the current folder), and the interpreter the launcher's `env` line finds along it must pass the same check as the launcher. Each path is judged where it really leads: it must be absolute, a `..` step is refused, and links are followed. Write-protected here means what the sandbox profile itself denies: a folder only the file tools refuse (a `.git` or `.froglips` folder, a credential name) does not count. The same holds for its `NODE_PATH`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `RUBYLIB`, `GEM_PATH`, `GEM_HOME`, `PERL5LIB`, `PERLLIB`, Julia's and R's library paths, `CLASSPATH` and `KUBECONFIG` entries, for files and folders that `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONEXECUTABLE`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `UV_PROJECT_ENVIRONMENT`, `OPENSSL_CONF`, `OPENSSL_MODULES`, git's (`GIT_EXEC_PATH`, `GIT_CONFIG_GLOBAL`, `GIT_TEMPLATE_DIR`, `GIT_DIR`), Docker's, AWS's, gcloud's, uv's, pip's, Bun's, Deno's, curl's and Bundler's (`BUNDLE_GEMFILE` too) variables name, for programs `GIT_SSH_COMMAND`, `EDITOR`, `CC`, `UV_PYTHON`, Cargo's per-target runners and linkers, its rustc wrappers and the like name by path, for paths in `NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `GOFLAGS`, `RUSTFLAGS` and the Java, Maven and Gradle option variables, for `file:` URLs and paths in package-index and find-links variables (uv's, pip's, `GOPROXY`), for npm settings given as `npm_config_*` in any case and Yarn's `YARN_*` paths; variables that set git configuration directly (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`) are refused; and for every variable that moves an inventory base (`HOME`, `ZDOTDIR`, the XDG folders, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `GOPATH` and the others): such a variable may name only the place the inventory protects for it or a folder the sandbox write-protects or this user cannot write. Otherwise the server is not started and the error names the variable and the folder. The package launchers keep everything they fetch in `~/Library/Application Support/com.joseph.froglips/launchers`, which the sandbox write-protects, and read configuration only from places the sandbox write-protects or this user cannot write (the user's own `~/.npmrc` and `~/.bunfig.toml` are write-protected and still apply): npm gets that folder's cache and an empty global prefix (so a package planted in Homebrew's global `node_modules` is not run), `NPM_CONFIG_GLOBALCONFIG=/dev/null`, uv its cache, tool and Python folders there, `UV_NO_CONFIG=1` and `UV_PYTHON_PREFERENCE=only-managed` (a uv tool runs on a Python uv downloads there, not on a Homebrew, pyenv or other Python installed elsewhere), bun its cache, global and temporary folders, and deno its cache. A variable the server's own confirmed settings name keeps its value when it passes the checks above, and it cannot turn `UV_NO_CONFIG` off or `UV_PYTHON_PREFERENCE` away from `only-managed`. Not covered: code a server's arguments name (a script, a project folder for `uv run` or `node`) is the user's choice and runs as it is; keep such servers outside folders the agent works in.
 
 The inventory (`runsLater` in the manifest) is a list of groups: base folders (home-relative, absolute, or every zsh startup folder), variables that move a base, and paths below each base. A path with `*` is a pattern: entries matching it, new ones too, are protected, except the names a group leaves out. The Python user site (`~/Library/Python`, `~/.local/lib`, and `lib` and `bin` under `PYTHONUSERBASE`) is protected whole: its `*.pth` files and `usercustomize`/`sitecustomize` modules run when Python starts, and every module in it is imported ahead of a Python's own packages, also a module a `.pth` line imports. `~/.jupyter/*_config.py` runs when Jupyter starts. Node looks for a package a program asks for but does not ship (an optional dependency) in `node_modules` in every folder above the program, then in `~/.node_modules` and `~/.node_libraries`, so `~/node_modules`, `~/Library/node_modules`, `~/Library/Application Support/node_modules` (the folders above the MCP launchers' package folder) and those two are entries of this kind too; a project's own `node_modules` is not. Those entries are write-blocked; ordinary packages in the Node folders and in a project's virtual environment are not. The folder and the folders above it can't be moved or removed by the file tools, and `move_path` refuses to move anything there.
 
-A protected row reached through a symlink (for example `~/.zshrc` linked into a dotfiles repository) is also protected where the link really points, by the file tools, the write gate and the shell sandbox alike. Every symlink on the way is protected too (for example `~/dotfiles` or `~/Dropbox` when they are themselves links): it can't be replaced, removed or moved, so the row can't be pointed somewhere else. What the link leads to stays ordinary apart from the row itself. Links found in protected folders (two levels down) are followed too: writing through one would change where it leads, so its target is protected, and for a link in a program folder (`~/.local/bin/tool` leading to `~/.local/share/tool/versions/1.0`) also the install folder it leads into, when that is in a tool's own folders (home's hidden folders, `~/Library`, or outside home), and the code that program loads; targets inside a project folder the user chose as the workspace (not home, a folder above it, or a folder in home's hidden folders or `~/Library`) stay writable.
+A protected row reached through a symlink (for example `~/.zshrc` linked into a dotfiles repository) is also protected where the link really points, by the file tools, the write gate and the shell sandbox alike. Every symlink on the way is protected too (for example `~/dotfiles` or `~/Dropbox` when they are themselves links): it can't be replaced, removed or moved, so the row can't be pointed somewhere else. What the link leads to stays ordinary apart from the row itself. Links found in protected folders (two levels down, at most 1024 entries of each folder and 40,000 in all) are followed too: writing through one would change where it leads, so its target is protected (unless that is home, a folder above it, or one of home's standard or shared folders such as Documents or `~/.config`), and for a link in a program folder (`~/.local/bin/tool` leading to `~/.local/share/tool/versions/1.0`) also the install folder it leads into, when that is in a tool's own folders (home's hidden folders, `~/Library`, or outside home), and the code that program loads; targets inside a project folder the user chose as the workspace (not home, a folder above it, or a folder in home's hidden folders or `~/Library`) stay writable.
 
 Paths spelled through the data volume (`/System/Volumes/Data/Users/...`) are compared under their short spelling (`/Users/...`), and choosing `/System/Volumes/Data` as the workspace counts as choosing `/`.
 
@@ -450,7 +464,7 @@ Folders above a protected entry (for example `~/.config`, `~/Library/Application
 
 ### Workspace root (file tools)
 
-`agent_set_workspace(path)` canonicalizes the path and stores it in `agent/workspace.rs`, behind the same lock as the runs that hold it. Persisted to settings.json. When set, every path passed to a tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed). The tools then open, write, move and delete that canonical path with `O_NOFOLLOW_ANY` and directory-relative calls (`agent/safe_io.rs`), so a symlink swapped into the path after the check is refused instead of followed.
+`agent_set_workspace(path)` canonicalizes the path and stores it in `agent/workspace.rs`, behind the same lock as the runs that hold it. Persisted to settings.json. When set, every path passed to a file tool must start with the canonical workspace root (after the path itself is canonicalized — symlink escape closed). The tools then open, write, move and delete that canonical path with `O_NOFOLLOW_ANY` and directory-relative calls (`agent/safe_io.rs`), so a symlink swapped into the path after the check is refused instead of followed.
 
 When unset, the file tools work in your home folder (still subject to the protected list and OS permissions). While the workspace is the whole home folder (unset, home, or a folder above it), the file tools, search, folder watches and folder ingest also leave out the home settings area: every hidden entry directly in home (`~/.something`) and `~/Library` (except iCloud Drive and `~/Library/CloudStorage`). Choosing a folder there as the workspace makes it usable. If the chosen folder is unavailable, for example an unplugged drive, file and shell tools are refused until it returns or another folder is chosen; the app does not fall back to your home folder.
 
@@ -471,11 +485,11 @@ The protected-path list above is enforced by the *filesystem tools* — it does 
 
 The sandbox denies writes to the listed locations; other files in home stay writable so ordinary tools keep working. These rules reduce what an approved command can do; they do not remove the risk, so approve only commands you trust. The trade-offs: installing into a protected place from inside the sandbox fails (`brew install`, a global `npm install` into Homebrew's or nvm's Node, `gem install` into Homebrew's Ruby, a new rustup toolchain or version-manager version, a download into the shared Hugging Face cache, a new app); run those in a terminal, use the app's own model downloads, or point the tool at a project folder (`HF_HOME=./.hf`). Package caches (Cargo's registry and git checkouts, Gradle's caches and wrapper downloads, `~/.m2/repository`, the Go module cache, the npm, pip and uv caches, pre-commit's environments) and service data folders (a database's data folder under the Homebrew prefix's `var`) stay writable so builds work, and tools reuse what is there without checking it again, so a command can still leave code there that a later build outside the sandbox runs. The sandbox limits what an approved command can change; it does not make building an untrusted repository safe. The per-call approval prompt is the primary boundary.
 
-Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws`, project files) stay **allowed** so git/npm/cargo/python builds keep working. The file-name rules (`.env*`, …) apply to the file tools and to plain reading commands (see `run_shell` above), not to other shell commands, so projects that read their own `.env` still build.
+Network and ordinary build inputs (`~/.gitconfig`, `~/.npmrc`, `~/.aws/config`, project files) stay **allowed** to shell commands so git/npm/cargo/python builds keep working (`~/.aws/credentials` and `~/.aws/sso` are denied). The file-name rules (`.env*`, …) apply to the file tools and to plain reading commands (see `run_shell` above), not to other shell commands, so projects that read their own `.env` still build.
 
 If the sandbox can't be applied (`sandbox-exec` missing or the profile rejected), the reason is written to diagnostics and `agent_sandbox_status` reports it; `run_shell`, `run_code` and `applescript_run` then refuse to run, and the error says so. The commands take an `allow_unsandboxed` flag, bound into the call's one-time approval so a token for a sandboxed run can't start an unsandboxed one, but the app has no control that sets it yet, so these tools stay off until the sandbox works again. Background, scheduled, unattended and remote runs never run commands without it. `FROGLIPS_NO_SHELL_SANDBOX=1` turns the sandbox off with the same rules. This composes with the other shell hardening in `capped_output(…, harden=true)`: a secret/loader-key env scrub, `setsid` + process-group kill on timeout/cancel, and `RLIMIT_FSIZE`/no-core. The per-call approval prompt is still the primary boundary; the sandbox is defense-in-depth for an approved-but-malicious command.
 
-`applescript_run` runs under the same file and network rules (local sockets, and the proxy confinement while a proxy is set, also for its `do shell script` commands) but is allowed to send Apple Events, since driving other apps is its purpose, so every call is classed above normal risk and always asks. The apps it drives are not sandboxed. The profile denies Apple Events from shell and code children.
+`applescript_run` runs under the same file and network rules (local sockets, and the proxy confinement while a proxy is set, also for its `do shell script` commands) but is allowed to send Apple Events, since driving other apps is its purpose, so every call is classed above normal risk: no advance approval or policy covers it, and in chat it asks every time (a Flow card with auto-approve on approves it itself; see the Flow approval rule below). The apps it drives are not sandboxed. The profile denies Apple Events from shell and code children.
 
 The git tools and `format_code` use the same wrapper with stricter rules on top (no programs but the tool itself for git, no network, writes confined as described in their sections).
 
@@ -491,7 +505,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   effect, the agent toolbar shows a **Policy: project** chip in agent mode,
   whose tooltip names the file, and each agent run under a repo-supplied one
   also notes it in the Diagnostics panel.
-- **Body-bearing `http_request` is elevated risk** — always confirmation-gated.
+- **Body-bearing `http_request` is elevated risk** — no advance approval or
+  policy covers it, so in chat it asks every time; a Flow card with
+  auto-approve on approves it itself (see the Flow approval rule below).
 - **Computer Use is quadruple-gated and OFF by default.** The `cu_*` desktop-
   control tools are advertised + permitted only when `settings.computer_use_enabled`
   is true. When off they are dropped from the system prompt AND hard-blocked at
@@ -530,15 +546,16 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   run id, subagents counted as their root).
 - **Every dangerous tool declares its risk rule** (`risk` in the registry:
   fixed, or decided from its files, command, code, script or request). A
-  dangerous tool with no rule asks every time; a failed classifier counts as
-  destructive.
+  dangerous tool with no rule counts as above normal risk, so in chat no
+  session, per-run or policy approval covers it; a failed classifier counts
+  as destructive.
 - **Path-aware risk escalation for writes.** `tool-targets.ts` lists every
   path a call writes or removes (`write_file`, `write_files`, `edit_file`,
   `multi_edit`, `apply_patch` headers including renames, `format_code`,
   `make_dir`, `move_path`, `copy_path`, `delete_path`), and the same list
   feeds project deny rules, this check and the confirmation summary. A call
   is escalated to `destructive` when any target lands in a sensitive
-  location — `/etc/`, `/Library/Launch{Agents,Daemons}/`, the manifest's
+  location — `/etc/`, `~/Library/Launch{Agents,Daemons}/`, the manifest's
   protected rows in home (shell and tool startup files, version files such as
   `~/.tool-versions`; a project's own file of the same name is ordinary), the
   names tools read in any folder (`.envrc`, `.claude`, REPL startup files),
@@ -552,7 +569,7 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Deny reason taxonomy.** `ConfirmDecision.reason` carries one of
   `"user_allow"` (human clicked Allow), `"user_deny"` (human clicked Deny),
   `"aborted"` (run-level abort fired while the modal was open),
-  `"unattended_denied"` (default deny-all gate) or `"needs_person"` (a gate
+  `"unattended_denied"` (the gate of a Flow card or remote chat run refused it) or `"needs_person"` (a gate
   with nobody to ask met a tool only a person may approve). The
   taxonomy is preserved in the audit row's `errorKind`; the model-facing tool body collapses all
   deny paths to a single learnable `kind: "permission_denied"`.
@@ -563,8 +580,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   except `IRREVERSIBLE_TOOLS`, `OUTLIVES_RUN_TOOLS` and calls whose risk
   class is `destructive` or `pipe-from-network` (MCP tools excepted: they
   always classify as destructive, and arming plus the site choice approve
-  them), relying on the
-  Rust write-layer + shell-risk classifier as the authoritative gates;
+  them), with the Rust write-layer gates and the shell sandbox still
+  applying (the shell-risk check is a pattern heuristic, not a security
+  boundary);
   otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
   same rule. `OUTLIVES_RUN_TOOLS` never reach the card's gate
@@ -586,9 +604,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   refuse a card with `needsReview`, and no model is preloaded before that check
   passes. `runWorkflow` holds a run lease (`agent_run_begin`) for the whole
   chain, uses the folder the lease names, loads the project policy and the
-  user's disabled tools and MCP servers once, and refuses a card whose
-  `armedWorkspace` names another folder (scheduled runs also refuse one with
-  none). Every card is pinned to that folder (`workspacePinned`) and stops
+  user's disabled tools and MCP servers once, and refuses an auto-approved or
+  scheduled card whose `armedWorkspace` names another folder (a scheduled run
+  also refuses one with none, and holds its first card to the same rule). Every card is pinned to that folder (`workspacePinned`) and stops
   instead of following a change. Leases are per window, page load and run: a
   reload drops only the earlier page's runs, a remount drops none, and the run
   provider stops its flow when it unmounts. A router route only narrows its
@@ -650,7 +668,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   hooks, filter, text conversion, external diff, remote upload/receive-pack
   and signing settings of the repository's own and per-worktree config; external diff and text
   conversion are switched off, git is told not to look inside submodules'
-  working files (their config is not overridden), inherited `GIT_*` variables are
+  working files (their config is not overridden; this reduces the risk from a
+  submodule's own settings without removing it, so approve only git commands
+  you trust), inherited `GIT_*` variables are
   dropped and the system config is ignored. When the repository's config
   cannot be listed in full (it fails, or is larger than 1 MiB) the command is
   refused instead of run with fewer protections, and such a command takes no
@@ -671,8 +691,8 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   policy, an unattended Flow card, in any run or subagent),
   commands that run project code are not covered by any advance approval in
   that project until a person allows each one again (`project-changes.ts`,
-  kept across restarts and shared by every window: each check reads the
-  stored record afresh); a Flow card's verify command follows the same rule.
+  kept across restarts for the 64 projects most recently changed this way and
+  shared by every window: each check reads the stored record afresh); a Flow card's verify command follows the same rule.
 - **Research-budget nudge.** After 10 successful external research calls
   (`web_search` / `web_fetch` / `read_pdf` only — local fs reads excluded
   so codebase exploration isn't punished) without any write, the agent loop
@@ -683,9 +703,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 
 ## Adding a tool
 
-For tools outside the path-sandbox model (web, OS-native, code intel, etc.) put them in the relevant `agent/` module (e.g. `agent/web.rs`, `agent/code.rs`) w/o `validate_for_*` calls — but still gate dangerous behavior at `DANGEROUS_TOOLS`. For task-queue–like long-running infrastructure, use a separate module (`task_queue.rs`, `ask_user.rs`) and expose Tauri commands.
+For tools outside the path-sandbox model (web, OS-native, code intel, etc.) put them in the relevant `agent/` module (e.g. `agent/web.rs`, `agent/code.rs`) w/o `validate_for_*` calls — but still mark dangerous behavior `dangerous: true` in the tool registry, which is what puts a tool in `DANGEROUS_TOOLS`. For task-queue–like long-running infrastructure, use a separate module (`task_queue.rs`, `ask_user.rs`) and expose Tauri commands.
 
-1. Implement the logic in the appropriate `src-tauri/src/agent/*.rs` module. Use `validate_for_read` / `validate_for_write` to get a resolved + sandboxed `PathBuf`. Return `Result<MyResult, String>` where the error string is `err_string(ToolError::…)`.
+1. Implement the logic in the appropriate `src-tauri/src/agent/*.rs` module. Use `validate_for_read` / `validate_for_write` to get a resolved, checked `PathBuf`. Return `Result<MyResult, String>` where the error string is `err_string(ToolError::…)`.
 2. Add a Tauri command wrapper in `src-tauri/src/commands/agent.rs`:
    ```rust
    #[tauri::command]
@@ -698,14 +718,14 @@ For tools outside the path-sandbox model (web, OS-native, code intel, etc.) put 
    ```ts
    agentMyTool: (arg: string) => invoke<MyResult>("agent_my_tool", { arg }),
    ```
-4. Add to the `TOOLS` array in `src/lib/agent-loop/tools.ts` with a JSON Schema describing the parameters. Add a `case "my_tool":` to the dispatcher in `src/lib/agent-loop/dispatch.ts`.
-5. Optionally add to `DANGEROUS_TOOLS` if it needs confirmation.
-6. Add to `ALL_TOOL_NAMES` in `src/components/ChatWindow.tsx` so the allowlist panel shows it.
+4. Add a descriptor to `TOOL_REGISTRY` in `src/lib/agent-loop/tool-registry.ts`: its JSON Schema, its handler (which calls the `tauri-api.ts` entry) and its classification fields. The `TOOLS` array (`tools.ts`), the dispatcher in `dispatch.ts` and the classifier sets are derived from the registry, and the registry-consistency test pins those sets.
+5. If it needs confirmation, set `dangerous: true` and a `risk` rule in the descriptor.
+6. Add to `ALL_TOOL_NAMES` in `src/components/AgentSettingsPanel.tsx` so the allowlist panel shows it.
 7. Optionally add to one or more presets in `src/lib/agent-presets.ts`.
 
 ## Adding a preset
 
-Edit `src/lib/agent-presets.ts`. Built-in presets have `builtIn: true`. Custom presets persist to `localStorage["agent.presets.custom"]`.
+Edit `src/lib/agent-presets.ts`. Built-in presets are the `BUILTIN_PRESETS` list. Custom presets are saved with `builtIn: false` and persist to `localStorage["agent.presets.custom"]`.
 
 ```ts
 {
@@ -717,35 +737,36 @@ Edit `src/lib/agent-presets.ts`. Built-in presets have `builtIn: true`. Custom p
 }
 ```
 
-Empty `allowedTools` means "all enabled". The preset's `systemPromptOverride` replaces the default rules section but env info (workspace, OS, tool list) is always appended.
+Empty `allowedTools` adds no limit of its own: chat then uses the agent allowlist (empty there means all tools), and a subagent keeps its parent's list. Tools switched off in Skills & Tools stay off either way. The preset's `systemPromptOverride` replaces the default rules section but env info (workspace, OS, tool list) is always appended.
 
 ## Tunables
 
-`src/lib/agent-loop/` (`ollama-client.ts`, `runner.ts`, `subagent.ts`):
+`src/lib/agent-loop/` (`ollama-client.ts`, `runner.ts`, `runner-helpers.ts`, `dispatch.ts`, `subagent.ts`) and `src/lib/workflow/runner.ts`:
 
 | Constant | Default | What |
 |---|---|---|
 | `OLLAMA_BASE` | `http://127.0.0.1:11434` | Ollama URL |
-| `MAX_ITERATIONS` | 40 | Loop budget |
+| `DEFAULT_MAX_ITERATIONS` | 80 | Loop budget (the `agent_max_iterations` setting can set 5–400) |
 | `MAX_CONSECUTIVE_TOOL_ERRORS` | 5 | Trip "stop retrying, report" hint |
 | `RESEARCH_NUDGE_THRESHOLD` | 10 | External research calls without writes → one-time nudge |
-| `DEDUPE_WINDOW` | 3 | How many recent calls to track for repeat detection |
+| `DEDUPE_HISTORY` | 3 | How many earlier turns' calls are compared for repeat detection |
 | `STALL_SAME_PATH_LIMIT` | 6 | `read_file` repeat-cap before stall hint |
 | `RETRY_MAX` | 2 | Ollama retry count |
 | `RETRY_BACKOFF_MS` | 500 | Initial backoff (multiplied by attempt+1) |
-| `OLLAMA_REQUEST_TIMEOUT_MS` | 120 000 | Per-request timeout combined with caller's signal |
+| `OLLAMA_CONNECT_TIMEOUT_MS` | 300 000 | Longest wait for an Ollama reply to start |
+| `OLLAMA_IDLE_TIMEOUT_MS` | 120 000 | Longest gap between streamed lines before the request is aborted |
 | `TOOL_CALL_CEILING_MS` | 900 000 | Longest one tool call may run before it returns `kind: "timeout"` (dispatch.ts) |
 | `MAX_SUBAGENT_DEPTH` | 3 | Recursion cap for `spawn_subagent` |
 | `HANDOFF_OUTPUT_CAP` | 65 536 | Workflow card→card output cap (surrogate-safe) |
 | `RECORD_OUTPUT_CAP` | 6 144 | Workflow run-record per-card output cap |
 
-`src-tauri/src/agent/`:
+`src-tauri/src/agent/`, `src-tauri/src/task_queue.rs` and `src-tauri/src/ask_user.rs`:
 
 | Constant | Default | What |
 |---|---|---|
 | `MAX_READ_BYTES` | 65 536 | Per-`read_file` cap |
 | `MAX_SHELL_OUTPUT` | 32 768 | stdout/stderr cap each |
-| `SHELL_TIMEOUT_SECS` | 30 | Per-shell timeout |
+| `SHELL_TIMEOUT_DEFAULT_SECS` | 30 | Per-shell timeout when the call sets none (`SHELL_TIMEOUT_MAX_SECS`, 600, is the most it may ask for) |
 | `MAX_PATH_LEN` | 4096 | Path length cap |
 | `MAX_WRITE_BYTES` | 1 048 576 | `write_file` + `edit_file` cap |
 | `MAX_LIST_ENTRIES` | 500 | `list_dir` cap |
@@ -755,5 +776,5 @@ Empty `allowedTools` means "all enabled". The preset's `systemPromptOverride` re
 | `WEB_FETCH_TIMEOUT_SECS` | 15 | Default timeout for web tools |
 | `APPLESCRIPT_TIMEOUT_SECS` | 30 | Per-script timeout |
 | `APPLESCRIPT_MAX_SCRIPT_BYTES` | 16 384 | Script-source cap |
-| `MAX_CONCURRENT_TASKS` | 32 | task_queue size cap |
+| `MAX_CONCURRENT_TASKS` | 32 | Most task_queue tasks running at once |
 | `ASK_TIMEOUT_SECS` | 600 | `ask_user` wait timeout (10 min) |

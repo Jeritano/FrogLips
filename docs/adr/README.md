@@ -1,8 +1,9 @@
 # Architecture Decision Records
 
-Permanent record of choices that constrain the codebase. Each ADR is
-immutable once merged — if the decision changes, write a new ADR
-superseding it.
+Permanent record of choices that constrain the codebase. An ADR's
+decision stands once merged — if the decision changes, write a new ADR
+superseding it. Factual details that went stale (such as how the app
+does something today) are corrected in place.
 
 ## Why ADRs
 

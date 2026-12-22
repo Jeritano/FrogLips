@@ -1,7 +1,7 @@
 # 0006: Workflow run state lifted to App-level context
 
 - Status: accepted
-- Date: 2026-05-26
+- Date: 2026-05-26 (sidebar indicator description corrected for 0.14.38)
 - Deciders: @Jeritano
 
 ## Context
@@ -41,8 +41,8 @@ Concretely:
 - `WorkflowsPage.tsx` is now a view: reads provider state, calls
   `run.start(...)` / `run.stop()`. Its local `running`, `cardStates`,
   `outputs` are computed from the provider.
-- Sidebar entry gets a small pulsing-dot badge when a run is live,
-  pointing the user back to the Workflows view.
+- The sidebar's Flows tab (the Workflows view) shows a small green dot
+  while a run is live, pointing the user back to it.
 - The `workflow-trigger` event (scheduled-run path) was also re-
   routed through `run.start()` so a scheduled trigger arriving while
   the user is in Chat is captured by the provider and visible to the
@@ -50,7 +50,7 @@ Concretely:
 
 ## Consequences
 
-**+** Navigation away no longer kills runs. Sidebar badge tells users
+**+** Navigation away no longer kills runs. The sidebar dot tells users
 where their work is. Same `runWorkflow` runner — risk is contained
 to ownership-of-state, not runner semantics.
 

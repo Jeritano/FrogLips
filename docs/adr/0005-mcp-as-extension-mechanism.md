@@ -1,7 +1,7 @@
 # 0005: MCP servers as the extension story
 
 - Status: accepted
-- Date: 2026-05-26
+- Date: 2026-05-26 (description of how servers start updated for 0.14.38)
 - Deciders: @Jeritano
 
 ## Context
@@ -13,27 +13,31 @@ kubectl, whatever). Options:
 - **First-party plugin SDK**: ship a Rust/TS API contract, build a
   loader, document the lifecycle. Permanent platform commitment.
 - **MCP (Model Context Protocol)**: open standard, growing ecosystem.
-  Servers run as separate processes, talk JSON-RPC over stdio.
+  Local servers run as separate processes and talk JSON-RPC over stdio;
+  remote servers speak it over HTTP.
 - **Lua/JS embedded runtime**: small footprint but reintroduces every
   embed-runtime sandboxing problem.
 
 ## Decision
 
 MCP is the extension story. Users add MCP servers via
-`settings.mcp_servers[]`; Froglips spawns them with `env_clear()` +
-allowlist (variable values from the Keychain by default), after a native
-confirmation of the exact launch, lists their tools, presents them to the
-agent.
+`settings.mcp_servers[]`. Froglips asks for a native confirmation of the
+exact launch (or, for a remote server, its address) before a server first
+starts or connects, spawns local servers with `env_clear()` + allowlist
+(variable values from the Keychain by default), lists their tools and
+presents them to the agent.
 
 No first-party Rust/TS plugin API for v1.x. Everything that wants to
 be an extension is an MCP server.
 
 ## Consequences
 
-**+** No bespoke API to maintain. Ecosystem leverage: every MCP
-server written for Claude Desktop / Cursor / Continue / Cody etc.
-works in Froglips. Process isolation is a security win — extensions
-can't read our memory or hijack our IPC handlers.
+**+** No bespoke API to maintain. Ecosystem leverage: MCP servers
+written for Claude Desktop / Cursor / Continue / Cody etc. can be added
+to Froglips, which uses the tools they offer. A local server runs in its
+own process, apart from Froglips' process and its IPC handlers. That is
+not a sandbox: the server runs with the user's own permissions, so add
+only servers you trust.
 
 **−** stdio JSON-RPC has nontrivial overhead per call vs in-process.
 Server failure modes (process crash, schema drift) need handling.

@@ -18,10 +18,11 @@ Major (X.0.0) — schema migrations, breaking config changes.
 
 While the project is still pre-1.0 the patch and minor bumps **may
 include forward-only DB schema migrations** that change the user-data
-contract. Migrations are additive (new columns, new indexes, new
-tables) and run automatically via the `PRAGMA user_version` ladder in
-`src-tauri/src/history.rs`. We track the current schema version in
-that file's `MIGRATIONS` array (latest = v13 at the time of writing).
+contract. Migrations run automatically via the `PRAGMA user_version`
+ladder in `src-tauri/src/history.rs`. Most add columns, indexes or
+tables; a few also drop an unused table or clear data that is no longer
+kept. The last entry of that file's `MIGRATIONS` array is the current
+schema version.
 
 Once the schema and IPC surface stabilise enough that we feel comfortable
 calling a major bump a breaking-change marker, we'll cut **1.0.0** and
@@ -32,7 +33,7 @@ roster.
 
 ## Build prerequisites
 
-- **Full Xcode** (App Store) — not just the Command Line Tools. `mistralrs` requires the `metal` compiler which only ships in `Xcode.app`.
+- **Full Xcode** (App Store) — not just the Command Line Tools. `mistralrs` requires the `metal` compiler, which comes with Xcode's Metal toolchain and not with the Command Line Tools.
 - After installing Xcode:
   ```bash
   sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
@@ -41,8 +42,9 @@ roster.
   xcodebuild -downloadComponent MetalToolchain
   xcrun -f metal   # should print a path
   ```
-- Node 22+, Rust stable
-- Updater minisign keypair at `~/.tauri/froglips.key` (gitignored)
+- Node 20.19+ (the `engines` field in `package.json`; CI uses Node 22), and Rust 1.96.0 (pinned in `rust-toolchain.toml`)
+- `cargo-audit` (`cargo install cargo-audit --locked`); `scripts/release.sh` stops without it
+- Updater minisign keypair at `~/.tauri/froglips.key` (outside the repository)
 
 ## Build
 
@@ -63,9 +65,9 @@ This script (`scripts/release.sh`):
 4. Fails on `cargo fmt --check`, on a `cargo audit` vulnerability (a missing `cargo-audit` is fatal too), and on `npm audit --omit=dev --audit-level=high`. These need network access to the advisory databases; an unreachable database also stops the release.
 5. Kills any running `Froglips.app` (so DMG bundling can mount cleanly)
 6. Exports `TAURI_SIGNING_PRIVATE_KEY=~/.tauri/froglips.key` if present
-7. Runs `npm run tauri build -- --features native-mistralrs -- --locked`, so cargo builds exactly the committed `Cargo.lock` (set `FROGLIPS_SKIP_NATIVE=1` to build a lean ~14 MB binary without mistralrs / candle / Metal kernels — useful for fast iteration when you only need Ollama / MLX). The umbrella `native-inference` flag was retired in Phase 2 — use `native-mistralrs` directly.
+7. Runs `npm run tauri build -- --features native-mistralrs -- --locked`, so cargo builds exactly the committed `Cargo.lock` (set `FROGLIPS_SKIP_NATIVE=1` to build without mistralrs / candle / Metal kernels, and so without the Native backend — faster when you only need Ollama / MLX). The `native-inference` feature on its own enables nothing; use `native-mistralrs`. The build is tried a second time if it fails, and the release then fails if the frontend bundle grew past the limits in `scripts/check-bundle-budget.mjs`.
 8. **Checks the updater signature names this version.** `Froglips.app.tar.gz.sig` must carry `version:<version>` in its signed trusted comment (`tauri build` adds it; the notarization repair path re-signs with `--app-version`). The updater refuses archives whose signature lacks it, so the release stops here instead of shipping an archive no client will install.
-9. **Smoke-tests the built app before installing** — launches the bundle and confirms it starts cleanly, so a broken build never replaces a working install. (The probe reads `CFBundleExecutable` from the bundle `Info.plist`; the executable inside the bundle is the Cargo bin name `local-llm-app`, not `Froglips`.)
+9. **Smoke-tests the built app before installing** — launches the bundle and, within 20 seconds, requires it to stay running or log its startup line, with no new `crash.log` entry, so a build that fails to start does not replace a working install. (The probe reads `CFBundleExecutable` from the bundle `Info.plist`; the executable inside the bundle is the Cargo bin name `local-llm-app`, not `Froglips`.)
 10. Replaces `/Applications/Froglips.app`
 11. For a build without a Developer ID: strips Gatekeeper quarantine and ad-hoc codesigns (`codesign --sign - --deep --force`)
 12. Refreshes the `~/Desktop/Froglips` alias
@@ -75,8 +77,8 @@ Build artifacts land in:
 ```
 src-tauri/target/release/bundle/macos/
 ├── Froglips.app                  (installed bundle)
-├── Froglips.app.tar.gz           (updater asset)
-└── Froglips.app.tar.gz.sig       (minisign signature)
+├── Froglips.app.tar.gz           (updater archive; published as Froglips_<version>_aarch64.app.tar.gz)
+└── Froglips.app.tar.gz.sig       (its minisign signature; published with the same name plus .sig)
 src-tauri/target/release/bundle/dmg/
 └── Froglips_<version>_aarch64.dmg
 ```
@@ -87,10 +89,18 @@ After a successful build of the committed tree:
 
 ```bash
 VERSION=$(node -p "require('./package.json').version")
-SIG=$(cat src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig)
+B=src-tauri/target/release/bundle
+S=/tmp/froglips-$VERSION   # the release assets are gathered here
+mkdir -p "$S"
+
+# 0. Copy the bundles under the names releases publish them with
+cp "$B/dmg/Froglips_${VERSION}_aarch64.dmg" "$S/"
+cp "$B/macos/Froglips.app.tar.gz"     "$S/Froglips_${VERSION}_aarch64.app.tar.gz"
+cp "$B/macos/Froglips.app.tar.gz.sig" "$S/Froglips_${VERSION}_aarch64.app.tar.gz.sig"
+SIG=$(cat "$S/Froglips_${VERSION}_aarch64.app.tar.gz.sig")
 
 # 1. Build the updater manifest
-cat > /tmp/latest.json <<EOF
+cat > "$S/latest.json" <<EOF
 {
   "version": "${VERSION}",
   "notes": "Short release notes...",
@@ -98,7 +108,7 @@ cat > /tmp/latest.json <<EOF
   "platforms": {
     "darwin-aarch64": {
       "signature": "${SIG}",
-      "url": "https://github.com/Jeritano/FrogLips/releases/download/v${VERSION}/Froglips.app.tar.gz"
+      "url": "https://github.com/Jeritano/FrogLips/releases/download/v${VERSION}/Froglips_${VERSION}_aarch64.app.tar.gz"
     }
   }
 }
@@ -107,50 +117,49 @@ EOF
 # 2. Write the checksum manifest and sign it with the updater key. The Tauri
 #    signer writes a base64-wrapped minisign signature (SHA256SUMS.sig);
 #    publish it as SHA256SUMS.minisig.
-B=src-tauri/target/release/bundle
-( cd "$B/dmg" && shasum -a 256 "Froglips_${VERSION}_aarch64.dmg"
-  cd ../macos && shasum -a 256 Froglips.app.tar.gz ) > /tmp/SHA256SUMS
-npx @tauri-apps/cli signer sign --private-key-path ~/.tauri/froglips.key /tmp/SHA256SUMS
-mv /tmp/SHA256SUMS.sig /tmp/SHA256SUMS.minisig
+( cd "$S" && shasum -a 256 "Froglips_${VERSION}_aarch64.dmg" \
+    "Froglips_${VERSION}_aarch64.app.tar.gz" ) > "$S/SHA256SUMS"
+npx @tauri-apps/cli signer sign --private-key-path ~/.tauri/froglips.key "$S/SHA256SUMS"
+mv "$S/SHA256SUMS.sig" "$S/SHA256SUMS.minisig"
 
 # 3. Tag the commit that was built (committed before `npm run release`)
 git status --porcelain   # must print nothing
 git tag -a v${VERSION} -m "v${VERSION} — <summary>"
 git push origin main v${VERSION}
 
-# 4. Create the GitHub release with all six assets.
-#    --notes-file CHANGELOG-derived notes keeps this consistent with the tagged
-#    CI path (see "Release notes" below). To mirror CI exactly, extract just
-#    this version's section first:
-#      awk -v ver="$VERSION" '$0 ~ "^## \\[" ver "\\]"{g=1;next} g&&/^## \[/{exit} g' CHANGELOG.md > /tmp/notes.md
+# 4. Create the GitHub release with all six assets. The release body is this
+#    version's CHANGELOG.md section, the same slice the manual release
+#    workflow uses (see "Release notes" below).
+awk -v ver="$VERSION" '$0 ~ "^## \\[" ver "\\]"{g=1;next} g&&/^## \[/{exit} g' CHANGELOG.md > "$S/notes.md"
 gh release create v${VERSION} \
   --title "v${VERSION} — <summary>" \
-  --notes-file /tmp/notes.md \
-  src-tauri/target/release/bundle/macos/Froglips.app.tar.gz \
-  src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig \
-  src-tauri/target/release/bundle/dmg/Froglips_${VERSION}_aarch64.dmg \
-  /tmp/latest.json \
-  /tmp/SHA256SUMS \
-  /tmp/SHA256SUMS.minisig
+  --notes-file "$S/notes.md" \
+  "$S/Froglips_${VERSION}_aarch64.dmg" \
+  "$S/Froglips_${VERSION}_aarch64.app.tar.gz" \
+  "$S/Froglips_${VERSION}_aarch64.app.tar.gz.sig" \
+  "$S/latest.json" \
+  "$S/SHA256SUMS" \
+  "$S/SHA256SUMS.minisig"
 ```
 
 ### Release notes (auto-derived from CHANGELOG)
 
-The tagged-CI workflow (`.github/workflows/release.yml`) no longer ships a
-"See release notes on GitHub" placeholder. Its `publish` job extracts this
-version's section from `CHANGELOG.md` — slicing from the
+The manual release workflow (`.github/workflows/release.yml`, run by hand on a
+`v*` tag) takes its release notes from `CHANGELOG.md`. Its `publish` job
+extracts this version's section — slicing from the
 `## [<version>] — <date>` header to the next `## [` header — and uses it for
 **both** the GitHub release body (`gh release create/edit --notes-file`) **and**
-the `notes` field of `latest.json` (shown by the in-app "update available"
-affordance). If `CHANGELOG.md` has no section for the tagged version, the
-workflow falls back to a stable placeholder instead of failing the release.
+the `notes` field of `latest.json` (the app's update notice shows only the
+version, not these notes). If `CHANGELOG.md` has no section for the tagged
+version, the workflow falls back to a stable placeholder instead of failing the
+release.
 
-**Consequence:** add the version's `CHANGELOG.md` section *before* you push the
-tag, or the release body and in-app notes will show the fallback. The
-release checklist's "CHANGELOG entry added" item is now load-bearing for CI,
-not just hygiene.
+**Consequence:** commit the version's `CHANGELOG.md` section *before* you build
+and tag, or the release body shows the fallback (in the workflow) or nothing
+(step 4 above). The release checklist's `CHANGELOG.md` item matters for both
+release paths, not just for hygiene.
 
-The auto-updater queries `https://github.com/Jeritano/FrogLips/releases/latest/download/latest.json`. GitHub redirects `latest/download/<filename>` to the asset on the most-recent release — so as long as you upload `latest.json` to every release, the URL stays stable.
+The auto-updater queries `https://github.com/Jeritano/FrogLips/releases/latest/download/latest.json`. GitHub redirects `latest/download/<filename>` to the asset on the release it marks as Latest (by default the newest release that is not a draft or pre-release) — so as long as you upload `latest.json` to every release, the URL stays stable.
 
 ### Updater endpoint resilience (single-host risk)
 
@@ -165,9 +174,10 @@ mirror would only add a guaranteed-failing request to every check.
 Why a naive "second endpoint" does not help here:
 
 - **Versioned-tag fallback** (`releases/download/v<next>/latest.json`) is not
-  expressible. Tauri only interpolates `{{current_version}}` (the *installed*
-  version), `{{target}}`, and `{{arch}}` — none of which can name the *next*
-  release's tag. A static tag URL would go stale every release.
+  expressible. Tauri only fills in its `current_version` (the *installed*
+  version), `target`, `arch` and `bundle_type` placeholders (each written in
+  double braces in the URL) — none of which can name the *next* release's tag.
+  A static tag URL would go stale every release.
 - **A second copy of the manifest** (e.g. on the GitHub Pages site at
   `https://jeritano.github.io/FrogLips/`, which is served from Pages infra
   independent of release-asset object storage) only rescues the narrow case
@@ -227,15 +237,16 @@ clients with the flag will refuse it (the release script enforces this).
 
 **The updater cannot protect a manual install:** a user who downloads an older DMG from a prior release page and replaces `/Applications/Froglips.app` will end up on the older binary regardless of the auto-updater. If a release ever needs to be redacted (e.g. a security regression), the only authoritative remediation is to **delete the affected release** on GitHub — `latest.json` updates automatically because we publish a fresh one with every release, but the older DMG asset will stay reachable until the release itself is removed.
 
-This is documented behaviour, not a bug. The minisign signature on every DMG protects against a *tampered* binary; it cannot retroactively expire a *legitimate older* binary.
+This is documented behaviour, not a bug. Each release's signed `SHA256SUMS`
+(which lists its DMG) and the Developer ID notarization let you detect a
+*tampered* DMG; they cannot retroactively expire a *legitimate older* one.
 
-Every release also carries a `SHA256SUMS` file covering its downloads, so they
-can be integrity-verified, plus a detached minisign signature
-`SHA256SUMS.minisig` over that manifest (signed with the same key used for
-updater bundles — see "Signing key" below), whether the release is cut locally
-(`scripts/release.sh` plus the publish step above) or by the manual
-`release.yml` workflow. The local publish step signs with the Tauri signer, so
-its `.minisig` is base64-wrapped; the steps below unwrap it.
+Every published release carries a `SHA256SUMS` file covering its DMG and its
+updater archive, so they can be integrity-verified, plus a detached minisign
+signature `SHA256SUMS.minisig` over that manifest (signed with the same key
+used for updater bundles — see "Signing key" below). Releases are cut locally
+(`scripts/release.sh` plus the publish steps above), and the Tauri signer used
+there writes a base64-wrapped `.minisig`; the steps below unwrap it.
 
 ### Verifying a downloaded release
 
@@ -286,8 +297,9 @@ passphrase, or sudden absence breaks the auto-updater forever. Maintain
    Secure Notes / Bitwarden attachments both work.
 
 Verify the cold backup yearly by decrypting it on an air-gapped machine
-and re-signing a known-good SHA256SUMS file; compare the signature against
-the production one. Yearly verify-only, never re-import to the primary.
+and re-signing a known-good SHA256SUMS file; check that the new signature
+verifies with the public key in `tauri.conf.json` (see *Verifying a
+downloaded release*). Yearly verify-only, never re-import to the primary.
 
 If the project has *no* co-maintainer yet, the password-manager copy
 still protects against drive failure but does not protect against the
@@ -299,7 +311,8 @@ this file (currently: **none — sole-maintainer project**).
 ### Key rotation playbook
 
 The minisign pubkey is embedded in `tauri.conf.json` and is what existing
-installs use to validate updater bundles **and** `SHA256SUMS.minisig`. If
+installs use to validate updater bundles, and what people use to check
+`SHA256SUMS.minisig` by hand. If
 you ever need to rotate (suspected compromise, lost passphrase, planned
 hygiene), use a **dual-sign window** so users on the old version can still
 verify and auto-update onto the new key:
@@ -317,16 +330,22 @@ verify and auto-update onto the new key:
      `npx @tauri-apps/cli signer sign --private-key-path ~/.tauri/froglips-NEW.key SHA256SUMS`
      and rename `SHA256SUMS.sig` to `SHA256SUMS.minisig.new`.
    - Upload both `*.sig` (old) and `*.sig.new` (new) to the release.
-   - `latest.json` still references the **old** signature so existing
-     installs can update; new installs (which ship the new pubkey in their
-     embedded `tauri.conf.json`) read the `.sig.new` files.
+   - `latest.json` carries only one signature, and the updater checks it
+     against the one public key built into the running app; it does not read
+     the `.sig` or `.sig.new` files. During the window `latest.json` keeps the
+     **old** signature so installs from before N can update. Installs that
+     already trust only the new key (N and later) cannot verify these updates;
+     they update again once `latest.json` carries a new-key signature (step 4).
+     The `.sig.new` and `SHA256SUMS.minisig.new` files let people check
+     downloads by hand with the new key.
 3. On release N (first dual-signed), update `tauri.conf.json` →
    `plugins.updater.pubkey` to the **new** pubkey. Anyone fresh-installing
    from N onward now trusts only the new key.
 4. After **two** dual-signed releases have shipped, drop the old key from
-   the signing pipeline. Anyone still on a pre-N version must reinstall
-   manually (download the DMG, verify with the *old* `SHA256SUMS.minisig`,
-   install, then auto-updates resume).
+   the signing pipeline, so `latest.json` carries the new-key signature from
+   then on. Anyone still on a pre-N version must reinstall manually (download
+   a dual-signed release's DMG, verify it with that release's *old*
+   `SHA256SUMS.minisig`, install, then auto-updates resume).
 5. Securely destroy the old private key (`shred -u`, then remove the
    password-manager entry).
 
@@ -353,11 +372,14 @@ export APPLE_PASSWORD="<app-specific-password>"   # appleid.apple.com → App-Sp
 export APPLE_TEAM_ID="<team-id>"
 ```
 
-When `APPLE_SIGNING_IDENTITY` is set, `tauri build` codesigns with that
-identity and notarizes via `notarytool`; `release.sh` then staples both the
-`.app` (for the updater tarball) and the `.dmg`, repairs the signature if the
-DMG bundler clobbered it, smoke-tests the built app, and verifies the installed
-copy reports a Notarized Developer ID before swapping it into `/Applications`.
+When `APPLE_SIGNING_IDENTITY` is set, `tauri build` codesigns the app with that
+identity, notarizes it via `notarytool` and staples it. `release.sh` then checks the app's
+Developer ID signature and staple; if the bundler clobbered them, it re-signs,
+re-notarizes and staples the app, rebuilds, signs, notarizes and staples the
+`.dmg`, and rebuilds and re-signs the updater tarball from the repaired app. It
+stops unless Gatekeeper accepts the built app as Notarized Developer ID,
+smoke-tests it, swaps it into `/Applications`, and checks the installed copy
+again (an explicit Gatekeeper rejection fails the script).
 With no signing identity present the build falls back to an ad-hoc signature for
 local-only use (Gatekeeper will warn — fine for a dev machine, not for release).
 
@@ -403,7 +425,7 @@ action to a full commit SHA and uses no build cache.
 hdiutil info | awk '/^\/dev\/disk/{print $1}' | xargs -I{} hdiutil detach {} -force
 ```
 
-Then retry. The `.app` and updater `.tar.gz` are generated *after* DMG, so a DMG failure prevents publishing a new updater bundle. Don't skip this step.
+Then retry. The `.app` is built before the DMG, but the updater `.tar.gz` and its signature are made *after* it, so a DMG failure leaves no new updater bundle to publish. Don't skip this step.
 
 ### Codesign warns "replacing existing signature"
 
@@ -419,18 +441,19 @@ release build, ad-hoc when no signing identity is configured).
 ### Updater rejects a release that verifies
 
 If the signature checks out with `minisign -V` but clients refuse the update,
-the archive was signed without its version. Re-sign it with
+the archive was signed without its version, or `latest.json` announces a
+different version than the signature names. Re-sign it with
 `npx tauri signer sign --app-version <version> …` and re-upload the `.sig`
 and `latest.json`.
 
 ### "Tampered" / "signature failure" from updater
 
-Mismatch between the private key used at build time and the public key in `tauri.conf.json`. Most likely scenario: someone rebuilt without `TAURI_SIGNING_PRIVATE_KEY` set, producing an unsigned tarball that the app rejects. The release script handles this automatically; check that `~/.tauri/froglips.key` exists.
+The archive that the `url` in `latest.json` points to does not verify with the `signature` there and the public key in `tauri.conf.json`: the archive was signed with a different key, or the archive and its signature come from different builds (for example, one was rebuilt or re-uploaded without the other). Without `TAURI_SIGNING_PRIVATE_KEY`, `scripts/release.sh` builds no updater archive at all, so check that `~/.tauri/froglips.key` exists and publish the archive, its `.sig` and `latest.json` from the same build.
 
 ## Release checklist
 
 - [ ] All three version files updated
-- [ ] `CHANGELOG` entry added (if you maintain one)
+- [ ] `CHANGELOG.md` section for this version added, dated the day the release is published
 - [ ] User-facing changes documented in `docs/USER_GUIDE.md`
 - [ ] Engineering changes documented in `docs/ARCHITECTURE.md` or `docs/AGENT_LAYER.md`
 - [ ] Everything committed (`git status --porcelain` prints nothing)

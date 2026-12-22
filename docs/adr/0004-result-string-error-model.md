@@ -1,12 +1,14 @@
 # 0004: `Result<T, String>` IPC errors (interim)
 
 - Status: accepted (interim — superseded TBD when CommandError migration lands)
-- Date: 2026-05-26
+- Date: 2026-05-26 (context corrected for 0.14.38)
 - Deciders: @Jeritano
 
 ## Context
 
-Every `#[tauri::command]` in the codebase returns `Result<T, String>`.
+Every fallible `#[tauri::command]` in the codebase returns
+`Result<T, String>` (commands that cannot fail return a plain value or
+nothing).
 The string carries the human-readable error; the renderer surfaces it
 via `setErr()` / ErrorBar.
 

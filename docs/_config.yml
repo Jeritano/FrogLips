@@ -7,8 +7,8 @@ description: Local-LLM power workstation — built-in native backend, agent mode
 url: https://jeritano.github.io
 baseurl: /FrogLips
 
-# Cayman theme is built into GitHub Pages — gives a clean docs landing
-# without us shipping a custom theme bundle.
+# Cayman, one of GitHub Pages' supported themes, loaded at a pinned tag
+# through jekyll-remote-theme, so the repo ships no theme files.
 remote_theme: pages-themes/cayman@v0.2.0
 
 plugins:
@@ -34,7 +34,7 @@ defaults:
 titles_from_headings:
   enabled: true
 
-# Hide README + workflow / config noise from the rendered site.
+# Keep Word files and Ruby build files out of the rendered site.
 exclude:
   - "*.docx"
   - Gemfile

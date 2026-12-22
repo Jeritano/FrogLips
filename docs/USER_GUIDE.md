@@ -19,26 +19,26 @@ brew install --cask Jeritano/tap/froglips
 ### From source
 
 ```bash
-git clone git@github.com:Jeritano/FrogLips.git
+git clone https://github.com/Jeritano/FrogLips.git
 cd FrogLips
 npm install
 npm run release
 ```
 
-This kills any running Froglips, builds, signs, and installs to `/Applications` — notarized when Developer ID + notary credentials are configured, ad-hoc-signed otherwise.
+This kills any running Froglips, builds, signs, installs to `/Applications` and puts a Froglips link on your Desktop — notarized when Developer ID + notary credentials are configured, ad-hoc-signed otherwise. It needs full Xcode, Node, Rust and `cargo-audit` (see [Build prerequisites](RELEASE_PROCESS.md#build-prerequisites)), and it stops on a tree with uncommitted changes; for a local-only install of changed code, run `FROGLIPS_LOCAL_BUILD=1 npm run release`.
 
 ## 2. Prerequisites
 
 **Install nothing.** Froglips ships its own native backend — an in-process engine (`mistralrs` + candle + Metal kernels) that runs models directly on your hardware. There is no daemon to install, no Python to set up.
 
-On first launch the setup wizard offers a starter model for this backend (`Qwen/Qwen2.5-1.5B-Instruct` — small, instruction-tuned, no HF login required) and downloads it in the app; you can run the wizard again from ☰ → **Re-run setup wizard**. The native engine loads **standard** HuggingFace transformers checkpoints (safetensors + `config.json`); MLX-format repos (e.g. `mlx-community/*-4bit`) are not loadable by this backend — use the MLX backend for those. The first load downloads weights from HuggingFace into `~/.cache/huggingface/hub` and warms the model — give it a minute; every load after that is instant.
+On first launch the setup wizard offers a starter model for this backend (`Qwen/Qwen2.5-1.5B-Instruct` — small, instruction-tuned, no HF login required) and downloads it in the app; you can run the wizard again from ☰ → **Re-run setup wizard**. The native engine loads **standard** HuggingFace transformers checkpoints (safetensors + `config.json`); MLX-format repos (e.g. `mlx-community/*-4bit`) are not loadable by this backend — use the MLX backend for those. The first load downloads weights from HuggingFace into `~/.cache/huggingface/hub` and warms the model — give it a minute; later loads use the files already on disk and skip the download.
 
 ## 3. First chat
 
 1. Pick a starter model in the setup wizard (☰ → **Re-run setup wizard** opens it again). To add other models, use the model dropdown → **⬇ Browse & download models…** (see §4).
 2. Click **+ New chat** in the sidebar.
 3. If no model is running yet, pick one in the model dropdown and click **Start**.
-4. The first load downloads the weights (a few GB for 1–2B-class models) and warms the model — a progress indicator tracks the download and load, and it can take a minute. After that, type and hit Enter; every later load is instant.
+4. The first load downloads the weights (a few GB for 1–2B-class models) and warms the model — a progress indicator tracks the download and load, and it can take a minute. After that, type and hit Enter; later loads skip the download.
 
 ## 4. The Model Library
 
@@ -48,8 +48,9 @@ selector at the top switches between views:
 | Source | What you'll find |
 |---|---|
 | **Installed** | Everything currently downloaded, with sizes and a **Remove** button each. Default view. |
-| **HuggingFace** | Live `huggingface.co/models` view with a collapsible filter sidebar (tasks, parameter range, libraries, apps, inference providers), live total count, name filter, and sort. The action button auto-routes: GGUF repos → **View files**, others → **Open on HF ↗**. |
-| **Ollama** | Curated catalog of popular Ollama-library models (chat, code, reasoning, vision, embeddings) with one-click pull. |
+| **HuggingFace** | Live `huggingface.co/models` view with a collapsible filter sidebar (tasks, parameter range, libraries, apps, inference providers), live total count, name filter, and sort. The action button auto-routes: MLX repos → **Pull**, GGUF repos → **View files**, others → **Open on HF ↗**. |
+| **Catalog** | Curated list of popular Ollama models, Ollama Cloud ones included, with sizes, a fit badge for this Mac's memory, and one-click pull. |
+| **Ollama** | Live view of the `ollama.com/library` catalog (the curated list when ollama.com can't be reached) with one-click pull. |
 | **OpenRouter** | Cloud models served via OpenRouter — select to activate, no local download. |
 | **ModelScope** | Live search of the ModelScope registry. |
 | **llmpm** | Locally-served models managed by the `llmpm` process manager. |
@@ -57,7 +58,7 @@ selector at the top switches between views:
 ### Removing models
 
 - **Installed view:** trash button next to each model. Confirms before deleting (two-click confirm).
-- **Inline:** on the HuggingFace / RP views, any model that's already downloaded shows a red **Remove** button instead of *Pull*.
+- **Inline:** on the HuggingFace, Catalog and Ollama views, any model that's already downloaded shows a red **Remove** button instead of *Pull*.
 
 Removing frees up the actual disk space — there is no undo.
 
@@ -82,24 +83,24 @@ where the backend can report real capabilities it overrides the heuristic.
 
 ## 5. Memory system
 
-Froglips remembers things across conversations. There are four modes (set via the small ⓘ button next to the model name). The labels are plain-language; the behavior is unchanged from earlier versions:
+Froglips remembers things across conversations. There are four modes, set in the **Mode** menu of the Memories window (☰ → **Memories**):
 
 | Mode | What it does |
 |---|---|
 | **Off** | No memory recall. No fact extraction. |
 | **Suggest** | Recalls relevant memories for context. You add memories manually via the Memories panel. |
 | **Review** | Same as Suggest, plus automatically extracts facts after each turn into a **pending** queue. You review and approve. |
-| **Auto** | Same as Review, but auto-approved into the active set. Most automatic. |
+| **Auto** | Same as Review, but facts go straight into the active set, except those from turns Froglips can tell held outside content (see *How extraction works*). Most automatic. |
 
 ### How recall works
 
-Before each turn, Froglips embeds your message using `nomic-embed-text`, looks for memories with cosine similarity > 0.55, and attaches up to 5 to your message as a `<memory>…</memory>` block, marked as reference data rather than instructions. The chat shows only what you typed.
+Before each turn, Froglips embeds your message using `nomic-embed-text`, looks for memories with a cosine similarity of at least 0.55 (the default threshold), and attaches up to 5 to your message in a `<recalled_memories>` block of `<memory>…</memory>` entries, marked as reference data rather than instructions. The chat shows only what you typed.
 
-If vector search returns nothing, it falls back to keyword search.
+If no embedding model is available, or the vector search fails, it falls back to keyword search.
 
 With a cloud model, or a custom backend on another machine in your network,
 recalled memories (and in agent mode the `recall_memory` tool) are sent only if
-**Privacy → Send my recalled memories to cloud models** is on. The same rule
+**Privacy & safety → Send my recalled memories to cloud models** is on. The same rule
 applies to your About You profile and to indexed document excerpts. An Ollama
 model counts as a cloud model when Ollama or its stored model files report it
 as one (including a copy of a cloud model saved under another name), and also
@@ -107,9 +108,9 @@ whenever Froglips cannot tell where it runs.
 
 ### How extraction works
 
-After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fallbacks) to extract JSON facts from your message + the assistant's reply. Facts are deduped against existing memories at 0.85 cosine before insert.
+After each turn, Froglips asks a small model (`qwen3:4b` if installed, else fallbacks) to extract JSON facts from your message + the assistant's reply. Facts are deduped against existing memories at 0.85 cosine (with the default recall threshold) before insert.
 
-Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs.
+Facts that match a secret pattern are dropped: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed strings, labeled hex blobs and similar shapes.
 
 In **Auto** mode, facts from a turn whose context held attached files, images,
 pasted text, document excerpts, tool output, messages imported from a backup or
@@ -123,12 +124,12 @@ own; this makes it harder for a reply to pass for something you said.
 
 ### Memories panel
 
-Open from the sidebar's ⭐ button. Two tabs:
+Open it from ☰ → **Memories**. Two tabs:
 
 - **Active** — memories that will be recalled
-- **Pending** — auto-extracted memories awaiting your approval (in **Review** mode)
+- **Pending** — auto-extracted memories awaiting your approval (in **Review** mode, and in **Auto** mode for facts from turns Froglips can tell held outside content)
 
-You can delete, promote pending → active, or add manually.
+You can approve or reject pending memories, delete active ones or move them between conversation, project and global scope, and add one yourself.
 
 ## 5b. Multi-model auto-routing
 
@@ -136,10 +137,10 @@ Instead of one active model, you can configure several specialists and let
 Froglips pick the best one for each message.
 
 **Turn it on:** in the chat, toggle **Auto-route** (above the composer). A chip
-on each answer shows which route handled it — `→ Coder · qwen3-coder ·
-semantic`.
+next to the toggle shows which route handled the latest message — `→ Coder ·
+qwen3-coder · semantic`.
 
-**Manage routes:** click **Manage routes**. A *route* binds a **model +
+**Manage routes:** click **Manage routes** (shown while Auto-route is on). A *route* binds a **model +
 backend + role** to:
 - a **"when to use"** description (read by the classifier),
 - optional **keywords** for an instant fast-path (e.g. ` ``` `, `error`),
@@ -188,8 +189,8 @@ model (routing applies to plain chat).
 Point Froglips at a local folder and it indexes the files so the agent can
 **semantically search** them via the `search_project_knowledge` tool. Open the
 RAG panel from the Knowledge surface. With a cloud model the tool returns
-excerpts only if **Privacy → Send my indexed document excerpts to cloud
-models** is on.
+excerpts only if **Privacy & safety → Send my indexed document excerpts to
+cloud models** is on.
 
 **Index a folder:** enter a corpus **name**, an **absolute folder path** (or
 drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
@@ -215,16 +216,18 @@ names where it leads, and you can add that folder by its own path to index it.
 **Click-to-open hits:** the **Test search (debug)** box runs the real retriever
 against a corpus and lists the top hits with their relevance score and a
 snippet. Each hit's path is a **clickable link** that opens the source file in
-Preview (PDFs) or your text editor (other files) — the open is confined to the corpus's recorded folder, so a
-hit can never open a file outside it.
+Preview (PDFs) or your text editor (other files). Froglips rebuilds the path
+from the corpus's recorded folder and refuses a hit whose file resolves
+outside that folder or into a protected location.
 
 ## 6. Agent mode
 
-Toggle the **Agent** button next to the chat input. Agent mode runs on the
-Native, MLX and Ollama backends, and on OpenRouter and custom
-(OpenAI-compatible) backends. How reliably it works depends on how well the
-model calls tools; see the **Tool-calling fitness** badge in the model picker
-(§4).
+Toggle the **Agent** button next to the chat input. In chat, agent mode runs on
+the MLX and Ollama backends, on custom (OpenAI-compatible) backends, and on
+OpenRouter models that support tools; the button is off while a Native model is
+loaded (Flow cards can still run on the Native backend, §7). How reliably it
+works depends on how well the model calls tools; see the **Tool-calling
+fitness** badge in the model picker (§4).
 
 The agent has direct access via these tools. Grouped:
 
@@ -243,10 +246,10 @@ The agent has direct access via these tools. Grouped:
 **Shell + macOS automation**
 | Tool | What it does |
 |---|---|
-| `run_shell` | Execute via `sh -c` (approval, 30 s timeout, optional cwd+env) |
+| `run_shell` | Execute via `sh -c` (approval, 30 s default timeout, up to 600 s, optional cwd) |
 | `applescript_run` | Execute AppleScript via osascript (approval) |
 | `open_app` | Launch an app by name (approval shows the app's location and signer; only apps in places the shell sandbox write-protects start, such as the system's folders, `/Applications`, `~/Applications` and Homebrew) |
-| `show_notification` | Native notification |
+| `show_notification` | Native notification (approval) |
 | `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
 | `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; `clipboard_get` does not return content a password manager marks as concealed) |
 
@@ -291,29 +294,29 @@ Next to the Agent toggle is a dropdown of presets:
 | Preset | Tools | Best for |
 |---|---|---|
 | **General** | All tools | Mixed tasks |
-| **Coder** | FS + shell + multi_edit + full git | Software work |
+| **Coder** | FS + shell + multi_edit + full git + web | Software work |
 | **Researcher** | FS read + write_file/edit_file/multi_edit + git + web + read_pdf | Investigation + reports/summaries |
 | **Shell** | run_shell, list, exists, read | Terminal-style tasks |
 
-Each preset comes with a system prompt tailored to its purpose. Switching presets mid-conversation changes the prompt for the next turn.
+The dropdown also lists the Critic, Editor, Skeptic and Summarizer roles, made for Flow chains (§7). Each preset comes with a system prompt tailored to its purpose. Switching presets mid-conversation changes the prompt for the next turn.
 
 ### Safety
 
-- Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call asks for your approval unless an advance approval you chose covers it (**Approve all this session**, **Allow remaining routine actions for this task**, a policy entry, or a Flow card's auto-approve box). An `http_request` carrying a request body always asks for confirmation too, even when you've approved a session.
+- Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call asks for your approval unless an advance approval you chose covers it (**Approve all this session**, **Allow remaining routine actions for this task**, a policy entry, or a Flow card's auto-approve box). An `http_request` carrying a request body asks every time in chat too, even when you've approved a session. No advance approval covers `delete_path`, `kill_process`, `agent_undo` or `clipboard_set`: they ask every time, and an auto-approved Flow card refuses the first three.
 - The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`).
-- The confirm dialog lists everything the call runs with, in full: the whole command, code or script with its line breaks and working folder, a request's method, headers and body, every argument of an MCP tool, every file a multi-file write or patch touches, for a multi-part edit whether each edit replaces every match, and the whole text a write, edit or patch puts in place, however long (a very long one is shown without colors, never cut short). Hidden, text-direction and control characters appear as labels such as ⟦ZWSP⟧ or ⟦RLO⟧, with a warning. The dialog says which chat, Flow card or subagent asked, and how many more requests are waiting; requests are shown one at a time and each answer goes to the request on screen. **Allow** stays inactive for a moment after a request appears, and on a long request until it has been scrolled to its end with the trackpad, mouse or keyboard (Tab reaches the request so the arrow and Page keys can scroll it). The dialog opens at the top of the request with **Deny** focused, above any panel that is open. Nothing inside the dialog scrolls on its own (a long diff or address makes the dialog itself longer), so the end of the dialog is the end of the request. Pressing Stop answers every waiting request with a refusal.
+- The confirm dialog lists everything the call runs with, in full: the whole command, code or script with its line breaks and working folder, a request's method, headers and body, every argument of an MCP tool, every file a multi-file write or patch touches, for a multi-part edit each edit's replace-every-match setting when it is given, and the whole text a write, edit or patch puts in place, however long (a very long one is shown without colors, never cut short). Hidden, text-direction and control characters appear as labels such as ⟦ZWSP⟧ or ⟦RLO⟧, with a warning. The dialog says which chat, Flow card or subagent asked, and how many more requests are waiting; requests are shown one at a time and each answer goes to the request on screen. **Allow** stays inactive for a moment after a request appears, and on a long request until it has been scrolled to its end with the trackpad, mouse or keyboard (Tab reaches the request so the arrow and Page keys can scroll it). The dialog opens at the top of the request with **Deny** focused, above any panel that is open. Nothing inside the dialog scrolls on its own (a long diff or address makes the dialog itself longer), so the end of the dialog is the end of the request. Pressing Stop answers every waiting request with a refusal.
 - **Questions from the agent** (`ask_user`) open in their own dialog, marked as written by the AI model, in the window whose chat or Flow asked. Do not type passwords, API keys or codes there: an answer that looks like one needs a second click. Choose **Don't answer** to refuse; the agent is told you declined. After you answer a question, every request to a website in that run asks first, even to a site you named or allowed for the run earlier.
-- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, launching an app, commands that run project scripts such as `npm test`), the four tools that keep something after the run (`remember`, `clipboard_set`, `workflow_save_skill`, `workflow_delete_skill`), MCP tools, or requests to sites you did not name — those always re-confirm. Once files in a project have been changed without asking you (under this option, **Approve all this session → writes/edits** or your policy, in any chat, subagent or Flow card), commands that run project code (`npm test`, `cargo build`, `make …`) ask again in that project, even if you approved them for the session, chose approve-all for commands, or listed them in your policy, because the change may have rewritten what they run. Each such command asks once; after you allow it, it is covered again until the next unasked change. This is remembered across restarts and in every window, including detached chat windows. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
-- **Sites you did not name** — once a task has read your files, the clipboard, memories, search results or any web or tool output, a request to a site you did not mention yourself (a fetch, search, API call or browser visit) asks first and shows the full address, because the address, and any headers or body, reach the site. Text you paste into a chat message, dropped files, imported skills (when the task may load them), MCP servers, recalled memories and your About You profile count as such content from the start. A Flow card's own prompt is your saved setting, so pasting it into the card editor changes nothing. Tick **Allow <site> for this run** to stop being asked about that site until the run ends. A site counts as named when you type it in your message; a site that only appears in a page, file or pasted text does not (pasting just a link on its own does count). This also holds when you regenerate, retry, edit or resume a message, after a restart too; a message saved by an older version names no site when sent again. A site you named is free only until the task holds anything from your Mac or your accounts (files, command or code output, MCP tool results, subagent answers, text you pasted, dropped files or pictures, answers from a saved API, memories or your profile, or earlier messages after a restart): after that, a request to it asks once (tick **Allow <site> for this run**), except opening the exact address you typed or the site's front page over https. After the app restarts, sites from earlier messages in a chat no longer count, so you may be asked once more. If a site redirects to another site, the agent is told the new address instead of being taken there, and a request to it asks like any other; in the browser, a page that tries to move to another site (by redirect, refresh or script, also after a click) is stopped before that site is contacted. Remote messages refuse such requests, and unattended Flow cards send them only to the sites listed in the card's editor (taken from its instructions; check that list), unless you allowed any site for that card. Because imported skills and MCP servers count as outside content, an unattended card with web tools on a Mac that has them may need its sites listed or allowed when you arm it.
-- **Path-aware risk escalation** — writes (including multi-file writes, patches, moves and copies) targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`, `.git/hooks/`, `.gitattributes`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
-- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders (or any folder git takes for a git directory) and a project's `.froglips` policy folder, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
-- Writes to a hidden folder in your home folder (`~/.something`) or to `~/Library`, moves of a folder that holds protected files (such as `~/.config`), and file names that use look-alike characters always show the red `destructive` badge, unless the file is inside the workspace you chose. The AppleScript tool always asks, because a script can drive other apps.
-- **Shell sandbox.** The sandbox is set to keep commands from `run_shell` and `run_code` from reading your keys, tokens, password managers, shell history or browser data; from changing the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there, zsh's startup files (`.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`) and compiled `.zwc` files in any folder), the folders your startup files put on `PATH` or the files they source (also through helper variables, loops and continued lines), what links in protected program folders lead to, or your Python user site (`~/Library/Python`, `~/.local/lib`); from creating the missing folders those files would sit in; from adding or changing programs in Homebrew's or `/usr/local`'s folders, installed toolchains (rustup, nvm, pyenv and other version managers, `~/bin` and other program folders in home), apps in Applications or downloaded models; from reaching the app's model servers (Ollama's port and the MLX and llmpm servers'); from using your SSH agent; and from opening apps, sending Apple Events to other apps, running AppleScript or scheduling cron jobs. It reduces what an approved command can do but does not remove the risk, so approve only commands you trust. Many installs need to run in your own terminal (or, for models, the app), among them installers that set up something under a hidden home folder for the first time (for example nvm or Oh My Zsh), `brew install`, global npm, pnpm, Bun and Deno installs (also into `~/.npm-global`), `go install`, `pip install --user`, `gem install --user-install` of packages with programs, installing Python packages outside a virtual environment, or Ruby gems outside the project's own gem folder, into a Python or Ruby that comes from Homebrew, a version manager (pyenv, rbenv, RVM, asdf, mise and the like) or conda's base environment, `--user` Jupyter kernel installs, first corepack downloads, new toolchains or version-manager versions, new apps and model downloads into the shared Hugging Face cache. A virtual environment in your project still works, and a folder on `PATH` inside a project folder you chose as the workspace stays writable for its builds. If the sandbox can't start on your Mac, Froglips logs why in Diagnostics and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
+- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, launching an app, commands that run project scripts such as `npm test`), the `remember`, `clipboard_set`, `workflow_save_skill` and `workflow_delete_skill` tools, MCP tools, or requests to sites you did not name — those always re-confirm. Once files in a project have been changed without asking you (under this option, **Approve all this session → writes/edits** or your policy, in any chat, subagent or Flow card), commands that run project code (`npm test`, `cargo build`, `make …`) ask again in that project, even if you approved them for the session, chose approve-all for commands, or listed them in your policy, because the change may have rewritten what they run. Each such command asks once; after you allow it, it is covered again until the next unasked change. This is remembered across restarts (for the 64 projects most recently changed this way) and in every window, including detached chat windows. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
+- **Sites you did not name** — once a task has read your files, the clipboard, memories, search results or any web or tool output, a request to a site you did not mention yourself (a fetch, search, API call or browser visit) asks first and shows the full address, because the address, and any headers or body, reach the site. Text you paste into a chat message, dropped files, imported skills (when the task may load them), MCP servers, recalled memories and your About You profile count as such content from the start. A Flow card's own prompt is your saved setting, so pasting it into the card editor changes nothing. Tick **Allow <site> for this run** to stop being asked about that site until the run ends. A site counts as named when you type it in your message; a site that only appears in a page, file or pasted text does not (pasting just a link on its own does count). This also holds when you regenerate, retry, edit or resume a message, after a restart too; a message saved by an older version names no site when sent again. A site you named is free only until the task holds anything from your Mac or your accounts (files, command or code output, MCP tool results, subagent answers, text you pasted, dropped files or pictures, answers from a saved API, memories or your profile, or earlier messages after a restart): after that, a request to it asks once (tick **Allow <site> for this run**), except opening the exact address you typed or the site's front page over https. After the app restarts, sites from earlier messages in a chat no longer count, so you may be asked once more. If a site redirects to another site, the agent is told the new address instead of being taken there, and a request to it asks like any other; in the browser, a page that tries to move to another site (by redirect, refresh or script, also after a click) is stopped before that site is contacted. Remote messages refuse such requests, and Flow cards send them only to the sites listed in the card's editor (taken from its instructions; check that list), unless you allowed any site for that card. Because imported skills and MCP servers count as outside content, a Flow card with web tools on a Mac that has them may need its sites listed or allowed when you arm it.
+- **Path-aware risk escalation** — writes (including multi-file writes, patches, moves and copies) targeting `/etc/`, `~/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`, `.git/hooks/`, `.gitattributes`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
+- Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders (or any folder git takes for a git directory) and a project's `.froglips` policy folder, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side for the file tools, regardless of UI risk.
+- Writes to a hidden folder in your home folder (`~/.something`) or to `~/Library` (unless the file is inside the workspace you chose), moves of a folder that holds protected files (such as `~/.config`), and file names that use look-alike characters always show the red `destructive` badge. In chat the AppleScript tool asks every time, because a script can drive other apps.
+- **Shell sandbox.** The sandbox is set to keep commands from `run_shell` and `run_code` from reading your keys, tokens, password managers, shell history or browser data; from changing the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there, zsh's startup files (`.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`) and compiled `.zwc` files in any folder), the folders your startup files put on `PATH` (other than your home folder, the folders above it, its top-level folders such as Documents, relative entries and folders inside a project folder you chose as the workspace) or the files they source (also through helper variables, loops and continued lines), what links in protected folders lead to (up to a limit on how many entries are checked, and not when a link leads to a broad folder such as your home folder, Documents or `~/.config`), or your Python user site (`~/Library/Python`, `~/.local/lib`); from creating the missing folders those files would sit in; from adding or changing programs in Homebrew's or `/usr/local`'s folders, installed toolchains (rustup, nvm, pyenv and other version managers, `~/bin` and other program folders in home), apps in Applications or downloaded models; from reaching the app's model servers (Ollama's port and the MLX and llmpm servers'); from using your SSH agent; and from opening apps, files or web addresses with `open` (LaunchServices), sending Apple Events to other apps, or running `osascript`, `automator`, `shortcuts`, `crontab`, `at` or `batch`. It reduces what an approved command can do but does not remove the risk, so approve only commands you trust. Many installs need to run in your own terminal (or, for models, the app), among them installers that need to create or change a protected folder in your home folder (for example `~/.nvm` or `~/.oh-my-zsh`), `brew install`, global npm, pnpm, Bun and Deno installs (also into `~/.npm-global`), `go install`, `pip install --user`, `gem install --user-install` of packages with programs, installing Python packages outside a virtual environment, or Ruby gems outside the project's own gem folder, into a Python or Ruby that comes from Homebrew, a version manager (pyenv, rbenv, RVM, asdf, mise and the like) or conda's base environment, `--user` Jupyter kernel installs, first corepack downloads, new toolchains or version-manager versions, new apps and model downloads into the shared Hugging Face cache. A virtual environment in your project still works with a Python that is already installed, and a folder on `PATH` inside a project folder you chose as the workspace stays writable for its builds. If the sandbox can't start on your Mac, the Privacy & safety panel shows why (it is also written to the app log), and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
 - **The file tools skip home settings without a workspace.** While no workspace is chosen (or the workspace is your whole home folder), the file tools, search, folder watches and document ingest skip hidden folders in your home folder (`~/.something`) and `~/Library`, except iCloud Drive and `~/Library/CloudStorage`. To work in one of them, choose it as the workspace.
-- Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
-- Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
-- **MCP server tools require confirmation** — a session "approve all" or a policy does not cover them. The exception is a Flow card with **Auto-approve this agent's tool calls.** ticked, which runs them without asking (see §7).
-- The agent loop manages the model's context window for you: on long runs it trims oversized tool results and summarizes the oldest turns so a small-context model doesn't overflow and forget its tools mid-task.
+- Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for known prompt-injection patterns before it reaches the model, and a match is marked with a warning. This helps the model spot planted instructions but does not catch every one.
+- Subagents do not inherit your session-wide "approve all" choices; their shell and write calls ask again unless your policy covers them (in a Flow card, the card's own setting applies).
+- **MCP server tools require confirmation** — a session "approve all" or a policy does not cover them. The exception is a Flow card with **Auto-approve this agent's tool calls.** and **Let it send requests to any site** ticked, which runs them without asking (see §7).
+- The agent loop manages the model's context window for you: on long runs it trims oversized tool results and summarizes the oldest turns, so a small-context model is less likely to overflow mid-task (the budget is an estimate).
 - If tool calls keep failing turn after turn, the agent stops with a clear message rather than burning its whole iteration budget retrying.
 - An optional **workspace root** confines the agent's file tools (read, write, search, watch, ingest) to a chosen directory. Shell commands and code start there and are limited by the shell sandbox, not by the workspace, apart from plain reading commands such as `cat` or `grep`, which are mostly kept to it (see the 0.14.38 changelog). Set in agent settings (⚙).
 
@@ -322,10 +325,10 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 The cog button next to the Agent toggle opens a panel:
 
 - **Workspace** — sets the folder the agent's file tools work in (shell commands start there). Persisted across app restarts.
-- **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands run with the repository's own program settings switched off. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — the per-card **Auto-approve this agent's tool calls.** checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
-- **Allowed tools** — restrict tools per conversation (overridden by preset when preset has its own allowlist). Tools switched off in Skills & Tools are never offered or run, whatever this list says — in chat, Flow cards and remote messages alike.
+- **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands run with the repository settings known to start other programs (hooks, pagers, editors, signing programs and the like) switched off. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — the per-card **Auto-approve this agent's tool calls.** checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
+- **Allowed tools** — restrict which tools agent mode may use; the list is saved on this Mac and applies to every chat (a preset with its own tool list uses that list instead). Tools switched off in Skills & Tools are never offered or run, whatever this list says — in chat, Flow cards and remote messages alike.
 - **Approved commands** — appears once you've checked "Also approve `<command>` this session" on a confirm dialog. It remembers that command form only (for example `git log`), never every command that starts with the same word, and is cleared when you switch chats.
-- **Updates** — check for and install a new version.
+- **Updates** — **Check now** checks for a new version, installs it and relaunches the app (from the main window only).
 - **Computer Use** — opt-in toggle for desktop control (see below). Off by default.
 
 ### Computer Use (macOS desktop control)
@@ -348,18 +351,20 @@ Lets the agent **see your screen and drive the mouse + keyboard** to do things n
 
 Stop a run any time with the Stop button — it halts before the next action.
 
+Screenshots go to the model you use; with a cloud model, each one is sent to that provider.
+
 ### Metrics
 
-While the agent is running, a small pill shows `i<iters>·t<tools>·llm<ms>·tool<ms>·r<retries>·<prompt>+<completion>tok`. Updates live.
+While the agent is running, a small pill shows what it is doing (thinking, or the tool it is running), the iteration count and the elapsed time. Hover over it to see how many times each tool was called. Updates live.
 
 ### Tool history
 
-⌖ Tools button in the agent toolbar opens a slide-out panel listing every tool call in the current conversation with name, ok/err status badge, collapsible args + JSON result. Useful for debugging agent runs.
+The **History** button in the agent toolbar opens a slide-out panel listing every tool call in the current conversation with name, ok/err status badge, collapsible args + JSON result. Useful for debugging agent runs.
 
 ## 7. Workflows
 
 Workflows turn single agents into multi-agent pipelines. Open it from the
-sidebar (the 🧩 Workflows entry).
+sidebar (the **Flows** entry).
 
 - **The landing** — the Flows landing leads with **Your Flows** (saved/ongoing
   workflows) in the middle column. Ready-made **Templates** live in a
@@ -367,14 +372,15 @@ sidebar (the 🧩 Workflows entry).
   its inner edge, and collapses to a thin reopen tab via the **✕** in its
   header (width + open/closed persist per view). The Table landing works the
   same way, with its persona templates in the rail.
-- **Create a workflow** — click **+ New workflow**, give it a name.
+- **Create a workflow** — click **+ New Flow**; it opens as "Untitled workflow",
+  and you can rename it in the name field at the top of the editor.
 - **The table-top** — the open canvas is your workspace. A **card deck** sits in
   the corner; the top card is the "new agent" affordance.
 - **Add an agent** — click the deck's top card. A centered form opens: pick a
   name (auto-generated, editable), a role/preset, a model (defaults to the
   system default), an optional **System prompt** (overrides the role/preset's
   system prompt for this card only — leave blank to inherit from the preset),
-  a prompt, and an optional tool allowlist and schedule. There's also an
+  its **Instructions**, and an optional tool allowlist and schedule. There's also an
   **Auto-approve this agent's tool calls.** checkbox — see *Approval* below. Save and the configured
   card lands on the canvas.
 - **Per-card system prompt** — the role/preset (Researcher, Coder, etc.)
@@ -392,23 +398,24 @@ sidebar (the 🧩 Workflows entry).
   card (disabled for mid-chain cards, which have no upstream input on their
   own). Per-card live status (`idle / running / done / failed`) renders in the
   right-hand status panel.
-- **Disconnect cards** — click any edge line between two cards to disconnect
-  them (a confirmation prompts before removing). React Flow's select+Delete
+- **Disconnect cards** — click any edge line between two cards to highlight it,
+  then click it again within 3 seconds to disconnect them. React Flow's select+Delete
   doesn't survive the editor's re-render, so click-to-disconnect is the
   reliable affordance.
 - **Approval — per-card auto-approve** — each card has a single **Auto-approve
   this agent's tool calls.** checkbox in its form (no global session-level toggles, no
-  run-panel checkbox, no per-call modal stream). When the box is ticked the card
-  runs its tool calls without asking during the workflow run — including
-  `run_shell`, `applescript_run`, MCP tools and the card's verify command —
-  relying on the Rust write-layer protected-prefix list and the shell-risk
-  classifier as the authoritative gates. Irreversible tools such as
-  `delete_path` stay refused, and so does any call the risk check marks
+  run-panel checkbox). When the box is ticked the card runs its tool calls
+  without asking during the workflow run — including `run_shell`,
+  `applescript_run`, MCP tools and the card's verify command. The file tools'
+  protected-path checks and the shell sandbox still apply. Irreversible tools
+  such as `delete_path` stay refused, and so does any call the risk check marks
   destructive or piped from the network (for example a write to a protected,
   startup or settings location, or a destructive shell command); MCP tools are
-  not affected by this. Four tools that keep something after the run (`remember`,
-  `clipboard_set`, `workflow_save_skill`, `workflow_delete_skill`) need you for
-  every call, whether or not the box is ticked: in a run you start, each call
+  not affected by this. The risk check only recognises known patterns, so the
+  card can run any other command its tools allow; tick the box only for cards
+  whose tools and instructions you trust. The `remember`, `clipboard_set`,
+  `workflow_save_skill` and `workflow_delete_skill` tools need you for every
+  call, whether or not the box is ticked: in a run you start, each call
   opens the approval window over whatever view is open (only your **Allow**
   runs it; no answer within 10 minutes counts as no), and a scheduled run does
   not offer them to the card at all. The tool picker marks them **asks you**
@@ -458,7 +465,8 @@ sidebar (the 🧩 Workflows entry).
   older version or an imported Flow) is shown with each hidden character
   written out, cannot be armed or saved until it is fixed, and never runs. If
   a verify command is refused or cannot start, its card fails. Exports leave
-  out your approvals and folder paths. Invisible characters in a card's other
+  out each card's approved folder and its site choice (**Let it send requests
+  to any site**). Invisible characters in a card's other
   text (instructions, system prompt, critic and branch prompts) are removed on
   import, and the import notice names the cards they came from. A card you edit
   shows any such characters under its text boxes, where **Remove them** clears
@@ -494,27 +502,33 @@ sidebar (the 🧩 Workflows entry).
   confirm them, and the `remember`, `clipboard_set`, `workflow_save_skill` and
   `workflow_delete_skill` tools are not offered to the card. Schedule only cards whose tools you would let run without
   you, and give an auto-approved card only the tools it needs.
-- **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
-  The form validator matches what the Rust scheduler actually accepts; an
-  invalid schedule disables Save with an inline hint.
+- **Schedule grammar** — `every <n>m`, `every <n>h`, `daily HH:MM`,
+  `weekly <days> HH:MM` (for example `weekly mon,wed,fri 09:00`) or
+  `at YYYY-MM-DDTHH:MM` (once); times are in your Mac's local time. The card
+  form's schedule picker writes these for you. The form validator matches what
+  the Rust scheduler accepts; an invalid schedule disables Save with an inline
+  hint.
 
 ## 7b. MCP servers (Tools)
 
-Click **🧰 Tools** in the sidebar to open the MCP hub. MCP (Model Context
+Click **Skills & Tools** in the sidebar, open **Toolsets**, and click
+**Browse / add servers** to open the MCP server browser. MCP (Model Context
 Protocol) servers are external tool providers — once you connect one, its tools
-become available to the **agent** alongside Froglips's built-in tools. The hub
-has two tabs: **Installed** and **Browse**.
+become available to the **agent** alongside Froglips's built-in tools. The
+browser has an **Installed** tab and a **Browse** tab.
 
 ### Browsing and adding a server
 
 1. Open **Browse**. Pick a registry source at the top: **Official registry** or
    **PulseMCP**. Type in **Search MCP servers…** to filter.
-2. Each card shows the server's name, description, GitHub stars, and a transport
-   badge (`remote` / `package`). Click **Add**:
+2. Each card shows the server's name, description, GitHub stars (when the
+   registry lists them), and a transport badge (`remote` / `package`). Click
+   **Add**:
    - **Package servers** (npm or PyPI) prefill a launch command — `npx` for npm,
      `uvx` for Python.
    - **Remote servers** open the add form with the endpoint URL prefilled.
-   - A server with no installable package opens **↗** to its homepage instead.
+   - A server with no npm or PyPI package shows **Open ↗** instead of **Add**,
+     which opens its homepage.
 3. The add form lands on **Installed** with the fields filled. Review and click
    **Connect**.
 
@@ -530,9 +544,9 @@ On **Installed**, click **+ Add manually** and choose a type:
   such as Homebrew, the system folders or `~/.local/bin`; a copy in a folder
   the agent's commands may write is refused with a message naming it.
   `npx`, `uvx`, `bunx` and `deno` keep the
-  packages they download in Froglips' own data folder, so a server's first
-  start downloads its package (and, for `uvx`, a Python) even if you have it
-  installed already. The command and args are saved in
+  packages they download in Froglips' own data folder (unless the server's own
+  variables name another folder), so a server's first start downloads its
+  package (and, for `uvx`, a Python) even if you have it installed already. The command and args are saved in
   Froglips's settings file; the env values are stored in the **macOS
   Keychain** when it can be used, otherwise in a file only your account can
   read. Saved values are given only to the same command and arguments: if
@@ -581,31 +595,34 @@ variable or enter one of them again, its saved values are dropped and must be
 entered again.
 
 Server names use letters, digits, `-` and single `_` between them; other
-characters are replaced with `-`. With the anonymizing proxy on (Privacy
-settings), remote servers and sign-in go through the proxy; a server on your
-local network can't be reached that way, so Froglips says so instead of
-connecting directly. A local (stdio) server is a separate program: Froglips
+characters are replaced with `-`. With the anonymizing proxy on (Privacy & safety
+panel), Froglips' connections to remote servers (other than one at
+`localhost`, `127.0.0.1` or `::1`) and its own sign-in requests go through the
+proxy, but a browser sign-in page opens in your browser, which does not use
+Froglips' proxy. A server on your local network can't be reached through the
+proxy, so Froglips says so instead of connecting directly. A local (stdio) server is a separate program: Froglips
 gives it the proxy settings, but it could ignore them. So with the proxy on,
 starting a local server first asks you to confirm (in a second window after
 the first-start one when it is the server's first start; **Cancel** is the
 default;
-it asks again if the server's command, arguments or variables change, or
-after the server is removed), local servers are not started automatically at launch, and a local server that
+it asks again if the server's command, arguments or variables change, if the
+proxy changes, after Froglips restarts, or after the server is removed), local
+servers are not started automatically at launch, and a local server that
 was started before you turned the proxy on (or changed it) is stopped — start
 it again to use it. While Froglips waits for you to save a proxy choice in
-Privacy settings, local servers don't start and only remote servers on this
-Mac are reached.
+the Privacy & safety panel, local servers don't start and only remote servers at
+`localhost`, `127.0.0.1` or `::1` are reached.
 
 ### Managing installed servers
 
 The **Installed** tab lists every server with a colored status dot and a
 `stdio` / `remote` badge. For each you can **Start** / **Stop** it, see its live
 tool count + tool chips, and **Remove** it (two-click confirm). Removing a
-server — from the Tools hub or from Agent settings — stops it and deletes every
+server — from **Browse / add servers** or from Agent settings — stops it and deletes every
 token or sign-in stored for it. A failed start shows its error inline, and if
 a change can't be saved Froglips says so and leaves the list as it was.
 
-In **Skills & Tools**, **Tools** (or **Review tools**) on a running server
+In **Skills & Tools → Toolsets**, **Tools** (or **Review tools**) on a running server
 shows each of its tools with its full description and argument schema, as the
 agent receives them. Froglips remembers the list from the first connection.
 If the server later describes its tools differently, its row shows **tool
@@ -620,7 +637,8 @@ off — turn on the ones you still want.
 > **Note.** In chat, MCP tools are confirmation-gated — a session "approve
 > all" or a policy does not cover them. In a Flow, a card with **Auto-approve
 > this agent's tool calls.** ticked runs them without asking, on manual and
-> scheduled runs alike; without it they are refused.
+> scheduled runs alike, once **Let it send requests to any site** is also
+> ticked for it (see §7); without auto-approve they are refused.
 
 ## 8. About You
 
@@ -629,7 +647,9 @@ menu (☰ → 👤 About You).
 
 - Fill in any of: name, what you do, location, a free-text "anything else", and
   how you want the AI to respond.
-- Tick **Use my profile** to enable it.
+- Tick **Use my profile in chats** to enable it. Saving with any field filled
+  in turns the profile on even if the box is unticked, so to stop using it,
+  clear its fields and save.
 - When enabled, the profile is formatted into a system-prompt block added to
   your chats with a model known to run on this Mac so responses fit you. A
   cloud model, or a model on another machine, gets it only if you switch that
@@ -639,13 +659,14 @@ menu (☰ → 👤 About You).
   task-focused; some models were observed picking the profile's name as a
   literal filename when the workflow prompt also mentioned a file. Workflow
   cards rely on their own prompt for any user context.
-- It is stored locally in `settings.json`, never auto-populated, and never sent
-  anywhere except to the model you are already chatting with.
+- It is stored locally in `settings.json`, never filled in for you, and added
+  only to what Froglips sends the model you are chatting with.
 
 ## 9. Per-conversation model parameters
 
-Each conversation can carry its own model-parameter overrides. Open the params
-panel (the sliders/⚙-style control by the composer) to set any of:
+Each conversation can carry its own model-parameter overrides. Click **⚙
+Params** in the toolbar above the composer (in Simple mode it shows only while
+a parameter is set) to set any of:
 
 - **Temperature**, **top-p**, **max tokens**
 - A conversation-specific **system prompt**
@@ -659,11 +680,15 @@ you're approaching the limit.
 
 ### Auto-continue
 
-When the meter crosses **~85%** of the model's context window, a banner
-appears above the composer:
+When the meter crosses **~85%** of the model's context window on the Ollama,
+MLX or Native backend, a banner appears above the composer:
 
 > *Conversation is 85%+ full — auto-continuing in 5s.*  **[Continue now]**  **[Not yet]**
 
+- The countdown runs only for a model on this Mac, once per conversation, and
+  only after the conversation has grown while open. With a cloud model the
+  banner names the provider and waits for you to click **Summarize with
+  <provider>**, because the summary request sends the conversation there.
 - After the 5-second countdown (or **Continue now**) Froglips asks the same
   model you are chatting with to summarize the prior turns, creates a fresh
   conversation titled **"Continued: <previous title>"**, seeds it with the
@@ -681,9 +706,9 @@ appears above the composer:
 - **Auto-titling**: a new conversation is automatically titled from your first
   message, so the sidebar reads as real titles instead of a wall of
   "New chat".
-- **Pin**: pin important conversations from the row's hover controls; pinned
+- **Pin**: right-click a conversation row and choose **Pin**; pinned
   conversations sort to the top of the sidebar.
-- **Tags**: tag conversations from the same hover controls to group related
+- **Tags**: choose **Edit tags…** in the same right-click menu to group related
   work.
 - **Search**: the sidebar search field now searches **message content**, not
   just titles — so you can find a conversation by something said inside it.
@@ -693,9 +718,9 @@ appears above the composer:
 
 ## 11. Conversation export + per-message actions
 
-- **Export**: ⤓ Export button in the agent toolbar saves the current conversation as Markdown (timestamps, model tags, tool calls + results included).
-- **Per-message actions**: hover any message — Copy (clipboard), Regenerate (assistant only, deletes the prior pair and re-asks), Edit (user only — drafts your last prompt back into the input so you can change it and resend).
-- **Reasoning disclosure**: reasoning models (DeepSeek-R1, Qwen3, gpt-oss, …) emit a chain-of-thought before their answer. Froglips splits that out of the prose: while the model is still thinking it streams into an expanded **Thinking…** disclosure; once the answer arrives the disclosure collapses to **Thought for a moment**, which you can re-open to read the reasoning. The final answer is never cluttered with the raw `<think>` text.
+- **Export**: the **Export ▾** button in the agent toolbar saves the current conversation as Markdown: **Plain Markdown** (your messages and the replies, with timestamps and model tags) or **Detailed Markdown** (also each tool call with its arguments and the first 500 characters of its result).
+- **Per-message actions**: hover any message — Copy (clipboard), Regenerate (on the last reply only: deletes your last message and that reply, then asks again), Edit (on your last message only: opens it in an editor; **Resend** deletes that message and everything after it, then sends the edited text).
+- **Reasoning disclosure**: reasoning models (DeepSeek-R1, Qwen3, gpt-oss, …) emit a chain-of-thought before their answer. Froglips splits that out of the prose: while the model is still thinking it streams into an expanded **Thinking…** disclosure; once the answer arrives the disclosure collapses to **Thought for a moment**, which you can re-open to read the reasoning.
 
 ### Find in a conversation (Cmd+F)
 
@@ -707,34 +732,37 @@ Shift+Enter) to step through hits; Esc closes the bar.
 
 ## 12. Themes + keyboard shortcuts
 
-- ☀/☾ in sidebar toggles **light/dark theme**. Persisted across restarts.
+- ☀/☾ in the top bar toggles **light/dark theme**. Persisted across restarts.
 - **System theme**: alongside Light and Dark there is a **System** option that follows your macOS appearance and live-updates the moment the OS flips light↔dark — no relaunch. A fresh install defaults to System; an explicit Light/Dark choice pins that theme.
-- **Sidebar collapse**: a collapse/expand toggle hides the conversation sidebar to give the chat full width. State is remembered.
+- **Sidebar collapse**: the collapse/expand button at the top left hides the sidebar to give the current view full width. The sidebar is shown again each time the app starts.
 - **Resizable sidebars**: drag the grab handle on the left nav's outer edge to set its width, and the handle on a Templates rail's inner edge to set the rail's width. Both widths persist. The whole-app frame is a tight 4px perimeter.
-- **Markdown rendering**: assistant + user messages render Markdown with code-block syntax highlighting for 20+ languages.
-- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips shows the real file it points to (and the link it came through, if any), asks once per file, and opens it in your editor or text editor. Opens are confined to the workspace root; absolute or traversal paths are rejected, and only text and source files open.
+- **Markdown rendering**: assistant messages render Markdown; in your own messages, code blocks and inline code are shown as code and other text stays as typed. Code blocks get syntax highlighting for 18 languages (JavaScript, TypeScript, Python, Rust, shell, Go, SQL and more).
+- **Citation chips**: when the agent references a workspace file, the chip is clickable — Froglips shows the real file it points to (and the link it came through, if any), asks before it first opens each file, and opens it in VS Code or Cursor if installed, otherwise your text editor. A chip opens only when a workspace is set and its path is inside it (absolute and `..` paths are refused); the file the path really points to must be in the workspace, a temporary folder or a mounted volume, and only text and source files open.
 - **Scroll behavior**: the chat sticks to the bottom while a reply streams, but if you scroll up to read, autoscroll pauses so you aren't yanked back down — it resumes when you return to the bottom.
 - **Empty-chat landing**: a brand-new chat shows clickable example prompts instead of a blank surface; click one to drop it into the composer.
 - **Reduced motion**: entrance animations are disabled when your system "reduce motion" setting is on.
 
 ### Keyboard shortcuts
 
+Apart from Cmd+F, these do nothing while you are typing in a text field such
+as the composer; click outside it first.
+
 - **Cmd+N** — new chat
-- **Cmd+L** — open model library
+- **Cmd+L** — open **Browse & download models** (in Chat)
 - **Cmd+K** — open the command palette (type "model" to reach the model picker)
 - **Cmd+F** — find in the open conversation (see §11)
 - **Cmd+,** — open settings
-- **?** (no modifier, outside any text field) — toggle the **keyboard-shortcuts cheatsheet**, a small overlay listing these shortcuts so they're discoverable without leaving the keyboard.
+- **?** (no modifier, outside any text field) — toggle the **keyboard-shortcuts cheatsheet**, a small overlay listing the main shortcuts so they're discoverable without leaving the keyboard.
 
 ## 13. Voice input
 
 Click the microphone icon next to the chat input. Speech is recognised by macOS (the first use asks for microphone and speech recognition access). Speak, then click again to stop. Manual edits while listening are preserved — the transcript rebases around them. Recognized speech segments are joined with proper spacing.
 
-When this Mac can recognise speech by itself, the audio stays on the Mac. Otherwise it goes to Apple's speech service, as with system dictation. macOS makes that connection itself, so it does not go through the proxy set in the Privacy panel: while a proxy is set, Froglips asks before the first such dictation (once per session for each proxy), and while outbound connections are paused waiting for your proxy choice, dictation that needs Apple's service does not start. If a proxy is turned on or changed, or connections pause, while you dictate this way, dictation stops and says why.
+When this Mac can recognise speech by itself, the audio stays on the Mac. Otherwise it goes to Apple's speech service, as with system dictation. macOS makes that connection itself, so it does not go through the proxy set in the Privacy & safety panel: while a proxy is set, Froglips asks before the first such dictation (a yes lasts until Froglips quits or the proxy changes), and while outbound connections are paused waiting for your proxy choice, dictation that needs Apple's service does not start. If a proxy is turned on or changed, or connections pause, while you dictate this way, dictation stops and says why.
 
 ## 14. File drag-drop
 
-Drag any text file into the chat input area. Its text is added to your message inside a marked block, so the model (and the cloud provider, if you use one) receives the file's contents. Total attached bytes are capped at 1 MiB per turn.
+Drag any text file into the chat input area. Its text is added to your message inside a marked block, so the model (and the cloud provider, if you use one) receives the file's contents. Your message and the dropped files' text together are capped at 1 MiB; a file that would pass that is skipped.
 
 ## 15. Diagnostics, backup, and crash logs
 
@@ -744,10 +772,12 @@ Open the **Diagnostics** panel from the menu.
   `~/.local-llm-app/crash.log`. The Diagnostics panel has a refreshable
   crash-log section showing recorded panics (or an empty state when there are
   none). Everything stays on disk — there is no telemetry.
-- **Diagnostics bundle**: export a single archive (newest log + crash log + a
-  summary of non-sensitive settings) to attach to a bug report. Keys, tokens,
-  your profile, contact lists, MCP arguments and environment, paths and URL
-  paths are left out, and credential-shaped text in the logs is masked.
+- **Diagnostics bundle**: **Export diagnostics bundle** saves a single .zip
+  (the newest part of the app log, the crash log, the in-app diagnostic log
+  and a summary of non-sensitive settings) to attach to a bug report. The
+  settings summary leaves out keys, tokens, your profile, contact lists, MCP
+  arguments and environment, paths and URL paths; in the logs, credential-shaped
+  text is masked, and other text, such as file paths, stays.
   Masking is pattern-based, so look through the bundle before attaching it
   to a public issue. The app version is shown in the Diagnostics header
   (next to the title), and a **Report an issue** link opens the GitHub tracker.
@@ -785,8 +815,9 @@ Two ways to get a new version:
 - **In-app**: Settings → Updates → **Check for updates**. Downloads, installs, relaunches.
 - **Manual**: download the DMG from the Releases page.
 
-**Automatic update checks** run quietly in the background (shortly after launch,
-then about once a day) and surface a banner when a newer version is available —
+**Automatic update checks** run quietly in the background (about 90 seconds
+after launch, then once a day while the app runs, and at most once every 6
+hours) and surface a banner when a newer version is available —
 they never install on their own. This is **on by default**; toggle **Auto-update
 → "Check for updates automatically in the background"** off in Settings to opt
 out. The manual **Check for updates** button works regardless of the toggle.
@@ -810,11 +841,11 @@ Froglips refuses llmpm models that ship their own Python code, or whose settings
 **"This can only be done from the main Froglips window"**
 Detached conversation windows can chat, run the agent and pick models, but MCP servers, API keys, backend and other settings, llmpm installs, model deletions and app updates are managed from the main window.
 
-**"Workspace root is outside" errors**
-Run an agent tool whose path falls outside the configured workspace. Either widen the workspace (settings ⚙) or move the file in. With no workspace chosen, hidden folders in your home folder and `~/Library` are refused the same way; choose that folder as the workspace to work there.
+**"path is outside workspace root" errors**
+An agent file tool was given a path outside the chosen workspace. Either choose a wider workspace (⚙ Agent settings in the agent toolbar → **Set…**) or move the file in. While the workspace is your whole home folder (none chosen, or home or a folder above it chosen), hidden folders in your home folder and `~/Library` are refused too; choose that folder as the workspace to work there.
 
 **Build failure on DMG**
-`hdiutil` sometimes leaves stale mounts. Fix:
+`hdiutil` sometimes leaves stale mounts. `npm run release` already force-detaches every mounted disk image before it bundles (and again before its one retry), so eject any disk image you are using before you run it. If the DMG step still fails, run the same command yourself:
 ```bash
 hdiutil info | awk '/^\/dev\/disk/{print $1}' | xargs -I{} hdiutil detach {} -force
 ```

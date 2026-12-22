@@ -11,7 +11,9 @@ npm install
 npm run tauri dev
 ```
 
-You'll need Node 22+, Rust stable, and Xcode command-line tools.
+You'll need Node 20.19+ (CI uses Node 22), Rust through rustup
+(`rust-toolchain.toml` pins the version), and the Xcode command-line tools
+(full Xcode to build the native engine, `--features native-mistralrs`).
 
 ## Before you push
 
@@ -36,7 +38,7 @@ databases converge on the same schema.
 
 - Rust: `cargo fmt`. Prefer explicit error types over `anyhow` in library code that's tested.
 - TypeScript: no formatter enforced, but match the existing 2-space, semicolons-on style.
-- **Commits: [Conventional Commits](https://www.conventionalcommits.org/)** — `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, etc. `feat:` → minor bump, `fix:` → patch bump, `feat!:` / `BREAKING CHANGE:` → major.
+- **Commits: [Conventional Commits](https://www.conventionalcommits.org/)** — `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, etc.
 - Imperative mood for commit subjects. Detail in body.
 - Do not credit AI assistants in commit messages (no `Co-Authored-By` for any model / tool).
 
