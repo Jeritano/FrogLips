@@ -651,21 +651,36 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   from a variable, a substitution or a file pattern whose written start
   already names one.
   Words after `--` are paths, except in `git stash list`, which hands every
-  word on to `git log` and gets the same protective options. On such a line
+  word on to `git log` and gets the same protective options. A line starts
+  with a plain reading git command only when its first two words, split on
+  spaces and tabs after any blank lines, are `git` and a reading subcommand
+  (three for `git stash list` and `git worktree list`); the subcommand may
+  be followed directly by `;`, `&`, `|`, `<`, `>`, a parenthesis or a new
+  line, which end the first command, and the protective options go before
+  that. On such a line
   every git the shell starts by the name `git` (the first one too, and any
   after `;`, `&&` or `|`, in a subshell, a substitution, a condition or a
   loop, quoted or escaped) is checked again on the words it really gets, with
   variables, substitutions and file patterns filled in: a reading subcommand
   gets the same protective options and is refused when those words would
-  look inside submodules, when it runs in another folder than the one the
-  line started in, or when the line changed `PATH`, `HOME`,
-  `XDG_CONFIG_HOME` or a `GIT_*` variable before it; a git whose first word
-  is an option (`-C`, `-c`, `--no-pager`, …) is refused; other git
-  subcommands run as written. A git the line starts another way (`command
-  git`, `exec git`, a path to git, through another program such as `env`,
-  `xargs` or `sh -c`, or after the line defines its own `git`) is not checked
-  again and only keeps the line's environment above. A line that does not
-  start with a plain reading git command gets none of this. `git stash list` with an option
+  look inside submodules, when it runs in a folder outside the work tree the
+  line started in (another folder of that work tree is fine; a submodule,
+  another repository or worktree, the git folder or no repository is not),
+  or when the line changed `PATH`, `HOME`, `XDG_CONFIG_HOME` or a `GIT_*`
+  variable before it; a git with an option before its subcommand (`-C`,
+  `-c`, `--git-dir`, …) is refused, except `--no-pager`, `-P`,
+  `--no-optional-locks`, `--literal-pathspecs`, `--noglob-pathspecs` and
+  `--no-replace-objects`, which only switch something off and are passed on;
+  other git subcommands run as written. The check's own shell functions are
+  defined again each time it runs, and the folder and variables it saved at
+  the line's start are read-only, so a line cannot change them. A git the
+  line starts another way (`command git`, `exec git`, a path to git, or
+  through another program such as `env`, `xargs` or `sh -c`), or after the
+  line changes what `git` or a shell builtin means (`unset`, a function or
+  alias named `git`, `hash`, `enable`, or a function named after a builtin
+  such as `command`), is not checked again and only keeps the line's
+  environment above. A line that does not start with a plain reading git
+  command gets none of this. `git stash list` with an option
   that shows changes is refused: no pathspec can leave a file out there
   (`git log -g --first-parent -p refs/stash` shows the same and does). Options
   that enter submodules make a command
