@@ -360,32 +360,70 @@ fn reports_refusal(low: &str) -> bool {
         || low.contains("unable to use the diskmanagement framework")
 }
 
-/// What the lines of `stderr` report as refused: absolute paths of refused
-/// writes (at most a few, in order), the notes for refused programs, and
-/// whether a mount or disk service was refused.
-fn refusals(stderr: &str) -> (Vec<PathBuf>, Vec<&'static str>, bool) {
+const SIGNAL_NOTE: &str = "the sandbox lets a command signal only the processes it \
+     started itself, so other programs, Froglips and what earlier commands and background \
+     tasks started are out of reach. Stop a background task with task_cancel, and other \
+     programs in your own terminal.";
+
+/// What the lines of a command's output report as refused.
+#[derive(Default)]
+struct Refusals {
+    /// Absolute paths of refused writes, at most a few, in order.
+    paths: Vec<PathBuf>,
+    /// The notes for refused programs.
+    programs: Vec<&'static str>,
+    /// A mount or disk service was refused.
+    mount: bool,
+    /// A signal to a process outside the command's sandbox was refused.
+    signal: bool,
+}
+
+/// Whether lowercased `low`, one line of output that reports a refusal, is
+/// about sending a signal, as `kill` in sh, bash and zsh, `/bin/kill` and
+/// Node print it.
+fn reports_refused_signal(low: &str) -> bool {
+    static KILL: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(^|[\s:(])kill(:|\s|$)|process\.kill|os\.kill|killpg")
+            .expect("valid pattern")
+    });
+    (low.contains("operation not permitted") || low.contains("eperm")) && KILL.is_match(low)
+}
+
+/// Whether `p`, found at the very start of a line and followed by `:`, is
+/// the name of the program printing the line (`/bin/sh: ...`) rather than a
+/// path it reports.
+fn is_program_prefix(line: &str, p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    line.strip_prefix(&*p.to_string_lossy())
+        .is_some_and(|rest| rest.starts_with(':'))
+        && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// What the lines of `stderr` report as refused.
+fn refusals(stderr: &str) -> Refusals {
     static PATH: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r#"(?:^|[\s'"`‘“(=:])(/[^\s'"`’”(),:;]+)"#).expect("valid pattern")
     });
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut programs: Vec<&'static str> = Vec::new();
-    let mut mount = false;
+    let mut r = Refusals::default();
     for line in stderr.lines() {
         let low = line.to_ascii_lowercase();
         let start = low.trim_start();
         if MOUNT_PROGRAMS.iter().any(|w| start.starts_with(w))
             && MOUNT_SERVICE_REFUSALS.iter().any(|w| low.contains(w))
         {
-            mount = true;
+            r.mount = true;
             continue;
         }
         if !reports_refusal(&low) {
             continue;
         }
-        let found: Vec<PathBuf> = PATH
+        let mut found: Vec<PathBuf> = PATH
             .captures_iter(line)
             .map(|c| PathBuf::from(c[1].trim_end_matches(['.', ']', '}', '>'])))
             .collect();
+        if found.first().is_some_and(|p| is_program_prefix(line, p)) {
+            found.remove(0);
+        }
         // A program the profile refuses to start, not a write.
         let refused = REFUSED_PROGRAMS.iter().find(|(names, _)| {
             found
@@ -394,28 +432,32 @@ fn refusals(stderr: &str) -> (Vec<PathBuf>, Vec<&'static str>, bool) {
         });
         if let Some((_, note)) = refused {
             if *note == MOUNT_NOTE {
-                mount = true;
-            } else if !programs.contains(note) {
-                programs.push(note);
+                r.mount = true;
+            } else if !r.programs.contains(note) {
+                r.programs.push(note);
             }
             continue;
         }
         if MOUNT_REFUSALS.iter().any(|w| low.contains(w))
             || MOUNT_PROGRAMS.iter().any(|w| start.starts_with(w))
         {
-            mount = true;
+            r.mount = true;
+            continue;
+        }
+        if reports_refused_signal(&low) {
+            r.signal = true;
             continue;
         }
         if !low.contains("operation not permitted") && !low.contains("eperm") {
             continue;
         }
         for p in found {
-            if !paths.contains(&p) && paths.len() < 3 {
-                paths.push(p);
+            if !r.paths.contains(&p) && r.paths.len() < 3 {
+                r.paths.push(p);
             }
         }
     }
-    (paths, programs, mount)
+    r
 }
 
 /// The nearest folder at or above `p` that exists.
@@ -444,19 +486,59 @@ fn explain(
         return None;
     }
     let folder = existing_folder(p)?;
-    Some(match cage_write_refusal(&folder, home, rows, false) {
-        None => format!(
-            "commands write only in the workspace, temporary folders, package caches and the \
-             folders you added, so writing {shown} was refused. To allow it, add {} under \
-             {GRANT_PLACE}, or run the command in your own terminal.",
-            folder.display()
+    let refused = |f: &Path| cage_write_refusal(f, home, rows, false);
+    let only = "commands write only in the workspace, temporary folders, package caches and the \
+                folders you added";
+    let Some(why) = refused(&folder) else {
+        return Some(format!(
+            "{only}, so writing {shown} was refused. To allow it, add {}{} under {GRANT_PLACE}, \
+             or run the command in your own terminal.",
+            folder.display(),
+            hidden_hint(&folder, home),
+        ));
+    };
+    // A tool's cache folder missing in a shared cache folder, which can't be
+    // added itself: the tool's own folder can be made and added instead.
+    let shared_cache = home.is_some_and(|h| {
+        [".cache", "Library/Caches"]
+            .iter()
+            .any(|c| folder == h.join(c))
+    });
+    let missing = p
+        .ancestors()
+        .take_while(|a| *a != folder)
+        .last()
+        .filter(|m| shared_cache && *m != p && refused(m).is_none());
+    Some(match missing {
+        Some(m) => format!(
+            "{only}, so writing {shown} was refused. To allow it, create the folder {} in your \
+             own terminal and add it{} under {GRANT_PLACE}, or run the command in your own \
+             terminal.",
+            m.display(),
+            hidden_hint(m, home),
         ),
-        Some(why) => format!(
+        None => format!(
             "commands never write in {} ({why}), so writing {shown} was refused. Run the \
              command in your own terminal.",
             folder.display()
         ),
     })
+}
+
+/// How to reach `folder` in the folder picker when it is hidden (below
+/// `home`, when it is there).
+fn hidden_hint(folder: &Path, home: Option<&Path>) -> &'static str {
+    let shown = home
+        .and_then(|h| folder.strip_prefix(h).ok())
+        .unwrap_or(folder);
+    let hidden = shown
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    if hidden {
+        " (in the folder picker, Command-Shift-. shows hidden folders)"
+    } else {
+        ""
+    }
 }
 
 /// `stderr` of a failed sandboxed command, with the reason for each refused
@@ -487,12 +569,13 @@ fn note_with(
     home: Option<&Path>,
     rows: &ProtectedRows,
 ) -> String {
-    let (paths, programs, mount) = refusals(&stderr);
-    let mut notes: Vec<String> = paths
+    let found = refusals(&stderr);
+    let mut notes: Vec<String> = found
+        .paths
         .iter()
         .filter_map(|p| explain(p, scope, home, rows))
         .collect();
-    notes.extend(programs.iter().map(|n| n.to_string()));
+    notes.extend(found.programs.iter().map(|n| n.to_string()));
     let low = stderr.to_ascii_lowercase();
     if low.contains("could not write domain") || low.contains("failed to write domain") {
         notes.push(
@@ -501,8 +584,11 @@ fn note_with(
                 .into(),
         );
     }
-    if mount {
+    if found.mount {
         notes.push(MOUNT_NOTE.into());
+    }
+    if found.signal {
+        notes.push(SIGNAL_NOTE.into());
     }
     if let Workspace::None(Some(why)) = &scope.workspace {
         if !notes.is_empty() {
@@ -634,6 +720,103 @@ mod tests {
             &rows,
         );
         assert!(n.contains("writing") && !n.contains("mounting"), "{n}");
+    }
+
+    /// A refused signal gets its own note, as each shell and `kill` print
+    /// it, and the shell's name at the start of a line is no refused write.
+    #[test]
+    fn refused_signals_are_explained() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = scope_for(&home, &rows, Workspace::None(None));
+        for refused in [
+            "/bin/sh: line 0: kill: (4242) - Operation not permitted",
+            "/bin/bash: line 1: kill: (4242) - Operation not permitted",
+            "kill: 4242: Operation not permitted",
+            "zsh:kill:1: kill 4242 failed: operation not permitted",
+            "Error: kill EPERM",
+        ] {
+            let n = note_with(refused.into(), &scope, Some(&home), &rows);
+            assert!(n.contains("signal only the processes"), "{refused}: {n}");
+            assert!(n.contains("task_cancel"), "{refused}: {n}");
+            assert!(!n.contains("protected") && !n.contains("writing"), "{n}");
+        }
+        for other in [
+            "/bin/sh: line 1: skill: command not found",
+            "the job was killed: out of memory",
+        ] {
+            assert_eq!(note_with(other.into(), &scope, Some(&home), &rows), other);
+        }
+        // A refused write reported by a shell names the file, not the shell.
+        std::fs::create_dir_all(home.join("other")).unwrap();
+        let w = home.join("other/x");
+        let n = note_with(
+            format!("/bin/sh: {}: Operation not permitted", w.display()),
+            &scope,
+            Some(&home),
+            &rows,
+        );
+        assert!(n.contains(&format!("writing {}", w.display())), "{n}");
+        assert!(!n.contains("/bin/sh is protected"), "{n}");
+    }
+
+    /// A tool's cache folder that does not exist yet in a shared cache
+    /// folder is named as the one to make and add; a hidden one says how
+    /// the picker shows it; a settings folder is never offered.
+    #[test]
+    fn a_missing_cache_folder_is_named_to_add() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        for d in [".cache", "Library/Caches", ".config", "tools/.out"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = scope_for(&home, &rows, Workspace::None(None));
+        let note = |p: &Path| {
+            note_with(
+                format!("touch: {}: Operation not permitted", p.display()),
+                &scope,
+                Some(&home),
+                &rows,
+            )
+        };
+        for (p, add) in [
+            (".cache/newtool/v1/blob", ".cache/newtool"),
+            ("Library/Caches/NewTool/x/y", "Library/Caches/NewTool"),
+        ] {
+            let n = note(&home.join(p));
+            let add = home.join(add);
+            assert!(
+                n.contains(&format!("create the folder {} in your", add.display())),
+                "{n}"
+            );
+            assert!(n.contains(GRANT_PLACE), "{n}");
+            assert_eq!(
+                n.contains("Command-Shift-."),
+                add.starts_with(home.join(".cache"))
+            );
+        }
+        // An existing hidden folder is named with the picker hint.
+        let n = note(&home.join("tools/.out/x"));
+        assert!(
+            n.contains(&format!(
+                "add {} (in the folder picker",
+                home.join("tools/.out").display()
+            )),
+            "{n}"
+        );
+        // A file right in a shared folder, and a settings folder, are not offered.
+        let n = note(&home.join(".cache/stray"));
+        assert!(
+            n.contains("never write in") && !n.contains("create the folder"),
+            "{n}"
+        );
+        let n = note(&home.join(".config/newtool/settings.json"));
+        assert!(
+            n.contains("never write in") && !n.contains("create the folder"),
+            "{n}"
+        );
     }
 
     /// Every program the notes call refused is refused by the profile.

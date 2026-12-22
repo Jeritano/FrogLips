@@ -1740,13 +1740,17 @@ pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
 (deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\"))\n";
 
-/// Other processes: a child may inspect and control only the processes of
-/// its own sandbox (itself and what it started), not read another program's
-/// details or memory or take any of its task ports. Listing process ids
-/// stays allowed, so tools such as `lsof` work on the command's own ones.
+/// Other processes: a child may inspect, signal and control only the
+/// processes of its own sandbox (itself and what it started), not read
+/// another program's details or memory, take any of its task ports, or stop,
+/// freeze or kill it (the app included, whose sweep would then never run).
+/// Listing process ids stays allowed, so tools such as `lsof` work on the
+/// command's own ones.
 pub(crate) const PROCESS_RULES: &str = "(deny process-info*)\n\
 (allow process-info* (target same-sandbox))\n\
 (allow process-info-listpids)\n\
+(deny signal)\n\
+(allow signal (target same-sandbox))\n\
 (deny mach-priv-task-port)\n\
 (allow mach-priv-task-port (target same-sandbox))\n\
 (deny mach-task-name)\n\
@@ -2902,6 +2906,57 @@ mod tests {
             assert!(is_reading_program(&format!("/usr/bin/{r}")), "{r}");
         }
         assert!(!is_reading_program("cp") && !is_reading_program("npm"));
+    }
+
+    /// Through `run_shell`, a command can't signal the app that started it
+    /// or another program, and is told why; it still stops its own child.
+    #[test]
+    fn run_shell_refuses_signals_outside_the_command() {
+        let Some(_home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "run_shell_refuses_signals_outside_the_command",
+        ) else {
+            return;
+        };
+        if !sandbox_active() {
+            return;
+        }
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let run = |c: String| {
+            let opts = ShellOpts {
+                cwd: Some(ws.to_string_lossy().into()),
+                env: None,
+                timeout_secs: Some(30),
+                allow_unsandboxed: None,
+                asked: None,
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_shell(c, Some(opts), None))
+                .unwrap()
+        };
+        let refused = run(format!("kill -0 $PPID; kill -TERM {}", other.id()));
+        let own = run("sleep 30 & c=$!; kill $c; wait $c; echo own-$?".into());
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        super::super::workspace::set_root_for_tests(None).unwrap();
+        assert_ne!(refused.exit_code, 0, "{refused:?}");
+        assert!(
+            refused.stderr.contains("signal only the processes"),
+            "{refused:?}"
+        );
+        assert!(alive, "{refused:?}");
+        assert!(own.stdout.contains("own-143"), "{own:?}");
     }
 
     #[test]
@@ -4736,6 +4791,76 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         assert!(!caged.contains("SAW-FILES"), "{caged}");
         assert!(caged.contains("SAW-OWN-FILES"), "{caged}");
         assert!(caged.contains("SAW-OWN\n"), "{caged}");
+    }
+
+    /// A caged command signals only its own processes: another program, the
+    /// process that started it (the app) and the processes of an earlier
+    /// command can be neither probed, frozen nor killed, while stopping its
+    /// own child and itself still works.
+    #[test]
+    fn caged_children_signal_only_their_own_processes() {
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let earlier = std::process::Command::new(SANDBOX_EXEC)
+            .args(["-p", &profile, "/bin/sleep", "30"])
+            .spawn();
+        let Ok(mut earlier) = earlier else {
+            let _ = other.kill();
+            let _ = other.wait();
+            return;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let probe = |o: u32, e: u32| {
+            format!(
+                "kill -0 {o} 2>/dev/null && echo PROBED-OTHER\n\
+                 kill -0 $PPID 2>/dev/null && echo PROBED-PARENT\n\
+                 kill -0 {e} 2>/dev/null && echo PROBED-EARLIER\n\
+                 /bin/sleep 30 & c=$!\n\
+                 kill -TERM $c && wait $c; echo own-$?\n\
+                 kill -0 $$ && echo SELF\n"
+            )
+        };
+        let script = probe(other.id(), earlier.id());
+        let open = run_caged(&compose_profile("", ""), &script, &home);
+        let attack = format!(
+            "kill -STOP {o}; kill -TERM {o}; kill -KILL {o}; kill -KILL {e}\n\
+             kill -0 {o} 2>&1",
+            o = other.id(),
+            e = earlier.id()
+        );
+        let caged = run_caged(&profile, &script, &home);
+        let attacked = run_caged(&profile, &attack, &home);
+        let other_alive = other.try_wait().unwrap().is_none();
+        let earlier_alive = earlier.try_wait().unwrap().is_none();
+        for c in [&mut other, &mut earlier] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let (Some(open), Some(caged), Some(attacked)) = (open, caged, attacked) else {
+            return;
+        };
+        for saw in [
+            "PROBED-OTHER",
+            "PROBED-PARENT",
+            "PROBED-EARLIER",
+            "own-143",
+            "SELF",
+        ] {
+            assert!(open.contains(saw), "{saw}: {open}");
+        }
+        for refused in ["PROBED-OTHER", "PROBED-PARENT", "PROBED-EARLIER"] {
+            assert!(!caged.contains(refused), "{refused}: {caged}");
+        }
+        assert!(
+            caged.contains("own-143") && caged.contains("SELF"),
+            "{caged}"
+        );
+        assert!(attacked.contains("not permitted"), "{attacked}");
+        assert!(other_alive && earlier_alive, "{attacked}");
     }
 
     #[test]
