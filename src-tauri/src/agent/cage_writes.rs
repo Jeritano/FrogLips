@@ -185,18 +185,25 @@ impl WriteScope {
             homes: homes.clone(),
             settings: rows.settings_areas.clone(),
         };
+        let mut temps: Vec<PathBuf> = own.map(Path::to_path_buf).into_iter().collect();
+        temps.extend(system_temps());
+        // A workspace inside a temporary folder is writable through it, so it
+        // is not reported as one commands cannot write in.
+        let in_temps = |root: &Path| {
+            let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            temps.iter().any(|t| path_under(&real, t))
+        };
         let workspace = match super::workspace::chosen_root() {
             Err(unavailable) => Workspace::None(Some(unavailable)),
             Ok(None) if homes.is_empty() => Workspace::None(None),
             Ok(None) => home_wide(),
             Ok(Some(root)) if homes.iter().any(|h| path_under(h, &root)) => home_wide(),
             Ok(Some(root)) => match cage_write_refusal(&root, home, rows, true) {
+                Some(_) if in_temps(&root) => Workspace::Folder(root),
                 Some(why) => Workspace::None(Some(why)),
                 None => Workspace::Folder(root),
             },
         };
-        let mut temps: Vec<PathBuf> = own.map(Path::to_path_buf).into_iter().collect();
-        temps.extend(system_temps());
         let caches = homes
             .iter()
             .flat_map(|h| crate::security_manifest::tool_cache_places(h, rows))
@@ -953,6 +960,41 @@ mod tests {
         assert!(remove_write_folder(&real).unwrap().is_empty());
         assert_eq!(crate::settings::load().agent_write_folders, None);
         assert!(granted().is_empty());
+    }
+
+    /// A workspace in a temporary folder is writable through it, so a refused
+    /// write is not blamed on the workspace there; a system folder still is.
+    #[test]
+    fn a_workspace_in_a_temporary_folder_is_not_called_unwritable() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_workspace_in_a_temporary_folder_is_not_called_unwritable",
+        ) else {
+            return;
+        };
+        // SAFETY: this test runs alone in its own process.
+        std::env::set_var("FROGLIPS_SETTINGS_DIR", home.join("cfg"));
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap();
+        let rows = crate::security_manifest::protected_rows();
+        let rc = home.join(".zshrc");
+        let refused = format!("sh: {}: Operation not permitted", rc.display());
+        super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
+        let scope = WriteScope::current(Some(&home), &rows, None);
+        assert_eq!(scope.workspace, Workspace::Folder(ws.clone()));
+        let n = note_with(refused.clone(), &scope, Some(&home), &rows);
+        assert!(n.contains("is protected"), "{n}");
+        assert!(!n.contains("workspace is not writable"), "{n}");
+        super::super::workspace::set_root_for_tests(Some("/Library".into())).unwrap();
+        let scope = WriteScope::current(Some(&home), &rows, None);
+        assert_eq!(
+            scope.workspace,
+            Workspace::None(Some("it is a system folder".into()))
+        );
+        let n = note_with(refused, &scope, Some(&home), &rows);
+        assert!(n.contains("workspace is not writable"), "{n}");
+        super::super::workspace::set_root_for_tests(None).unwrap();
     }
 
     #[test]
