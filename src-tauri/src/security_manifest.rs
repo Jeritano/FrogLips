@@ -2136,6 +2136,8 @@ impl ProtectedRows {
         env: &dyn Fn(&str) -> Option<OsString>,
         project: Option<&Path>,
     ) -> Self {
+        #[cfg(test)]
+        ROWS_BUILT.with(|n| n.set(n.get() + 1));
         let m = manifest();
         let later = RunsLaterRows::expand(home, env, project);
         let in_home = |rel: &str| home.map(|h| h.join(rel));
@@ -2298,6 +2300,12 @@ impl ProtectedRows {
         let dir = &without_data_volume_prefix(dir);
         self.startup_code.iter().any(|f| f.is_level(dir))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Row sets built on this thread, for tests of which callers reuse them.
+    pub(crate) static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How long [`protected_rows`] reuses its answer before looking at the disk

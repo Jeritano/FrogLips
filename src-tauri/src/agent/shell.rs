@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::task::AbortHandle;
 
 use super::fs::{chosen_root, err_string, validate_for_read, ToolError, MAX_SHELL_OUTPUT};
+use crate::security_manifest::ProtectedRows;
 
 /// Default per-command wall-clock budget when the caller doesn't specify one.
 /// Tuned for read-only inspection commands (`ls`, `git status`, `cargo
@@ -705,7 +706,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// Build the Seatbelt (sandbox-exec) profile for agent shell/code children
 /// (audit A01/A10). `(allow default)` keeps builds, compilers and the network
 /// working; on top of it come the local-IPC rules (see [`local_ipc_rules`]),
-/// the protected-path rules (see [`protected_rules_for`]) and the rules that
+/// the protected-path rules (see [`protected_rules`]) and the rules that
 /// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
 /// Returns None when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
@@ -724,31 +725,30 @@ fn shell_profile_with(own: Option<&Path>) -> Option<String> {
 }
 
 /// The profile for shell, code and AppleScript children: local-IPC rules for
-/// a child whose `TMPDIR` is `own`, the cage rules (with the escape rules when
-/// `block_escape`), then the rules for `proxy`, which must come last.
+/// a child whose `TMPDIR` is `own`, the cage rules for `home`'s rows as they
+/// are now (with the escape rules when `block_escape`), then the rules for
+/// `proxy`, which must come last.
 fn child_profile(
     home: &Path,
     block_escape: bool,
     proxy: Option<&str>,
     own: Option<&Path>,
 ) -> String {
-    child_profile_reading(home, block_escape, proxy, own, "")
+    let rows = ProtectedRows::for_home(Some(home));
+    child_profile_reading(&rows, block_escape, proxy, own, "")
 }
 
-/// [`child_profile`] with `reads` (see [`reader_rules`]) before the cage rules,
-/// which still win.
+/// [`child_profile`] for `rows` with `reads` (see [`reader_rules`]) before the
+/// cage rules, which still win.
 fn child_profile_reading(
-    home: &Path,
+    rows: &ProtectedRows,
     block_escape: bool,
     proxy: Option<&str>,
     own: Option<&Path>,
     reads: &str,
 ) -> String {
     let ipc = local_ipc_rules(own);
-    let mut p = compose_profile(
-        &format!("{ipc}{reads}"),
-        &cage_rules_for(home, block_escape),
-    );
+    let mut p = compose_profile(&format!("{ipc}{reads}"), &cage_rules(rows, block_escape));
     p.push_str(&proxy_network_rules(proxy));
     p.push_str(&model_server_rules(&model_server_ports()));
     p
@@ -1088,10 +1088,9 @@ fn settings_area_rules(home: &Path, workspace: Option<&Path>) -> String {
 }
 
 /// Seatbelt rules that refuse reading what is in any file the read tools
-/// refuse wherever the workspace is: the protected rows of `home`'s
-/// manifest and credential file names, compared without regard to case.
-fn protected_read_rules(home: &Path) -> String {
-    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
+/// refuse wherever the workspace is: the `read` rows and credential file
+/// names, compared without regard to case.
+fn protected_read_rules(rows: &ProtectedRows) -> String {
     let mut r = read_rule("deny", "subpath", &rows.read);
     let m = crate::security_manifest::manifest();
     let cb = &m.credential_basenames;
@@ -1119,13 +1118,14 @@ fn protected_read_rules(home: &Path) -> String {
     r
 }
 
-/// Seatbelt rules for a reading git command whose home is `home`: it may not
-/// read what is in any file the read tools refuse (see
-/// [`protected_read_rules`]), with `settings_area` also the home settings
-/// area (see [`settings_area_rules`], `workspace` kept), and `keep` stays
-/// readable (git's own config files, which git stops without).
+/// Seatbelt rules for a reading git command whose home is `home` and whose
+/// protected rows are `rows`: it may not read what is in any file the read
+/// tools refuse (see [`protected_read_rules`]), with `settings_area` also the
+/// home settings area (see [`settings_area_rules`], `workspace` kept), and
+/// `keep` stays readable (git's own config files, which git stops without).
 fn reader_rules(
     home: &Path,
+    rows: &ProtectedRows,
     settings_area: bool,
     workspace: Option<&Path>,
     keep: &[PathBuf],
@@ -1134,7 +1134,7 @@ fn reader_rules(
     if settings_area {
         r.push_str(&settings_area_rules(home, workspace));
     }
-    r.push_str(&protected_read_rules(home));
+    r.push_str(&protected_read_rules(rows));
     let kept: Vec<PathBuf> = keep.iter().flat_map(|k| both_spellings(k)).collect();
     r.push_str(&read_rule("allow", "literal", &kept));
     r
@@ -1150,8 +1150,9 @@ fn program_file(program: &str, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Seatbelt rules for a plain reading command whose home is `home`, whose
-/// program is the file `program` (when found), run with its own temporary
+/// Seatbelt rules for a plain reading command whose home is `home` (with
+/// protected rows `rows`), whose program is the file `program` (when found),
+/// run with its own temporary
 /// folder `own`: held to `within` (see [`workspace_read_rules`]), not in the
 /// settings area unless `chosen` (the workspace) is there, and nothing the
 /// read tools refuse (see [`protected_read_rules`]). The program file itself
@@ -1161,6 +1162,7 @@ fn program_file(program: &str, cwd: &Path) -> Option<PathBuf> {
 /// even when the read tools refuse it.
 fn plain_reader_rules(
     home: &Path,
+    rows: &ProtectedRows,
     within: Option<&Path>,
     chosen: Option<&Path>,
     program: Option<&Path>,
@@ -1177,20 +1179,28 @@ fn plain_reader_rules(
     r.push_str(&settings_area_rules(home, chosen));
     r.push_str(&read_rule("allow", "subpath", &named.folders));
     r.push_str(&read_rule("allow", "literal", &program));
-    r.push_str(&protected_read_rules(home));
+    r.push_str(&protected_read_rules(rows));
     r.push_str(&read_rule("allow", "literal", &named.exact));
     r
 }
 
 /// The reading rules for `reader` run now in `cwd`: the current home,
-/// workspace and git config files. `own` is the command's temporary folder.
-fn current_reader_rules(home: &Path, reader: &Reader, cwd: &Path, own: Option<&Path>) -> String {
+/// workspace and git config files, with `home`'s protected rows `rows`. `own`
+/// is the command's temporary folder.
+fn current_reader_rules(
+    home: &Path,
+    rows: &ProtectedRows,
+    reader: &Reader,
+    cwd: &Path,
+    own: Option<&Path>,
+) -> String {
     match reader {
         Reader::Plain { program, named } => {
             let within = super::workspace::boundary_root();
             let chosen = super::workspace::chosen_root().ok().flatten();
             plain_reader_rules(
                 home,
+                rows,
                 within.as_deref(),
                 chosen.as_deref(),
                 program_file(program, cwd).as_deref(),
@@ -1198,7 +1208,7 @@ fn current_reader_rules(home: &Path, reader: &Reader, cwd: &Path, own: Option<&P
                 named,
             )
         }
-        Reader::Git => reader_rules(home, false, None, &super::git::user_config_files()),
+        Reader::Git => reader_rules(home, rows, false, None, &super::git::user_config_files()),
     }
 }
 
@@ -1608,18 +1618,18 @@ pub(crate) const ESCAPE_RULES: &str = "(deny appleevent-send)\n\
 /// The ssh-agent socket launchd creates for the session.
 const SSH_AGENT_SOCKET_RULE: &str = "(deny network-outbound (regex #\"^/private/(var/run|tmp)/com\\.apple\\.launchd\\.[^/]+/Listeners$\"))\n";
 
-/// Protected-path rules for a child whose home is `home`, from the security
-/// manifest (rows reached through a symlink are also named where they really
-/// are, since Seatbelt matches the resolved path):
+/// Protected-path rules for a child from the security manifest's `rows`
+/// (rows reached through a symlink are also named where they really are,
+/// since Seatbelt matches the resolved path):
 /// - `sandboxDeny` rows: no read, no write, no connecting to a socket inside;
 /// - every `write` row: no write (startup files, LaunchAgents, tool configs);
 /// - every folder above any of those rows: may not be renamed, removed or
 ///   created, so a protected entry can't be moved aside, and a missing folder
 ///   can't be made a link or a prepared folder that holds one;
 /// - the user's ssh-agent: unreachable, so keys can't be used without the files.
-pub(super) fn protected_rules_for(home: &Path) -> String {
+fn protected_rules(rows: &ProtectedRows) -> String {
     let sock = std::env::var_os("SSH_AUTH_SOCK").and_then(|s| std::fs::canonicalize(s).ok());
-    protected_rules_with_agent(home, sock.as_deref())
+    rules_for_rows(rows, sock.as_deref())
 }
 
 /// Every folder above `rows`, up to but not including `/`.
@@ -1662,9 +1672,11 @@ fn sbpl_regex_path(parts: &[String]) -> String {
     out
 }
 
+/// [`protected_rules`] for a throwaway `home` with the ssh-agent socket
+/// `ssh_agent`.
+#[cfg(test)]
 fn protected_rules_with_agent(home: &Path, ssh_agent: Option<&Path>) -> String {
-    let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
-    rules_for_rows(&rows, ssh_agent)
+    rules_for_rows(&ProtectedRows::for_home(Some(home)), ssh_agent)
 }
 
 fn rules_for_rows(
@@ -1844,9 +1856,9 @@ fn prepare_home_for_cage(home: &Path, has_program: &dyn Fn(&str) -> bool) {
     }
 }
 
-/// Protected-path rules, plus the escape rules when `block_escape`.
-fn cage_rules_for(home: &Path, block_escape: bool) -> String {
-    let mut r = protected_rules_for(home);
+/// Protected-path rules for `rows`, plus the escape rules when `block_escape`.
+fn cage_rules(rows: &ProtectedRows, block_escape: bool) -> String {
+    let mut r = protected_rules(rows);
     if block_escape {
         r.push_str(ESCAPE_RULES);
     }
@@ -1975,9 +1987,11 @@ pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
 fn reading_command(argv: &[&str], reader: &Reader, cwd: &Path) -> tokio::process::Command {
     wrap(argv, true, |own| {
         let home = dirs::home_dir()?;
-        let reads = current_reader_rules(&home, reader, cwd, own);
+        // One set of rows for the reading rules and the cage rules.
+        let rows = ProtectedRows::for_home(Some(&home));
+        let reads = current_reader_rules(&home, &rows, reader, cwd, own);
         Some(child_profile_reading(
-            &home,
+            &rows,
             true,
             crate::net::proxy_url().as_deref(),
             own,
@@ -1998,15 +2012,20 @@ pub(super) fn app_scripting_command(argv: &[&str]) -> tokio::process::Command {
 /// The cage with extra Seatbelt rules for helpers that need less than a shell
 /// does (no network, no writes, no other programs), such as git and the
 /// formatters. The cage rules still apply on top of whatever `extra_rules`
-/// allows, and nothing in home is created for them.
+/// allows, and nothing in home is created for them. Their rows are the ones
+/// the file tools check ([`crate::security_manifest::protected_rows`]), at
+/// most a few seconds old, since these helpers start many children per call.
 pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::process::Command {
     wrap(argv, false, |_| {
-        dirs::home_dir().map(|h| compose_profile(extra_rules, &cage_rules_for(&h, true)))
+        dirs::home_dir()?;
+        let rows = crate::security_manifest::protected_rows();
+        Some(compose_profile(extra_rules, &cage_rules(&rows, true)))
     })
 }
 
-/// The profile is built for each child, so links and folders the user added
-/// since the last one are covered. `prepare_home` creates the build-tool
+/// The profile is built for each child; shell, code and AppleScript children
+/// read the rows anew, so links and folders the user added since the last one
+/// are covered. `prepare_home` creates the build-tool
 /// folders a shell or code child may need first (see [`CREATED_BEFORE_CAGE`])
 /// and its own temporary folder, which `profile` is given (None without one).
 fn wrap(
@@ -2847,16 +2866,102 @@ mod tests {
         program: Option<&Path>,
         named: &Named,
     ) -> String {
-        let reads = plain_reader_rules(home, Some(within), chosen, program, None, named);
+        let rows = ProtectedRows::for_home(Some(home));
+        let reads = plain_reader_rules(home, &rows, Some(within), chosen, program, None, named);
         compose_profile(&reads, &cage_for_tests(home))
     }
 
     /// The profile a reading git command gets in a throwaway `home`.
     fn git_profile(home: &Path, keep: &[PathBuf]) -> String {
         compose_profile(
-            &reader_rules(home, false, None, keep),
+            &reader_rules(
+                home,
+                &ProtectedRows::for_home(Some(home)),
+                false,
+                None,
+                keep,
+            ),
             &cage_for_tests(home),
         )
+    }
+
+    /// Row sets built on this thread while `f` runs.
+    fn rows_built_by(f: impl FnOnce()) -> usize {
+        let before = crate::security_manifest::ROWS_BUILT.with(|n| n.get());
+        f();
+        crate::security_manifest::ROWS_BUILT.with(|n| n.get()) - before
+    }
+
+    #[test]
+    fn helper_children_reuse_the_rows_the_file_tools_check() {
+        assert!(sandbox_active(), "{:?}", sandbox_status());
+        let _ = crate::security_manifest::protected_rows();
+        let built = rows_built_by(|| {
+            for _ in 0..5 {
+                let _ = confined_command(&["/usr/bin/true"], "");
+            }
+        });
+        // At most one rebuild, when the shared rows expired in between.
+        assert!(built <= 1, "{built} row sets built for 5 helper children");
+        // A reading command builds one set for its reading and cage rules.
+        let ws = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let reader = Reader::Plain {
+            program: "cat".into(),
+            named: Named::default(),
+        };
+        let built = rows_built_by(|| {
+            let _ = reading_command(&["/bin/cat", "x"], &reader, &ws);
+        });
+        assert_eq!(built, 1);
+    }
+
+    #[test]
+    fn helper_children_still_cannot_read_protected_files() {
+        assert!(sandbox_active(), "{:?}", sandbox_status());
+        let home = dirs::home_dir().unwrap();
+        let tag = format!("helper-{}", std::process::id());
+        let key = home.join(".ssh").join(&tag);
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "private words\n").unwrap();
+        let open_dir = tempfile::tempdir().unwrap();
+        let open = open_dir.path().join("notes.txt");
+        std::fs::write(&open, "open words\n").unwrap();
+        let cat = |p: &Path| {
+            let out = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    confined_command(&["/bin/cat", &p.to_string_lossy()], "")
+                        .output()
+                        .await
+                })
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let refused = cat(&key);
+        std::fs::remove_file(&key).unwrap();
+        assert!(!refused.contains("private words"), "{refused}");
+        assert_eq!(cat(&open), "open words\n");
+    }
+
+    #[test]
+    fn shell_children_read_the_rows_anew() {
+        let (_d, home) = dummy_home();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(home.join("tools")).unwrap();
+        let mut profiles = Vec::new();
+        for name in ["t1.sh", "t2.sh"] {
+            std::fs::write(home.join("tools").join(name), "#!/bin/sh\n").unwrap();
+            std::os::unix::fs::symlink(home.join("tools").join(name), home.join("bin").join(name))
+                .unwrap();
+            profiles.push(child_profile(&home, true, None, None));
+        }
+        let target = |n: &str| home.join("tools").join(n).to_string_lossy().into_owned();
+        assert!(profiles[0].contains(&target("t1.sh")));
+        assert!(!profiles[0].contains(&target("t2.sh")));
+        // A link added since the last child is covered at once.
+        assert!(profiles[1].contains(&target("t2.sh")));
     }
 
     /// A home with the settings files the read tools refuse but the cage
@@ -3060,7 +3165,16 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
             Named::default()
         };
         let program = program_file(&words[0].text, ws);
-        let reads = plain_reader_rules(home, Some(ws), Some(ws), program.as_deref(), None, &named);
+        let rows = ProtectedRows::for_home(Some(home));
+        let reads = plain_reader_rules(
+            home,
+            &rows,
+            Some(ws),
+            Some(ws),
+            program.as_deref(),
+            None,
+            &named,
+        );
         let profile = compose_profile(&reads, &cage_for_tests(home));
         run_caged(&profile, &format!("cd \"$1\"\n{line} 2>&1"), ws)
     }
@@ -3253,6 +3367,7 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
         let profile = compose_profile(
             &plain_reader_rules(
                 &home,
+                &ProtectedRows::for_home(Some(&home)),
                 Some(&ws),
                 None,
                 Some(&rg),
