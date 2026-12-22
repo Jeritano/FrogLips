@@ -1208,11 +1208,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_key_goes_only_to_a_listener_the_sandbox_cannot_have_changed() {
-        use crate::listener::test_support::{free_port, nc};
+        use crate::listener::test_support::{free_port, listener};
         net::set_proxy(None);
         // A system program: anything may go to it.
         let port = free_port();
-        let _system = nc(port, Some("127.0.0.1"), None);
+        let _system = listener(port, Some("127.0.0.1"), None);
         check_via(&format!("http://127.0.0.1:{port}"), &[], true)
             .await
             .unwrap();
@@ -1224,8 +1224,8 @@ mod tests {
         .await
         .unwrap();
         // This test binary is built where the sandbox can write.
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let here = crate::listener::test_support::listening_here();
+        let base = format!("http://127.0.0.1:{}", here.port);
         let err = check_via(&base, &[], true).await.unwrap_err().to_string();
         assert!(
             err.contains("API key") && err.contains("can change"),
@@ -1244,10 +1244,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn nothing_goes_to_a_listener_started_inside_the_sandbox() {
-        use crate::listener::test_support::{free_port, nc};
+        use crate::listener::test_support::{free_port, listener};
         net::set_proxy(None);
         let port = free_port();
-        let _caged = nc(
+        let _caged = listener(
             port,
             Some("127.0.0.1"),
             Some("(version 1)\n(allow default)\n"),
@@ -1270,7 +1270,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn an_address_of_this_mac_is_checked_like_loopback() {
-        use crate::listener::test_support::{free_port, nc};
+        use crate::listener::test_support::{free_port, listener};
         net::set_proxy(None);
         let Some(lan) = this_macs_network_address() else {
             return; // no network address on this Mac
@@ -1280,7 +1280,7 @@ mod tests {
         // Bound to every address, or to that one only.
         for bound in [None, Some(lan_s.as_str())] {
             let port = free_port();
-            let _l = nc(port, bound, Some(caged));
+            let _l = listener(port, bound, Some(caged));
             let base = format!("http://{lan}:{port}");
             let err = check_via(&base, &[], false).await.unwrap_err().to_string();
             assert!(
@@ -1293,7 +1293,7 @@ mod tests {
         }
         // A system program there is fine.
         let port = free_port();
-        let _system = nc(port, None, None);
+        let _system = listener(port, None, None);
         check_via(&format!("http://{lan}:{port}"), &[], true)
             .await
             .unwrap();
