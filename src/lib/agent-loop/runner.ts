@@ -27,6 +27,7 @@ import type {
 import { TOOLS } from "./tools";
 import { lookUpComputerUseTarget } from "./computer-targets";
 import { lookUpUndoTarget } from "./undo-target";
+import { RunTasks, tasksEndWithRun } from "./run-tasks";
 import {
   COMPUTER_USE_TOOLS,
   DANGEROUS_TOOLS,
@@ -1164,6 +1165,8 @@ async function runLeasedAgentLoop(
     egressState,
   });
 
+  // Background tasks this run starts with nobody to approve them stop with it.
+  const runTasks = new RunTasks(tasksEndWithRun(opts));
   // Wrap the rest of the run in a try/finally so the session-metrics row is
   // written exactly once regardless of how we exit (completion, abort,
   // exception, or iteration-cap).
@@ -2093,6 +2096,7 @@ async function runLeasedAgentLoop(
                 }),
                 signal,
               );
+              runTasks.note(fnName, personApproved, result);
               // A skill with declared allowed tools narrows the run's gate,
               // intersected with the existing grant, whether it was loaded
               // directly or by a replayed workflow skill. Skill meta-tools
@@ -2488,5 +2492,6 @@ async function runLeasedAgentLoop(
     if (!opts.egressState) {
       rememberConversationContent(opts.conversationId, msgs, egressState);
     }
+    await runTasks.stopAll();
   }
 }
