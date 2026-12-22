@@ -20,8 +20,11 @@ labels: bug
 - Model: <!-- e.g. qwen3:4b -->
 
 ## Diagnostics
-<!-- Either: copy/paste the relevant lines from ~/.local-llm-app/diag.log
-     OR run Diagnostics → Export Bundle and attach the redacted file. -->
+<!-- Either: paste the relevant lines from ~/.local-llm-app/diag.log, OR click
+     Export diagnostics bundle in the Diagnostics panel and attach the .zip.
+     Keys and tokens are masked by pattern only, and other text such as file
+     paths stays, so look through what you paste or attach before posting it
+     to this public issue. -->
 
 ## Screenshots
 <!-- If UI-related. -->
