@@ -361,6 +361,20 @@ fn hf_download_url(repo: &str, filename: &str) -> String {
     format!("https://huggingface.co/{repo}/resolve/main/{filename}")
 }
 
+/// Hugging Face and the hosts it serves files from: a download is redirected
+/// only there, over https.
+fn is_hf_download_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["huggingface.co", "hf.co"]
+        .iter()
+        .any(|d| host == *d || host.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
+}
+
+/// The client for model downloads. Callers add their own timeouts.
+fn download_client_builder() -> reqwest::ClientBuilder {
+    crate::net::client_builder().redirect(crate::net::redirects_within(is_hf_download_host))
+}
+
 /// Progress event payload emitted as `gguf-download-progress` while a
 /// download is running. Throttled to ~10 Hz by the caller.
 #[derive(Debug, Serialize, Clone)]
@@ -402,7 +416,7 @@ pub async fn download<R: tauri::Runtime>(
     // Resume: if a partial `.part` exists, send Range: bytes=N-.
     let existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let url = hf_download_url(&repo, &filename);
-    let client = crate::net::client_builder()
+    let client = download_client_builder()
         // 30-min absolute cap. Within that window, reqwest will stream
         // bytes as they arrive — there's no per-chunk timeout.
         .timeout(std::time::Duration::from_secs(1800))
@@ -715,6 +729,48 @@ mod tests {
             u,
             "https://huggingface.co/mlx-community/Foo/resolve/main/model.Q4_K_M.gguf"
         );
+    }
+
+    #[test]
+    fn downloads_are_redirected_only_within_hugging_face() {
+        for host in [
+            "huggingface.co",
+            "cdn-lfs.huggingface.co",
+            "cdn-lfs-us-1.hf.co",
+            "cas-bridge.xethub.hf.co",
+            "HF.CO",
+        ] {
+            assert!(is_hf_download_host(host), "{host}");
+        }
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "evilhuggingface.co",
+            "huggingface.co.example.com",
+            "hf.com",
+            "169.254.169.254",
+        ] {
+            assert!(!is_hf_download_host(host), "{host}");
+        }
+    }
+
+    /// A redirect off Hugging Face, here to another server on this Mac, is
+    /// not followed.
+    #[tokio::test]
+    async fn a_download_redirect_elsewhere_is_refused() {
+        use crate::net::test_support::{response, FakeServer};
+        let target = FakeServer::start(|_| response("200 OK", b"weights")).await;
+        let to = format!("http://127.0.0.1:{}/file", target.port);
+        let origin =
+            FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
+                .await;
+        let client = download_client_builder().build().unwrap();
+        let got = client
+            .get(format!("http://127.0.0.1:{}/repo/resolve/main/x", origin.port))
+            .send()
+            .await;
+        assert!(got.is_err(), "{got:?}");
+        assert!(target.requests().is_empty());
     }
 
     #[test]

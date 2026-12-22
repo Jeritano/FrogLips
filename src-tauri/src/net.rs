@@ -319,14 +319,19 @@ fn client_builder_via(proxy: Option<&str>) -> reqwest::ClientBuilder {
 }
 
 /// Client for servers on this Mac only. Never uses a proxy, including one from
-/// the environment, because these requests must not leave the machine.
+/// the environment, because these requests must not leave the machine, and
+/// follows a redirect only to the server it asked ([`redirects_same_origin`]).
 pub fn loopback_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy()
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(redirects_same_origin())
 }
 
 /// Blocking variant of [`loopback_client_builder`].
 pub fn loopback_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().no_proxy()
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(redirects_same_origin())
 }
 
 /// A long-lived client that is rebuilt when the proxy setting changes.
@@ -544,6 +549,22 @@ pub fn redirects_within(allowed: fn(&str) -> bool) -> reqwest::redirect::Policy 
             attempt.follow()
         } else {
             attempt.error("redirect to another site")
+        }
+    })
+}
+
+/// Follow up to three redirects that stay on the first request's scheme, host
+/// and port; a redirect anywhere else is an error, so no request or body is
+/// passed on to another server.
+pub fn redirects_same_origin() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let home = attempt.previous().first().cloned();
+        if attempt.previous().len() > 3 {
+            attempt.error("too many redirects")
+        } else if home.is_some_and(|h| same_origin(&h, attempt.url())) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to another server")
         }
     })
 }
@@ -883,6 +904,44 @@ mod tests {
             let url = format!("http://127.0.0.1:{}/", server.port);
             assert!(builder.build().unwrap().get(url).send().await.is_ok());
         }
+    }
+
+    /// A local server's redirect is followed on the same server only; one to
+    /// another server, also on this Mac, gets neither the request nor its body.
+    #[tokio::test]
+    async fn local_clients_follow_redirects_on_the_same_server_only() {
+        use test_support::{response, FakeServer};
+        let other = FakeServer::start(|_| response("200 OK", b"elsewhere")).await;
+        let to_other = format!("http://127.0.0.1:{}/took", other.port);
+        let server = FakeServer::start(move |req| {
+            if req.starts_with("POST /away ") {
+                response(&format!("307 Temporary Redirect\r\nLocation: {to_other}"), b"")
+            } else if req.starts_with("POST /moved ") {
+                response("307 Temporary Redirect\r\nLocation: /here", b"")
+            } else {
+                response("200 OK", b"here")
+            }
+        })
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let client = loopback_client_builder().build().unwrap();
+        let moved = client.post(format!("{base}/moved")).body("chat").send().await;
+        assert_eq!(moved.unwrap().text().await.unwrap(), "here");
+        assert!(client
+            .post(format!("{base}/away"))
+            .body("chat")
+            .send()
+            .await
+            .is_err());
+        let blocking = format!("{base}/away");
+        let refused = tokio::task::spawn_blocking(move || {
+            let client = loopback_blocking_client_builder().build().unwrap();
+            client.post(blocking).body("chat").send().is_err()
+        })
+        .await
+        .unwrap();
+        assert!(refused);
+        assert!(other.requests().is_empty(), "{:?}", other.requests());
     }
 
     #[tokio::test]

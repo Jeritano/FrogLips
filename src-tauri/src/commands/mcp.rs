@@ -223,9 +223,15 @@ pub struct McpRegistryEntry {
     pub source: String,
 }
 
+/// The official registry's host; its client is redirected only there.
+const OFFICIAL_REGISTRY_HOST: &str = "registry.modelcontextprotocol.io";
+/// PulseMCP's API host; its client is redirected only there.
+const PULSE_HOST: &str = "api.pulsemcp.com";
+
 fn registry_client() -> Result<reqwest::Client, String> {
     crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(crate::net::redirects_within(|h| h == OFFICIAL_REGISTRY_HOST))
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -319,7 +325,7 @@ async fn fetch_official(client: &reqwest::Client) -> Result<Vec<McpRegistryEntry
     // the response light; the frontend falls back to PulseMCP if this still
     // fails.
     let resp = client
-        .get("https://registry.modelcontextprotocol.io/v0/servers?limit=30")
+        .get(format!("https://{OFFICIAL_REGISTRY_HOST}/v0/servers?limit=30"))
         .send()
         .await
         .map_err(|e| format!("registry request failed: {e}"))?;
@@ -383,6 +389,17 @@ async fn fetch_official(client: &reqwest::Client) -> Result<Vec<McpRegistryEntry
     Ok(out)
 }
 
+fn pulse_client(user_agent: &str) -> Result<reqwest::Client, String> {
+    crate::net::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(user_agent)
+        .no_brotli()
+        .no_deflate()
+        .redirect(crate::net::redirects_within(|h| h == PULSE_HOST))
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
 async fn fetch_pulse() -> Result<Vec<McpRegistryEntry>, String> {
     // PulseMCP's edge throttles with HTTP 410 ("Gone") and is picky about the
     // request shape: a plain/automation-looking request (no Accept-Encoding,
@@ -392,21 +409,15 @@ async fn fetch_pulse() -> Result<Vec<McpRegistryEntry>, String> {
     // brotli/deflate so we advertise only `gzip`.
     const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(BROWSER_UA)
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let client = pulse_client(BROWSER_UA)?;
 
     // The 410 throttle is intermittent — retry a couple of times with backoff.
-    let url = "https://api.pulsemcp.com/v0beta/servers?count_per_page=100";
+    let url = format!("https://{PULSE_HOST}/v0beta/servers?count_per_page=100");
     let mut last = String::from("PulseMCP request failed");
     let mut resp_ok = None;
     for attempt in 0..3 {
         match client
-            .get(url)
+            .get(&url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
             .send()
@@ -473,4 +484,26 @@ async fn fetch_pulse() -> Result<Vec<McpRegistryEntry>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The registry clients follow a redirect only to their own registry,
+    /// never to another server, here one on this Mac.
+    #[tokio::test]
+    async fn registry_clients_are_redirected_only_to_their_registry() {
+        use crate::net::test_support::{response, FakeServer};
+        let target = FakeServer::start(|_| response("200 OK", b"[]")).await;
+        let to = format!("http://127.0.0.1:{}/servers", target.port);
+        let origin =
+            FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
+                .await;
+        let start = format!("http://127.0.0.1:{}/v0/servers", origin.port);
+        for client in [registry_client().unwrap(), pulse_client("test").unwrap()] {
+            assert!(client.get(&start).send().await.is_err());
+        }
+        assert!(target.requests().is_empty());
+    }
 }
