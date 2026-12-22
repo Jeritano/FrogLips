@@ -1437,6 +1437,7 @@ export const api = {
     command: string,
     args?: string[],
     env?: Record<string, string>,
+    envFiles?: string[],
   ) => {
     // Sec review S-C1: mcp_start_server spawns an arbitrary subprocess with
     // arbitrary args + env — full user-level RCE if abused. Bind the
@@ -1456,6 +1457,7 @@ export const api = {
       command,
       args: args ?? null,
       env: env ?? null,
+      envFiles: envFiles && envFiles.length > 0 ? envFiles : null,
       approval,
     });
   },

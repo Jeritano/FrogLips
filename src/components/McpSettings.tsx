@@ -12,6 +12,9 @@ import {
   normalizeServerName,
   isRemoteConfig,
   errorText,
+  parseFileVariables,
+  variablesInEnvironment,
+  environmentNote,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -55,6 +58,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
   const [draftCommand, setDraftCommand] = useState("");
   const [draftArgs, setDraftArgs] = useState("");
   const [draftEnv, setDraftEnv] = useState("");
+  const [draftFiles, setDraftFiles] = useState("");
   const [stderrPanel, setStderrPanel] = useState<{
     name: string;
     text: string;
@@ -209,7 +213,15 @@ export function McpSettings({ onConfigsChanged }: Props) {
         return;
       }
     }
-    const cfg: McpServerConfig = { name, command, args, env, enabled: true };
+    const envFiles = parseFileVariables(draftFiles);
+    const cfg: McpServerConfig = {
+      name,
+      command,
+      args,
+      env,
+      ...(envFiles.length > 0 ? { env_files: envFiles } : {}),
+      enabled: true,
+    };
     // Start first and save only a server that actually connected, so a broken
     // command is never relaunched at every app start. The draft stays open on
     // failure so nothing typed is lost.
@@ -226,6 +238,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
     setDraftCommand("");
     setDraftArgs("");
     setDraftEnv("");
+    setDraftFiles("");
     setAdding(false);
   }
 
@@ -348,6 +361,15 @@ export function McpSettings({ onConfigsChanged }: Props) {
                   : `${cfg.command}${cfg.args && cfg.args.length ? " " + cfg.args.join(" ") : ""}`}
               </code>
             </div>
+            {variablesInEnvironment(cfg).length > 0 && (
+              <div
+                className="agent-settings-hint"
+                style={{ fontSize: 11 }}
+                role="note"
+              >
+                ⚠ {environmentNote(variablesInEnvironment(cfg))}
+              </div>
+            )}
             {live?.last_error && (
               <ErrorBar
                 message={`Server error: ${live.last_error}`}
@@ -428,11 +450,21 @@ export function McpSettings({ onConfigsChanged }: Props) {
             onChange={(e) => setDraftEnv(e.target.value)}
             style={inputStyle}
           />
+          <input
+            placeholder="give as files (variable names, e.g. API_KEY: the server gets API_KEY_FILE)"
+            aria-label="MCP server variables given as files"
+            value={draftFiles}
+            onChange={(e) => setDraftFiles(e.target.value)}
+            style={inputStyle}
+          />
           <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
             ⚠ This command runs with full user privileges. Only add servers you
             trust. While it runs, other programs you run, commands the agent
             runs included, can read its environment variables: give it only
-            the tokens it needs.
+            the tokens it needs. For a server that reads a NAME_FILE variable,
+            list NAME under "give as files": its value is then written to a
+            private file agent commands cannot read, and only the path is in
+            the environment.
           </div>
           <div style={{ display: "flex", gap: 4 }}>
             <button

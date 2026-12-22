@@ -188,6 +188,7 @@ pub fn run() {
     agent::cage_writes::set_granted(persisted.agent_write_folders.as_deref().unwrap_or_default());
     // Sandboxed processes an earlier run of the app left when it crashed.
     std::thread::spawn(agent::cage::stop_orphans_at_start);
+    std::thread::spawn(mcp::secret_files::sweep_left_over);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {

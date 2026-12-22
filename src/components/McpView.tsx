@@ -12,6 +12,9 @@ import {
   normalizeServerName,
   isRemoteConfig,
   errorText,
+  parseFileVariables,
+  variablesInEnvironment,
+  environmentNote,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -133,6 +136,7 @@ export function McpView() {
     command: string;
     args: string;
     env: string;
+    envFiles: string;
     url: string;
     token: string;
   } | null>(null);
@@ -365,8 +369,22 @@ export function McpView() {
             return;
           }
         }
-        await api.mcpStartServer(name, form.command.trim(), args, env);
-        cfg = { name, command: form.command.trim(), args, env, enabled: true };
+        const envFiles = parseFileVariables(form.envFiles);
+        await api.mcpStartServer(
+          name,
+          form.command.trim(),
+          args,
+          env,
+          envFiles,
+        );
+        cfg = {
+          name,
+          command: form.command.trim(),
+          args,
+          env,
+          ...(envFiles.length > 0 ? { env_files: envFiles } : {}),
+          enabled: true,
+        };
       }
       try {
         setConfigs(await saveStartedConfig(configs, cfg, updateSettings));
@@ -434,6 +452,7 @@ export function McpView() {
         command: "",
         args: "",
         env: "",
+        envFiles: "",
         url: e.remote_url,
         token: "",
       });
@@ -449,6 +468,7 @@ export function McpView() {
         command: "",
         args: "",
         env: "",
+        envFiles: "",
         url: "",
         token: "",
       });
@@ -465,6 +485,7 @@ export function McpView() {
       command: launch.command,
       args: launch.args.join(" "),
       env: "",
+      envFiles: "",
       url: "",
       token: "",
     });
@@ -516,6 +537,7 @@ export function McpView() {
               command: "",
               args: "",
               env: "",
+              envFiles: "",
               url: "",
               token: "",
             })
@@ -634,12 +656,22 @@ export function McpView() {
                 value={form.env}
                 onChange={(e) => setForm({ ...form, env: e.target.value })}
               />
+              <Input
+                placeholder="give as files (variable names, e.g. API_KEY: the server gets API_KEY_FILE)"
+                aria-label="MCP server variables given as files"
+                value={form.envFiles}
+                onChange={(e) => setForm({ ...form, envFiles: e.target.value })}
+              />
             </>
           )}
           {form.kind === "stdio" && (
             <div className="mcp-warn">
               ⚠ Local servers run as programs with your full user privileges.
-              Only add commands you trust.
+              Only add commands you trust. While one runs, other programs you
+              run, approved agent commands included, can read its environment
+              variables. For a server that reads a NAME_FILE variable, list
+              NAME under "give as files": its value is then written to a
+              private file agent commands cannot read.
             </div>
           )}
           <div className="mcp-form-actions">
@@ -755,6 +787,11 @@ export function McpView() {
                 >
                   {cfg.url ?? `${cfg.command} ${(cfg.args ?? []).join(" ")}`}
                 </div>
+                {variablesInEnvironment(cfg).length > 0 && (
+                  <div className="mcp-note" role="note">
+                    ⚠ {environmentNote(variablesInEnvironment(cfg))}
+                  </div>
+                )}
                 {info?.last_error && (
                   <div className="mcp-item-err">{info.last_error}</div>
                 )}

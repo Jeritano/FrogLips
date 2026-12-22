@@ -13,6 +13,7 @@ pub async fn mcp_start_server(
     command: String,
     args: Option<Vec<String>>,
     env: Option<std::collections::HashMap<String, String>>,
+    env_files: Option<Vec<String>>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
     // Approval gate (sec review S-C1): spawning an MCP server is arbitrary
@@ -40,7 +41,8 @@ pub async fn mcp_start_server(
     // autostart start it later. What runs is exactly what was confirmed.
     crate::net::check_not_held().map_err(|e| format!("'{name}' was not started: {e}"))?;
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
-    let launch = mcp::LocalLaunch::resolve(&name, command, args_vec, Some(env_map))
+    let files = env_files.unwrap_or_default();
+    let launch = mcp::LocalLaunch::resolve(&name, command, args_vec, Some(env_map), files)
         .map_err(|e| format!("'{name}' was not started: {e}"))?;
     mcp::confirm_local_start(&app, &name, &launch).await?;
     mcp::start_launch(name, launch)

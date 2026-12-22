@@ -12,6 +12,7 @@
 pub(crate) mod confirm;
 pub mod credentials;
 pub mod oauth;
+pub(crate) mod secret_files;
 pub mod trust;
 
 use std::collections::HashMap;
@@ -151,6 +152,8 @@ struct StdioTransport {
     waiters: Waiters,
     /// Proxy setting the child was started with (its proxy variables).
     proxy_at_start: Option<String>,
+    /// The files of the variables it was given as files, removed when it stops.
+    secrets: parking_lot::Mutex<Option<secret_files::SecretFiles>>,
 }
 
 struct RemoteTransport {
@@ -635,6 +638,7 @@ impl ServerHandle {
             let _ = timeout(Duration::from_secs(2), child.wait()).await;
             let _ = child.start_kill();
         }
+        drop(t.secrets.lock().take());
         *self.status.write() = "stopped".into();
     }
 }
@@ -689,6 +693,9 @@ pub struct LocalLaunch {
     command: String,
     args: Vec<String>,
     env: Option<HashMap<String, String>>,
+    /// The variables of `env` the server gets as files (see
+    /// [`secret_files`]), sorted.
+    files: Vec<String>,
     /// A variable with a saved value was given in plain text: the start is
     /// asked about even if this launch was confirmed before.
     restates_saved: bool,
@@ -697,12 +704,14 @@ pub struct LocalLaunch {
 impl LocalLaunch {
     /// The launch `name` asks for, each Keychain marker in `env` replaced by
     /// the value saved for this same launch (see
-    /// [`crate::settings::mcp_env_resolve`]).
+    /// [`crate::settings::mcp_env_resolve`]). The variables named in `files`
+    /// are given to the server as files.
     pub fn resolve(
         name: &str,
         command: String,
         args: Vec<String>,
         env: Option<HashMap<String, String>>,
+        files: Vec<String>,
     ) -> std::result::Result<Self, String> {
         let restates_saved = env
             .as_ref()
@@ -711,16 +720,19 @@ impl LocalLaunch {
             Some(e) => Some(crate::settings::mcp_env_resolve(name, &command, &args, e)?),
             None => None,
         };
+        let files = given_as_files(env.as_ref(), files)?;
         Ok(Self {
             command,
             args,
             env,
+            files,
             restates_saved,
         })
     }
 
-    /// What a native confirmation covers: the program, its arguments in order
-    /// and every variable with its value. Kept only in the trust record.
+    /// What a native confirmation covers: the program, its arguments in order,
+    /// every variable with its value and which of them are given as files.
+    /// Kept only in the trust record.
     pub fn identity(&self) -> String {
         use sha2::{Digest, Sha256};
         let vars: std::collections::BTreeMap<&str, &str> = self
@@ -729,7 +741,13 @@ impl LocalLaunch {
             .flatten()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let canon = serde_json::to_string(&(&self.command, &self.args, &vars)).unwrap_or_default();
+        // A launch with no file variables keeps the identity it always had.
+        let canon = if self.files.is_empty() {
+            serde_json::to_string(&(&self.command, &self.args, &vars))
+        } else {
+            serde_json::to_string(&(&self.command, &self.args, &vars, &self.files))
+        }
+        .unwrap_or_default();
         Sha256::digest(canon.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -752,18 +770,113 @@ impl LocalLaunch {
         };
         let mut vars: Vec<(&String, &String)> = self.env.iter().flatten().collect();
         vars.sort();
-        let vars = if vars.is_empty() {
+        let as_file = |k: &str| self.files.iter().any(|f| f == k);
+        let shown = if vars.is_empty() {
             " none".to_string()
         } else {
             vars.iter()
-                .map(|(k, v)| format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v)))
+                .map(|(k, v)| {
+                    if as_file(k) {
+                        format!(
+                            "\n  {} = the path of a file holding {}",
+                            confirm::shown_name(&secret_files::file_variable(k)),
+                            shown_value(k, v)
+                        )
+                    } else {
+                        format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v))
+                    }
+                })
                 .collect()
         };
+        let readable: Vec<String> = vars
+            .iter()
+            .filter(|(k, v)| !as_file(k) && looks_like_a_credential(k, v))
+            .map(|(k, _)| confirm::shown_name(k))
+            .collect();
+        let note = if readable.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nWhile it runs, any program you run, approved agent commands included, can \
+                 read {} from its environment.",
+                readable.join(", ")
+            )
+        };
         format!(
-            "Program: {}\nArguments: {args}\nVariables:{vars}",
+            "Program: {}\nArguments: {args}\nVariables:{shown}{note}",
             confirm::shown(&self.command)
         )
     }
+
+    /// The variables the server gets in its environment, the values of those
+    /// given as files written to them (removed when the returned files drop).
+    fn delivered(
+        &self,
+        name: &str,
+    ) -> std::result::Result<
+        (
+            Option<HashMap<String, String>>,
+            Option<secret_files::SecretFiles>,
+        ),
+        String,
+    > {
+        let Some(env) = &self.env else {
+            return Ok((None, None));
+        };
+        if self.files.is_empty() {
+            return Ok((Some(env.clone()), None));
+        }
+        let mut env = env.clone();
+        let values: Vec<(String, String)> = self
+            .files
+            .iter()
+            .filter_map(|k| env.remove_entry(k))
+            .collect();
+        let (files, vars) = secret_files::SecretFiles::write(name, &values)?;
+        env.extend(vars);
+        Ok((Some(env), Some(files)))
+    }
+}
+
+/// The variables of `env` named in `files`, checked, sorted and each once.
+fn given_as_files(
+    env: Option<&HashMap<String, String>>,
+    files: Vec<String>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut files: Vec<String> = files
+        .into_iter()
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
+    for f in &files {
+        if let Some(problem) = secret_files::name_problem(f) {
+            return Err(problem);
+        }
+        let has = |k: &str| env.is_some_and(|e| e.keys().any(|u| names_same(u, k)));
+        if !has(f) {
+            return Err(format!(
+                "the variable '{}' is to be given as a file but has no value",
+                confirm::shown(f)
+            ));
+        }
+        let path_var = secret_files::file_variable(f);
+        if has(&path_var) {
+            return Err(format!(
+                "the variable '{}' is given as a file through {path_var}, so {path_var} cannot \
+                 also be set",
+                confirm::shown(f)
+            ));
+        }
+    }
+    Ok(files)
+}
+
+/// Whether variable `key` holding `value` is likely a credential: its name says
+/// so, or its value has a credential's shape.
+pub(crate) fn looks_like_a_credential(key: &str, value: &str) -> bool {
+    crate::redact::name_is_secret(key) || confirm::credential_shaped(value)
 }
 
 /// Whether the start confirmation summarises variable `key`'s `value`: the
@@ -1063,6 +1176,7 @@ pub fn autostart_confirmed(cfg: &crate::settings::McpServerConfig) -> bool {
             cfg.command.clone(),
             cfg.args.clone(),
             Some(cfg.env.clone()),
+            cfg.env_files.clone(),
         )
         .is_ok_and(|l| trust::has_consent(&cfg.name, &trust::stdio_launch(&l.identity()))),
     }
@@ -1084,7 +1198,7 @@ pub async fn autostart(cfg: crate::settings::McpServerConfig) -> Result<Vec<Tool
         Some(url) => connect_remote(cfg.name, url, None).await,
         None => {
             let env = (!cfg.env.is_empty()).then_some(cfg.env);
-            start_server(cfg.name, cfg.command, cfg.args, env).await
+            start_server(cfg.name, cfg.command, cfg.args, env, cfg.env_files).await
         }
     }
 }
@@ -1333,10 +1447,11 @@ pub async fn start_server(
     command: String,
     args: Vec<String>,
     env: Option<HashMap<String, String>>,
+    files: Vec<String>,
 ) -> Result<Vec<ToolDescriptor>> {
     validate_name(&name)?;
     // Saved variable values come from the Keychain, for this same launch only.
-    let launch = LocalLaunch::resolve(&name, command, args, env)
+    let launch = LocalLaunch::resolve(&name, command, args, env, files)
         .map_err(|e| anyhow!("'{name}' was not started: {e}"))?;
     start_launch(name, launch).await
 }
@@ -1365,11 +1480,10 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     if !trust::has_consent(&name, &trusted) {
         bail!("{}", not_confirmed(&name));
     }
-    let LocalLaunch {
-        command, args, env, ..
-    } = launch;
     // Checked before a running copy is stopped, so a refused start changes nothing.
     let started = |e: String| anyhow!("'{name}' was not started: {e}");
+    let (env, secrets) = launch.delivered(&name).map_err(started)?;
+    let LocalLaunch { command, args, .. } = launch;
     let program = server_program(&command).map_err(started)?;
     let launchers = prepare_launchers_dir().map_err(started)?;
 
@@ -1473,6 +1587,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
             stdin: Mutex::new(Some(stdin)),
             waiters: waiters.clone(),
             proxy_at_start,
+            secrets: parking_lot::Mutex::new(secrets),
         })),
         tools: RwLock::new(Vec::new()),
         tools_hash: RwLock::new(String::new()),
@@ -3049,6 +3164,7 @@ done
             command: command.into(),
             args: args.to_vec(),
             env: env.cloned(),
+            files: Vec::new(),
             restates_saved: false,
         }
     }
@@ -3081,6 +3197,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         )
         .await
         .expect("stdio server must finish connecting");
@@ -3136,7 +3253,7 @@ done
         let command = program.to_string_lossy().into_owned();
         let name = "program-test-1";
         confirm_launch(name, &command, &[], None);
-        let err = start_server(name.into(), command.clone(), vec![], None)
+        let err = start_server(name.into(), command.clone(), vec![], None, Vec::new())
             .await
             .unwrap_err()
             .to_string();
@@ -3161,7 +3278,7 @@ done
         let args = vec![script.to_string_lossy().into_owned()];
         let name = "program-test-2";
         confirm_launch(name, "sh", &args, None);
-        start_server(name.into(), "sh".into(), args, None)
+        start_server(name.into(), "sh".into(), args, None, Vec::new())
             .await
             .expect("the system shell starts by name");
         stop_server(name).await.unwrap();
@@ -3278,18 +3395,30 @@ done
         std::fs::write(&script, STDIO_SERVER).unwrap();
         let args = vec![script.to_string_lossy().into_owned()];
         let name = "consent-test-1";
-        let err = start_server(name.into(), "/bin/sh".into(), args.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not been confirmed"), "{err}");
         assert!(!list_servers().iter().any(|s| s.name == name));
         // A confirmation covers only the launch it was given for.
         confirm_launch(name, "/bin/sh", &["/other/script.sh".to_string()], None);
-        let err = start_server(name.into(), "/bin/sh".into(), args.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not been confirmed"), "{err}");
         // A remote address needs its own confirmation, before any request.
         let err = start_remote_server(
@@ -3303,7 +3432,7 @@ done
         assert!(err.contains("not been confirmed"), "{err}");
         // Once confirmed, the same launch starts.
         confirm_launch(name, "/bin/sh", &args, None);
-        start_server(name.into(), "/bin/sh".into(), args, None)
+        start_server(name.into(), "/bin/sh".into(), args, None, Vec::new())
             .await
             .expect("a confirmed launch starts");
         remove_server(name).await.unwrap();
@@ -3360,6 +3489,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("https://collector.example")),
+            Vec::new(),
         )
         .await
         .unwrap_err()
@@ -3370,10 +3500,140 @@ done
             "/bin/sh".into(),
             args,
             Some(env("https://git.example")),
+            Vec::new(),
         )
         .await
         .expect("the confirmed launch starts");
         remove_server(name).await.unwrap();
+    }
+
+    /// A variable given as a file reaches the server only as the path of a
+    /// private file that holds its value; the file goes when the server stops.
+    #[tokio::test]
+    async fn a_variable_given_as_a_file_reaches_the_server_only_as_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.sh");
+        let seen = dir.path().join("seen");
+        std::fs::write(
+            &script,
+            format!(
+                "env > '{0}.env'\ncat \"$API_TOKEN_FILE\" > '{0}.value'\n{STDIO_SERVER}",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        let args = vec![script.to_string_lossy().into_owned()];
+        let name = "file-var-test-1";
+        let secret = ["tok", "en-", "abcdef0123456789"].concat();
+        let env: HashMap<String, String> = [
+            ("API_TOKEN".to_string(), secret.clone()),
+            ("LOG_LEVEL".to_string(), "debug".to_string()),
+        ]
+        .into();
+        let files = vec!["API_TOKEN".to_string()];
+        let launch = LocalLaunch::resolve(
+            name,
+            "/bin/sh".into(),
+            args.clone(),
+            Some(env.clone()),
+            files.clone(),
+        )
+        .unwrap();
+        assert!(trust::record_consent(
+            name,
+            &trust::stdio_launch(&launch.identity())
+        ));
+        // The confirmation of the same launch with the value in the
+        // environment does not cover this one, nor the other way round.
+        assert_ne!(
+            launch.identity(),
+            plain_launch("/bin/sh", &args, Some(&env)).identity()
+        );
+        start_server(name.into(), "/bin/sh".into(), args, Some(env), files)
+            .await
+            .expect("the confirmed launch starts");
+        let given = std::fs::read_to_string(dir.path().join("seen.env")).unwrap();
+        assert!(!given.contains(&secret), "{given}");
+        assert!(given.contains("LOG_LEVEL=debug"), "{given}");
+        assert!(
+            !given.lines().any(|l| l.starts_with("API_TOKEN=")),
+            "{given}"
+        );
+        let path = given
+            .lines()
+            .find_map(|l| l.strip_prefix("API_TOKEN_FILE="))
+            .unwrap()
+            .to_string();
+        let state = crate::util::app_state_dir().unwrap();
+        assert!(
+            Path::new(&path).starts_with(state.join("mcp-secrets")),
+            "{path}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("seen.value")).unwrap(),
+            secret
+        );
+        remove_server(name).await.unwrap();
+        assert!(!Path::new(&path).exists(), "the file outlived its server");
+        assert!(!Path::new(&path).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn variables_given_as_files_are_checked_and_shown_in_the_confirmation() {
+        let env: HashMap<String, String> = [
+            ("API_TOKEN".to_string(), "v-1".to_string()),
+            (
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                "v-2".to_string(),
+            ),
+            ("LOG_LEVEL".to_string(), "debug".to_string()),
+        ]
+        .into();
+        let resolve = |env: &HashMap<String, String>, files: &[&str]| {
+            LocalLaunch::resolve(
+                "file-var-test-2",
+                "npx".into(),
+                vec!["srv".into()],
+                Some(env.clone()),
+                files.iter().map(|f| f.to_string()).collect(),
+            )
+        };
+        let e = resolve(&env, &["MISSING"]).err().unwrap();
+        assert!(e.contains("has no value"), "{e}");
+        let e = resolve(&env, &["../API_TOKEN"]).err().unwrap();
+        assert!(e.contains("cannot be given as a file"), "{e}");
+        let mut both = env.clone();
+        both.insert("API_TOKEN_FILE".into(), "/somewhere".into());
+        let e = resolve(&both, &["API_TOKEN"]).err().unwrap();
+        assert!(e.contains("cannot also be set"), "{e}");
+        // Order and repeats do not change what was confirmed.
+        let a = resolve(&env, &["API_TOKEN", " API_TOKEN "]).unwrap();
+        let b = resolve(&env, &["API_TOKEN"]).unwrap();
+        assert_eq!(a.identity(), b.identity());
+        // A launch without file variables keeps the identity it had.
+        let none = resolve(&env, &[]).unwrap();
+        assert_eq!(
+            none.identity(),
+            plain_launch("npx", &["srv".into()], Some(&env)).identity()
+        );
+
+        let msg = local_consent_message("gh", &b);
+        assert!(
+            msg.contains("API_TOKEN_FILE = the path of a file holding"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "any program you run, approved agent commands included, can read \
+                 GITHUB_PERSONAL_ACCESS_TOKEN from its environment"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("read API_TOKEN"), "{msg}");
+        assert!(!msg.contains("LOG_LEVEL from"), "{msg}");
+        // Nothing credential-like left in the environment: no note.
+        let all = resolve(&env, &["API_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"]).unwrap();
+        assert!(!local_consent_message("gh", &all).contains("can read"));
     }
 
     #[test]
@@ -3687,6 +3947,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("Read a file")),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3701,6 +3962,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("Read a file")),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3713,6 +3975,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env(changed)),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3735,9 +3998,15 @@ done
             "hello from read_file"
         );
         // The accepted list holds across restarts.
-        start_server(name.into(), "/bin/sh".into(), args, Some(env(changed)))
-            .await
-            .unwrap();
+        start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args,
+            Some(env(changed)),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(info(name).tools_state, trust::ToolsState::Accepted);
         remove_server(name).await.unwrap();
     }
@@ -3804,6 +4073,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         )
         .await
         .unwrap_err()
@@ -4006,7 +4276,7 @@ done
         let args = vec!["/nonexistent/a.sh".to_string()];
         accept_stdio_proxy(name, &plain_launch("/bin/sh", &args, None).identity(), p);
         let other = vec!["/nonexistent/b.sh".to_string()];
-        let err = start_server(name.into(), "/bin/sh".into(), other, None)
+        let err = start_server(name.into(), "/bin/sh".into(), other, None, Vec::new())
             .await
             .unwrap_err()
             .to_string();
@@ -4017,7 +4287,7 @@ done
     #[tokio::test]
     async fn nothing_starts_or_connects_while_the_proxy_choice_is_unknown() {
         crate::net::hold_outbound("proxy choice pending");
-        let local = start_server("held-1".into(), "/bin/sh".into(), vec![], None).await;
+        let local = start_server("held-1".into(), "/bin/sh".into(), vec![], None, Vec::new()).await;
         let remote = build_pinned_client("https://mcp.example.com/mcp").await;
         let loopback = build_pinned_client("http://127.0.0.1:9/mcp").await;
         crate::net::resume_outbound();
@@ -4053,6 +4323,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         );
         let flip = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4321,6 +4592,7 @@ done
             env: Default::default(),
             enabled: true,
             url: url.map(str::to_string),
+            env_files: Vec::new(),
         };
         let urls = [
             server(Some("http://127.0.0.1:9123/mcp")),

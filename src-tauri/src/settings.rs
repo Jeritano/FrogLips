@@ -411,6 +411,10 @@ pub struct McpServerConfig {
     /// native start fills in.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// The variables of `env` given to the server as files: it gets each one's
+    /// path in `<NAME>_FILE` instead of the value (see `mcp::secret_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: Vec<String>,
     /// Whether this server should be auto-started when the app launches.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -2490,6 +2494,7 @@ mod tests {
                 .collect(),
             enabled: true,
             url: None,
+            env_files: Vec::new(),
         }
     }
 

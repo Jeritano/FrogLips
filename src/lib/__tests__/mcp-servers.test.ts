@@ -22,6 +22,9 @@ import {
   normalizeServerName,
   isPlaceholder,
   migrateLegacyMcpCache,
+  parseFileVariables,
+  variablesInEnvironment,
+  environmentNote,
 } from "../mcp-servers";
 
 /*
@@ -297,7 +300,34 @@ describe("shared server actions", () => {
     await startMcpConfig({ name: "r", command: "", url: "https://x.example/mcp" });
     expect(api.mcpStartRemoteServer).toHaveBeenCalledWith("r", "https://x.example/mcp");
     await startMcpConfig({ name: "l", command: "node", args: ["s.js"], env: { A: "1" } });
-    expect(api.mcpStartServer).toHaveBeenCalledWith("l", "node", ["s.js"], { A: "1" });
+    expect(api.mcpStartServer).toHaveBeenCalledWith(
+      "l",
+      "node",
+      ["s.js"],
+      { A: "1" },
+      undefined,
+    );
+  });
+
+  it("a saved server's variables given as files go with its start and save", async () => {
+    const saved: McpServerConfig = {
+      name: "gh",
+      command: "npx",
+      args: ["-y", "server-github"],
+      env: { GITHUB_TOKEN: "__keychain__", LOG_LEVEL: "__keychain__" },
+      env_files: ["GITHUB_TOKEN"],
+    };
+    await startMcpConfig(saved);
+    expect(api.mcpStartServer).toHaveBeenLastCalledWith(
+      "gh",
+      "npx",
+      ["-y", "server-github"],
+      saved.env,
+      ["GITHUB_TOKEN"],
+    );
+    const update = ok();
+    await persistConfigs([saved], update);
+    expect(update).toHaveBeenCalledWith({ mcp_servers: [saved] });
   });
 
   it("saved env values travel as the Keychain marker on start and save", async () => {
@@ -313,6 +343,7 @@ describe("shared server actions", () => {
       "npx",
       ["-y", "server-github"],
       { GITHUB_TOKEN: "__keychain__" },
+      undefined,
     );
     const update = ok();
     await persistConfigs([saved], update);
@@ -381,5 +412,35 @@ describe("normalizeServerName", () => {
     expect(normalizeServerName("io.github/x")).toBe("io-github-x");
     expect(normalizeServerName("")).toBe("server");
     expect(normalizeServerName("a".repeat(80))).toHaveLength(64);
+  });
+});
+
+describe("variables in a local server's environment", () => {
+  it("reads the names typed for files, each once", () => {
+    expect(parseFileVariables(" API_KEY, TOKEN  API_KEY,,")).toEqual([
+      "API_KEY",
+      "TOKEN",
+    ]);
+    expect(parseFileVariables("")).toEqual([]);
+  });
+
+  it("names every variable still in the environment, not those given as files", () => {
+    const cfg: McpServerConfig = {
+      name: "gh",
+      command: "npx",
+      env: { Z_TOKEN: "__keychain__", A_URL: "__keychain__", KEY: "__keychain__" },
+      env_files: ["KEY"],
+    };
+    expect(variablesInEnvironment(cfg)).toEqual(["A_URL", "Z_TOKEN"]);
+    expect(variablesInEnvironment({ ...cfg, env_files: undefined })).toEqual([
+      "A_URL",
+      "KEY",
+      "Z_TOKEN",
+    ]);
+    expect(variablesInEnvironment({ name: "r", command: "", url: "https://x.example/mcp" })).toEqual([]);
+    expect(variablesInEnvironment({ name: "n", command: "node" })).toEqual([]);
+    expect(environmentNote(["A_URL", "Z_TOKEN"])).toMatch(
+      /any program you run, approved agent commands included, can read A_URL, Z_TOKEN/,
+    );
   });
 });

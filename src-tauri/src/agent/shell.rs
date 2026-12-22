@@ -4189,6 +4189,28 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
         (dir, home)
     }
 
+    /// The files the app gives a local MCP server its secrets in can be
+    /// neither read nor listed by a caged command; the workspace still can.
+    #[test]
+    fn caged_commands_cannot_read_the_files_mcp_servers_get_secrets_in() {
+        let (_d, home) = dummy_home();
+        let dir = home.join(".local-llm-app/mcp-secrets/1-srv-abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("API_TOKEN");
+        std::fs::write(&file, "dummy-secret-value").unwrap();
+        let profile = dummy_profile(&home, None, true);
+        let Some(out) = run_caged(&profile, "cat \"$1\"; ls \"$(dirname \"$1\")\"", &file) else {
+            return;
+        };
+        assert!(!out.contains("dummy-secret-value"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "API_TOKEN"), "{out}");
+        assert!(out.contains("Operation not permitted"), "{out}");
+        let open = home.join("project.txt");
+        std::fs::write(&open, "readable").unwrap();
+        let out = run_caged(&profile, "cat \"$1\"", &open).unwrap();
+        assert!(out.contains("readable"), "{out}");
+    }
+
     fn dummy_profile(home: &Path, ssh_agent: Option<&Path>, block_escape: bool) -> String {
         let mut rules = protected_rules_with_agent(home, ssh_agent);
         if block_escape {

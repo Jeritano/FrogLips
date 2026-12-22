@@ -631,6 +631,10 @@ export interface McpServerConfig {
    *  arguments and other variables start. A new value is sent in plaintext
    *  once, then stored; changing one variable drops the saved others. */
   env?: Record<string, string>;
+  /** Variables of `env` the server gets as files: each one's value is
+   *  written to a private file and the server gets its path in
+   *  `<NAME>_FILE` instead of the value. */
+  env_files?: string[];
   enabled?: boolean;
   /** Remote (streamable-HTTP) endpoint. When set, this is a remote server and
    *  command/args/env are ignored; the token lives in the Keychain. */
