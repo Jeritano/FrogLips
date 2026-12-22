@@ -70,15 +70,19 @@ LOOP (max 20 iterations):
     IF it sends a request (egress.ts) after local/private/untrusted content,
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
+    IF Computer Use → look up where it lands (computer-targets.ts): the app
+       typing goes to, or the app under each point; a point on Froglips or
+       no app to type into → refused: computer_use
     IF asking → await requestConfirmation(name, args, risk,
-                 { egress?, origin, signal })
+                 { egress?, computerUse?, origin, signal })
               approvals queue one at a time and are answered by id; a
               stopped run withdraws its own (resolves "aborted")
               the window lists every argument in full (approval-view.ts:
               approvalView pairs the diff, never shortened, with the
               arguments it does not cover), drawn above every other layer,
               names hidden/bidi/control characters, says which run asked,
-              and keeps Allow inactive briefly and until the person has
+              and keeps Allow and every choice inactive briefly (input in
+              that time restarts it) and Allow until the person has
               scrolled every scrolling part to its end (inner boxes grow, so
               the body is the one scroller; it opens at the top with Deny
               focused, and a scroll without person input does not count)
@@ -316,6 +320,8 @@ Gated, vision-driven desktop control via CoreGraphics `CGEvent` (`src-tauri/src/
 #### `cu_click(x, y, button?, count?)`
 Click at image-pixel `(x, y)`. `button`: `left` (default) | `right` | `middle`. `count`: 1 or 2 (double-click; sets `kCGMouseEventClickState`).
 
+Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it, when the window list cannot be read, and while a native consent question is showing. Before asking, the runner looks up the app in front at each point (`agent_cu_point_owners`) and the approval names it; the driver checks again when it posts.
+
 #### `cu_move(x, y)` / `cu_drag(x1, y1, x2, y2)`
 Move the cursor (hover, no click) / press-drag-release with interpolated intermediate events.
 
@@ -324,6 +330,8 @@ Line-unit scroll at `(x, y)` (cursor is moved there first). `dy > 0` scrolls up.
 
 #### `cu_type(text)` / `cu_key(keys)`
 Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`.
+
+Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process, at an app that has quit or one that cannot be brought forward is refused. System-wide shortcuts therefore do not fire.
 
 #### `cu_cursor_position()`
 Read-only cursor location in display points and (when a screenshot exists) image pixels. Not dangerous; no approval.
@@ -483,6 +491,22 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   repo-local policy file are ignored, and `run_shell` / `applescript_run` can
   never be auto-approved from a project policy. When a repo-supplied policy is
   in effect the UI warns the user.
+- **Deny rules add up the tree.** Every honored policy from the working folder
+  up to the root applies its `denied_write_paths`; the nearest one supplies
+  the rest. A nested policy can add deny rules but never drops one from a
+  policy above it, and one that is not honored (untrusted, unowned or
+  unreadable) hides nothing. The toolbar chip lists the policies a deny rule
+  came from.
+- **Deny rules compare names the way macOS does** (Unicode normalization and
+  full case folding, the same folding as the protected-path lists), in both the
+  Rust and renderer checks; allow rules compare by ASCII case only, so a fold
+  never widens what is allowed.
+- **Screen captures always ask.** `screenshot` and `cu_screenshot` are never
+  covered by "Allow remaining routine actions", a session switch or a policy.
+- **Approval windows arm before any choice works.** Allow and every checkbox
+  stay inactive until the window has been shown with no pointer, wheel or key
+  input for a short time; earlier input restarts the wait, choices are cleared
+  when it arms, and scrolling before then does not count as reading.
 - **Body-bearing `http_request` is elevated risk** — always confirmation-gated.
 - **Computer Use is quadruple-gated and OFF by default.** The `cu_*` desktop-
   control tools are advertised + permitted only when `settings.computer_use_enabled`
@@ -651,7 +675,8 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   overrides. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, launching an app,
-  irreversible tools or requests to sites the user did not name. Once a call that can change files
+  screen captures, irreversible tools or requests to sites the user did not
+  name. Once a call that can change files
   (a file tool, code, an MCP tool or a non-routine command) runs with no
   person approving it (approve-all writes, "allow remaining actions", a
   policy, an unattended Flow card, in any run or subagent),
