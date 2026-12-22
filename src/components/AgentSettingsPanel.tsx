@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from "react";
 import { McpSettings } from "./McpSettings";
 import { CustomBackendsSettings } from "./CustomBackendsSettings";
 import { ErrorBar } from "./ErrorBar";
+import { WriteFoldersRow } from "./WriteFoldersRow";
 import {
   useSettingsField,
   useUpdateSettings,
@@ -227,6 +228,7 @@ export function AgentSettingsPanel({
         message={workspaceErr}
         onDismiss={onDismissWorkspaceErr ?? (() => undefined)}
       />
+      <WriteFoldersRow />
       {showAdvanced && (
         <div className="agent-settings-row">
           <span className="agent-settings-label">

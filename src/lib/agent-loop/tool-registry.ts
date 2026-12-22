@@ -621,7 +621,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. ALWAYS requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only.",
+        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. ALWAYS requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only. It runs in the shell sandbox: commands write only in the workspace, temporary folders, package caches and folders the user added in Agent settings, so installing into the home folder or the system (brew install, npm install -g, pip install --user, cargo install, git config --global) is refused and the user does it in their own terminal. Every process a command starts, background ones included, stops when the command ends; use task_start for a server that has to keep running.",
       parameters: {
         type: "object",
         properties: {
@@ -713,7 +713,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). ALWAYS requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`.",
+        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). ALWAYS requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`. Runs in the same sandbox as run_shell: it writes only in the workspace, temporary folders, package caches and folders the user added.",
       parameters: {
         type: "object",
         properties: {
@@ -2284,7 +2284,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background. Returns a task_id immediately. Use task_status to check progress and read output, task_list to see all tasks, and task_cancel to stop one.",
+        "Start a long-running shell command in the background. Returns a task_id immediately. Use task_status to check progress and read output, task_list to see all tasks, and task_cancel to stop one. It runs in the shell sandbox like run_shell; what it starts keeps running until the command ends or is cancelled, and stops when Froglips quits.",
       parameters: {
         type: "object",
         properties: {
