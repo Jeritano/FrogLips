@@ -354,7 +354,12 @@ The updater key and the Apple credentials must **not** be stored as repository
 secrets: anyone who can push a workflow file could read them, which defeats the
 point of signing. Releases are cut locally, so CI needs none of them.
 
-`.github/workflows/release.yml` is manual-only. Its `build` job compiles an
+`.github/workflows/release.yml` is manual-only. Its first job,
+`secrets-scope`, stops the run while any of the eight signing names is set as a
+repository or organization secret (it sees only whether each is set). That is a
+check on the settings, not a protection: while such secrets exist, any workflow
+on any branch pushed by someone with write access can read them, so they have
+to be deleted from the repository settings. Its `build` job compiles an
 unsigned app with no environment and no secrets, so no build script,
 dependency or bundler step ever sees signing material. The `sign` job runs only
 for `v*` tags, in the `release` environment, and gives each secret only to the

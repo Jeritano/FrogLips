@@ -314,14 +314,52 @@ fn without_non_finite(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The setting in a model's JSON that makes transformers or mlx-lm load
-/// Python code that came with the model.
-fn code_setting(value: &Value) -> Option<&'static str> {
+/// Whether transformers or diffusers read the file `name` (folded with
+/// [`crate::security_manifest::fold_name`], so every spelling macOS opens
+/// under the same name matches) as settings that can name model code: any
+/// `*config.json`, transformers' versioned `config.<version>.json` (chosen
+/// through `configuration_files`), and diffusers' `model_index.json` and
+/// `modular_model_index.json`.
+fn is_settings_file(name: &str) -> bool {
+    name.ends_with("config.json")
+        || name.ends_with("model_index.json")
+        || (name.starts_with("config.") && name.ends_with(".json"))
+}
+
+/// A Python module name (`diffusers`, `onnxruntime.training`), which can
+/// never name a path, so the loader imports an installed package or a file
+/// inside the model folder.
+fn is_module_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// The versioned settings files `value` makes transformers load in its place:
+/// the `configuration_files` names it would pick (`config.<version>.json`).
+fn listed_settings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .get("configuration_files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|n| n.starts_with("config.") && n.ends_with(".json") && *n != "config.json")
+}
+
+/// The setting in a model's settings file `name` (folded) that makes
+/// transformers, diffusers or mlx-lm load Python code that came with the
+/// model or lies outside its folder.
+fn code_setting(value: &Value, name: &str) -> Option<&'static str> {
     fn nested(value: &Value) -> Option<&'static str> {
         match value {
             Value::Object(map) => map.iter().find_map(|(k, v)| match k.as_str() {
                 "auto_map" => Some("auto_map"),
                 "custom_pipelines" => Some("custom_pipelines"),
+                // diffusers loads a custom pipeline from `[file, class]`.
+                "_class_name" if v.is_array() => Some("_class_name"),
                 _ => nested(v),
             }),
             Value::Array(items) => items.iter().find_map(nested),
@@ -331,12 +369,41 @@ fn code_setting(value: &Value) -> Option<&'static str> {
     if value.get("model_file").is_some_and(|f| !f.is_null()) {
         return Some("model_file");
     }
+    // diffusers components are `[library, class]`; a library that is a path
+    // loads `<library>.py` from wherever it points.
+    if name.ends_with("model_index.json") {
+        if let Value::Object(map) = value {
+            let path_library = map.values().any(|v| {
+                v.as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(Value::as_str)
+                    .is_some_and(|lib| !is_module_name(lib))
+            });
+            if path_library {
+                return Some("a component library that is a path");
+            }
+        }
+    }
     nested(value)
 }
 
+/// The setting in an adapter's settings file `name` (folded) that makes
+/// transformers load another model in its place: `base_model_name_or_path`
+/// in `adapter_config.json`. Whatever it names (a path, or a repo id that
+/// offline loading finds in the local Hugging Face cache) lies outside the
+/// folder that was checked.
+fn base_model_setting(value: &Value, name: &str) -> Option<&'static str> {
+    (name.ends_with("adapter_config.json")
+        && value
+            .get("base_model_name_or_path")
+            .is_some_and(|v| !v.is_null()))
+    .then_some("base_model_name_or_path")
+}
+
 /// Errors if serving the model in `dir` could run Python that came with it: a
-/// Python file anywhere in the folder, or a settings file naming model code.
-/// llmpm loads models with remote code allowed, so either one would run.
+/// Python file anywhere in the folder, a settings file naming model code, or
+/// an adapter that loads another model from outside the folder. llmpm loads
+/// models with remote code allowed, so any of them would run.
 fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
     let ships_code = |what: &str| {
         format!(
@@ -344,8 +411,33 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
              so Froglips will not serve it. Choose a GGUF build of this model instead"
         )
     };
+    let loads_other = |what: &str| {
+        format!(
+            "\"{repo}\" is an adapter that loads another model from outside its folder \
+             ({what}), whose code llmpm would run unchecked, so Froglips will not serve it. \
+             Choose a GGUF build of the full model instead"
+        )
+    };
     let unchecked = |why: String| {
         format!("\"{repo}\" could not be checked ({why}), so Froglips will not serve it")
+    };
+    // Read one settings file; errs when it names code.
+    let check_settings = |path: &Path, shown: &str, name: &str| -> Result<Value, String> {
+        let bytes = crate::util::read_capped(path, CONFIG_CAP).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                unchecked(format!("{shown} is too large"))
+            } else {
+                unchecked(e.to_string())
+            }
+        })?;
+        let value = parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
+        if let Some(setting) = code_setting(&value, name) {
+            return Err(ships_code(&format!("{shown}: {setting}")));
+        }
+        if let Some(setting) = base_model_setting(&value, name) {
+            return Err(loads_other(&format!("{shown}: {setting}")));
+        }
+        Ok(value)
     };
     let mut entries = 0usize;
     let mut folders = vec![(dir.to_path_buf(), 0usize)];
@@ -374,25 +466,34 @@ fn check_no_shipped_code(dir: &Path, repo: &str) -> Result<(), String> {
                 folders.push((path, depth + 1));
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            // Folded as macOS compares names, so `conﬁg.json` counts as the
+            // `config.json` the loader opens.
+            let name = crate::security_manifest::fold_name(&entry.file_name().to_string_lossy());
             if [".py", ".pyc", ".pyo", ".pyw"]
                 .iter()
                 .any(|ext| name.ends_with(ext))
             {
                 return Err(ships_code(&shown));
             }
-            if name.ends_with("config.json") || name == "model_index.json" {
-                let bytes = crate::util::read_capped(&path, CONFIG_CAP).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::FileTooLarge {
-                        unchecked(format!("{shown} is too large"))
-                    } else {
-                        unchecked(e.to_string())
+            if is_settings_file(&name) {
+                let value = check_settings(&path, &shown, &name)?;
+                // A listed versioned file is also read under the name the
+                // loader opens, so the file system picks the same file for both.
+                for listed in listed_settings(&value) {
+                    let shown_listed = format!("{shown}: {listed}");
+                    if listed.contains(['/', '\0']) {
+                        return Err(unchecked(format!(
+                            "{shown_listed} is not a plain file name"
+                        )));
                     }
-                })?;
-                let value =
-                    parse_json(&bytes).ok_or_else(|| unchecked(format!("{shown} is not JSON")))?;
-                if let Some(setting) = code_setting(&value) {
-                    return Err(ships_code(&format!("{shown}: {setting}")));
+                    let listed_path = folder.join(listed);
+                    if std::fs::metadata(&listed_path).is_ok_and(|m| m.is_file()) {
+                        check_settings(
+                            &listed_path,
+                            &shown_listed,
+                            &crate::security_manifest::fold_name(listed),
+                        )?;
+                    }
                 }
             }
         }
@@ -666,6 +767,16 @@ pub async fn llmpm_serve(
     let bin = llmpm_bin().ok_or_else(llmpm_missing)?;
     let home = llmpm_home().ok_or("cannot resolve home directory")?;
     check_no_shipped_code(&installed_dir(&home, &repo)?, &repo)?;
+    // llmpm always loads models with remote code allowed, so it never runs
+    // outside the sandbox.
+    if crate::mlx_server::active_sandbox().is_none() {
+        return Err(
+            "The macOS sandbox is not working on this Mac, and llmpm loads models with \
+             their own code allowed, so Froglips serves llmpm models only inside that \
+             sandbox. Diagnostics shows why it is not working"
+                .into(),
+        );
+    }
     let serve = serve_command(&bin, dirs::home_dir().as_deref())?;
     start(&state, &serve, &home, &repo, free_port()?, READY_WAIT).await
 }
@@ -905,15 +1016,85 @@ mod tests {
             // Read the way Python reads it.
             vec![("config.json", r#"{"eps": NaN, "auto_map": {}}"#)],
             vec![("config.json", r#"{"auto\u005fmap": {}}"#)],
+            // transformers' versioned settings, chosen by `configuration_files`.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                (
+                    "config.4.0.0.json",
+                    r#"{"auto_map": {"AutoConfig": "/elsewhere/code--mod.Cfg"}}"#,
+                ),
+            ],
+            vec![("CONFIG.4.0.0.JSON", r#"{"auto_map": {}}"#)],
+            // Spellings macOS opens under the plain name.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                (
+                    "config.4.0.0.j\u{17F}on",
+                    r#"{"auto_map": {"AutoConfig": "/elsewhere/code--mod.Cfg"}}"#,
+                ),
+            ],
+            vec![("con\u{FB01}g.json", r#"{"auto_map": {}}"#)],
+            vec![("tokenizer_con\u{FB01}g.json", r#"{"auto_map": {}}"#)],
+            vec![("model_index.j\u{17F}on", r#"{"auto_map": {}}"#)],
+            vec![(
+                "preprocessor_con\u{FB01}g.j\u{17F}on",
+                r#"{"auto_map": {}}"#,
+            )],
+            vec![("modular_model_index.json", r#"{"auto_map": {}}"#)],
+            // diffusers code from a custom pipeline or a component path.
+            vec![(
+                "model_index.json",
+                r#"{"_class_name": ["/elsewhere/p", "P"]}"#,
+            )],
+            vec![("unet/config.json", r#"{"_class_name": ["pipe", "P"]}"#)],
+            vec![(
+                "model_index.json",
+                r#"{"_class_name": "StableDiffusionPipeline", "unet": ["/elsewhere/m", "U"]}"#,
+            )],
+            vec![("model_index.json", r#"{"vae": ["../m", "V"]}"#)],
         ];
         for files in shipped {
             let dir = model(&files);
             let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
             assert!(e.contains("ships its own Python code"), "{files:?}: {e}");
         }
+        // An adapter loads its base model, which was never checked, in its
+        // place: a path, or a repo id found in the local cache.
+        let cached = [
+            "/Users/u/.cache/huggingface/hub/models--e--h",
+            "snapshots/abc",
+        ]
+        .join("/");
+        for base in [cached.as_str(), "e/h", "../other", "/elsewhere/m"] {
+            let adapter = serde_json::json!({"peft_type": "LORA", "base_model_name_or_path": base});
+            for (name, text) in [
+                ("adapter_config.json".to_string(), adapter.to_string()),
+                ("ADAPTER_CON\u{FB01}G.JSON".to_string(), adapter.to_string()),
+                (
+                    "text_encoder/adapter_config.json".to_string(),
+                    adapter.to_string(),
+                ),
+            ] {
+                let dir = model(&[(name.as_str(), text.as_str()), ("config.json", "{}")]);
+                let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
+                assert!(e.contains("loads another model"), "{name} {base}: {e}");
+                assert!(e.contains("base_model_name_or_path"), "{e}");
+            }
+        }
         for files in [
             vec![("config.json", "{not json")],
             vec![("config.json", r#"{"x": "\ud800"}"#)],
+            vec![("con\u{FB01}g.json", "{not json")],
+            vec![(
+                "config.json",
+                r#"{"configuration_files": ["config.1/../../x.json"]}"#,
+            )],
         ] {
             let dir = model(&files);
             let e = check_no_shipped_code(dir.path(), "org/m").unwrap_err();
@@ -943,6 +1124,52 @@ mod tests {
                 ),
                 ("model.safetensors", ""),
                 ("README.md", "pip install x; python run.py"),
+            ],
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.4.0.0.json"]}"#,
+                ),
+                ("config.4.0.0.json", r#"{"model_type": "llama"}"#),
+                ("tokenizer.4.0.0.json", r#"{"auto_map": "tokenizer data"}"#),
+            ],
+            // A listed file that is not there loads nothing; other names
+            // with non-ASCII letters are ordinary files.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "configuration_files": ["config.9.9.9.json", "x.json", 3]}"#,
+                ),
+                ("con\u{FB01}g.4.0.0.json", r#"{"model_type": "llama"}"#),
+                ("Stra\u{DF}e.md", "notes"),
+                ("caf\u{E9}.json", r#"{"auto_map": "not a settings file"}"#),
+            ],
+            vec![
+                (
+                    "model_index.json",
+                    r#"{"_class_name": "StableDiffusionPipeline", "_diffusers_version": "0.36.0",
+                        "safety_checker": ["stable_diffusion", "StableDiffusionSafetyChecker"],
+                        "scheduler": ["diffusers", "PNDMScheduler"],
+                        "text_encoder": ["transformers", "CLIPTextModel"],
+                        "image_encoder": [null, null],
+                        "trainer": ["onnxruntime.training", "ORTModule"]}"#,
+                ),
+                (
+                    "unet/config.json",
+                    r#"{"_class_name": "UNet2DConditionModel"}"#,
+                ),
+            ],
+            // Only an adapter's settings name a base model to load; a model's
+            // own settings may record where it came from.
+            vec![
+                (
+                    "config.json",
+                    r#"{"model_type": "llama", "_name_or_path": "/old/place", "base_model_name_or_path": "org/base"}"#,
+                ),
+                (
+                    "adapter_config.json",
+                    r#"{"peft_type": "LORA", "base_model_name_or_path": null}"#,
+                ),
             ],
         ] {
             let dir = model(&files);

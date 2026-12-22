@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 
 // AgentToolbar's undo button hits the agent-undo IPC on mount; stub the two
 // calls it uses so the component renders without a Tauri runtime.
-const { agentListUndoMock } = vi.hoisted(() => ({
+const { agentListUndoMock, agentUndoLastMock } = vi.hoisted(() => ({
   agentListUndoMock: vi.fn(async () => [] as { path: string; kind: string }[]),
+  agentUndoLastMock: vi.fn(async (): Promise<unknown> => undefined),
 }));
 vi.mock("../../lib/tauri-api", () => ({
   api: {
     agentListUndo: agentListUndoMock,
-    agentUndoLast: vi.fn(async () => undefined),
+    agentUndoLast: agentUndoLastMock,
   },
 }));
 
@@ -280,5 +281,90 @@ describe("AgentToolbar run-status pill", () => {
     expect(pill(container)!.getAttribute("title")).toBe(
       "No tool calls yet this run",
     );
+  });
+});
+
+describe("AgentToolbar undo button", () => {
+  beforeEach(() => {
+    agentListUndoMock.mockReset();
+    agentUndoLastMock.mockReset();
+    agentListUndoMock.mockResolvedValue([
+      { path: "/work/proj", kind: "delete_path" },
+    ]);
+    globalThis.localStorage?.setItem("agent.coachSeen", "true");
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  async function clickTwice(container: HTMLElement): Promise<HTMLElement> {
+    const btn = () =>
+      container.querySelector('[data-testid="agent-undo-btn"]') as HTMLElement;
+    await act(async () => btn().click());
+    await act(async () => btn().click());
+    await flush();
+    await flush();
+    return btn();
+  }
+
+  const failureText = (container: HTMLElement) =>
+    container.querySelector('[data-testid="agent-undo-failure"]')
+      ?.textContent ?? null;
+
+  it("says why an undo did not happen", async () => {
+    agentUndoLastMock.mockRejectedValue(
+      "undo refused: /work/proj exists again; move it away first; the snapshot is kept, so undo can be tried again",
+    );
+    const { container } = await mount(makeProps());
+    await clickTwice(container);
+    expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
+    expect(failureText(container)).toContain("Undo did not happen");
+    expect(failureText(container)).toContain("exists again");
+  });
+
+  it("keeps the reason in view when the refused entry was the last one", async () => {
+    agentUndoLastMock.mockRejectedValue(
+      "undo refused: parent directory of /work/proj changed since snapshot; the snapshot was dropped",
+    );
+    const { container } = await mount(makeProps());
+    agentListUndoMock.mockResolvedValue([]);
+    await clickTwice(container);
+    expect(
+      container.querySelector('[data-testid="agent-undo-btn"]'),
+    ).toBeNull();
+    expect(failureText(container)).toContain("snapshot was dropped");
+    const dismiss = container.querySelector(
+      '[data-testid="agent-undo-failure"] button',
+    ) as HTMLElement;
+    await act(async () => dismiss.click());
+    expect(failureText(container)).toBeNull();
+  });
+
+  it("says what an undo done in part could not do", async () => {
+    agentUndoLastMock.mockResolvedValue({
+      path: "/work/b.txt",
+      note: "the entry moved to /work/b.txt is gone, so it was not moved back to /work/a.txt; what the move replaced is back",
+    });
+    const { container } = await mount(makeProps());
+    await clickTwice(container);
+    const note = container.querySelector('[data-testid="agent-undo-partly"]');
+    expect(note?.textContent).toContain("Undo done in part");
+    expect(note?.textContent).toContain("is gone");
+    expect(failureText(container)).toBeNull();
+  });
+
+  it("shows the next entry after an undo that worked", async () => {
+    agentUndoLastMock.mockResolvedValue({ path: "/work/proj" });
+    const { container } = await mount(makeProps());
+    agentListUndoMock.mockResolvedValue([]);
+    await clickTwice(container);
+    expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
+    const labels = Array.from(container.querySelectorAll("button")).map(
+      (b) => b.textContent ?? "",
+    );
+    expect(labels.some((l) => l.includes("Undo (none)"))).toBe(true);
+    expect(container.querySelector('[data-testid="agent-undo-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="agent-undo-partly"]')).toBeNull();
   });
 });

@@ -53,19 +53,25 @@ const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap on copy size
 pub struct FileOpResult {
     pub from: String,
     pub to: String,
+    /// Why `agent_undo` cannot put back what the operation replaced, when it
+    /// cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
 }
 
 /// Rename / move a file or directory within the workspace. Both source and
 /// destination are workspace-confined; refuses to clobber an existing
 /// destination unless `overwrite=true`. A link at either end is moved or
-/// replaced as a link; what it points to is not touched.
+/// replaced as a link; what it points to is not touched. The move is one undo
+/// entry: undo moves the entry back and puts back a file or empty folder it
+/// replaced.
 pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<FileOpResult, String> {
     let src = validate_for_removal(&from).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let dst = validate_for_placement(&to).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     // Both ends are entries: a link is moved or replaced, never followed.
-    let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+    if std::fs::symlink_metadata(&src).is_err() {
         return Err(ok_err("not_found", format!("source not found: {from}")));
-    };
+    }
     if std::fs::symlink_metadata(&dst).is_ok() && !overwrite {
         return Err(ok_err(
             "invalid_argument",
@@ -73,21 +79,31 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
         ));
     }
     let (src2, dst2) = (src.clone(), dst.clone());
-    blocking_io(move || {
+    let undo_note = blocking_io(move || {
         let (from, to) = (Entry::open(&src2)?, Entry::open(&dst2)?);
-        // Code re-review H-2: capture source contents BEFORE the rename so
-        // agent_undo can put the file back at its old path. We can't restore
-        // the directory shape of a moved tree, but we can at least save the
-        // single-file move (the common case).
-        if !src_meta.file_type().is_symlink() {
-            super::snapshot::capture(&src2, "move_path");
-        }
-        from.rename_to(&to, overwrite)
+        let moved = from.meta()?.id;
+        // What the move replaces is read before it is gone.
+        let replaced = if overwrite {
+            super::snapshot::Replaced::read(&to, &dst2, moved)
+        } else {
+            super::snapshot::Replaced::Nothing
+        };
+        from.rename_to(&to, overwrite)?;
+        Ok(super::snapshot::capture_move(
+            &src2,
+            &dst2,
+            moved,
+            replaced,
+            "move_path",
+        ))
     })
     .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
+        undo_note: undo_note.map(|why| {
+            format!("agent_undo moves the entry back but cannot put back what it replaced: {why}")
+        }),
     })
 }
 
@@ -119,25 +135,30 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
         ));
     }
     let (src2, dst2) = (src.clone(), dst.clone());
-    blocking_io(move || {
+    let recorded = blocking_io(move || {
         // The source is opened before the destination is touched, and its size
         // is bounded again while copying in case it grew.
         let mut reader = std::io::Read::take(safe_io::open_read(&src2)?, MAX_COPY_BYTES);
         // Undo puts back a replaced destination, or removes a new one. The
         // source is unchanged by copy and doesn't need a snapshot.
-        let mut writer = if overwrite {
-            super::snapshot::capture(&dst2, "copy_path");
-            safe_io::open_write(&dst2, false, 0o666)?
+        let (mut writer, recorded) = if overwrite {
+            let recorded = super::snapshot::capture_file(&dst2, "copy_path");
+            (safe_io::open_write(&dst2, false, 0o666)?, recorded)
         } else {
-            super::fs::create_new_for_undo(&dst2, "copy_path")?
+            (super::fs::create_new_for_undo(&dst2, "copy_path")?, true)
         };
         std::io::copy(&mut reader, &mut writer)?;
-        Ok(())
+        Ok(recorded)
     })
     .await?;
     Ok(FileOpResult {
         from: src.to_string_lossy().into_owned(),
         to: dst.to_string_lossy().into_owned(),
+        undo_note: (!recorded).then(|| {
+            "agent_undo cannot put back the file it replaced: it is larger than 4 MiB or \
+             could not be read"
+                .to_string()
+        }),
     })
 }
 
@@ -145,6 +166,11 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
 pub struct DeleteResult {
     pub path: String,
     pub was_dir: bool,
+    /// Whether `agent_undo` can bring back what was deleted.
+    pub undo: bool,
+    /// Why it cannot, when `undo` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_note: Option<String>,
 }
 
 /// Delete a file, link or empty directory; a link is removed, never what it
@@ -159,50 +185,46 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
     let entry = std::sync::Arc::new(blocking_io(move || Entry::open(&target)).await?);
     let probe = entry.clone();
     // Read without following: a link is removed as a link.
-    let kind = blocking_io(move || probe.meta()).await?.kind;
+    let meta = blocking_io(move || probe.meta()).await?;
+    let kind = meta.kind;
     let was_dir = kind == Kind::Dir;
-    if was_dir {
+    let root = resolved.clone();
+    let undo: Result<(), String> = if was_dir {
         if !recursive {
             // Try non-recursive first — succeeds only for empty dirs.
-            blocking_io(move || entry.remove_empty_dir()).await?;
+            blocking_io(move || {
+                entry.remove_empty_dir()?;
+                Ok(super::snapshot::capture_folder(
+                    &root,
+                    super::snapshot::FolderSnapshot::empty(meta.mode),
+                    "delete_path",
+                ))
+            })
+            .await?
         } else {
             // Code re-review H-3: the previous shallow walk (top-level
             // + one nested level) was depth-2-bypassable. A tree shaped
             // root/a/b/<1M files> passed the cap because root had 1 dir
             // and a had 1 dir. Now we walk the FULL tree counting every
             // descendant before deleting anything.
-            // Code re-review M-NEW-2: walk the tree once, capturing each
-            // regular file's contents into the snapshot stack along the
-            // way. recursive delete now has the same undo coverage as
-            // single-file delete (modulo the per-entry size cap inside
-            // `snapshot::capture`).
             let walk_root = resolved.clone();
-            let (count, files_to_snapshot) = tokio::task::spawn_blocking(
-                move || -> Result<(usize, Vec<PathBuf>), std::io::Error> {
-                    let mut count: usize = 0;
-                    let mut files: Vec<PathBuf> = Vec::new();
-                    let mut stack: Vec<PathBuf> = vec![walk_root];
-                    while let Some(dir) = stack.pop() {
-                        let rd = std::fs::read_dir(&dir)?;
-                        for entry in rd.flatten() {
-                            count += 1;
-                            if count > 1000 {
-                                return Ok((count, files));
-                            }
-                            let ftype = match entry.file_type() {
-                                Ok(t) => t,
-                                Err(_) => continue,
-                            };
-                            if ftype.is_dir() {
-                                stack.push(entry.path());
-                            } else if ftype.is_file() {
-                                files.push(entry.path());
-                            }
+            let count = tokio::task::spawn_blocking(move || -> Result<usize, std::io::Error> {
+                let mut count: usize = 0;
+                let mut stack: Vec<PathBuf> = vec![walk_root];
+                while let Some(dir) = stack.pop() {
+                    let rd = std::fs::read_dir(&dir)?;
+                    for entry in rd.flatten() {
+                        count += 1;
+                        if count > 1000 {
+                            return Ok(count);
+                        }
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            stack.push(entry.path());
                         }
                     }
-                    Ok((count, files))
-                },
-            )
+                }
+                Ok(count)
+            })
             .await
             .map_err(|e| ok_err("io", e.to_string()))?
             .map_err(|e| ok_err("io", e.to_string()))?;
@@ -212,34 +234,60 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
                     "recursive delete refused: more than 1000 entries; use shell with approval",
                 ));
             }
-            // Capture each file's contents before the delete clobbers
-            // them. Snapshot stack itself is capped at MAX_ENTRIES (50)
-            // with FIFO eviction — anything beyond that limit loses undo
-            // coverage but the destructive op still proceeds.
+            // The whole folder is read before it is deleted and recorded as
+            // one undo entry, so one agent_undo recreates it. A delete that
+            // stops part way records what it removed, and its error says
+            // whether undo can write that back. A folder undo cannot hold, or
+            // could not write back past the write gates, is still deleted, and
+            // the result says why it cannot be undone.
             blocking_io(move || {
-                for path in files_to_snapshot {
-                    super::snapshot::capture(&path, "delete_path");
+                let snap = super::snapshot::FolderSnapshot::read(&root);
+                if let Err(e) = entry.remove_tree() {
+                    let undo = match snap
+                        .and_then(|s| super::snapshot::capture_folder_rest(&root, s, "delete_path"))
+                    {
+                        Ok(true) => {
+                            "the delete stopped part way; agent_undo puts back what it removed"
+                                .to_string()
+                        }
+                        Ok(false) => "nothing was deleted".to_string(),
+                        Err(why) => format!(
+                            "the delete may have stopped part way; agent_undo cannot bring back \
+                             what it removed: {why}"
+                        ),
+                    };
+                    return Err(std::io::Error::new(e.kind(), format!("{e}; {undo}")));
                 }
-                entry.remove_tree()
+                Ok(snap
+                    .and_then(|snap| super::snapshot::capture_folder(&root, snap, "delete_path")))
             })
-            .await?;
+            .await?
         }
     } else {
         // Code re-review H-2: capture the file bytes before delete so
-        // agent_undo can restore. Best-effort; large files (>MAX_PER_ENTRY
-        // _BYTES) silently skip the snapshot and lose undo coverage.
-        let snap_path = resolved.clone();
+        // agent_undo can restore. Large files (>MAX_PER_ENTRY_BYTES) skip
+        // the snapshot and lose undo coverage; the result says so.
         blocking_io(move || {
-            if kind == Kind::File {
-                super::snapshot::capture(&snap_path, "delete_path");
-            }
-            entry.remove_file()
+            let captured =
+                kind == Kind::File && super::snapshot::capture_file(&root, "delete_path");
+            entry.remove_file()?;
+            Ok(if captured {
+                Ok(())
+            } else if kind == Kind::File {
+                Err("the file is larger than 4 MiB or could not be read".to_string())
+            } else {
+                Err("a link or special file is not recorded for undo".to_string())
+            })
         })
-        .await?;
-    }
+        .await?
+    };
     Ok(DeleteResult {
         path: resolved.to_string_lossy().into_owned(),
         was_dir,
+        undo: undo.is_ok(),
+        undo_note: undo
+            .err()
+            .map(|why| format!("agent_undo cannot bring this back: {why}")),
     })
 }
 
@@ -745,6 +793,646 @@ mod tests {
             let ignore = root.join("repo/.gitignore");
             block_on(copy_path(s(&src), s(&ignore), false)).unwrap();
             assert!(ignore.exists());
+        });
+    }
+
+    fn undo() -> Result<crate::agent::snapshot::UndoResult, String> {
+        crate::agent::snapshot::undo_last()
+    }
+
+    /// Undo entries recorded for `path`.
+    fn recorded(path: &Path) -> Vec<crate::agent::snapshot::UndoEntry> {
+        crate::agent::snapshot::list_undo()
+            .into_iter()
+            .filter(|e| e.path == s(path))
+            .collect()
+    }
+
+    /// A recursive delete is one undo entry, and undoing it recreates the
+    /// folder: subfolders (empty ones too), file contents and permissions.
+    #[test]
+    fn a_recursive_delete_can_be_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("sub/deeper")).unwrap();
+            std::fs::create_dir_all(proj.join("empty")).unwrap();
+            std::fs::write(proj.join("a.txt"), "alpha").unwrap();
+            std::fs::write(proj.join("sub/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(
+                proj.join("sub/run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(proj.join("sub/deeper/c.bin"), [0u8, 1, 2, 255]).unwrap();
+            std::fs::write(proj.join("shared.txt"), "group").unwrap();
+            std::fs::set_permissions(
+                proj.join("shared.txt"),
+                std::fs::Permissions::from_mode(0o664),
+            )
+            .unwrap();
+
+            let r = block_on(delete_path(s(&proj), true)).unwrap();
+            assert!(r.was_dir && r.undo, "{:?}", r.undo_note);
+            assert!(!proj.exists());
+            let rows = recorded(&proj);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].folder);
+
+            let done = undo().unwrap();
+            assert!(done.folder);
+            assert_eq!(done.restored_files, 4);
+            // Exactly the bits they had, whatever the umask.
+            assert_eq!(mode_of(&proj.join("shared.txt")), 0o664);
+            assert_eq!(mode_of(&proj.join("sub/run.sh")), 0o755);
+            assert_eq!(
+                std::fs::read_to_string(proj.join("a.txt")).unwrap(),
+                "alpha"
+            );
+            assert_eq!(
+                std::fs::read(proj.join("sub/deeper/c.bin")).unwrap(),
+                [0u8, 1, 2, 255]
+            );
+            let mode = std::fs::metadata(proj.join("sub/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+            assert!(proj.join("empty").is_dir());
+            assert!(recorded(&proj).is_empty());
+        });
+    }
+
+    /// Undo never writes into a folder made at the same place since; the
+    /// entry stays and works once the new folder is moved away.
+    #[test]
+    fn a_folder_undo_waits_for_a_recreated_folder_to_go() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("keep.txt"), "old").unwrap();
+            block_on(delete_path(s(&proj), true)).unwrap();
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("new.txt"), "new").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("exists again") && e.contains("kept"), "{e}");
+            assert_eq!(
+                std::fs::read_to_string(proj.join("new.txt")).unwrap(),
+                "new"
+            );
+            assert!(!proj.join("keep.txt").exists());
+            assert_eq!(recorded(&proj).len(), 1);
+            std::fs::rename(&proj, root.join("moved")).unwrap();
+            undo().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
+                "old"
+            );
+        });
+    }
+
+    /// A folder undo cannot hold is still deleted, records nothing, and the
+    /// result says why it cannot be undone.
+    #[test]
+    fn a_folder_undo_cannot_hold_is_reported() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("a.txt"), "a").unwrap();
+            std::os::unix::fs::symlink(proj.join("a.txt"), proj.join("ln")).unwrap();
+            let r = block_on(delete_path(s(&proj), true)).unwrap();
+            assert!(!proj.exists());
+            assert!(!r.undo);
+            assert!(r.undo_note.unwrap().contains("link"));
+            assert!(recorded(&proj).is_empty());
+        });
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A recursive delete that stops part way (here at a read-only folder)
+    /// records what it removed: one undo writes that back and leaves what
+    /// is still there as it is.
+    #[test]
+    fn a_recursive_delete_that_stops_part_way_can_be_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro/sub")).unwrap();
+            for i in 0..20 {
+                std::fs::write(proj.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
+            }
+            std::fs::write(proj.join("ro/sub/a.txt"), "a").unwrap();
+            std::fs::write(proj.join("ro/sub/b.txt"), "b").unwrap();
+            std::fs::write(proj.join("ro/keep.txt"), "keep").unwrap();
+            let ro = proj.join("ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let unlock =
+                || std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let e = block_on(delete_path(s(&proj), true)).err().unwrap();
+            assert!(e.contains("agent_undo puts back what it removed"), "{e}");
+            // At least the files of the folder inside the read-only one went.
+            assert!(!proj.join("ro/sub/a.txt").exists());
+            let rows = recorded(&proj);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].folder);
+
+            let done = undo().unwrap();
+            assert!(done.folder && done.restored_files >= 2);
+            for i in 0..20 {
+                assert_eq!(
+                    std::fs::read_to_string(proj.join(format!("f{i}.txt"))).unwrap(),
+                    format!("file {i}")
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/a.txt")).unwrap(),
+                "a"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/b.txt")).unwrap(),
+                "b"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/keep.txt")).unwrap(),
+                "keep"
+            );
+            assert_eq!(mode_of(&ro), 0o555, "what was still there is left as it is");
+            assert!(recorded(&proj).is_empty());
+            unlock();
+        });
+    }
+
+    /// The undo of a delete that stopped part way writes only into the folder
+    /// the delete left: another folder at that place keeps the entry until it
+    /// is moved away, and then the whole folder is recreated.
+    #[test]
+    fn a_part_way_delete_undo_writes_only_into_the_folder_it_left() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro/sub")).unwrap();
+            std::fs::write(proj.join("ro/sub/a.txt"), "a").unwrap();
+            let ro = proj.join("ro");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(block_on(delete_path(s(&proj), true)).is_err());
+            let left = root.join("left");
+            std::fs::rename(&proj, &left).unwrap();
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join("new.txt"), "new").unwrap();
+
+            let e = undo().err().unwrap();
+            assert!(
+                e.contains("no longer the folder") && e.contains("kept"),
+                "{e}"
+            );
+            assert!(!proj.join("ro").exists());
+            assert_eq!(
+                std::fs::read_to_string(proj.join("new.txt")).unwrap(),
+                "new"
+            );
+
+            std::fs::rename(&proj, root.join("other")).unwrap();
+            undo().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(proj.join("ro/sub/a.txt")).unwrap(),
+                "a"
+            );
+            assert_eq!(mode_of(&proj.join("ro")), 0o555);
+            for d in [&ro, &left.join("ro")] {
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
+            }
+        });
+    }
+
+    /// The undo of a delete that stopped part way puts back only what that
+    /// delete removed, not what went missing later by other means.
+    #[test]
+    fn a_part_way_delete_undo_puts_back_only_what_it_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            let ro = proj.join("ro");
+            std::fs::create_dir_all(ro.join("sub")).unwrap();
+            std::fs::write(ro.join("sub/a.txt"), "a").unwrap();
+            std::fs::write(ro.join("keep.txt"), "keep").unwrap();
+            let set = |mode| {
+                std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            set(0o555);
+            assert!(block_on(delete_path(s(&proj), true)).is_err());
+            // Removed afterwards, by hand.
+            set(0o755);
+            std::fs::remove_file(ro.join("keep.txt")).unwrap();
+            set(0o555);
+            let done = undo().unwrap();
+            assert_eq!(done.restored_files, 1);
+            assert_eq!(std::fs::read_to_string(ro.join("sub/a.txt")).unwrap(), "a");
+            assert!(!ro.join("keep.txt").exists());
+            set(0o755);
+        });
+    }
+
+    /// A delete that removes nothing records nothing and says so.
+    #[test]
+    fn a_recursive_delete_that_removes_nothing_records_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("ro")).unwrap();
+            std::fs::write(proj.join("ro/a.txt"), "a").unwrap();
+            std::fs::set_permissions(proj.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            let e = block_on(delete_path(s(&proj), true)).err().unwrap();
+            assert!(e.contains("nothing was deleted"), "{e}");
+            assert!(recorded(&proj).is_empty());
+            std::fs::set_permissions(proj.join("ro"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        });
+    }
+
+    /// A deleted file comes back with exactly its permission bits.
+    #[test]
+    fn a_deleted_file_comes_back_with_its_permission_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            for (name, mode) in [("run.sh", 0o755), ("shared.txt", 0o664), ("own.txt", 0o600)] {
+                let p = root.join(name);
+                std::fs::write(&p, name).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert!(block_on(delete_path(s(&p), false)).unwrap().undo);
+                assert!(!p.exists());
+                undo().unwrap();
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), name);
+                assert_eq!(mode_of(&p), mode, "{name}");
+            }
+            // A file still there when its edit is undone keeps its own bits.
+            let p = root.join("kept.txt");
+            std::fs::write(&p, "before").unwrap();
+            crate::agent::snapshot::capture(&p, "write_file");
+            std::fs::write(&p, "after").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "before");
+            assert_eq!(mode_of(&p), 0o640);
+        });
+    }
+
+    /// Folders come back with their own permission bits, the deleted folder
+    /// itself included.
+    #[test]
+    fn a_folder_undo_restores_folder_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let proj = root.join("proj");
+            std::fs::create_dir_all(proj.join("private/inner")).unwrap();
+            std::fs::create_dir_all(proj.join("shared/read-only")).unwrap();
+            std::fs::write(proj.join("private/inner/k.txt"), "k").unwrap();
+            for (rel, mode) in [
+                ("private/inner", 0o750),
+                ("private", 0o700),
+                ("shared/read-only", 0o555),
+                ("shared", 0o755),
+                ("", 0o750),
+            ] {
+                std::fs::set_permissions(proj.join(rel), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+            assert!(block_on(delete_path(s(&proj), true)).unwrap().undo);
+            undo().unwrap();
+            assert_eq!(mode_of(&proj), 0o750);
+            assert_eq!(mode_of(&proj.join("private")), 0o700);
+            assert_eq!(mode_of(&proj.join("private/inner")), 0o750);
+            assert_eq!(mode_of(&proj.join("shared/read-only")), 0o555);
+            assert_eq!(mode_of(&proj.join("shared")), 0o755);
+            assert_eq!(
+                std::fs::read_to_string(proj.join("private/inner/k.txt")).unwrap(),
+                "k"
+            );
+            let empty = root.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(block_on(delete_path(s(&empty), false)).unwrap().undo);
+            undo().unwrap();
+            assert!(empty.is_dir());
+            assert_eq!(mode_of(&empty), 0o700);
+        });
+    }
+
+    /// One undo of a replacing move puts the moved file back and the replaced
+    /// file back, whatever the moved file's size, and leaves no entry behind.
+    #[test]
+    fn one_undo_reverses_a_replacing_move() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (from, to) = (root.join("from.bin"), root.join("to.txt"));
+            let big: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&from, &big).unwrap();
+            std::fs::write(&to, "small").unwrap();
+            std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o664))
+                .unwrap();
+            let r = block_on(move_path(s(&from), s(&to), true)).unwrap();
+            assert!(r.undo_note.is_none(), "{:?}", r.undo_note);
+            assert_eq!(recorded(&to).len(), 1);
+            assert_eq!(
+                recorded(&to)[0].moved_from.as_deref(),
+                Some(s(&from).as_str())
+            );
+            let done = undo().unwrap();
+            assert_eq!(done.moved_from.as_deref(), Some(s(&from).as_str()));
+            assert_eq!(std::fs::read(&from).unwrap(), big);
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "small");
+            assert_eq!(mode_of(&to), 0o664);
+            assert!(done.note.is_none());
+            assert!(recorded(&to).is_empty() && recorded(&from).is_empty());
+        });
+    }
+
+    /// A moved link, folder or plain file goes back as itself; an empty folder
+    /// the move replaced comes back too.
+    #[test]
+    fn undo_moves_links_and_folders_back() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let target = root.join("target.txt");
+            std::fs::write(&target, "target").unwrap();
+            let (link, over) = (root.join("ln"), root.join("over.txt"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            std::fs::write(&over, "over").unwrap();
+            block_on(move_path(s(&link), s(&over), true)).unwrap();
+            undo().unwrap();
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&over).unwrap(), "over");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");
+
+            let (dir, empty) = (root.join("dir"), root.join("empty"));
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub/f.txt"), "f").unwrap();
+            std::fs::create_dir(&empty).unwrap();
+            block_on(move_path(s(&dir), s(&empty), true)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(empty.join("sub/f.txt")).unwrap(),
+                "f"
+            );
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("sub/f.txt")).unwrap(), "f");
+            assert!(empty.is_dir());
+            assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+
+            let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+            std::fs::write(&a, "a").unwrap();
+            block_on(move_path(s(&a), s(&b), false)).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+            assert!(!b.exists());
+        });
+    }
+
+    /// A rename to another spelling of the same name (on a volume that
+    /// ignores case) is undone back to the old spelling.
+    #[test]
+    fn undo_reverses_a_case_only_rename() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (old, new) = (root.join("Name.txt"), root.join("name.txt"));
+            std::fs::write(&old, "x").unwrap();
+            if !new.exists() {
+                return; // case-sensitive volume: nothing to check
+            }
+            block_on(move_path(s(&old), s(&new), true)).unwrap();
+            let names = || -> Vec<String> {
+                std::fs::read_dir(root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            assert_eq!(names(), ["name.txt"]);
+            undo().unwrap();
+            assert_eq!(names(), ["Name.txt"]);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "x");
+        });
+    }
+
+    /// A move undo never replaces something new at the old place (the entry
+    /// stays), and is dropped once the moved entry is gone.
+    #[test]
+    fn a_move_undo_refuses_what_changed_since() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (from, to) = (root.join("from.txt"), root.join("to.txt"));
+            std::fs::write(&from, "moved").unwrap();
+            std::fs::write(&to, "old").unwrap();
+            block_on(move_path(s(&from), s(&to), true)).unwrap();
+            std::fs::write(&from, "new").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("exists again") && e.contains("kept"), "{e}");
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "new");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "moved");
+            std::fs::remove_file(&from).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "moved");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+
+            let (c, d) = (root.join("c.txt"), root.join("d.txt"));
+            std::fs::write(&c, "c").unwrap();
+            block_on(move_path(s(&c), s(&d), false)).unwrap();
+            std::fs::remove_file(&d).unwrap();
+            std::fs::write(&d, "other").unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("no longer") && e.contains("dropped"), "{e}");
+            assert!(!c.exists());
+            assert_eq!(std::fs::read_to_string(&d).unwrap(), "other");
+            assert!(recorded(&d).is_empty());
+        });
+    }
+
+    /// While undo holds the file a move replaced, that file is never thrown
+    /// away: an entry at the destination that is not the moved one keeps the
+    /// undo until it is moved away, and once the moved entry is gone the
+    /// replaced file is put back.
+    #[test]
+    fn a_move_undo_keeps_the_file_it_replaced() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+            std::fs::write(&a, "moved").unwrap();
+            std::fs::write(&b, "replaced").unwrap();
+            block_on(move_path(s(&a), s(&b), true)).unwrap();
+            // Deleted and brought back: the same text under a new file id.
+            block_on(delete_path(s(&b), false)).unwrap();
+            undo().unwrap();
+            let e = undo().err().unwrap();
+            assert!(
+                e.contains("no longer the entry") && e.contains("kept"),
+                "{e}"
+            );
+            assert!(e.contains("move") && e.contains("away first"), "{e}");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "moved");
+            assert_eq!(recorded(&b).len(), 1);
+            // Rewritten in place by another tool (write and rename over it).
+            let tmp = root.join("b.tmp");
+            std::fs::write(&tmp, "moved, edited").unwrap();
+            std::fs::rename(&tmp, &b).unwrap();
+            let e = undo().err().unwrap();
+            assert!(e.contains("kept"), "{e}");
+            // Moved away: the replaced file comes back, and the result says
+            // the moved entry was not moved back.
+            let away = root.join("away.txt");
+            std::fs::rename(&b, &away).unwrap();
+            let done = undo().unwrap();
+            assert!(done.moved_from.is_none());
+            assert!(done.note.unwrap().contains("is gone"));
+            assert_eq!(done.restored_files, 1);
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "replaced");
+            assert_eq!(std::fs::read_to_string(&away).unwrap(), "moved, edited");
+            assert!(!a.exists());
+            assert!(recorded(&b).is_empty());
+        });
+    }
+
+    /// An empty folder a move replaced comes back once the moved entry is gone.
+    #[test]
+    fn a_move_undo_puts_back_a_replaced_folder_once_the_entry_is_gone() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (moved, dir) = (root.join("moved"), root.join("dir"));
+            std::fs::create_dir(&moved).unwrap();
+            std::fs::write(moved.join("f.txt"), "f").unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            block_on(move_path(s(&moved), s(&dir), true)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let done = undo().unwrap();
+            assert!(done.note.is_some());
+            assert!(dir.is_dir());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(!moved.exists());
+        });
+    }
+
+    /// A move over a file undo cannot hold still happens, says so, and its
+    /// undo still moves the entry back.
+    #[test]
+    fn a_replaced_file_undo_cannot_hold_is_reported() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let (from, to) = (root.join("from.txt"), root.join("to.bin"));
+            std::fs::write(&from, "moved").unwrap();
+            std::fs::write(&to, vec![1u8; 5 * 1024 * 1024]).unwrap();
+            let r = block_on(move_path(s(&from), s(&to), true)).unwrap();
+            assert!(r.undo_note.unwrap().contains("larger than 4 MiB"));
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&from).unwrap(), "moved");
+            assert!(!to.exists());
+        });
+    }
+
+    /// A folder or move undo writes only where the file tools could write
+    /// now: one that would complete a git directory waits, and works once the
+    /// cause is moved away.
+    #[test]
+    fn folder_and_move_undos_complete_no_git_directory() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let x = root.join("x");
+            std::fs::create_dir(&x).unwrap();
+            // The rest of a git directory's layout, made after the change.
+            let git_dir_around_x = || {
+                std::fs::write(x.join("HEAD"), "ref: x\n").unwrap();
+                std::fs::create_dir(x.join("objects")).unwrap();
+            };
+            let refused = |e: String| e.contains("git directory") && e.contains("kept");
+
+            // A deleted empty folder.
+            block_on(make_dir(s(&x.join("refs")))).unwrap();
+            assert!(
+                block_on(delete_path(s(&x.join("refs")), false))
+                    .unwrap()
+                    .undo
+            );
+            git_dir_around_x();
+            let e = undo().err().unwrap();
+            assert!(refused(e.clone()), "{e}");
+            assert!(!x.join("refs").exists());
+            std::fs::remove_file(x.join("HEAD")).unwrap();
+            undo().unwrap();
+            assert!(x.join("refs").is_dir());
+
+            // A move back.
+            crate::agent::snapshot::clear();
+            std::fs::remove_dir(x.join("objects")).unwrap();
+            let y = root.join("y");
+            std::fs::create_dir(&y).unwrap();
+            block_on(move_path(s(&x.join("refs")), s(&y.join("refs")), false)).unwrap();
+            git_dir_around_x();
+            let e = undo().err().unwrap();
+            assert!(refused(e.clone()), "{e}");
+            assert!(y.join("refs").is_dir() && !x.join("refs").exists());
+            std::fs::remove_file(x.join("HEAD")).unwrap();
+            undo().unwrap();
+            assert!(x.join("refs").is_dir() && !y.join("refs").exists());
+
+            // What a delete that stopped part way removed.
+            crate::agent::snapshot::clear();
+            std::fs::remove_dir(x.join("objects")).unwrap();
+            std::fs::write(x.join("refs/r.txt"), "r").unwrap();
+            std::fs::write(x.join("keep.txt"), "keep").unwrap();
+            let snap = crate::agent::snapshot::FolderSnapshot::read(&x).unwrap();
+            std::fs::remove_dir_all(x.join("refs")).unwrap();
+            assert!(crate::agent::snapshot::capture_folder_rest(&x, snap, "delete_path").unwrap());
+            git_dir_around_x();
+            let e = undo().err().unwrap();
+            assert!(refused(e.clone()), "{e}");
+            assert!(!x.join("refs").exists());
+            std::fs::remove_file(x.join("HEAD")).unwrap();
+            undo().unwrap();
+            assert_eq!(std::fs::read_to_string(x.join("refs/r.txt")).unwrap(), "r");
+        });
+    }
+
+    /// A folder the write gates would not let undo write back is still
+    /// deleted, and the result says why undo cannot bring it back; folders
+    /// that only share git's names come back as before.
+    #[test]
+    fn a_folder_undo_could_not_write_back_is_reported() {
+        workspace(|root| {
+            crate::agent::snapshot::clear();
+            let repo = root.join("repo");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+            std::fs::write(repo.join("a.txt"), "a").unwrap();
+            let r = block_on(delete_path(s(&repo), true)).unwrap();
+            assert!(!r.undo && !repo.exists());
+            let note = r.undo_note.unwrap_or_default();
+            assert!(note.contains(".git"), "{note}");
+            assert!(recorded(&repo).is_empty());
+
+            let docs = root.join("docs");
+            for d in ["refs", "objects"] {
+                std::fs::create_dir_all(docs.join(d)).unwrap();
+                std::fs::write(docs.join(d).join("n.md"), d).unwrap();
+            }
+            assert!(block_on(delete_path(s(&docs), true)).unwrap().undo);
+            undo().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(docs.join("refs/n.md")).unwrap(),
+                "refs"
+            );
         });
     }
 

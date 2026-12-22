@@ -742,9 +742,10 @@ Open the **Diagnostics** panel from the menu.
   (next to the title), and a **Report an issue** link opens the GitHub tracker.
 - **Data backup**: take an online backup of the conversation database. The
   backup is compacted, so text you already deleted is not carried into it, and
-  the file is readable only by your account. A database opened by Froglips
-  0.14.37 cannot be opened by 0.14.36 or earlier, so if you may need to go
-  back to an older version, back it up before updating.
+  the file is readable only by your account. A database a newer Froglips has
+  upgraded cannot be opened by an older one (one opened by 0.14.37 cannot be
+  opened by 0.14.36 or earlier), so if you may need to go back to an older
+  version, back it up before updating.
 - **Export / import**: export your conversations, messages, and memory to a
   versioned JSON file, and import one back. The export holds what you can see
   in each chat (hidden agent-run state is left out) and is readable only by
@@ -754,7 +755,9 @@ Open the **Diagnostics** panel from the menu.
   that came with an imported conversation is held in that conversation's
   **Params** panel until you choose **Use as system prompt**. The panel shows
   any invisible characters in it as marks; they and any chat-template tokens
-  are removed when you use it. Imported conversations count as outside
+  are removed when you use it. A file is refused when one conversation's
+  system prompt and system messages together pass the 1 MiB limit that
+  conversation settings have. Imported conversations count as outside
   content: Auto memory holds facts from them for review, and a request to a
   site an imported message names asks first.
 - **Deleting a conversation** also deletes its conversation-scoped memories and
@@ -791,7 +794,7 @@ First loads download weights from HuggingFace into `~/.cache/huggingface/hub`; a
 The message under the model picker gives the reason. Froglips refuses MLX models that ship their own Python code, since that code would run on your Mac; pick another build of the model (most `mlx-community` repos need none). A model that is only partly downloaded is finished first, so the first Start can take a while.
 
 **llmpm will not serve a model**
-Froglips refuses llmpm models that ship their own Python code, because llmpm would run that code on your Mac; pick a GGUF build of the model instead. If the server stops while loading, the message shows the last lines llmpm printed. After quitting Froglips or stopping the server, press **Serve** again before chatting with the llmpm model.
+Froglips refuses llmpm models that ship their own Python code, or whose settings point at code outside the model folder, and adapters that load a base model from outside their folder, because llmpm would run that code on your Mac; pick a GGUF build of the full model instead. llmpm models are also served only while the macOS sandbox works; when it does not, Diagnostics shows why. If the server stops while loading, the message shows the last lines llmpm printed. After quitting Froglips or stopping the server, press **Serve** again before chatting with the llmpm model.
 
 **"This can only be done from the main Froglips window"**
 Detached conversation windows can chat, run the agent and pick models, but MCP servers, API keys, backend and other settings, llmpm installs, model deletions and app updates are managed from the main window.

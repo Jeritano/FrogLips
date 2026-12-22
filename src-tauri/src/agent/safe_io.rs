@@ -101,6 +101,47 @@ pub(crate) fn write(path: &Path, bytes: &[u8], must_be_new: bool, mode: u32) -> 
     f.sync_all()
 }
 
+/// Create the new file `path` holding `bytes` with exactly the permission bits
+/// `mode & 0o777` (the umask does not apply), handed to the drive but not
+/// flushed from its cache: one of a batch that [`flush_batch`] makes durable.
+/// The file is removed again when a step after creating it fails.
+pub(crate) fn write_new_in_batch(path: &Path, bytes: &[u8], mode: u32) -> Result<File> {
+    // Owner-only while it is filled, so it is never wider than `mode`.
+    let mut f = open_write(path, true, 0o600)?;
+    let mut fill = || -> Result<()> {
+        f.write_all(bytes)?;
+        let fd = f.as_raw_fd();
+        // SAFETY: `fd` is an open file descriptor for the duration of the calls.
+        if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0
+            || unsafe { libc::fsync(fd) } != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    };
+    if let Err(e) = fill() {
+        let _ = Entry::open(path).and_then(|e| e.remove_file());
+        return Err(e);
+    }
+    Ok(f)
+}
+
+/// [`write_new_in_batch`] for one file, flushed to disk.
+pub(crate) fn write_new_exact(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let f = write_new_in_batch(path, bytes, mode)?;
+    if let Err(e) = flush_batch(&f) {
+        let _ = Entry::open(path).and_then(|e| e.remove_file());
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Make every file of a batch durable: a full flush (`F_FULLFSYNC` on macOS)
+/// through the last one written empties the drive cache for all of them.
+pub(crate) fn flush_batch(last: &File) -> Result<()> {
+    last.sync_all()
+}
+
 /// What an entry is, read without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -114,6 +155,10 @@ pub(crate) enum Kind {
 pub(crate) struct Meta {
     pub kind: Kind,
     pub size: u64,
+    /// Permission bits (`0o777`).
+    pub mode: u32,
+    /// Device and inode: the same pair is the same file, under any name.
+    pub id: (u64, u64),
 }
 
 fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
@@ -141,6 +186,9 @@ fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
     Ok(Meta {
         kind,
         size: st.st_size.max(0) as u64,
+        mode: u32::from(st.st_mode) & 0o777,
+        #[allow(clippy::unnecessary_cast)]
+        id: (st.st_dev as u64, st.st_ino as u64),
     })
 }
 
@@ -252,6 +300,23 @@ impl Entry {
 
     pub(crate) fn remove_file(&self) -> Result<()> {
         unlink_at(self.dir(), &self.name, 0)
+    }
+
+    /// Set the permission bits of this entry; a symlink here is never followed.
+    pub(crate) fn set_mode(&self, mode: u32) -> Result<()> {
+        // SAFETY: `name` is NUL-terminated.
+        let rc = unsafe {
+            libc::fchmodat(
+                self.dir(),
+                self.name.as_ptr(),
+                (mode & 0o7777) as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub(crate) fn remove_empty_dir(&self) -> Result<()> {

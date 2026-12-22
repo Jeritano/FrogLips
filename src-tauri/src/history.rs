@@ -141,6 +141,9 @@ pub(crate) fn ensure_vec_tables_present(conn: &Connection) -> Result<()> {
     if !vec0_available() {
         return Ok(());
     }
+    // Embeddings of deleted rows never outlive a boot; a failure here never
+    // stops the backfills below.
+    purge_orphan_vec_rows_best_effort(conn);
     // RAG chunks (every row has a NOT NULL embedding).
     if table_exists(conn, "rag_chunks")? {
         if let Some(dim) = infer_dim(conn, "rag_chunks", "1=1") {
@@ -156,6 +159,47 @@ pub(crate) fn ensure_vec_tables_present(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether vec0 is usable on `conn` itself, independent of the process flag.
+fn vec0_on(conn: &Connection) -> bool {
+    conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0))
+        .is_ok()
+}
+
+/// Remove vector rows whose source row is gone: a memory or chunk deleted
+/// while vec0 was unavailable leaves its embedding behind otherwise. Returns
+/// the number of rows removed. A connection without vec0 changes nothing.
+pub(crate) fn purge_orphan_vec_rows(conn: &Connection) -> Result<usize> {
+    if !vec0_on(conn) {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for (vec_table, pk, source) in [
+        (VEC_MEMORIES, "memory_id", "memories"),
+        (VEC_RAG_CHUNKS, "chunk_id", "rag_chunks"),
+    ] {
+        if table_exists(conn, vec_table)? && table_exists(conn, source)? {
+            removed += conn.execute(
+                &format!("DELETE FROM {vec_table} WHERE {pk} NOT IN (SELECT id FROM {source})"),
+                [],
+            )?;
+        }
+    }
+    Ok(removed)
+}
+
+/// [`purge_orphan_vec_rows`], logging a failure instead of returning it: the
+/// vector tables are a derived index, so a fault in them never stops the
+/// database from opening, and the next boot tries again.
+fn purge_orphan_vec_rows_best_effort(conn: &Connection) {
+    if let Err(e) = purge_orphan_vec_rows(conn) {
+        crate::diagnostics::warn_with(
+            "db",
+            "removing vectors of deleted rows failed (retried at next start)",
+            serde_json::json!({ "error": e.to_string() }),
+        );
+    }
 }
 
 /// Pure-SQL backfill of `vec_rag_chunks` from `rag_chunks` for rows whose
@@ -1381,6 +1425,17 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    // v36 — embeddings of deleted memories and chunks are removed. Earlier
+    // rungs ran before the vector index was known to be available and so
+    // deleted rows without their vectors. Idempotent, and a no-op where the
+    // vector index is unavailable or fails (the boot-time repair retries it).
+    Migration {
+        version: 36,
+        apply: |conn| {
+            purge_orphan_vec_rows_best_effort(conn);
+            Ok(())
+        },
+    },
 ];
 
 /// Add the additive `conv_id INTEGER` sibling column to `table`, preferring an
@@ -1886,6 +1941,43 @@ pub(crate) fn ensure_images_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Bring the schema connection up to date: run the migration ladder, record
+/// whether vec0 works, then create and repair the vector tables.
+fn prepare_schema(conn: &Connection) -> Result<()> {
+    // The ladder runs before the probe, so the older rungs skip their vector
+    // work and a fault in the derived vector index never stops the database
+    // from opening. The v36 rung and the repair below remove the vectors of
+    // rows those rungs deleted.
+    setup_schema(conn)?;
+    // A build/link without vec0 (or an SQLite too old) leaves VEC0_AVAILABLE
+    // false → every vector query uses the linear fallback.
+    match conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
+        Ok(ver) => {
+            VEC0_AVAILABLE.store(true, Ordering::Relaxed);
+            crate::diagnostics::info("db", &format!("sqlite-vec available: {ver}"));
+        }
+        Err(e) => {
+            VEC0_AVAILABLE.store(false, Ordering::Relaxed);
+            crate::diagnostics::warn_with(
+                "db",
+                "sqlite-vec (vec0) unavailable — vector search uses linear fallback",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+        }
+    }
+    // Runtime backfill: user_version advances even when the vec0 rungs were
+    // skipped (guarded best-effort), so idempotently create + backfill any
+    // missing vec tables here on every boot.
+    if let Err(e) = ensure_vec_tables_present(conn) {
+        crate::diagnostics::warn_with(
+            "db",
+            "ensure_vec_tables_present failed (non-fatal; linear fallback active)",
+            serde_json::json!({ "error": e.to_string() }),
+        );
+    }
+    Ok(())
+}
+
 fn build_pool() -> Result<Pool<SqliteManager>> {
     // CRITICAL: register the vec0 auto-extension BEFORE any connection opens —
     // including the integrity probe + schema connection below — so every
@@ -1900,34 +1992,7 @@ fn build_pool() -> Result<Pool<SqliteManager>> {
     }
     {
         let conn = Connection::open(&path).context("schema setup connection")?;
-        setup_schema(&conn)?;
-        // Probe vec0 availability on the schema connection and record it. A
-        // build/link without vec0 (or an SQLite too old) leaves VEC0_AVAILABLE
-        // false → every vector query uses the preserved linear fallback.
-        match conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
-            Ok(ver) => {
-                VEC0_AVAILABLE.store(true, Ordering::Relaxed);
-                crate::diagnostics::info("db", &format!("sqlite-vec available: {ver}"));
-            }
-            Err(e) => {
-                VEC0_AVAILABLE.store(false, Ordering::Relaxed);
-                crate::diagnostics::warn_with(
-                    "db",
-                    "sqlite-vec (vec0) unavailable — vector search uses linear fallback",
-                    serde_json::json!({ "error": e.to_string() }),
-                );
-            }
-        }
-        // Runtime backfill: user_version advances even when the vec0 rungs were
-        // skipped (guarded best-effort), so idempotently create + backfill any
-        // missing vec tables here on every boot.
-        if let Err(e) = ensure_vec_tables_present(&conn) {
-            crate::diagnostics::warn_with(
-                "db",
-                "ensure_vec_tables_present failed (non-fatal; linear fallback active)",
-                serde_json::json!({ "error": e.to_string() }),
-            );
-        }
+        prepare_schema(&conn)?;
     }
     let manager = SqliteManager { path };
     // Pool sized for concurrent IPC handlers + background workers (scheduler,
@@ -4086,6 +4151,169 @@ mod tests {
         assert_eq!(mems, vec!["keep".to_string()]);
         assert!(column_exists(&conn, "rag_corpora", "filter_glob").unwrap());
         assert!(column_exists(&conn, "rag_corpora", "committed_max_id").unwrap());
+    }
+
+    /// Memory and chunk ids that have a row in their vector table.
+    fn vec_ids(conn: &Connection) -> (Vec<i64>, Vec<i64>) {
+        let ids = |table: &str, sql: &str| -> Vec<i64> {
+            if !table_exists(conn, table).unwrap() {
+                return Vec::new();
+            }
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        (
+            ids(
+                VEC_MEMORIES,
+                &format!("SELECT memory_id FROM {VEC_MEMORIES} ORDER BY 1"),
+            ),
+            ids(
+                VEC_RAG_CHUNKS,
+                &format!("SELECT chunk_id FROM {VEC_RAG_CHUNKS} ORDER BY 1"),
+            ),
+        )
+    }
+
+    /// Two memories and two chunks with vectors; one of each is then deleted
+    /// without its vector, as a delete that ran without vec0 left them.
+    /// Returns the ids that stay.
+    fn seed_vectors_with_orphans(conn: &Connection) -> (i64, i64) {
+        let blob = crate::util::vec_to_blob(&[0.6f32, 0.8]);
+        conn.execute_batch(
+            "INSERT INTO rag_corpora (name, root_path, chunk_count, created_at, updated_at)
+             VALUES ('c', '/tmp', 0, 0, 0);",
+        )
+        .unwrap();
+        let corpus = conn.last_insert_rowid();
+        let mut mems = Vec::new();
+        let mut chunks = Vec::new();
+        for i in 0..2 {
+            conn.execute(
+                "INSERT INTO memories (content, tags, status, created_at, embedding, scope)
+                 VALUES (?1, '', 'active', 0, ?2, 'global')",
+                params![format!("m{i}"), blob],
+            )
+            .unwrap();
+            mems.push(conn.last_insert_rowid());
+            conn.execute(
+                "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
+                 VALUES (?1, 'p', 0, 1, 't', ?2)",
+                params![corpus, blob],
+            )
+            .unwrap();
+            chunks.push(conn.last_insert_rowid());
+        }
+        ensure_vec_tables_present(conn).unwrap();
+        assert_eq!(vec_ids(conn), (mems.clone(), chunks.clone()));
+        conn.execute("DELETE FROM memories WHERE id = ?1", params![mems[0]])
+            .unwrap();
+        conn.execute("DELETE FROM rag_chunks WHERE id = ?1", params![chunks[0]])
+            .unwrap();
+        (mems[1], chunks[1])
+    }
+
+    /// The v36 rung removes vectors whose memory or chunk is gone, on a
+    /// database that already passed v33, and keeps every other vector.
+    #[test]
+    fn v36_rung_removes_vectors_of_deleted_rows() {
+        let conn = test_open_in_memory_with_vec();
+        if !vec0_on(&conn) {
+            return;
+        }
+        run_migrations(&conn).expect("full schema");
+        let (mem, chunk) = seed_vectors_with_orphans(&conn);
+        conn.execute_batch("PRAGMA user_version = 35;").unwrap();
+        run_migrations(&conn).expect("upgrade across v36");
+        assert_eq!(user_version(&conn), latest_version());
+        assert_eq!(vec_ids(&conn), (vec![mem], vec![chunk]));
+        // Re-running the rung changes nothing.
+        assert_eq!(purge_orphan_vec_rows(&conn).unwrap(), 0);
+        assert_eq!(vec_ids(&conn), (vec![mem], vec![chunk]));
+    }
+
+    /// Every boot repairs vectors left by a delete that skipped them, also on
+    /// a database already at the latest version.
+    #[test]
+    fn boot_repair_removes_vectors_of_deleted_rows() {
+        let conn = test_open_in_memory_with_vec();
+        if !vec0_on(&conn) {
+            return;
+        }
+        run_migrations(&conn).expect("full schema");
+        let (mem, chunk) = seed_vectors_with_orphans(&conn);
+        prepare_schema(&conn).expect("boot");
+        assert_eq!(vec_ids(&conn), (vec![mem], vec![chunk]));
+    }
+
+    /// Upgrading a v32 database the way the app boots: the conversation
+    /// memories orphaned by an earlier delete lose their vectors too.
+    #[test]
+    fn upgrade_from_v32_drops_orphan_memory_vectors() {
+        let conn = test_open_in_memory_with_vec();
+        if !vec0_on(&conn) {
+            return;
+        }
+        run_migrations(&conn).expect("full schema");
+        let blob = crate::util::vec_to_blob(&[1.0f32, 0.0]);
+        for (content, scope) in [("orphan", "conversation"), ("keep", "global")] {
+            conn.execute(
+                "INSERT INTO memories (content, conversation_id, tags, status, created_at, embedding, scope)
+                 VALUES (?1, NULL, '', 'active', 0, ?2, ?3)",
+                params![content, blob, scope],
+            )
+            .unwrap();
+        }
+        ensure_vec_tables_present(&conn).unwrap();
+        conn.execute_batch("PRAGMA user_version = 32;").unwrap();
+        prepare_schema(&conn).expect("boot across v33");
+        let kept: i64 = conn
+            .query_row("SELECT id FROM memories WHERE content = 'keep'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(vec_ids(&conn).0, vec![kept]);
+    }
+
+    /// A vector table the purge cannot clean neither stops the upgrade nor
+    /// the backfill of the other vector table.
+    #[test]
+    fn a_failing_vector_purge_never_stops_the_database_or_the_backfill() {
+        let conn = test_open_in_memory_with_vec();
+        if !vec0_on(&conn) {
+            return;
+        }
+        run_migrations(&conn).expect("full schema");
+        // A table under the vector name without the expected column.
+        conn.execute_batch(&format!("CREATE TABLE {VEC_MEMORIES} (x INTEGER);"))
+            .unwrap();
+        assert!(purge_orphan_vec_rows(&conn).is_err());
+        conn.execute_batch(
+            "INSERT INTO rag_corpora (name, root_path, chunk_count, created_at, updated_at)
+             VALUES ('c', '/tmp', 0, 0, 0);",
+        )
+        .unwrap();
+        let corpus = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
+             VALUES (?1, 'p', 0, 1, 't', ?2)",
+            params![corpus, crate::util::vec_to_blob(&[0.6f32, 0.8])],
+        )
+        .unwrap();
+        let chunk = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA user_version = 35;").unwrap();
+        run_migrations(&conn).expect("upgrade across v36");
+        assert_eq!(user_version(&conn), latest_version());
+        ensure_vec_tables_present(&conn).expect("boot repair");
+        let indexed: i64 = conn
+            .query_row(&format!("SELECT chunk_id FROM {VEC_RAG_CHUNKS}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(indexed, chunk);
     }
 
     /// A fresh DB run through the ladder lands on the final user_version with

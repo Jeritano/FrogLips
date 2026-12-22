@@ -34,7 +34,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Signing material must live only in the protected `release` environment.
+  # This job names no environment, so these names resolve only to repository
+  # (or organization) secrets: if any of them is set there, nothing is built,
+  # signed or published. Only true/false reaches the step, never a value.
+  # It does not stop another workflow from reading such secrets; deleting
+  # them from the repository settings does.
+  secrets-scope:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Refuse signing secrets outside the release environment
+        env:
+          OUTSIDE_RELEASE_ENV: >-
+            ${{ secrets.APPLE_CERTIFICATE != ''
+            || secrets.APPLE_CERTIFICATE_PASSWORD != ''
+            || secrets.APPLE_ID != ''
+            || secrets.APPLE_PASSWORD != ''
+            || secrets.APPLE_SIGNING_IDENTITY != ''
+            || secrets.APPLE_TEAM_ID != ''
+            || secrets.TAURI_SIGNING_PRIVATE_KEY != ''
+            || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          if [ "$OUTSIDE_RELEASE_ENV" != "false" ]; then
+            echo "::error::signing secrets are stored as repository or organization secrets; delete them there and keep them only in the protected release environment (docs/RELEASE_PROCESS.md, CI secrets)"
+            exit 1
+          fi
+
   build:
+    needs: secrets-scope
     runs-on: macos-15
     # Build job only emits workflow artifacts via actions/upload-artifact,
     # which uses an internal API and does not need `contents: write`.

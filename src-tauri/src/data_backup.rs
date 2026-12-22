@@ -410,8 +410,18 @@ fn drop_run_copies<'a>(
     let copy_of_next: Vec<bool> = (0..n)
         .map(|i| i + 1 < n && !hidden[i] && !hidden[i + 1] && is_final_copy(msgs[i], msgs[i + 1]))
         .collect();
+    // Equal texts get the same number, so comparing two texts costs O(1).
+    let mut numbers: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let text_no: Vec<usize> = msgs
+        .iter()
+        .map(|m| {
+            let next = numbers.len();
+            *numbers.entry(m.content.as_str()).or_insert(next)
+        })
+        .collect();
     let mut kept: Vec<(&ExportMessage, Option<&str>)> = Vec::with_capacity(n);
-    let mut earlier: Vec<&str> = Vec::new();
+    // Text numbers of the replies kept so far, in order.
+    let mut earlier: Vec<usize> = Vec::new();
     let mut skipped = 0usize;
     let mut start = 0usize;
     while start < n {
@@ -430,16 +440,9 @@ fn drop_run_copies<'a>(
             }
             let is_run = (j..end).any(|x| hidden[x] || copy_of_next[x]);
             if is_run {
-                let block = &msgs[lead..j];
-                history_copies = (1..=block.len().min(earlier.len()))
-                    .rev()
-                    .find(|&k| {
-                        block[..k]
-                            .iter()
-                            .zip(&earlier[earlier.len() - k..])
-                            .all(|(m, e)| m.content == *e)
-                    })
-                    .unwrap_or(0);
+                let block = &text_no[lead..j];
+                let tail = &earlier[earlier.len().saturating_sub(block.len())..];
+                history_copies = longest_prefix_ending(block, tail);
             }
         }
         let mut carried: Option<&str> = None;
@@ -458,13 +461,50 @@ fn drop_run_copies<'a>(
             let model = m.model.as_deref().or(carried.take());
             kept.push((m, model));
             if m.role == "assistant" {
-                earlier.push(m.content.as_str());
+                earlier.push(text_no[x]);
             }
         }
         start = end;
     }
     (kept, skipped)
 }
+
+/// Length of the longest prefix of `pattern` that `text` ends with, in time
+/// linear in both lengths (the Knuth-Morris-Pratt failure function).
+fn longest_prefix_ending(pattern: &[usize], text: &[usize]) -> usize {
+    if pattern.is_empty() {
+        return 0;
+    }
+    let mut fail = vec![0usize; pattern.len()];
+    let mut k = 0;
+    for i in 1..pattern.len() {
+        while k > 0 && pattern[i] != pattern[k] {
+            k = fail[k - 1];
+        }
+        if pattern[i] == pattern[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut q = 0;
+    for &c in text {
+        if q == pattern.len() {
+            q = fail[q - 1];
+        }
+        while q > 0 && pattern[q] != c {
+            q = fail[q - 1];
+        }
+        if pattern[q] == c {
+            q += 1;
+        }
+    }
+    q
+}
+
+/// Distinct system messages of one conversation that are looked for inside
+/// its own prompt. Later ones are always held: holding a text twice is
+/// harmless, and the bound keeps the search linear in the file size.
+const PROMPT_CONTAINMENT_CHECKS: usize = 8;
 
 /// Params as stored for an imported conversation: validated like a live
 /// update, with any system prompt moved under [`HELD_SYSTEM_PROMPT_KEY`] (plus
@@ -490,12 +530,36 @@ fn hold_system_prompt(
             }
         }
     }
-    // A system message already carried by the prompt (an auto-continue
-    // summary is stored both ways) is held once.
+    let too_large = || {
+        anyhow!(
+            "import rejected: a conversation's system prompt and system messages together \
+             exceed {} bytes",
+            crate::commands::MAX_MESSAGE_BYTES
+        )
+    };
+    let prompt_parts = parts.len();
+    let prompt_len: usize = parts.iter().map(String::len).sum();
+    let mut joined_len = prompt_len + 2 * prompt_parts.saturating_sub(1);
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut checks = 0usize;
     for m in held_system {
-        if !m.trim().is_empty() && !parts.iter().any(|p| p.contains(m.trim())) {
-            parts.push((*m).to_string());
+        let text = m.trim();
+        if text.is_empty() || !seen.insert(text) {
+            continue;
         }
+        // A system message already carried by the prompt (an auto-continue
+        // summary is stored both ways) is held once.
+        if checks < PROMPT_CONTAINMENT_CHECKS && text.len() <= prompt_len {
+            checks += 1;
+            if parts[..prompt_parts].iter().any(|p| p.contains(text)) {
+                continue;
+            }
+        }
+        joined_len += m.len() + if parts.is_empty() { 0 } else { 2 };
+        if joined_len > crate::commands::MAX_MESSAGE_BYTES {
+            return Err(too_large());
+        }
+        parts.push((*m).to_string());
     }
     let held = !parts.is_empty();
     if held {
@@ -509,6 +573,8 @@ fn hold_system_prompt(
     } else {
         Some(serde_json::Value::Object(obj).to_string())
     };
+    // The stored params obey the same cap as a live update.
+    crate::commands::check_params(out.as_deref()).map_err(|_| too_large())?;
     Ok((out, held))
 }
 
@@ -527,27 +593,50 @@ pub fn parse_export(text: &str) -> Result<ExportDoc> {
     Ok(doc)
 }
 
-/// Additively import `doc` into `conn` inside a single transaction. Existing
-/// rows are never touched; every imported row gets a fresh id and message /
-/// memory references are remapped onto the new conversation ids. On any error
-/// the transaction rolls back, leaving the DB unchanged.
-pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSummary> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .context("begin import transaction")?;
-    let mut sum = ImportSummary::default();
-    // Maps source conversation id -> freshly assigned id in this DB.
-    let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+/// One conversation of an import, checked and ready to insert.
+struct PlannedConversation<'a> {
+    conv: &'a ExportConversation,
+    params: Option<String>,
+    messages: Vec<(&'a ExportMessage, Option<&'a str>)>,
+}
 
+/// One memory of an import, checked and ready to insert.
+struct PlannedMemory<'a> {
+    mem: &'a ExportMemory,
+    content: String,
+    status: &'static str,
+    project_root: Option<&'a str>,
+}
+
+/// Everything an import will write, worked out before the database is
+/// touched, with the counts known so far.
+struct ImportPlan<'a> {
+    conversations: Vec<PlannedConversation<'a>>,
+    memories: Vec<PlannedMemory<'a>>,
+    summary: ImportSummary,
+}
+
+/// Validate `doc` and decide every row it adds, without the database: the
+/// same checks as live writes, run copies left out, system prompts held.
+/// Work here is linear in the size of the document.
+fn plan_import(doc: &ExportDoc) -> Result<ImportPlan<'_>> {
+    let mut summary = ImportSummary::default();
+    let mut conversations = Vec::with_capacity(doc.conversations.len());
     for conv in &doc.conversations {
         if conv.title.chars().count() > crate::commands::MAX_TITLE_LEN {
             bail!("import rejected: conversation title too long");
         }
+        crate::commands::check_model_name(conv.model.as_deref())
+            .map_err(|e| anyhow!("import rejected: conversation {e}"))?;
         // Hidden agent-run rows never reach the transcript (dropped by
         // `drop_run_copies`, which needs their positions).
         let mut cands: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
         let mut held_system: Vec<&str> = Vec::new();
         for m in &conv.messages {
+            // Checked on every row: a hidden row's model can pass to the reply
+            // that is kept.
+            crate::commands::check_model_name(m.model.as_deref())
+                .map_err(|e| anyhow!("import rejected: message {e}"))?;
             if !doc.visible_only && is_hidden_run_row(m) {
                 cands.push(m);
                 continue;
@@ -565,60 +654,43 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
             }
             cands.push(m);
         }
-        let kept = if doc.visible_only {
+        let messages = if doc.visible_only {
             cands.into_iter().map(|m| (m, m.model.as_deref())).collect()
         } else {
             let (kept, skipped) = drop_run_copies(&cands);
-            sum.hidden_rows_skipped += skipped;
+            summary.hidden_rows_skipped += skipped;
             kept
         };
         let (params, held) = hold_system_prompt(conv.params.as_deref(), &held_system)?;
         if held {
-            sum.system_prompts_held += 1;
+            summary.system_prompts_held += 1;
         }
-        tx.execute(
-            "INSERT INTO conversations (title, model, created_at, params)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![conv.title, conv.model, conv.created_at, params],
-        )?;
-        let new_id = tx.last_insert_rowid();
-        id_map.insert(conv.id, new_id);
-        sum.conversations += 1;
-        for (m, model) in kept {
-            tx.execute(
-                "INSERT INTO messages
-                    (conversation_id, role, content, created_at, model, images, provenance)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    new_id,
-                    m.role,
-                    m.content,
-                    m.created_at,
-                    model,
-                    m.images,
-                    imported_provenance(&m.role)
-                ],
-            )?;
-            sum.messages += 1;
-        }
+        conversations.push(PlannedConversation {
+            conv,
+            params,
+            messages,
+        });
     }
 
+    let source_ids: std::collections::HashSet<i64> =
+        doc.conversations.iter().map(|c| c.id).collect();
+    let mut memories = Vec::with_capacity(doc.memories.len());
     for mem in &doc.memories {
-        // Remap the source conversation id; the link is dropped when the
-        // referenced conversation isn't part of this import.
-        let conv_id = mem
+        // The link is dropped when the referenced conversation isn't part of
+        // this import.
+        let has_conversation = mem
             .conversation_id
-            .and_then(|src| id_map.get(&src).copied());
-        // A conversation-scoped memory without its conversation could never
-        // be listed or removed: leave it out.
+            .is_some_and(|src| source_ids.contains(&src));
         if !matches!(mem.scope.as_str(), "global" | "project" | "conversation") {
             bail!("import rejected: invalid memory scope {:?}", mem.scope);
         }
         if !matches!(mem.status.as_str(), "active" | "pending" | "archived") {
             bail!("import rejected: invalid memory status {:?}", mem.status);
         }
-        if mem.scope == "conversation" && conv_id.is_none() {
-            sum.memories_skipped += 1;
+        // A conversation-scoped memory without its conversation could never
+        // be listed or removed: leave it out.
+        if mem.scope == "conversation" && !has_conversation {
+            summary.memories_skipped += 1;
             continue;
         }
         // Same checks as the live `add_memory` command.
@@ -628,7 +700,7 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
             &mem.status,
             &mem.scope,
             mem.project_root.as_deref(),
-            conv_id.is_some(),
+            has_conversation,
         )
         .map_err(|e| anyhow!("import rejected: memory {e}"))?;
         // A file is not trusted to decide what the model recalls: every
@@ -636,7 +708,7 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         let status = if mem.status == "archived" {
             "archived"
         } else {
-            sum.memories_pending += 1;
+            summary.memories_pending += 1;
             "pending"
         };
         let project_root = if mem.scope == "project" {
@@ -644,26 +716,97 @@ pub fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSumm
         } else {
             None
         };
-        tx.execute(
+        memories.push(PlannedMemory {
+            mem,
+            content,
+            status,
+            project_root,
+        });
+    }
+    Ok(ImportPlan {
+        conversations,
+        memories,
+        summary,
+    })
+}
+
+/// Insert a planned import inside a single transaction. Existing rows are
+/// never touched; every imported row gets a fresh id and memory references
+/// are remapped onto the new conversation ids. On any error the transaction
+/// rolls back, leaving the DB unchanged.
+fn write_import(conn: &mut Connection, plan: ImportPlan<'_>) -> Result<ImportSummary> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("begin import transaction")?;
+    let mut sum = plan.summary;
+    // Maps source conversation id -> freshly assigned id in this DB.
+    let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    {
+        let mut insert_conv = tx.prepare_cached(
+            "INSERT INTO conversations (title, model, created_at, params)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let mut insert_msg = tx.prepare_cached(
+            "INSERT INTO messages
+                (conversation_id, role, content, created_at, model, images, provenance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for planned in &plan.conversations {
+            let conv = planned.conv;
+            let new_id = insert_conv.insert(params![
+                conv.title,
+                conv.model,
+                conv.created_at,
+                planned.params
+            ])?;
+            id_map.insert(conv.id, new_id);
+            sum.conversations += 1;
+            for (m, model) in &planned.messages {
+                insert_msg.execute(params![
+                    new_id,
+                    m.role,
+                    m.content,
+                    m.created_at,
+                    model,
+                    m.images,
+                    imported_provenance(&m.role)
+                ])?;
+                sum.messages += 1;
+            }
+        }
+        let mut insert_mem = tx.prepare_cached(
             "INSERT INTO memories
                 (content, conversation_id, source_msg_id, tags, embedding, status,
                  created_at, scope, project_root)
              VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7)",
-            params![
-                content,
+        )?;
+        for planned in &plan.memories {
+            let mem = planned.mem;
+            let conv_id = mem
+                .conversation_id
+                .and_then(|src| id_map.get(&src).copied());
+            insert_mem.execute(params![
+                planned.content,
                 conv_id,
                 mem.tags,
-                status,
+                planned.status,
                 mem.created_at,
                 mem.scope,
-                project_root,
-            ],
-        )?;
-        sum.memories += 1;
+                planned.project_root,
+            ])?;
+            sum.memories += 1;
+        }
     }
-
     tx.commit().context("commit import transaction")?;
     Ok(sum)
+}
+
+/// Additively import `doc` into `conn`: [`plan_import`] then
+/// [`write_import`]. On any error the DB is left unchanged.
+#[cfg(test)]
+fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSummary> {
+    let plan = plan_import(doc)?;
+    write_import(conn, plan)
 }
 
 /// Hard cap on an import file. The whole file is read into memory then parsed,
@@ -685,14 +828,18 @@ pub fn import_data(src: &Path) -> Result<ImportSummary> {
     let text = std::fs::read_to_string(src)
         .with_context(|| format!("read export file {}", src.display()))?;
     let doc = parse_export(&text)?;
-    // WS3 single-writer gate: `apply_import` opens its own IMMEDIATE transaction,
+    drop(text);
+    // Every check and decision is made before the write lock is taken, so
+    // other writers wait only for the inserts.
+    let plan = plan_import(&doc)?;
+    // WS3 single-writer gate: `write_import` opens its own IMMEDIATE transaction,
     // so it is a WRITER and must hold WRITE_LOCK like every other writer — opening
     // it un-gated lets it collide with a concurrent `with_write` writer (the loser
     // burns busy_timeout then fails SQLITE_BUSY). Pull the pooled connection FIRST,
     // then take the lock (matching `with_write`'s acquisition order so we never
     // hold the global lock while waiting on a pool slot).
     let mut conn = get_db()?;
-    with_write_lock(|| apply_import(&mut conn, &doc))
+    with_write_lock(|| write_import(&mut conn, plan))
 }
 
 #[cfg(test)]
@@ -1278,6 +1425,137 @@ mod tests {
         assert!(rec("assistant").get("allOutside").is_none());
     }
 
+    /// The linear overlap search finds the same overlap as checking every
+    /// length from the longest down.
+    #[test]
+    fn overlap_search_matches_the_direct_check() {
+        let direct = |p: &[usize], t: &[usize]| -> usize {
+            (1..=p.len().min(t.len()))
+                .rev()
+                .find(|&k| p[..k] == t[t.len() - k..])
+                .unwrap_or(0)
+        };
+        let mut seed = 7u64;
+        for _ in 0..3000 {
+            let mut next = |m: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) % m) as usize
+            };
+            let alphabet = 1 + next(3) as u64;
+            let p: Vec<usize> = (0..next(9)).map(|_| next(alphabet)).collect();
+            let t: Vec<usize> = (0..next(9)).map(|_| next(alphabet)).collect();
+            assert_eq!(longest_prefix_ending(&p, &t), direct(&p, &t), "{p:?} {t:?}");
+        }
+    }
+
+    fn timed_msg(role: &str, content: &str, created_at: i64) -> ExportMessage {
+        ExportMessage {
+            role: role.into(),
+            content: content.into(),
+            created_at,
+            model: None,
+            images: None,
+        }
+    }
+
+    /// A legacy file built so that every candidate copy length fails late is
+    /// planned in linear time, and its replies are kept.
+    #[test]
+    fn crafted_run_copies_are_planned_in_linear_time() {
+        let n = 60_000;
+        let mut messages = vec![timed_msg("user", "start", 0)];
+        let mut t = 0;
+        for i in 0..n {
+            t += 1_000;
+            let text = if i + 1 == n { "b" } else { "a" };
+            messages.push(timed_msg("assistant", text, t));
+        }
+        messages.push(timed_msg("user", "again", t + 1_000));
+        for _ in 0..n {
+            t += 1_000;
+            messages.push(timed_msg("assistant", "a", t));
+        }
+        messages.push(timed_msg("tool", "output", t + 1_000));
+        let mut c = conv(1, None, &[]);
+        c.messages = messages;
+        let d = doc(vec![c], vec![], false);
+        let started = std::time::Instant::now();
+        let plan = plan_import(&d).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(plan.conversations[0].messages.len(), 2 * n + 2);
+        assert_eq!(plan.summary.hidden_rows_skipped, 1);
+    }
+
+    /// Many distinct system messages are merged in linear time; repeats are
+    /// held once.
+    #[test]
+    fn many_system_messages_are_merged_in_linear_time() {
+        let texts: Vec<String> = (0..60_000).map(|i| format!("note {i}")).collect();
+        let mut held: Vec<&str> = texts.iter().map(String::as_str).collect();
+        held.push("note 7");
+        let params = serde_json::json!({ "system_prompt": "base" }).to_string();
+        let started = std::time::Instant::now();
+        let (out, was_held) = hold_system_prompt(Some(&params), &held).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(was_held);
+        let v: serde_json::Value = serde_json::from_str(&out.unwrap()).unwrap();
+        let merged = v[HELD_SYSTEM_PROMPT_KEY].as_str().unwrap();
+        assert_eq!(merged.split("\n\n").count(), 60_001);
+        assert_eq!(merged.matches("note 7\n\n").count(), 1);
+    }
+
+    /// Stored params keep the live 1 MiB cap after system messages are merged
+    /// in: a file whose merged prompt would pass it is refused, and nothing
+    /// is imported.
+    #[test]
+    fn merged_system_prompt_obeys_the_params_cap() {
+        let quarter = crate::commands::MAX_MESSAGE_BYTES / 4;
+        let parts: Vec<String> = (0..5).map(|i| format!("{i}").repeat(quarter)).collect();
+        let msgs: Vec<(&str, &str)> = parts.iter().map(|p| ("system", p.as_str())).collect();
+        let mut dst = seed_db();
+        let e = apply_import(&mut dst, &doc(vec![conv(1, None, &msgs)], vec![], true))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("system prompt and system messages"), "{e}");
+        let n: i64 = dst
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // Escaping counts too: the stored JSON text is what the cap measures.
+        let quotes = "\"".repeat(crate::commands::MAX_MESSAGE_BYTES * 6 / 10);
+        let e = apply_import(
+            &mut dst,
+            &doc(
+                vec![conv(1, None, &[("system", quotes.as_str())])],
+                vec![],
+                true,
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("system prompt and system messages"), "{e}");
+
+        // Merged prompts under the cap import as before.
+        let fits: Vec<(&str, &str)> = msgs[..3].to_vec();
+        let sum = apply_import(&mut dst, &doc(vec![conv(2, None, &fits)], vec![], true)).unwrap();
+        assert_eq!(sum.system_prompts_held, 1);
+        let p: String = dst
+            .query_row("SELECT params FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert!(p.len() <= crate::commands::MAX_MESSAGE_BYTES);
+    }
+
     /// Import applies the same limits as live writes.
     #[test]
     fn import_enforces_live_limits() {
@@ -1311,6 +1589,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!((sum.memories, sum.memories_skipped), (0, 1));
+    }
+
+    /// Conversation and message model names obey the live cap, hidden rows
+    /// included; ordinary names, local paths among them, import.
+    #[test]
+    fn import_caps_model_names() {
+        let long = "m".repeat(crate::commands::MAX_MODEL_NAME_BYTES + 1);
+        let with_model = |conv_model: Option<&str>, role: &str, msg_model: Option<&str>| {
+            let mut c = conv(1, None, &[("user", "hi"), (role, "ok")]);
+            c.model = conv_model.map(str::to_string);
+            c.messages[1].model = msg_model.map(str::to_string);
+            doc(vec![c], vec![], false)
+        };
+        for bad in [
+            with_model(Some(&long), "assistant", None),
+            with_model(None, "assistant", Some(&long)),
+            with_model(None, "tool", Some(&long)),
+            with_model(Some("qwen3\nother"), "assistant", None),
+            with_model(None, "assistant", Some("a\u{1b}[2Jb")),
+        ] {
+            let mut dst = seed_db();
+            let e = apply_import(&mut dst, &bad).unwrap_err().to_string();
+            assert!(e.contains("model name"), "{e}");
+        }
+        let path = format!("/Users/u/models/{}/model.gguf", "d".repeat(900));
+        for good in [
+            with_model(Some("qwen2.5-coder:7b"), "assistant", Some("org/repo")),
+            with_model(
+                Some(&path),
+                "assistant",
+                Some("mlx-community/Llama-3-8B-4bit"),
+            ),
+        ] {
+            let mut dst = seed_db();
+            assert_eq!(apply_import(&mut dst, &good).unwrap().conversations, 1);
+        }
     }
 
     /// Backups and exports are private files, and a backup does not carry

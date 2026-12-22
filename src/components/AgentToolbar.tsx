@@ -64,6 +64,10 @@ function AgentUndoButton() {
     kind: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  // Why the last undo did not happen, or what part of it could not be done,
+  // shown until the next click.
+  const [failure, setFailure] = useState<string | null>(null);
+  const [partly, setPartly] = useState<string | null>(null);
   const confirmer = useTwoClickConfirm();
   const refresh = useCallback(async () => {
     try {
@@ -97,58 +101,107 @@ function AgentUndoButton() {
       document.removeEventListener("visibilitychange", onVisChange);
     };
   }, [refresh]);
-  if (!topEntry) {
-    return (
+  // Shown as text beside the button, whatever entry is on top now (the
+  // refused one may have been dropped), until dismissed or the next undo.
+  const partlyNote = partly ? (
+    <span
+      className="agent-status-pill agent-undo-failure"
+      role="status"
+      data-testid="agent-undo-partly"
+      title={`Undo done in part: ${partly}`}
+    >
+      Undo done in part: {partly}
       <button
         type="button"
-        className="agent-settings-btn"
-        title="Nothing to undo — no agent writes captured yet"
-        disabled
+        className="agent-undo-failure-dismiss"
+        aria-label="Dismiss"
+        onClick={() => setPartly(null)}
       >
-        <RotateCcw size={16} /> Undo (none)
+        ×
       </button>
+    </span>
+  ) : null;
+  const failureNote = failure ? (
+    <span
+      className="agent-status-pill agent-undo-failure"
+      role="status"
+      data-testid="agent-undo-failure"
+      title={`Undo did not happen: ${failure}`}
+    >
+      Undo did not happen: {failure}
+      <button
+        type="button"
+        className="agent-undo-failure-dismiss"
+        aria-label="Dismiss"
+        onClick={() => setFailure(null)}
+      >
+        ×
+      </button>
+    </span>
+  ) : null;
+  if (!topEntry) {
+    return (
+      <>
+        <button
+          type="button"
+          className="agent-settings-btn"
+          title="Nothing to undo — no agent writes captured yet"
+          disabled
+        >
+          <RotateCcw size={16} /> Undo (none)
+        </button>
+        {failureNote}
+        {partlyNote}
+      </>
     );
   }
   const base = topEntry.path.split("/").pop() ?? topEntry.path;
   const armed = confirmer.armed === "undo";
   return (
-    <button
-      type="button"
-      className={`agent-settings-btn${armed ? " armed" : ""}`}
-      title={
-        armed
-          ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
-          : `Revert ${topEntry.kind} of ${topEntry.path}`
-      }
-      data-testid="agent-undo-btn"
-      disabled={busy}
-      onClick={() => {
-        confirmer.request("undo", () => {
-          void (async () => {
-            setBusy(true);
-            try {
-              await api.agentUndoLast();
-              await refresh();
-            } catch {
-              // Approval rejection / nothing-to-undo — surface in toolbar
-              // is not actionable; the diag layer already logs the cause.
-            } finally {
-              setBusy(false);
-            }
-          })();
-        });
-      }}
-    >
-      {busy ? (
-        "Reverting…"
-      ) : armed ? (
-        "Click again to confirm"
-      ) : (
-        <>
-          <RotateCcw size={16} /> Undo {base}
-        </>
-      )}
-    </button>
+    <>
+      <button
+        type="button"
+        className={`agent-settings-btn${armed ? " armed" : ""}`}
+        title={
+          armed
+            ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
+            : `Revert ${topEntry.kind} of ${topEntry.path}`
+        }
+        data-testid="agent-undo-btn"
+        disabled={busy}
+        onClick={() => {
+          setFailure(null);
+          setPartly(null);
+          confirmer.request("undo", () => {
+            void (async () => {
+              setBusy(true);
+              try {
+                const done = await api.agentUndoLast();
+                if (done?.note) setPartly(done.note);
+              } catch (err) {
+                // The reason says whether the entry stays for another try.
+                setFailure(err instanceof Error ? err.message : String(err));
+              } finally {
+                await refresh();
+                setBusy(false);
+              }
+            })();
+          });
+        }}
+      >
+        {busy ? (
+          "Reverting…"
+        ) : armed ? (
+          "Click again to confirm"
+        ) : (
+          <>
+            <RotateCcw size={16} /> Undo {base}
+          </>
+        )}
+      </button>
+      {failureNote}
+      {partlyNote}
+    </>
   );
 }
 

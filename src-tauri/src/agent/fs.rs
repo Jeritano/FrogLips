@@ -367,6 +367,30 @@ pub(crate) fn check_restore(path: &Path, removes: bool) -> Result<(), String> {
     check_project_policy(&path.to_string_lossy(), path, removes).map_err(|e| e.to_string())
 }
 
+/// [`check_restore`] for entries one undo makes together (a folder and what
+/// it holds): each passes the gates, and none completes a git directory with
+/// the others.
+pub(crate) fn check_restore_together(paths: &[PathBuf]) -> Result<(), String> {
+    for p in paths {
+        check_restore(p, false).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    // Only an entry under one of these names can complete a layout.
+    let named: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| {
+            p.components().any(|c| {
+                let folded = crate::security_manifest::fold_name(&c.as_os_str().to_string_lossy());
+                GIT_DIR_NAMES.contains(&folded.as_str())
+            })
+        })
+        .cloned()
+        .collect();
+    match named.iter().find(|p| touches_git_dir(p, &named)) {
+        Some(p) => Err(format!("{}: {}", p.display(), git_dir_refusal())),
+        None => Ok(()),
+    }
+}
+
 /// Entry names that make a folder a git directory to git, folded: `HEAD`
 /// with `objects/` and `refs/`, or with a `commondir` file naming where
 /// those are.
@@ -3877,6 +3901,8 @@ mod tests {
 
     #[test]
     fn a_write_after_the_check_does_not_follow_a_swapped_folder() {
+        // Writes record undo entries; tests that use the stack hold this lock.
+        let _g = WS_TEST_LOCK.lock();
         let t = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(t.path()).unwrap();
         let (checked, elsewhere) = (root.join("checked"), root.join("elsewhere"));
