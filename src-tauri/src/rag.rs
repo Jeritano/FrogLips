@@ -1037,6 +1037,15 @@ pub(crate) fn refuses_file(root: &Path, file: &Path) -> bool {
     !plain_below || crate::agent::is_protected_read_path(file) || enters_settings_area(root, file)
 }
 
+/// True when search, and opening a hit, withhold what a corpus stored for
+/// `file` of the corpus folder `root`: indexing refuses it ([`refuses_file`]),
+/// or the read tools refuse it with the workspace as it is now (a place in the
+/// home settings area outside the workspace, also when the corpus folder is
+/// itself there).
+pub(crate) fn withheld(root: &Path, file: &Path) -> bool {
+    refuses_file(root, file) || crate::agent::fs::read_tools_refuse(file)
+}
+
 fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mut Vec<PathBuf>) {
     // Iterative DFS — avoids unbounded recursion on pathological symlinks.
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -2071,9 +2080,10 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
             }
         }
     }
-    // A file indexed under earlier rules that the rules now refuse is never
-    // served from what was stored for it.
-    scored.retain(|(_, path, ..)| !refuses_file(&root, &root.join(path)));
+    // A file indexed under earlier rules, or under another workspace, that
+    // the rules now refuse is never served from what was stored for it.
+    drop(conn);
+    scored.retain(|(_, path, ..)| !withheld(&root, &root.join(path)));
     scored.truncate(k);
     // Sec re-review H-NEW-3: RAG hits flow back into the agent loop as
     // primary input. Until now they bypassed the injection scanner that
@@ -2928,6 +2938,62 @@ mod tests {
         assert_eq!(n, stored.len());
         let _ = delete_corpus(&name);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A corpus whose folder is in the home settings area (a hidden home
+    /// folder or `~/Library`), indexed while the workspace was there or by an
+    /// earlier version, serves nothing while the workspace is elsewhere, as
+    /// the read tools refuse its files then; with the workspace chosen there
+    /// it is served again. A corpus elsewhere in home is served as before.
+    #[test]
+    fn a_corpus_in_the_settings_area_is_served_only_while_the_workspace_holds_it() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_corpus_in_the_settings_area_is_served_only_while_the_workspace_holds_it",
+        ) else {
+            return;
+        };
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let settings = home.join("Library/Application Support/zqnotes");
+        let project = home.join("proj");
+        let mut names = Vec::new();
+        for (dir, tag) in [(&settings, "set"), (&project, "proj")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("notes.md"), format!("zqservedword {tag} notes")).unwrap();
+            let name = format!("__test_area_{tag}_{}", std::process::id());
+            ingest_folder_unchecked(IngestOpts {
+                name: name.clone(),
+                root: dir.to_string_lossy().into_owned(),
+                glob: None,
+            })
+            .expect("ingest");
+            names.push(name);
+        }
+        let hits = |name: &str| search(name, "zqservedword", 5).unwrap().len();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        assert_eq!(
+            hits(&names[0]),
+            0,
+            "served while the workspace is home-wide"
+        );
+        assert!(withheld(&settings, &settings.join("notes.md")));
+        assert_eq!(hits(&names[1]), 1);
+        crate::agent::workspace::set_root_for_tests(Some(s(&project))).unwrap();
+        assert_eq!(
+            hits(&names[0]),
+            0,
+            "served while the workspace is elsewhere"
+        );
+
+        crate::agent::workspace::set_root_for_tests(Some(s(&settings))).unwrap();
+        assert_eq!(hits(&names[0]), 1);
+        assert!(!withheld(&settings, &settings.join("notes.md")));
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        for name in &names {
+            let _ = delete_corpus(name);
+        }
     }
 
     #[test]
