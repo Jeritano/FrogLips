@@ -154,7 +154,7 @@ export function AboutYouModal({ onClose }: Props) {
                 checked={profile.enabled}
                 onChange={(e) => set("enabled", e.target.checked)}
               />
-              Use my profile in chats and workflows
+              Use my profile in chats
             </label>
 
             <label className="profile-field">

@@ -116,7 +116,8 @@ export function PreRunDialog({
               <span>
                 Let them send requests to any site. Unticked: once a card has
                 read local data, a web page or another card&apos;s text, it only
-                contacts sites named in its instructions.
+                contacts the sites listed in that card&apos;s editor, taken from
+                its instructions; check each card&apos;s list first.
               </span>
             </label>
           </div>
