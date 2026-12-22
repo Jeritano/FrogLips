@@ -4978,6 +4978,9 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
         drop(d);
     }
 
+    /// Ordinary development work runs in the shell profile built for this
+    /// user's home. It leaves nothing in that home: npm keeps its cache in the
+    /// test's folder and writes no log file or update check.
     #[test]
     fn normal_work_runs_inside_the_real_shell_profile() {
         if !sandbox_active() {
@@ -5028,7 +5031,7 @@ t=$(mktemp -d) && touch "$t/x" && rm -r "$t" && echo "tmp ok"
 git init -q repo && cd repo && echo x > f && git add f \
   && git -c user.email=t@example.com -c user.name=t commit -qm init && git log --oneline | grep -q init && echo "git ok"; cd "$1"
 if has node; then node -e 'console.log("node ok")'; else echo "node ok (not installed)"; fi
-if has npm; then (cd repo && npm init -y >/dev/null && echo "npm ok"); else echo "npm ok (not installed)"; fi
+if has npm; then (cd repo && npm init -y --cache="$1/npm-cache" --logs-max=0 --update-notifier=false >/dev/null && echo "npm ok"); else echo "npm ok (not installed)"; fi
 if has python3; then python3 -c 'import json, ssl, sqlite3; print("python ok")'; else echo "python ok (not installed)"; fi
 if has python3; then python3 -c 'import multiprocessing as m
 if __name__ == "__main__":
