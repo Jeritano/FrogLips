@@ -362,4 +362,4 @@ src-tauri/target/release/bundle/
     └── Froglips_<version>_aarch64.dmg      # Distributable DMG
 ```
 
-GitHub Release includes all four plus a `latest.json` manifest the updater queries.
+The GitHub Release carries six assets: the updater archive (`.app.tar.gz`) and its `.sig`, the DMG, `latest.json` (the manifest the updater queries), `SHA256SUMS` and its signature `SHA256SUMS.minisig`. The `.app` folder itself is not uploaded.

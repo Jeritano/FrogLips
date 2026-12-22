@@ -26,9 +26,9 @@ longer use a proxy from macOS network settings.
   later, but does not remove it, so approve only commands you trust. Besides
   the startup files already protected, the list now covers zsh's startup
   files and compiled `.zwc` files in any folder, the folders your startup
-  files put on `PATH` (outside the workspace) and the files they source,
-  git's included config files and hook and template folders, the whole Python
-  user site,
+  files put on `PATH` (apart from folders inside a project folder you chose
+  as the workspace) and the files they source, git's included config files
+  and hook and template folders, the whole Python user site,
   Homebrew's, `/usr/local`'s and MacPorts' folders (apart from their `var`
   data folders), `/Applications` and `~/Applications`, installed toolchains
   and version managers (rustup, nvm, pyenv, mise, Go, Bun, Deno, Java and
@@ -40,8 +40,8 @@ longer use a proxy from macOS network settings.
 - Links near the top of protected folders (up to two levels down) are
   followed: what such a link leads to is protected too, and for a program in
   a program folder in your home folder, also the tool folder it is installed
-  in and the code it loads. Targets inside the workspace you chose stay
-  writable.
+  in and the code it loads. Targets inside a project folder you chose as the
+  workspace stay writable.
 - Apps Froglips starts (`open_app`, and the text editor and Preview that show
   citations and search hits) are looked up to their app bundle and started by
   that exact location, and only from places the sandbox write-protects, such
@@ -177,11 +177,11 @@ longer use a proxy from macOS network settings.
   requests use. Only https, or plain http to this Mac, is accepted, and an
   address with a user name, password, query or fragment is refused, also when
   settings are saved.
-- Turning **Answer in group chats** off stops group work that is queued or
-  running, and its replies are not sent.
+- Turning **Answer in group chats** off stops queued and running work from
+  chats Froglips counts as group chats, and their replies are not sent.
 
 #### Flows and skills
-- Tools that keep something after the run (`remember`, `clipboard_set`,
+- Four tools that keep something after the run (`remember`, `clipboard_set`,
   `workflow_save_skill`, `workflow_delete_skill`) ask you on every call in a
   Flow run you start, with or without auto-approve, and run only on your
   **Allow**; no answer within 10 minutes counts as no. Scheduled runs do not
@@ -228,12 +228,13 @@ longer use a proxy from macOS network settings.
   corepack downloads, new toolchains or version-manager versions, new apps and
   model downloads into the shared Hugging Face cache now fail. Run them in your
   terminal, or use the app's model downloads. A virtual environment in your
-  project always works, and a folder on `PATH` inside your workspace stays
-  writable.
+  project always works, and a folder on `PATH` inside a project folder you
+  chose as the workspace stays writable.
 - **`ollama` no longer works from the agent's shell.** The sandbox refuses
   connections from `run_shell` commands to Ollama's port, so `ollama` commands
-  and other requests to it fail there (a failed command that names the port
-  gets a note saying why); manage models in the app or in your own terminal.
+  and other requests to it fail there (a failed command whose error output
+  names the port gets a note saying why); manage models in the app or in your
+  own terminal.
 - **Reading commands are mostly kept to the workspace**, apart from paths you
   approve in the dialog. A plain `cat`, `grep`, `ls` or similar command (one
   program and its arguments, with no pipes, `~`, variables, wildcards or other
@@ -276,7 +277,7 @@ longer use a proxy from macOS network settings.
 - **llmpm:** adapters that load a base model from outside their folder, and
   models whose settings name code outside it, are refused; pick a GGUF build
   of the full model. When the macOS sandbox does not work, llmpm models are not
-  served and Diagnostics shows why.
+  served and the error says so.
 - **Imports** are refused when a conversation's system prompt and system
   messages together pass 1 MiB, or a model name is too long or holds control
   characters. Facts from imported conversations wait in the Memory review
@@ -288,8 +289,10 @@ longer use a proxy from macOS network settings.
   others) stay writable so builds work, so it does not make building an
   untrusted project safe; approve only commands you trust.
 - Still not covered by the proxy: an Ollama service Froglips did not start,
-  apps an AppleScript drives, and dictation through Apple's speech service
-  (which asks first). The Privacy panel lists them.
+  apps an AppleScript drives, dictation through Apple's speech service (which
+  asks first), and, while the proxy runs on another machine, the agent's shell
+  and code commands to servers on the proxy's port. The Privacy panel lists
+  them.
 - Still macOS on Apple Silicon only.
 
 ## [0.14.37] — 2026-12-21

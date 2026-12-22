@@ -103,7 +103,7 @@ FROGLIPS_SKIP_NATIVE=1 npm run tauri dev
 npm run release     # kills running app, builds, signs, installs to /Applications
 ```
 
-Then upload `src-tauri/target/release/bundle/macos/Froglips.app.tar.gz{,.sig}` and the DMG to a new GitHub Release. See [Release Process](docs/RELEASE_PROCESS.md).
+Then publish the GitHub Release with the six assets listed in [Release Process](docs/RELEASE_PROCESS.md): the updater archive and its `.sig`, the DMG, `latest.json`, `SHA256SUMS` and `SHA256SUMS.minisig`.
 
 ## Documentation
 
