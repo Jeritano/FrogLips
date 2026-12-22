@@ -14,6 +14,7 @@ import type { AgentStatus } from "../lib/agent-loop";
 import { saveMemory } from "../lib/memory-client";
 import { logDiag } from "../lib/diagnostics";
 import { copyShownText, shownText } from "../lib/copy-text";
+import { ShownText } from "./ShownText";
 import { getReplyStat, subscribeReplyStats } from "../lib/reply-stats";
 import {
   renderMarkdown,
@@ -175,7 +176,9 @@ function ThinkingDisclosure({
       <summary className="thinking-summary">
         {open ? "Thinking…" : "Thought for a moment"}
       </summary>
-      <div className="thinking-body">{thought}</div>
+      <div className="thinking-body">
+        <ShownText text={thought} />
+      </div>
     </details>
   );
 }
@@ -327,10 +330,14 @@ function UserContent({ content }: { content: string }) {
   // assistant path). Cheap no-op when the message has no code.
   useGrammarVersion();
   if (!hasCode) {
-    // No code → preserve the prior behavior exactly: a plain text node, with
-    // the bubble's `white-space: pre-wrap` handling newlines. No marked, no
-    // sanitizer, no surprise formatting.
-    return <div className="content">{content}</div>;
+    // No code → plain text, with the bubble's `white-space: pre-wrap`
+    // handling newlines. No marked, no sanitizer, no surprise formatting;
+    // characters that would reorder the text are shown as marks.
+    return (
+      <div className="content">
+        <ShownText text={content} />
+      </div>
+    );
   }
   return (
     <div
@@ -846,7 +853,7 @@ const StreamingMessage = memo(function StreamingMessage({
             dangerouslySetInnerHTML={{ __html: prefixHtml }}
           />
         )}
-        {tail}
+        <ShownText text={tail} />
         <span className="cursor">▍</span>
       </div>
     </div>

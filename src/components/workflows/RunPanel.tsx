@@ -284,7 +284,11 @@ const RunPanelRow = memo(
             <VisibleText text={c.output} />
           </pre>
         )}
-        {c.error && <pre className="wf-run-output wf-run-error">{c.error}</pre>}
+        {c.error && (
+          <pre className="wf-run-output wf-run-error">
+            <VisibleText text={c.error} />
+          </pre>
+        )}
         {isRunning && (
           <button
             type="button"

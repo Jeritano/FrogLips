@@ -22,12 +22,12 @@ describe("hidden characters in chat code", () => {
     const code = root.querySelector("pre code")!;
     expect(code.textContent).toBe(stripHiddenChars(line) + "\n");
     expect(code.textContent).toBe('echo "ok" && echo second step #\n');
-    const marks = [...code.querySelectorAll(".code-hidden-char")].map((m) =>
+    const marks = [...code.querySelectorAll(".hidden-char-mark")].map((m) =>
       m.getAttribute("data-hidden"),
     );
     expect(marks).toEqual(["⟦RLO⟧", "⟦LRI⟧", "⟦PDI⟧", "⟦LRI⟧", "⟦PDI⟧", "⟦PDF⟧"]);
     // Marks hold no text, so a selection or Copy takes only the code.
-    for (const m of code.querySelectorAll(".code-hidden-char")) expect(m.textContent).toBe("");
+    for (const m of code.querySelectorAll(".hidden-char-mark")) expect(m.textContent).toBe("");
     expect(root.querySelector(".code-hidden-badge")!.textContent).toBe("6 hidden characters");
   });
 
@@ -35,14 +35,14 @@ describe("hidden characters in chat code", () => {
     const root = dom(renderMarkdown(`Run \`rm${ZWSP} -i x\` now`));
     const code = root.querySelector("code")!;
     expect(code.textContent).toBe("rm -i x");
-    expect(code.querySelector(".code-hidden-char")!.getAttribute("data-hidden")).toBe("⟦ZWSP⟧");
+    expect(code.querySelector(".hidden-char-mark")!.getAttribute("data-hidden")).toBe("⟦ZWSP⟧");
   });
 
   it("marks them in code a user message holds", () => {
     const root = dom(renderUserContent(`try \`a${RLO}b\``));
     const code = root.querySelector("code")!;
     expect(code.textContent).toBe("ab");
-    expect(code.querySelector(".code-hidden-char")).not.toBeNull();
+    expect(code.querySelector(".hidden-char-mark")).not.toBeNull();
   });
 
   it("leaves ordinary code, emoji and script joiners as they are", () => {
@@ -51,7 +51,65 @@ describe("hidden characters in chat code", () => {
     const src = `const a = "${family}";\nconst b = "${persian}";`;
     const root = dom(renderMarkdown("```js\n" + src + "\n```\n"));
     expect(root.querySelector("pre code")!.textContent).toBe(src + "\n");
-    expect(root.querySelector(".code-hidden-char")).toBeNull();
+    expect(root.querySelector(".hidden-char-mark")).toBeNull();
     expect(root.querySelector(".code-hidden-badge")).toBeNull();
+  });
+});
+
+describe("characters that reorder chat text outside code", () => {
+  // Drawn as written, this line would show its last part first.
+  const line = `Safe: ${RLO}evil-part${PDF} done`;
+
+  it("are shown as marks in a paragraph, so the text reads as stored", () => {
+    const root = dom(renderMarkdown(line));
+    const p = root.querySelector("p")!;
+    expect(p.textContent).toBe("Safe: evil-part done");
+    expect(p.textContent).toBe(stripHiddenChars(line));
+    const marks = [...p.querySelectorAll(".hidden-char-mark")];
+    expect(marks.map((m) => m.getAttribute("data-hidden"))).toEqual(["⟦RLO⟧", "⟦PDF⟧"]);
+    for (const m of marks) expect(m.textContent).toBe("");
+  });
+
+  it("are shown as marks in a table cell, a list item, a heading and a link", () => {
+    const md = [
+      `# Head${LRI}ing${PDI}`,
+      "",
+      `- item ${RLO}one${PDF}`,
+      "",
+      `| a | b |`,
+      `|---|---|`,
+      `| x${RLO}y | [li${RLO}nk](https://example.com) |`,
+      "",
+    ].join("\n");
+    const root = dom(renderMarkdown(md));
+    for (const sel of ["h1", "li", "td"]) {
+      const el = root.querySelector(sel)!;
+      expect(el.querySelector(".hidden-char-mark"), sel).not.toBeNull();
+    }
+    for (const node of [...root.querySelectorAll("*")].flatMap((e) => [...e.childNodes])) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        expect(/[\u202A-\u202E\u2066-\u2069]/.test(node.nodeValue ?? "")).toBe(false);
+      }
+    }
+  });
+
+  it("are shown as marks in the prose of a user message that holds code", () => {
+    const root = dom(renderUserContent(`run ${RLO}this${PDF} \`ls\``));
+    expect(root.textContent).toBe("run this ls");
+    expect(root.querySelectorAll(".hidden-char-mark").length).toBe(2);
+  });
+
+  it("are left out of a formula", () => {
+    const root = dom(renderMarkdown(`Area $a${RLO}b$ here`));
+    expect(/[\u202A-\u202E\u2066-\u2069]/.test(root.innerHTML)).toBe(false);
+  });
+
+  it("leave ordinary prose, right-to-left text and emoji as they are", () => {
+    const family = ch(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+    const hebrew = ch(0x05e9, 0x05dc, 0x05d5, 0x05dd, 0x200f);
+    const md = `Hello ${family} and ${hebrew} 42, with a${ZWSP}b.`;
+    const root = dom(renderMarkdown(md));
+    expect(root.querySelector(".hidden-char-mark")).toBeNull();
+    expect(root.querySelector("p")!.textContent).toBe(md);
   });
 });

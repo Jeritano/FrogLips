@@ -92,11 +92,12 @@
   overflow-wrap: anywhere;
 }
 
-/* ── Hidden characters in code ──────────────────────────────────────────────
-   revealHiddenInCode (lib/markdown.ts) replaces each hidden, bidi or control
-   character in code with an empty span; the mark is drawn here from its
-   data-hidden label, so it is never part of copied or selected text. */
-.code-hidden-char::before {
+/* ── Hidden characters in code and text ─────────────────────────────────────
+   lib/markdown.ts and components/ShownText.tsx replace each hidden character
+   in code, and each character that reorders text elsewhere, with an empty
+   span; the mark is drawn here from its data-hidden label, so it is never
+   part of copied or selected text. */
+.hidden-char-mark::before {
   content: attr(data-hidden);
   background: var(--warn-bg);
   color: var(--warn-fg);

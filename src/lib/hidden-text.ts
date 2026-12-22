@@ -86,6 +86,9 @@ const KEPT = `(${EMOJI_SEQUENCE}|${SCRIPT_MARK})`;
 const INVISIBLE_G = new RegExp(`${KEPT}|[${INVISIBLE_CLASS}]`, "gu");
 const HIDDEN_G = new RegExp(`${KEPT}|[${INVISIBLE_CLASS}${CONTROL_CLASS}]`, "gu");
 const TAG_CHAR = /^[\u{E0000}-\u{E007F}]$/u;
+/** Removed characters that change the order text is drawn in: the embedding,
+ *  override and isolate controls, and direction marks other than script marks. */
+const DIRECTION_CHAR = /^[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]$/u;
 
 /** `text` without invisible characters; emoji, controls and line breaks stay. */
 export function stripInvisibleChars(text: string): string {
@@ -105,6 +108,23 @@ export function hasHiddenChars(text: string): boolean {
   return false;
 }
 
+/** True when `text` holds a character {@link stripHiddenChars} removes that
+ *  changes the order text is drawn in. */
+export function hasDirectionChars(text: string): boolean {
+  for (const m of text.matchAll(HIDDEN_G)) {
+    if (m[1] == null && DIRECTION_CHAR.test(m[0])) return true;
+  }
+  return false;
+}
+
+/** `text` without the characters {@link hasDirectionChars} looks for; every
+ *  other character stays. */
+export function stripDirectionChars(text: string): string {
+  return text.replace(HIDDEN_G, (m, kept?: string) =>
+    kept ?? (DIRECTION_CHAR.test(m) ? "" : m),
+  );
+}
+
 /** How many characters {@link stripHiddenChars} removes, not counting the
  *  carriage return of a CRLF line break. */
 export function countHiddenChars(text: string): number {
@@ -119,6 +139,7 @@ export type HiddenPart =
 
 const NAMED: Record<number, string> = {
   0x0d: "CR",
+  0x061c: "ALM",
   0x1b: "ESC",
   0xad: "SHY",
   0x200b: "ZWSP",
@@ -161,13 +182,18 @@ function tagLabel(run: string[]): string {
   }⟧`;
 }
 
+/** Which removed characters {@link revealHiddenChars} labels: all of them,
+ *  or only those that change the order text is drawn in. */
+export type RevealScope = "all" | "direction";
+
 /**
  * Split `text` so that every character {@link stripHiddenChars} would remove
  * stands out as a visible label; a run of tag characters is one label that
  * shows the text it spells. CRLF line breaks, newlines, tabs and emoji stay
- * as they are.
+ * as they are. With `scope` "direction" only the characters
+ * {@link hasDirectionChars} looks for are labelled; the rest stay as text.
  */
-export function revealHiddenChars(text: string): HiddenPart[] {
+export function revealHiddenChars(text: string, scope: RevealScope = "all"): HiddenPart[] {
   const parts: HiddenPart[] = [];
   let plain = "";
   let tags: string[] = [];
@@ -188,7 +214,11 @@ export function revealHiddenChars(text: string): HiddenPart[] {
       plain += before;
     }
     last = at + m[0].length;
-    if (m[1] != null || (m[0] === "\r" && text[last] === "\n")) {
+    if (
+      m[1] != null ||
+      (m[0] === "\r" && text[last] === "\n") ||
+      (scope === "direction" && !DIRECTION_CHAR.test(m[0]))
+    ) {
       flushTags();
       plain += m[0];
       continue;

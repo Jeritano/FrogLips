@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   countHiddenChars,
+  hasDirectionChars,
   hasHiddenChars,
   revealHiddenChars,
+  stripDirectionChars,
   stripHiddenChars,
   stripInvisibleChars,
 } from "../hidden-text";
@@ -164,5 +166,34 @@ describe("marks a script needs", () => {
     expect(stripHiddenChars("ש" + tags("go"))).toBe("ש");
     expect(hasHiddenChars(`a${ZWNJ}b`)).toBe(true);
     expect(shown(`a${ZWNJ}b`)).toBe("a⟦ZWNJ⟧b");
+  });
+});
+
+describe("characters that change the order text is drawn in", () => {
+  const controls = "\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069";
+
+  it("labels only those, and leaves other hidden characters as text", () => {
+    const text = `a${controls}b\u200Bc\u200Ed`;
+    const parts = revealHiddenChars(text, "direction");
+    expect(parts.filter((p) => p.hidden).map((p) => p.text)).toEqual([
+      "⟦LRE⟧", "⟦RLE⟧", "⟦PDF⟧", "⟦LRO⟧", "⟦RLO⟧", "⟦LRI⟧", "⟦RLI⟧", "⟦FSI⟧", "⟦PDI⟧", "⟦LRM⟧",
+    ]);
+    expect(parts.filter((p) => !p.hidden).map((p) => p.text).join("")).toBe("ab\u200Bcd");
+    expect(hasDirectionChars(text)).toBe(true);
+    expect(stripDirectionChars(text)).toBe("ab\u200Bcd");
+  });
+
+  it("keeps a direction mark where right-to-left text meets other text", () => {
+    const text = "\u05E9\u05DC\u05D5\u05DD\u200F 42";
+    expect(hasDirectionChars(text)).toBe(false);
+    expect(revealHiddenChars(text, "direction").every((p) => !p.hidden)).toBe(true);
+    expect(stripDirectionChars(text)).toBe(text);
+  });
+
+  it("finds none in ordinary text, tag characters or zero-width spaces", () => {
+    expect(hasDirectionChars("plain words" + tags("x") + "\u200B")).toBe(false);
+    expect(revealHiddenChars("one" + tags("hi") + "two", "direction")).toEqual([
+      { text: "one" + tags("hi") + "two", hidden: false },
+    ]);
   });
 });

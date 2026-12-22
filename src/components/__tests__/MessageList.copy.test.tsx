@@ -57,6 +57,53 @@ describe("MessageList copy", () => {
     await h.teardown();
   });
 
+  it("draws message text outside code in the order it is copied", async () => {
+    const writeText = vi.fn(async (_t: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const reordered = `Safe: ${RLO}tail-first${PDF} end`;
+    const h = await mount([
+      { id: 1, conversation_id: 7, role: "user", content: reordered, created_at: 1 },
+      {
+        id: 2,
+        conversation_id: 7,
+        role: "assistant",
+        content: `<think>plan ${RLO}x${PDF}</think>\n${reordered}`,
+        created_at: 2,
+      },
+    ]);
+    const controls = /[\u202A-\u202E\u2066-\u2069]/;
+    const walker = document.createTreeWalker(h.container, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      expect(controls.test(n.nodeValue ?? ""), n.nodeValue ?? "").toBe(false);
+    }
+    const user = h.container.querySelector(".message.user .content")!;
+    expect(user.textContent).toBe("Safe: tail-first end");
+    expect(user.querySelectorAll(".hidden-char-mark").length).toBe(2);
+    const thought = h.container.querySelector(".thinking-body")!;
+    expect(thought.textContent).toBe("plan x");
+    expect(thought.querySelectorAll(".hidden-char-mark").length).toBe(2);
+    const prose = h.container.querySelector(".message.assistant .markdown p")!;
+    expect(prose.textContent).toBe("Safe: tail-first end");
+    const copies = [...h.container.querySelectorAll<HTMLButtonElement>(".msg-action")].filter(
+      (b) => b.textContent === "Copy",
+    );
+    await act(async () => {
+      copies[0].click();
+    });
+    expect(writeText).toHaveBeenLastCalledWith(user.textContent);
+    await h.teardown();
+  });
+
+  it("draws ordinary message text unchanged", async () => {
+    const h = await mount([
+      { id: 1, conversation_id: 7, role: "user", content: "plain words", created_at: 1 },
+    ]);
+    const user = h.container.querySelector(".message.user .content")!;
+    expect(user.textContent).toBe("plain words");
+    expect(user.querySelector(".hidden-char-mark")).toBeNull();
+    await h.teardown();
+  });
+
   it("copies ordinary code unchanged", async () => {
     const writeText = vi.fn(async (_t: string) => undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
