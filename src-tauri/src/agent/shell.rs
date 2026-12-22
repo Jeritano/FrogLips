@@ -245,6 +245,7 @@ pub async fn run_code(
                     ),
                     exit_code,
                     sandboxed,
+                    &code,
                 ),
                 exit_code,
                 sandboxed,
@@ -505,6 +506,7 @@ async fn run_shell_with(
                     ),
                     exit_code,
                     sandboxed,
+                    &command,
                 ),
                 exit_code,
                 sandboxed && !read_limited,
@@ -1703,27 +1705,57 @@ fn note_proxy_confinement(stderr: String, exit_code: i32, confined: bool) -> Str
     }
 }
 
-/// `stderr` of a failed sandboxed command that names a model server's port,
-/// with the reason the connection was refused.
-fn note_model_server_refusal(stderr: String, exit_code: i32, sandboxed: bool) -> String {
-    let names_port = || {
-        model_server_ports().iter().any(|p| {
-            let p = p.to_string();
-            stderr.match_indices(&p).any(|(i, _)| {
-                let before = stderr[..i].chars().next_back();
-                let after = stderr[i + p.len()..].chars().next();
-                !before.is_some_and(|c| c.is_ascii_digit())
-                    && !after.is_some_and(|c| c.is_ascii_digit())
-            })
-        })
-    };
-    if !sandboxed || exit_code == 0 || !names_port() {
+/// Whether `text` holds `port` as a whole number.
+fn names_port(text: &str, port: u16) -> bool {
+    let p = port.to_string();
+    text.match_indices(&p).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + p.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// `stderr` of a failed sandboxed command, with the reason when it was
+/// refused a model server's or local service's port: `stderr` names the
+/// port, or `source` (the command or code) names it and `stderr` reports a
+/// refusal, as a refused listen often prints no port.
+fn note_model_server_refusal(
+    stderr: String,
+    exit_code: i32,
+    sandboxed: bool,
+    source: &str,
+) -> String {
+    if !sandboxed || exit_code == 0 {
         return stderr;
     }
+    let ports = model_server_ports();
+    let mut hit: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|p| names_port(&stderr, *p))
+        .collect();
+    if hit.is_empty() {
+        let low = stderr.to_ascii_lowercase();
+        if low.contains("operation not permitted") || low.contains("eperm") {
+            hit = ports
+                .into_iter()
+                .filter(|p| names_port(source, *p))
+                .collect();
+        }
+    }
+    if hit.is_empty() {
+        return stderr;
+    }
+    let list = hit
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "{stderr}\n[Froglips: the sandbox refuses connections to the app's model servers \
-         (Ollama on port {}), whose APIs change models outside it. Manage models in the \
-         app or in your own terminal.]",
+        "{stderr}\n[Froglips: the sandbox refuses connecting to and listening on port {list}, \
+         used by the app's model servers (Ollama's is {}) or a local service the app uses \
+         (a backend, MCP server, chat or mail server, or the browser tool's Chrome). Manage \
+         models in the app, or run the command in your own terminal.]",
         crate::backend_process::OLLAMA_PORT
     )
 }
@@ -1754,7 +1786,8 @@ pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// refused outright so they fail visibly), app and system settings written
 /// for a child by the settings service (it refuses a child that may neither
 /// change settings nor write the settings file, which the write rules
-/// refuse), the pasteboard, and registering apps and URL handlers with
+/// refuse), the pasteboard (`pbcopy` and `pbpaste` refused outright, so they
+/// fail visibly too), and registering apps and URL handlers with
 /// LaunchServices.
 pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (deny user-preference-write)\n\
@@ -1772,7 +1805,8 @@ pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (global-name \"com.apple.automountd\")\n  \
 (global-name-prefix \"com.apple.netauth.\")\n  \
 (xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
-(deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\"))\n";
+(deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\")\n  \
+(literal \"/usr/bin/pbcopy\")\n  (literal \"/usr/bin/pbpaste\"))\n";
 
 /// Other processes: a child may inspect, signal and control only the
 /// processes of its own sandbox (itself and what it started), not read
@@ -4589,6 +4623,15 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         assert!(open.contains("rc=0"), "{open}");
         let caged = run_caged(&profile, paste, &home).unwrap();
         assert!(!caged.contains("rc=0"), "{caged}");
+        // pbcopy and pbpaste fail visibly, so the note can say why.
+        for tool in [
+            "/usr/bin/pbpaste -pboard ruler >/dev/null; echo rc=$?",
+            "echo x | /usr/bin/pbcopy -pboard ruler; echo rc=$?",
+        ] {
+            let caged = run_caged(&profile, tool, &home).unwrap();
+            assert!(caged.contains("Operation not permitted"), "{tool}: {caged}");
+            assert!(!caged.contains("rc=0"), "{tool}: {caged}");
+        }
         // App settings, through a made-up domain that must not appear.
         let mut id = [0u8; 6];
         getrandom::getrandom(&mut id).unwrap();
@@ -5022,6 +5065,41 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         }
         assert!(!caged.contains("BOUND"), "{caged}");
         assert!(caged.contains("not permitted"), "{caged}");
+    }
+
+    /// A refused listen that prints no port is explained when the command
+    /// names the port; other refusals and other ports are left as they are.
+    #[test]
+    fn a_refused_model_port_is_explained_from_the_command() {
+        let refused = "PermissionError: [Errno 1] Operation not permitted".to_string();
+        let port = crate::backend_process::OLLAMA_PORT;
+        let cmd =
+            format!("python3 -c \"import socket; socket.socket().bind(('127.0.0.1', {port}))\"");
+        let note = note_model_server_refusal(refused.clone(), 1, true, &cmd);
+        assert!(note.starts_with(&refused), "{note}");
+        assert!(
+            note.contains(&format!("listening on port {port}")),
+            "{note}"
+        );
+        // Not sandboxed, succeeded, another port, or no refusal: unchanged.
+        assert_eq!(
+            note_model_server_refusal(refused.clone(), 1, false, &cmd),
+            refused
+        );
+        assert_eq!(
+            note_model_server_refusal(refused.clone(), 0, true, &cmd),
+            refused
+        );
+        let other = cmd.replace(&port.to_string(), &format!("{port}0"));
+        assert_eq!(
+            note_model_server_refusal(refused.clone(), 1, true, &other),
+            refused
+        );
+        let plain = "Traceback: KeyError".to_string();
+        assert_eq!(
+            note_model_server_refusal(plain.clone(), 1, true, &cmd),
+            plain
+        );
     }
 
     /// Builds and tools in a project keep working with the places a command
@@ -6092,13 +6170,18 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
             "curl: (7) Failed to connect to 127.0.0.1 port 11434".into(),
             7,
             true,
+            "curl http://127.0.0.1:11434/api/tags",
         );
         assert!(note.contains("model servers"), "{note}");
+        assert!(note.contains("port 11434"), "{note}");
         assert_eq!(
-            note_model_server_refusal("port 114340".into(), 7, true),
+            note_model_server_refusal("port 114340".into(), 7, true, ""),
             "port 114340"
         );
-        assert_eq!(note_model_server_refusal("11434".into(), 0, true), "11434");
+        assert_eq!(
+            note_model_server_refusal("11434".into(), 0, true, ""),
+            "11434"
+        );
         drop(d);
     }
 

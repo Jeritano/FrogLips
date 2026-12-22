@@ -327,6 +327,11 @@ const REFUSED_PROGRAMS: &[(&[&str], &str)] = &[
         &["/usr/bin/crontab", "/usr/bin/at", "/usr/bin/batch"],
         "the sandbox refuses scheduling jobs. Schedule them in your own terminal.",
     ),
+    (
+        &["/usr/bin/pbcopy", "/usr/bin/pbpaste"],
+        "the sandbox refuses using the clipboard from commands. Use the clipboard_get and \
+         clipboard_set tools, which ask you first, or run it in your own terminal.",
+    ),
 ];
 
 const MOUNT_NOTE: &str = "the sandbox refuses attaching, mounting, unmounting and ejecting \
@@ -737,6 +742,14 @@ mod tests {
         );
         assert!(n.contains("AppleScript tool"), "{n}");
         assert!(!n.contains("writing"), "{n}");
+        for refused in [
+            "/bin/sh: /usr/bin/pbpaste: Operation not permitted",
+            "sh: line 1: /usr/bin/pbcopy: Operation not permitted",
+        ] {
+            let n = note_with(refused.into(), &scope, Some(&home), &rows);
+            assert!(n.contains("the clipboard"), "{refused}: {n}");
+            assert!(!n.contains("writing"), "{refused}: {n}");
+        }
         // A path that only mentions mounting is still a refused write.
         std::fs::create_dir_all(home.join("mount_points")).unwrap();
         let w = home.join("mount_points/x");
