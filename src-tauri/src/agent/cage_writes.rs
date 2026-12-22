@@ -483,7 +483,7 @@ fn explain(
         ));
     }
     if scope.allows(p) {
-        return None;
+        return missing_cache(p, scope);
     }
     let folder = existing_folder(p)?;
     let refused = |f: &Path| cage_write_refusal(f, home, rows, false);
@@ -523,6 +523,33 @@ fn explain(
             folder.display()
         ),
     })
+}
+
+/// For a refused write to `p` inside one of the tool caches: the cache is
+/// not there yet and the folder it would be made in is missing too, which
+/// the sandbox can't create in home. Else None (the refusal was for
+/// something else).
+fn missing_cache(p: &Path, scope: &WriteScope) -> Option<String> {
+    let (cache, file) = scope.caches.iter().find(|(c, file)| match file {
+        true => p == c,
+        false => path_under(p, c),
+    })?;
+    // The cage creates the cache itself when the folder above it exists.
+    if std::fs::metadata(cache.parent()?).is_ok() {
+        return None;
+    }
+    let folder = if *file {
+        cache.parent()?
+    } else {
+        cache.as_path()
+    };
+    Some(format!(
+        "{} is a package cache commands may write in, but it does not exist yet and the \
+         sandbox can't create the folders it would be in. Create it in your own terminal \
+         (mkdir -p '{}') and run the command again.",
+        cache.display(),
+        folder.display()
+    ))
 }
 
 /// How to reach `folder` in the folder picker when it is hidden (below
@@ -817,6 +844,42 @@ mod tests {
             n.contains("never write in") && !n.contains("create the folder"),
             "{n}"
         );
+    }
+
+    /// A write refused inside a tool cache whose folders are missing says
+    /// which folder to make; once the folder above the cache is there, the
+    /// sandbox makes the cache itself and the note says nothing.
+    #[test]
+    fn a_cache_whose_folders_are_missing_is_explained() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = scope_for(&home, &rows, Workspace::None(None));
+        let note = |p: &Path| {
+            note_with(
+                format!("mkdir: {}: Operation not permitted", p.display()),
+                &scope,
+                Some(&home),
+                &rows,
+            )
+        };
+        let tarball = home.join(".hex/packages/hexpm/x.tar");
+        let n = note(&tarball);
+        assert!(
+            n.contains(&format!(
+                "mkdir -p '{}'",
+                home.join(".hex/packages").display()
+            )),
+            "{n}"
+        );
+        let n = note(&home.join(".hex/cache.ets"));
+        assert!(
+            n.contains(&format!("mkdir -p '{}'", home.join(".hex").display())),
+            "{n}"
+        );
+        std::fs::create_dir_all(home.join(".hex")).unwrap();
+        let plain = format!("mkdir: {}: Operation not permitted", tarball.display());
+        assert_eq!(note(&tarball), plain);
     }
 
     /// Every program the notes call refused is refused by the profile.

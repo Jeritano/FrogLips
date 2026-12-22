@@ -4456,6 +4456,86 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         );
     }
 
+    /// Package caches of .NET, Zig, Haskell, Elixir, Scala, Julia, Poetry,
+    /// Composer and Android builds take writes, while the settings and keys
+    /// beside them, toolchains that later builds run (Gradle versions the
+    /// wrapper downloads, sbt's launcher downloads, Kotlin/Native), hook and
+    /// tool environments and global installs stay refused.
+    #[test]
+    fn package_caches_take_writes_and_toolchains_do_not() {
+        let (_d, home, scope, own) = write_layout();
+        for d in [
+            ".nuget/NuGet",
+            ".hex",
+            ".stack",
+            ".cabal",
+            ".ivy2",
+            ".julia/environments/v1.11",
+            ".gradle/wrapper",
+            ".sbt/1.0",
+            ".konan",
+            ".android",
+            ".cache/pre-commit",
+            ".local/share/NuGet",
+            "Library/Caches/pypoetry/virtualenvs",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let profile = scoped_profile(&home, &scope, &own);
+        let written = [
+            ".nuget/packages/newtonsoft.json/13.0.1/x.nupkg",
+            ".local/share/NuGet/http-cache/x.dat",
+            ".cache/zig/o/abc/x.o",
+            ".stack/pantry/hackage/x.tar.gz",
+            ".stack/snapshots/x/lib.a",
+            ".cabal/packages/hackage.haskell.org/x.tar.gz",
+            ".cabal/store/ghc-9.8/x/lib.a",
+            ".hex/packages/hexpm/x.tar",
+            ".hex/cache.ets",
+            ".ivy2/cache/org/x.jar",
+            "Library/Caches/Coursier/v1/https/x.jar",
+            ".julia/packages/X/abc/src/X.jl",
+            ".julia/compiled/v1.11/X/x.ji",
+            ".julia/logs/manifest_usage.toml",
+            "Library/Caches/pypoetry/cache/repositories/x",
+            "Library/Caches/pypoetry/artifacts/x.whl",
+            "Library/Caches/composer/files/x.zip",
+            ".android/cache/x.xml",
+        ];
+        let refused = [
+            ".nuget/NuGet/NuGet.Config",
+            ".hex/hex.config",
+            ".stack/config.yaml",
+            ".cabal/config",
+            ".julia/environments/v1.11/Project.toml",
+            ".gradle/wrapper/dists/gradle-8.5-bin/x/gradle-8.5/bin/gradle",
+            ".sbt/boot/scala-2.12.18/x.jar",
+            ".sbt/1.0/zinc/org.scala-sbt/x.jar",
+            ".konan/kotlin-native-prebuilt-macos-aarch64-2.0.0/bin/konanc",
+            ".android/adbkey",
+            ".cache/pre-commit/repoabc/hook.py",
+            "Library/Caches/pypoetry/virtualenvs/proj-py3.12/bin/python",
+        ];
+        let mut script = String::new();
+        for rel in written.iter().chain(refused.iter()) {
+            let p = home.join(rel);
+            script.push_str(&format!(
+                "mkdir -p '{d}' 2>/dev/null; echo x > '{p}' 2>/dev/null && echo 'WROTE {rel}'\n",
+                d = p.parent().unwrap().display(),
+                p = p.display()
+            ));
+        }
+        let Some(out) = run_caged(&profile, &script, &home) else {
+            return;
+        };
+        for rel in written {
+            assert!(out.contains(&format!("WROTE {rel}\n")), "{rel}: {out}");
+        }
+        for rel in refused {
+            assert!(!out.contains(&format!("WROTE {rel}\n")), "{rel}: {out}");
+        }
+    }
+
     #[test]
     fn caged_children_cannot_mount_use_the_pasteboard_or_change_settings() {
         if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
