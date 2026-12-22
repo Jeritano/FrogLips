@@ -222,14 +222,19 @@ longer use a proxy from macOS network settings.
   shows the one macOS uses.
   Programs Froglips starts, the agent's commands and the Native engine's own
   downloader still follow their own proxy settings while the field is blank.
-- **More installs need your own terminal.** From the agent's shell, `brew
-  install`, global npm installs (also into `~/.npm-global`), `pip install
-  --user`, `gem install --user-install` of packages with programs, first
-  corepack downloads, new toolchains or version-manager versions, new apps and
-  model downloads into the shared Hugging Face cache now fail. Run them in your
-  terminal, or use the app's model downloads. A virtual environment in your
-  project always works, and a folder on `PATH` inside a project folder you
-  chose as the workspace stays writable.
+- **More installs need your own terminal.** Many installs from the agent's
+  shell now fail, among them `brew install`; global npm, pnpm, Bun and Deno
+  installs (also into `~/.npm-global`); `go install`; `pip install --user`;
+  `gem install --user-install` of packages with programs; installing Python
+  packages outside a virtual environment, or Ruby gems outside the project's
+  own gem folder, into a Python or Ruby that comes from Homebrew, a version
+  manager (pyenv, rbenv, RVM, asdf, mise and the like) or conda's base
+  environment; `--user` Jupyter kernel installs; first corepack downloads; new
+  toolchains or version-manager versions; new apps; and model downloads into
+  the shared Hugging Face cache. Run them in your terminal, or use the app's
+  model downloads. A virtual environment in your project still works, and a
+  folder on `PATH` inside a project folder you chose as the workspace stays
+  writable.
 - **`ollama` no longer works from the agent's shell.** The sandbox refuses
   connections from `run_shell` commands to Ollama's port, so `ollama` commands
   and other requests to it fail there (a failed command whose error output
@@ -292,7 +297,9 @@ longer use a proxy from macOS network settings.
   apps an AppleScript drives, dictation through Apple's speech service (which
   asks first), and, while the proxy runs on another machine, the agent's shell
   and code commands to servers on the proxy's port. The Privacy panel lists
-  them.
+  them. Programs Froglips starts, such as local MCP servers, get the proxy
+  settings but can ignore them and connect directly; Froglips asks before a
+  local MCP server starts with the proxy on.
 - Still macOS on Apple Silicon only.
 
 ## [0.14.37] — 2026-12-21
@@ -1119,9 +1126,10 @@ so the verified-clean 3.4.5 is kept pending a properly-tested upgrade.)
 Messaging-layer review remediation (round 2) — a focused full review of the
 messaging gateway (core registry + all six connectors + frontend/settings). The
 remote-run security boundary (accept-before-emit allowlist gate, read-only
-safe-tools policy, deny-all unattended confirm, Keychain-only secrets, no-XSS
-rendering) was re-verified correct end-to-end; these fixes close echo-loop,
-mail-storm, resilience, and hot-reload gaps in the connector code.
+safe-tools policy, deny-all unattended confirm, secrets kept in the Keychain or
+a 0600 file, no-XSS rendering) was re-verified correct end-to-end; these fixes
+close echo-loop, mail-storm, resilience, and hot-reload gaps in the connector
+code.
 
 ### Fixed
 
@@ -1974,21 +1982,20 @@ by design). Full write-up: `docs/AUDIT-2026-06.md`. Highlights:
   type; a `Halt when` gate stops a flow on a blocking verdict.
 - **Dev-workforce templates** in the gallery: **Feature Crew** (spec →
   architect → implement → review → ship) and **Bug Hunter** (reproduce →
-  vote-localize → fix → independent verify). Local models do the work; only
-  the hardest reasoning escalates to a flat-rate hosted tier.
+  vote-localize → fix → independent verify). The model you have loaded does
+  the work; only the hardest reasoning escalates to a flat-rate hosted tier.
 - **Five defensive security templates** (category *Security*): Security
   Auditor, Vuln Bug Hunter, Supply-Chain Sentinel, Exposure Monitor (breach
-  self-check — your HIBP key stays in the Keychain), and Threat Model Crew.
+  self-check — the model never sees your HIBP key), and Threat Model Crew.
   Every template touching a live target or personal data opens with an
   authorization gate.
 
 ### Agent
 - **Real API access.** The Coder preset gained web/HTTP tools, and a new
   **saved-API registry** (Settings → APIs) lets the agent call any registered
-  API *by name* — your key is stored in the macOS Keychain and injected
-  server-side, so the model never sees the secret. A capability assertion in
-  the system prompt stops small models from falsely claiming they "can't
-  access the web/APIs."
+  API *by name* — your key is kept by Froglips and injected server-side, so
+  the model never sees the secret. A capability assertion in the system prompt
+  stops small models from falsely claiming they "can't access the web/APIs."
 - **Run visibility.** The agent status pill now shows the current tool, the
   iteration count, a live elapsed clock, and a per-tool call-count tooltip.
 

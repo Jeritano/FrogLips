@@ -10,7 +10,7 @@
 
 Plain chat is the substrate; the product is built on four pillars:
 
-- **Workflows** — an agent-orchestration canvas: place agent cards on a table-top, wire them into a chain, hand output→input between them, and run (or schedule) multi-agent pipelines — all on the in-process native backend.
+- **Workflows** — an agent-orchestration canvas: place agent cards on a table-top, wire them into a chain, hand output→input between them, and run (or schedule) multi-agent pipelines on the model you have loaded or a model you pick for each card.
 - **Agent** — a tool-calling loop with filesystem/shell/web/code/task tools, MCP servers, an optional workspace root for the file tools, a shell sandbox, dry-run mode, and risk-classified confirmation.
 - **Knowledge** — vector-recall memory, project RAG, and a searchable, taggable conversation history.
 - **Models** — manage a fleet of local models, with per-conversation parameters and a live context-usage meter.

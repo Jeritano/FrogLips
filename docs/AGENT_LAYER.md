@@ -4,8 +4,9 @@ Reference for the agent system — what tools exist, how they're sandboxed, how 
 
 ## Backend support
 
-Agent mode runs on **all three backends — Ollama, MLX, and Native**. The agent
-runner dispatches its LLM call by backend via `agent-chat.ts`:
+Agent mode runs on **Ollama, MLX and Native**, and on **OpenRouter and custom
+(OpenAI-compatible) backends**. The agent runner dispatches its LLM call by
+backend via `agent-chat.ts`:
 
 - **Ollama** — NDJSON `/api/chat` with `tools` (the original path).
 - **MLX** — OpenAI-compatible `/v1/chat/completions` with `tools`; `tool_calls`
@@ -15,10 +16,14 @@ runner dispatches its LLM call by backend via `agent-chat.ts`:
   tool definitions and tool-role messages, and the agent loop routes the native
   backend through a native agent-chat path. Agent mode is no longer rejected on
   Native.
+- **OpenRouter and custom backends** — OpenAI-compatible chat with `tools`,
+  sent through the Rust command `custom_chat_stream_tools`
+  (`streamCustomAgentChat` in `custom-client.ts`).
 
-The three backends share **one resolved per-backend chat config** so agent
-behaviour is consistent across them; per-conversation model parameters
-(temperature / top-p / max-tokens / system-prompt) still override it.
+The Ollama, MLX and Native backends share **one resolved per-backend chat
+config** so agent behaviour is consistent across them; per-conversation model
+parameters (temperature / top-p / max-tokens / system-prompt) still override
+it.
 
 ## Lifecycle of a single agent turn
 
@@ -455,7 +460,7 @@ The protected-path list above is enforced by the *filesystem tools* — it does 
 
 - no read, write or socket connection inside every row marked `sandboxDeny` (keys, keychains, token stores, password managers, histories, browser profiles, Froglips' own data);
 - no write to any write-protected row (startup files, LaunchAgents, tool configs, system paths);
-- no rename, removal or creation of any folder above those rows, to make it harder to move a protected folder aside and replace it, or to create a missing one as a link or a prepared folder that holds a protected file. Before a `run_shell`, `run_code` or AppleScript child starts (not for git or formatters, which write nothing outside the project), folders build tools make on first use are created empty, mode 0700, when they are missing: `~/.config`, `~/.cache`, `~/.local`, `~/.gradle` and `~/.m2` always, and `~/.cargo`, `~/.docker`, `~/.julia`, `~/.ipython`, `~/.jupyter`, `~/.sbt`, `~/.lein`, `~/go`, `~/.bun`, `~/.composer`, `~/.nuget`, `~/.dotnet`, `~/.cabal`, `~/.swiftpm`, `~/.bundle`, `~/.terraform.d`, `~/Library/pnpm`, `~/Library/Jupyter`, `~/.gem` and `~/.pub-cache` only when that tool is installed. Other missing folders above a protected row (for example `~/.ollama`) can't be created from inside the sandbox — install those from a terminal. The same goes for the Python user site, which is protected whole: `pip install --user` goes through a terminal (a virtual environment always works), and since gem's user `bin` folder is protected, a user install that adds programs, a `gem install --user-install` for a Ruby with no folder yet, a global npm or yarn install into home, a first corepack download, `dart pub global activate`, `zcompile` and an RVM install go through a terminal;
+- no rename, removal or creation of any folder above those rows, to make it harder to move a protected folder aside and replace it, or to create a missing one as a link or a prepared folder that holds a protected file. Before a `run_shell`, `run_code` or AppleScript child starts (not for git or formatters, which write nothing outside the project), folders build tools make on first use are created empty, mode 0700, when they are missing: `~/.config`, `~/.cache`, `~/.local`, `~/.gradle` and `~/.m2` always, and `~/.cargo`, `~/.docker`, `~/.julia`, `~/.ipython`, `~/.jupyter`, `~/.sbt`, `~/.lein`, `~/go`, `~/.bun`, `~/.composer`, `~/.nuget`, `~/.dotnet`, `~/.cabal`, `~/.swiftpm`, `~/.bundle`, `~/.terraform.d`, `~/Library/pnpm`, `~/Library/Jupyter`, `~/.gem` and `~/.pub-cache` only when that tool is installed. Other missing folders above a protected row (for example `~/.ollama`) can't be created from inside the sandbox — install those from a terminal. The same goes for the Python user site, which is protected whole: `pip install --user` goes through a terminal (a virtual environment in the project still works), and since gem's user `bin` folder is protected, a user install that adds programs, a `gem install --user-install` for a Ruby with no folder yet, a global npm or yarn install into home, a first corepack download, `dart pub global activate`, `zcompile` and an RVM install go through a terminal;
 - no write to the inventory's pattern entries (Jupyter config, `.zcompdump*`, every entry of a program prefix but `var`), new ones included, no entry whose name ends in `.zwc` and no entry with one of zsh's startup names anywhere;
 - no write, replacement or removal of any symlink on the way to a protected row;
 - rows reached through a symlink are also denied at the link's real target;
