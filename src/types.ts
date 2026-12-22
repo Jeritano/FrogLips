@@ -189,8 +189,9 @@ export interface Message {
   tool_name?: string;
   /** Image attachments (vision-capable models only). Persisted as JSON. */
   images?: ChatImage[];
-  /** User messages: what in the text the user did not type. Persisted as JSON.
-   *  Rows imported from a backup carry one whatever their role. */
+  /** User messages: what in the text the user did not type. Assistant
+   *  messages: whether the reply's context held outside content. Persisted as
+   *  JSON. Rows imported from a backup carry one whatever their role. */
   provenance?: MessageProvenance;
 }
 
@@ -205,6 +206,10 @@ export interface MessageProvenance {
   outsideHosts?: string[];
   /** No site in the message counts as named (too many to list, or unknown). */
   allOutside?: boolean;
+  /** Assistant messages: the context the reply was written from held content
+   *  the user did not type (tool output, files, pages, document excerpts), so
+   *  the reply may repeat it. */
+  outsideContext?: boolean;
 }
 
 export interface DirEntry {
@@ -1713,7 +1718,8 @@ export interface SkillFull extends SkillSummary {
  *
  * `enabled` controls whether the chat agent can see the skill (new imports
  * start disabled); `pinned` puts the skill's whole body into the context of
- * every interactive agent run and applies its declared tool limit there.
+ * every agent run started in chat and applies its declared tool limit there;
+ * other runs that may load skills list it like any other.
  */
 export interface ClaudeSkillSummary {
   id: number;

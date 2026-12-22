@@ -12,6 +12,7 @@ import {
   fromRunAllowlist,
   hasSiteChoice,
   hostsNamedIn,
+  inexactHostsInPrompt,
   intersectAllowlists,
   needsAnySite,
   reachesNetworkDirectly,
@@ -140,6 +141,36 @@ describe("local data plus the web", () => {
       mode: "deny",
       allowedHosts: [],
     });
+  });
+
+  it("lists only exact sites from the prompt: a wildcard, written or encoded, names none", async () => {
+    const prompt =
+      "Use https://*.pages.test/a, https://%2A.example.net/ and " +
+      "http://*.com or https://%2a.org. then https://status.example.com/ok";
+    const policy = cardEgressPolicy(card({ preset: "wide", prompt }));
+    expect(policy).toEqual({ mode: "deny", allowedHosts: ["status.example.com"] });
+    expect(inexactHostsInPrompt(prompt).sort()).toEqual(
+      ["*.com", "*.example.net", "*.org", "*.pages.test"],
+    );
+    const { EgressGuard, createEgressState } = await import("../../agent-loop/egress");
+    const g = new EgressGuard(createEgressState(), policy, async () => ({ approve: true }));
+    g.noteResult("read_file");
+    for (const url of [
+      "https://one.pages.test/a",
+      "https://two.example.net/",
+      "https://three.com/",
+      "https://four.org/",
+    ]) {
+      expect((await g.check("web_fetch", { url })).verdict, url).toBe("deny");
+    }
+    expect(
+      (await g.check("web_fetch", { url: "https://status.example.com/ok" })).verdict,
+    ).toBe("allow");
+    // Ordinary addresses, a name with an underscore and a non-ASCII name stay exact sites.
+    expect(
+      hostsNamedIn("see https://a_b.example.com/x and http://127.0.0.1:8080/ and https://bücher.de"),
+    ).toEqual(expect.arrayContaining(["a_b.example.com", "127.0.0.1", "xn--bcher-kva.de"]));
+    expect(inexactHostsInPrompt("https://api.example.com and docs.example.org")).toEqual([]);
   });
 
   it("counts a verify command and earlier runs' output", () => {

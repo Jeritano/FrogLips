@@ -342,6 +342,66 @@ describe("workflow_invoke_skill", () => {
     expect(parsed.steps[0].tool).toBe("read_file");
   });
 
+  it("runs no step once the run is stopped", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(
+        JSON.stringify([
+          { tool: "read_file", args: { path: "/a" } },
+          { tool: "read_file", args: { path: "/b" } },
+          { tool: "read_file", args: { path: "/c" } },
+        ]),
+      ),
+    );
+    const stop = new AbortController();
+    const read = api.agentReadFile as ReturnType<typeof vi.fn>;
+    read.mockImplementationOnce(async (path: string) => {
+      stop.abort();
+      return { path, content: "x", bytes_read: 1, total_bytes: 1, truncated: false, binary: false };
+    });
+    const out = JSON.parse(
+      await executeTool("workflow_invoke_skill", { name: "s" }, { signal: stop.signal }),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(out.ok).toBe(false);
+    expect(out.steps).toHaveLength(2);
+    expect(out.steps[1]).toMatchObject({ step_index: 1, ok: false, kind: "aborted" });
+  });
+
+  it("runs no step once its Flow run is over", async () => {
+    mocks.workflowSkillGet.mockResolvedValue(
+      skillWith(
+        JSON.stringify([
+          { tool: "read_file", args: { path: "/a" } },
+          { tool: "read_file", args: { path: "/b" } },
+        ]),
+      ),
+    );
+    let ended = false;
+    mocks.isActiveRun.mockImplementation(() => !ended);
+    const read = api.agentReadFile as ReturnType<typeof vi.fn>;
+    read.mockImplementationOnce(async (path: string) => {
+      ended = true;
+      return { path, content: "x", bytes_read: 1, total_bytes: 1, truncated: false, binary: false };
+    });
+    try {
+      const out = JSON.parse(await executeTool("workflow_invoke_skill", { name: "s" }));
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(out.steps[1]).toMatchObject({ ok: false, kind: "aborted" });
+    } finally {
+      mocks.isActiveRun.mockImplementation(() => true);
+    }
+  });
+
+  it("starts no call at all after the run was stopped", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    const out = JSON.parse(
+      await executeTool("read_file", { path: "/a" }, { signal: stop.signal }),
+    );
+    expect(out).toMatchObject({ ok: false, kind: "aborted" });
+    expect(api.agentReadFile).not.toHaveBeenCalled();
+  });
+
   it("shallow-merges args_override into each step's args", async () => {
     mocks.workflowSkillGet.mockResolvedValue(
       skillWith(

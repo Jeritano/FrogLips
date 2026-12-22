@@ -19,22 +19,46 @@ const LINK = /https?:\/\/[^\s<>"'`)\]]+/gi;
 const BARE =
   /(?<![\w@./~-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,24}))(?![\w-])(?!\.[a-z])/gi;
 
-/** Every host written out in `text`, canonical form, without repeats. */
-export function hostsIn(text: string): string[] {
-  const out = new Set<string>();
+const DNS_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+const IPV6_LITERAL = /^\[[0-9a-f:.]+\]$/;
+
+/** True when `host` (canonical form) names one site exactly: DNS labels of
+ *  letters, digits, hyphens and underscores, or a bracketed IPv6 address. A
+ *  wildcard such as `*.example.com`, written out or percent-encoded, is not. */
+export function isExactHost(host: string): boolean {
+  if (IPV6_LITERAL.test(host)) return true;
+  return host.length <= 253 && host.split(".").every((l) => DNS_LABEL.test(l));
+}
+
+/** Hosts of the links in `text` (exact or not) and the text without them. */
+function linkHosts(text: string): { exact: Set<string>; inexact: Set<string>; rest: string } {
+  const exact = new Set<string>();
+  const inexact = new Set<string>();
   const rest = text.replace(LINK, (raw) => {
     try {
       const h = canonicalHost(new URL(raw).hostname);
-      if (h) out.add(h);
+      if (h) (isExactHost(h) ? exact : inexact).add(h);
     } catch {
       /* not a usable address */
     }
     return " ";
   });
+  return { exact, inexact, rest };
+}
+
+/** Every host written out in `text`, canonical form, without repeats. A link
+ *  whose host is not one exact site (see {@link isExactHost}) names none. */
+export function hostsIn(text: string): string[] {
+  const { exact: out, rest } = linkHosts(text);
   for (const m of rest.matchAll(BARE)) {
     if (!FILE_LIKE_ENDINGS.has(m[2].toLowerCase())) {
       out.add(canonicalHost(m[1]));
     }
   }
   return [...out];
+}
+
+/** Hosts of links in `text` that name no exact site, such as a wildcard. */
+export function inexactHostsIn(text: string): string[] {
+  return [...linkHosts(text).inexact];
 }

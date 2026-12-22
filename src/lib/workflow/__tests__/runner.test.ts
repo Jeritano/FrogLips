@@ -63,6 +63,23 @@ beforeEach(() => {
   resetScratchpad();
 });
 
+describe("runWorkflow — imported skills", () => {
+  it("offers skills to a card that lists the skill tools, without pinned skills' full text", async () => {
+    const seen: AgentRunOptions[] = [];
+    runAgentLoopMock.mockImplementation(async (opts) => {
+      seen.push(opts);
+      return "ok";
+    });
+    await runWorkflow(
+      { cards: [{ ...card("a"), tools: ["read_file", "load_claude_skill"] }], edges: [] },
+      {},
+      { model: "m" },
+    );
+    expect(seen[0].injectSkills).toBe(true);
+    expect(seen[0].pinnedSkills).toBeFalsy();
+  });
+});
+
 describe("runWorkflow — handoff", () => {
   it("passes card 1's output as context into card 2", async () => {
     const seenMessages: AgentRunOptions["messages"][] = [];
@@ -308,7 +325,7 @@ describe("runWorkflow — unattended opt-in", () => {
     });
     const keeps = [...OUTLIVES_RUN_TOOLS].sort();
     expect(keeps).toEqual(
-      ["clipboard_set", "remember", "workflow_delete_skill", "workflow_save_skill"],
+      ["clipboard_set", "create_flow", "remember", "workflow_delete_skill", "workflow_save_skill"],
     );
     for (const scheduled of [true, false]) {
       await runWorkflow(

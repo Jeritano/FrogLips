@@ -1,4 +1,5 @@
 import type { McpToolReview } from "../types";
+import { VisibleText } from "./VisibleText";
 
 /**
  * A running MCP server's tool list in full — each tool's description and
@@ -40,12 +41,14 @@ export function McpToolReviewPanel({
         <ul className="st-tool-review-list">
           {review.tools.map((t) => (
             <li key={t.name} className="st-tool-review-item">
-              <div className="st-row-name">{t.name}</div>
+              <div className="st-row-name">
+                <VisibleText text={t.name} />
+              </div>
               <div className="st-tool-review-desc">
-                {t.description || "(no description)"}
+                {t.description ? <VisibleText text={t.description} /> : "(no description)"}
               </div>
               <pre className="st-tool-review-schema">
-                {JSON.stringify(t.inputSchema ?? {}, null, 2)}
+                <VisibleText text={JSON.stringify(t.inputSchema ?? {}, null, 2)} />
               </pre>
             </li>
           ))}

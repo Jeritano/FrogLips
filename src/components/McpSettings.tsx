@@ -18,6 +18,7 @@ import {
   useUpdateSettings,
 } from "../contexts/SettingsContext";
 import { ErrorBar } from "./ErrorBar";
+import { VisibleText } from "./VisibleText";
 import type { McpServerConfig, McpServerInfo } from "../types";
 
 /* ── MCP servers settings pane ────────────────────────────────────────── */
@@ -376,7 +377,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
                   color: "var(--text-muted)",
                 }}
               >
-                {stderrPanel.text}
+                <VisibleText text={stderrPanel.text} />
               </pre>
             )}
           </div>

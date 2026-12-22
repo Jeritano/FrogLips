@@ -1,9 +1,6 @@
 import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { registerRemoteOllamaModels } from "./model-locality";
-import {
-  UNKNOWN_PROVENANCE,
-  parseProvenance,
-} from "./agent-loop/outside-text";
+import { storedProvenance } from "./agent-loop/outside-text";
 
 /** Message for a command this window is not allowed to call. */
 export const MAIN_WINDOW_ONLY =
@@ -639,10 +636,10 @@ export const api = {
           /* drop */
         }
       }
-      if (typeof rawRecord === "string" && rawRecord.length > 0) {
-        // A record that cannot be read names no sites.
-        out.provenance = parseProvenance(rawRecord) ?? UNKNOWN_PROVENANCE;
-      }
+      // A record that cannot be read names no sites; a reply without a usable
+      // one counts as written from outside content.
+      const record = storedProvenance(m.role, rawRecord);
+      if (record) out.provenance = record;
       return out;
     });
   },

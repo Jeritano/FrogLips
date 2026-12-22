@@ -650,6 +650,12 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   allowedHosts: <hosts named in its prompt>}` unless the user ticked **Let it
   send requests to any site** for it (`egressAck`, then `"allow"`). The agent
   loop applies the rule once the run holds local, private or untrusted content.
+  A listed host matches only itself, never a sub-domain (both compared in
+  `canonicalHost` form after URL parsing, so letter case, a trailing dot, a
+  leading `www.` and IDN or full-width spellings of the same name are
+  ignored): a link whose host is not one exact site (a wildcard such as
+  `*.example.com`, written out or percent-encoded) adds nothing to the list,
+  and the card's safety panel shows such addresses.
   Shell commands (`run_shell`, `verifyCmd`) and MCP servers reach the network
   on their own and the site limit does not cover them, so an auto-approved
   card that has them runs only with `egressAck` set: the banner and card
@@ -671,9 +677,13 @@ Beyond the path sandbox, the agent's authorization layer enforces:
 - **Imported Claude Skills reach a run only on opt-in.** Interactive chat
   offers enabled skills; a flow card does only when its tool list names
   `load_claude_skill`; remote chat-platform runs and subagents never do. A
+  pinned skill's full text is added only to agent runs started in chat
+  (`pinnedSkills`); a flow card lists it with the other skills and reads it
+  only if it calls `load_claude_skill`. A
   skill's declared `allowed-tools` narrows the run whether it was loaded
   (directly or by a step of a replayed workflow skill, which also limits that
-  replay's later steps), pinned, or is already in the history being resumed.
+  replay's later steps), pinned (in a chat run), or is already in the
+  history being resumed.
   A stored list that cannot be read leaves only the skill tools, and a
   declared name only ever matches a real tool name or alias.
   Hidden characters (invisible, direction and control marks) are removed from
@@ -686,7 +696,10 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   gate, so it also fails closed: any step whose tool is in `DANGEROUS_TOOLS`,
   is MCP-routed, or is a recursion/subagent tool is refused
   (`kind: "forbidden_step_tool"`). The same rules apply when the skill is
-  saved, and every replayed or refused step leaves its own audit row.
+  saved, and every replayed or refused step leaves its own audit row. A
+  replay ends with its run: no step starts once the run is stopped or its Flow
+  run is over (`kind: "aborted"`), and `executeTool` starts no call of any
+  tool whose run signal has already fired.
 - **Advance approvals cover routine commands only.** "Approve all shell",
   "also approve this command" and a user policy's `allowed_shell_prefixes`
   match a short list of routine commands (`shell-approvals.ts`: `git status`,

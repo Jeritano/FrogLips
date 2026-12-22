@@ -6,7 +6,7 @@ import {
 } from "react";
 import { api } from "../lib/tauri-api";
 
-interface CitationConfirm {
+export interface CitationConfirm {
   /** The file that will really open, after links are followed. */
   resolved: string;
   /** The path the citation named, when it is a link to `resolved`. */

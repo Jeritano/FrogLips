@@ -2568,8 +2568,10 @@ pub fn add_message(
     add_message_with_provenance(conv_id, role, content, model, images_json, None)
 }
 
-/// `add_message` plus the record of pasted or attached text, stored in the
-/// same row so a later resend of the message is judged the same way.
+/// `add_message` plus the message's provenance record (what a user message
+/// held that was not typed, or whether a reply's context held outside
+/// content), stored in the same row so the message is judged the same way
+/// after a reload.
 pub fn add_message_with_provenance(
     conv_id: i64,
     role: &str,

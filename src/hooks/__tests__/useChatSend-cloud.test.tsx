@@ -82,6 +82,8 @@ vi.mock("../../lib/chat-router", async (orig) => ({
 }));
 
 import { useChatSend, type ChatSendConfig } from "../useChatSend";
+import { api } from "../../lib/tauri-api";
+import { storedProvenance } from "../../lib/agent-loop/outside-text";
 import type { AgentSettings } from "../useAgentSettings";
 
 (
@@ -350,6 +352,75 @@ describe("useChatSend cloud gating", () => {
     await settle();
     expect(saveMemory).toHaveBeenLastCalledWith(
       expect.objectContaining({ status: "pending" }),
+    );
+  });
+
+  it("agent mode: a reply from a run that read tool output keeps that in its record after the chat is reopened", async () => {
+    memMode = "direct";
+    runAgentLoop.mockImplementation(async (o: AgentOpts) => {
+      o.onUpdate([
+        ...o.messages,
+        { conversation_id: 7, role: "tool", tool_call_id: "c1", content: "page text" },
+        { conversation_id: 7, role: "assistant", content: "Summary.", _tmpKey: "t" },
+      ]);
+      return "Summary.";
+    });
+    await render(makeConfig({ agentMode: true, routingEnabled: false }));
+    await act(async () => {
+      await captured!.send("summarise the page");
+    });
+    await settle();
+    const saved = vi
+      .mocked(api.addMessage)
+      .mock.calls.find((c) => c[1] === "assistant" && c[2] === "Summary.");
+    expect(saved?.[5]).toEqual({ outsideContext: true });
+
+    // Reopened: only the user row and the final reply come back, with the
+    // reply's stored record.
+    act(() => root.unmount());
+    runAgentLoop.mockReset();
+    runAgentLoop.mockResolvedValue("Noted.");
+    saveMemory.mockClear();
+    const reopened = [
+      { id: 1, conversation_id: 7, role: "user", content: "summarise the page" },
+      {
+        id: 2,
+        conversation_id: 7,
+        role: "assistant",
+        content: "Summary.",
+        provenance: storedProvenance("assistant", JSON.stringify(saved?.[5])),
+      },
+    ] as ChatSendConfig["messages"];
+    await render(makeConfig({ agentMode: true, routingEnabled: false, messages: reopened }));
+    await act(async () => {
+      await captured!.send("I like tea");
+    });
+    await settle();
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "pending" }),
+    );
+  });
+
+  it("agent mode: a reopened chat of typed turns still saves facts as active", async () => {
+    memMode = "direct";
+    runAgentLoop.mockResolvedValue("Noted.");
+    const reopened = [
+      { id: 1, conversation_id: 7, role: "user", content: "hello" },
+      {
+        id: 2,
+        conversation_id: 7,
+        role: "assistant",
+        content: "Hi.",
+        provenance: storedProvenance("assistant", "{}"),
+      },
+    ] as ChatSendConfig["messages"];
+    await render(makeConfig({ agentMode: true, routingEnabled: false, messages: reopened }));
+    await act(async () => {
+      await captured!.send("I like tea");
+    });
+    await settle();
+    expect(saveMemory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "active" }),
     );
   });
 

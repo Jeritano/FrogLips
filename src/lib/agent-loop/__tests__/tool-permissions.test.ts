@@ -272,6 +272,7 @@ describe("classifyToolRisk", () => {
       ["clipboard_set", { text: "x" }],
       ["workflow_save_skill", { name: "s", steps: [] }],
       ["workflow_delete_skill", { name: "s" }],
+      ["create_flow", { name: "f", steps: [] }],
     ];
     for (const [name, args] of lasting) {
       const risk = await classifyToolRisk(name, args);

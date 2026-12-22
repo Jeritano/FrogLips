@@ -177,8 +177,9 @@ export interface ToolDescriptor {
   /** Membership in IRREVERSIBLE_TOOLS — never eligible for blanket approval. */
   irreversible: boolean;
   /** Membership in OUTLIVES_RUN_TOOLS: what the call saves outlasts the run
-   *  (a memory, the clipboard, a saved workflow skill), so a person approves
-   *  every call and no blanket, per-run or unattended approval covers it. */
+   *  (a memory, the clipboard, a saved workflow skill, a saved Flow), so a
+   *  person approves every call and no blanket, per-run or unattended
+   *  approval covers it. */
   outlivesRun?: true;
   /** Flow / picker curation flags (mirror create-flow.ts + tool-categories.ts;
    *  asserted, not regenerated). */
@@ -3556,7 +3557,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
-    risk: "normal",
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
@@ -3564,6 +3565,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    // The saved Flow stays in the Flows view after the run.
+    outlivesRun: true,
     flow: {},
     scope: "chat",
     handler: {
@@ -4112,11 +4115,16 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async (args, options) => {
-        const { snapshot } = await import("../workflow/scratchpad");
+        const { snapshot, isActiveRun } = await import("../workflow/scratchpad");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
         }
+        // The replay ends with its run: no step starts once the run was
+        // stopped or its Flow run is over.
+        const runEnded = () =>
+          options.signal?.aborted === true ||
+          !isActiveRun(options.permissions?.flowRun);
         const skillName = String(args.name ?? "");
         if (!skillName) {
           return JSON.stringify({
@@ -4199,6 +4207,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // direct load limits the run; the runner applies it to the run too.
         let stepOptions: ExecuteToolOptions = options;
         for (let i = 0; i < steps.length; i++) {
+          if (runEnded()) {
+            stepResults.push({
+              step_index: i,
+              ok: false,
+              kind: "aborted",
+              message: "The run stopped, so the rest of the skill did not run.",
+            });
+            break;
+          }
           const step = steps[i];
           if (
             !step ||

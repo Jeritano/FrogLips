@@ -82,26 +82,38 @@ pub(crate) fn check_model_name(model: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Cap on a user message's record of pasted or attached text.
+/// Cap on a message's provenance record.
 pub const MAX_MESSAGE_PROVENANCE_BYTES: usize = 64 * 1024;
 
-/// A record of pasted or attached text: a JSON object, on user messages only.
+/// A record kept with a message, as a JSON object: on a user message, what it
+/// held that the user did not type; on an assistant message, only whether the
+/// reply's context held outside content (`outsideContext`).
 pub(crate) fn check_provenance(role: &str, provenance: Option<&str>) -> Result<(), String> {
     let Some(j) = provenance else {
         return Ok(());
     };
-    if role != "user" {
-        return Err("only user messages carry a provenance record".into());
+    if role != "user" && role != "assistant" {
+        return Err("only user and assistant messages carry a provenance record".into());
     }
     if j.len() > MAX_MESSAGE_PROVENANCE_BYTES {
         return Err(format!(
             "provenance record exceeds {MAX_MESSAGE_PROVENANCE_BYTES} bytes"
         ));
     }
-    match serde_json::from_str::<serde_json::Value>(j) {
-        Ok(serde_json::Value::Object(_)) => Ok(()),
-        _ => Err("provenance record must be a JSON object".into()),
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(j) else {
+        return Err("provenance record must be a JSON object".into());
+    };
+    if role == "assistant"
+        && !fields
+            .iter()
+            .all(|(k, v)| k == "outsideContext" && v.is_boolean())
+    {
+        return Err(
+            "an assistant message's record only says whether its context held outside content"
+                .into(),
+        );
     }
+    Ok(())
 }
 
 /// A memory as accepted by `add_memory`; returns the trimmed content.
@@ -237,6 +249,17 @@ mod provenance_tests {
         assert!(check_provenance("assistant", None).is_ok());
         assert!(check_provenance("user", Some(r#"{"pasted":true}"#)).is_ok());
         assert!(check_provenance("assistant", Some(r#"{"pasted":true}"#)).is_err());
+        // A reply's record says only whether its context held outside content.
+        assert!(check_provenance("assistant", Some(r#"{"outsideContext":true}"#)).is_ok());
+        assert!(check_provenance("assistant", Some("{}")).is_ok());
+        assert!(check_provenance("assistant", Some(r#"{"outsideContext":"yes"}"#)).is_err());
+        assert!(check_provenance(
+            "assistant",
+            Some(r#"{"outsideContext":true,"imported":true}"#)
+        )
+        .is_err());
+        assert!(check_provenance("system", Some("{}")).is_err());
+        assert!(check_provenance("tool", Some(r#"{"outsideContext":true}"#)).is_err());
         assert!(check_provenance("user", Some("[1,2]")).is_err());
         assert!(check_provenance("user", Some("not json")).is_err());
         let big = format!(

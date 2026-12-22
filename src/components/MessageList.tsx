@@ -13,6 +13,8 @@ import type { Message, MemoryScope } from "../types";
 import type { AgentStatus } from "../lib/agent-loop";
 import { saveMemory } from "../lib/memory-client";
 import { logDiag } from "../lib/diagnostics";
+import { copyShownText, shownText } from "../lib/copy-text";
+import { ShownText } from "./ShownText";
 import { getReplyStat, subscribeReplyStats } from "../lib/reply-stats";
 import {
   renderMarkdown,
@@ -174,7 +176,9 @@ function ThinkingDisclosure({
       <summary className="thinking-summary">
         {open ? "Thinking…" : "Thought for a moment"}
       </summary>
-      <div className="thinking-body">{thought}</div>
+      <div className="thinking-body">
+        <ShownText text={thought} />
+      </div>
     </details>
   );
 }
@@ -264,7 +268,9 @@ function PlanChecklist({ plan }: { plan: PlanStep[] }) {
             <span className="plan-step-mark" aria-hidden="true">
               {s.status === "done" ? "✓" : s.status === "in_progress" ? "◐" : "○"}
             </span>
-            <span className="plan-step-text">{s.step}</span>
+            <span className="plan-step-text">
+              <ShownText text={s.step} />
+            </span>
           </li>
         ))}
       </ul>
@@ -326,10 +332,14 @@ function UserContent({ content }: { content: string }) {
   // assistant path). Cheap no-op when the message has no code.
   useGrammarVersion();
   if (!hasCode) {
-    // No code → preserve the prior behavior exactly: a plain text node, with
-    // the bubble's `white-space: pre-wrap` handling newlines. No marked, no
-    // sanitizer, no surprise formatting.
-    return <div className="content">{content}</div>;
+    // No code → plain text, with the bubble's `white-space: pre-wrap`
+    // handling newlines. No marked, no sanitizer, no surprise formatting;
+    // characters that would reorder the text are shown as marks.
+    return (
+      <div className="content">
+        <ShownText text={content} />
+      </div>
+    );
   }
   return (
     <div
@@ -339,14 +349,6 @@ function UserContent({ content }: { content: string }) {
   );
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function MessageActions({
   msg,
@@ -369,7 +371,7 @@ function MessageActions({
         className="msg-action"
         title="Copy message text"
         onClick={async () => {
-          const ok = await copyText(msg.content);
+          const ok = await copyShownText(msg.content);
           if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
@@ -853,7 +855,7 @@ const StreamingMessage = memo(function StreamingMessage({
             dangerouslySetInnerHTML={{ __html: prefixHtml }}
           />
         )}
-        {tail}
+        <ShownText text={tail} />
         <span className="cursor">▍</span>
       </div>
     </div>
@@ -1261,7 +1263,7 @@ export function MessageList({
         const code = dlBtn.closest(".code-block")?.querySelector("pre code");
         if (!code) return;
         const name = dlBtn.getAttribute("data-filename") || "snippet.txt";
-        const blob = new Blob([code.textContent ?? ""], {
+        const blob = new Blob([shownText(code.textContent ?? "")], {
           type: "text/plain;charset=utf-8",
         });
         const href = URL.createObjectURL(blob);
@@ -1280,7 +1282,7 @@ export function MessageList({
       if (!(btn instanceof HTMLElement)) return;
       const code = btn.closest(".code-block")?.querySelector("pre code");
       if (!code) return;
-      const ok = await copyText(code.textContent ?? "");
+      const ok = await copyShownText(code.textContent ?? "");
       if (!ok) return;
       btn.classList.add("copied");
       btn.textContent = "Copied";

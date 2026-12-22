@@ -1,9 +1,11 @@
 import { ConfirmDialog } from "../ConfirmDialog";
+import { VisibleText } from "../VisibleText";
 
 interface Props {
   cardName: string;
   question: string;
-  /** What the card wrote, shown as plain text so the user can check the scope. */
+  /** What the card wrote, shown as plain text with hidden characters marked
+   *  so the user can check the scope. */
   report: string;
   onAnswer: (yes: boolean) => void;
 }
@@ -58,7 +60,7 @@ export function ContinueDialog({
               margin: "4px 0 8px",
             }}
           >
-            {report.trim()}
+            <VisibleText text={report.trim()} />
           </pre>
         </>
       )}

@@ -9,7 +9,7 @@ import { api } from "../tauri-api";
 import { USER_PROFILE_LEAD } from "../user-profile";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { isMcpToolName } from "./mcp-tools";
-import { canonicalHost, hostsIn } from "./hosts";
+import { canonicalHost, hostsIn, inexactHostsIn, isExactHost } from "./hosts";
 import { holdsOutsideBlocks, holdsUntrustedMarker, splitUserText } from "./outside-text";
 import { isPastedHost, userMessageHoldsPaste } from "./pasted-text";
 import type { AgentRunOptions, ConfirmDecision, Risk } from "./types";
@@ -107,6 +107,13 @@ export function hostsNamedIn(
   if (own == null) return [];
   const hosts = hostsIn(own);
   return savedPrompt ? hosts : hosts.filter((h) => !outsideHost(h, provenance, own));
+}
+
+/** Link hosts in what the user wrote in `text` that name no exact site (such
+ *  as a wildcard), so they are never treated as named. */
+export function inexactHostsNamedIn(text: string): string[] {
+  const own = userWrittenText(text);
+  return own == null ? [] : inexactHostsIn(own);
 }
 
 const TYPED_LINK = /https?:\/\/[^\s<>"'`)\]]+/gi;
@@ -403,14 +410,12 @@ export async function egressTarget(
   }
 }
 
+/** True when `list` names `host` exactly. Listed hosts come from text (a Flow
+ *  card's prompt), so an entry is never read as a pattern. */
 function hostListed(host: string, list: readonly string[] | undefined): boolean {
   return (list ?? []).some((entry) => {
-    const e = entry.trim().toLowerCase();
-    if (e.startsWith("*.")) {
-      const base = e.slice(2);
-      return host === canonicalHost(base) || host.endsWith(`.${base}`);
-    }
-    return canonicalHost(e) === host;
+    const e = canonicalHost(entry.trim());
+    return isExactHost(e) && e === host;
   });
 }
 

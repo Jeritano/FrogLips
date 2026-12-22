@@ -969,11 +969,13 @@ export function CardForm({
               When checked, this agent runs its tool calls without asking, in
               manual and scheduled runs, inside the folder you approve it for.
               Irreversible actions such as deleting files stay blocked. The
-              tools that save a memory (<code>remember</code>), set the
-              clipboard (<code>clipboard_set</code>) or save or delete a skill
-              ask you about every call in a run you start, checked or not, and
-              are refused in scheduled runs. Unchecked: other tools that need
-              approval are refused,
+              tools that keep something after the run, saving a memory
+              (<code>remember</code>), setting the clipboard
+              (<code>clipboard_set</code>), saving or deleting a skill and
+              saving a Flow (<code>create_flow</code>), ask you about every
+              call in a run you start, checked or not, and are refused in
+              scheduled runs. Unchecked: other tools that need approval are
+              refused,
               because a Flow does not stop to ask about them.
             </p>
             {draft.needsReview !== true && (
@@ -1436,12 +1438,12 @@ function TestCardSection({
         </small>
         {err && (
           <p className="wf-field-error" role="alert" data-testid="wf-test-error">
-            {err}
+            <VisibleText text={err} />
           </p>
         )}
         {(running || output || done) && (
           <pre className="wf-run-output" data-testid="wf-test-output">
-            {output || (running ? "Running…" : "(no output)")}
+            {output ? <VisibleText text={output} /> : running ? "Running…" : "(no output)"}
           </pre>
         )}
       </div>
@@ -2419,7 +2421,7 @@ function RouteEditor({
  */
 /** How a Flow handles a tool whose effect outlasts the run. */
 const NEEDS_PERSON_HINT =
-  "Keeps something after the run (a memory, the clipboard or a saved skill), " +
+  "Keeps something after the run (a memory, the clipboard, a saved skill or a saved Flow), " +
   "so you approve every call yourself: a run you start asks you, with or " +
   "without auto-approve, and a scheduled run does not offer it.";
 

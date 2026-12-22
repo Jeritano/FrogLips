@@ -1,11 +1,49 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { turnHasExternalContent } from "../auto-memory-trust";
+import { replyProvenance, turnHasExternalContent } from "../auto-memory-trust";
 import { clearPastes, recordPaste } from "../agent-loop/pasted-text";
-import { fenceAttachment, holdsAppFence } from "../agent-loop/outside-text";
+import { fenceAttachment, holdsAppFence, storedProvenance } from "../agent-loop/outside-text";
 import { formatSummaryForStorage } from "../auto-continue";
 import type { ChatImage, Message } from "../../types";
 
 const img: ChatImage = { base64: "AAAA", mime: "image/png", size_bytes: 3 };
+
+describe("a reopened chat", () => {
+  /** The rows a chat reloads with: only the user rows and final replies. */
+  const reloaded = (replyRecord: string | null): Message[] => [
+    { conversation_id: 1, role: "user", content: "summarise the page", provenance: storedProvenance("user", "{}") },
+    {
+      conversation_id: 1,
+      role: "assistant",
+      content: "The page says the deploy key lives in a shared folder.",
+      provenance: storedProvenance("assistant", replyRecord),
+    },
+  ];
+
+  it("still counts an earlier reply written from tool output as outside content", () => {
+    const saved = JSON.stringify(replyProvenance(true));
+    expect(turnHasExternalContent({ text: "where is my key?", history: reloaded(saved) })).toBe(true);
+  });
+
+  it("keeps a chat of typed turns trusted", () => {
+    const saved = JSON.stringify(replyProvenance(false));
+    expect(turnHasExternalContent({ text: "I like tea", history: reloaded(saved) })).toBe(false);
+  });
+
+  it("counts a reply saved without a record, or with one that cannot be read, as outside content", () => {
+    expect(turnHasExternalContent({ text: "ok", history: reloaded(null) })).toBe(true);
+    expect(turnHasExternalContent({ text: "ok", history: reloaded("not json") })).toBe(true);
+  });
+
+  it("reads stored records by role", () => {
+    expect(storedProvenance("assistant", '{"outsideContext":true}')).toEqual({ outsideContext: true });
+    expect(storedProvenance("assistant", "{}")).toEqual({});
+    expect(storedProvenance("assistant", null)).toEqual({ outsideContext: true });
+    // A user row saved without a record keeps none; an unreadable one names no site.
+    expect(storedProvenance("user", null)).toBeUndefined();
+    expect(storedProvenance("user", "nope")).toEqual({ allOutside: true });
+    expect(storedProvenance("user", '{"pasted":true}')).toEqual({ pasted: true });
+  });
+});
 
 describe("turnHasExternalContent", () => {
   it("treats an image attached to this turn as external content", () => {
