@@ -1,10 +1,11 @@
 //! Who listens on a TCP port of this Mac, and whether the app may send to it.
 //!
-//! A server the app reaches on loopback is trusted only when every process
-//! holding a listening socket on its port that loopback connections can reach
-//! runs outside the agent sandbox, from a program the sandbox cannot have put
-//! or changed ([`crate::programs::trusted`]). The verdict for a process is
-//! kept by process id and start time.
+//! A server the app reaches on this Mac (on loopback, or on another address of
+//! one of its interfaces) is trusted only when every process holding a
+//! listening socket that connections to that address and port can reach runs
+//! outside the agent sandbox, from a program the sandbox cannot have put or
+//! changed ([`crate::programs::trusted`]). The verdict for a process is kept by
+//! process id and start time.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -100,10 +101,11 @@ static STANDINGS: parking_lot::Mutex<Option<HashMap<ProcessKey, Standing>>> =
 /// How long a connection attempt may take when no listener is found.
 const CONNECT_PROBE: Duration = Duration::from_millis(300);
 
-/// The processes listening on `port`, each judged, or why none can be named.
-fn survey(port: u16) -> Result<Vec<(Holder, Standing)>, Refusal> {
+/// The processes a connection to `at` can reach, each judged, or why none can
+/// be named.
+fn survey(at: SocketAddr) -> Result<Vec<(Holder, Standing)>, Refusal> {
     let mut out: Vec<(Holder, Standing)> = Vec::new();
-    for pid in sys::listening_pids(port) {
+    for pid in sys::listening_pids(at.port(), at.ip()) {
         let Some(holder) = identity(pid) else {
             continue; // gone since the scan
         };
@@ -114,7 +116,7 @@ fn survey(port: u16) -> Result<Vec<(Holder, Standing)>, Refusal> {
         out.push((holder, standing));
     }
     if out.is_empty() {
-        return Err(if answers(port) {
+        return Err(if answers(at) {
             Refusal::Unidentified
         } else {
             Refusal::NotListening
@@ -145,14 +147,43 @@ fn standing(holder: &Holder) -> Standing {
     s
 }
 
-/// Whether anything accepts a connection on `port` of this Mac.
-fn answers(port: u16) -> bool {
-    [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ]
-    .iter()
-    .any(|ip| TcpStream::connect_timeout(&SocketAddr::new(*ip, port), CONNECT_PROBE).is_ok())
+/// Whether anything accepts a connection at `at` (on loopback: at either
+/// loopback address).
+fn answers(at: SocketAddr) -> bool {
+    let tries = if is_loopback(&at.ip()) {
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+    } else {
+        vec![at.ip()]
+    };
+    tries.iter().any(|ip| {
+        TcpStream::connect_timeout(&SocketAddr::new(*ip, at.port()), CONNECT_PROBE).is_ok()
+    })
+}
+
+/// A loopback address, also written as an IPv4-mapped IPv6 one.
+fn is_loopback(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_loopback(),
+        IpAddr::V6(a) => a.is_loopback() || a.to_ipv4_mapped().is_some_and(|m| m.is_loopback()),
+    }
+}
+
+/// `ip`, with an IPv4-mapped IPv6 address written as the IPv4 one.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        _ => ip,
+    }
+}
+
+/// True when a connection to `ip` stays on this Mac: a loopback or unspecified
+/// address, or an address of one of its network interfaces now.
+pub fn on_this_mac(ip: &IpAddr) -> bool {
+    let ip = canonical(*ip);
+    is_loopback(&ip) || ip.is_unspecified() || sys::interface_addrs().contains(&ip)
 }
 
 /// The verdict for the listeners `judged` found, against `want`.
@@ -175,11 +206,20 @@ fn decide(judged: &[(Holder, Standing)], want: Want) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Ok when every process listening on `port` of this Mac may be sent to and is
-/// `want`. Does file-system and process-table work: call off the async runtime,
-/// or use [`check_async`].
+/// Ok when every process listening on `port` of this Mac that loopback
+/// connections reach may be sent to and is `want`. Does file-system and
+/// process-table work: call off the async runtime, or use [`check_async`].
 pub fn check(port: u16, want: Want) -> Result<(), Refusal> {
-    decide(&survey(port)?, want)
+    check_at(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), want)
+}
+
+/// [`check`] for connections to `at`, an address of this Mac ([`on_this_mac`]):
+/// every process a connection there can reach is judged.
+pub fn check_at(at: SocketAddr, want: Want) -> Result<(), Refusal> {
+    decide(
+        &survey(SocketAddr::new(canonical(at.ip()), at.port()))?,
+        want,
+    )
 }
 
 /// [`check`] on a blocking thread.
@@ -189,9 +229,66 @@ pub async fn check_async(port: u16, want: Want) -> Result<(), Refusal> {
         .unwrap_or(Err(Refusal::Unidentified))
 }
 
-/// The ids of the processes listening on `port` of this Mac, unjudged.
+/// [`check_at`] on a blocking thread.
+pub async fn check_at_async(at: SocketAddr, want: Want) -> Result<(), Refusal> {
+    tokio::task::spawn_blocking(move || check_at(at, want))
+        .await
+        .unwrap_or(Err(Refusal::Unidentified))
+}
+
+/// Ok when a request to `host` at `port`, connecting to `addrs` (empty when a
+/// proxy resolves the name), may be sent: wherever it lands on this Mac
+/// ([`on_this_mac`], or loopback for a loopback `host`), every listener a
+/// connection there reaches runs outside the agent sandbox and can be named,
+/// and with a stored key also comes from a program the sandbox cannot change.
+/// A port nothing listens on passes, to fail as the connection would. A
+/// refusal comes with the address to name in the message.
+pub async fn check_landing(
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    with_key: bool,
+) -> Result<(), (String, Refusal)> {
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut lands: Vec<SocketAddr> = Vec::new();
+    for a in addrs {
+        let ip = canonical(a.ip());
+        if !on_this_mac(&ip) {
+            continue;
+        }
+        let at = if is_loopback(&ip) {
+            loopback
+        } else {
+            SocketAddr::new(ip, port)
+        };
+        if !lands.contains(&at) {
+            lands.push(at);
+        }
+    }
+    if lands.is_empty() && crate::net::is_loopback_host(host) {
+        lands.push(loopback);
+    }
+    for at in lands {
+        match check_at_async(at, Want::Any).await {
+            Ok(()) | Err(Refusal::NotListening) => {}
+            Err(Refusal::Untrusted(_)) if !with_key => {}
+            Err(r) => {
+                let shown = if at == loopback {
+                    format!("{host}:{port}")
+                } else {
+                    at.to_string()
+                };
+                return Err((shown, r));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the processes listening on `port` of this Mac that loopback
+/// connections reach, unjudged.
 pub fn listening_pids(port: u16) -> Vec<u32> {
-    sys::listening_pids(port)
+    sys::listening_pids(port, IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 /// The running process `pid`, or `None` when there is none (an exited one
@@ -203,6 +300,7 @@ pub fn identity(pid: u32) -> Option<Holder> {
 #[cfg(target_os = "macos")]
 mod sys {
     use super::Holder;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
 
     // Layouts from <sys/proc_info.h>; the sizes are checked in the tests.
@@ -339,8 +437,9 @@ mod sys {
         ) -> libc::c_int;
     }
 
-    /// The listening TCP socket in `info`, as (local port, reaches loopback).
-    pub(super) fn tcp_listener(info: &SocketFdInfo) -> Option<(u16, bool)> {
+    /// The listening TCP socket in `info`, as (local port, whether a
+    /// connection to `at` can reach it).
+    pub(super) fn tcp_listener(info: &SocketFdInfo, at: IpAddr) -> Option<(u16, bool)> {
         if info.psi.kind != SOCKINFO_TCP {
             return None;
         }
@@ -350,23 +449,59 @@ mod sys {
             return None;
         }
         let port = u16::from_be(tcp.ini.lport as u16);
-        Some((port, reaches_loopback(&tcp.ini)))
+        Some((port, reaches(&tcp.ini, at)))
     }
 
-    /// Whether loopback connections can reach a socket bound to this local
-    /// address: a wildcard or a loopback address, in either family.
-    fn reaches_loopback(ini: &InSockinfo) -> bool {
+    /// Whether a connection to `at` can reach a socket bound to this local
+    /// address: a wildcard one, or `at` itself (for loopback, any loopback
+    /// address), in either family.
+    fn reaches(ini: &InSockinfo, at: IpAddr) -> bool {
+        let at = super::canonical(at);
+        let loopback = super::is_loopback(&at);
+        let hits = |b: IpAddr| {
+            let b = super::canonical(b);
+            b.is_unspecified() || b == at || (loopback && super::is_loopback(&b))
+        };
         let a = ini.laddr;
-        let v4 = std::net::Ipv4Addr::new(a[12], a[13], a[14], a[15]);
-        let v4_ok = v4.is_unspecified() || v4.is_loopback();
         if ini.vflag & INI_IPV6 != 0 {
-            let v6 = std::net::Ipv6Addr::from(a);
-            let mapped = v6.to_ipv4_mapped();
-            return v6.is_unspecified()
-                || v6.is_loopback()
-                || mapped.is_some_and(|m| m.is_unspecified() || m.is_loopback());
+            return hits(IpAddr::V6(Ipv6Addr::from(a)));
         }
-        ini.vflag & INI_IPV4 == 0 || v4_ok
+        ini.vflag & INI_IPV4 == 0 || hits(IpAddr::V4(Ipv4Addr::new(a[12], a[13], a[14], a[15])))
+    }
+
+    /// The addresses of this Mac's network interfaces now.
+    pub(super) fn interface_addrs() -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: getifaddrs fills `head` with a list freed below; each entry
+        // and its address are read only while the list is alive.
+        unsafe {
+            if libc::getifaddrs(&mut head) != 0 {
+                return out;
+            }
+            let mut at = head;
+            while !at.is_null() {
+                let sa = (*at).ifa_addr;
+                if !sa.is_null() {
+                    match libc::c_int::from((*sa).sa_family) {
+                        libc::AF_INET => {
+                            let sin = &*(sa as *const libc::sockaddr_in);
+                            out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                                sin.sin_addr.s_addr,
+                            ))));
+                        }
+                        libc::AF_INET6 => {
+                            let sin6 = &*(sa as *const libc::sockaddr_in6);
+                            out.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                        }
+                        _ => {}
+                    }
+                }
+                at = (*at).ifa_next;
+            }
+            libc::freeifaddrs(head);
+        }
+        out
     }
 
     /// Process ids of this user's processes.
@@ -444,13 +579,13 @@ mod sys {
         (n == size).then_some(info)
     }
 
-    pub(super) fn listening_pids(port: u16) -> Vec<u32> {
+    pub(super) fn listening_pids(port: u16, at: IpAddr) -> Vec<u32> {
         let mut out = Vec::new();
         for pid in own_pids() {
             let holds = socket_fds(pid).into_iter().any(|fd| {
                 socket_info(pid, fd)
-                    .and_then(|i| tcp_listener(&i))
-                    .is_some_and(|(p, loopback)| p == port && loopback)
+                    .and_then(|i| tcp_listener(&i, at))
+                    .is_some_and(|(p, reached)| p == port && reached)
             });
             if holds {
                 out.push(pid as u32);
@@ -518,8 +653,13 @@ mod sys {
 #[cfg(not(target_os = "macos"))]
 mod sys {
     use super::Holder;
+    use std::net::IpAddr;
 
-    pub(super) fn listening_pids(_port: u16) -> Vec<u32> {
+    pub(super) fn listening_pids(_port: u16, _at: IpAddr) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub(super) fn interface_addrs() -> Vec<IpAddr> {
         Vec::new()
     }
 
@@ -666,7 +806,58 @@ mod tests {
         };
         let only_there = std::net::TcpListener::bind((lan, port)).unwrap();
         assert!(listening_pids(port).is_empty());
+        // A connection to that address reaches it, and it is judged there.
+        assert!(on_this_mac(&lan));
+        let me = std::process::id();
+        assert_eq!(sys::listening_pids(port, lan), vec![me]);
+        assert!(matches!(
+            check_at(SocketAddr::new(lan, port), Want::Any),
+            Err(Refusal::Untrusted(h)) if h.pid == me
+        ));
         drop(only_there);
+        assert_eq!(
+            check_at(SocketAddr::new(lan, port), Want::Any),
+            Err(Refusal::NotListening)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_wildcard_listener_is_reached_at_every_address_of_this_mac() {
+        let port = free_port();
+        let caged = nc(port, None, Some("(version 1)\n(allow default)\n"));
+        let mut at = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        at.extend(
+            sys::interface_addrs()
+                .into_iter()
+                .filter(|ip| ip.is_ipv4() && !ip.is_loopback()),
+        );
+        for ip in at {
+            match check_at(SocketAddr::new(ip, port), Want::Any) {
+                Err(Refusal::Sandboxed(h)) => assert_eq!(h.pid, caged.0.id(), "{ip}"),
+                other => panic!("{ip}: expected a sandboxed listener, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn this_mac_is_loopback_and_its_own_interface_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+        ] {
+            assert!(on_this_mac(&ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["203.0.113.5", "2001:db8::5", "::ffff:203.0.113.5"] {
+            assert!(!on_this_mac(&ip.parse().unwrap()), "{ip}");
+        }
+        for ip in sys::interface_addrs() {
+            assert!(on_this_mac(&ip), "{ip}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -691,7 +882,7 @@ mod tests {
 /// Listeners for tests of code that checks them.
 #[cfg(test)]
 pub mod test_support {
-    use super::listening_pids;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -735,8 +926,11 @@ pub mod test_support {
             .spawn()
             .unwrap();
         let child = Kill(child);
+        let at = addr
+            .and_then(|a| a.parse().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         for _ in 0..100 {
-            if listening_pids(port).contains(&child.0.id()) {
+            if super::sys::listening_pids(port, at).contains(&child.0.id()) {
                 return child;
             }
             std::thread::sleep(Duration::from_millis(50));

@@ -386,6 +386,14 @@ pub struct Route {
     addrs: Vec<SocketAddr>,
 }
 
+impl Route {
+    /// The only addresses a client on this route connects to (directly, or
+    /// through the proxy); empty when the proxy resolves the name.
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
 /// Check that `host` is within `reach` and decide how to connect to it.
 pub async fn route_to(host: &str, port: u16, reach: Reach) -> Result<Route, RouteError> {
     route_with(host, port, reach, |h, p| async move {
