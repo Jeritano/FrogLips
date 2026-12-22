@@ -12,7 +12,7 @@ import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
 import type { EgressGuard } from "./egress";
-import type { RunOrigin } from "./types";
+import type { ComputerUseTarget, RunOrigin } from "./types";
 import {
   DEFAULT_PERMISSIONS,
   checkToolPermission,
@@ -225,9 +225,9 @@ export function summarizeToolCall(
     case "cu_scroll":
       return "Scroll on the desktop";
     case "cu_type":
-      return `Type into the front app: ${clampSummary(str("text"))}`;
+      return `Type into the app named below: ${clampSummary(str("text"))}`;
     case "cu_key":
-      return `Press keys in the front app: ${clampSummary(str("keys"))}`;
+      return `Press keys in the app named below: ${clampSummary(str("keys"))}`;
     case "remember":
       return `Save to memory: ${clampSummary(str("content"))}`;
     case "spawn_subagent":
@@ -775,6 +775,9 @@ export interface ExecuteToolOptions {
    *  (memories, document excerpts) can apply the cloud-sharing switches. */
   backend?: string | null;
   model?: string | null;
+  /** For desktop input: where the approval said it lands. Typing and keys
+   *  are refused without the app it named. */
+  computerUse?: ComputerUseTarget;
 }
 
 export async function executeTool(

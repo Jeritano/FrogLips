@@ -1,4 +1,5 @@
 import type {
+  CuInputApp,
   McpServerConfig,
   Message,
   MessageProvenance,
@@ -137,6 +138,8 @@ export interface RunOrigin {
 export interface ConfirmContext {
   /** Set when the call would contact a site the user did not name. */
   egress?: EgressTarget;
+  /** For desktop input: where it lands, as the approval names it. */
+  computerUse?: ComputerUseTarget;
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;
@@ -144,6 +147,15 @@ export interface ConfirmContext {
   origin?: RunOrigin;
   /** Aborts when that run stops; the request is then withdrawn. */
   signal?: AbortSignal;
+}
+
+/**
+ * Where a Computer Use action lands. `app` is set for typing and keys: they go
+ * to that app only. `points` names the app in front at each pointer point.
+ */
+export interface ComputerUseTarget {
+  app?: CuInputApp;
+  points?: { x: number; y: number; owner: string }[];
 }
 
 export interface AgentRunOptions {

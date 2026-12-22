@@ -332,6 +332,13 @@ export interface CuScreenshotResult {
   mime: string;
 }
 
+/** The app Computer Use typing and keys go to, as an approval names it. */
+export interface CuInputApp {
+  pid: number;
+  name: string;
+  bundle_id: string | null;
+}
+
 export interface HttpReqInput {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
   url: string;
@@ -773,6 +780,8 @@ export interface ProjectPolicy {
   max_iterations?: number | null;
   notes?: string | null;
   source_path?: string | null;
+  /** Policies further up the tree whose deny rules also apply here. */
+  inherited_from?: string[] | null;
 }
 
 /** Tagged-decision returned by `policy_evaluate_*` Tauri commands. */

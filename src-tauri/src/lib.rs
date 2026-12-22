@@ -803,6 +803,8 @@ pub fn run() {
             commands::agent::agent_cu_type,
             commands::agent::agent_cu_key,
             commands::agent::agent_cu_cursor_position,
+            commands::agent::agent_cu_input_target,
+            commands::agent::agent_cu_point_owners,
             commands::agent::agent_clipboard_get,
             commands::agent::agent_clipboard_set,
             commands::agent::agent_open_app,

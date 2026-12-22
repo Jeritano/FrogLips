@@ -15,6 +15,11 @@
 //! never silently no-op. If Accessibility isn't granted, every action returns
 //! `ok:false` with guidance rather than posting an event the OS drops.
 //!
+//! Input never reaches Froglips itself: a pointer action whose point lies on
+//! any Froglips window is refused, keyboard input is posted only to the app
+//! the approval names (brought to the front first), and nothing is posted
+//! while a native Froglips question is waiting for its answer.
+//!
 //! Coordinate model: the model works in the PIXEL space of the last
 //! `cu_screenshot` (what it actually sees). `cu_screenshot` records that
 //! image's dimensions plus the main display's size in POINTS; the action tools
@@ -24,20 +29,28 @@
 #![cfg(target_os = "macos")]
 
 use base64::Engine;
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::CFString;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::number::CFNumber;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
     ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use core_graphics::geometry::CGPoint;
+use core_graphics::geometry::{CGPoint, CGRect};
+use core_graphics::window::{
+    copy_window_info, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer,
+    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
+    kCGWindowOwnerPID,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -69,6 +82,19 @@ const MAX_SHOT_EDGE: u32 = 1568;
 const PERM_MSG: &str = "Accessibility permission not granted — open System Settings → Privacy & Security → Accessibility and enable Froglips, then try again. (Check status / re-prompt from Settings → Computer Use.)";
 const NO_SHOT_MSG: &str =
     "No screenshot taken yet — call cu_screenshot first so the coordinate space is known.";
+const ON_FROGLIPS_MSG: &str = "Refused: that point is on a Froglips window. Computer Use never \
+     clicks, drags, scrolls or moves the pointer on Froglips itself. Ask the person to move the \
+     Froglips window so it does not cover the target, take a new cu_screenshot, then try again.";
+const QUESTION_MSG: &str = "Refused: a Froglips confirmation is open, so no desktop input is \
+     sent until the person answers it. Try again after it is answered.";
+const NO_WINDOWS_MSG: &str = "Refused: the windows on screen could not be read, so it is not \
+     known whether the input would land on Froglips. Nothing was sent.";
+const OWN_TARGET_MSG: &str =
+    "Refused: Computer Use never types or presses keys in Froglips itself.";
+const NO_INPUT_APP_MSG: &str = "Refused: no other app has a window on screen to type into. \
+     Open the app, click into its field (cu_click), then try again.";
+/// How long an app named for typing may take to come to the front.
+const FRONT_WAIT: Duration = Duration::from_millis(1500);
 
 /// Public: is the process trusted for Accessibility? When `prompt` is true and
 /// it is NOT trusted, macOS shows its one-time "open Accessibility settings"
@@ -219,6 +245,268 @@ pub async fn screenshot() -> Result<Value, String> {
     serde_json::to_value(res).map_err(|e| e.to_string())
 }
 
+/// One on-screen window as the window server lists it, in global display
+/// points (the CGEvent coordinate space).
+#[derive(Clone, Debug)]
+struct ScreenWindow {
+    pid: i32,
+    layer: i64,
+    bounds: CGRect,
+    owner: String,
+}
+
+impl ScreenWindow {
+    fn contains(&self, p: CGPoint) -> bool {
+        let b = &self.bounds;
+        p.x >= b.origin.x
+            && p.x < b.origin.x + b.size.width
+            && p.y >= b.origin.y
+            && p.y < b.origin.y + b.size.height
+    }
+}
+
+fn own_pid() -> i32 {
+    std::process::id() as i32
+}
+
+/// Every window on screen, front to back, or None when the list cannot be
+/// read whole (then nothing may be posted).
+fn screen_windows() -> Option<Vec<ScreenWindow>> {
+    let list = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    // SAFETY: documented CoreGraphics key constants, valid for the process.
+    let (k_pid, k_layer, k_bounds, k_owner) = unsafe {
+        (
+            kCGWindowOwnerPID,
+            kCGWindowLayer,
+            kCGWindowBounds,
+            kCGWindowOwnerName,
+        )
+    };
+    let mut out = Vec::new();
+    for item in list.iter() {
+        // SAFETY: each element of the window list is a CFDictionary.
+        let dict: CFDictionary =
+            unsafe { CFDictionary::wrap_under_get_rule(*item as CFDictionaryRef) };
+        let value = |k: CFStringRef| -> Option<CFType> {
+            dict.find(k as *const c_void)
+                // SAFETY: dictionary values are CF objects owned by the dictionary.
+                .map(|v| unsafe { CFType::wrap_under_get_rule(*v) })
+        };
+        let number = |k: CFStringRef| value(k)?.downcast::<CFNumber>()?.to_i64();
+        let pid = i32::try_from(number(k_pid)?).ok()?;
+        let bounds =
+            CGRect::from_dict_representation(&value(k_bounds)?.downcast::<CFDictionary>()?)?;
+        out.push(ScreenWindow {
+            pid,
+            layer: number(k_layer).unwrap_or(0),
+            bounds,
+            owner: value(k_owner)
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+        });
+    }
+    Some(out)
+}
+
+/// True when `p` lies on any on-screen window of process `own`, in front of
+/// other windows or not: activating Froglips (as answering an approval does)
+/// can bring such a window forward before the input lands.
+fn on_own_window(windows: &[ScreenWindow], own: i32, p: CGPoint) -> bool {
+    windows.iter().any(|w| w.pid == own && w.contains(p))
+}
+
+/// The process whose normal window is in front of all others apart from
+/// process `own`'s: where typing is meant to go once Froglips steps aside.
+fn input_window(windows: &[ScreenWindow], own: i32) -> Option<&ScreenWindow> {
+    windows.iter().find(|w| {
+        w.pid != own
+            && w.pid > 0
+            && w.layer == 0
+            && w.bounds.size.width > 1.0
+            && w.bounds.size.height > 1.0
+    })
+}
+
+/// Why pointer input at `points` may not be posted now, or None.
+fn pointer_refusal(points: &[CGPoint]) -> Option<&'static str> {
+    if crate::mcp::confirm::question_shown() {
+        return Some(QUESTION_MSG);
+    }
+    let Some(windows) = screen_windows() else {
+        return Some(NO_WINDOWS_MSG);
+    };
+    let own = own_pid();
+    if points.iter().any(|p| on_own_window(&windows, own, *p)) {
+        return Some(ON_FROGLIPS_MSG);
+    }
+    None
+}
+
+/// Name and bundle id of running app `pid`, or None once it has quit.
+fn running_app(pid: i32) -> Option<(String, Option<String>)> {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    autoreleasepool(|_| {
+        // SAFETY: documented NSRunningApplication class and instance methods
+        // with their documented argument and return types; results may be nil.
+        unsafe {
+            let app: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+            let app = app?;
+            let gone: Bool = msg_send![&*app, isTerminated];
+            if gone.as_bool() {
+                return None;
+            }
+            let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+            let bundle: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+            Some((
+                name.map(|n| n.to_string()).unwrap_or_default(),
+                bundle.map(|b| b.to_string()),
+            ))
+        }
+    })
+}
+
+/// Process id of the active (frontmost) app.
+fn frontmost_pid() -> Option<i32> {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    autoreleasepool(|_| {
+        // SAFETY: documented NSWorkspace / NSRunningApplication methods.
+        unsafe {
+            let ws: Option<Retained<AnyObject>> = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let app: Option<Retained<AnyObject>> = msg_send![&*ws?, frontmostApplication];
+            let pid: i32 = msg_send![&*app?, processIdentifier];
+            Some(pid)
+        }
+    })
+}
+
+/// Ask macOS to make app `pid` the active app. Call on the main thread.
+pub fn activate(pid: i32) {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send, sel};
+    autoreleasepool(|_| {
+        // SAFETY: documented AppKit methods; the macOS 14 ones are sent only
+        // after respondsToSelector: says they exist.
+        unsafe {
+            let target: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+            let Some(target) = target else { return };
+            let current: Option<Retained<AnyObject>> =
+                msg_send![class!(NSRunningApplication), currentApplication];
+            let from: Bool =
+                msg_send![&*target, respondsToSelector: sel!(activateFromApplication:options:)];
+            match current {
+                Some(current) if from.as_bool() => {
+                    let ns_app: Option<Retained<AnyObject>> =
+                        msg_send![class!(NSApplication), sharedApplication];
+                    if let Some(ns_app) = ns_app {
+                        let can: Bool = msg_send![
+                            &*ns_app,
+                            respondsToSelector: sel!(yieldActivationToApplication:)
+                        ];
+                        if can.as_bool() {
+                            let _: () = msg_send![&*ns_app, yieldActivationToApplication: &*target];
+                        }
+                    }
+                    let _: Bool =
+                        msg_send![&*target, activateFromApplication: &*current, options: 0usize];
+                }
+                // NSApplicationActivateIgnoringOtherApps, for macOS 13.
+                _ => {
+                    let _: Bool = msg_send![&*target, activateWithOptions: 2usize];
+                }
+            }
+        }
+    })
+}
+
+/// The app keyboard input is meant for, as an approval names it.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct InputApp {
+    pub pid: i32,
+    pub name: String,
+    pub bundle_id: Option<String>,
+}
+
+/// The app whose window is in front of all others apart from Froglips'. Typing
+/// and keys go there, and only there.
+pub fn input_target() -> Result<InputApp, String> {
+    if crate::mcp::confirm::question_shown() {
+        return Err(QUESTION_MSG.into());
+    }
+    let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
+    let w = input_window(&windows, own_pid()).ok_or(NO_INPUT_APP_MSG)?;
+    let (name, bundle_id) = running_app(w.pid).ok_or(NO_INPUT_APP_MSG)?;
+    Ok(InputApp {
+        pid: w.pid,
+        name: if name.is_empty() {
+            w.owner.clone()
+        } else {
+            name
+        },
+        bundle_id,
+    })
+}
+
+/// For each image-pixel point, the app whose window is in front there, or
+/// "the desktop". Refused like the action itself when a point lies on a
+/// Froglips window.
+pub fn point_owners(points: &[(f64, f64)]) -> Result<Vec<String>, String> {
+    let mapped: Option<Vec<CGPoint>> = points.iter().map(|&(x, y)| map_point(x, y)).collect();
+    let mapped = mapped.ok_or(NO_SHOT_MSG)?;
+    if let Some(msg) = pointer_refusal(&mapped) {
+        return Err(msg.into());
+    }
+    let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
+    Ok(mapped
+        .iter()
+        .map(|p| match windows.iter().find(|w| w.contains(*p)) {
+            Some(w) => running_app(w.pid)
+                .map(|(name, _)| name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| w.owner.clone()),
+            None => "the desktop".to_string(),
+        })
+        .collect())
+}
+
+/// Make `pid` ready for keyboard input: not Froglips, still running, and the
+/// active app (`bring_front` asks for that on the main thread).
+fn ready_for_keys(pid: i32, bring_front: impl FnOnce(i32)) -> Result<(), String> {
+    if pid <= 0 || pid == own_pid() {
+        return Err(OWN_TARGET_MSG.into());
+    }
+    if crate::mcp::confirm::question_shown() {
+        return Err(QUESTION_MSG.into());
+    }
+    let Some((name, _)) = running_app(pid) else {
+        return Err("Refused: the app named in the approval has quit. Nothing was sent.".into());
+    };
+    if frontmost_pid() == Some(pid) {
+        return Ok(());
+    }
+    bring_front(pid);
+    let start = Instant::now();
+    while start.elapsed() < FRONT_WAIT {
+        if frontmost_pid() == Some(pid) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "Refused: {name} could not be brought to the front, so nothing was sent. \
+         Ask the person to click into {name}, then try again."
+    ))
+}
+
 /// Map an image-pixel coordinate to a global display point, clamped to the
 /// display bounds. Returns None when no screenshot has established a mapping.
 fn map_point(x: f64, y: f64) -> Option<CGPoint> {
@@ -277,6 +565,9 @@ pub fn move_to(x: f64, y: f64) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_move", NO_SHOT_MSG);
     };
+    if let Some(msg) = pointer_refusal(&[pt]) {
+        return soft_fail("cu_move", msg);
+    }
     let Ok(src) = source() else {
         return soft_fail("cu_move", "failed to create event source");
     };
@@ -296,6 +587,9 @@ pub fn click(x: f64, y: f64, button: &str, count: u32) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_click", NO_SHOT_MSG);
     };
+    if let Some(msg) = pointer_refusal(&[pt]) {
+        return soft_fail("cu_click", msg);
+    }
     let Ok(src) = source() else {
         return soft_fail("cu_click", "failed to create event source");
     };
@@ -328,6 +622,23 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
     let (Some(start), Some(end)) = (map_point(x1, y1), map_point(x2, y2)) else {
         return soft_fail("cu_drag", NO_SHOT_MSG);
     };
+    // Interpolate a handful of intermediate dragged events so apps that track
+    // drag velocity (selection, sliders) register a real drag, not a teleport.
+    const STEPS: i32 = 12;
+    let path: Vec<CGPoint> = (1..=STEPS)
+        .map(|s| {
+            let t = s as f64 / STEPS as f64;
+            CGPoint::new(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            )
+        })
+        .collect();
+    let mut checked = path.clone();
+    checked.push(start);
+    if let Some(msg) = pointer_refusal(&checked) {
+        return soft_fail("cu_drag", msg);
+    }
     let Ok(src) = source() else {
         return soft_fail("cu_drag", "failed to create event source");
     };
@@ -337,15 +648,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
         return soft_fail("cu_drag", "failed to create drag-down event");
     };
     down.post(CGEventTapLocation::HID);
-    // Interpolate a handful of intermediate dragged events so apps that track
-    // drag velocity (selection, sliders) register a real drag, not a teleport.
-    const STEPS: i32 = 12;
-    for s in 1..=STEPS {
-        let t = s as f64 / STEPS as f64;
-        let p = CGPoint::new(
-            start.x + (end.x - start.x) * t,
-            start.y + (end.y - start.y) * t,
-        );
+    for p in path {
         if let Ok(ev) = make(CGEventType::LeftMouseDragged, p) {
             ev.post(CGEventTapLocation::HID);
         }
@@ -369,6 +672,9 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_scroll", NO_SHOT_MSG);
     };
+    if let Some(msg) = pointer_refusal(&[pt]) {
+        return soft_fail("cu_scroll", msg);
+    }
     let Ok(src) = source() else {
         return soft_fail("cu_scroll", "failed to create event source");
     };
@@ -391,9 +697,14 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
     }
 }
 
-pub fn type_text(text: &str) -> Value {
+/// Type `text` into app `target` (the app the approval named), which is
+/// brought to the front first; the events go to that process only.
+pub fn type_text(text: &str, target: i32, bring_front: impl FnOnce(i32)) -> Value {
     if let Err(v) = guard("cu_type") {
         return v;
+    }
+    if let Err(msg) = ready_for_keys(target, bring_front) {
+        return soft_fail("cu_type", &msg);
     }
     let Ok(src) = source() else {
         return soft_fail("cu_type", "failed to create event source");
@@ -406,11 +717,11 @@ pub fn type_text(text: &str) -> Value {
         let s: String = chunk.iter().collect();
         if let Ok(down) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
             down.set_string(&s);
-            down.post(CGEventTapLocation::HID);
+            down.post_to_pid(target);
         }
         if let Ok(up) = CGEvent::new_keyboard_event(src.clone(), 0, false) {
             up.set_string(&s);
-            up.post(CGEventTapLocation::HID);
+            up.post_to_pid(target);
         }
     }
     ok_action("cu_type", format!("typed {} chars", chars.len()))
@@ -509,9 +820,11 @@ fn modifier_flag(name: &str) -> Option<CGEventFlags> {
     }
 }
 
-/// Press a key combo like "cmd+c", "cmd+shift+t", "Return", "Escape". The last
-/// `+`-separated token is the key; the rest are modifiers.
-pub fn key(combo: &str) -> Value {
+/// Press a key combo like "cmd+c", "cmd+shift+t", "Return", "Escape" in app
+/// `target` (brought to the front first; the events go to that process only,
+/// so system-wide shortcuts do not fire). The last `+`-separated token is the
+/// key; the rest are modifiers.
+pub fn key(combo: &str, target: i32, bring_front: impl FnOnce(i32)) -> Value {
     if let Err(v) = guard("cu_key") {
         return v;
     }
@@ -533,16 +846,19 @@ pub fn key(combo: &str) -> Value {
             None => return soft_fail("cu_key", &format!("unknown modifier: {m}")),
         }
     }
+    if let Err(msg) = ready_for_keys(target, bring_front) {
+        return soft_fail("cu_key", &msg);
+    }
     let Ok(src) = source() else {
         return soft_fail("cu_key", "failed to create event source");
     };
     if let Ok(down) = CGEvent::new_keyboard_event(src.clone(), code, true) {
         down.set_flags(flags);
-        down.post(CGEventTapLocation::HID);
+        down.post_to_pid(target);
     }
     if let Ok(up) = CGEvent::new_keyboard_event(src, code, false) {
         up.set_flags(flags);
-        up.post(CGEventTapLocation::HID);
+        up.post_to_pid(target);
     }
     ok_action("cu_key", format!("pressed {combo}"))
 }
@@ -617,6 +933,61 @@ mod tests {
         assert_eq!(keycode_for("c"), Some(0x08));
         assert_eq!(keycode_for("ESC"), Some(0x35));
         assert_eq!(keycode_for("nonsense"), None);
+    }
+
+    fn win(pid: i32, layer: i64, x: f64, y: f64, w: f64, h: f64) -> ScreenWindow {
+        ScreenWindow {
+            pid,
+            layer,
+            bounds: CGRect::new(
+                &CGPoint::new(x, y),
+                &core_graphics::geometry::CGSize::new(w, h),
+            ),
+            owner: format!("p{pid}"),
+        }
+    }
+
+    #[test]
+    fn a_point_on_any_own_window_is_refused_whatever_is_in_front() {
+        let own = 7;
+        // Front to back: another app's window over part of ours, then ours.
+        let wins = [
+            win(9, 0, 0.0, 0.0, 300.0, 300.0),
+            win(own, 0, 100.0, 100.0, 400.0, 400.0),
+            win(own, 25, 1000.0, 0.0, 30.0, 22.0),
+        ];
+        assert!(on_own_window(&wins, own, CGPoint::new(150.0, 150.0)));
+        assert!(on_own_window(&wins, own, CGPoint::new(450.0, 450.0)));
+        assert!(on_own_window(&wins, own, CGPoint::new(1010.0, 10.0)));
+        // Off every own window: the other app's area, and empty desktop.
+        assert!(!on_own_window(&wins, own, CGPoint::new(50.0, 50.0)));
+        assert!(!on_own_window(&wins, own, CGPoint::new(800.0, 800.0)));
+        // The edge just past a window is outside it.
+        assert!(!on_own_window(&wins, own, CGPoint::new(500.0, 200.0)));
+    }
+
+    #[test]
+    fn typing_goes_to_the_front_normal_window_that_is_not_our_own() {
+        let own = 7;
+        let wins = [
+            win(3, 25, 0.0, 0.0, 1440.0, 24.0), // menu bar item
+            win(own, 0, 0.0, 0.0, 800.0, 600.0),
+            win(5, 0, 0.0, 0.0, 1.0, 1.0), // invisible helper window
+            win(9, 0, 200.0, 200.0, 600.0, 400.0),
+            win(11, 0, 0.0, 0.0, 900.0, 700.0),
+        ];
+        assert_eq!(input_window(&wins, own).map(|w| w.pid), Some(9));
+        // Only our own windows on screen: nothing to type into.
+        let ours = [win(own, 0, 0.0, 0.0, 800.0, 600.0)];
+        assert!(input_window(&ours, own).is_none());
+    }
+
+    #[test]
+    fn keys_are_never_sent_to_this_process() {
+        let r = ready_for_keys(own_pid(), |_| panic!("must not activate"));
+        assert_eq!(r, Err(OWN_TARGET_MSG.to_string()));
+        assert!(ready_for_keys(0, |_| panic!("must not activate")).is_err());
+        assert!(ready_for_keys(-1, |_| panic!("must not activate")).is_err());
     }
 
     #[test]

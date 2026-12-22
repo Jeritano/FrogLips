@@ -862,19 +862,86 @@ pub async fn agent_cu_scroll(
     }
 }
 
+/// Brings app `pid` to the front on the main thread, where AppKit expects it.
+#[cfg(target_os = "macos")]
+fn bring_front(app: &tauri::AppHandle) -> impl FnOnce(i32) + '_ {
+    move |pid| {
+        let _ = app.run_on_main_thread(move || agent::computer::activate(pid));
+    }
+}
+
+/// Types `text` into app `target`, the app the approval named; the binding
+/// covers both.
 #[tauri::command]
-pub async fn agent_cu_type(text: String, approval: String) -> Result<serde_json::Value, String> {
+pub async fn agent_cu_type(
+    app: tauri::AppHandle,
+    text: String,
+    target: i32,
+    approval: String,
+) -> Result<serde_json::Value, String> {
     verify_bound(
         "agent_cu_type",
         &approval,
         ApprovalPayload {
-            text: Some(text.clone()),
+            text: Some(format!("{target}|{text}")),
             ..Default::default()
         },
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::type_text(&text))
+        tokio::task::spawn_blocking(move || {
+            agent::computer::type_text(&text, target, bring_front(&app))
+        })
+        .await
+        .map_err(|e| format!("cu_type task failed: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, target);
+        Err("computer use is macOS-only".into())
+    }
+}
+
+/// Presses `keys` in app `target`, the app the approval named; the binding
+/// covers both.
+#[tauri::command]
+pub async fn agent_cu_key(
+    app: tauri::AppHandle,
+    keys: String,
+    target: i32,
+    approval: String,
+) -> Result<serde_json::Value, String> {
+    verify_bound(
+        "agent_cu_key",
+        &approval,
+        ApprovalPayload {
+            text: Some(format!("{target}|{keys}")),
+            ..Default::default()
+        },
+    )?;
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(move || agent::computer::key(&keys, target, bring_front(&app)))
+            .await
+            .map_err(|e| format!("cu_key task failed: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, target);
+        Err("computer use is macOS-only".into())
+    }
+}
+
+/// Read-only: the app typing and keys would go to (the one whose window is in
+/// front of all others apart from Froglips'), for the approval to name.
+#[tauri::command]
+pub async fn agent_cu_input_target() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = tokio::task::spawn_blocking(agent::computer::input_target)
+            .await
+            .map_err(|e| format!("input target task failed: {e}"))??;
+        serde_json::to_value(app).map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -882,22 +949,20 @@ pub async fn agent_cu_type(text: String, approval: String) -> Result<serde_json:
     }
 }
 
+/// Read-only: which app is in front at each screenshot point, for the approval
+/// to name; refused like the action when a point is on a Froglips window.
 #[tauri::command]
-pub async fn agent_cu_key(keys: String, approval: String) -> Result<serde_json::Value, String> {
-    verify_bound(
-        "agent_cu_key",
-        &approval,
-        ApprovalPayload {
-            text: Some(keys.clone()),
-            ..Default::default()
-        },
-    )?;
+pub async fn agent_cu_point_owners(points: Vec<(i64, i64)>) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::key(&keys))
+        let pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
+        tokio::task::spawn_blocking(move || agent::computer::point_owners(&pts))
+            .await
+            .map_err(|e| format!("point lookup task failed: {e}"))?
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = points;
         Err("computer use is macOS-only".into())
     }
 }

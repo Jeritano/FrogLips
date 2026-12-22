@@ -279,6 +279,7 @@ import type {
   RagIngestReport,
   ReadResult,
   ScreenshotResult,
+  CuInputApp,
   CuScreenshotResult,
   GatewayStatus,
   SearchResult,
@@ -1111,18 +1112,31 @@ export const api = {
       }),
     });
   },
-  agentCuType: async (text: string) =>
+  /** Type into app `target` (the pid the approval named); the token binds both. */
+  agentCuType: async (text: string, target: number) =>
     invoke<unknown>("agent_cu_type", {
       text,
-      approval: await mintApproval("agent_cu_type", { text }),
+      target,
+      approval: await mintApproval("agent_cu_type", { text: `${target}|${text}` }),
     }),
-  agentCuKey: async (keys: string) =>
+  /** Press keys in app `target` (the pid the approval named); the token binds both. */
+  agentCuKey: async (keys: string, target: number) =>
     invoke<unknown>("agent_cu_key", {
       keys,
-      approval: await mintApproval("agent_cu_key", { text: keys }),
+      target,
+      approval: await mintApproval("agent_cu_key", { text: `${target}|${keys}` }),
     }),
   agentCuCursorPosition: () =>
     invoke<unknown>("agent_cu_cursor_position"),
+  /** Read-only: the app typing and keys would go to, for the approval to name.
+   *  Rejects with the reason when there is none. */
+  agentCuInputTarget: () => invoke<CuInputApp>("agent_cu_input_target"),
+  /** Read-only: the app in front at each screenshot point. Rejects when a
+   *  point is on a Froglips window. */
+  agentCuPointOwners: (points: [number, number][]) =>
+    invoke<string[]>("agent_cu_point_owners", {
+      points: points.map(([x, y]) => [Math.round(x), Math.round(y)]),
+    }),
 
   /* ── Messaging gateway (run the agent over chat platforms; v1 Telegram) ──
    * Bot token stored Keychain-side via messagingSetToken; the renderer never
