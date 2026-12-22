@@ -444,8 +444,8 @@ start and older versions cannot open it afterwards.
   refuses their connections to other machines, apart from connections to the
   proxy's port while the proxy runs on another machine. If the proxy choice
   cannot be read at startup, requests that would use it wait until you save a
-  choice in the Privacy panel. The panel lists what the proxy does not cover
-  yet.
+  choice in the Privacy & safety panel. The panel lists what the proxy does
+  not cover yet.
 - Stored API keys and remote MCP tokens are tied to the address they were
   entered for; requests to any other address do not carry them. A saved API
   key is masked in redirect addresses and error messages.
@@ -487,8 +487,8 @@ start and older versions cannot open it afterwards.
 
 #### Flows and subagents
 - An imported Flow arrives switched off (no schedule, no auto-approve), and a
-  card imported or written by the assistant does not run, and its model is not
-  loaded, until you arm it.
+  card that was imported, or that the assistant wrote as part of a more
+  capable Flow, does not run, and its model is not loaded, until you arm it.
 - Auto-approved and scheduled cards run only in the folder they were approved
   for. An auto-approved card still refuses irreversible tools and calls the
   risk check marks destructive or piped from the network.
@@ -511,8 +511,8 @@ start and older versions cannot open it afterwards.
   files show it runs on this Mac. A custom backend on another machine in your
   network counts as leaving the Mac.
 - With a cloud model, your About You profile, recalled memories and indexed
-  document excerpts are sent only if you switch them on in **Privacy →
-  Sharing with cloud models** (all off by default).
+  document excerpts are sent only if you switch them on in **Privacy & safety
+  → Sharing with cloud models** (all off by default).
 - Auto-route asks before moving a conversation that has stayed on this Mac to
   a cloud model, and does not send your message to the cloud just to pick a
   route. Compare sends only your prompt unless you tick to include the chat.
@@ -604,12 +604,14 @@ start and older versions cannot open it afterwards.
   servers, keys, other settings, llmpm installs, model deletions and updates
   are managed from the main window.
 - With a cloud model, your profile, memories and document excerpts are no
-  longer sent until you switch them on in Privacy. Ollama models Froglips
-  cannot place show as unconfirmed in the status line and in auto-route lists.
+  longer sent until you switch them on in Privacy & safety. Ollama models
+  Froglips cannot place show as unconfirmed in the status line and in
+  auto-route lists.
 - Web tools use a proxy that looks names up (`socks5h://`, `http://`,
-  `https://`) only if it is Tor or you confirm in the Privacy panel that it
-  cannot reach your local network. Saving a proxy restarts the Ollama service
-  Froglips started and stops local MCP servers started before the change.
+  `https://`) only if it is Tor or you confirm in the Privacy & safety panel
+  that it cannot reach your local network. Saving a proxy restarts the Ollama
+  service Froglips started and stops local MCP servers started before the
+  change.
 - **Flows:** imported Flows must be armed card by card. Cards with
   auto-approve or a schedule saved by an older version need one manual run (or
   **Approve for this folder**) before their schedule fires. An auto-approved
@@ -938,8 +940,8 @@ Fixes from a full multi-agent codebase review (2 high + 1 medium).
 ### Changed
 
 - **Premium pass across the top panels** — Settings, Model Library, Dashboard,
-  and the Memories sidebar now match the Privacy panel's bar. A new `premium.css`
-  layer (loaded last) elevates the shared per-panel classes: gradient header
+  and the Memories sidebar now match the Privacy & safety panel's bar. A new
+  `premium.css` layer (loaded last) elevates the shared per-panel classes: gradient header
   bands with bolder titles, unified elevated section cards (hairline border, large
   radius), uppercase eyebrow headings, focus-glow inputs, filled-accent primary
   buttons with a hover lift, solid-accent active segments, and card hover polish.
@@ -987,7 +989,7 @@ Optional anonymizing egress proxy (Tor/SOCKS) for outbound web calls.
     is rejected at save time.
   - App-identifying `User-Agent`s ("Froglips/0.x") on the egress paths are
     replaced with a generic one.
-  - The Privacy panel shows live reachability and a Test button.
+  - The Privacy & safety panel shows live reachability and a Test button.
 
   **Honest scope:** this gives strong IP-level anonymity for the HTTP paths. It
   does NOT make you untraceable — authenticated cloud APIs still log your
