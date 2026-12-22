@@ -23,7 +23,8 @@ import type { ApprovalRequest } from "../hooks/useApprovalQueue";
 import { api } from "../lib/tauri-api";
 import { ConfirmDialog } from "./ConfirmDialog";
 
-/** How long Allow stays inactive after a request appears. */
+/** How long Allow and every choice stay inactive after a request appears, or
+ *  after the last pointer, wheel or key input during that time. */
 export const APPROVAL_ARM_MS = 700;
 
 /** Longest diff drawn line by line in color; a longer one is shown in full
@@ -71,14 +72,53 @@ export function endInView({ el, down, across }: ScrollBox): boolean {
 const PERSON_INPUT = ["wheel", "touchstart", "touchmove", "keydown", "pointerdown"] as const;
 
 /**
+ * False until the request has been on screen for {@link APPROVAL_ARM_MS} with
+ * no pointer, wheel, touch or key input anywhere in the window; input that
+ * arrives earlier starts the wait again. `onArm` runs just before it turns
+ * true. The ref is true from the same moment, for event handlers.
+ */
+function useArmed(onArm: () => void): [boolean, RefObject<boolean>] {
+  const [armed, setArmed] = useState(false);
+  const armedRef = useRef(false);
+  const onArmRef = useRef(onArm);
+  useEffect(() => {
+    onArmRef.current = onArm;
+  });
+  useEffect(() => {
+    const arm = () => {
+      onArmRef.current();
+      armedRef.current = true;
+      setArmed(true);
+    };
+    let timer = setTimeout(arm, APPROVAL_ARM_MS);
+    const restart = () => {
+      if (armedRef.current) return;
+      clearTimeout(timer);
+      timer = setTimeout(arm, APPROVAL_ARM_MS);
+    };
+    const opts = { capture: true, passive: true } as const;
+    for (const t of PERSON_INPUT) document.addEventListener(t, restart, opts);
+    return () => {
+      clearTimeout(timer);
+      for (const t of PERSON_INPUT) document.removeEventListener(t, restart, { capture: true });
+    };
+  }, []);
+  return [armed, armedRef];
+}
+
+/**
  * True while some scrolling box in `bodyRef` (the body or any box inside it:
  * diff, address, arguments) has not yet been shown to its end by the person.
  * A box counts as shown only once the person has scrolled or used the keyboard
- * inside the body, so a scroll the page makes by itself never counts. Measured
+ * inside the body after the window armed, so a scroll the page makes by
+ * itself, or input that arrived as the window opened, never counts. Measured
  * when the window opens, whenever its size or content size changes, and on
  * every scroll inside it.
  */
-function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
+function useUnreadContent(
+  bodyRef: RefObject<HTMLDivElement | null>,
+  armedRef: RefObject<boolean>,
+): boolean {
   const [unread, setUnread] = useState(false);
   const boxes = useRef<ScrollBox[]>([]);
   const seen = useRef(new WeakSet<HTMLElement>());
@@ -105,6 +145,7 @@ function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
     // no scroll, so look again once the input has taken effect.
     let frame = 0;
     const onPerson = (e: Event) => {
+      if (!armedRef.current) return;
       personMoved.current = true;
       if (e.type === "pointerdown") return;
       cancelAnimationFrame(frame);
@@ -126,7 +167,7 @@ function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
       cancelAnimationFrame(frame);
       observer?.disconnect();
     };
-  }, [bodyRef, recheck]);
+  }, [bodyRef, armedRef, recheck]);
 
   return unread;
 }
@@ -236,10 +277,11 @@ interface Props {
 
 /**
  * The approval window for one tool call. It shows every argument the call
- * runs with, in full, with hidden characters named, and who asked. Allow
- * becomes active after a short delay, and only once the person has scrolled
- * every scrolling part of the window to its end. Mount it with `key={request.id}`
- * so each request starts with fresh choices.
+ * runs with, in full, with hidden characters named, and who asked. Allow and
+ * every choice become active after a short delay with no input, and Allow only
+ * once the person has scrolled every scrolling part of the window to its end.
+ * Every choice is off when the window becomes active. Mount it with
+ * `key={request.id}` so each request starts with fresh choices.
  */
 export function ToolApprovalDialog({
   request,
@@ -254,17 +296,23 @@ export function ToolApprovalDialog({
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [trustRun, setTrustRun] = useState(false);
   const [allowHost, setAllowHost] = useState(false);
-  const [armed, setArmed] = useState(false);
+  // Nothing chosen before the window armed survives it.
+  const [armed, armedRef] = useArmed(() => {
+    setDestructiveAck(false);
+    setRememberPrefix(false);
+    setTrustRun(false);
+    setAllowHost(false);
+  });
+  /** A choice changes only once the window is armed. */
+  const choose = (set: (v: boolean) => void) => (e: { target: { checked: boolean } }) => {
+    if (armedRef.current) set(e.target.checked);
+  };
   const bodyRef = useRef<HTMLDivElement>(null);
   const denyRef = useRef<HTMLButtonElement>(null);
-  const unread = useUnreadContent(bodyRef);
+  const unread = useUnreadContent(bodyRef, armedRef);
   const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
   const finding = app?.state === "finding";
-
-  useEffect(() => {
-    const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
-    return () => clearTimeout(t);
-  }, []);
+  const desktop = context?.computerUse;
 
   // The window opens with focus on Deny, outside the body, and the body at its
   // top: opening it never scrolls the request or ticks a choice by keyboard.
@@ -288,7 +336,7 @@ export function ToolApprovalDialog({
     !armed || (risk === "destructive" && !destructiveAck) || unread || finding;
 
   const decide = (approve: boolean) => {
-    if (approve && blocked) return;
+    if (approve && (blocked || !armedRef.current)) return;
     onDecide({
       approve,
       remember: approve && rememberPrefix,
@@ -361,11 +409,29 @@ export function ToolApprovalDialog({
             <input
               type="checkbox"
               checked={destructiveAck}
-              onChange={(e) => setDestructiveAck(e.target.checked)}
+              disabled={!armed}
+              onChange={choose(setDestructiveAck)}
             />
             I have read this and accept the consequences
           </label>
         </>
+      )}
+      {desktop?.app && (
+        <div className="agent-confirm-chip" data-testid="agent-confirm-input-app">
+          Goes to <strong>{desktop.app.name || "an unnamed app"}</strong>
+          {desktop.app.bundle_id ? <> (<code>{desktop.app.bundle_id}</code>)</> : null}{" "}
+          only: it is brought to the front first, and nothing is typed into Froglips.
+        </div>
+      )}
+      {desktop?.points && desktop.points.length > 0 && (
+        <div className="agent-confirm-chip" data-testid="agent-confirm-points">
+          {desktop.points.map((p, i) => (
+            <span key={i}>
+              {i > 0 ? " · " : ""}
+              At {p.x}, {p.y}: <strong>{p.owner}</strong>
+            </span>
+          ))}
+        </div>
       )}
       {toolName === "cu_screenshot" && cloudProvider && (
         <div className="agent-risk-warning" data-testid="cu-cloud-warning">
@@ -463,7 +529,8 @@ export function ToolApprovalDialog({
           <input
             type="checkbox"
             checked={allowHost}
-            onChange={(e) => setAllowHost(e.target.checked)}
+            disabled={!armed}
+            onChange={choose(setAllowHost)}
           />
           Allow {egress.host} for this run
         </label>
@@ -473,23 +540,25 @@ export function ToolApprovalDialog({
           <input
             type="checkbox"
             checked={rememberPrefix}
-            onChange={(e) => setRememberPrefix(e.target.checked)}
+            disabled={!armed}
+            onChange={choose(setRememberPrefix)}
           />
           Also approve <code>{routine}</code> this session (that exact command
           form only)
         </label>
       )}
       {/* Per-run trust: normal-risk calls only; irreversible actions,
-          programs and scripts, and new sites still ask. */}
+          programs and scripts, screen captures and new sites still ask. */}
       {risk === "normal" && runChoices && (
         <label className="agent-confirm-remember" data-testid="agent-confirm-trust-run">
           <input
             type="checkbox"
             checked={trustRun}
-            onChange={(e) => setTrustRun(e.target.checked)}
+            disabled={!armed}
+            onChange={choose(setTrustRun)}
           />
           Allow remaining routine actions for this task (this run only; deletes,
-          programs and scripts, and new sites still ask)
+          programs and scripts, screen captures and new sites still ask)
         </label>
       )}
     </ConfirmDialog>

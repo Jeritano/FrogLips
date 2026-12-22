@@ -79,15 +79,21 @@ LOOP (default 80 iterations; in chat the Agent turn limit setting sets it, 5–4
     IF it sends a request (egress.ts) after local/private/untrusted content,
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
+    IF Computer Use → look up where it lands (computer-targets.ts): the app
+       typing goes to, or the app a click at each point reaches; a point on
+       Froglips (for a drag, anywhere on its path) or on the menu bar's app
+       menus, a listed macOS prompt on screen or no app to type into →
+       refused: computer_use
     IF asking → await requestConfirmation(name, args, risk,
-                 { egress?, origin, signal })
+                 { egress?, computerUse?, origin, signal })
               approvals queue one at a time and are answered by id; a
               stopped run withdraws its own (resolves "aborted")
               the window lists every argument in full (approval-view.ts:
               approvalView pairs the diff, never shortened, with the
               arguments it does not cover), drawn above every other layer,
               names hidden/bidi/control characters, says which run asked,
-              and keeps Allow inactive briefly and until every scrolling
+              and keeps Allow and every choice inactive briefly (input in
+              that time restarts it) and Allow until every scrolling
               part has been scrolled to its end with wheel, touch, key or
               pointer input in the window (inner boxes grow, so the body is
               the one scroller; it opens at the top with Deny focused, and a
@@ -337,6 +343,8 @@ Gated, vision-driven desktop control via CoreGraphics `CGEvent` (`src-tauri/src/
 #### `cu_click(x, y, button?, count?)`
 Click at image-pixel `(x, y)`. `button`: `left` (default) | `right` | `middle`. `count`: 1 or 2 (double-click; sets `kCGMouseEventClickState`).
 
+Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it; when the point a click, move or scroll lands at, or a drag's press or release point, is an element macOS accessibility reports as Froglips', or lies on the menu bar's app menus (a `kCGMainMenuWindowLevel` window, whose menus are the front app's, and Froglips is in front once an approval is answered; a status icon listed as another app's `kCGStatusWindowLevel` window, or reported by accessibility as another app's `AXMenuExtra`, is not refused for this); when the window list cannot be read; while one of Froglips' own native consent questions, or its picker for a folder commands may write to, is showing; and while a window of one of the macOS prompt processes in `CONSENT_AGENTS` (`agent/computer.rs`) is drawn anywhere on screen: UserNotificationCenter, AuthorizationPromptService, SecurityAgent, coreautha, universalAccessAuthWarn, CoreLocationAgent, CoreServicesUIAgent, NetAuthAgent, IOUIAgent, BluetoothUIServer, OBEXAgent, WiFiAgent and Captive Network Assistant, matched by bundle id or process name. Prompts drawn by other processes (Notification Center's notification-permission alerts among them) are not detected. Before asking, the runner looks up the app a click at each point reaches (`agent_cu_point_owners`: the app macOS accessibility reports under the point, else the front drawn window there, passing over transparent windows, the cursor and the display shield) and the approval names it; for a drag the lookup checks the same path the driver moves through and names its two ends. The driver checks again when it posts.
+
 #### `cu_move(x, y)` / `cu_drag(x1, y1, x2, y2)`
 Move the cursor (hover, no click) / press-drag-release with interpolated intermediate events.
 
@@ -345,6 +353,8 @@ Line-unit scroll at `(x, y)` (cursor is moved there first). `dy > 0` scrolls up.
 
 #### `cu_type(text)` / `cu_key(keys)`
 Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`.
+
+Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process or one of the `CONSENT_AGENTS` prompt processes, at an app that has quit or one that cannot be brought forward, and any input while a consent question or one of those prompts is showing (as for pointer actions, checked again once the app is in front) is refused. System-wide shortcuts therefore do not fire.
 
 #### `cu_cursor_position()`
 Read-only cursor location in display points and (when a screenshot exists) image pixels. Not dangerous; no approval.
@@ -511,6 +521,25 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   effect, the agent toolbar shows a **Policy: project** chip in agent mode,
   whose tooltip names the file, and each agent run under a repo-supplied one
   also notes it in the Diagnostics panel.
+- **Deny rules add up the tree.** Every honored policy from the working folder
+  up to the root applies its `denied_write_paths`; the nearest one supplies
+  the rest. A nested policy can add deny rules but never drops one from a
+  policy above it, and one that is not honored (untrusted, unowned or
+  unreadable) hides nothing. The toolbar chip lists the policies a deny rule
+  came from.
+- **Deny rules compare names the way macOS does** (Unicode normalization and
+  full case folding, the same folding as the protected-path lists), in both the
+  Rust and renderer checks; allow rules compare by ASCII case only, so a fold
+  never widens what is allowed.
+- **Screen captures are never approved in advance.** `screenshot` and
+  `cu_screenshot` are never covered by "Allow remaining routine actions", a
+  session switch or a policy. A Flow card its owner armed as unattended that
+  lists `screenshot` still takes captures without asking (Computer Use tools
+  are not offered to Flow cards).
+- **Approval windows arm before any choice works.** Allow and every checkbox
+  stay inactive until the window has been shown with no pointer, wheel or key
+  input for a short time; earlier input restarts the wait, choices are cleared
+  when it arms, and scrolling before then does not count as reading.
 - **Body-bearing `http_request` is elevated risk** — no advance approval or
   policy covers it, so in chat it asks every time; a Flow card with
   auto-approve on approves it itself (see the Flow approval rule below).
@@ -519,9 +548,9 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   is true. When off they are dropped from the system prompt AND hard-blocked at
   dispatch and in `executeTool` (`kind: "computer_use_disabled"`), so a hallucinated
   `cu_*` call is refused. When on, each action (every `cu_*` tool but
-  `cu_cursor_position`) still needs an approval (clicks, drags, scrolls,
-  typing and key presses every time; screenshots and pointer moves may be
-  covered by the per-run option or a user-level policy), a payload-bound Rust
+  `cu_cursor_position`) still needs an approval (screenshots, clicks, drags,
+  scrolls, typing and key presses every time; pointer moves may be covered by
+  the per-run option or a user-level policy), a payload-bound Rust
   approval token (`verify_bound`), and a macOS permission: Accessibility for
   input (`AXIsProcessTrusted`, checked driver-side, fails closed), Screen
   Recording for screenshots.
@@ -691,7 +720,8 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   overrides. Remembering stores the command form
   (`git log`), never the first word alone. "Allow remaining routine actions
   for this task" never covers code, project scripts, launching an app,
-  irreversible tools or requests to sites the user did not name. Once a call that can change files
+  screen captures, irreversible tools or requests to sites the user did not
+  name. Once a call that can change files
   (a file tool, code, an MCP tool or a non-routine command) runs with no
   person approving it (approve-all writes, "allow remaining actions", a
   policy, an unattended Flow card, in any run or subagent),

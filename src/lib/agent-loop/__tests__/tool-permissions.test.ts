@@ -288,6 +288,29 @@ describe("classifyToolRisk", () => {
     expect(coveredByAdvanceApproval("write_file", w, risk, { trustRun: true })).toBe(true);
   });
 
+  it("every screen capture asks: per-run trust and session switches never cover one", async () => {
+    for (const [name, args] of [
+      ["cu_screenshot", {}],
+      ["screenshot", {}],
+      ["screenshot", { out_path: "/p/shot.png" }],
+    ] as const) {
+      const risk = await classifyToolRisk(name, { ...args }, { workspaceRoot: "/p" });
+      for (const given of [
+        { trustRun: true },
+        { trustRun: true, approveAllWrite: true, approveAllShell: true },
+      ]) {
+        expect(coveredByAdvanceApproval(name, { ...args }, risk, given, "/p"), name).toBe(false);
+        expect(coveredByAdvanceApproval(name, { ...args }, "normal", given, "/p"), name).toBe(false);
+      }
+      const policy = { auto_approve_dangerous_tools: [name] };
+      expect(policyDecisionFor(policy, name, { ...args }, "normal"), name).toBe("needs-confirm");
+    }
+    // Routine actions are still covered, pointer moves included.
+    expect(coveredByAdvanceApproval("cu_move", { x: 1, y: 1 }, "normal", { trustRun: true })).toBe(
+      true,
+    );
+  });
+
   it("launching an app always asks: it runs that app's code outside the sandbox", async () => {
     const args = { name: "Safari" };
     const risk = await classifyToolRisk("open_app", args);

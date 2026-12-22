@@ -17,12 +17,16 @@ import type {
 import type {
   AgentMetrics,
   AgentRunOptions,
+  ComputerUseTarget,
+  ConfirmContext,
   ConfirmDecision,
   Risk,
   ToolResult,
 } from "./types";
 import { TOOLS } from "./tools";
+import { lookUpComputerUseTarget } from "./computer-targets";
 import {
+  COMPUTER_USE_TOOLS,
   DANGEROUS_TOOLS,
   CU_SCREENSHOT_TOOL,
   classifyToolRisk,
@@ -1858,12 +1862,26 @@ async function runLeasedAgentLoop(
           continue;
         }
 
+        // Desktop input: where it lands is named before anyone is asked, and
+        // input that would land on Froglips itself is refused.
+        let computerUse: ComputerUseTarget | undefined;
+        if (!dryRun && COMPUTER_USE_TOOLS.has(fnName)) {
+          const found = await lookUpComputerUseTarget(fnName, args);
+          if (!found.ok) {
+            refuse("computer_use", found.message);
+            continue;
+          }
+          computerUse = found.target;
+        }
+
         if (needsConfirm || site.verdict === "ask") {
+          const context: ConfirmContext = {
+            ...(site.verdict === "ask" ? { egress: site.target } : {}),
+            ...(computerUse ? { computerUse } : {}),
+          };
           const decision: ConfirmDecision =
-            site.verdict === "ask"
-              ? await requestConfirmation(fnName, args, risk, {
-                  egress: site.target,
-                })
+            Object.keys(context).length > 0
+              ? await requestConfirmation(fnName, args, risk, context)
               : await requestConfirmation(fnName, args, risk);
           if (!decision.approve) {
             // Three deny paths the audit log must distinguish:
@@ -2047,6 +2065,7 @@ async function runLeasedAgentLoop(
                   // Run target, for the cloud-sharing checks in memory/RAG tools.
                   backend: opts.backend ?? "ollama",
                   model: opts.model,
+                  computerUse,
                 }),
                 signal,
               );

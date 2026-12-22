@@ -1,22 +1,54 @@
 //! Native yes/no questions the webview cannot answer for the user.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::Manager;
-use tauri_plugin_dialog::{
-    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
-};
 
 /// Label of the safe choice. It is the first button, so Return picks it.
 pub(crate) const CANCEL: &str = "Cancel";
 
 /// Buttons for a risky question: Cancel first (the Return-key default), then
 /// the accepting action.
-fn buttons(accept: &str) -> MessageDialogButtons {
-    MessageDialogButtons::OkCancelCustom(CANCEL.into(), accept.into())
+fn buttons(accept: &str) -> rfd::MessageButtons {
+    rfd::MessageButtons::OkCancelCustom(CANCEL.into(), accept.into())
 }
 
-/// Only a press of the accepting button counts as yes.
-fn accepted(result: &MessageDialogResult, accept: &str) -> bool {
-    matches!(result, MessageDialogResult::Custom(label) if label == accept && label != CANCEL)
+/// Only a press of the accepting button counts as yes. The answer is read
+/// straight from the alert, so a closed, cancelled, failed or unknown answer
+/// (all `Cancel` there) is a no.
+fn accepted(result: &rfd::MessageDialogResult, accept: &str) -> bool {
+    matches!(result, rfd::MessageDialogResult::Custom(label) if label == accept && label != CANCEL)
+}
+
+/// Native questions on screen now.
+static SHOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one question as on screen until dropped.
+struct Shown;
+
+impl Shown {
+    fn start() -> Self {
+        SHOWN.fetch_add(1, Ordering::SeqCst);
+        Shown
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        SHOWN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// True while a native question is waiting for its answer; desktop input the
+/// agent asks for is refused meanwhile, so it cannot answer the question.
+pub(crate) fn question_shown() -> bool {
+    SHOWN.load(Ordering::SeqCst) > 0
+}
+
+/// Runs `f` (a native panel that grants something, such as a folder picker)
+/// counted as a question on screen, so desktop input is refused until it ends.
+pub(crate) async fn while_shown<T>(f: impl std::future::Future<Output = T>) -> T {
+    let _shown = Shown::start();
+    f.await
 }
 
 /// Alert geometry in points, measured from the system alert at its default
@@ -754,9 +786,10 @@ pub(crate) fn credential_summary(v: &str) -> String {
     )
 }
 
-/// Ask in a native warning dialog whose default button is Cancel. Closing the
-/// dialog, Return, Escape or any failure counts as Cancel, and a question that
-/// cannot be shown whole is not asked.
+/// Ask in a native warning dialog whose default button is Cancel. Only a press
+/// of the accepting button is a yes: Cancel, Return, closing the dialog and
+/// any failure of the alert are a no, and a question that cannot be shown
+/// whole is not asked.
 pub(crate) async fn ask(
     app: &tauri::AppHandle,
     title: &str,
@@ -766,17 +799,15 @@ pub(crate) async fn ask(
     if fits(title, &message, room(app)).is_err() {
         return false;
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let accept_owned = accept.to_string();
-    app.dialog()
-        .message(message)
-        .title(title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(buttons(accept))
-        .show_with_result(move |r| {
-            let _ = tx.send(accepted(&r, &accept_owned));
-        });
-    rx.await.unwrap_or(false)
+    let _shown = Shown::start();
+    let result = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title(title)
+        .set_description(message)
+        .set_buttons(buttons(accept))
+        .show()
+        .await;
+    accepted(&result, accept)
 }
 
 #[cfg(test)]
@@ -786,7 +817,7 @@ mod tests {
     #[test]
     fn cancel_is_the_first_and_default_button() {
         match buttons("Continue") {
-            MessageDialogButtons::OkCancelCustom(first, second) => {
+            rfd::MessageButtons::OkCancelCustom(first, second) => {
                 assert_eq!(first, CANCEL);
                 assert_eq!(second, "Continue");
             }
@@ -1159,16 +1190,55 @@ mod tests {
     #[test]
     fn only_the_accept_button_is_a_yes() {
         assert!(accepted(
-            &MessageDialogResult::Custom("Continue".into()),
+            &rfd::MessageDialogResult::Custom("Continue".into()),
             "Continue"
         ));
         assert!(!accepted(
-            &MessageDialogResult::Custom(CANCEL.into()),
+            &rfd::MessageDialogResult::Custom(CANCEL.into()),
             "Continue"
         ));
-        // A closed dialog, or the plain Ok / Yes results, are not a yes.
-        assert!(!accepted(&MessageDialogResult::Cancel, "Continue"));
-        assert!(!accepted(&MessageDialogResult::Ok, "Continue"));
-        assert!(!accepted(&MessageDialogResult::Yes, "Continue"));
+        // A closed, cancelled or failed alert, or the plain Ok / Yes / No
+        // results, are not a yes.
+        assert!(!accepted(&rfd::MessageDialogResult::Cancel, "Continue"));
+        assert!(!accepted(&rfd::MessageDialogResult::Ok, "Continue"));
+        assert!(!accepted(&rfd::MessageDialogResult::Yes, "Continue"));
+        assert!(!accepted(&rfd::MessageDialogResult::No, "Continue"));
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_alert_is_a_no_for_every_question() {
+        // The alert reports a failure, a system cancel and an unknown answer
+        // as `Cancel`; the answer is read without any remapping of it.
+        for accept in ["Allow", "Start", "Connect", "Continue", "Dictate Anyway"] {
+            assert!(!accepted(&rfd::MessageDialogResult::default(), accept));
+            assert!(!accepted(&rfd::MessageDialogResult::Cancel, accept));
+            assert!(accepted(
+                &rfd::MessageDialogResult::Custom(accept.into()),
+                accept
+            ));
+        }
+    }
+
+    #[test]
+    fn a_question_counts_as_shown_until_it_is_answered() {
+        let before = question_shown();
+        {
+            let _a = Shown::start();
+            assert!(question_shown());
+            {
+                let _b = Shown::start();
+                assert!(question_shown());
+            }
+            assert!(question_shown());
+        }
+        assert_eq!(question_shown(), before);
+    }
+
+    #[tokio::test]
+    async fn a_native_panel_counts_as_shown_until_it_closes() {
+        let before = question_shown();
+        let inside = while_shown(async { question_shown() }).await;
+        assert!(inside);
+        assert_eq!(question_shown(), before);
     }
 }

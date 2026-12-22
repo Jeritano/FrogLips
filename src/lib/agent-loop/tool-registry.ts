@@ -232,6 +232,16 @@ function refuseSkillStep(
   return permitted.ok ? null : permitted;
 }
 
+/** Typing and keys go only to the app their approval named; without one,
+ *  nothing is sent. */
+function noInputApp(tool: string): string {
+  return JSON.stringify({
+    ok: false,
+    kind: "computer_use",
+    message: `${tool} was refused: no app to send it to was named in its approval, so nothing was sent.`,
+  });
+}
+
 /**
  * TOOL_REGISTRY — authored in the EXACT order of the original `TOOLS` literal
  * in tools.ts (read_file first … load_claude_skill last). `tools.ts` derives
@@ -1771,7 +1781,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly.",
+        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly. A point on a Froglips window is refused, and so is a point on the menu bar's app menus (Froglips is in front once the click is approved); for a menu command use its keyboard shortcut with cu_key.",
       parameters: {
         type: "object",
         properties: {
@@ -1848,7 +1858,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space.",
+        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space. A drag whose path crosses a Froglips window, or that starts or ends on the menu bar's app menus, is refused.",
       parameters: {
         type: "object",
         properties: {
@@ -1932,7 +1942,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: type a string of text into the currently focused field. Click the field first (cu_click) to focus it. For shortcuts and special keys use cu_key instead.",
+        "COMPUTER USE: type a string of text into the focused field of the app whose window is in front of the others (Froglips itself is skipped and never typed into). That app is brought to the front first and named in the approval. Click the field first (cu_click) to focus it. For shortcuts and special keys use cu_key instead.",
       parameters: {
         type: "object",
         properties: { text: { type: "string" } },
@@ -1946,15 +1956,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_type",
-    approval: { rustCommand: "agent_cu_type", payload: { text: "text" } },
+    approval: { rustCommand: "agent_cu_type", payload: { text: "target|text" } },
     writeTool: false,
     irreversible: false,
     flow: {},
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentCuType(String(args.text ?? ""));
+      run: async (args, options) => {
+        const app = options.computerUse?.app;
+        if (!app) return noInputApp("cu_type");
+        const r = await api.agentCuType(String(args.text ?? ""), app.pid);
         return JSON.stringify(r);
       },
     },
@@ -1964,7 +1976,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press a key or shortcut. Use '+' to combine modifiers (cmd, shift, ctrl, opt/alt, fn) with a key, e.g. 'cmd+c', 'cmd+shift+t', 'Return', 'Escape', 'Tab', 'up'/'down'/'left'/'right', 'f5'.",
+        "COMPUTER USE: press a key or shortcut in the app whose window is in front of the others (Froglips itself is skipped and never receives keys); that app is brought to the front first and named in the approval. Keys reach that app only, so system-wide shortcuts (switching apps, Spotlight) do not work. Use '+' to combine modifiers (cmd, shift, ctrl, opt/alt, fn) with a key, e.g. 'cmd+c', 'cmd+shift+t', 'Return', 'Escape', 'Tab', 'up'/'down'/'left'/'right', 'f5'.",
       parameters: {
         type: "object",
         properties: { keys: { type: "string", description: "e.g. 'cmd+c' or 'Return'." } },
@@ -1978,15 +1990,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_key",
-    approval: { rustCommand: "agent_cu_key", payload: { text: "keys" } },
+    approval: { rustCommand: "agent_cu_key", payload: { text: "target|keys" } },
     writeTool: false,
     irreversible: false,
     flow: {},
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentCuKey(String(args.keys ?? ""));
+      run: async (args, options) => {
+        const app = options.computerUse?.app;
+        if (!app) return noInputApp("cu_key");
+        const r = await api.agentCuKey(String(args.keys ?? ""), app.pid);
         return JSON.stringify(r);
       },
     },

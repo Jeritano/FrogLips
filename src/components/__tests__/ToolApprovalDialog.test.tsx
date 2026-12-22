@@ -171,6 +171,10 @@ describe("ToolApprovalDialog", () => {
       void queue().request("web_fetch", { url: egress.url }, "normal", { egress });
     });
     expect(q('[data-testid="agent-confirm-trust-run"]')).not.toBeNull();
+    // It names what it never covers: screen captures, not every picture a tool takes.
+    expect(q('[data-testid="agent-confirm-trust-run"]')!.textContent).toMatch(
+      /screen captures and new sites still ask/,
+    );
     expect(q('[data-testid="agent-confirm-egress"]')!.textContent).toMatch(/headers or/);
     act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
     act(() => {
@@ -275,6 +279,84 @@ describe("ToolApprovalDialog", () => {
     await act(async () => {});
     expect(resolve).not.toHaveBeenCalled();
     expect(q('[data-testid="agent-confirm-app"]')).toBeNull();
+  });
+
+  it("keeps every choice inactive until it arms, and input before then restarts the wait", () => {
+    const { queue } = mount();
+    let decision: ConfirmDecision | null = null;
+    act(() => {
+      void queue()
+        .request("delete_path", { path: "/w/x" }, "destructive")
+        .then((d) => (decision = d));
+    });
+    const boxes = () =>
+      Array.from(document.querySelectorAll<HTMLInputElement>('[data-testid="agent-confirm-modal"] input[type="checkbox"]'));
+    expect(boxes().length).toBe(1);
+    for (const b of boxes()) expect(b.disabled).toBe(true);
+    // A click while inactive changes nothing.
+    act(() => (q(".agent-confirm-ack input") as HTMLInputElement).click());
+    expect((q(".agent-confirm-ack input") as HTMLInputElement).checked).toBe(false);
+    // Keys and presses made just before it would arm start the wait again.
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS - 50));
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    });
+    act(() => vi.advanceTimersByTime(100));
+    for (const b of boxes()) expect(b.disabled).toBe(true);
+    act(() => {
+      document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS - 1));
+    expect(allow().disabled).toBe(true);
+    act(() => vi.advanceTimersByTime(1));
+    for (const b of boxes()) {
+      expect(b.disabled).toBe(false);
+      expect(b.checked).toBe(false);
+    }
+    // Once armed the choices work as before.
+    act(() => (q(".agent-confirm-ack input") as HTMLInputElement).click());
+    expect(allow().disabled).toBe(false);
+    expect(decision).toBeNull();
+    act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
+    // The run-wide choices too.
+    const egress = { key: "x.test", host: "x.test", url: "https://x.test/?d=1" };
+    act(() => void queue().request("web_fetch", { url: egress.url }, "normal", { egress }));
+    expect(q('[data-testid="agent-confirm-trust-run"]')).not.toBeNull();
+    expect(boxes().length).toBeGreaterThan(1);
+    for (const b of boxes()) expect(b.disabled).toBe(true);
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    for (const b of boxes()) expect(b.disabled).toBe(false);
+  });
+
+  it("names the app typing goes to, and the app under each pointer point", () => {
+    const { queue } = mount();
+    act(
+      () =>
+        void queue().request("cu_type", { text: "hello there" }, "privileged", {
+          computerUse: { app: { pid: 4242, name: "TextEdit", bundle_id: "com.apple.TextEdit" } },
+        }),
+    );
+    const chip = q('[data-testid="agent-confirm-input-app"]')!.textContent ?? "";
+    expect(chip).toContain("TextEdit");
+    expect(chip).toContain("com.apple.TextEdit");
+    expect(chip).toContain("nothing is typed into Froglips");
+    expect(q('[data-testid="agent-confirm-modal"]')!.textContent).toContain("hello there");
+    act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
+    act(
+      () =>
+        void queue().request("cu_drag", { x1: 1, y1: 2, x2: 30, y2: 40 }, "privileged", {
+          computerUse: {
+            points: [
+              { x: 1, y: 2, owner: "Finder" },
+              { x: 30, y: 40, owner: "the desktop" },
+            ],
+          },
+        }),
+    );
+    const at = q('[data-testid="agent-confirm-points"]')!.textContent ?? "";
+    expect(at).toContain("At 1, 2: Finder");
+    expect(at).toContain("At 30, 40: the desktop");
+    expect(q('[data-testid="agent-confirm-input-app"]')).toBeNull();
   });
 
   it("says before a delete when undo can bring it back", () => {
@@ -501,6 +583,30 @@ describe("ToolApprovalDialog scrolling", () => {
     expect(q('[data-testid="agent-confirm-hold"]')!.textContent).toMatch(/Scroll to the end/);
     // The person scrolling the same box does count.
     scrollTo(body, 700);
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("does not count scrolling done before the window armed", () => {
+    styles.push(addStyle(".agent-confirm-body { overflow-y: auto; }"));
+    fakeLayout((el) =>
+      el.classList.contains("agent-confirm-body")
+        ? { scrollHeight: 1300, clientHeight: 600 }
+        : undefined,
+    );
+    const { queue } = mount();
+    act(() =>
+      void queue().request("write_file", { path: "/w/ci.sh", content: LONG_SCRIPT }, "normal"),
+    );
+    const body = q(".agent-confirm-body")!;
+    scrollTo(body, 700);
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    expect(allow().disabled).toBe(true);
+    expect(q('[data-testid="agent-confirm-hold"]')!.textContent).toMatch(/Scroll to the end/);
+    // The same box at its end counts once the person turns the wheel there again.
+    act(() => {
+      body.dispatchEvent(new Event("wheel", { bubbles: true }));
+      vi.advanceTimersByTime(50);
+    });
     expect(allow().disabled).toBe(false);
   });
 
