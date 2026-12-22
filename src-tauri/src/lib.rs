@@ -161,6 +161,8 @@ pub fn run() {
     custom_backend::register_loopback_ports(
         persisted.custom_backends.as_deref().unwrap_or_default(),
     );
+    #[cfg(feature = "browser-automation")]
+    agent::browser::reserve_devtools_port();
     // Apply the outbound proxy (if configured) before any HTTP client is built,
     // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());

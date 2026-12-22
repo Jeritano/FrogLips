@@ -119,6 +119,19 @@ fn chrome_network_args(relay_port: u16) -> Vec<String> {
     ]
 }
 
+/// The port Chrome's DevTools endpoint listens on, on 127.0.0.1. Fixed, so
+/// it is held back from every shell, code and AppleScript child from the
+/// app's start, also from one started before Chrome.
+#[cfg(feature = "browser-automation")]
+pub const DEVTOOLS_PORT: u16 = 41923;
+
+/// Hold Chrome's DevTools port back from shell, code and AppleScript
+/// children; called at the app's start and before every launch.
+#[cfg(feature = "browser-automation")]
+pub fn reserve_devtools_port() {
+    crate::agent::shell::set_model_server_port("browser", Some(DEVTOOLS_PORT));
+}
+
 #[cfg(feature = "browser-automation")]
 mod backend {
     use super::*;
@@ -247,19 +260,50 @@ mod backend {
         let _ = session.browser.wait().await;
         session.handler.abort();
         session.nav_guard.abort();
-        crate::agent::shell::set_model_server_port("browser", None);
     }
 
     /// The Chrome settings every session starts from: certificate errors stop
-    /// the load, and the profile (with the file naming the DevTools port) is in
-    /// `profile`, which the agent sandbox can neither read nor write.
+    /// the load, DevTools listens on [`DEVTOOLS_PORT`], and the profile (with
+    /// the file naming that port) is in `profile`, which the agent sandbox can
+    /// neither read nor write.
     pub(super) fn config_builder(
         profile: &std::path::Path,
     ) -> chromiumoxide::browser::BrowserConfigBuilder {
         BrowserConfig::builder()
             .respect_https_errors()
+            .port(DEVTOOLS_PORT)
             .user_data_dir(profile)
             .request_timeout(Duration::from_secs(30))
+    }
+
+    /// Where Chrome's DevTools endpoint must listen.
+    fn devtools_addr() -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], DEVTOOLS_PORT))
+    }
+
+    /// Err, naming what holds it, unless Chrome can listen on
+    /// [`devtools_addr`] (binding beside a listener on every address, as
+    /// Chrome does).
+    pub(super) fn devtools_port_free() -> Result<(), String> {
+        let at = devtools_addr();
+        let Err(e) = std::net::TcpListener::bind(at) else {
+            return Ok(());
+        };
+        let who = crate::listener::listening_pids(DEVTOOLS_PORT)
+            .into_iter()
+            .filter_map(crate::listener::identity)
+            .map(|h| format!("{} (process {})", h.exe.display(), h.pid))
+            .collect::<Vec<_>>();
+        let who = if who.is_empty() {
+            format!("a program Froglips cannot name holds it ({e})")
+        } else {
+            format!("{} holds it", who.join(", "))
+        };
+        Err(err_string(ToolError::io(format!(
+            "Chrome was not started: the browser tool's DevTools address {at} is in use, and \
+             {who}. Quit that program (a Chrome left from an earlier session can be quit \
+             too), then try again"
+        ))))
     }
 
     /// The private Chrome profile, in the app's state folder. Without one,
@@ -270,10 +314,12 @@ mod backend {
             .map_err(|e| err_string(ToolError::io(format!("browser profile: {e}"))))
     }
 
-    /// The port of the DevTools endpoint at `ws`, a `ws://127.0.0.1:PORT/...`
-    /// address.
-    pub(super) fn devtools_port(ws: &str) -> Option<u16> {
-        url::Url::parse(ws).ok()?.port()
+    /// The address of the DevTools endpoint at `ws`, a
+    /// `ws://127.0.0.1:PORT/...` address.
+    pub(super) fn devtools_at(ws: &str) -> Option<std::net::SocketAddr> {
+        let url = url::Url::parse(ws).ok()?;
+        let ip = url.host_str()?.trim_matches(['[', ']']).parse().ok()?;
+        Some(std::net::SocketAddr::new(ip, url.port()?))
     }
 
     /// Lock the session, starting Chrome again unless it already runs under
@@ -289,6 +335,10 @@ mod backend {
         }
         crate::net::check_tunnel_proxy()
             .map_err(|e| err_string(ToolError::invalid(format!("browser tool: {e}"))))?;
+        // Shell, code and AppleScript children may not reach the DevTools
+        // port, which is fixed so that holds for children started earlier.
+        reserve_devtools_port();
+        devtools_port_free()?;
         let relay = crate::net::Relay::start(super::super::web::web_port_allowed)
             .await
             .map_err(|e| err_string(ToolError::io(format!("browser relay: {e}"))))?;
@@ -304,16 +354,19 @@ mod backend {
                 "could not launch Chrome (is it installed and on PATH?): {e}"
             )))
         })?;
-        // Shell, code and AppleScript children may not reach its DevTools port.
-        let Some(port) = devtools_port(browser.websocket_address()) else {
+        // Only on the address held back from the sandbox's children.
+        let at = devtools_at(browser.websocket_address());
+        if at != Some(devtools_addr()) {
             let mut browser = browser;
             let _ = browser.close().await;
             let _ = browser.wait().await;
-            return Err(err_string(ToolError::io(
-                "Chrome reported no DevTools port, so it was closed",
-            )));
-        };
-        crate::agent::shell::set_model_server_port("browser", Some(port));
+            return Err(err_string(ToolError::io(format!(
+                "Chrome's DevTools endpoint is not on {} (it reported {}), so Chrome was \
+                 closed. Quit any program using that port, then try again",
+                devtools_addr(),
+                browser.websocket_address()
+            ))));
+        }
         let task = tokio::spawn(async move {
             while let Some(ev) = handler.next().await {
                 // Swallow handler errors — they'd otherwise spam the log
@@ -329,7 +382,6 @@ mod backend {
                 let _ = browser.close().await;
                 let _ = browser.wait().await;
                 task.abort();
-                crate::agent::shell::set_model_server_port("browser", None);
                 return Err(err_string(ToolError::io(format!("new page: {e}"))));
             }
         };
@@ -340,7 +392,6 @@ mod backend {
                 let _ = browser.close().await;
                 let _ = browser.wait().await;
                 task.abort();
-                crate::agent::shell::set_model_server_port("browser", None);
                 return Err(e);
             }
         };
@@ -591,12 +642,12 @@ mod backend {
         }
     }
 
-    /// The open session's DevTools port and profile folder.
+    /// The open session's DevTools address and profile folder.
     #[cfg(test)]
-    pub(super) async fn open_session() -> Option<(u16, std::path::PathBuf)> {
+    pub(super) async fn open_session() -> Option<(std::net::SocketAddr, std::path::PathBuf)> {
         let guard = SESSION.lock().await;
-        let port = devtools_port(guard.as_ref()?.browser.websocket_address())?;
-        Some((port, profile_dir().ok()?))
+        let at = devtools_at(guard.as_ref()?.browser.websocket_address())?;
+        Some((at, profile_dir().ok()?))
     }
 }
 
@@ -825,19 +876,54 @@ mod tests {
         let shown = format!("{config:?}");
         assert!(shown.contains("ignore_https_errors: false"), "{shown}");
         assert!(shown.contains("/private/var/empty/profile"), "{shown}");
+        assert!(
+            shown.contains(&format!("port: {DEVTOOLS_PORT},")),
+            "{shown}"
+        );
         // In the app's state folder, which the agent sandbox may not open.
         let src = include_str!("browser.rs");
         assert!(src.contains(".map(|d| d.join(\"browser-profile\"))"));
         assert!(src.contains("config_builder(&profile_dir()?)"));
         assert_eq!(
-            super::backend::devtools_port("ws://127.0.0.1:56933/devtools/browser/x"),
-            Some(56933)
+            super::backend::devtools_at("ws://127.0.0.1:56933/devtools/browser/x"),
+            Some("127.0.0.1:56933".parse().unwrap())
         );
-        assert_eq!(super::backend::devtools_port("not a url"), None);
+        assert_eq!(
+            super::backend::devtools_at("ws://[::1]:56933/devtools/browser/x"),
+            Some("[::1]:56933".parse().unwrap())
+        );
+        assert_eq!(super::backend::devtools_at("not a url"), None);
+        // Held back from the sandbox's children from the app's start.
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("agent::browser::reserve_devtools_port();"));
     }
 
-    /// While Chrome runs, shell and code children cannot reach its DevTools
-    /// port, and the file naming that port is in the private profile.
+    /// While the DevTools address is taken, Chrome is not started, and the
+    /// message names what holds it.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn chrome_is_not_started_while_its_devtools_port_is_taken() {
+        let _one = BROWSER_TESTS.lock().await;
+        let _ = close().await;
+        let Ok(taken) = std::net::TcpListener::bind(("127.0.0.1", DEVTOOLS_PORT)) else {
+            eprintln!("skipping: the DevTools port is in use");
+            return;
+        };
+        let err = navigate("data:text/html,<title>t</title>".into(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("127.0.0.1:{DEVTOOLS_PORT} is in use"))
+                && err.contains(&format!("(process {})", std::process::id())),
+            "{err}"
+        );
+        assert!(super::backend::open_session().await.is_none());
+        drop(taken);
+        assert_eq!(super::backend::devtools_port_free(), Ok(()));
+    }
+
+    /// Shell and code children cannot reach Chrome's DevTools port, also one
+    /// started before Chrome.
     #[cfg(feature = "browser-automation")]
     #[tokio::test]
     async fn caged_children_cannot_reach_chromes_devtools_port() {
@@ -864,27 +950,34 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
+        // As at the app's start: a child started now, before Chrome.
+        reserve_devtools_port();
+        let earlier = crate::agent::shell::child_profile_for_tests(&home);
         let res = navigate("data:text/html,<title>t</title>".into(), false).await;
         let open = super::backend::open_session().await;
         let profile = crate::agent::shell::child_profile_for_tests(&home);
-        let outside = open.as_ref().map(|(port, _)| curl(*port, None));
-        let inside = open.as_ref().map(|(port, _)| curl(*port, Some(&profile)));
+        let port = |at: &(std::net::SocketAddr, _)| at.0.port();
+        let outside = open.as_ref().map(|at| curl(port(at), None));
+        let inside = open.as_ref().map(|at| curl(port(at), Some(&profile)));
+        let before = open.as_ref().map(|at| curl(port(at), Some(&earlier)));
         let _ = close().await;
         res.expect("navigate should succeed for data: URL");
-        let (port, dir) = open.expect("a session is open");
-        assert!(dir.join("DevToolsActivePort").exists(), "{dir:?}");
+        let (at, dir) = open.expect("a session is open");
+        assert_eq!(
+            at,
+            std::net::SocketAddr::from(([127, 0, 0, 1], DEVTOOLS_PORT))
+        );
+        // The profile, and any port file Chrome writes, are in the private
+        // folder; the port itself is fixed and held back anyway.
+        assert!(dir.ends_with("browser-profile"), "{dir:?}");
         assert!(outside.unwrap().contains("webSocketDebuggerUrl"));
         assert_eq!(inside.unwrap(), "");
-        assert!(
-            profile.contains(&format!("(remote ip \"*:{port}\")")),
-            "{profile}"
-        );
-        // Closed: the port is no longer held back.
+        assert_eq!(before.unwrap(), "");
+        let rule = format!("(remote ip \"*:{DEVTOOLS_PORT}\")");
+        assert!(earlier.contains(&rule), "{earlier}");
+        // Closed: the port stays held back, for the next session.
         let after = crate::agent::shell::child_profile_for_tests(&home);
-        assert!(
-            !after.contains(&format!("(remote ip \"*:{port}\")")),
-            "{after}"
-        );
+        assert!(after.contains(&rule), "{after}");
     }
 
     /// A page served with a certificate no authority signed does not load in
@@ -970,8 +1063,13 @@ mod tests {
             }
         };
         let ours = tempfile::tempdir().unwrap();
-        let (went, text) =
-            load(super::backend::config_builder(ours.path()).chrome_executable(&chrome)).await;
+        // Any free DevTools port: only the certificate setting is tested here.
+        let (went, text) = load(
+            super::backend::config_builder(ours.path())
+                .port(0)
+                .chrome_executable(&chrome),
+        )
+        .await;
         let err = went.expect_err("a self-signed page must not load");
         assert!(err.contains("CERT"), "{err}");
         assert!(!text.contains("s_server"), "{text}");
