@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.4 · macOS (Apple Silicon)
+Version 0.14.38 · macOS (Apple Silicon)
 
 ## 1. Install
 
@@ -31,13 +31,13 @@ This kills any running Froglips, builds, signs, and installs to `/Applications` 
 
 **Install nothing.** Froglips ships its own native backend — an in-process engine (`mistralrs` + candle + Metal kernels) that runs models directly on your hardware. There is no daemon to install, no Python to set up.
 
-Pick "⚡ Load a HuggingFace model natively…" from the model dropdown and enter a repo id (e.g. `Qwen/Qwen2.5-1.5B-Instruct` — small, instruction-tuned, no HF login required). The native engine loads **standard** HuggingFace transformers checkpoints (safetensors + `config.json`); MLX-format repos (e.g. `mlx-community/*-4bit`) are not loadable by this backend — use the MLX backend for those. The first load downloads weights from HuggingFace into `~/.cache/huggingface/hub` and warms the model — give it a minute; every load after that is instant.
+On first launch the setup wizard offers a starter model for this backend (`Qwen/Qwen2.5-1.5B-Instruct` — small, instruction-tuned, no HF login required) and downloads it in the app; you can run the wizard again from ☰ → **Re-run setup wizard**. The native engine loads **standard** HuggingFace transformers checkpoints (safetensors + `config.json`); MLX-format repos (e.g. `mlx-community/*-4bit`) are not loadable by this backend — use the MLX backend for those. The first load downloads weights from HuggingFace into `~/.cache/huggingface/hub` and warms the model — give it a minute; every load after that is instant.
 
 ## 3. First chat
 
-1. Click **+ New chat** in the sidebar.
-2. Click the model dropdown → **⚡ Load a HuggingFace model natively…**
-3. Enter a small, instruction-tuned repo id, e.g. `Qwen/Qwen2.5-1.5B-Instruct`. Click **Start**.
+1. Pick a starter model in the setup wizard (☰ → **Re-run setup wizard** opens it again). To add other models, use the model dropdown → **⬇ Browse & download models…** (see §4).
+2. Click **+ New chat** in the sidebar.
+3. If no model is running yet, pick one in the model dropdown and click **Start**.
 4. The first load downloads the weights (a few GB for 1–2B-class models) and warms the model — a progress indicator tracks the download and load, and it can take a minute. After that, type and hit Enter; every later load is instant.
 
 ## 4. The Model Library
@@ -114,9 +114,12 @@ Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed
 In **Auto** mode, facts from a turn whose context held attached files, images,
 pasted text, document excerpts, tool output, messages imported from a backup or
 the summary a continued chat starts with (in this turn or earlier in the chat)
-go to the **pending** queue instead, so you approve them first. The extractor
-reads your message and the reply as separate, labelled turns, so text in a
-reply cannot pass for something you said.
+go to the **pending** queue instead, so you approve them first. Auto mode can
+only move the facts from turns it can tell held such content; this reduces
+the risk but does not remove it, so use **Review** mode for chats where the
+agent read content you do not trust. The extractor reads your message and the
+reply as separate, labelled turns, so text in a reply cannot add a turn of its
+own; this makes it harder for a reply to pass for something you said.
 
 ### Memories panel
 
@@ -212,7 +215,7 @@ names where it leads, and you can add that folder by its own path to index it.
 **Click-to-open hits:** the **Test search (debug)** box runs the real retriever
 against a corpus and lists the top hits with their relevance score and a
 snippet. Each hit's path is a **clickable link** that opens the source file in
-your default app — the open is confined to the corpus's recorded folder, so a
+Preview (PDFs) or your text editor (other files) — the open is confined to the corpus's recorded folder, so a
 hit can never open a file outside it.
 
 ## 6. Agent mode
@@ -240,10 +243,10 @@ The agent has direct access via these tools. Grouped:
 |---|---|
 | `run_shell` | Execute via `sh -c` (approval, 30 s timeout, optional cwd+env) |
 | `applescript_run` | Execute AppleScript via osascript (approval) |
-| `open_app` | Launch an app by name (approval shows the app's location and signer; only apps in the system's folders, `/Applications`, `~/Applications` or Homebrew start) |
+| `open_app` | Launch an app by name (approval shows the app's location and signer; only apps in places the shell sandbox write-protects start, such as the system's folders, `/Applications`, `~/Applications` and Homebrew) |
 | `show_notification` | Native notification |
 | `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
-| `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; content a password manager marks as concealed is never read) |
+| `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; `clipboard_get` does not return content a password manager marks as concealed) |
 
 **Git**
 | Tool | What it does |
@@ -294,30 +297,30 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 
 ### Safety
 
-- Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call requires explicit user approval. An `http_request` carrying a request body always asks for confirmation too, even when you've approved a session.
+- Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call asks for your approval unless an advance approval you chose covers it (**Approve all this session**, **Allow remaining routine actions for this task**, a policy entry, or a Flow card's auto-approve box). An `http_request` carrying a request body always asks for confirmation too, even when you've approved a session.
 - The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`).
 - The confirm dialog lists everything the call runs with, in full: the whole command, code or script with its line breaks and working folder, a request's method, headers and body, every argument of an MCP tool, every file a multi-file write or patch touches, for a multi-part edit whether each edit replaces every match, and the whole text a write, edit or patch puts in place, however long (a very long one is shown without colors, never cut short). Hidden, text-direction and control characters appear as labels such as ⟦ZWSP⟧ or ⟦RLO⟧, with a warning. The dialog says which chat, Flow card or subagent asked, and how many more requests are waiting; requests are shown one at a time and each answer goes to the request on screen. **Allow** stays inactive for a moment after a request appears, and on a long request until you have scrolled to its end yourself (with the trackpad, mouse or keyboard; Tab reaches the request so the arrow and Page keys can scroll it). The dialog opens at the top of the request with **Deny** focused, above any panel that is open. Nothing inside the dialog scrolls on its own (a long diff or address makes the dialog itself longer), so the end of the dialog is the end of the request. Pressing Stop answers every waiting request with a refusal.
 - **Questions from the agent** (`ask_user`) open in their own dialog, marked as written by the AI model, in the window whose chat or Flow asked. Do not type passwords, API keys or codes there: an answer that looks like one needs a second click. Choose **Don't answer** to refuse; the agent is told you declined. After you answer a question, every request to a website in that run asks first, even to a site you named or allowed for the run earlier.
-- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, launching an app, commands that run project scripts such as `npm test`), anything that outlives the run (saving a memory, setting the clipboard, saving or deleting a workflow skill), MCP tools, or requests to sites you did not name — those always re-confirm. Once files in a project have been changed without asking you (under this option, **Approve all this session → writes/edits** or your policy, in any chat, subagent or Flow card), commands that run project code (`npm test`, `cargo build`, `make …`) ask again in that project, even if you approved them for the session, chose approve-all for commands, or listed them in your policy, because the change may have rewritten what they run. Each such command asks once; after you allow it, it is covered again until the next unasked change. This is remembered across restarts and in every window, including detached chat windows. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
+- **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, launching an app, commands that run project scripts such as `npm test`), the four tools that keep something after the run (`remember`, `clipboard_set`, `workflow_save_skill`, `workflow_delete_skill`), MCP tools, or requests to sites you did not name — those always re-confirm. Once files in a project have been changed without asking you (under this option, **Approve all this session → writes/edits** or your policy, in any chat, subagent or Flow card), commands that run project code (`npm test`, `cargo build`, `make …`) ask again in that project, even if you approved them for the session, chose approve-all for commands, or listed them in your policy, because the change may have rewritten what they run. Each such command asks once; after you allow it, it is covered again until the next unasked change. This is remembered across restarts and in every window, including detached chat windows. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
 - **Sites you did not name** — once a task has read your files, the clipboard, memories, search results or any web or tool output, a request to a site you did not mention yourself (a fetch, search, API call or browser visit) asks first and shows the full address, because the address, and any headers or body, reach the site. Text you paste into a chat message, dropped files, imported skills (when the task may load them), MCP servers, recalled memories and your About You profile count as such content from the start. A Flow card's own prompt is your saved setting, so pasting it into the card editor changes nothing. Tick **Allow <site> for this run** to stop being asked about that site until the run ends. A site counts as named when you type it in your message; a site that only appears in a page, file or pasted text does not (pasting just a link on its own does count). This also holds when you regenerate, retry, edit or resume a message, after a restart too; a message saved by an older version names no site when sent again. A site you named is free only until the task holds anything from your Mac or your accounts (files, command or code output, MCP tool results, subagent answers, text you pasted, dropped files or pictures, answers from a saved API, memories or your profile, or earlier messages after a restart): after that, a request to it asks once (tick **Allow <site> for this run**), except opening the exact address you typed or the site's front page over https. After the app restarts, sites from earlier messages in a chat no longer count, so you may be asked once more. If a site redirects to another site, the agent is told the new address instead of being taken there, and a request to it asks like any other; in the browser, a page that tries to move to another site (by redirect, refresh or script, also after a click) is stopped before that site is contacted. Unattended Flow cards and remote messages refuse such requests unless you allowed it for that card. Because imported skills and MCP servers count as outside content, an unattended card with web tools on a Mac that has them may need its sites listed or allowed when you arm it.
 - **Path-aware risk escalation** — writes (including multi-file writes, patches, moves and copies) targeting `/etc/`, `/Library/Launch{Agents,Daemons}/`, shell rc files (`.zshrc`, `.bashrc`, …), `~/.ssh/`, `~/.aws/`, `~/.gnupg/`, `.git/config`, `.git/hooks/`, `.gitattributes`, or any `.app` / `.command` / `.terminal` / `.workflow` / `.tool` bundle (root OR internal) are automatically classified `destructive`. The chat agent's session-level **Approve all this session → writes/edits** toggle CANNOT waive these — they always show the explicit confirmation modal with the loud red badge.
 - Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders (or any folder git takes for a git directory) and a project's `.froglips` policy folder, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
 - Writes to a hidden folder in your home folder (`~/.something`) or to `~/Library`, moves of a folder that holds protected files (such as `~/.config`), and file names that use look-alike characters always show the red `destructive` badge, unless the file is inside the workspace you chose. The AppleScript tool always asks, because a script can drive other apps.
-- **Shell sandbox.** Commands from `run_shell` and `run_code` can't read your keys, tokens, password managers, shell history or browser data, can't change the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there, zsh's startup files (`.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`) and compiled `.zwc` files in any folder), can't change the folders your startup files put on `PATH` or the files they source (also through helper variables, loops and continued lines), or what links in protected program folders lead to, can't change your Python user site (`~/Library/Python`, `~/.local/lib`), can't create the missing folders those files would sit in, can't add or change programs in Homebrew's or `/usr/local`'s folders, installed toolchains (rustup, nvm, pyenv and other version managers, `~/bin` and other program folders in home), apps in Applications or downloaded models, can't reach the app's model servers (Ollama's port and the MLX and llmpm servers'), can't use your SSH agent, and can't open apps, send Apple Events to other apps, run AppleScript or schedule cron jobs. Installers that set up something under a hidden home folder for the first time (for example nvm or Oh My Zsh), `brew install`, global npm installs (also into `~/.npm-global`), `pip install --user`, `gem install --user-install` of packages with programs, first corepack downloads, new toolchains and model downloads into the shared Hugging Face cache need to run in your own terminal (or, for models, the app); a virtual environment in your project always works, and a folder on `PATH` inside the workspace you chose stays writable for its builds. If the sandbox can't start on your Mac, Froglips logs why in Diagnostics and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
+- **Shell sandbox.** The sandbox is set to keep commands from `run_shell` and `run_code` from reading your keys, tokens, password managers, shell history or browser data; from changing the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there, zsh's startup files (`.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`) and compiled `.zwc` files in any folder), the folders your startup files put on `PATH` or the files they source (also through helper variables, loops and continued lines), what links in protected program folders lead to, or your Python user site (`~/Library/Python`, `~/.local/lib`); from creating the missing folders those files would sit in; from adding or changing programs in Homebrew's or `/usr/local`'s folders, installed toolchains (rustup, nvm, pyenv and other version managers, `~/bin` and other program folders in home), apps in Applications or downloaded models; from reaching the app's model servers (Ollama's port and the MLX and llmpm servers'); from using your SSH agent; and from opening apps, sending Apple Events to other apps, running AppleScript or scheduling cron jobs. It reduces what an approved command can do but does not remove the risk, so approve only commands you trust. Installers that set up something under a hidden home folder for the first time (for example nvm or Oh My Zsh), `brew install`, global npm installs (also into `~/.npm-global`), `pip install --user`, `gem install --user-install` of packages with programs, first corepack downloads, new toolchains and model downloads into the shared Hugging Face cache need to run in your own terminal (or, for models, the app); a virtual environment in your project always works, and a folder on `PATH` inside the workspace you chose stays writable for its builds. If the sandbox can't start on your Mac, Froglips logs why in Diagnostics and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
 - **Home settings stay out of reach without a workspace.** While no workspace is chosen (or the workspace is your whole home folder), the file tools, search, folder watches and document ingest skip hidden folders in your home folder (`~/.something`) and `~/Library`, except iCloud Drive and `~/Library/CloudStorage`. To work in one of them, choose it as the workspace.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
-- **MCP server tools always require confirmation** — they can't be auto-approved, even with a session "approve all" active. The exception is a Flow card with **Unattended** ticked, which runs them without asking (see §7).
+- **MCP server tools require confirmation** — a session "approve all" or a policy does not cover them. The exception is a Flow card with **Auto-approve this agent's tool calls.** ticked, which runs them without asking (see §7).
 - The agent loop manages the model's context window for you: on long runs it trims oversized tool results and summarizes the oldest turns so a small-context model doesn't overflow and forget its tools mid-task.
 - If tool calls keep failing turn after turn, the agent stops with a clear message rather than burning its whole iteration budget retrying.
-- Optional **workspace root** confines all filesystem operations to a chosen directory. Set in agent settings (⚙).
+- An optional **workspace root** confines the agent's file tools (read, write, search, watch, ingest) to a chosen directory. Shell commands and code start there and are limited by the shell sandbox, not by the workspace. Set in agent settings (⚙).
 
 ### Agent settings (⚙)
 
 The cog button next to the Agent toggle opens a panel:
 
 - **Workspace** — sets the sandbox root. Persisted across app restarts.
-- **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands ignore programs a repository's own settings would start. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — per-card `Unattended` checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
+- **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands run with the repository's own program settings switched off. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — the per-card **Auto-approve this agent's tool calls.** checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
 - **Allowed tools** — restrict tools per conversation (overridden by preset when preset has its own allowlist). Tools switched off in Skills & Tools are never offered or run, whatever this list says — in chat, Flow cards and remote messages alike.
 - **Approved commands** — appears once you've checked "Also approve `<command>` this session" on a confirm dialog. It remembers that command form only (for example `git log`), never every command that starts with the same word, and is cleared when you switch chats.
 - **Updates** — check for and install a new version.
@@ -325,12 +328,12 @@ The cog button next to the Agent toggle opens a panel:
 
 ### Computer Use (macOS desktop control)
 
-Lets the agent **see your screen and drive the mouse + keyboard** to do things no API covers — click through a native app, fill a form, drag a file. It's a perceive→act loop: the agent takes a screenshot, looks at it, performs one action, screenshots again. **Off by default**, and wrapped in four independent safety gates.
+Lets the agent **see your screen and drive the mouse + keyboard** to do things no API covers — click through a native app, drag a file. Typed text and key presses go to whichever window has keyboard focus. It's a perceive→act loop: the agent takes a screenshot, looks at it, performs one action, screenshots again. **Off by default**, and wrapped in four independent safety gates.
 
 **Turn it on:**
 
 1. Agent mode → settings (⚙) → check **Computer Use**.
-2. Click **Grant Accessibility…** and add **Froglips** under System Settings → Privacy & Security → **Accessibility**. (The first screenshot also triggers the **Screen Recording** prompt — allow it.) Without these grants every action fails closed with a clear message rather than silently doing nothing.
+2. Click **Grant Accessibility…** and add **Froglips** under System Settings → Privacy & Security → **Accessibility**. (The first screenshot also triggers the **Screen Recording** prompt — allow it.) Without these grants every action fails closed with a clear message rather than silently doing nothing. macOS keeps these permissions until you remove them in System Settings → Privacy & Security; remove them when you stop using Computer Use.
 
 **Using it:** just ask in plain language ("open System Settings and turn on Night Shift"). The agent calls `cu_screenshot` to see, then `cu_click` / `cu_type` / `cu_key` / `cu_scroll` / `cu_drag`. Coordinates come from what it sees, so it re-screenshots after each change instead of guessing.
 
@@ -338,7 +341,7 @@ Lets the agent **see your screen and drive the mouse + keyboard** to do things n
 
 - **Opt-in** — the `cu_*` tools don't exist for the model until you enable the toggle. When off they're hidden from the agent AND blocked even if it tries to call one.
 - **Per-action confirmation** — every click, drag, scroll, typed text and key press asks first, each time. Screenshots and pointer moves can be covered by **Allow remaining routine actions for this task**.
-- **Bound approval token** — each action is cryptographically bound to its exact coordinates/text, so what you approve is what runs.
+- **Bound approval token** — each action is cryptographically bound to its exact coordinates/text, so the action that runs has exactly the coordinates, text or keys you approved.
 - **macOS Accessibility** — the OS gates input control behind a permission only you can grant.
 
 Stop a run any time with the Stop button — it halts before the next action.
@@ -370,7 +373,7 @@ sidebar (the 🧩 Workflows entry).
   system default), an optional **System prompt** (overrides the role/preset's
   system prompt for this card only — leave blank to inherit from the preset),
   a prompt, and an optional tool allowlist and schedule. There's also an
-  **Unattended** checkbox — see *Approval* below. Save and the configured
+  **Auto-approve this agent's tool calls.** checkbox — see *Approval* below. Save and the configured
   card lands on the canvas.
 - **Per-card system prompt** — the role/preset (Researcher, Coder, etc.)
   supplies a system prompt by default. When three cards share the same role
@@ -391,8 +394,8 @@ sidebar (the 🧩 Workflows entry).
   them (a confirmation prompts before removing). React Flow's select+Delete
   doesn't survive the editor's re-render, so click-to-disconnect is the
   reliable affordance.
-- **Approval — per-card Unattended** — each card has a single **Unattended**
-  (auto-approve) checkbox in its form (no global session-level toggles, no
+- **Approval — per-card auto-approve** — each card has a single **Auto-approve
+  this agent's tool calls.** checkbox in its form (no global session-level toggles, no
   run-panel checkbox, no per-call modal stream). When the box is ticked the card
   runs its tool calls without asking during the workflow run — including
   `run_shell`, `applescript_run`, MCP tools and the card's verify command —
@@ -469,7 +472,7 @@ sidebar (the 🧩 Workflows entry).
   produced — so you can review an unattended scheduled run after the fact. A
   one-off **Test** run against typed sample input is deliberately *not* recorded.
 - **Schedule** — a card with a schedule triggers the workflow unattended. A
-  card must explicitly opt into `unattended` for its declared tools to
+  card must explicitly opt into auto-approve for its declared tools to
   auto-approve on a scheduled run; everything else still hits the deny-all gate.
   A scheduled run only starts when every card it covers has passed review and
   the workspace is the folder its auto-approved cards were approved for; it is
@@ -480,13 +483,13 @@ sidebar (the 🧩 Workflows entry).
   flow only fires while Froglips is open and the machine is awake — not if the
   app is quit or the Mac is asleep. The trigger is handled at app scope, so it
   no longer matters which view (Chat/Table/Flows) you happen to be on.
-  With `unattended`, scheduled runs approve the same tools as manual runs,
+  With auto-approve, scheduled runs approve the same tools as manual runs,
   `run_shell` and MCP tools included; irreversible tools (`delete_path`,
   `kill_process`, `agent_undo`) and calls the risk check marks destructive or
   piped from the network are always refused, because nobody is there to
-  confirm them, and tools that keep something after the run (memories, the
-  clipboard, saved workflow skills) are not offered to the card. Schedule only cards whose tools you would let run without
-  you, and give an unattended card only the tools it needs.
+  confirm them, and the `remember`, `clipboard_set`, `workflow_save_skill` and
+  `workflow_delete_skill` tools are not offered to the card. Schedule only cards whose tools you would let run without
+  you, and give an auto-approved card only the tools it needs.
 - **Schedule grammar** — `every <n>m`, `every <n>h`, or `daily HH:MM` (UTC).
   The form validator matches what the Rust scheduler actually accepts; an
   invalid schedule disables Save with an inline hint.
@@ -519,9 +522,10 @@ On **Installed**, click **+ Add manually** and choose a type:
   **args** (e.g. `-y @modelcontextprotocol/server-filesystem ~/dir`), and an
   optional **env JSON** field. Local servers run with your full user
   privileges — only add commands you trust. The command runs only from a copy
-  the agent's shell sandbox cannot change (Homebrew, the system folders,
-  `~/.local/bin`); a copy found elsewhere, such as one installed with nvm, is
-  refused with a message naming it. `npx`, `uvx`, `bunx` and `deno` keep the
+  in a place out of the agent's reach (write-protected by the shell sandbox,
+  or not writable by your account), such as Homebrew, the system folders or
+  `~/.local/bin`; a copy in a folder the agent's commands can write is refused
+  with a message naming it. `npx`, `uvx`, `bunx` and `deno` keep the
   packages they download in Froglips' own data folder, so a server's first
   start downloads its package (and, for `uvx`, a Python) even if you have it
   installed already. The command and args are saved in
@@ -563,8 +567,8 @@ shorter) is refused; put long arguments or values in a configuration file or
 a script instead. If the screen is too small for any confirmation, Froglips
 says so; move it to a larger screen.
 With the proxy on, its question follows in a second window. **Cancel** is the
-default. Only a server you allowed this way is started automatically when
-Froglips opens; one you have not allowed yet (for example a server saved by
+default button. When Froglips opens, it starts automatically only servers it
+recorded as allowed this way; one you have not allowed yet (for example a server saved by
 an older version) is skipped with a note in Health until you start it once
 from Skills & Tools. You are asked again if its program, arguments, any
 variable or its address change. Saved variable values are used only with the
@@ -609,9 +613,9 @@ disappear right away; turning it back on lets it start at the next launch or
 when you click **Start**. Servers carried over from an older version start out
 off — turn on the ones you still want.
 
-> **Note.** MCP tools are always confirmation-gated in the agent — they can
-> never be auto-approved even with a session "approve all" active. In a Flow,
-> a card with **Unattended** ticked runs them without asking, on manual and
+> **Note.** In chat, MCP tools are confirmation-gated — a session "approve
+> all" or a policy does not cover them. In a Flow, a card with **Auto-approve
+> this agent's tool calls.** ticked runs them without asking, on manual and
 > scheduled runs alike; without it they are refused.
 
 ## 8. About You
@@ -723,7 +727,7 @@ When this Mac can recognise speech by itself, the audio stays on the Mac. Otherw
 
 ## 14. File drag-drop
 
-Drag any text file into the chat input area. Its path gets attached. The model sees the path in context. Total attached bytes capped at 1 MiB per turn.
+Drag any text file into the chat input area. Its text is added to your message inside a marked block, so the model (and the cloud provider, if you use one) receives the file's contents. Total attached bytes are capped at 1 MiB per turn.
 
 ## 15. Diagnostics, backup, and crash logs
 
@@ -785,7 +789,7 @@ Updates are minisign-signed; the public key is embedded in the app. A tampered b
 ## 17. Troubleshooting
 
 **Model picker shows nothing**
-Load a model first: model dropdown → **⚡ Load a HuggingFace model natively…** and enter a repo id. Until a model has finished loading, the picker has nothing to show.
+Download a model first: run the setup wizard (☰ → **Re-run setup wizard**) or use the model dropdown → **⬇ Browse & download models…**. The dropdown lists the models you have installed or configured.
 
 **Model fails to load**
 First loads download weights from HuggingFace into `~/.cache/huggingface/hub`; a slow or interrupted download is the usual cause. Retry the load — completed shards are reused. Very large models may exceed available memory; try a smaller repo. Note: the native backend loads **standard** transformers checkpoints only — MLX-format repos (`mlx-community/*-4bit`, etc.) won't load natively; pick a plain safetensors repo (e.g. `Qwen/Qwen2.5-1.5B-Instruct`) or use the MLX backend for MLX models.

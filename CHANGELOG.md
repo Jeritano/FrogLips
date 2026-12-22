@@ -6,23 +6,27 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 ## [0.14.38] — 2026-12-21
 
-Security hardening release. The shell sandbox now protects far more of the
-places that programs outside it later run or load code from, reading commands
-are held to what the file tools may read, undo covers folder deletes and
-moves, and the approval window cannot be answered before you have seen the
-whole request. Read "What you will notice" before updating: the conversation
-database is upgraded on first start and 0.14.37 cannot open it afterwards,
-and Froglips no longer uses a proxy from macOS network settings.
+Security hardening release. The shell sandbox now refuses commands' writes to
+far more of the places that programs outside it later run or load code from,
+simple reading commands you did not approve are held to what the file tools
+may read, undo covers folder deletes and moves, and **Allow** in the approval
+window works only after you have scrolled through the whole request. Read
+"What you will notice" before updating: the conversation database is upgraded
+on first start and 0.14.37 cannot open it afterwards, and Froglips no longer
+uses a proxy from macOS network settings.
 
 ### What is safer now
 
 #### Agent shell and sandbox
-- Commands from `run_shell` and `run_code` cannot change the places listed as
-  what programs outside the sandbox later run or load. Besides the startup
-  files already protected, the list now covers zsh's startup files and
-  compiled `.zwc` files in any folder, the folders your startup files put on
-  `PATH` (outside the workspace) and the files they source, git's included
-  config files and hook and template folders, the whole Python user site,
+- The sandbox now refuses writes from `run_shell` and `run_code` commands to
+  many more of the places that programs outside it later run or load. This
+  lowers the risk that a command plants code that runs outside the sandbox
+  later, but does not remove it, so approve only commands you trust. Besides
+  the startup files already protected, the list now covers zsh's startup
+  files and compiled `.zwc` files in any folder, the folders your startup
+  files put on `PATH` (outside the workspace) and the files they source,
+  git's included config files and hook and template folders, the whole Python
+  user site,
   Homebrew's, `/usr/local`'s and MacPorts' folders (apart from their `var`
   data folders), `/Applications` and `~/Applications`, installed toolchains
   and version managers (rustup, nvm, pyenv, mise, Go, Bun, Deno, Java and
@@ -31,26 +35,28 @@ and Froglips no longer uses a proxy from macOS network settings.
   build-tool start files (Gradle, Maven, Ant, sbt, Leiningen), direnv's and
   mise's trust stores, and zsh's completion dumps, prompt caches and function
   folders.
-- Links inside protected folders are followed: what a link leads to is
-  protected too, and for a program also the folder it is installed in and the
-  code it loads. Targets inside the workspace you chose stay writable.
+- Links near the top of protected folders (up to two levels down) are
+  followed: what such a link leads to is protected too, and for a program in
+  a program folder in your home folder, also the tool folder it is installed
+  in and the code it loads. Targets inside the workspace you chose stay
+  writable.
 - Apps Froglips starts (`open_app`, and the text editor and Preview that show
   citations and search hits) are looked up to their app bundle and started by
-  that exact location, and only from places the sandbox keeps commands from
-  writing: the system's folders, `/Applications`, `~/Applications` and
-  Homebrew.
+  that exact location, and only from places the sandbox write-protects, such
+  as the system's folders, `/Applications`, `~/Applications` and Homebrew.
 - A local MCP server starts only when its own `PATH`, and its variables that
   choose where code or settings are loaded from (`NODE_PATH`, `PYTHONPATH`,
   `NODE_OPTIONS`, `BASH_ENV`, `OPENSSL_CONF`, git's and the package tools'
-  variables and the like), name only places the sandbox cannot change.
+  variables and the like), name only places out of the sandbox's reach
+  (write-protected by it, or not writable by your account).
   Variables that set git configuration directly are refused.
 
 #### File tools and undo
 - The file tools refuse writes inside any folder git treats as a git
   directory, whatever its name, and any change that would turn a folder into
   one, also when several files of one call do it together.
-- Undo goes through the same write checks and project policy as the file
-  tools, so it never writes where a file tool could not.
+- Undo now checks the places it writes with the file tools' write checks and
+  the project policy.
 - Deleting a folder is one undo entry that recreates it where it was (files up
   to 4 MiB each and 32 MiB in all, no links). A recursive delete that stops
   part way records what it removed, and undo writes back only that.
@@ -65,16 +71,17 @@ and Froglips no longer uses a proxy from macOS network settings.
 
 #### Git and reading commands
 - A plain reading command (`cat`, `head`, `grep`, `rg`, `ls`, `find`, `diff`
-  and the like) that you did not approve in the dialog reads only what the
-  file tools may read: inside the workspace, never credential files, protected
-  settings or your home settings area, and not through a link that leads out
-  of the workspace. One you approve in the dialog also reads the paths it
-  names itself. Background tasks and Flow verify commands count as approved
-  only when you allowed them there.
+  and the like, written as one program and its arguments, with no pipes, `~`,
+  variables, wildcards or other shell syntax) that you did not approve in the
+  dialog reads only what the file tools may read: inside the workspace, never
+  credential files, protected settings or your home settings area, and not
+  through a link that leads out of the workspace. One you approve in the
+  dialog also reads the paths it names itself. Background tasks and Flow
+  verify commands count as approved only when you allowed them there.
 - Under these rules `rg` still skips what your global git ignore file and
   ripgrep config tell it to skip.
-- Reading git commands you were not asked about are kept from protected and
-  credential files the same way.
+- Plain reading git commands you were not asked about are kept from protected
+  and credential files the same way.
 - The git tools, and reading git commands run through the shell, refuse a
   repository whose git folder lies elsewhere, in a place the file tools may
   not read, or that takes its objects or refs from such a place. Only a real
@@ -90,16 +97,19 @@ and Froglips no longer uses a proxy from macOS network settings.
   count, and nothing inside the window scrolls by itself.
 - Confirmations are drawn above every panel, so none can be hidden behind
   one.
-- Launching an app (`open_app`) asks every time; no per-task option,
-  approve-all or policy entry covers it. The window shows the app's location
-  and who signed it before **Allow** works.
+- Launching an app (`open_app`) asks every time in chat; no per-task option,
+  approve-all or policy entry covers it (a Flow card with auto-approve on runs
+  it without asking). The window shows the app's location and who signed it
+  before **Allow** works.
 - A delete request says whether undo will be able to bring it back.
 
 #### Web and network
 - Froglips' own connections, the updater included, use only the proxy set in
-  the Privacy panel. A proxy from macOS network settings or the environment is
-  ignored, so with the field blank requests go out directly, to the addresses
-  their checks approved, and requests to this Mac never leave it.
+  the Privacy panel; a proxy from macOS network settings or the environment is
+  ignored, so with the field blank they go out directly and requests to this
+  Mac stay on it. With a proxy set, requests to `localhost`, `127.0.0.1` and
+  `::1` still go to this Mac directly. The Native engine's own downloader,
+  which is used only while the field is blank, follows its own proxy settings.
 - A web address is checked and sent in one spelling, its standard form; the
   native side refuses an address its own parser would read differently.
 - A yes to an Ollama Cloud chat past the proxy covers only the proxy setting
@@ -111,10 +121,11 @@ and Froglips no longer uses a proxy from macOS network settings.
   proxy change no longer allows it.
 
 #### Models and local model servers
-- Commands the agent runs cannot connect to Froglips' model servers (Ollama's
-  port, and the MLX and llmpm servers' while they run) on any address, with or
-  without a proxy, and cannot change downloaded models or chat templates in
-  the Ollama, Hugging Face, llmpm and Froglips model folders.
+- Commands the agent runs are refused connections to Froglips' model servers
+  (Ollama's port, and the MLX and llmpm servers' while they run) on any
+  address, with or without a proxy, and are refused writes to downloaded
+  models and chat templates in the Ollama, Hugging Face, llmpm and Froglips
+  model folders.
 - llmpm refuses models whose settings name code outside the model folder,
   now also in transformers' versioned config files and diffusers' pipeline
   settings, under every spelling macOS opens as the same name, and adapters
@@ -137,8 +148,9 @@ and Froglips no longer uses a proxy from macOS network settings.
   in the transcript each Roundtable seat receives. A tool call whose name is
   not text is dropped, and earlier tool calls are sent back with only the
   fields the API defines.
-- The Auto memory extractor reads each exchange as labelled turns inside a
-  fence, so text in a reply cannot pass for something you said.
+- The Auto memory extractor reads each exchange as JSON turns labelled user
+  and assistant inside a fence, so text in a reply cannot add a turn of its
+  own; this makes it harder for a reply to pass for something you said.
 - A code block in a reply gets a language class only for a plain language
   name, and replies carry no other class of the app's.
 - Name lookups (calculator names, code-block languages, cloud model tags, a
@@ -180,8 +192,7 @@ and Froglips no longer uses a proxy from macOS network settings.
 
 #### Release and updates
 - The updater connects directly when no proxy is set in the Privacy panel,
-  ignoring system and environment proxies, like every other connection the
-  app makes.
+  ignoring system and environment proxies.
 - The CI release workflow stops before building while any signing secret is
   stored as a repository or organization secret.
 
@@ -194,8 +205,8 @@ and Froglips no longer uses a proxy from macOS network settings.
   proxy field blank, Froglips connects directly even if macOS network settings
   or the environment name a proxy. On a network that only lets traffic out
   through a proxy, enter it in Privacy; the panel shows the one macOS uses.
-  Programs Froglips starts and the agent's commands still follow their own
-  proxy settings while the field is blank.
+  Programs Froglips starts, the agent's commands and the Native engine's own
+  downloader still follow their own proxy settings while the field is blank.
 - **More installs need your own terminal.** From the agent's shell, `brew
   install`, global npm installs (also into `~/.npm-global`), `pip install
   --user`, `gem install --user-install` of packages with programs, first
@@ -209,21 +220,25 @@ and Froglips no longer uses a proxy from macOS network settings.
   port gets a note saying why); manage models in the app or in your own
   terminal.
 - **Reading commands stay in the workspace** unless you approve them in the
-  dialog. A `cat`, `grep`, `ls` or similar command run under approve-all, a
-  remembered command, the per-task option or an unattended Flow cannot read
-  outside the workspace or through a link that leads out of it, and its error
-  output says why. Name the path in a command you approve to read it.
+  dialog. A plain `cat`, `grep`, `ls` or similar command (one program and its
+  arguments, with no pipes, `~`, variables, wildcards or other shell syntax)
+  run under approve-all, a remembered command, the per-task option or an
+  unattended Flow cannot read outside the workspace or through a link that
+  leads out of it, and its error output says why. Name the path in a command
+  you approve to read it.
 - **The approval window waits for you.** It opens at the top with **Deny**
   focused, and on a long request **Allow** stays off ("Scroll to the end to
   enable Allow") until you have scrolled to the end with the trackpad, mouse
   or keyboard (Tab reaches the request). Long writes and edits are shown in
   full, so the window can be much longer than before.
-- **Launching an app always asks** and shows where the app is and who signed
-  it. Only apps in the system's folders, `/Applications`, `~/Applications` or
-  Homebrew start; an app anywhere else is refused with its location.
-- **Flows:** saving a memory, setting the clipboard and saving or deleting a
-  workflow skill ask you on every call in runs you start, even with
-  auto-approve; the tool picker marks them **asks you**. Scheduled runs no
+- **Launching an app always asks** in chat and shows where the app is and who
+  signed it. Only apps in places the sandbox write-protects start, such as the
+  system's folders, `/Applications`, `~/Applications` and Homebrew; an app
+  elsewhere, for example in Downloads or on a disk image, is refused with its
+  location.
+- **Flows:** the `remember`, `clipboard_set`, `workflow_save_skill` and
+  `workflow_delete_skill` tools ask you on every call in runs you start, even
+  with auto-approve; the tool picker marks them **asks you**. Scheduled runs no
   longer offer them at all.
 - **Hidden characters are shown.** Importing a Flow names the cards they were
   removed from; the card editor shows them under the text box with **Remove
@@ -253,7 +268,7 @@ and Froglips no longer uses a proxy from macOS network settings.
 - The per-call approval remains the main safeguard. The sandbox limits what an
   approved command can change; package caches (Cargo, npm, pip, Gradle, Go and
   others) stay writable so builds work, so it does not make building an
-  untrusted project safe.
+  untrusted project safe; approve only commands you trust.
 - Still not covered by the proxy: an Ollama service Froglips did not start,
   apps an AppleScript drives, and dictation through Apple's speech service
   (which asks first). The Privacy panel lists them.

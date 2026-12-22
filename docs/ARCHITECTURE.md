@@ -328,8 +328,8 @@ ModelBrowser.pull()
 | MCP remote SSRF / DNS-rebinding | `validate_remote_url` + the shared `net::route_to` / `route_over` route: a name looked up here (no proxy or `socks5://`) has its addresses checked (link-local incl. `169.254.169.254`, unspecified, multicast, Alibaba `100.100.100.200`) and the client pinned to them; name-resolving proxies get the name; public-only reach and LAN servers refused under a proxy |
 | MCP remote response flooding | Chunk-bounded body read against `MAX_RESULT_BYTES`; 256-tool-per-server cap; tool name/description/schema sanitized for prompt injection |
 | Cloud API keys (custom backends, MCP remotes), MCP server variables | macOS Keychain by default (account → key, e.g. `mcp:<name>`, `mcp_env:<name>`; ACL bound to the notarized signature), `0600` `secrets.json` fallback w/ auto-migration; read server-side per request, redacted from settings + logs |
-| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest: no read/write/connect in credential rows, no write to startup files, Python startup-code entries and system paths, no replacing a link that leads to one, no rename of their parent folders, no SSH agent, no `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox the shell, code and AppleScript tools don't run |
-| Subprocess leaks | All children use `kill_on_drop(true)` + timeouts + a killed process group |
+| Approved-but-malicious `run_shell`/`run_code` | Default-on Seatbelt (`sandbox-exec`) profile from the manifest that denies read/write/connect in credential rows, writes to startup files, Python startup-code entries and system paths, replacing a link that leads to one, renaming their parent folders, the SSH agent, and `open`/AppleScript/cron/`at`; env-scrub; process-group kill on timeout/cancel; `RLIMIT_FSIZE`/no-core. Without a working sandbox the shell, code and AppleScript tools don't run. It reduces the risk; the per-call approval stays the main boundary |
+| Subprocess leaks | Agent shell and code commands have timeouts and their process group is stopped on timeout/cancel; many other children use `kill_on_drop(true)`; the Ollama service is left running after the app quits on purpose |
 
 ## Configuration
 
@@ -341,7 +341,7 @@ ModelBrowser.pull()
 | Agent allowlist (per-conv override) | `localStorage["agent.allowlist"]` | All enabled |
 | Active preset | `localStorage["agent.activePresetId"]` | `general` |
 | Custom presets | `localStorage["agent.presets.custom"]` | None |
-| Memory mode | `localStorage["memoryMode"]` | `off` |
+| Memory mode | `localStorage["froglips.memoryMode"]` | `manual` (shown as Suggest) |
 | Crash log | `~/.local-llm-app/crash.log` | (created on first panic) |
 | App log | rolling on-disk `app.log` | (created at startup) |
 | Updater pubkey | `tauri.conf.json` | (embedded) |
