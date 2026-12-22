@@ -738,6 +738,12 @@ fn child_profile(
     child_profile_reading(&rows, block_escape, proxy, own, "")
 }
 
+/// [`child_profile`] for `home` without a proxy, for tests elsewhere.
+#[cfg(all(test, feature = "browser-automation"))]
+pub(crate) fn child_profile_for_tests(home: &Path) -> String {
+    child_profile(home, true, None, None)
+}
+
 /// [`child_profile`] for `rows` with `reads` (see [`reader_rules`]) before the
 /// cage rules, which still win.
 fn child_profile_reading(
