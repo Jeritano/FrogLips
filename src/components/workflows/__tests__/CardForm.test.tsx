@@ -664,6 +664,23 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
   });
 
+  it("lists only exact sites from the prompt and shows addresses that name none", async () => {
+    const h = await mount(
+      baseCard({
+        tools: ["read_file", "web_fetch"],
+        prompt: "Read notes, then use https://*.pages.test/s or https://docs.example.org/",
+      }),
+      { workspace: ws("/proj") },
+    );
+    const hint = h.container.querySelector("[data-testid=wf-egress-hint]")!.textContent!;
+    expect(hint).toContain("(docs.example.org)");
+    expect(hint).not.toContain("*");
+    expect(
+      h.container.querySelector("[data-testid=wf-egress-inexact]")!.textContent,
+    ).toContain("*.pages.test");
+    await h.cleanup();
+  });
+
   it("records no approval while the folder is not available", async () => {
     const gone = ws(null, "/Volumes/Work/proj");
     const h = await mount(

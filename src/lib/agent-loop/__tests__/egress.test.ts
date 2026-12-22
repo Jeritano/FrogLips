@@ -256,13 +256,31 @@ describe("EgressGuard", () => {
     const confirm = asked({ approve: true, reason: "user_allow" });
     const g = new EgressGuard(
       createEgressState(),
-      { mode: "deny", allowedHosts: ["*.trusted.test"] },
+      { mode: "deny", allowedHosts: ["api.trusted.test"] },
       confirm,
     );
     g.noteResult("read_file");
     expect((await g.authorize(...fetch("https://other.test/"))).ok).toBe(false);
     expect((await g.authorize(...fetch("https://api.trusted.test/"))).ok).toBe(true);
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("matches listed hosts exactly: an entry is never a pattern", async () => {
+    const g = new EgressGuard(
+      createEgressState(),
+      { mode: "deny", allowedHosts: ["*.trusted.test", "*.com", "*", "www.listed.test"] },
+      asked({ approve: true, reason: "user_allow" }),
+    );
+    g.noteResult("read_file");
+    for (const url of [
+      "https://api.trusted.test/",
+      "https://trusted.test/",
+      "https://any.com/",
+      "https://sub.www.listed.test/",
+    ]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(false);
+    }
+    expect((await g.authorize(...fetch("https://listed.test/"))).ok).toBe(true);
   });
 
   it("subagents share what the run has read", async () => {

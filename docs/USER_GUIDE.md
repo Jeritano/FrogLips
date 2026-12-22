@@ -425,7 +425,10 @@ sidebar (the 🧩 Workflows entry).
   earlier card), says so. Unless you tick **Let it send requests to any site**,
   once the card has read local data, a web page or another card's text, its
   requests only go to the sites named in its instructions; others are refused,
-  because nobody is there to approve them during a Flow. You are asked once,
+  because nobody is there to approve them during a Flow. Each named site
+  counts exactly as written: an address with a wildcard, such as
+  `https://*.example.com`, names no site, and the card's safety panel lists
+  any such address. You are asked once,
   before its first manual run. Shell commands (including a verify command) and
   MCP tools reach the network on their own, so the site limit does not cover
   them; the card says so. A card that runs them with auto-approve therefore
