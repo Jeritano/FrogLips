@@ -345,6 +345,12 @@ const MOUNT_REFUSALS: &[&str] = &[
     "no mountable file systems",
 ];
 const MOUNT_PROGRAMS: &[&str] = &["mount:", "umount:", "mount_"];
+/// How a line of those programs reads when the file-system extension service
+/// they need is out of reach.
+const MOUNT_SERVICE_REFUSALS: &[&str] = &[
+    "unable to invoke task",
+    "communicate with a helper application",
+];
 
 /// Whether lowercased `low`, one line of output, reports a refusal.
 fn reports_refusal(low: &str) -> bool {
@@ -366,6 +372,13 @@ fn refusals(stderr: &str) -> (Vec<PathBuf>, Vec<&'static str>, bool) {
     let mut mount = false;
     for line in stderr.lines() {
         let low = line.to_ascii_lowercase();
+        let start = low.trim_start();
+        if MOUNT_PROGRAMS.iter().any(|w| start.starts_with(w))
+            && MOUNT_SERVICE_REFUSALS.iter().any(|w| low.contains(w))
+        {
+            mount = true;
+            continue;
+        }
         if !reports_refusal(&low) {
             continue;
         }
@@ -387,7 +400,6 @@ fn refusals(stderr: &str) -> (Vec<PathBuf>, Vec<&'static str>, bool) {
             }
             continue;
         }
-        let start = low.trim_start();
         if MOUNT_REFUSALS.iter().any(|w| low.contains(w))
             || MOUNT_PROGRAMS.iter().any(|w| start.starts_with(w))
         {
@@ -595,6 +607,10 @@ mod tests {
             "hdiutil: attach failed - Permission denied",
             "umount: unmount(/Volumes/flcage): Operation not permitted",
             "mount_hfs: Operation not permitted",
+            // The file-system extension service out of reach.
+            "mount: Unable to invoke task",
+            "mount: Final mount step ended with error: Couldn\u{2019}t communicate with a \
+             helper application.",
         ] {
             let n = note_with(refused.into(), &scope, Some(&home), &rows);
             assert!(n.contains("mounting, unmounting"), "{refused}: {n}");

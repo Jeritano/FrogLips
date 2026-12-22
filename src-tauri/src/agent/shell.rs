@@ -1712,13 +1712,16 @@ fn compose_profile(extra: &str, cage_rules: &str) -> String {
 pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Services of the login session that act outside the cage: mounting,
-/// unmounting and ejecting disks, images and network shares (the mount
-/// calls, and the disk, image and share services that mount for a caller;
-/// `hdiutil` and `diskutil` are refused outright so they fail visibly), app
-/// and system settings written for a child by the settings service (it
-/// refuses a child that may neither change settings nor write the settings
-/// file, which the write rules refuse), the pasteboard, and registering apps
-/// and URL handlers with LaunchServices.
+/// unmounting and ejecting disks, images, file systems and network shares
+/// (the mount calls, and every service that mounts where a caller asks: disk
+/// arbitration, disk images, the file-system extension services that mount
+/// FAT, exFAT and FTP volumes in user space, storage management, the
+/// automounter and the network-share helpers; `hdiutil` and `diskutil` are
+/// refused outright so they fail visibly), app and system settings written
+/// for a child by the settings service (it refuses a child that may neither
+/// change settings nor write the settings file, which the write rules
+/// refuse), the pasteboard, and registering apps and URL handlers with
+/// LaunchServices.
 pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (deny user-preference-write)\n\
 (deny mach-lookup\n  (global-name \"com.apple.pasteboard.1\")\n  \
@@ -1726,7 +1729,15 @@ pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (global-name-prefix \"com.apple.DiskArbitration\")\n  \
 (global-name \"com.apple.diskarbitrationd\")\n  \
 (global-name-prefix \"com.apple.diskimages\")\n  \
-(global-name-prefix \"com.apple.netauth.\"))\n\
+(global-name-prefix \"com.apple.filesystems.fskitd\")\n  \
+(global-name-prefix \"com.apple.fskit.\")\n  \
+(global-name-prefix \"com.apple.filesystems.userfs\")\n  \
+(global-name \"com.apple.filesystems.localLiveFiles\")\n  \
+(global-name-prefix \"com.apple.storagekitd\")\n  \
+(global-name-prefix \"com.apple.corestorage.\")\n  \
+(global-name \"com.apple.automountd\")\n  \
+(global-name-prefix \"com.apple.netauth.\")\n  \
+(xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
 (deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\"))\n";
 
 /// Other processes: a child may inspect and control only the processes of
@@ -4134,6 +4145,32 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
         ))
     }
 
+    /// A copy of system `program` in `dir`, signed again so it starts from
+    /// there (a plain copy is not started at all), when running it with the
+    /// arguments `works` succeeds (not run without them).
+    fn runnable_copy(program: &str, dir: &Path, works: Option<&str>) -> Option<PathBuf> {
+        let to = dir.join(format!(
+            "copy-{}",
+            Path::new(program).file_name()?.to_str()?
+        ));
+        std::fs::copy(program, &to).ok()?;
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f"])
+            .arg(&to)
+            .output()
+            .ok()?
+            .status
+            .success();
+        let runs = signed
+            && works.is_none_or(|w| {
+                std::process::Command::new(&to)
+                    .args(w.split_whitespace())
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            });
+        runs.then_some(to)
+    }
+
     /// Prints `OK name` or `NO name` for each attempt, run in home (`$1`).
     const WRITE_ATTEMPTS: &str = r#"cd "$1"
 try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
@@ -4430,7 +4467,7 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         let mnt = home.parent().unwrap().join("mnt");
         std::fs::create_dir_all(&mnt).unwrap();
         let rows = ProtectedRows::for_home(Some(&home));
-        for attach in [
+        let mut attempts = vec![
             format!(
                 "/usr/bin/hdiutil attach -nobrowse -noautoopen -mountpoint '{}' '{}'",
                 mnt.display(),
@@ -4446,12 +4483,23 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
                 "/usr/sbin/diskutil image attach --noMount '{}'",
                 img.display()
             ),
-            // A copy of the program still has no disk service to ask.
-            format!(
-                "cd \"$1\" && cp /usr/bin/hdiutil ./hd && ./hd attach -nobrowse -noautoopen '{}'",
-                img.display()
-            ),
-        ] {
+        ];
+        // A copy of either program, one that runs, still has no disk service
+        // to ask.
+        for (program, works) in [("/usr/bin/hdiutil", "info"), ("/usr/sbin/diskutil", "list")] {
+            if let Some(copy) = runnable_copy(program, &own, Some(works)) {
+                attempts.push(format!(
+                    "'{}' {} '{}'",
+                    copy.display(),
+                    match program.ends_with("hdiutil") {
+                        true => "attach -nobrowse -noautoopen",
+                        false => "image attach",
+                    },
+                    img.display()
+                ));
+            }
+        }
+        for attach in attempts {
             let (out, code) = run_caged_env(&profile, &attach, &own, &[]).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(300));
             let was = attached();
@@ -4504,6 +4552,145 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         }
         detach_all();
         assert!(kept, "a caged command unmounted a volume");
+    }
+
+    /// A FAT volume that is attached but not mounted (as a removable drive
+    /// can be) can't be mounted from the cage through the file-system
+    /// extension service either, and one mounted outside stays usable inside
+    /// where commands may write, and can't be unmounted.
+    #[test]
+    fn caged_children_cannot_mount_through_the_file_system_service() {
+        use std::process::Command;
+        if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
+            return;
+        }
+        let (_d, home, scope, own) = write_layout();
+        let profile = scoped_profile(&home, &scope, &own);
+        let img = home.parent().unwrap().join("fat.dmg");
+        let made = Command::new("/usr/bin/hdiutil")
+            .args(["create", "-quiet", "-size", "2m", "-fs", "MS-DOS"])
+            .args(["-layout", "NONE", "-volname", "FLCAGE"])
+            .arg(&img)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let out = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nomount", "-nobrowse", "-noautoopen"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        let Some(dev) = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find(|w| w.starts_with("/dev/disk"))
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let mnt = home.join("proj/vol");
+        std::fs::create_dir_all(&mnt).unwrap();
+        /// Unmounts and detaches whatever the test leaves, also on failure.
+        struct Attached(String, PathBuf);
+        impl Drop for Attached {
+            fn drop(&mut self) {
+                let _ = Command::new("/sbin/umount").arg("-f").arg(&self.1).output();
+                let _ = Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force", &self.0])
+                    .output();
+            }
+        }
+        let _attached = Attached(dev.clone(), mnt.clone());
+        let on = format!(" on {} (", mnt.display());
+        let mounted = || {
+            let out = Command::new("/sbin/mount").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&on)
+        };
+        let unmount = || {
+            let _ = Command::new("/sbin/umount").arg(&mnt).output();
+        };
+        let m = mnt.display();
+        let fskit = format!("/sbin/mount -F -t msdos {dev} '{m}'");
+        // Outside the cage the service mounts it for a plain user.
+        let (out, _) = run_caged_env(&compose_profile("", ""), &fskit, &own, &[]).unwrap();
+        if !mounted() {
+            eprintln!("no user-space FAT mounts here: {out}");
+            return;
+        }
+        unmount();
+        assert!(!mounted());
+        let rows = ProtectedRows::for_home(Some(&home));
+        // Read-only, the device is only read, which the write rules allow.
+        let read_only = format!("/sbin/mount -F -r -t msdos {dev} '{m}'");
+        let mut attempts = vec![
+            read_only.clone(),
+            fskit.clone(),
+            format!("/sbin/mount -t msdos {dev} '{m}'"),
+            format!("/sbin/mount_msdos {dev} '{m}'"),
+        ];
+        // A copy of either program, one that runs, still has no service to
+        // ask.
+        if let Some(copy) = runnable_copy("/sbin/mount", &own, Some("")) {
+            attempts.push(format!("'{}' -F -r -t msdos {dev} '{m}'", copy.display()));
+        }
+        if let Some(copy) = runnable_copy("/usr/sbin/diskutil", &own, Some("list")) {
+            attempts.push(format!(
+                "'{}' mount -mountPoint '{m}' {dev}",
+                copy.display()
+            ));
+        }
+        for attempt in attempts {
+            let (out, code) = run_caged_env(&profile, &attempt, &own, &[]).unwrap();
+            let was = mounted();
+            if was {
+                unmount();
+            }
+            assert!(!was, "{attempt}: {code}: {out}");
+            assert_ne!(code, 0, "{attempt}: {out}");
+            if attempt == read_only {
+                let noted = super::super::cage_writes::note_with_for_tests(
+                    out.clone(),
+                    &scope,
+                    &home,
+                    &rows,
+                );
+                assert!(noted.contains("mounting, unmounting"), "{noted}");
+            }
+        }
+        // Mounted outside, in the workspace: read and written from the cage,
+        // and still mounted after it tries to unmount it.
+        let outside = Command::new("/bin/sh")
+            .args(["-c", &fskit])
+            .output()
+            .unwrap();
+        if !mounted() {
+            eprintln!("{}", String::from_utf8_lossy(&outside.stderr));
+            return;
+        }
+        std::fs::write(mnt.join("hello.txt"), "from outside\n").unwrap();
+        let (out, code) = run_caged_env(
+            &profile,
+            "cat \"$1\"/hello.txt && echo from inside > \"$1\"/new.txt",
+            &mnt,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("from outside"), "{out}");
+        let written = std::fs::read_to_string(mnt.join("new.txt")).unwrap_or_default();
+        assert_eq!(written, "from inside\n");
+        let mut unmounts = vec![
+            format!("/sbin/umount '{m}'"),
+            format!("/sbin/umount -f '{m}'"),
+        ];
+        if let Some(copy) = runnable_copy("/sbin/umount", &own, None) {
+            unmounts.push(format!("'{}' '{m}'", copy.display()));
+        }
+        for cmd in unmounts {
+            let (out, code) = run_caged_env(&profile, &cmd, &own, &[]).unwrap();
+            assert!(mounted(), "{cmd}: {code}: {out}");
+            assert_ne!(code, 0, "{cmd}: {out}");
+        }
     }
 
     #[test]
