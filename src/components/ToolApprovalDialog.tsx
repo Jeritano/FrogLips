@@ -548,7 +548,7 @@ export function ToolApprovalDialog({
         </label>
       )}
       {/* Per-run trust: normal-risk calls only; irreversible actions,
-          programs and scripts, and new sites still ask. */}
+          programs and scripts, screen captures and new sites still ask. */}
       {risk === "normal" && runChoices && (
         <label className="agent-confirm-remember" data-testid="agent-confirm-trust-run">
           <input
@@ -558,7 +558,7 @@ export function ToolApprovalDialog({
             onChange={choose(setTrustRun)}
           />
           Allow remaining routine actions for this task (this run only; deletes,
-          programs and scripts, screenshots and new sites still ask)
+          programs and scripts, screen captures and new sites still ask)
         </label>
       )}
     </ConfirmDialog>

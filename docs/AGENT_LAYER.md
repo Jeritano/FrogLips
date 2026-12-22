@@ -71,8 +71,9 @@ LOOP (max 20 iterations):
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
     IF Computer Use → look up where it lands (computer-targets.ts): the app
-       typing goes to, or the app under each point; a point on Froglips or
-       no app to type into → refused: computer_use
+       typing goes to, or the app a click at each point reaches; a point on
+       Froglips (for a drag, anywhere on its path), a consent prompt on
+       screen or no app to type into → refused: computer_use
     IF asking → await requestConfirmation(name, args, risk,
                  { egress?, computerUse?, origin, signal })
               approvals queue one at a time and are answered by id; a
@@ -320,7 +321,7 @@ Gated, vision-driven desktop control via CoreGraphics `CGEvent` (`src-tauri/src/
 #### `cu_click(x, y, button?, count?)`
 Click at image-pixel `(x, y)`. `button`: `left` (default) | `right` | `middle`. `count`: 1 or 2 (double-click; sets `kCGMouseEventClickState`).
 
-Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it, when the window list cannot be read, and while a native consent question is showing. Before asking, the runner looks up the app in front at each point (`agent_cu_point_owners`) and the approval names it; the driver checks again when it posts.
+Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it, when the window list cannot be read, while one of Froglips' own native consent questions is showing, and while a macOS permission, password or security prompt is drawn anywhere on screen (the processes that show privacy and automation prompts, keychain and administrator passwords, Touch ID, accessibility and location grants, opening downloaded apps and network sign-in). Before asking, the runner looks up the app a click at each point reaches (`agent_cu_point_owners`: the app macOS accessibility reports under the point, else the front drawn window there, passing over transparent windows, the cursor and the display shield) and the approval names it; for a drag the lookup checks the same path the driver moves through and names its two ends. The driver checks again when it posts.
 
 #### `cu_move(x, y)` / `cu_drag(x1, y1, x2, y2)`
 Move the cursor (hover, no click) / press-drag-release with interpolated intermediate events.
@@ -331,7 +332,7 @@ Line-unit scroll at `(x, y)` (cursor is moved there first). `dy > 0` scrolls up.
 #### `cu_type(text)` / `cu_key(keys)`
 Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`.
 
-Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process, at an app that has quit or one that cannot be brought forward is refused. System-wide shortcuts therefore do not fire.
+Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process or a macOS consent prompt, at an app that has quit or one that cannot be brought forward, and any input while a consent question or prompt is showing (as for pointer actions, checked again once the app is in front) is refused. System-wide shortcuts therefore do not fire.
 
 #### `cu_cursor_position()`
 Read-only cursor location in display points and (when a screenshot exists) image pixels. Not dangerous; no approval.
@@ -501,8 +502,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   full case folding, the same folding as the protected-path lists), in both the
   Rust and renderer checks; allow rules compare by ASCII case only, so a fold
   never widens what is allowed.
-- **Screen captures always ask.** `screenshot` and `cu_screenshot` are never
-  covered by "Allow remaining routine actions", a session switch or a policy.
+- **Screen captures are never approved in advance.** `screenshot` and
+  `cu_screenshot` are never covered by "Allow remaining routine actions", a
+  session switch or a policy. A Flow card its owner armed as unattended that
+  lists `screenshot` still takes captures without asking (Computer Use tools
+  are not offered to Flow cards).
 - **Approval windows arm before any choice works.** Allow and every checkbox
   stay inactive until the window has been shown with no pointer, wheel or key
   input for a short time; earlier input restarts the wait, choices are cleared

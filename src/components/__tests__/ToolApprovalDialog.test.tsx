@@ -171,6 +171,10 @@ describe("ToolApprovalDialog", () => {
       void queue().request("web_fetch", { url: egress.url }, "normal", { egress });
     });
     expect(q('[data-testid="agent-confirm-trust-run"]')).not.toBeNull();
+    // It names what it never covers: screen captures, not every picture a tool takes.
+    expect(q('[data-testid="agent-confirm-trust-run"]')!.textContent).toMatch(
+      /screen captures and new sites still ask/,
+    );
     expect(q('[data-testid="agent-confirm-egress"]')!.textContent).toMatch(/headers or/);
     act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
     act(() => {
