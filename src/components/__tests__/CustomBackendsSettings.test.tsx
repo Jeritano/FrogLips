@@ -152,6 +152,17 @@ describe("CustomBackendsSettings", () => {
     expect(container.textContent).toContain(LOCAL_HINT);
   });
 
+  it("says the same for a local-network address, which may be this Mac's own", async () => {
+    await mount();
+    for (const url of ["http://192.168.1.20:1234", "http://mac-mini.local:1234"]) {
+      await fill(url, "sk-1");
+      expect(container.textContent, url).toContain(LOCAL_HINT);
+      expect(container.textContent, url).toContain("If this address is this Mac");
+    }
+    await fill("http://127.0.0.1:1234", "sk-1");
+    expect(container.textContent).not.toContain("If this address is this Mac");
+  });
+
   it("does not show the local-key note without a key or for another machine", async () => {
     settings.get.mockImplementationOnce(async () => ({
       custom_backends: [
