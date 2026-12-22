@@ -92,8 +92,11 @@ network settings.
   git reads to run.
 - The git tools, and reading git commands run through the shell, refuse a
   repository whose git folder lies elsewhere, in a place the file tools may
-  not read, or that takes its objects or refs from such a place. Only a real
-  `.git` folder counts as the work tree's own.
+  not read, unless it is the work tree's own (a real `.git` folder, or the
+  git folder of a linked worktree or submodule that points back to the work
+  tree; a `.git` link never counts), and one whose git folder takes its
+  history (objects, refs and the like) from such a place through a link or
+  an alternates file.
 
 #### Approvals and confirmations
 - The approval window shows the whole text of a write, edit or patch, however

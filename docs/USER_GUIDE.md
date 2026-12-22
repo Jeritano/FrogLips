@@ -426,10 +426,12 @@ sidebar (the 🧩 Workflows entry).
   the web and, when it can also see data from this Mac (or gets it from an
   earlier card), says so. Unless you tick **Let it send requests to any site**,
   once the card has read local data, a web page or another card's text, its
-  requests only go to the sites named in its instructions; others are refused,
-  because nobody is there to approve them during a Flow. You are asked once,
-  before its first manual run. Shell commands (including a verify command) and
-  MCP tools reach the network on their own, so the site limit does not cover
+  requests only go to the sites the card lists from its instructions (shown
+  next to **Let it send requests to any site**; check that list before you
+  arm or run the card); others are refused, because nobody is there to
+  approve them during a Flow. You are asked once, before its first manual
+  run. Shell commands (including a verify command) and MCP tools reach the
+  network on their own, so the site limit does not cover
   them; the card says so. A card that runs them with auto-approve therefore
   runs only once you tick **Let it send requests to any site** for it: a manual
   run asks first, and a scheduled run is skipped with a notification.
@@ -626,8 +628,11 @@ menu (☰ → 👤 About You).
 - Fill in any of: name, what you do, location, a free-text "anything else", and
   how you want the AI to respond.
 - Tick **Use my profile** to enable it.
-- When enabled, the profile is formatted into a system-prompt block injected
-  into **every chat session** so responses fit you.
+- When enabled, the profile is formatted into a system-prompt block added to
+  your chats with a model known to run on this Mac so responses fit you. A
+  cloud model, or a model on another machine, gets it only if you switch that
+  on in **Privacy & safety → Sharing with cloud models** (off by default); a
+  model Froglips cannot place counts as a cloud model.
 - **Workflows intentionally do NOT inject the profile.** Workflow agents are
   task-focused; some models were observed picking the profile's name as a
   literal filename when the workflow prompt also mentioned a file. Workflow

@@ -190,7 +190,7 @@ Runs `git status --short --branch` with `current_dir = path ?? workspace_root`. 
 **How every git tool runs.** A repository is treated as untrusted input, because its config, attributes and hooks can name programs. No git tool (status, diff, log, show, branches, commit, and `diff_files`) runs any of them:
 
 - Settings passed through `GIT_CONFIG_COUNT`/`KEY`/`VALUE` override every config file: no fsmonitor, hooks path `/dev/null`, every config-defined hook and every content filter (clean/smudge/process, by the names the repository defines, includes followed) switched off, signature programs and signature display off, editor/pager/askpass/ssh/credential helpers neutralised, no network protocols, no lazy fetch in partial clones, submodules reported by commit and never entered. Diffs use `--no-ext-diff --no-textconv`. Inherited `GIT_*` variables are dropped except author/committer identity and `GIT_CONFIG_GLOBAL`; system config is skipped.
-- `safe.bareRepository=explicit`: a bare repository found by walking up (one can arrive inside an ordinary clone) is refused with git's own message. A `core.worktree` that points the repository at a different folder is refused, and so is a git folder (named by a `.git` file or link, or a `commondir` file) in a place the read tools may not read unless it is the work tree's own (a real `.git` folder, never a link), or one that takes objects or refs from such a place through a link or an alternates file.
+- `safe.bareRepository=explicit`: a bare repository found by walking up (one can arrive inside an ordinary clone) is refused with git's own message. A `core.worktree` that points the repository at a different folder is refused, and so is a git folder (named by a `.git` file or link, or a `commondir` file) in a place the read tools may not read unless it is the work tree's own (a real `.git` folder, or the git folder of a linked worktree or submodule that points back to the work tree; never a link), or one that takes objects or refs from such a place through a link or an alternates file.
 - The real git binary runs under its own Seatbelt profile: it may start no program but itself, has no network, and may write nothing — except, for `git_commit`, the repository's git directory. The shell cage's credential denies apply on top. Each layer blocks the known routes on its own.
 - When results differ from the user's own git because a content filter (Git LFS, for example) was not run, `note` says so; files the filter manages can show as modified. `git_commit` likewise notes that the repository's hooks were not run.
 
@@ -481,8 +481,10 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   session-wide shell/write approvals (see `spawn_subagent` above).
 - **Repo-supplied policy cannot auto-approve.** Auto-approve entries in a
   repo-local policy file are ignored, and `run_shell` / `applescript_run` can
-  never be auto-approved from a project policy. When a repo-supplied policy is
-  in effect the UI warns the user.
+  never be auto-approved from a project policy. When a project policy is in
+  effect, the agent toolbar shows a **Policy: project** chip in agent mode,
+  whose tooltip names the file, and each agent run under a repo-supplied one
+  also notes it in the Diagnostics panel.
 - **Body-bearing `http_request` is elevated risk** — always confirmation-gated.
 - **Computer Use is quadruple-gated and OFF by default.** The `cu_*` desktop-
   control tools are advertised + permitted only when `settings.computer_use_enabled`

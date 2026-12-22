@@ -1,7 +1,7 @@
 # 0003: Local-only, no telemetry
 
 - Status: accepted
-- Date: 2026-05-26
+- Date: 2026-05-26 (list of outbound connections updated for 0.14.38)
 - Deciders: @Jeritano
 
 ## Context
@@ -15,7 +15,8 @@ Tradeoffs:
 - No telemetry → no usage data → product decisions made on user
   reports + intuition. Slower learning loop.
 - Crash reports stay local (`~/.local-llm-app/crash.log`). Users must
-  attach manually to bug reports via Diagnostics → Export Bundle.
+  attach manually to bug reports via Diagnostics → Export diagnostics
+  bundle.
 
 ## Decision
 
@@ -24,20 +25,31 @@ on-disk in the user's home directory. Diagnostics bundle export is a
 user-initiated action with redaction (`redact_secrets` already strips
 API keys / tokens).
 
-The only outbound network traffic this app makes is:
+The app's outbound network traffic is limited to:
 
-1. User-initiated model pulls from huggingface.co / ollama.com
-2. User-initiated chat to the configured backend (mlx / ollama / native
-   / `*:cloud` / novita)
-3. User-initiated `web_fetch` / `web_search` / `http_request` agent
-   tools
-4. Updater fetch of `latest.json` from
-   `github.com/Jeritano/FrogLips/releases/latest/download/`
-5. HuggingFace / ModelScope search in the Model Browser (made by the app's
-   Rust side, which also loads the ModelScope card images; the webview itself
-   only talks to this Mac)
+1. Model downloads, and the model and tool catalogs and searches the user
+   opens or a chosen backend needs (Hugging Face, ModelScope, Ollama's
+   library, OpenRouter, the MCP registries the Tools hub browses). The
+   app's Rust side fetches the catalogs and the images they show; the
+   webview itself only talks to this Mac.
+2. Chat and other model requests to a backend the user picks that runs
+   elsewhere: Ollama Cloud models, OpenRouter, or a custom backend on
+   another machine or service (MLX, Native and other Ollama models run on
+   this Mac).
+3. The agent's web, API, browser and MCP tools, the commands and code it
+   runs, and the remote MCP servers (and their sign-in) the user adds.
+4. The chat connectors the user turns on (Telegram, Discord, Slack,
+   Matrix, Mattermost, email), which stay connected while on.
+5. Update checks that fetch `latest.json` from
+   `github.com/Jeritano/FrogLips/releases/latest/download/`, in the
+   background unless switched off in Settings and whenever the user checks,
+   and the download of an update the user installs.
+6. Dictation on a Mac that cannot recognise speech by itself, whose audio
+   macOS sends to Apple's speech service.
 
-No background pings. No analytics SDK.
+No analytics SDK, and no usage data, metrics or crash reports are sent.
+SECURITY.md lists which of these connections go through the proxy set in
+the Privacy panel.
 
 ## Consequences
 
