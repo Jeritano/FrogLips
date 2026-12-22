@@ -154,6 +154,15 @@ pub async fn ollama_probe() -> bool {
     }
 }
 
+/// Ok only when the program on Ollama's port may be sent a person's text
+/// (see `backend_process::verify_ollama_listener`); otherwise why not, and
+/// whether nothing listens there at all. The window calls this right before
+/// every request to Ollama that carries one.
+#[tauri::command]
+pub async fn ollama_listener_check() -> Result<(), crate::backend_process::OllamaRefusal> {
+    crate::backend_process::ollama_listener_verdict().await
+}
+
 /// Tri-state Ollama detection for the setup wizard: distinguishes a RUNNING
 /// daemon from "installed but not started" from "not installed" — so the wizard
 /// can tell the user to *run* Ollama (`ollama serve`) vs *download* it. Returns

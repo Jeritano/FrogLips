@@ -29,6 +29,8 @@ import { streamNativeAgentChat } from "../native-client";
 import { streamCustomAgentChat } from "../custom-client";
 import {
   admitOllamaCloudChat,
+  admitOllamaListener,
+  OllamaListenerRefused,
   shouldBypassInferenceGate,
   withInferenceSlot,
 } from "../inference-gate";
@@ -165,6 +167,11 @@ export async function streamAgentChat(
     if (Array.isArray(tools) && tools.length > 0) {
       body.tools = tools;
     }
+    // Who listens on Ollama's port is checked again here, after any wait for
+    // the slot and on every retry, right before the request goes out; a run
+    // stopped meanwhile sends nothing.
+    await admitOllamaListener();
+    if (signal.aborted) throw new Error("aborted");
     return await streamOllamaChat(
       `${OLLAMA_BASE}/api/chat`,
       body,
@@ -173,21 +180,21 @@ export async function streamAgentChat(
     );
   };
 
-  if (backend === "ollama") {
-    // Ollama Cloud models while a proxy is set: see inference-gate.ts. A run
-    // may ask only when its egress rule lets a person answer (absent = an
-    // interactive run); Flow cards and remote runs are refused.
-    await admitOllamaCloudChat(opts.model, {
-      askPerson:
-        opts.egressPolicy === undefined || opts.egressPolicy.mode === "ask",
-      signal,
-    });
-  }
-
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= RETRY_MAX; attempt++) {
     if (signal.aborted) throw new Error("aborted");
     try {
+      if (backend === "ollama") {
+        // Ollama Cloud models while a proxy is set: see inference-gate.ts. A
+        // run may ask only when its egress rule lets a person answer (absent
+        // = an interactive run); Flow cards and remote runs are refused.
+        // Outside the slot, so a question never holds it.
+        await admitOllamaCloudChat(opts.model, {
+          askPerson:
+            opts.egressPolicy === undefined || opts.egressPolicy.mode === "ask",
+          signal,
+        });
+      }
       // Gate the dispatch on the local-inference semaphore; cloud routes run
       // un-gated. The permit is acquired INSIDE the loop body around a single
       // attempt only, so retry backoff (handled below, outside the slot) never
@@ -221,9 +228,12 @@ export async function streamAgentChat(
       // A `fetch` connection failure surfaces as a TypeError; the request
       // timeout helper throws "... timed out". Both are transient transport
       // faults, not response errors.
+      // Nothing listening on Ollama's port (it may be restarting) is retried
+      // like a refused connection; the next attempt checks the port again.
       const isNetwork =
         !isAbort &&
         ((e instanceof TypeError && !/\b\d{3}:/.test(msg)) ||
+          (e instanceof OllamaListenerRefused && e.notListening) ||
           /timed out/i.test(msg));
       const isRetriable = is5xx || isNetwork;
       if (isRetriable && attempt < RETRY_MAX) {

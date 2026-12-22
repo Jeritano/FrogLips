@@ -396,6 +396,9 @@ impl ServerState {
                     last_err.unwrap_or_else(|| "unknown".into()),
                 ));
             }
+            // Whatever accepted the connection is used only once it is shown
+            // to be Ollama, outside the agent sandbox.
+            verify_ollama_listener().await.map_err(|e| anyhow!(e))?;
             // Ollama is externally managed — never tracked as our child
             // (the spawned daemon, if any, runs detached).
             *guard = Some(RunningServer {
@@ -700,7 +703,8 @@ impl ServerState {
     /// Lightweight liveness probe for the CURRENTLY-running backend (item 5).
     ///
     /// The MLX server has to answer an identity challenge, so a foreign listener
-    /// never counts as healthy. For Ollama, stage 1 TCP-connects to its port
+    /// never counts as healthy; for Ollama, the program holding its port must
+    /// pass [`verify_ollama_listener`]. Then stage 1 TCP-connects to its port
     /// and stage 2 issues a cheap HTTP GET to `/api/version`: TCP-open but
     /// HTTP-timeout means WEDGED (the daemon accepts connections but its request
     /// loop is stuck). Any non-2xx-or-timeout (incl. 5xx) counts as a failure for
@@ -717,6 +721,10 @@ impl ServerState {
                 Some(server) => server.is_ours().await,
                 None => false,
             };
+        }
+        // A listener that is not Ollama never counts as healthy.
+        if verify_ollama_listener().await.is_err() {
+            return false;
         }
         // Stage 1: TCP connect.
         let addr = format!("{OLLAMA_HOST}:{OLLAMA_PORT}");
@@ -1003,21 +1011,69 @@ pub async fn ollama_on_current_proxy() -> Result<(), String> {
 }
 
 /// Make sure an Ollama service listens, starting Froglips' own (recorded,
-/// with the proxy in effect) when none does, and that a service Froglips
-/// started has the proxy in effect. For `ollama` commands that talk to the
+/// with the proxy in effect) when none does, that a service Froglips
+/// started has the proxy in effect, and that the listener passes
+/// [`verify_ollama_listener`]. For `ollama` commands that talk to the
 /// service, such as `ollama pull`.
 pub async fn ensure_ollama_service() -> Result<(), String> {
     ollama_on_current_proxy().await?;
     spawn_ollama_daemon().await.map_err(|e| format!("{e:#}"))?;
     for _ in 0..50 {
         if ollama_port_open(OLLAMA_PORT).await {
-            return Ok(());
+            return verify_ollama_listener().await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     Err(format!(
         "the Ollama service did not start at {OLLAMA_HOST}:{OLLAMA_PORT}"
     ))
+}
+
+/// Ok when every program listening on Ollama's port is `ollama`, run from a
+/// place the agent sandbox cannot change and not from inside that sandbox;
+/// otherwise why nothing may be sent there. Checked before any request that
+/// carries a person's text.
+pub async fn verify_ollama_listener() -> Result<(), String> {
+    crate::listener::check_async(OLLAMA_PORT, OLLAMA_LISTENER)
+        .await
+        .map_err(|r| ollama_listener_refusal(&r))
+}
+
+/// Why nothing was sent to Ollama, for the window.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaRefusal {
+    /// Nothing listens on Ollama's port (it may be starting again).
+    pub not_listening: bool,
+    pub message: String,
+}
+
+/// [`verify_ollama_listener`], saying apart a port nothing listens on.
+pub async fn ollama_listener_verdict() -> Result<(), OllamaRefusal> {
+    crate::listener::check_async(OLLAMA_PORT, OLLAMA_LISTENER)
+        .await
+        .map_err(|r| for_window(&r))
+}
+
+fn for_window(r: &crate::listener::Refusal) -> OllamaRefusal {
+    OllamaRefusal {
+        not_listening: *r == crate::listener::Refusal::NotListening,
+        message: ollama_listener_refusal(r),
+    }
+}
+
+/// [`verify_ollama_listener`] for blocking callers.
+pub fn verify_ollama_listener_blocking() -> Result<(), String> {
+    crate::listener::check(OLLAMA_PORT, OLLAMA_LISTENER).map_err(|r| ollama_listener_refusal(&r))
+}
+
+const OLLAMA_LISTENER: crate::listener::Want = crate::listener::Want::Program("ollama");
+
+fn ollama_listener_refusal(r: &crate::listener::Refusal) -> String {
+    format!(
+        "Not sent to Ollama: {}",
+        r.message("Ollama", &format!("{OLLAMA_HOST}:{OLLAMA_PORT}"))
+    )
 }
 
 /// Whether something accepts connections on `port` of this Mac.
@@ -1223,6 +1279,65 @@ mod tests {
         crate::net::set_proxy(None);
         assert!(ollama_cloud_bypass().await.is_none());
         assert!(check_ollama_cloud_route("kimi-k2:cloud").await.is_ok());
+    }
+
+    #[test]
+    fn the_window_is_told_when_nothing_listens_and_why_else_nothing_was_sent() {
+        use crate::listener::{Holder, Refusal};
+        let quiet = for_window(&Refusal::NotListening);
+        assert!(quiet.not_listening);
+        assert!(
+            quiet
+                .message
+                .starts_with("Not sent to Ollama: nothing is listening on 127.0.0.1:11434"),
+            "{}",
+            quiet.message
+        );
+        let caged = for_window(&Refusal::Sandboxed(Holder {
+            pid: 9,
+            exe: "/tmp/x/python3".into(),
+            start: (1, 2),
+        }));
+        assert!(!caged.not_listening && caged.message.contains("kill 9"));
+        let shown = serde_json::to_value(&quiet).unwrap();
+        assert_eq!(shown["notListening"], true);
+        assert!(shown["message"].is_string());
+        // The window's check refuses a port nothing listens on too.
+        let cmd = include_str!("commands/server.rs");
+        let f = &cmd[cmd.find("pub async fn ollama_listener_check(").unwrap()..];
+        assert!(f[..f.find("\n}\n").unwrap()].contains("ollama_listener_verdict().await"));
+    }
+
+    #[test]
+    fn every_sender_to_ollama_checks_who_listens_first() {
+        fn body<'a>(file: &'a str, start: &str) -> &'a str {
+            let f = &file[file.find(start).unwrap()..];
+            &f[..f.find("\n}\n").unwrap()]
+        }
+        let qp = include_str!("quick_prompt.rs");
+        let ollama = body(qp, "async fn stream_ollama(");
+        let check = ollama
+            .find("crate::backend_process::verify_ollama_listener()")
+            .unwrap();
+        assert!(check < ollama.find(".post(&url)").unwrap());
+        let embedder = include_str!("embedder.rs");
+        for f in ["fn ollama_has_embed_model(", "fn ollama_embed_batch("] {
+            let b = body(embedder, f);
+            let check = b
+                .find("crate::backend_process::verify_ollama_listener_blocking()")
+                .unwrap_or_else(|| panic!("{f} does not check the listener"));
+            let send = b
+                .find("probe_client()")
+                .or_else(|| b.find("embed_client()"));
+            assert!(check < send.unwrap(), "{f}");
+        }
+        let me = include_str!("backend_process.rs");
+        let start = body(me, "    pub async fn start(");
+        let check = start.find("verify_ollama_listener()").unwrap();
+        assert!(check < start.find("*guard = Some(RunningServer").unwrap());
+        let probe = body(me, "    pub async fn probe_responsive(");
+        let check = probe.find("verify_ollama_listener()").unwrap();
+        assert!(check < probe.find("/api/version").unwrap());
     }
 
     #[test]

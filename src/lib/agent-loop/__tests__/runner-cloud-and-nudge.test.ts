@@ -45,6 +45,8 @@ const { auditMock, metricsMock, listDirMock, webSearchMock } = vi.hoisted(
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The program on Ollama's port passes the native check.
+      ollamaListenerCheck: vi.fn(async () => undefined),
       agentListDir: listDirMock,
       agentWebSearch: webSearchMock,
       agentClassifyShell: vi.fn(async () => "normal"),

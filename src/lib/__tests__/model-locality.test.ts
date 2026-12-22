@@ -6,6 +6,7 @@ import {
   classifyInferenceHost,
   customBackendBaseUrl,
   isCloudModel,
+  isLoopbackHostname,
   isOllamaCloudModel,
   isOllamaCloudTag,
   mayRunOnThisMac,
@@ -314,5 +315,39 @@ describe("no raw cloud-tag checks outside the shared helper", () => {
       return /(endsWith|includes)\(\s*["'](:cloud|-cloud)["']\s*\)/.test(src);
     });
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("isLoopbackHostname", () => {
+  const host = (u: string) => new URL(u).hostname;
+
+  it("accepts localhost names and loopback addresses in every written form", () => {
+    for (const u of [
+      "http://localhost:1234",
+      "http://LOCALHOST.:1234",
+      "http://box.localhost:8080",
+      "http://127.0.0.1:8080",
+      "http://127.1:8080",
+      "http://0x7f.1:8080",
+      "http://127.200.0.9",
+      "http://[::1]:1337",
+      "http://[::ffff:127.0.0.1]:1234",
+    ]) {
+      expect(isLoopbackHostname(host(u)), u).toBe(true);
+    }
+  });
+
+  it("refuses every other host, including this Mac's unspecified address", () => {
+    for (const u of [
+      "http://0.0.0.0:8080",
+      "http://[::]:8080",
+      "http://192.168.1.5:8000",
+      "http://[::ffff:192.168.1.5]:8000",
+      "http://localhost.example.com",
+      "http://notlocalhost",
+      "https://api.example.com",
+    ]) {
+      expect(isLoopbackHostname(host(u)), u).toBe(false);
+    }
   });
 });

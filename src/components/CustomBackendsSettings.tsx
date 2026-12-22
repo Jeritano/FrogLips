@@ -7,6 +7,7 @@ import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 import { ErrorBar } from "./ErrorBar";
 import { Cloud } from "lucide-react";
 import type { CustomBackend } from "../types";
+import { classifyHostReach, isLoopbackHostname } from "../lib/model-locality";
 
 /* ── Custom OpenAI-compatible cloud backends ──────────────────────────── */
 /*
@@ -34,23 +35,37 @@ const REDACTED = "__keychain__";
 function keyWouldBeExposed(url: string): boolean {
   try {
     const u = new URL(url);
-    if (u.protocol !== "http:") return false;
-    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    return !(
-      host === "localhost" ||
-      host.endsWith(".localhost") ||
-      host === "::1" ||
-      /^127\./.test(host)
-    );
+    return u.protocol === "http:" && !isLoopbackHostname(u.hostname);
   } catch {
     return false;
   }
+}
+
+/** True when `url` names a server on this Mac by a loopback name or address. */
+function onThisMac(url: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** The note on where a key to `url` goes when the server runs on this Mac:
+ *  certain for a loopback name or address; for a local-network address or
+ *  name, worded for the case that it is one of this Mac's own. */
+function localKeyHint(url: string): string | null {
+  if (onThisMac(url) || classifyHostReach(url) === "mac") return LOCAL_KEY_HINT;
+  return classifyHostReach(url) === "network" ? MAYBE_LOCAL_KEY_HINT : null;
 }
 
 const LAN_HINT =
   "Allow this server's name to lead to your Mac or local network, for example a Tailscale or router name. Addresses such as 192.168.1.5 or nas.local count as local without this.";
 const HTTP_KEY_HINT =
   "The address uses http://, so anyone on the network can read the key. Use https:// when the server supports it.";
+const LOCAL_KEY_HINT =
+  "On this Mac the key goes only to a server program installed where agent commands can't change it: an app in Applications, Homebrew or ~/.local/bin. A server you built in your home folder works without a key.";
+const MAYBE_LOCAL_KEY_HINT =
+  "If this address is this Mac (one of its own network addresses, or a name that leads to one), the key goes only to a server program installed where agent commands can't change it: an app in Applications, Homebrew or ~/.local/bin. A server you built in your home folder works there without a key.";
 
 /** Stable, human-readable id slug from a display name. Keeps the picker +
  *  status.model value readable instead of a uuid. Collisions are guarded
@@ -265,6 +280,14 @@ export function CustomBackendsSettings({ onChanged }: Props) {
                 </label>
               )}
             </div>
+            {hasKey && localKeyHint(b.base_url) && (
+              <div
+                className="agent-settings-hint"
+                style={{ fontSize: 11, paddingTop: 4 }}
+              >
+                {localKeyHint(b.base_url)}
+              </div>
+            )}
           </div>
         );
       })}
@@ -361,6 +384,11 @@ export function CustomBackendsSettings({ onChanged }: Props) {
               />{" "}
               Send key unencrypted (anyone on the network can read it)
             </label>
+          )}
+          {draftKey.trim() && localKeyHint(draftUrl.trim()) && (
+            <div className="agent-settings-hint" style={{ fontSize: 11 }}>
+              {localKeyHint(draftUrl.trim())}
+            </div>
           )}
           <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
             The base URL must NOT include <code>/v1/chat/completions</code> —

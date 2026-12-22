@@ -353,6 +353,39 @@ pub fn check_key_transport(base: &str, allow_http_key: Option<bool>) -> Result<(
     )
 }
 
+/// The ports of this Mac that `backends` name by a loopback name or by an
+/// address of this Mac.
+fn loopback_ports(backends: &[settings::CustomBackend]) -> Vec<u16> {
+    crate::listener::ports_named_on_this_mac(backends.iter().map(|b| b.base_url.as_str()))
+}
+
+/// Keep shell, code and AppleScript children away from the servers the saved
+/// backends name on this Mac, as from the app's own model servers.
+pub fn register_loopback_ports(backends: &[settings::CustomBackend]) {
+    crate::agent::shell::set_model_server_ports("custom-backends", &loopback_ports(backends));
+}
+
+/// Ok when a request to `base` over `route` may go out: see
+/// [`crate::listener::check_landing`], which judges every program a
+/// connection to this Mac along the route reaches.
+async fn check_local_listeners(base: &str, route: &net::Route, with_key: bool) -> Result<()> {
+    let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
+    let host = url.host_str().unwrap_or_default();
+    let Some(port) = url.port_or_known_default() else {
+        return Ok(());
+    };
+    crate::listener::check_landing(host, port, route.addrs(), with_key)
+        .await
+        .map_err(|(shown, r)| {
+            let what = if with_key {
+                "Not sent (with this backend's API key)"
+            } else {
+                "Not sent"
+            };
+            anyhow!("{what}: {}", r.message("the model server", &shown))
+        })
+}
+
 fn base_host(base: &str) -> Result<String> {
     let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
     url.host_str()
@@ -373,13 +406,13 @@ fn reject_ssrf_base(base: &str) -> Result<()> {
     Ok(())
 }
 
-/// A client that connects to `base` only at addresses within `reach`, or leaves
-/// the name to the proxy.
-async fn client_for(base: &str, reach: Reach) -> Result<reqwest::Client> {
+/// How to reach `base`: only at addresses within `reach`, or by leaving the
+/// name to the proxy.
+async fn route_for(base: &str, reach: Reach) -> Result<net::Route> {
     let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
     let host = base_host(base)?;
     let port = url.port_or_known_default().unwrap_or(443);
-    let route = net::route_to(&host, port, reach)
+    net::route_to(&host, port, reach)
         .await
         .map_err(|e| match e {
             RouteError::Blocked(m) if reach == Reach::Public => anyhow!(
@@ -387,8 +420,23 @@ async fn client_for(base: &str, reach: Reach) -> Result<reqwest::Client> {
              backend in Settings"
             ),
             e => anyhow!("{e}"),
-        })?;
-    Ok(net::pinned_client(&host, &route, REQUEST_TIMEOUT)?)
+        })
+}
+
+/// A client that connects to `base` only along `route`.
+fn client_on(base: &str, route: &net::Route) -> Result<reqwest::Client> {
+    Ok(net::pinned_client(
+        &base_host(base)?,
+        route,
+        REQUEST_TIMEOUT,
+    )?)
+}
+
+/// A client that connects to `base` only at addresses within `reach`, or leaves
+/// the name to the proxy.
+#[cfg(test)]
+async fn client_for(base: &str, reach: Reach) -> Result<reqwest::Client> {
+    client_on(base, &route_for(base, reach).await?)
 }
 
 /// What to tell the user when `base` cannot be reached.
@@ -497,7 +545,13 @@ async fn chat_stream_inner(
     let url = format!("{base}/v1/chat/completions");
     let body = build_request_body(&model, &messages, &params);
 
-    let client = client_for(&base, reach).await?;
+    let route = route_for(&base, reach).await?;
+    // The llmpm server is checked above by process and launch secret.
+    if backend_id != crate::commands::llmpm::BACKEND_ID {
+        let with_key = key.as_deref().is_some_and(|k| !k.is_empty());
+        check_local_listeners(&base, &route, with_key).await?;
+    }
+    let client = client_on(&base, &route)?;
     let mut req = client.post(&url).json(&body);
     if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
         req = req.bearer_auth(k);
@@ -798,6 +852,7 @@ pub fn has_openrouter_key() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     #[test]
     fn a_backend_id_two_entries_share_is_refused() {
@@ -1057,6 +1112,170 @@ mod tests {
         for base in ["https://api.example.com", "http://127.0.0.1:1234"] {
             assert!(configured_backend(backend(base), key()).is_ok());
         }
+    }
+
+    #[test]
+    fn the_ports_saved_backends_name_on_this_mac_are_the_ones_registered() {
+        let ports = loopback_ports(&[
+            backend("http://127.0.0.1:1234"),
+            backend("http://localhost:8080/"),
+            backend("http://[::1]:1337"),
+            backend("http://127.0.0.2:1234"),
+            backend("http://localhost"),
+            backend("http://198.51.100.5:8000"),
+            backend("https://api.example.com"),
+            backend("not a url"),
+        ]);
+        assert_eq!(ports, vec![1234, 8080, 1337, 80]);
+        // An address of one of this Mac's network interfaces is this Mac too.
+        if let Some(lan) = this_macs_network_address() {
+            let ports = loopback_ports(&[backend(&format!("http://{lan}:4321"))]);
+            assert_eq!(ports, vec![4321]);
+        }
+    }
+
+    /// An IPv4 address of this Mac's network interfaces, if it has one.
+    fn this_macs_network_address() -> Option<IpAddr> {
+        std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| {
+                s.connect("192.0.2.1:9")?;
+                s.local_addr()
+            })
+            .ok()
+            .map(|a| a.ip())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+    }
+
+    /// The route a request to `base` takes when its name leads to `addrs`.
+    async fn route_via(base: &str, addrs: &[&str]) -> net::Route {
+        let url = url::Url::parse(base).unwrap();
+        let port = url.port_or_known_default().unwrap();
+        let addrs = addrs
+            .iter()
+            .map(|a| std::net::SocketAddr::new(a.parse().unwrap(), port))
+            .collect();
+        net::route_over(url.host_str().unwrap(), port, Reach::Lan, addrs)
+            .await
+            .unwrap()
+    }
+
+    /// [`check_local_listeners`] for `base` reached at `addrs`.
+    async fn check_via(base: &str, addrs: &[&str], with_key: bool) -> Result<()> {
+        check_local_listeners(base, &route_via(base, addrs).await, with_key).await
+    }
+
+    #[test]
+    fn every_send_checks_the_listener_unless_the_launch_secret_does() {
+        let src = include_str!("custom_backend.rs");
+        let f = &src[src.find("async fn chat_stream_inner(").unwrap()..];
+        let check = f
+            .find("check_local_listeners(&base, &route, with_key).await?")
+            .unwrap();
+        let route = f
+            .find("let route = route_for(&base, reach).await?;")
+            .unwrap();
+        let client = f.find("let client = client_on(&base, &route)?;").unwrap();
+        assert!(route < check && check < client);
+        assert!(check < f.find(".bearer_auth(").unwrap());
+        assert!(check < f.find("client.post(").unwrap());
+        let settings = include_str!("settings.rs");
+        assert!(settings.contains("crate::custom_backend::register_loopback_ports("));
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("custom_backend::register_loopback_ports("));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_key_goes_only_to_a_listener_the_sandbox_cannot_have_changed() {
+        use crate::listener::test_support::{free_port, listener};
+        net::set_proxy(None);
+        // A system program: anything may go to it.
+        let port = free_port();
+        let _system = listener(port, Some("127.0.0.1"), None);
+        check_via(&format!("http://127.0.0.1:{port}"), &[], true)
+            .await
+            .unwrap();
+        check_via(
+            &format!("http://localhost:{port}"),
+            &["::1", "127.0.0.1"],
+            true,
+        )
+        .await
+        .unwrap();
+        // This test binary is built where the sandbox can write.
+        let here = crate::listener::test_support::listening_here();
+        let base = format!("http://127.0.0.1:{}", here.port);
+        let err = check_via(&base, &[], true).await.unwrap_err().to_string();
+        assert!(
+            err.contains("API key") && err.contains("can change"),
+            "{err}"
+        );
+        check_via(&base, &[], false).await.unwrap();
+        // Nothing listening: the connection fails on its own.
+        let free = format!("http://127.0.0.1:{}", free_port());
+        check_via(&free, &[], true).await.unwrap();
+        // Not on this Mac: not checked here.
+        check_via("https://api.example.com", &["203.0.113.5"], true)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nothing_goes_to_a_listener_started_inside_the_sandbox() {
+        use crate::listener::test_support::{free_port, listener};
+        net::set_proxy(None);
+        let port = free_port();
+        let _caged = listener(
+            port,
+            Some("127.0.0.1"),
+            Some("(version 1)\n(allow default)\n"),
+        );
+        // By a loopback address, or by any name that leads there.
+        for base in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://box.example:{port}"),
+        ] {
+            for with_key in [false, true] {
+                let err = check_via(&base, &["127.0.0.1"], with_key)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("inside a macOS sandbox"), "{err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_address_of_this_mac_is_checked_like_loopback() {
+        use crate::listener::test_support::{free_port, listener};
+        net::set_proxy(None);
+        let Some(lan) = this_macs_network_address() else {
+            return; // no network address on this Mac
+        };
+        let caged = "(version 1)\n(allow default)\n";
+        let lan_s = lan.to_string();
+        // Bound to every address, or to that one only.
+        for bound in [None, Some(lan_s.as_str())] {
+            let port = free_port();
+            let _l = listener(port, bound, Some(caged));
+            let base = format!("http://{lan}:{port}");
+            let err = check_via(&base, &[], false).await.unwrap_err().to_string();
+            assert!(
+                err.contains("inside a macOS sandbox") && err.contains(&base[7..]),
+                "{err}"
+            );
+            // A name that leads there.
+            let named = format!("http://mac.example:{port}");
+            assert!(check_via(&named, &[&lan_s], true).await.is_err());
+        }
+        // A system program there is fine.
+        let port = free_port();
+        let _system = listener(port, None, None);
+        check_via(&format!("http://{lan}:{port}"), &[], true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

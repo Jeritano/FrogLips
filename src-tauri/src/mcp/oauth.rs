@@ -477,14 +477,15 @@ pub async fn connect(app: &tauri::AppHandle, server_url: &str) -> Result<OauthCr
     if let Some(secret) = &client_secret {
         params.push(("client_secret", secret));
     }
-    let r = super::build_client_pinned(&d.meta.token_endpoint, d.addr_scope, d.pin.as_ref())
-        .await?
-        .post(&d.meta.token_endpoint)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("token exchange request")?;
+    let r =
+        super::build_client_pinned_for_secret(&d.meta.token_endpoint, d.addr_scope, d.pin.as_ref())
+            .await?
+            .post(&d.meta.token_endpoint)
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("token exchange request")?;
     if !r.status().is_success() {
         let status = r.status();
         bail!(
@@ -526,14 +527,18 @@ pub async fn refresh(creds: &OauthCreds) -> Result<OauthCreds> {
     secure_endpoint(&creds.token_endpoint)?;
     let reach = super::server_reach(&creds.resource).await;
     let addr_scope = refresh_scope(creds.local_network, reach.scope);
-    let r = super::build_client_pinned(&creds.token_endpoint, addr_scope, reach.pin.as_ref())
-        .await?
-        .post(&creds.token_endpoint)
-        .form(&params)
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("token refresh request")?;
+    let r = super::build_client_pinned_for_secret(
+        &creds.token_endpoint,
+        addr_scope,
+        reach.pin.as_ref(),
+    )
+    .await?
+    .post(&creds.token_endpoint)
+    .form(&params)
+    .send()
+    .await
+    .map_err(|e| e.without_url())
+    .context("token refresh request")?;
     if !r.status().is_success() {
         bail!("token refresh failed: {}", r.status());
     }

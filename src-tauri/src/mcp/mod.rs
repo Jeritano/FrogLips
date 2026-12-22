@@ -156,6 +156,9 @@ struct StdioTransport {
 struct RemoteTransport {
     /// Client built for the proxy setting in `client_proxy`; see [`RemoteTransport::http`].
     client: RwLock<reqwest::Client>,
+    /// The addresses `client` connects to (empty when the proxy resolves
+    /// the name).
+    addrs: RwLock<Vec<std::net::SocketAddr>>,
     client_proxy: RwLock<Option<String>>,
     url: String,
     /// Session id handed back by the server on `initialize`, echoed on every
@@ -171,15 +174,20 @@ struct RemoteTransport {
 impl RemoteTransport {
     /// HTTP client for this server. Rebuilt when the proxy setting changed
     /// since it was built, so a running server follows the current proxy.
+    /// Before every request, whatever takes it on this Mac is checked
+    /// ([`check_on_this_mac`]).
     async fn http(&self) -> Result<reqwest::Client> {
         let now = proxy_now();
-        if *self.client_proxy.read() == now {
-            return Ok(self.client.read().clone());
+        if *self.client_proxy.read() != now {
+            let (fresh, addrs) = build_client_route(&self.url, AddrScope::AllowLocal, None).await?;
+            *self.client.write() = fresh;
+            *self.addrs.write() = addrs;
+            *self.client_proxy.write() = now;
         }
-        let fresh = build_pinned_client(&self.url).await?;
-        *self.client.write() = fresh.clone();
-        *self.client_proxy.write() = now;
-        Ok(fresh)
+        let addrs = self.addrs.read().clone();
+        let with_secret = self.auth.read().as_deref().is_some_and(|t| !t.is_empty());
+        check_on_this_mac(&self.url, &addrs, with_secret).await?;
+        Ok(self.client.read().clone())
     }
 }
 
@@ -1899,13 +1907,10 @@ fn bare_host(url: &reqwest::Url) -> Result<String> {
         .to_string())
 }
 
-/// Loopback destinations bypass the proxy (see `net::client_builder`).
+/// Loopback destinations bypass the proxy: the one rule the shared client
+/// applies ([`crate::net::is_loopback_host`]).
 fn is_loopback_host(bare: &str) -> bool {
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+    crate::net::is_loopback_host(bare)
 }
 
 /// Refuse a URL whose host is outside `scope`, without any network access.
@@ -2032,10 +2037,11 @@ fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<bool> {
     Ok(proxied)
 }
 
-/// Build an SSRF-hardened HTTP client for a URL the user typed (loopback and
-/// LAN allowed). See [`build_client`].
+/// [`build_client_pinned`] for a URL the user typed (loopback and LAN
+/// allowed).
+#[cfg(test)]
 pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
-    build_client(url, AddrScope::AllowLocal).await
+    build_client_pinned(url, AddrScope::AllowLocal, None).await
 }
 
 /// Build an SSRF-hardened HTTP client for ONE url on the shared route
@@ -2043,18 +2049,72 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
 /// `socks5://` proxy) has every address checked and the client pinned to
 /// them; a proxy that resolves names gets the name and nothing is looked up
 /// here. Local-network targets the proxy cannot reach are refused, so traffic
-/// never silently goes direct. Redirects are never followed.
-pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest::Client> {
-    build_client_pinned(url, scope, None).await
-}
-
-/// [`build_client`], but a request to `pin`'s host connects only to the
-/// addresses already resolved for it (each still checked against `scope`).
+/// never silently goes direct. Redirects are never followed. A request to
+/// `pin`'s host connects only to the addresses already resolved for it (each
+/// still checked against `scope`). On this Mac, whatever takes the request is
+/// checked first (no credential).
 pub(crate) async fn build_client_pinned(
     url: &str,
     scope: AddrScope,
     pin: Option<&HostPin>,
 ) -> Result<reqwest::Client> {
+    let (client, addrs) = build_client_route(url, scope, pin).await?;
+    check_on_this_mac(url, &addrs, false).await?;
+    Ok(client)
+}
+
+/// [`build_client_pinned`] for a request that carries a secret (a code
+/// verifier, refresh token or client secret).
+pub(crate) async fn build_client_pinned_for_secret(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<reqwest::Client> {
+    let (client, addrs) = build_client_route(url, scope, pin).await?;
+    check_on_this_mac(url, &addrs, true).await?;
+    Ok(client)
+}
+
+/// Keep shell, code and AppleScript children away from the remote MCP
+/// servers `servers` name on this Mac, as from the app's model servers.
+pub fn register_loopback_ports(servers: &[crate::settings::McpServerConfig]) {
+    let ports =
+        crate::listener::ports_named_on_this_mac(servers.iter().filter_map(|s| s.url.as_deref()));
+    crate::agent::shell::set_model_server_ports("mcp-servers", &ports);
+}
+
+/// Err unless a request to `url`, connecting to `addrs`, may go to whatever
+/// takes it on this Mac ([`crate::listener::check_landing`]): never to a
+/// program running under a sandbox or one no process can be named for, and
+/// with a secret only to a program the agent sandbox cannot change.
+async fn check_on_this_mac(
+    url: &str,
+    addrs: &[std::net::SocketAddr],
+    with_secret: bool,
+) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
+    let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) else {
+        return Ok(());
+    };
+    crate::listener::check_landing(host, port, addrs, with_secret)
+        .await
+        .map_err(|(shown, r)| {
+            let what = if with_secret {
+                "Not sent to the MCP server (with its sign-in)"
+            } else {
+                "Not sent to the MCP server"
+            };
+            anyhow!("{what}: {}", r.message("the MCP server", &shown))
+        })
+}
+
+/// [`build_client_pinned`] without the check on this Mac, with the addresses
+/// the client connects to.
+async fn build_client_route(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<(reqwest::Client, Vec<std::net::SocketAddr>)> {
     validate_remote_url(url)?;
     check_url_scope(url, scope)?;
     let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
@@ -2082,11 +2142,12 @@ pub(crate) async fn build_client_pinned(
         None => crate::net::route_to(&host, port, reach).await,
     }
     .map_err(|e| anyhow!("{e}"))?;
-    crate::net::pinned_client_builder(&host, &route)
+    let client = crate::net::pinned_client_builder(&host, &route)
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
         .build()
-        .map_err(|e| anyhow!("build http client: {e}"))
+        .map_err(|e| anyhow!("build http client: {e}"))?;
+    Ok((client, route.addrs().to_vec()))
 }
 
 /// Cheap, network-free pre-validation of a remote MCP URL: scheme + literal-IP
@@ -2172,9 +2233,10 @@ pub async fn start_remote_server(
     }
 
     // SSRF / DNS-rebinding-hardened client (validate + pin + no redirects),
-    // built for the proxy setting read just before it.
+    // built for the proxy setting read just before it. Each request checks
+    // who takes it on this Mac (see `RemoteTransport::http`).
     let client_proxy = proxy_now();
-    let client = build_pinned_client(&url).await?;
+    let (client, addrs) = build_client_route(&url, AddrScope::AllowLocal, None).await?;
 
     if let Some(existing) = REGISTRY.write().remove(&name) {
         let h = existing.clone();
@@ -2196,6 +2258,7 @@ pub async fn start_remote_server(
         next_id: Mutex::new(1),
         transport: Transport::Remote(RemoteTransport {
             client: RwLock::new(client),
+            addrs: RwLock::new(addrs),
             client_proxy: RwLock::new(client_proxy),
             url,
             session: RwLock::new(None),
@@ -2895,9 +2958,20 @@ mod tests {
         ] {
             assert!(connect_plan("mcp.example.com", Some(p)).unwrap(), "{p}");
         }
-        // Loopback stays direct under a proxy.
-        assert!(!connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050")).unwrap());
-        assert!(!connect_plan("localhost", Some("socks5h://127.0.0.1:9050")).unwrap());
+        // Loopback stays direct under a proxy, by the rule the client uses.
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "LOCALHOST.",
+            "app.localhost",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !connect_plan(host, Some("socks5h://127.0.0.1:9050")).unwrap(),
+                "{host}"
+            );
+        }
         // A LAN server under the proxy is refused with a clear message.
         let err = connect_plan("192.168.1.20", Some("socks5h://127.0.0.1:9050"))
             .unwrap_err()
@@ -4157,5 +4231,109 @@ done
         // plaintext http to a non-loopback host with a token is rejected.
         assert!(require_secure_for_token("http://host.example/mcp").is_err());
         assert!(require_secure_for_token("http://8.8.8.8/mcp").is_err());
+    }
+
+    /// A remote server on this Mac: every request first has whatever takes
+    /// it checked, and a sign-in goes only to a program the sandbox cannot
+    /// have changed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_server_on_this_mac_gets_nothing_from_a_program_the_sandbox_started() {
+        use crate::listener::test_support::{free_port, listener, listening_here};
+        crate::net::set_proxy(None);
+        let port = free_port();
+        let _caged = listener(
+            port,
+            Some("127.0.0.1"),
+            Some("(version 1)\n(allow default)\n"),
+        );
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let remote = |auth: Option<&str>| RemoteTransport {
+            client: RwLock::new(crate::net::client_builder().build().unwrap()),
+            addrs: RwLock::new(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]),
+            client_proxy: RwLock::new(proxy_now()),
+            url: url.clone(),
+            session: RwLock::new(None),
+            auth: RwLock::new(auth.map(str::to_string)),
+        };
+        for auth in [None, Some("t")] {
+            let err = remote(auth).http().await.unwrap_err().to_string();
+            assert!(
+                err.starts_with("Not sent to the MCP server")
+                    && err.contains("inside a macOS sandbox"),
+                "{err}"
+            );
+        }
+        assert!(build_client_pinned(&url, AddrScope::AllowLocal, None)
+            .await
+            .is_err());
+        // This test binary is built where the sandbox can write: fine without
+        // a sign-in, refused with one.
+        let here = listening_here();
+        let at = vec![std::net::SocketAddr::from(([127, 0, 0, 1], here.port))];
+        let mine = format!("http://127.0.0.1:{}/mcp", here.port);
+        check_on_this_mac(&mine, &at, false).await.unwrap();
+        let err = check_on_this_mac(&mine, &at, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("with its sign-in") && err.contains("can change"),
+            "{err}"
+        );
+        assert!(build_client_pinned(&mine, AddrScope::AllowLocal, None)
+            .await
+            .is_ok());
+        assert!(
+            build_client_pinned_for_secret(&mine, AddrScope::AllowLocal, None)
+                .await
+                .is_err()
+        );
+        // Another machine is not checked here.
+        check_on_this_mac("https://mcp.example.com/mcp", &[], true)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn every_request_with_a_secret_checks_who_takes_it() {
+        let oauth = include_str!("oauth.rs");
+        assert_eq!(oauth.matches("build_client_pinned_for_secret(").count(), 2);
+        let me = include_str!("mod.rs");
+        let me = &me[..me.find("#[cfg(test)]\nmod tests").unwrap()];
+        let http = &me[me.find("    async fn http(&self)").unwrap()..];
+        let http = &http[..http.find("\n    }\n").unwrap()];
+        assert!(http.contains("check_on_this_mac(&self.url, &addrs, with_secret).await?"));
+        // Every remote request takes its client from there.
+        assert_eq!(
+            me.matches(".http()").count(),
+            3,
+            "a request bypasses the check"
+        );
+    }
+
+    #[test]
+    fn the_ports_of_remote_servers_on_this_mac_are_held_back_from_the_sandbox() {
+        let server = |url: Option<&str>| crate::settings::McpServerConfig {
+            name: "s".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Default::default(),
+            enabled: true,
+            url: url.map(str::to_string),
+        };
+        let urls = [
+            server(Some("http://127.0.0.1:9123/mcp")),
+            server(Some("http://localhost:9124/mcp")),
+            server(Some("https://mcp.example.com/mcp")),
+            server(None),
+        ];
+        let ports =
+            crate::listener::ports_named_on_this_mac(urls.iter().filter_map(|s| s.url.as_deref()));
+        assert_eq!(ports, vec![9123, 9124]);
+        assert!(include_str!("../settings.rs")
+            .contains("crate::mcp::register_loopback_ports(s.mcp_servers"));
+        assert!(include_str!("../lib.rs")
+            .contains("mcp::register_loopback_ports(persisted.mcp_servers"));
     }
 }

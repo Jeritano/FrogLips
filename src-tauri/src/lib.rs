@@ -16,6 +16,7 @@ mod embedder;
 mod gguf;
 mod health;
 mod history;
+mod listener;
 mod logging;
 mod maintenance;
 mod mcp;
@@ -156,6 +157,13 @@ pub fn run() {
         .filter(|p| p.exists())
         .map(std::fs::read_to_string);
     let persisted = settings::load();
+    // The sandbox keeps away from the model servers saved backends name here.
+    custom_backend::register_loopback_ports(
+        persisted.custom_backends.as_deref().unwrap_or_default(),
+    );
+    mcp::register_loopback_ports(persisted.mcp_servers.as_deref().unwrap_or_default());
+    #[cfg(feature = "browser-automation")]
+    agent::browser::reserve_devtools_port();
     // Apply the outbound proxy (if configured) before any HTTP client is built,
     // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());
@@ -849,6 +857,7 @@ pub fn run() {
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,
+            commands::server::ollama_listener_check,
             commands::server::ollama_probe,
             commands::server::ollama_status,
             commands::server::ollama_service_status,

@@ -10,6 +10,8 @@ const m = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     // The daemon reports the test model as running on this Mac.
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentClassifyShell: vi.fn(async () => "normal"),
@@ -31,6 +33,7 @@ import { executeTool } from "../dispatch";
 import { resolvePermissions } from "../permissions";
 import { buildSystemPrompt } from "../system-prompt";
 import { __resetSubagentRegistryForTests } from "../subagent";
+import { inferenceGate } from "../../inference-gate";
 import {
   __resetForTests as resetPad,
   beginRun,
@@ -166,10 +169,15 @@ describe("workflow-only tools", () => {
 describe("helpers a run starts", () => {
   it("an async subagent stops when the run that started it returns", async () => {
     let childSignal: AbortSignal | null = null;
+    let childAsked = () => {};
+    const childAsking = new Promise<void>((r) => (childAsked = r));
     let parentCalls = 0;
+    // Two slots, so the run's last turn can wait until its helper is
+    // waiting on its model.
+    inferenceGate.setPermits(2);
     vi.stubGlobal(
       "fetch",
-      vi.fn((_u: string, init?: { body?: string; signal?: AbortSignal }) => {
+      vi.fn(async (_u: string, init?: { body?: string; signal?: AbortSignal }) => {
         const body = JSON.parse(init?.body ?? "{}") as {
           messages?: { role: string; content: string }[];
         };
@@ -179,30 +187,34 @@ describe("helpers a run starts", () => {
         if (isChild) {
           // The helper waits on its model until it is stopped.
           childSignal = init?.signal ?? null;
+          childAsked();
           return new Promise<Response>((_res, rej) => {
-            init?.signal?.addEventListener("abort", () =>
-              rej(new DOMException("aborted", "AbortError")),
-            );
+            const stop = () => rej(new DOMException("aborted", "AbortError"));
+            if (init?.signal?.aborted) stop();
+            init?.signal?.addEventListener("abort", stop);
           });
         }
         parentCalls += 1;
-        return Promise.resolve(
-          reply(
-            parentCalls === 1
-              ? toolCall("t1", "spawn_subagent", {
-                  prompt: "long helper task",
-                  mode: "async",
-                })
-              : final("card finished"),
-          ),
+        if (parentCalls > 1) await childAsking;
+        return reply(
+          parentCalls === 1
+            ? toolCall("t1", "spawn_subagent", {
+                prompt: "long helper task",
+                mode: "async",
+              })
+            : final("card finished"),
         );
       }),
     );
 
-    const out = await runAgentLoop(opts("do the card"));
-    expect(out).toBe("card finished");
-    await vi.waitFor(() => expect(childSignal).not.toBeNull());
-    expect(childSignal!.aborted).toBe(true);
+    try {
+      const out = await runAgentLoop(opts("do the card"));
+      expect(out).toBe("card finished");
+      expect(childSignal).not.toBeNull();
+      await vi.waitFor(() => expect(childSignal!.aborted).toBe(true));
+    } finally {
+      inferenceGate.setPermits(1);
+    }
   });
 
   it("a run cannot list or join helpers another run started", async () => {

@@ -1752,6 +1752,10 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
     }
     let text = serde_json::to_string_pretty(&on_disk).unwrap_or_else(|_| "{}".to_string());
     atomic_write(&p, text.as_bytes())?;
+    crate::custom_backend::register_loopback_ports(
+        s.custom_backends.as_deref().unwrap_or_default(),
+    );
+    crate::mcp::register_loopback_ports(s.mcp_servers.as_deref().unwrap_or_default());
     Ok(SaveOutcome { dropped, mcp_env })
 }
 

@@ -1401,6 +1401,9 @@ export const api = {
   ollamaStatus: () => invoke<"running" | "stopped" | "absent">("ollama_status"),
   ollamaServiceStatus: () =>
     invoke<OllamaServiceStatus>("ollama_service_status"),
+  /** Rejects with the reason when the program on Ollama's port is not the
+   *  Ollama Froglips trusts; resolves when it is or when nothing listens. */
+  ollamaListenerCheck: () => invoke<void>("ollama_listener_check"),
 
   // MCP (Model Context Protocol)
   mcpStartServer: async (
