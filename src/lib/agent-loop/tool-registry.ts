@@ -1858,7 +1858,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space.",
+        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space. A drag whose path crosses a Froglips window is refused.",
       parameters: {
         type: "object",
         properties: {

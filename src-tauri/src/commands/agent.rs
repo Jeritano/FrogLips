@@ -949,20 +949,26 @@ pub async fn agent_cu_input_target() -> Result<serde_json::Value, String> {
     }
 }
 
-/// Read-only: which app is in front at each screenshot point, for the approval
-/// to name; refused like the action when a point is on a Froglips window.
+/// Read-only: which app a click at each screenshot point reaches, for the
+/// approval to name; refused like the action when input may not be posted or
+/// a point is on a Froglips window. With `drag`, the two points are a drag's
+/// ends and its whole path is checked.
 #[tauri::command]
-pub async fn agent_cu_point_owners(points: Vec<(i64, i64)>) -> Result<Vec<String>, String> {
+pub async fn agent_cu_point_owners(
+    points: Vec<(i64, i64)>,
+    drag: Option<bool>,
+) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     {
         let pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
-        tokio::task::spawn_blocking(move || agent::computer::point_owners(&pts))
+        let drag = drag == Some(true);
+        tokio::task::spawn_blocking(move || agent::computer::point_owners(&pts, drag))
             .await
             .map_err(|e| format!("point lookup task failed: {e}"))?
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = points;
+        let _ = (points, drag);
         Err("computer use is macOS-only".into())
     }
 }

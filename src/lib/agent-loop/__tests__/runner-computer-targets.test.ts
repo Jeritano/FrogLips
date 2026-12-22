@@ -10,10 +10,13 @@ const m = vi.hoisted(() => ({
     name: "TextEdit",
     bundle_id: "com.apple.TextEdit",
   })),
-  pointOwners: vi.fn(async (_p: [number, number][]): Promise<string[]> => ["Finder"]),
+  pointOwners: vi.fn(
+    async (_p: [number, number][], _drag?: boolean): Promise<string[]> => ["Finder"],
+  ),
   type: vi.fn(async (_t: string, _pid: number) => ({ ok: true })),
   key: vi.fn(async (_k: string, _pid: number) => ({ ok: true })),
   click: vi.fn(async () => ({ ok: true })),
+  drag: vi.fn(async () => ({ ok: true })),
 }));
 
 vi.mock("../../tauri-api", () => ({
@@ -24,6 +27,7 @@ vi.mock("../../tauri-api", () => ({
     agentCuType: m.type,
     agentCuKey: m.key,
     agentCuClick: m.click,
+    agentCuDrag: m.drag,
     agentClassifyShell: vi.fn(async () => "normal"),
     agentClassifyApplescript: vi.fn(async () => "normal"),
     agentClassifyHttp: vi.fn(async () => "normal"),
@@ -130,9 +134,44 @@ describe("computer use targets", () => {
     backend([toolCall("t1", "cu_click", { x: 10, y: 20 }), final("ok")]);
     const confirm = answer({ approve: true, reason: "user_allow" });
     await runAgentLoop(opts(confirm));
-    expect(m.pointOwners).toHaveBeenCalledWith([[10, 20]]);
+    expect(m.pointOwners).toHaveBeenCalledWith([[10, 20]], false);
     expect(confirm).not.toHaveBeenCalled();
     expect(m.click).not.toHaveBeenCalled();
+    expect(lastRow().error_kind).toBe("computer_use");
+  });
+
+  it("checks a drag's whole path before asking, and names its two ends", async () => {
+    m.pointOwners.mockResolvedValueOnce(["Finder", "Notes"]);
+    backend([toolCall("t1", "cu_drag", { x1: 1, y1: 2, x2: 300, y2: 400 }), final("ok")]);
+    const confirm = answer({ approve: true, reason: "user_allow" });
+    await runAgentLoop(opts(confirm));
+    expect(m.pointOwners).toHaveBeenCalledWith(
+      [
+        [1, 2],
+        [300, 400],
+      ],
+      true,
+    );
+    expect(confirm).toHaveBeenCalledWith(
+      "cu_drag",
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        computerUse: {
+          points: [
+            { x: 1, y: 2, owner: "Finder" },
+            { x: 300, y: 400, owner: "Notes" },
+          ],
+        },
+      }),
+    );
+
+    // A path that crosses a Froglips window is refused before anyone is asked.
+    m.pointOwners.mockRejectedValueOnce(new Error("That point is on a Froglips window"));
+    backend([toolCall("t2", "cu_drag", { x1: 1, y1: 2, x2: 300, y2: 400 }), final("ok")]);
+    const second = answer({ approve: true, reason: "user_allow" });
+    await runAgentLoop(opts(second));
+    expect(second).not.toHaveBeenCalled();
     expect(lastRow().error_kind).toBe("computer_use");
   });
 

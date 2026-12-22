@@ -18,7 +18,8 @@
 //! Input never reaches Froglips itself: a pointer action whose point lies on
 //! any Froglips window is refused, keyboard input is posted only to the app
 //! the approval names (brought to the front first), and nothing is posted
-//! while a native Froglips question is waiting for its answer.
+//! while a native Froglips question is waiting for its answer or a macOS
+//! permission, password or security prompt is on screen.
 //!
 //! Coordinate model: the model works in the PIXEL space of the last
 //! `cu_screenshot` (what it actually sees). `cu_screenshot` records that
@@ -42,7 +43,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect};
 use core_graphics::window::{
-    copy_window_info, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer,
+    copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowOwnerName,
     kCGWindowOwnerPID,
 };
@@ -52,11 +53,23 @@ use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
+/// An accessibility element (`AXUIElementRef`), a CoreFoundation object.
+type AxElement = *const c_void;
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef)
         -> bool;
+    fn AXUIElementCreateSystemWide() -> AxElement;
+    fn AXUIElementSetMessagingTimeout(element: AxElement, seconds: f32) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        application: AxElement,
+        x: f32,
+        y: f32,
+        element: *mut AxElement,
+    ) -> i32;
+    fn AXUIElementGetPid(element: AxElement, pid: *mut i32) -> i32;
 }
 
 /// Mapping captured by the most recent `cu_screenshot`, used to translate the
@@ -93,6 +106,9 @@ const OWN_TARGET_MSG: &str =
     "Refused: Computer Use never types or presses keys in Froglips itself.";
 const NO_INPUT_APP_MSG: &str = "Refused: no other app has a window on screen to type into. \
      Open the app, click into its field (cu_click), then try again.";
+const DRAG_POINTS_MSG: &str = "Refused: a drag needs exactly its start and end points.";
+const CONSENT_TARGET_MSG: &str = "Refused: Computer Use never types or presses keys in a \
+     macOS permission, password or security prompt. Ask the person to answer it themselves.";
 /// How long an app named for typing may take to come to the front.
 const FRONT_WAIT: Duration = Duration::from_millis(1500);
 
@@ -252,6 +268,8 @@ struct ScreenWindow {
     pid: i32,
     layer: i64,
     bounds: CGRect,
+    /// Opacity, 0.0 (fully transparent) to 1.0.
+    alpha: f64,
     owner: String,
 }
 
@@ -262,6 +280,11 @@ impl ScreenWindow {
             && p.x < b.origin.x + b.size.width
             && p.y >= b.origin.y
             && p.y < b.origin.y + b.size.height
+    }
+
+    /// Drawn and larger than a single point.
+    fn visible(&self) -> bool {
+        self.alpha > 0.0 && self.bounds.size.width > 1.0 && self.bounds.size.height > 1.0
     }
 }
 
@@ -277,11 +300,12 @@ fn screen_windows() -> Option<Vec<ScreenWindow>> {
         kCGNullWindowID,
     )?;
     // SAFETY: documented CoreGraphics key constants, valid for the process.
-    let (k_pid, k_layer, k_bounds, k_owner) = unsafe {
+    let (k_pid, k_layer, k_bounds, k_alpha, k_owner) = unsafe {
         (
             kCGWindowOwnerPID,
             kCGWindowLayer,
             kCGWindowBounds,
+            kCGWindowAlpha,
             kCGWindowOwnerName,
         )
     };
@@ -303,6 +327,11 @@ fn screen_windows() -> Option<Vec<ScreenWindow>> {
             pid,
             layer: number(k_layer).unwrap_or(0),
             bounds,
+            // A window whose opacity is not listed counts as drawn.
+            alpha: value(k_alpha)
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+                .unwrap_or(1.0),
             owner: value(k_owner)
                 .and_then(|v| v.downcast::<CFString>())
                 .map(|s| s.to_string())
@@ -319,31 +348,151 @@ fn on_own_window(windows: &[ScreenWindow], own: i32, p: CGPoint) -> bool {
     windows.iter().any(|w| w.pid == own && w.contains(p))
 }
 
-/// The process whose normal window is in front of all others apart from
+/// The process whose drawn normal window is in front of all others apart from
 /// process `own`'s: where typing is meant to go once Froglips steps aside.
 fn input_window(windows: &[ScreenWindow], own: i32) -> Option<&ScreenWindow> {
-    windows.iter().find(|w| {
-        w.pid != own
-            && w.pid > 0
-            && w.layer == 0
-            && w.bounds.size.width > 1.0
-            && w.bounds.size.height > 1.0
-    })
+    windows
+        .iter()
+        .find(|w| w.pid != own && w.pid > 0 && w.layer == 0 && w.visible())
+}
+
+/// `kCGCursorWindowLevel`: the cursor and the display shield are drawn at or
+/// above it, over everything, and are not what a click is for.
+const CURSOR_LAYER: i64 = 2_147_483_630;
+
+/// The window a click at `p` reaches when accessibility cannot say: the front
+/// drawn window there, passing over transparent windows, the cursor and the
+/// display shield.
+fn front_window_at(windows: &[ScreenWindow], p: CGPoint) -> Option<&ScreenWindow> {
+    windows
+        .iter()
+        .find(|w| w.contains(p) && w.alpha > 0.0 && w.layer < CURSOR_LAYER)
+}
+
+/// macOS processes that ask the person to allow something or to give a
+/// password: privacy and automation prompts, keychain and administrator
+/// passwords, Touch ID, accessibility and location grants, opening downloaded
+/// apps, network sign-in. As (bundle id, process name).
+const CONSENT_AGENTS: &[(&str, &str)] = &[
+    ("com.apple.UserNotificationCenter", "UserNotificationCenter"),
+    (
+        "com.apple.tcc.AuthorizationPromptService",
+        "AuthorizationPromptService",
+    ),
+    ("com.apple.SecurityAgent", "SecurityAgent"),
+    ("com.apple.LocalAuthentication.UIAgent", "coreautha"),
+    (
+        "com.apple.accessibility.universalAccessAuthWarn",
+        "universalAccessAuthWarn",
+    ),
+    ("com.apple.coreservices.uiagent", "CoreServicesUIAgent"),
+    ("com.apple.CoreLocationAgent", "CoreLocationAgent"),
+    ("com.apple.NetAuthAgent", "NetAuthAgent"),
+];
+
+fn is_consent_agent(owner: &str, bundle: Option<&str>) -> bool {
+    CONSENT_AGENTS
+        .iter()
+        .any(|(id, name)| owner == *name || bundle == Some(*id))
+}
+
+/// The first drawn window of a macOS consent process, or None. `bundle_of`
+/// gives a process's bundle id.
+fn consent_window(
+    windows: &[ScreenWindow],
+    mut bundle_of: impl FnMut(i32) -> Option<String>,
+) -> Option<&ScreenWindow> {
+    windows
+        .iter()
+        .filter(|w| w.visible())
+        .find(|w| is_consent_agent(&w.owner, bundle_of(w.pid).as_deref()))
+}
+
+fn bundle_of(pid: i32) -> Option<String> {
+    running_app(pid).and_then(|(_, bundle)| bundle)
+}
+
+fn consent_msg(w: &ScreenWindow) -> String {
+    format!(
+        "Refused: a macOS permission, password or security prompt ({}) is on screen. \
+         Computer Use sends no input while one is showing. Ask the person to answer \
+         it themselves, then try again.",
+        w.owner
+    )
+}
+
+/// The windows on screen, or why no desktop input may be posted now whatever
+/// its target: a Froglips question or a macOS consent prompt is showing, or
+/// the window list cannot be read.
+fn input_windows() -> Result<Vec<ScreenWindow>, String> {
+    if crate::mcp::confirm::question_shown() {
+        return Err(QUESTION_MSG.into());
+    }
+    let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
+    if let Some(w) = consent_window(&windows, bundle_of) {
+        return Err(consent_msg(w));
+    }
+    Ok(windows)
 }
 
 /// Why pointer input at `points` may not be posted now, or None.
-fn pointer_refusal(points: &[CGPoint]) -> Option<&'static str> {
-    if crate::mcp::confirm::question_shown() {
-        return Some(QUESTION_MSG);
-    }
-    let Some(windows) = screen_windows() else {
-        return Some(NO_WINDOWS_MSG);
+fn pointer_refusal(points: &[CGPoint]) -> Option<String> {
+    let windows = match input_windows() {
+        Ok(w) => w,
+        Err(msg) => return Some(msg),
     };
     let own = own_pid();
     if points.iter().any(|p| on_own_window(&windows, own, *p)) {
-        return Some(ON_FROGLIPS_MSG);
+        return Some(ON_FROGLIPS_MSG.into());
     }
     None
+}
+
+/// The points a drag from `start` to `end` moves through after pressing at
+/// `start`, ending at `end`. A handful of steps, so apps that track drag
+/// velocity (selection, sliders) register a real drag, not a teleport.
+fn drag_path(start: CGPoint, end: CGPoint) -> Vec<CGPoint> {
+    const STEPS: i32 = 12;
+    (1..=STEPS)
+        .map(|s| {
+            let t = s as f64 / STEPS as f64;
+            CGPoint::new(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            )
+        })
+        .collect()
+}
+
+/// Every point a drag from `start` to `end` posts at: the press, then its path.
+fn drag_points(start: CGPoint, end: CGPoint) -> Vec<CGPoint> {
+    std::iter::once(start)
+        .chain(drag_path(start, end))
+        .collect()
+}
+
+/// The process macOS accessibility reports at global point `p` (the app whose
+/// element is under it), or None when it cannot say.
+fn hit_test_pid(p: CGPoint) -> Option<i32> {
+    // SAFETY: documented HIServices calls. The system-wide element and the
+    // element found are Create/Copy-rule CF objects released here once each.
+    unsafe {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(system, 0.5);
+        let mut found: AxElement = std::ptr::null();
+        let err = AXUIElementCopyElementAtPosition(system, p.x as f32, p.y as f32, &mut found);
+        core_foundation::base::CFRelease(system);
+        if err != 0 || found.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        let err = AXUIElementGetPid(found, &mut pid);
+        core_foundation::base::CFRelease(found);
+        (err == 0 && pid > 0).then_some(pid)
+    }
 }
 
 /// Name and bundle id of running app `pid`, or None once it has quit.
@@ -439,10 +588,7 @@ pub struct InputApp {
 /// The app whose window is in front of all others apart from Froglips'. Typing
 /// and keys go there, and only there.
 pub fn input_target() -> Result<InputApp, String> {
-    if crate::mcp::confirm::question_shown() {
-        return Err(QUESTION_MSG.into());
-    }
-    let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
+    let windows = input_windows()?;
     let w = input_window(&windows, own_pid()).ok_or(NO_INPUT_APP_MSG)?;
     let (name, bundle_id) = running_app(w.pid).ok_or(NO_INPUT_APP_MSG)?;
     Ok(InputApp {
@@ -456,40 +602,65 @@ pub fn input_target() -> Result<InputApp, String> {
     })
 }
 
-/// For each image-pixel point, the app whose window is in front there, or
-/// "the desktop". Refused like the action itself when a point lies on a
+/// For each image-pixel point, the app a click there reaches: the one macOS
+/// accessibility reports under it, else the app with the front drawn window
+/// there, else "the desktop". Refused like the action itself (for a drag,
+/// along its whole path) when input may not be posted or a point lies on a
 /// Froglips window.
-pub fn point_owners(points: &[(f64, f64)]) -> Result<Vec<String>, String> {
+pub fn point_owners(points: &[(f64, f64)], drag: bool) -> Result<Vec<String>, String> {
     let mapped: Option<Vec<CGPoint>> = points.iter().map(|&(x, y)| map_point(x, y)).collect();
     let mapped = mapped.ok_or(NO_SHOT_MSG)?;
-    if let Some(msg) = pointer_refusal(&mapped) {
-        return Err(msg.into());
+    let checked = match (drag, mapped.as_slice()) {
+        (false, _) => mapped.clone(),
+        (true, &[start, end]) => drag_points(start, end),
+        (true, _) => return Err(DRAG_POINTS_MSG.into()),
+    };
+    if let Some(msg) = pointer_refusal(&checked) {
+        return Err(msg);
     }
     let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
-    Ok(mapped
+    let own = own_pid();
+    mapped
         .iter()
-        .map(|p| match windows.iter().find(|w| w.contains(*p)) {
-            Some(w) => running_app(w.pid)
-                .map(|(name, _)| name)
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| w.owner.clone()),
-            None => "the desktop".to_string(),
+        .map(|&p| {
+            let pid = hit_test_pid(p).or_else(|| front_window_at(&windows, p).map(|w| w.pid));
+            match pid {
+                Some(pid) if pid == own => Err(ON_FROGLIPS_MSG.to_string()),
+                Some(pid) => Ok(app_name(pid, &windows)),
+                None => Ok("the desktop".to_string()),
+            }
         })
-        .collect())
+        .collect()
 }
 
-/// Make `pid` ready for keyboard input: not Froglips, still running, and the
-/// active app (`bring_front` asks for that on the main thread).
+/// What to call process `pid` in an approval.
+fn app_name(pid: i32, windows: &[ScreenWindow]) -> String {
+    running_app(pid)
+        .map(|(name, _)| name)
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| w.pid == pid && !w.owner.is_empty())
+                .map(|w| w.owner.clone())
+        })
+        .unwrap_or_else(|| format!("process {pid}"))
+}
+
+/// Make `pid` ready for keyboard input: not Froglips and not a macOS consent
+/// prompt, still running, and the active app (`bring_front` asks for that on
+/// the main thread), with no question or consent prompt showing.
 fn ready_for_keys(pid: i32, bring_front: impl FnOnce(i32)) -> Result<(), String> {
     if pid <= 0 || pid == own_pid() {
         return Err(OWN_TARGET_MSG.into());
     }
-    if crate::mcp::confirm::question_shown() {
-        return Err(QUESTION_MSG.into());
-    }
-    let Some((name, _)) = running_app(pid) else {
+    input_windows()?;
+    let Some((name, bundle)) = running_app(pid) else {
         return Err("Refused: the app named in the approval has quit. Nothing was sent.".into());
     };
+    if is_consent_agent(&name, bundle.as_deref()) {
+        return Err(CONSENT_TARGET_MSG.into());
+    }
     if frontmost_pid() == Some(pid) {
         return Ok(());
     }
@@ -497,7 +668,8 @@ fn ready_for_keys(pid: i32, bring_front: impl FnOnce(i32)) -> Result<(), String>
     let start = Instant::now();
     while start.elapsed() < FRONT_WAIT {
         if frontmost_pid() == Some(pid) {
-            return Ok(());
+            // A prompt may have come up while the app was coming forward.
+            return input_windows().map(|_| ());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -566,7 +738,7 @@ pub fn move_to(x: f64, y: f64) -> Value {
         return soft_fail("cu_move", NO_SHOT_MSG);
     };
     if let Some(msg) = pointer_refusal(&[pt]) {
-        return soft_fail("cu_move", msg);
+        return soft_fail("cu_move", &msg);
     }
     let Ok(src) = source() else {
         return soft_fail("cu_move", "failed to create event source");
@@ -588,7 +760,7 @@ pub fn click(x: f64, y: f64, button: &str, count: u32) -> Value {
         return soft_fail("cu_click", NO_SHOT_MSG);
     };
     if let Some(msg) = pointer_refusal(&[pt]) {
-        return soft_fail("cu_click", msg);
+        return soft_fail("cu_click", &msg);
     }
     let Ok(src) = source() else {
         return soft_fail("cu_click", "failed to create event source");
@@ -622,22 +794,8 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
     let (Some(start), Some(end)) = (map_point(x1, y1), map_point(x2, y2)) else {
         return soft_fail("cu_drag", NO_SHOT_MSG);
     };
-    // Interpolate a handful of intermediate dragged events so apps that track
-    // drag velocity (selection, sliders) register a real drag, not a teleport.
-    const STEPS: i32 = 12;
-    let path: Vec<CGPoint> = (1..=STEPS)
-        .map(|s| {
-            let t = s as f64 / STEPS as f64;
-            CGPoint::new(
-                start.x + (end.x - start.x) * t,
-                start.y + (end.y - start.y) * t,
-            )
-        })
-        .collect();
-    let mut checked = path.clone();
-    checked.push(start);
-    if let Some(msg) = pointer_refusal(&checked) {
-        return soft_fail("cu_drag", msg);
+    if let Some(msg) = pointer_refusal(&drag_points(start, end)) {
+        return soft_fail("cu_drag", &msg);
     }
     let Ok(src) = source() else {
         return soft_fail("cu_drag", "failed to create event source");
@@ -648,7 +806,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
         return soft_fail("cu_drag", "failed to create drag-down event");
     };
     down.post(CGEventTapLocation::HID);
-    for p in path {
+    for p in drag_path(start, end) {
         if let Ok(ev) = make(CGEventType::LeftMouseDragged, p) {
             ev.post(CGEventTapLocation::HID);
         }
@@ -673,7 +831,7 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
         return soft_fail("cu_scroll", NO_SHOT_MSG);
     };
     if let Some(msg) = pointer_refusal(&[pt]) {
-        return soft_fail("cu_scroll", msg);
+        return soft_fail("cu_scroll", &msg);
     }
     let Ok(src) = source() else {
         return soft_fail("cu_scroll", "failed to create event source");
@@ -943,8 +1101,109 @@ mod tests {
                 &CGPoint::new(x, y),
                 &core_graphics::geometry::CGSize::new(w, h),
             ),
+            alpha: 1.0,
             owner: format!("p{pid}"),
         }
+    }
+
+    fn named(owner: &str, mut w: ScreenWindow) -> ScreenWindow {
+        w.owner = owner.to_string();
+        w
+    }
+
+    fn clear(mut w: ScreenWindow) -> ScreenWindow {
+        w.alpha = 0.0;
+        w
+    }
+
+    #[test]
+    fn a_click_is_named_for_the_window_it_reaches_not_an_overlay() {
+        let p = CGPoint::new(400.0, 300.0);
+        let wins = [
+            win(1, 2_147_483_646, 0.0, 0.0, 1728.0, 1117.0), // display shield
+            win(2, 2_147_483_630, 390.0, 290.0, 32.0, 32.0), // cursor
+            clear(win(3, 2000, 0.0, 0.0, 1728.0, 1117.0)),   // transparent overlay
+            clear(win(4, 8, 398.0, 298.0, 4.0, 4.0)),        // transparent helper
+            win(5, 3, 900.0, 0.0, 200.0, 200.0),             // floating, elsewhere
+            win(6, 0, 100.0, 100.0, 800.0, 600.0),           // the app under it
+            win(7, 0, 0.0, 0.0, 1728.0, 1117.0),
+        ];
+        assert_eq!(front_window_at(&wins, p).map(|w| w.pid), Some(6));
+        // A drawn menu, panel, screen saver or lock screen in front takes it.
+        for layer in [101, 3, 1000, 2000] {
+            let front = [win(8, layer, 350.0, 250.0, 200.0, 300.0), wins[5].clone()];
+            assert_eq!(front_window_at(&front, p).map(|w| w.pid), Some(8));
+        }
+        // Nothing drawn there: the desktop.
+        assert!(front_window_at(&wins[..5], CGPoint::new(10.0, 1100.0)).is_none());
+    }
+
+    #[test]
+    fn a_drawn_macos_consent_prompt_is_found_by_bundle_or_process_name() {
+        let bundle = |pid: i32| match pid {
+            20 => Some("com.apple.SecurityAgent".to_string()),
+            21 => Some("com.apple.tcc.AuthorizationPromptService".to_string()),
+            _ => Some(format!("com.example.p{pid}")),
+        };
+        let apps = [
+            win(9, 0, 0.0, 0.0, 800.0, 600.0),
+            win(10, 25, 0.0, 0.0, 30.0, 22.0),
+        ];
+        assert!(consent_window(&apps, bundle).is_none());
+        for prompt in [
+            win(20, 1000, 700.0, 200.0, 260.0, 370.0),
+            win(21, 0, 600.0, 280.0, 420.0, 160.0),
+            named(
+                "UserNotificationCenter",
+                win(22, 8, 600.0, 280.0, 420.0, 160.0),
+            ),
+            named(
+                "universalAccessAuthWarn",
+                win(23, 0, 600.0, 280.0, 420.0, 160.0),
+            ),
+            named("coreautha", win(24, 0, 600.0, 280.0, 420.0, 160.0)),
+            named(
+                "CoreServicesUIAgent",
+                win(25, 3, 600.0, 280.0, 420.0, 160.0),
+            ),
+        ] {
+            let mut wins = apps.to_vec();
+            wins.insert(1, prompt.clone());
+            assert_eq!(
+                consent_window(&wins, bundle).map(|w| w.pid),
+                Some(prompt.pid),
+                "{}",
+                prompt.owner
+            );
+            assert!(consent_msg(&prompt).contains(&prompt.owner));
+        }
+        // A consent process's invisible helper window is not a prompt.
+        let idle = [
+            clear(named(
+                "UserNotificationCenter",
+                win(22, 8, 862.0, 353.0, 4.0, 4.0),
+            )),
+            named("SecurityAgent", win(20, 0, 0.0, 0.0, 1.0, 1.0)),
+            apps[0].clone(),
+        ];
+        assert!(consent_window(&idle, bundle).is_none());
+    }
+
+    #[test]
+    fn a_drag_is_checked_at_its_press_and_every_step_to_its_end() {
+        let start = CGPoint::new(0.0, 0.0);
+        let end = CGPoint::new(120.0, 240.0);
+        let pts = drag_points(start, end);
+        assert_eq!(pts.len(), 13);
+        assert_eq!((pts[0].x, pts[0].y), (0.0, 0.0));
+        assert_eq!((pts[12].x, pts[12].y), (120.0, 240.0));
+        let xy = |v: &[CGPoint]| v.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        assert_eq!(xy(&pts[1..]), xy(&drag_path(start, end)));
+        // A window between the two ends lies on the checked path.
+        let own = 7;
+        let wins = [win(own, 0, 55.0, 115.0, 10.0, 10.0)];
+        assert!(!on_own_window(&wins, own, start) && !on_own_window(&wins, own, end));
+        assert!(pts.iter().any(|p| on_own_window(&wins, own, *p)));
     }
 
     #[test]
@@ -973,6 +1232,7 @@ mod tests {
             win(3, 25, 0.0, 0.0, 1440.0, 24.0), // menu bar item
             win(own, 0, 0.0, 0.0, 800.0, 600.0),
             win(5, 0, 0.0, 0.0, 1.0, 1.0), // invisible helper window
+            clear(win(6, 0, 0.0, 0.0, 1440.0, 900.0)), // transparent overlay
             win(9, 0, 200.0, 200.0, 600.0, 400.0),
             win(11, 0, 0.0, 0.0, 900.0, 700.0),
         ];

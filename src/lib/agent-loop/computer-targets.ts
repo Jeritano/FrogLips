@@ -7,7 +7,8 @@ import type { ComputerUseTarget } from "./types";
 /** Tools whose input is keyboard input; it goes to one named app only. */
 const KEY_TOOLS: ReadonlySet<string> = new Set(["cu_type", "cu_key"]);
 
-/** The screenshot points a pointer action acts at, or null for other tools. */
+/** The screenshot points a pointer action acts at (a drag's two ends), or
+ *  null for other tools. */
 function pointsOf(
   fnName: string,
   args: Record<string, unknown>,
@@ -38,8 +39,9 @@ export type ComputerUseLookup =
 
 /**
  * For typing and keys, the app they would go to; for a pointer action, the
- * app in front at each point. Refused (with the reason) when there is no app
- * to type into, or a point is on a Froglips window. Other tools need nothing.
+ * app a click at each point reaches. Refused (with the reason) when there is
+ * no app to type into, input may not be sent now, or a point (for a drag, any
+ * point on its path) is on a Froglips window. Other tools need nothing.
  */
 export async function lookUpComputerUseTarget(
   fnName: string,
@@ -55,7 +57,8 @@ export async function lookUpComputerUseTarget(
   const points = pointsOf(fnName, args);
   if (!points) return { ok: true };
   try {
-    const owners = await api.agentCuPointOwners(points);
+    // A drag is checked along the whole path the driver moves through.
+    const owners = await api.agentCuPointOwners(points, fnName === "cu_drag");
     return {
       ok: true,
       target: {
