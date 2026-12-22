@@ -339,6 +339,28 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
   });
 
+  it("a card's test run shows hidden characters in its output and error as marks", async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const onTest = vi
+      .fn()
+      .mockResolvedValueOnce(`run ${rlo}hs.x`)
+      .mockRejectedValueOnce(new Error(`failed ${rlo}gnirts`))
+      .mockResolvedValueOnce("plain output");
+    const h = await mount(baseCard(), { onTest });
+    const runTest = () => click(h.container.querySelector<HTMLElement>('[data-testid="wf-test-run"]')!);
+    await runTest();
+    const out = h.container.querySelector('[data-testid="wf-test-output"]')!;
+    expect(out.querySelector('[data-testid="hidden-char"]')!.textContent).toBe("⟦RLO⟧");
+    expect(out.textContent).not.toContain(rlo);
+    await runTest();
+    const err = h.container.querySelector('[data-testid="wf-test-error"]')!;
+    expect(err.querySelector('[data-testid="hidden-char"]')!.textContent).toBe("⟦RLO⟧");
+    expect(err.textContent).not.toContain(rlo);
+    await runTest();
+    expect(h.container.querySelector('[data-testid="wf-test-output"]')!.textContent).toBe("plain output");
+    await h.cleanup();
+  });
+
   it("an ordinary card shows no hidden-character notes", async () => {
     const h = await mount(baseCard({ needsReview: true, prompt: "Ship it \u{1F680}\u2764\uFE0F" }));
     expect(h.container.querySelector('[data-testid="wf-review-hidden"]')).toBeNull();

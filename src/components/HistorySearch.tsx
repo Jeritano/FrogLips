@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { EmptyState } from "./EmptyState";
+import { ShownText } from "./ShownText";
 import type { FtsMessageHit } from "../types";
 
 /*
@@ -16,13 +17,22 @@ import type { FtsMessageHit } from "../types";
 const DEBOUNCE_MS = 250;
 const LIMIT = 50;
 
-/** Render an FTS snippet, highlighting the [bracketed] match terms. */
+/** Render an FTS snippet, highlighting the [bracketed] match terms; text
+ *  reads in the order it is stored. */
 function Snippet({ text }: { text: string }) {
   const parts = text.split(/\[([^\]]*)\]/);
   return (
     <span className="history-hit-snippet">
       {parts.map((p, i) =>
-        i % 2 === 1 ? <mark key={i}>{p}</mark> : <span key={i}>{p}</span>,
+        i % 2 === 1 ? (
+          <mark key={i}>
+            <ShownText text={p} />
+          </mark>
+        ) : (
+          <span key={i}>
+            <ShownText text={p} />
+          </span>
+        ),
       )}
     </span>
   );
@@ -107,7 +117,9 @@ export function HistorySearch() {
             }
           >
             <span className="history-hit-meta">
-              <span className="history-hit-title">{h.conversation_title}</span>
+              <span className="history-hit-title">
+                <ShownText text={h.conversation_title} />
+              </span>
               <span className="history-hit-role">{h.role}</span>
               <span className="history-hit-date">
                 {new Date(h.created_at * 1000).toLocaleDateString()}

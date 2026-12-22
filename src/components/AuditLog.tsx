@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fmtBytesBinary as fmtBytes } from "../lib/format";
 import { api } from "../lib/tauri-api";
+import { revealedLabels } from "../lib/hidden-text";
+import { VisibleText } from "./VisibleText";
 import type { AgentAuditRow, AgentAuditStats } from "../types";
 
 const DEFAULT_LIMIT = 100;
@@ -265,7 +267,9 @@ export function AuditLog() {
                 {rows.map((r) => (
                   <tr key={r.id}>
                     <td className="audit-cell-nowrap">{fmtTs(r.ts)}</td>
-                    <td className="audit-cell-nowrap">{r.tool_name}</td>
+                    <td className="audit-cell-nowrap">
+                      <VisibleText text={r.tool_name} />
+                    </td>
                     <td>{r.approval}</td>
                     <td
                       className={
@@ -289,8 +293,8 @@ export function AuditLog() {
                     <td className="audit-col-r">{r.duration_ms}</td>
                     <td className="audit-col-r">{fmtBytes(r.result_size)}</td>
                     <td>{r.conversation_id ?? ""}</td>
-                    <td className="audit-cell-args" title={r.args_json}>
-                      {r.args_json}
+                    <td className="audit-cell-args" title={revealedLabels(r.args_json)}>
+                      <VisibleText text={r.args_json} />
                     </td>
                   </tr>
                 ))}

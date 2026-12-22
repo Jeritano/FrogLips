@@ -240,3 +240,12 @@ export function revealHiddenChars(text: string, scope: RevealScope = "all"): Hid
   flushPlain();
   return parts;
 }
+
+/** `text` as one string, with each character {@link revealHiddenChars}
+ *  labels written as its label: for places that take text only, such as a
+ *  tooltip. */
+export function revealedLabels(text: string, scope: RevealScope = "all"): string {
+  return revealHiddenChars(text, scope)
+    .map((p) => p.text)
+    .join("");
+}

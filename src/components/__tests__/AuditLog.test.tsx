@@ -137,4 +137,24 @@ describe("AuditLog", () => {
       "No audit rows.",
     );
   });
+
+  it("shows hidden characters in a row's arguments as marks, also in its tooltip", async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const args = JSON.stringify({ command: `echo ${rlo}hs.x` });
+    apiMocks.agentAuditList.mockResolvedValue([row({ args_json: args })]);
+    await mountOpen();
+    const cell = container.querySelector(".audit-cell-args") as HTMLElement;
+    expect(cell.querySelector(".agent-hidden-char")?.textContent).toBe("⟦RLO⟧");
+    expect(cell.textContent).not.toContain(rlo);
+    expect(cell.getAttribute("title")).toBe(args.replace(rlo, "⟦RLO⟧"));
+  });
+
+  it("shows ordinary arguments as they are", async () => {
+    apiMocks.agentAuditList.mockResolvedValue([row({ args_json: '{"command":"ls"}' })]);
+    await mountOpen();
+    const cell = container.querySelector(".audit-cell-args") as HTMLElement;
+    expect(cell.textContent).toBe('{"command":"ls"}');
+    expect(cell.getAttribute("title")).toBe('{"command":"ls"}');
+    expect(cell.querySelector(".agent-hidden-char")).toBeNull();
+  });
 });

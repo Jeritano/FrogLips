@@ -210,6 +210,33 @@ describe("SkillsPanel", () => {
     await h.cleanup();
   });
 
+  it("shows hidden characters in a skill's description and steps as marks", async () => {
+    const { api } = await import("../../../lib/tauri-api");
+    const rlo = String.fromCodePoint(0x202e);
+    const zwsp = String.fromCodePoint(0x200b);
+    (api.workflowSkillList as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { ...fixtures[0], description: `Reads docs${zwsp} ${rlo}fdp` },
+    ]);
+    (api.workflowSkillGet as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...fullFixture,
+      steps_json: JSON.stringify([{ tool: "run_shell", args: { command: `echo ${rlo}hs.x` } }]),
+    });
+    const h = await mount();
+    const desc = h.container.querySelector(".skills-cell-desc")!;
+    expect([...desc.querySelectorAll(".agent-hidden-char")].map((m) => m.textContent)).toEqual([
+      "⟦ZWSP⟧",
+      "⟦RLO⟧",
+    ]);
+    await act(async () => {
+      (h.container.querySelector('[data-testid="skills-view-summarize_docs"]') as HTMLButtonElement).click();
+    });
+    await flush();
+    const body = h.container.querySelector('[data-testid="skills-steps-body"]')!;
+    expect(body.querySelector(".agent-hidden-char")!.textContent).toBe("⟦RLO⟧");
+    expect(/[\u200B\u202A-\u202E]/.test(h.container.textContent ?? "")).toBe(false);
+    await h.cleanup();
+  });
+
   it("calls workflowSkillDelete with the workflow id + skill name after confirm", async () => {
     const h = await mount();
     const { api } = await import("../../../lib/tauri-api");

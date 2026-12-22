@@ -4,6 +4,7 @@ import {
   hasDirectionChars,
   hasHiddenChars,
   revealHiddenChars,
+  revealedLabels,
   stripDirectionChars,
   stripHiddenChars,
   stripInvisibleChars,
@@ -195,5 +196,22 @@ describe("characters that change the order text is drawn in", () => {
     expect(revealHiddenChars("one" + tags("hi") + "two", "direction")).toEqual([
       { text: "one" + tags("hi") + "two", hidden: false },
     ]);
+  });
+});
+
+describe("revealedLabels", () => {
+  const rlo = String.fromCodePoint(0x202e);
+  const zwsp = String.fromCodePoint(0x200b);
+
+  it("writes each hidden character as its label in one string", () => {
+    expect(revealedLabels(`a${rlo}b${zwsp}c${tags("hi")}`)).toBe(
+      'a⟦RLO⟧b⟦ZWSP⟧c⟦2 hidden tag characters: "hi"⟧',
+    );
+    expect(revealedLabels(`a${rlo}b${zwsp}c`, "direction")).toBe(`a⟦RLO⟧b${zwsp}c`);
+  });
+
+  it("leaves ordinary text, line breaks and emoji as they are", () => {
+    const text = "line one\n\tline two \u{1F600}";
+    expect(revealedLabels(text)).toBe(text);
   });
 });

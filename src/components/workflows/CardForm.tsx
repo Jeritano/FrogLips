@@ -1435,12 +1435,12 @@ function TestCardSection({
         </small>
         {err && (
           <p className="wf-field-error" role="alert" data-testid="wf-test-error">
-            {err}
+            <VisibleText text={err} />
           </p>
         )}
         {(running || output || done) && (
           <pre className="wf-run-output" data-testid="wf-test-output">
-            {output || (running ? "Running…" : "(no output)")}
+            {output ? <VisibleText text={output} /> : running ? "Running…" : "(no output)"}
           </pre>
         )}
       </div>

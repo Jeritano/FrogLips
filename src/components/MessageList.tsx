@@ -268,7 +268,9 @@ function PlanChecklist({ plan }: { plan: PlanStep[] }) {
             <span className="plan-step-mark" aria-hidden="true">
               {s.status === "done" ? "✓" : s.status === "in_progress" ? "◐" : "○"}
             </span>
-            <span className="plan-step-text">{s.step}</span>
+            <span className="plan-step-text">
+              <ShownText text={s.step} />
+            </span>
           </li>
         ))}
       </ul>

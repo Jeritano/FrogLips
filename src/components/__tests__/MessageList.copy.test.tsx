@@ -116,4 +116,20 @@ describe("MessageList copy", () => {
     expect(writeText).toHaveBeenLastCalledWith("print('hi')\n");
     await h.teardown();
   });
+
+  it("draws a plan step in the order it is stored", async () => {
+    const plan = (step: string) =>
+      JSON.stringify({ ok: true, plan: [{ step, status: "in_progress" }, { step: "check it", status: "pending" }] });
+    const h = await mount([
+      { id: 1, conversation_id: 7, role: "tool", tool_name: "update_plan", content: plan(`run ${RLO}hs.x${PDF}`), created_at: 1 } as Message,
+    ]);
+    const steps = [...h.container.querySelectorAll(".plan-step-text")];
+    expect(steps.map((s) => s.textContent)).toEqual(["run hs.x", "check it"]);
+    expect([...steps[0].querySelectorAll(".hidden-char-mark")].map((m) => m.getAttribute("data-hidden"))).toEqual([
+      "⟦RLO⟧",
+      "⟦PDF⟧",
+    ]);
+    expect(steps[1].querySelector(".hidden-char-mark")).toBeNull();
+    await h.teardown();
+  });
 });
