@@ -2,12 +2,12 @@
 //! the checks on where a request may go.
 //!
 //! Clients that leave this Mac are built here ([`client_builder`],
-//! [`SharedClient`], [`pinned_client`]), raw connections come from
-//! [`connect_tcp`], and programs that cannot check their own connections go
-//! through a [`Relay`]. One `web_proxy` setting then routes web tools, the
-//! browser tool, cloud model APIs and custom backends, model catalogs, the chat
-//! connectors and the updater through a proxy, typically Tor's SOCKS port
-//! (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
+//! [`SharedClient`], [`pinned_client`]), raw connections are made the way a
+//! checked [`Route`] allows ([`connect_route`]), and programs that cannot
+//! check their own connections go through a [`Relay`]. One `web_proxy`
+//! setting then routes web tools, the browser tool, cloud model APIs and
+//! custom backends, model catalogs, the chat connectors and the updater
+//! through a proxy, typically Tor's SOCKS port (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
 //! [`loopback_client_builder`]. A test at the bottom of this file fails if
 //! code elsewhere opens connections of its own, except the files it lists.
 //!
@@ -915,7 +915,10 @@ mod tests {
         let to_other = format!("http://127.0.0.1:{}/took", other.port);
         let server = FakeServer::start(move |req| {
             if req.starts_with("POST /away ") {
-                response(&format!("307 Temporary Redirect\r\nLocation: {to_other}"), b"")
+                response(
+                    &format!("307 Temporary Redirect\r\nLocation: {to_other}"),
+                    b"",
+                )
             } else if req.starts_with("POST /moved ") {
                 response("307 Temporary Redirect\r\nLocation: /here", b"")
             } else {
@@ -925,7 +928,11 @@ mod tests {
         .await;
         let base = format!("http://127.0.0.1:{}", server.port);
         let client = loopback_client_builder().build().unwrap();
-        let moved = client.post(format!("{base}/moved")).body("chat").send().await;
+        let moved = client
+            .post(format!("{base}/moved"))
+            .body("chat")
+            .send()
+            .await;
         assert_eq!(moved.unwrap().text().await.unwrap(), "here");
         assert!(client
             .post(format!("{base}/away"))
@@ -1095,7 +1102,7 @@ mod tests {
         (
             "src/messaging/email.rs",
             "async_imap::Client::new(tls)",
-            "an IMAP session over a stream from connect_tcp",
+            "an IMAP session over a stream from transport::dial",
         ),
     ];
 

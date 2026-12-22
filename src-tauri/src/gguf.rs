@@ -766,7 +766,10 @@ mod tests {
                 .await;
         let client = download_client_builder().build().unwrap();
         let got = client
-            .get(format!("http://127.0.0.1:{}/repo/resolve/main/x", origin.port))
+            .get(format!(
+                "http://127.0.0.1:{}/repo/resolve/main/x",
+                origin.port
+            ))
             .send()
             .await;
         assert!(got.is_err(), "{got:?}");

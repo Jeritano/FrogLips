@@ -231,7 +231,9 @@ const PULSE_HOST: &str = "api.pulsemcp.com";
 fn registry_client() -> Result<reqwest::Client, String> {
     crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
-        .redirect(crate::net::redirects_within(|h| h == OFFICIAL_REGISTRY_HOST))
+        .redirect(crate::net::redirects_within(|h| {
+            h == OFFICIAL_REGISTRY_HOST
+        }))
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -325,7 +327,9 @@ async fn fetch_official(client: &reqwest::Client) -> Result<Vec<McpRegistryEntry
     // the response light; the frontend falls back to PulseMCP if this still
     // fails.
     let resp = client
-        .get(format!("https://{OFFICIAL_REGISTRY_HOST}/v0/servers?limit=30"))
+        .get(format!(
+            "https://{OFFICIAL_REGISTRY_HOST}/v0/servers?limit=30"
+        ))
         .send()
         .await
         .map_err(|e| format!("registry request failed: {e}"))?;
