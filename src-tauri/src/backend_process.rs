@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 mod ollama_service;
@@ -142,7 +142,7 @@ pub struct ServerState {
 }
 
 struct RunningServer {
-    child: Option<Child>, // None for ollama (already running)
+    child: Option<crate::mlx_server::ServerChild>, // None for ollama (already running)
     model: String,
     backend: String,
 }
@@ -894,13 +894,15 @@ impl ServerState {
     }
 }
 
-async fn kill_child(child: &mut Child) {
+async fn kill_child(child: &mut crate::mlx_server::ServerChild) {
     // `tokio::process::Child::kill()` already sends SIGKILL on Unix — no
     // SIGTERM-first courtesy step. If the wait times out the process is in
     // uninterruptible kernel state (Metal driver hang, FUSE blocked, etc.)
     // and we can't reap it cleanly. Log the PID so the user can find it.
     let pid_for_log = child.id();
     let _ = child.kill().await;
+    // Nor does anything it started go on.
+    child.stop_leftovers();
     let reaped = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
     if reaped.is_err() {
         if let Some(pid) = pid_for_log {
@@ -1569,7 +1571,7 @@ mod tests {
         let state = Arc::new(ServerState::default());
         let generation = state.invalidate();
         *state.inner.lock().await = Some(RunningServer {
-            child: Some(child),
+            child: Some(crate::mlx_server::ServerChild::unmarked(child)),
             model: "org/m".into(),
             backend: "mlx".into(),
         });

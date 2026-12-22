@@ -129,6 +129,7 @@ pub async fn mlx_probe() -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    let _leftovers = crate::mlx_server::Leftovers::of(&cmd);
     if crate::mlx_server::start_alone(&mut cmd).is_err() {
         return false;
     }

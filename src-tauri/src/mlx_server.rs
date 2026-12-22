@@ -35,17 +35,92 @@ pub(crate) fn guarded_command(python: &Path) -> Command {
     cmd
 }
 
+/// A model server child. Dropping it stops the server and every process that
+/// carries its launch's mark (whatever it started, also one in a session of
+/// its own); the app's quit and its next start after a crash stop them too.
+pub struct ServerChild {
+    child: Child,
+    leftovers: Leftovers,
+}
+
+impl std::ops::Deref for ServerChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for ServerChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl ServerChild {
+    /// Stop every process the server started, now rather than when it drops.
+    pub fn stop_leftovers(&self) {
+        self.leftovers.stop();
+    }
+
+    /// A child started some other way, with nothing else to stop (tests).
+    #[cfg(test)]
+    pub(crate) fn unmarked(child: Child) -> Self {
+        Self {
+            child,
+            leftovers: Leftovers(None),
+        }
+    }
+}
+
+/// When dropped, stops every process carrying the mark of a model server
+/// command (see [`server_command`]), as when a caged command ends.
+pub(crate) struct Leftovers(Option<crate::agent::cage::CageMark>);
+
+impl Leftovers {
+    /// For `cmd`, a [`server_command`]; nothing when it runs unsandboxed.
+    pub(crate) fn of(cmd: &Command) -> Self {
+        Self(crate::agent::cage::CageMark::of(cmd.as_std()))
+    }
+}
+
+impl Leftovers {
+    fn stop(&self) {
+        if let Some(mark) = &self.0 {
+            crate::agent::cage::stop_command(None, Some(mark));
+        }
+    }
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Start a [`server_command`] whose arguments and environment are final (see
+/// [`start_alone`]).
+pub(crate) fn spawn_server(mut cmd: Command) -> std::io::Result<ServerChild> {
+    let leftovers = Leftovers::of(&cmd);
+    start_alone(&mut cmd)?;
+    Ok(ServerChild {
+        child: cmd.spawn()?,
+        leftovers,
+    })
+}
+
 /// Spawn a [`guarded_command`] and hand it `boot` (which carries the guard's
 /// `source`) on stdin. Stdin stays open for as long as the child should live:
 /// the guard exits when it closes, also when the app is killed outright.
-pub(crate) async fn spawn_guarded(mut cmd: Command, boot: &serde_json::Value) -> Result<Child> {
+pub(crate) async fn spawn_guarded(
+    mut cmd: Command,
+    boot: &serde_json::Value,
+) -> Result<ServerChild> {
     let mut line = serde_json::to_vec(boot)?;
     line.push(b'\n');
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    start_alone(&mut cmd)?;
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_server(cmd)?;
     let mut stdin = child.stdin.take().context("no stdin for the server")?;
     tokio::time::timeout(Duration::from_secs(30), async {
         stdin.write_all(&line).await?;
@@ -432,11 +507,14 @@ pub(crate) fn active_sandbox() -> Option<&'static str> {
 }
 
 /// A model server child: the minimal offline environment above, an empty
-/// working directory, the credential sandbox when it works, stopped with the app.
+/// working directory, the credential sandbox when it works, stopped with the
+/// app. Under the sandbox every process of it carries a mark of its own, so
+/// all of them are stopped with it ([`ServerChild`], [`Leftovers`]).
 pub(crate) fn server_command(program: &Path) -> Command {
     let mut cmd = match active_sandbox() {
         Some(profile) => {
-            let mut c = Command::new("/usr/bin/sandbox-exec");
+            let profile = crate::agent::cage::CageMark::new().mark_profile(profile);
+            let mut c = Command::new(crate::agent::shell::SANDBOX_EXEC);
             c.arg("-p").arg(profile).arg(program);
             c
         }
@@ -472,6 +550,7 @@ async fn server_help(python: &Path, script: &Path, hub: &Path) -> String {
     HELP.get_or_try_init(|| async {
         let mut cmd = python_command(python, hub);
         cmd.arg("-E").arg(script).arg("--help").stdin(Stdio::null());
+        let _leftovers = Leftovers::of(&cmd);
         start_alone(&mut cmd)?;
         let run = cmd.output();
         let out = tokio::time::timeout(Duration::from_secs(30), run).await??;
@@ -568,7 +647,7 @@ impl Launch {
     /// Start the server and return it with its one-launch secret. It is not
     /// usable yet: wait for its `ready` event on stdout, then confirm with
     /// [`MlxEndpoint::is_ours`].
-    pub async fn spawn(&self) -> Result<(Child, String)> {
+    pub async fn spawn(&self) -> Result<(ServerChild, String)> {
         let token = random_hex()?;
         let boot = serde_json::json!({
             "source": GUARD,
@@ -832,7 +911,7 @@ mod tests {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
     }
 
-    async fn serve(launch: Launch) -> (Child, MlxEndpoint) {
+    async fn serve(launch: Launch) -> (ServerChild, MlxEndpoint) {
         let (mut child, token) = launch.spawn().await.unwrap();
         match first_event(&mut child).await {
             GuardEvent::Ready { port } => (child, MlxEndpoint::new(port, token)),
@@ -1036,6 +1115,51 @@ mod tests {
         });
         let reason = refusal(f.launch("test/own-code", None)).await;
         assert!(reason.contains("its own Python code"), "{reason}");
+    }
+
+    /// Whatever a model server started is stopped with it, also a process
+    /// that left its session, while other programs go on.
+    #[tokio::test]
+    async fn what_a_model_server_started_stops_with_it() {
+        if active_sandbox().is_none() {
+            return;
+        }
+        let alive = |pid: libc::pid_t| unsafe { libc::kill(pid, 0) } == 0;
+        let gone = |pid: libc::pid_t| {
+            let t = std::time::Instant::now();
+            while alive(pid) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            !alive(pid)
+        };
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let script = "sleep 60 & echo $!; /usr/bin/perl -e 'use POSIX; fork and exit; POSIX::setsid(); $| = 1; print \"$$\\n\"; sleep 60' ; wait";
+        let mut cmd = server_command(Path::new("/bin/sh"));
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut child = spawn_server(cmd).unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut pids = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            out.read_line(&mut line).await.unwrap();
+            pids.push(line.trim().parse::<libc::pid_t>().unwrap());
+        }
+        assert!(pids.iter().all(|p| alive(*p)), "{pids:?}");
+        drop(child);
+        for pid in pids {
+            assert!(gone(pid), "process {pid} outlived its model server");
+        }
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another program was stopped"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
     }
 
     #[tokio::test]

@@ -70,7 +70,7 @@ impl LlmpmState {
 }
 
 struct ServeProc {
-    child: tokio::process::Child,
+    child: crate::mlx_server::ServerChild,
     pid: u32,
     repo: String,
     /// The launch secret every request to this server must carry.
@@ -667,6 +667,7 @@ fn stop_if_current(state: &LlmpmState, pid: u32) {
         crate::agent::shell::set_model_server_port("llmpm", None);
         if let Some(mut p) = guard.take() {
             let _ = p.child.start_kill();
+            p.child.stop_leftovers();
         }
     }
 }
@@ -831,7 +832,8 @@ pub fn llmpm_serve_status(state: tauri::State<'_, LlmpmState>) -> LlmpmServeStat
 pub(crate) fn stop_inner(state: &LlmpmState) {
     crate::agent::shell::set_model_server_port("llmpm", None);
     if let Some(mut p) = state.lock().take() {
-        // SIGKILL now; `kill_on_drop` reaps when `p` drops at end of scope.
+        // SIGKILL now; `kill_on_drop` reaps when `p` drops at end of scope,
+        // and what the server started stops with it.
         let _ = p.child.start_kill();
     }
 }
