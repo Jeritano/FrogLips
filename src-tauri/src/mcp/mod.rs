@@ -1898,13 +1898,10 @@ fn bare_host(url: &reqwest::Url) -> Result<String> {
         .to_string())
 }
 
-/// Loopback destinations bypass the proxy (see `net::client_builder`).
+/// Loopback destinations bypass the proxy: the one rule the shared client
+/// applies ([`crate::net::is_loopback_host`]).
 fn is_loopback_host(bare: &str) -> bool {
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+    crate::net::is_loopback_host(bare)
 }
 
 /// Refuse a URL whose host is outside `scope`, without any network access.
@@ -2894,9 +2891,20 @@ mod tests {
         ] {
             assert!(connect_plan("mcp.example.com", Some(p)).unwrap(), "{p}");
         }
-        // Loopback stays direct under a proxy.
-        assert!(!connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050")).unwrap());
-        assert!(!connect_plan("localhost", Some("socks5h://127.0.0.1:9050")).unwrap());
+        // Loopback stays direct under a proxy, by the rule the client uses.
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "LOCALHOST.",
+            "app.localhost",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !connect_plan(host, Some("socks5h://127.0.0.1:9050")).unwrap(),
+                "{host}"
+            );
+        }
         // A LAN server under the proxy is refused with a clear message.
         let err = connect_plan("192.168.1.20", Some("socks5h://127.0.0.1:9050"))
             .unwrap_err()

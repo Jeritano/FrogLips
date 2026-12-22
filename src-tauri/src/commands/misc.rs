@@ -348,7 +348,7 @@ fn settings_summary_for_bundle(s: &settings::Settings) -> serde_json::Value {
         .map(|p| match url::Url::parse(p.trim()) {
             Ok(u) => {
                 let host = u.host_str().unwrap_or("");
-                let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                let loopback = crate::net::is_loopback_host(host);
                 json!({
                     "scheme": u.scheme(),
                     "loopback": loopback,
