@@ -1436,6 +1436,60 @@ mod tests {
         });
     }
 
+    /// Undoing a move puts the folder back only where `move_path` itself
+    /// would move it: not over a place a protected location would sit inside,
+    /// whether or not that location exists. Other moves are undone as before.
+    #[test]
+    fn a_move_undo_does_not_put_a_folder_over_a_protected_location() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_move_undo_does_not_put_a_folder_over_a_protected_location",
+        ) else {
+            return;
+        };
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        crate::agent::workspace::set_root_for_tests(Some(s(&home))).unwrap();
+        crate::agent::snapshot::clear();
+        // The startup file loads a file that does not exist yet.
+        std::fs::write(
+            home.join(".zshrc"),
+            "[ -f ~/dotfiles/local.zsh ] && source ~/dotfiles/local.zsh\n",
+        )
+        .unwrap();
+        let (dots, away) = (home.join("dotfiles"), home.join("dotfiles-old"));
+        std::fs::create_dir_all(&dots).unwrap();
+        std::fs::write(dots.join("notes.txt"), "n").unwrap();
+        let row = dots.join("local.zsh");
+        let rows = crate::security_manifest::protected_rows();
+        assert!(rows.inside(&dots).any(|r| *r == row), "row not set up");
+
+        block_on(move_path(s(&dots), s(&away), false)).unwrap();
+        std::fs::write(away.join("local.zsh"), "echo added later\n").unwrap();
+        let e = undo().err().unwrap();
+        assert!(
+            e.contains("protected location") && e.contains("kept"),
+            "{e}"
+        );
+        assert!(
+            !dots.exists(),
+            "the folder went back over the protected file"
+        );
+        assert!(away.join("local.zsh").exists());
+        // The forward move refuses the same place.
+        assert!(block_on(move_path(s(&away), s(&dots), false)).is_err());
+
+        // A folder no protected location sits in moves back.
+        crate::agent::snapshot::clear();
+        let (a, b) = (home.join("projects/a"), home.join("projects/b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("f.txt"), "f").unwrap();
+        block_on(move_path(s(&a), s(&b), false)).unwrap();
+        undo().unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("f.txt")).unwrap(), "f");
+        assert!(!b.exists());
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+    }
+
     #[test]
     fn a_folder_holding_a_protected_location_is_not_removed() {
         let _g = crate::agent::workspace::WS_TEST_LOCK.lock();

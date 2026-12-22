@@ -851,8 +851,8 @@ fn restore_move(path: &Path, m: &Move) -> Result<MoveUndo, Refusal> {
         }
     };
     let here = At::open(path).map_err(|e| failed(path, e))?;
-    match here.meta() {
-        Ok(meta) if meta.id == m.id => {}
+    let is_link = match here.meta() {
+        Ok(meta) if meta.id == m.id => meta.kind == super::safe_io::Kind::Symlink,
         Ok(_) => {
             return Err(refuse(format!(
                 "undo refused: {} is no longer the entry that was moved there",
@@ -877,7 +877,7 @@ fn restore_move(path: &Path, m: &Move) -> Result<MoveUndo, Refusal> {
             )))
         }
         Err(e) => return Err(failed(path, e)),
-    }
+    };
     if m.from_parent.is_some() && canonical_parent_of(&m.from) != m.from_parent {
         return Err(refuse(format!(
             "undo refused: parent directory of {} changed since snapshot, so {} cannot \
@@ -901,13 +901,10 @@ fn restore_move(path: &Path, m: &Move) -> Result<MoveUndo, Refusal> {
         Err(e) => return Err(failed(&m.from, e)),
     };
     // The entry leaves `path` and goes to `m.from`, and what it replaced
-    // comes back at `path`: each place passes the gates, and together they
-    // complete no git directory.
-    gate(super::fs::check_restore(path, true))?;
-    gate(super::fs::check_restore_together(&[
-        m.from.clone(),
-        path.to_path_buf(),
-    ]))?;
+    // comes back at `path`: each place passes the gates, together they
+    // complete no git directory, and the move back passes the checks
+    // `move_path` gives the same move.
+    gate(super::fs::check_restore_move(path, &m.from, is_link))?;
     here.rename_to(&there, same)
         .map_err(|e| Refusal::Keep(format!("moving {} back failed: {e}", path.display())))?;
     // Whatever this makes is removed again when it fails.
