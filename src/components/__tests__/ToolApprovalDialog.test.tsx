@@ -229,6 +229,28 @@ describe("ToolApprovalDialog", () => {
     expect(chip?.textContent).toContain("/w/build");
     expect(chip?.textContent).toContain("only the link is removed");
   });
+
+  it("says before a delete when undo can bring it back", () => {
+    const { queue } = mount();
+    act(() => void queue().request("delete_path", { path: "/w/notes.txt" }, "destructive"));
+    const one = q('[data-testid="agent-confirm-delete"]')!.textContent ?? "";
+    expect(one).toContain("a file of up to 4 MiB or an empty folder");
+    expect(one).toContain("The result says whether it can");
+    expect(one).not.toContain("32 MiB");
+  });
+
+  it("says before a recursive delete which folders undo cannot bring back", () => {
+    const { queue } = mount();
+    act(
+      () =>
+        void queue().request("delete_path", { path: "/w/build", recursive: true }, "destructive"),
+    );
+    const tree = q('[data-testid="agent-confirm-delete"]')!.textContent ?? "";
+    expect(tree).toContain("Recursively delete");
+    expect(tree).toContain("no links");
+    expect(tree).toContain("no more than 32 MiB of files");
+    expect(tree).toContain("The result says whether it can");
+  });
 });
 
 /* ── Scrolling: Allow waits until every scrolling part has been shown ───── */

@@ -339,9 +339,12 @@ export function ToolApprovalDialog({
       {toolName === "delete_path" && (
         <div className="agent-confirm-chip danger" data-testid="agent-confirm-delete">
           ⚠ {args.recursive === true ? "Recursively delete" : "Delete"}{" "}
-          <code>{typeof args.path === "string" ? args.path : "?"}</code> — cannot be
-          undone unless captured by agent_undo. If this is a link, only the link is
-          removed, not what it points to.
+          <code>{typeof args.path === "string" ? args.path : "?"}</code> —{" "}
+          {args.recursive === true
+            ? "agent_undo can bring a folder back only if it holds no links, no .git folder, no file over 4 MiB and no more than 32 MiB of files in all."
+            : "agent_undo can bring back a file of up to 4 MiB or an empty folder."}{" "}
+          The result says whether it can. If this is a link, only the link is
+          removed, not what it points to, and undo cannot put it back.
         </div>
       )}
       {toolName === "agent_undo" && (
