@@ -11,11 +11,11 @@ far more of the places that programs outside it later run or load code from,
 simple reading commands you did not approve are kept to the workspace (most of
 your home folder when none is set), the system's and installed programs'
 folders and a few files those programs need, undo covers folder deletes and
-moves, and **Allow** in the approval window works only after you have scrolled
-through the whole request. Read "What you will notice" before updating: the
-conversation database is upgraded on first start and 0.14.37 cannot open it
-afterwards, and Froglips' own connections no longer use a proxy from macOS
-network settings.
+moves, and **Allow** in the approval window works only once the whole request
+has been scrolled through with the trackpad, mouse or keyboard. Read "What you
+will notice" before updating: the conversation database is upgraded on first
+start and 0.14.37 cannot open it afterwards, and Froglips' own connections no
+longer use a proxy from macOS network settings.
 
 ### What is safer now
 
@@ -57,8 +57,9 @@ network settings.
 - The file tools refuse writes inside any folder git treats as a git
   directory, whatever its name, and any change that would turn a folder into
   one, also when several files of one call do it together.
-- Undo now checks the places it writes with the file tools' write checks and
-  the project policy.
+- Undo now runs the file tools' write checks and the project policy on each
+  entry it puts back, moves back or removes. This lowers the risk that an undo
+  writes where a file tool would refuse to, but does not remove it.
 - Deleting a folder is one undo entry that recreates it where it was (files up
   to 4 MiB each and 32 MiB in all, no links, and nothing the file tools' write
   checks refuse, such as a `.git` folder). A recursive delete that stops
@@ -103,9 +104,10 @@ network settings.
   long (a very long one without colors, never cut short), and for a
   multi-part edit whether each edit replaces every match.
 - The window opens at the top of the request with **Deny** focused, and
-  **Allow** works only after you have scrolled every scrolling part of the
-  request to its end yourself; a scroll the page makes on its own does not
-  count, and nothing inside the window scrolls by itself.
+  **Allow** works only after every scrolling part of the request has been
+  scrolled to its end with the trackpad, mouse or keyboard; a scroll the page
+  makes on its own does not count, and nothing inside the window scrolls by
+  itself.
 - Confirmations are drawn above every panel, so none can be hidden behind
   one.
 - Launching an app (`open_app`) asks every time in chat; no per-task option,
@@ -244,9 +246,9 @@ network settings.
   error output saying why. Name the path in a command you approve to read it.
 - **The approval window waits for you.** It opens at the top with **Deny**
   focused, and on a long request **Allow** stays off ("Scroll to the end to
-  enable Allow") until you have scrolled to the end with the trackpad, mouse
-  or keyboard (Tab reaches the request). Long writes and edits are shown in
-  full, so the window can be much longer than before.
+  enable Allow") until it has been scrolled to the end with the trackpad,
+  mouse or keyboard (Tab reaches the request). Long writes and edits are shown
+  in full, so the window can be much longer than before.
 - **Launching an app always asks** in chat and shows where the app is and who
   signed it. Only apps in places the sandbox write-protects start, such as the
   system's folders, `/Applications`, `~/Applications` and Homebrew; an app
@@ -382,8 +384,9 @@ start and older versions cannot open it afterwards.
 - Once a task has read your files, the clipboard, memories, search results or
   any web or tool output, a request to a site you did not name asks first and
   shows the full address. You can allow that site for the rest of the run.
-  Unattended Flow cards and remote messages refuse such requests unless you
-  allowed it for that card.
+  Remote messages refuse such requests, and unattended Flow cards send them
+  only to the sites listed in the card's editor, unless you allowed any site
+  for that card.
 - After a task holds content, a redirect to another site is reported to the
   agent instead of followed, and the browser tool stops a page from moving to
   another site before that site is contacted.
@@ -443,8 +446,9 @@ start and older versions cannot open it afterwards.
 - Auto-approved and scheduled cards run only in the folder they were approved
   for. An auto-approved card still refuses irreversible tools and calls the
   risk check marks destructive or piped from the network.
-- A card's web requests stay with the sites its instructions name unless you
-  allow any site for it. A card's verify command must be one line of visible
+- A card's web requests are limited to the sites it lists from its
+  instructions (shown in the card's editor; check that list) unless you allow
+  any site for it. A card's verify command must be one line of visible
   text, is shown in full before you arm the card, and is checked like
   `run_shell`.
 - Text passed between cards, stored for later cards or saved in skills reaches
@@ -510,8 +514,8 @@ start and older versions cannot open it afterwards.
   clipboard writes and Computer Use clicks and typing now ask every time, even
   with approve-all or the per-task option.
 - **Allow** stays inactive for a moment after a request appears, and on a long
-  request until you have scrolled to its end. "Allow all remaining actions for
-  this task" is now **Allow remaining routine actions for this task** and
+  request until it has been scrolled to its end. "Allow all remaining actions
+  for this task" is now **Allow remaining routine actions for this task** and
   covers routine calls only.
 - **MCP servers ask once more.** Each server shows the new macOS dialog the
   first time it starts or connects. Servers saved by an older version are not
