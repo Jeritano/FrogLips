@@ -13,6 +13,7 @@ import type { ConfirmDecision } from "../lib/agent-loop/types";
 import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
+import { describeUndo } from "../lib/agent-loop/undo-target";
 import {
   approvalView,
   countHidden,
@@ -292,6 +293,7 @@ export function ToolApprovalDialog({
 }: Props) {
   const { toolName, args, risk, context } = request;
   const egress = context?.egress;
+  const undoTarget = context?.undo;
   const [destructiveAck, setDestructiveAck] = useState(false);
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [trustRun, setTrustRun] = useState(false);
@@ -325,9 +327,10 @@ export function ToolApprovalDialog({
     const hidden =
       view.fields.reduce((n, f) => n + countHidden(f.value), 0) +
       (view.diff ? countHidden(view.diff) : 0) +
-      (egress ? countHidden(egress.url) : 0);
+      (egress ? countHidden(egress.url) : 0) +
+      (undoTarget ? countHidden(describeUndo(undoTarget)) : 0);
     return { ...view, hidden };
-  }, [toolName, args, workspaceRoot, egress]);
+  }, [toolName, args, workspaceRoot, egress, undoTarget]);
   const runChoices = context?.offersRunChoices !== false;
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
@@ -475,8 +478,18 @@ export function ToolApprovalDialog({
       )}
       {toolName === "agent_undo" && (
         <div className="agent-confirm-chip danger" data-testid="agent-confirm-undo">
-          ⚠ Undo the most recent agent file change (a write, edit, move, copy or
-          delete; may delete a file the change created) — cannot be redone
+          {undoTarget ? (
+            <>
+              ⚠ <Revealed text={describeUndo(undoTarget)} /> — cannot be redone.
+              Only this change is undone: if a newer one is recorded before you
+              answer, nothing is.
+            </>
+          ) : (
+            <>
+              ⚠ Undo the most recent agent file change (a write, edit, move, copy
+              or delete; may delete a file the change created) — cannot be redone
+            </>
+          )}
         </div>
       )}
       {egress && (

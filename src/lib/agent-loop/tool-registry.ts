@@ -3430,9 +3430,19 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async () => {
+      run: async (_args, options) => {
+        // Only the change the approval named is reverted.
+        const shown = options.undo;
+        if (!shown) {
+          return JSON.stringify({
+            ok: false,
+            kind: "undo_failed",
+            message:
+              "agent_undo reverts only the change its approval named, and none was named. Nothing was undone.",
+          });
+        }
         try {
-          const r = await api.agentUndoLast();
+          const r = await api.agentUndoLast(shown.id);
           return JSON.stringify({ ok: true, ...r });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);

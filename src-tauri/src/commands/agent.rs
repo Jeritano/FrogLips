@@ -1885,13 +1885,17 @@ pub async fn agent_list_undo() -> Result<Vec<agent::snapshot::UndoEntry>, String
 }
 
 #[tauri::command]
-pub async fn agent_undo_last(approval: String) -> Result<agent::snapshot::UndoResult, String> {
+pub async fn agent_undo_last(
+    approval: String,
+    expected: u64,
+) -> Result<agent::snapshot::UndoResult, String> {
     // Undo touches the filesystem so we route it through the dangerous-tool
     // gate. The frontend mints the token after a confirmation modal. Bound
     // to a synthetic "undo_last" marker so a token from another family
-    // can't be replayed here.
+    // can't be replayed here. Only the entry the confirmation showed
+    // (`expected`, from `agent_list_undo`) is reverted.
     verify_bound("agent_undo_last", &approval, ApprovalPayload::default())?;
-    tokio::task::spawn_blocking(agent::snapshot::undo_last)
+    tokio::task::spawn_blocking(move || agent::snapshot::undo_newest(expected))
         .await
         .map_err(|e| e.to_string())?
 }

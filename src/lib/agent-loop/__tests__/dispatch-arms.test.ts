@@ -290,9 +290,18 @@ describe("executeTool: arm routing (sample one per category)", () => {
     expect(api.agentListUndo).toHaveBeenCalled();
   });
 
-  it("'agent_undo' routes to api.agentUndoLast", async () => {
-    await executeTool("agent_undo", {});
-    expect(api.agentUndoLast).toHaveBeenCalled();
+  it("'agent_undo' reverts the entry its approval named", async () => {
+    const undo = { id: 7, path: "/w/a.txt", kind: "write_file", was_absent: false, folder: false };
+    await executeTool("agent_undo", {}, { undo });
+    expect(api.agentUndoLast).toHaveBeenCalledWith(7);
+  });
+
+  it("'agent_undo' undoes nothing when no entry was named", async () => {
+    vi.mocked(api.agentUndoLast).mockClear();
+    const out = JSON.parse(await executeTool("agent_undo", {}));
+    expect(out.ok).toBe(false);
+    expect(out.message).toContain("Nothing was undone");
+    expect(api.agentUndoLast).not.toHaveBeenCalled();
   });
 
   it("'hash_file' routes to api.agentHashFile with default algo", async () => {

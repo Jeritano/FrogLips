@@ -60,8 +60,10 @@ interface Props {
  */
 function AgentUndoButton() {
   const [topEntry, setTopEntry] = useState<{
+    id: number;
     path: string;
     kind: string;
+    moved_from?: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   // Why the last undo did not happen, or what part of it could not be done,
@@ -157,15 +159,18 @@ function AgentUndoButton() {
   }
   const base = topEntry.path.split("/").pop() ?? topEntry.path;
   const armed = confirmer.armed === "undo";
+  const what = topEntry.moved_from
+    ? `${topEntry.kind} (move ${topEntry.path} back to ${topEntry.moved_from})`
+    : `${topEntry.kind} of ${topEntry.path}`;
+  // The entry this button names; a newer one recorded meanwhile is not undone.
+  const shownId = topEntry.id;
   return (
     <>
       <button
         type="button"
         className={`agent-settings-btn${armed ? " armed" : ""}`}
         title={
-          armed
-            ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
-            : `Revert ${topEntry.kind} of ${topEntry.path}`
+          armed ? `Click again to revert ${what}` : `Revert ${what}`
         }
         data-testid="agent-undo-btn"
         disabled={busy}
@@ -176,7 +181,7 @@ function AgentUndoButton() {
             void (async () => {
               setBusy(true);
               try {
-                const done = await api.agentUndoLast();
+                const done = await api.agentUndoLast(shownId);
                 if (done?.note) setPartly(done.note);
               } catch (err) {
                 // The reason says whether the entry stays for another try.

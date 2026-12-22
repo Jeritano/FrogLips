@@ -22,9 +22,11 @@ import type {
   ConfirmDecision,
   Risk,
   ToolResult,
+  UndoTarget,
 } from "./types";
 import { TOOLS } from "./tools";
 import { lookUpComputerUseTarget } from "./computer-targets";
+import { lookUpUndoTarget } from "./undo-target";
 import {
   COMPUTER_USE_TOOLS,
   DANGEROUS_TOOLS,
@@ -1882,10 +1884,23 @@ async function runLeasedAgentLoop(
           computerUse = found.target;
         }
 
+        // Undo: the change it reverts is named before anyone is asked, and
+        // only that change is reverted.
+        let undo: UndoTarget | undefined;
+        if (!dryRun && fnName === "agent_undo") {
+          const found = await lookUpUndoTarget();
+          if (!found.ok) {
+            refuse("undo_failed", found.message);
+            continue;
+          }
+          undo = found.target;
+        }
+
         if (needsConfirm || site.verdict === "ask") {
           const context: ConfirmContext = {
             ...(site.verdict === "ask" ? { egress: site.target } : {}),
             ...(computerUse ? { computerUse } : {}),
+            ...(undo ? { undo } : {}),
           };
           const decision: ConfirmDecision =
             Object.keys(context).length > 0
@@ -2074,6 +2089,7 @@ async function runLeasedAgentLoop(
                   backend: opts.backend ?? "ollama",
                   model: opts.model,
                   computerUse,
+                  undo,
                 }),
                 signal,
               );

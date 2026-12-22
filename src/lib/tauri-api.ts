@@ -989,6 +989,8 @@ export const api = {
   agentListUndo: () =>
     invoke<
       Array<{
+        /** What `agentUndoLast` is given to revert this entry. */
+        id: number;
         path: string;
         kind: string;
         taken_at_ms: number;
@@ -998,7 +1000,9 @@ export const api = {
         moved_from?: string;
       }>
     >("agent_list_undo"),
-  agentUndoLast: async () =>
+  /** Revert the newest undo entry when it is `expected` (an id from
+   *  `agentListUndo`); refused when a newer change was recorded since. */
+  agentUndoLast: async (expected: number) =>
     invoke<{
       path: string;
       kind: string;
@@ -1009,7 +1013,10 @@ export const api = {
       moved_from?: string;
       /** What the undo could not do, when it did only part of the change back. */
       note?: string;
-    }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
+    }>("agent_undo_last", {
+      approval: await mintApproval("agent_undo_last"),
+      expected,
+    }),
   agentClearUndoStack: () => invoke<void>("agent_clear_undo_stack"),
   agentGitStatus: (path?: string) =>
     invoke<GitResult>("agent_git_status", { path: path ?? null }),

@@ -12,7 +12,7 @@ import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
 import type { EgressGuard } from "./egress";
-import type { ComputerUseTarget, RunOrigin } from "./types";
+import type { ComputerUseTarget, RunOrigin, UndoTarget } from "./types";
 import {
   DEFAULT_PERMISSIONS,
   checkToolPermission,
@@ -778,6 +778,9 @@ export interface ExecuteToolOptions {
   /** For desktop input: where the approval said it lands. Typing and keys
    *  are refused without the app it named. */
   computerUse?: ComputerUseTarget;
+  /** For `agent_undo`: the entry the approval named; nothing else is
+   *  reverted. */
+  undo?: UndoTarget;
 }
 
 /** Result of a call made after its run was stopped: it did not run. */

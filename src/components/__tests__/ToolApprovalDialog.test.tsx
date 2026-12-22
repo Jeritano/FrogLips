@@ -359,6 +359,37 @@ describe("ToolApprovalDialog", () => {
     expect(q('[data-testid="agent-confirm-input-app"]')).toBeNull();
   });
 
+  it("names the change an undo reverts, and for a move from where to where", () => {
+    const { queue } = mount();
+    act(
+      () =>
+        void queue().request("agent_undo", {}, "destructive", {
+          undo: {
+            id: 3,
+            path: "/w/new/name.txt",
+            kind: "move_path",
+            moved_from: "/w/old/name.txt",
+            was_absent: false,
+            folder: false,
+          },
+        }),
+    );
+    const chip = q('[data-testid="agent-confirm-undo"]')!.textContent ?? "";
+    expect(chip).toContain("Moves /w/new/name.txt back to /w/old/name.txt");
+    expect(chip).toContain("move_path");
+    expect(chip).toContain("if a newer one is recorded before you answer, nothing is");
+    act(() => void queue().settleAll({ approve: false, reason: "aborted" }));
+    act(
+      () =>
+        void queue().request("agent_undo", {}, "destructive", {
+          undo: { id: 4, path: "/w/made.txt", kind: "write_file", was_absent: true, folder: false },
+        }),
+    );
+    expect(q('[data-testid="agent-confirm-undo"]')!.textContent).toContain(
+      "Deletes /w/made.txt, which write_file created",
+    );
+  });
+
   it("says before a delete when undo can bring it back", () => {
     const { queue } = mount();
     act(() => void queue().request("delete_path", { path: "/w/notes.txt" }, "destructive"));

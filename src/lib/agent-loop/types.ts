@@ -140,6 +140,8 @@ export interface ConfirmContext {
   egress?: EgressTarget;
   /** For desktop input: where it lands, as the approval names it. */
   computerUse?: ComputerUseTarget;
+  /** For `agent_undo`: the change it reverts, as the approval names it. */
+  undo?: UndoTarget;
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;
@@ -147,6 +149,21 @@ export interface ConfirmContext {
   origin?: RunOrigin;
   /** Aborts when that run stops; the request is then withdrawn. */
   signal?: AbortSignal;
+}
+
+/** The undo entry an `agent_undo` approval names: the newest one when the
+ *  approval was asked. Only that entry is reverted. */
+export interface UndoTarget {
+  id: number;
+  path: string;
+  kind: string;
+  /** A move: the entry goes back here. */
+  moved_from?: string;
+  /** The change made the file, so undo deletes it. */
+  was_absent: boolean;
+  /** Undo recreates a deleted folder, or writes back what a delete removed
+   *  from it. */
+  folder: boolean;
 }
 
 /**

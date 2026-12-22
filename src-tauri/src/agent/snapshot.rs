@@ -381,7 +381,12 @@ struct Entry {
     /// Free-form label describing what produced the snapshot
     /// (`write_file` / `edit_file` / `multi_edit`).
     kind: &'static str,
+    /// Names this entry and no other, for the lifetime of the app.
+    id: u64,
 }
+
+/// The id of the next entry.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Canonical of the parent directory of `p`, or `None` if `p` has no parent
 /// or the parent does not currently resolve. Stored at capture time and
@@ -446,6 +451,7 @@ fn push(path: &Path, prior: PriorState, kind: &'static str) {
         canonical_parent,
         taken_at_ms: now_ms(),
         kind,
+        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });
     let mut total: usize = s.iter().map(entry_bytes).sum();
     while s.len() > 1 && (s.len() > MAX_ENTRIES || total > MAX_STACK_BYTES) {
@@ -563,6 +569,8 @@ pub fn capture_file(path: &Path, kind: &'static str) -> bool {
 
 #[derive(Serialize)]
 pub struct UndoEntry {
+    /// What [`undo_newest`] is given to revert this entry.
+    pub id: u64,
     pub path: String,
     pub kind: &'static str,
     pub taken_at_ms: u64,
@@ -583,6 +591,7 @@ pub fn list_undo() -> Vec<UndoEntry> {
     s.iter()
         .rev()
         .map(|e| UndoEntry {
+            id: e.id,
             path: e.path.to_string_lossy().into_owned(),
             kind: e.kind,
             taken_at_ms: e.taken_at_ms,
@@ -636,18 +645,38 @@ fn gate(checked: Result<(), String>) -> Result<(), Refusal> {
     checked.map_err(|e| Refusal::Keep(format!("undo refused: {e}")))
 }
 
-/// Restore the most recent snapshot: write the file back, delete a file the
-/// change created, or recreate a deleted folder. The entry leaves the stack
-/// only when the restore happened or can never happen; otherwise it stays so
-/// the undo can be tried again. Returns the entry that was restored so the
-/// caller can surface "Reverted X" to the user.
+/// Restore the most recent snapshot, whatever it is (tests only; the app
+/// reverts the entry the person was shown, see [`undo_newest`]).
+#[cfg(test)]
 pub fn undo_last() -> Result<UndoResult, String> {
+    undo_top(None)
+}
+
+/// Restore the most recent snapshot when it is entry `id` (from
+/// [`list_undo`]), the one the person was shown: write the file back, delete
+/// a file the change created, recreate a deleted folder or move an entry
+/// back. When a newer change was recorded since, or `id` is gone, nothing is
+/// undone. The entry leaves the stack only when the restore happened or can
+/// never happen; otherwise it stays so the undo can be tried again. Returns
+/// the entry that was restored so the caller can surface "Reverted X".
+pub fn undo_newest(id: u64) -> Result<UndoResult, String> {
+    undo_top(Some(id))
+}
+
+fn undo_top(expected: Option<u64>) -> Result<UndoResult, String> {
     // Held throughout, so no snapshot is pushed between the restore and the
     // pop that follows it.
     let mut stack = STACK.lock();
     let Some(entry) = stack.back() else {
         return Err("nothing to undo".into());
     };
+    if expected.is_some_and(|id| id != entry.id) {
+        return Err(
+            "the most recent change is no longer the one that was shown for this undo, so \
+             nothing was undone; look at what undo would revert now and ask again"
+                .into(),
+        );
+    }
     match restore(entry) {
         Ok(done) => {
             stack.pop_back();
@@ -962,6 +991,39 @@ mod tests {
         let r = undo_last().unwrap();
         assert_eq!(r.restored_bytes, b"hello".len());
         assert_eq!(std::fs::read(&p).unwrap(), b"hello");
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    /// Undo reverts the entry that was shown, and nothing when a newer change
+    /// was recorded since.
+    #[test]
+    fn undo_reverts_only_the_entry_that_was_shown() {
+        let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
+        clear();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        workspace_at(&root);
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        std::fs::write(&a, b"a1").unwrap();
+        capture(&a, "test");
+        std::fs::write(&a, b"a2").unwrap();
+        let shown = list_undo()[0].id;
+        std::fs::write(&b, b"b1").unwrap();
+        capture(&b, "test");
+        std::fs::write(&b, b"b2").unwrap();
+        let err = undo_newest(shown).err().unwrap();
+        assert!(err.contains("nothing was undone"), "{err}");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b2");
+        assert_eq!(list_undo().len(), 2);
+        let newest = list_undo()[0].id;
+        assert_ne!(newest, shown);
+        undo_newest(newest).unwrap();
+        assert_eq!(std::fs::read(&b).unwrap(), b"b1");
+        let r = undo_newest(shown).unwrap();
+        assert_eq!(r.path, a.to_string_lossy());
+        assert_eq!(std::fs::read(&a).unwrap(), b"a1");
+        assert!(undo_newest(shown).is_err());
         crate::agent::workspace::set_root_for_tests(None).unwrap();
     }
 
