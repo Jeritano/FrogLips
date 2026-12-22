@@ -236,8 +236,9 @@ fn proxy_given(cmd: &Command) -> Option<String> {
     })
 }
 
-/// Start the service detached and record it. Callers hold [`LOCK`].
-fn spawn_recorded(service: &Service) -> Result<()> {
+/// Start the service detached and record it; the process it started, or
+/// `None` when that exited at once. Callers hold [`LOCK`].
+fn spawn_recorded(service: &Service) -> Result<Option<Started>> {
     let mut cmd = (service.command)()?;
     let proxy = proxy_given(&cmd);
     let child = cmd
@@ -248,11 +249,11 @@ fn spawn_recorded(service: &Service) -> Result<()> {
         .spawn()
         .context("spawn `ollama serve` (is ollama installed?)")?;
     let Some(pid) = child.id() else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(running) = identity(pid) else {
         // Exited at once, for example because another service took the port.
-        return Ok(());
+        return Ok(None);
     };
     let record = Started {
         pid,
@@ -269,7 +270,7 @@ fn spawn_recorded(service: &Service) -> Result<()> {
             serde_json::json!({ "error": e.to_string() }),
         );
     }
-    Ok(())
+    Ok(Some(record))
 }
 
 /// Start the service when nothing listens on its port. Returns without
@@ -279,7 +280,7 @@ pub(crate) async fn start_if_closed(service: &Service) -> Result<()> {
     if port_open(service.port).await {
         return Ok(());
     }
-    spawn_recorded(service)
+    spawn_recorded(service).map(|_| ())
 }
 
 /// Ask our process to quit and wait until it has exited and the port is free.
@@ -359,23 +360,21 @@ pub(crate) async fn restart_if_off_proxy(service: &Service) -> Result<Restart> {
     if let Err(reason) = crate::net::check_not_held() {
         return Ok(Restart::Stopped(reason));
     }
-    if let Err(e) = spawn_recorded(service) {
-        return Ok(Restart::Stopped(format!("{e:#}")));
-    }
-    let deadline = tokio::time::Instant::now() + START_WAIT;
-    while !port_open(service.port).await {
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(Restart::Stopped(
-                "the Ollama service did not start again in time".to_string(),
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let started = match spawn_recorded(service) {
+        Ok(started) => started,
+        Err(e) => return Ok(Restart::Stopped(format!("{e:#}"))),
+    };
     // Restarted only when the process it started is the one listening.
-    if !started_one_listens(service).await {
-        return Ok(Restart::Stopped(TAKEN.to_string()));
-    }
-    Ok(Restart::Restarted)
+    Ok(
+        match came_up(service.port, started.as_ref(), START_WAIT).await {
+            CameUp::Listening => Restart::Restarted,
+            CameUp::Taken => Restart::Stopped(TAKEN.to_string()),
+            CameUp::Exited => Restart::Stopped(EXITED.to_string()),
+            CameUp::Late => {
+                Restart::Stopped("the Ollama service did not start again in time".to_string())
+            }
+        },
+    )
 }
 
 /// Why a restarted service was not used.
@@ -383,22 +382,58 @@ const TAKEN: &str = "another program took the Ollama port while the service Frog
                      started was stopped, so nothing is sent to it. Quit that program, \
                      then start the model again";
 
-/// Whether the process [`spawn_recorded`] recorded holds the service port.
-async fn started_one_listens(service: &Service) -> bool {
-    let Some(record) = read_record(&service.record) else {
-        return false;
-    };
-    let port = service.port;
-    for _ in 0..10 {
-        let pids = tokio::task::spawn_blocking(move || crate::listener::listening_pids(port))
+/// Why a restarted service is not running.
+const EXITED: &str = "the Ollama service stopped right after it started. Start the model \
+                      again";
+
+/// How a service [`spawn_recorded`] started came up.
+#[derive(Debug, PartialEq, Eq)]
+enum CameUp {
+    /// It holds the port.
+    Listening,
+    /// Another program holds the port.
+    Taken,
+    /// It exited, and nothing holds the port.
+    Exited,
+    /// It still runs, but nothing listened in time.
+    Late,
+}
+
+/// Wait until `started` holds `port`, exits, or `wait` has passed, and say
+/// which. Decided by process id and start time, never by the port alone.
+async fn came_up(port: u16, started: Option<&Started>, wait: Duration) -> CameUp {
+    let scan = || async move {
+        tokio::task::spawn_blocking(move || crate::listener::listening_pids(port))
             .await
-            .unwrap_or_default();
-        if pids.contains(&record.pid) {
-            return true;
+            .unwrap_or_default()
+    };
+    let alive = |s: &Started| identity(s.pid).is_some_and(|r| r.start == s.start);
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let pids = scan().await;
+        let ours = started.filter(|s| alive(s));
+        if ours.is_some_and(|s| pids.contains(&s.pid)) {
+            return CameUp::Listening;
+        }
+        if ours.is_none() || tokio::time::Instant::now() >= deadline {
+            // Look again, so a process that took the port just now is
+            // counted as listening and not as another program.
+            let pids = scan().await;
+            let ours = started.filter(|s| alive(s));
+            if ours.is_some_and(|s| pids.contains(&s.pid)) {
+                return CameUp::Listening;
+            }
+            let other = pids.iter().any(|p| ours.is_none_or(|s| s.pid != *p));
+            return if other || port_open(port).await {
+                CameUp::Taken
+            } else if ours.is_none() {
+                CameUp::Exited
+            } else {
+                CameUp::Late
+            };
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    false
 }
 
 /// [`restart_if_off_proxy`] for the real service, in the background, with the
@@ -571,7 +606,8 @@ mod tests {
     const FAKE: &str = "backend_process::ollama_service::tests::fake_ollama_service";
 
     /// Stands in for `ollama serve` when this test binary is started by the
-    /// test below: writes the proxy it got, then listens until stopped.
+    /// tests below: writes the proxy it got, then listens until stopped (or,
+    /// as asked, exits at once or waits before it listens).
     #[test]
     fn fake_ollama_service() {
         let (Ok(port), Ok(out)) = (
@@ -580,18 +616,33 @@ mod tests {
         ) else {
             return;
         };
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap();
         let proxy = std::env::var("ALL_PROXY").unwrap_or_default();
+        if std::env::var_os("FROGLIPS_FAKE_OLLAMA_EXIT").is_some() {
+            return;
+        }
+        if let Some(ms) = std::env::var("FROGLIPS_FAKE_OLLAMA_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         std::fs::write(out, proxy).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap();
         for conn in listener.incoming() {
             drop(conn);
         }
     }
 
     fn fake_service(dir: &Path, port: u16) -> Service {
+        fake_service_with(dir, port, &[])
+    }
+
+    /// [`fake_service`] whose stand-in also gets `env`.
+    fn fake_service_with(dir: &Path, port: u16, env: &[(&'static str, &'static str)]) -> Service {
         let exe = std::env::current_exe().unwrap();
         let program = exe.file_name().unwrap().to_string_lossy().into_owned();
         let out = dir.join("proxy-seen");
+        let env = env.to_vec();
         Service {
             record: record_path(&dir.join("settings.json")),
             port,
@@ -600,10 +651,43 @@ mod tests {
                 let mut cmd = super::super::ollama_daemon_command_with(exe.as_os_str(), None)?;
                 cmd.args(["--exact", FAKE, "--nocapture", "--test-threads=1"])
                     .env("FROGLIPS_FAKE_OLLAMA_PORT", port.to_string())
-                    .env("FROGLIPS_FAKE_OLLAMA_OUT", &out);
+                    .env("FROGLIPS_FAKE_OLLAMA_OUT", &out)
+                    .envs(env.iter().copied());
                 Ok(cmd)
             }),
         }
+    }
+
+    /// Stop the stand-ins listening on `port`.
+    #[cfg(target_os = "macos")]
+    fn stop_stand_ins(port: u16) {
+        for pid in crate::listener::listening_pids(port) {
+            if pid != std::process::id() {
+                // SAFETY: plain syscall on a stand-in this test started.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    /// A stand-in started on a free port and listening there, with its record.
+    #[cfg(target_os = "macos")]
+    async fn running_stand_in(dir: &Path) -> (Service, Started) {
+        // Another test may take the free port first; the stand-in then exits.
+        for _ in 0..5 {
+            let service = fake_service(dir, free_port());
+            remove_record(&service.record);
+            start_if_closed(&service).await.unwrap();
+            wait_listening(service.port).await;
+            let Some(started) = read_record(&service.record) else {
+                continue;
+            };
+            if crate::listener::listening_pids(service.port).contains(&started.pid) {
+                return (service, started);
+            }
+        }
+        panic!("no free port held long enough");
     }
 
     async fn wait_listening(port: u16) {
@@ -673,44 +757,97 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn a_restart_counts_only_when_the_started_process_holds_the_port() {
+    async fn a_started_service_counts_only_when_its_own_process_holds_the_port() {
         let dir = temp_dir();
         crate::net::set_proxy(None);
-        // Another test may take the free port first; the stand-in then exits.
-        let mut attempts = 0;
-        let (service, started) = loop {
-            attempts += 1;
-            assert!(attempts <= 5, "no free port held long enough");
-            let service = fake_service(&dir.0, free_port());
-            remove_record(&service.record);
-            start_if_closed(&service).await.unwrap();
-            wait_listening(service.port).await;
-            let Some(started) = read_record(&service.record) else {
-                continue;
-            };
-            if started_one_listens(&service).await {
-                break (service, started);
-            }
-            assert!(
-                identity(started.pid).is_none(),
-                "the stand-in runs but does not listen"
-            );
-        };
-        // The record names a live process that does not hold the port.
+        let (service, started) = running_stand_in(&dir.0).await;
+        let wait = Duration::from_millis(500);
+        assert_eq!(
+            came_up(service.port, Some(&started), wait).await,
+            CameUp::Listening
+        );
+        // A live process that does not hold the port, or none at all, while
+        // the stand-in holds it.
         let me = std::process::id();
         let other = Started {
             pid: me,
             start: identity(me).unwrap().start,
             proxy: None,
         };
-        write_record(&service.record, &other).unwrap();
-        assert!(!started_one_listens(&service).await);
-        remove_record(&service.record);
-        assert!(!started_one_listens(&service).await);
-        // SAFETY: plain syscall on the stand-in this test started.
-        unsafe {
-            libc::kill(started.pid as libc::pid_t, libc::SIGTERM);
-        }
+        assert_eq!(
+            came_up(service.port, Some(&other), wait).await,
+            CameUp::Taken
+        );
+        assert_eq!(came_up(service.port, None, wait).await, CameUp::Taken);
+        // A later process under the same id is not the one started.
+        let earlier = Started {
+            start: (started.start.0.saturating_sub(1), started.start.1),
+            ..started.clone()
+        };
+        assert_eq!(
+            came_up(service.port, Some(&earlier), wait).await,
+            CameUp::Taken
+        );
+        // Nothing on the port: still starting, or gone.
+        let free = free_port();
+        assert_eq!(came_up(free, Some(&other), wait).await, CameUp::Late);
+        assert_eq!(came_up(free, None, wait).await, CameUp::Exited);
+        stop_stand_ins(service.port);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_restarted_service_that_takes_a_while_to_listen_is_restarted() {
+        let dir = temp_dir();
+        crate::net::set_proxy(None);
+        let (first, _) = running_stand_in(&dir.0).await;
+        let slow = fake_service_with(
+            &dir.0,
+            first.port,
+            &[("FROGLIPS_FAKE_OLLAMA_DELAY_MS", "2500")],
+        );
+        crate::net::set_proxy(Some(TOR.into()));
+        let got = restart_if_off_proxy(&slow).await.unwrap();
+        crate::net::set_proxy(None);
+        assert_eq!(got, Restart::Restarted);
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("proxy-seen")).unwrap(),
+            TOR
+        );
+        stop_stand_ins(first.port);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_restarted_service_counts_even_when_its_record_cannot_be_written() {
+        let dir = temp_dir();
+        crate::net::set_proxy(None);
+        let (service, _) = running_stand_in(&dir.0).await;
+        let tmp = service.record.with_extension("json.tmp");
+        std::fs::create_dir_all(tmp.join("blocked")).unwrap();
+        crate::net::set_proxy(Some(TOR.into()));
+        let got = restart_if_off_proxy(&service).await.unwrap();
+        crate::net::set_proxy(None);
+        assert_eq!(got, Restart::Restarted);
+        assert!(read_record(&service.record).is_none());
+        stop_stand_ins(service.port);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_restarted_service_that_exits_at_once_says_so_without_waiting() {
+        let dir = temp_dir();
+        crate::net::set_proxy(None);
+        let (first, _) = running_stand_in(&dir.0).await;
+        let quits = fake_service_with(&dir.0, first.port, &[("FROGLIPS_FAKE_OLLAMA_EXIT", "1")]);
+        crate::net::set_proxy(Some(TOR.into()));
+        let began = std::time::Instant::now();
+        let got = restart_if_off_proxy(&quits).await.unwrap();
+        crate::net::set_proxy(None);
+        assert_eq!(got, Restart::Stopped(EXITED.to_string()));
+        assert!(began.elapsed() < START_WAIT / 2, "{:?}", began.elapsed());
+        assert!(!port_open(first.port).await);
     }
 
     #[tokio::test]
