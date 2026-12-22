@@ -1009,7 +1009,10 @@ function texWithinBounds(
 }
 
 const katexCache = new Map<string, string>();
-function renderTex(tex: string, display: boolean): string {
+/** Typeset `source`. The result holds none of the characters that reorder
+ *  text, whether the source holds them or a command such as \char builds them. */
+function renderTex(source: string, display: boolean): string {
+  const tex = stripDirectionChars(source);
   const key = (display ? "D:" : "I:") + tex;
   const hit = katexCache.get(key);
   if (hit !== undefined) return hit;
@@ -1038,7 +1041,7 @@ function renderTex(tex: string, display: boolean): string {
     html = texPlaceholder(tex, display);
   } else {
     try {
-      html = katexMod.renderToString(tex, settings);
+      html = stripDirectionChars(katexMod.renderToString(tex, settings));
     } catch {
       // Non-parse failures (e.g. stack exhaustion) fall back to raw TeX.
       html = texPlaceholder(tex, display);
@@ -1271,8 +1274,7 @@ export function renderMathPlaceholders(
         // katex.renderToString output over a plain TeX string (see the
         // sanitizer note in the section header above).
         const host = doc.createElement("span");
-        // A formula is drawn without the characters that reorder text.
-        host.innerHTML = renderTex(stripDirectionChars(seg.tex), seg.display);
+        host.innerHTML = renderTex(seg.tex, seg.display);
         while (host.firstChild) frag.appendChild(host.firstChild);
       }
       last = m.index + m[0].length;

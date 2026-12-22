@@ -113,3 +113,36 @@ describe("characters that reorder chat text outside code", () => {
     expect(root.querySelector("p")!.textContent).toBe(md);
   });
 });
+
+describe("characters that reorder text in a typeset formula", () => {
+  async function katexLoaded(): Promise<void> {
+    for (let i = 0; i < 50; i++) {
+      if (renderMarkdown("$1$").includes('class="katex"')) return;
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    throw new Error("KaTeX did not load in the test");
+  }
+  const DIRECTION = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+
+  it.each([
+    ["a character code in hex", '$\\text{\\char"202E abc}$'],
+    ["a character code in decimal", "$\\char8238 x$"],
+    ["a character code in octal", "$\\char'20056 x$"],
+    ["an isolate from a macro", '$\\def\\r{\\char"2067}\\text{\\r xyz\\char"2069}$'],
+    ["a direction mark", '$\\text{ab\\char"200F cd}$'],
+    ["a literal control in the source", `$\\text{a${RLO}b}$`],
+  ])("draws none when built from %s", async (_name, md) => {
+    await katexLoaded();
+    const out = renderMarkdown(`Run ${md} now`);
+    expect(out).toContain('class="katex"');
+    expect(DIRECTION.test(out)).toBe(false);
+  });
+
+  it("still typesets an ordinary formula and right-to-left letters", async () => {
+    await katexLoaded();
+    const root = dom(renderMarkdown('Area $\\pi r^2$ and $\\text{\\char"5D0}$'));
+    expect(root.querySelectorAll(".katex").length).toBe(2);
+    expect(root.querySelector(".katex-html")!.textContent).toContain("π");
+    expect(root.innerHTML).toContain(ch(0x5d0));
+  });
+});
