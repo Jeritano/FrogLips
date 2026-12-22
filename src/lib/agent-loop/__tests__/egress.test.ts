@@ -283,6 +283,27 @@ describe("EgressGuard", () => {
     expect((await g.authorize(...fetch("https://listed.test/"))).ok).toBe(true);
   });
 
+  it("counts spellings of the listed host that name the same site, and no sub-domain", async () => {
+    const g = new EgressGuard(
+      createEgressState(),
+      { mode: "deny", allowedHosts: ["docs.example.com"] },
+      asked({ approve: true, reason: "user_allow" }),
+    );
+    g.noteResult("read_file");
+    const fullWidth = "\uFF44\uFF4F\uFF43\uFF53.example.com";
+    for (const url of [
+      "https://DOCS.Example.com/",
+      "https://docs.example.com./",
+      "https://www.docs.example.com/",
+      `https://${fullWidth}/`,
+    ]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(true);
+    }
+    for (const url of ["https://api.docs.example.com/", "https://example.com/"]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(false);
+    }
+  });
+
   it("subagents share what the run has read", async () => {
     const parent = createEgressState();
     const child = openEgressState({ egressState: parent, conversationId: 1 }, [
