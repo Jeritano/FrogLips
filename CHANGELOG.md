@@ -244,11 +244,11 @@ longer use a proxy from macOS network settings.
   files those programs need, and a link inside the workspace lets it read
   nothing more. One that fails because a read was refused gets a note in its
   error output saying why. Name the path in a command you approve to read it.
-- **The approval window waits for you.** It opens at the top with **Deny**
-  focused, and on a long request **Allow** stays off ("Scroll to the end to
-  enable Allow") until it has been scrolled to the end with the trackpad,
-  mouse or keyboard (Tab reaches the request). Long writes and edits are shown
-  in full, so the window can be much longer than before.
+- **Allow in the approval window waits on long requests.** It opens at the
+  top with **Deny** focused, and on a long request **Allow** stays off
+  ("Scroll to the end to enable Allow") until it has been scrolled to the end
+  with the trackpad, mouse or keyboard (Tab reaches the request). Long writes
+  and edits are shown in full, so the window can be much longer than before.
 - **Launching an app always asks** in chat and shows where the app is and who
   signed it. Only apps in places the sandbox write-protects start, such as the
   system's folders, `/Applications`, `~/Applications` and Homebrew; an app
@@ -368,9 +368,12 @@ start and older versions cannot open it afterwards.
   approving each change, commands that run project code (`npm test`,
   `cargo build`, `make`) ask again in that project. This is remembered across
   restarts and in every window.
-- Reading the clipboard now asks. Setting it and saving a memory ask every
-  time, and no blanket approval covers them. `clipboard_get` does not return
-  clipboard content a password manager marks as concealed.
+- Reading the clipboard with the `clipboard_get` tool now asks. The
+  `clipboard_set` and `remember` tools ask every time, and no blanket approval
+  covers them. `clipboard_get` does not return clipboard content a password
+  manager marks as concealed. These rules cover the clipboard tools; a command
+  you approve uses the clipboard like any other program, so approve only
+  commands you trust.
 - `http_request` and `call_api` calls with `PUT`, `PATCH` or `DELETE` always
   ask, even with session approvals on.
 - Computer Use clicks, drags, scrolls, typing and key presses ask every time.
@@ -390,12 +393,13 @@ start and older versions cannot open it afterwards.
 - After a task holds content, a redirect to another site is reported to the
   agent instead of followed, and the browser tool stops a page from moving to
   another site before that site is contacted.
-- One checked, proxy-aware route carries outbound traffic: web tools, the
-  browser tool (every connection Chrome makes is checked inside the app),
-  cloud APIs, custom backends, remote MCP servers, model catalogs and
-  downloads, chat connectors and the updater. The address check also covers
-  short and hexadecimal IPv4 spellings, IPv4 inside IPv6, carrier-grade NAT
-  and reserved ranges. The app window itself can connect only to this Mac.
+- One proxy-aware route carries outbound traffic: web tools, the browser tool
+  (every connection Chrome makes is checked inside the app), cloud APIs,
+  custom backends, remote MCP servers, model catalogs and downloads, chat
+  connectors and the updater. The address check used by the web tools, the
+  browser tool, custom backends and remote MCP servers now also covers short
+  and hexadecimal IPv4 spellings, IPv4 inside IPv6, carrier-grade NAT and
+  reserved ranges. The app window itself can connect only to this Mac.
 - With a proxy set, shell and code commands get the proxy and the sandbox
   refuses their direct connections. If the proxy choice cannot be read at
   startup, requests that would use it wait until you save a choice in the
@@ -411,8 +415,8 @@ start and older versions cannot open it afterwards.
   characters shown as codes and a value that is a single credential shown by
   kind, length and last four characters. You are asked again when any of these
   change.
-- Variable values (tokens, keys) are kept in the macOS Keychain, tied to the
-  server's program, arguments and variables.
+- Variable values (tokens, keys) are kept in the macOS Keychain when it can be
+  used, tied to the server's program, arguments and variables.
 - The tool list a server sends is recorded at the first connection; if it
   changes later, its tools stay off until you review and accept the new list.
   Tool descriptions are kept out of the system prompt.
@@ -508,11 +512,11 @@ start and older versions cannot open it afterwards.
   already deleted, and rebuilds the message search index once.
 - **New confirmations:** requests to sites you did not name once a task has
   read local content (tick **Allow <site> for this run** to stop repeats);
-  clipboard reads; commands that run project code after unasked changes;
-  moving a conversation to a cloud route; and Ollama Cloud chats while a proxy
-  is set, unless the Ollama service Froglips started uses it. Memory saves,
-  clipboard writes and Computer Use clicks and typing now ask every time, even
-  with approve-all or the per-task option.
+  clipboard reads with `clipboard_get`; commands that run project code after
+  unasked changes; moving a conversation to a cloud route; and Ollama Cloud
+  chats while a proxy is set, unless the Ollama service Froglips started uses
+  it. The `remember` and `clipboard_set` tools and Computer Use clicks and
+  typing now ask every time, even with approve-all or the per-task option.
 - **Allow** stays inactive for a moment after a request appears, and on a long
   request until it has been scrolled to its end. "Allow all remaining actions
   for this task" is now **Allow remaining routine actions for this task** and
@@ -529,9 +533,10 @@ start and older versions cannot open it afterwards.
   agent could change, such as `npx` installed with nvm, is refused with a
   message naming the file it found. Use a copy from Homebrew, the system
   folders or `~/.local/bin`.
-- **MCP secrets live in the Keychain.** Variable values move out of
-  settings.json on first start. They are used only with the same program,
-  arguments and variables; change those and you enter the values again.
+- **MCP secrets move to the Keychain.** Variable values move out of
+  settings.json on first start when the Keychain can store them. They are
+  used only with the same program, arguments and variables; change those and
+  you enter the values again.
 - When a server's tool list changes, its row shows **tool list changed** and
   its tools stay off until you click **Accept and turn on**.
 - Changing a custom backend's or remote MCP server's address drops its stored

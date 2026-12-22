@@ -21,8 +21,9 @@ kubectl, whatever). Options:
 
 MCP is the extension story. Users add MCP servers via
 `settings.mcp_servers[]`; Froglips spawns them with `env_clear()` +
-allowlist (variable values from the Keychain), after a native confirmation of
-the exact launch, lists their tools, presents them to the agent.
+allowlist (variable values from the Keychain by default), after a native
+confirmation of the exact launch, lists their tools, presents them to the
+agent.
 
 No first-party Rust/TS plugin API for v1.x. Everything that wants to
 be an extension is an MCP server.

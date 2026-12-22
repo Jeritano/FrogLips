@@ -107,8 +107,8 @@ A few implementation notes for the HN crowd:
   require an approval token (SHA-256-bound to the call) minted only after a human
   confirms, and shell/code run under `sandbox-exec` with a credential-deny
   profile. It's been through several adversarial security passes.
-- Secrets (API keys, bot tokens) live in the macOS Keychain, never in settings
-  on disk.
+- Secrets (API keys, bot tokens) live in the macOS Keychain by default; if it
+  can't be used, they are kept in a file only your account can read.
 - Releases are Developer-ID signed + Apple-notarized with a signed auto-updater.
 
 Repo: https://github.com/Jeritano/FrogLips

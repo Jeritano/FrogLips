@@ -104,12 +104,21 @@ cat > /tmp/latest.json <<EOF
 }
 EOF
 
-# 2. Tag the commit that was built (committed before `npm run release`)
+# 2. Write the checksum manifest and sign it with the updater key. The Tauri
+#    signer writes a base64-wrapped minisign signature (SHA256SUMS.sig);
+#    publish it as SHA256SUMS.minisig.
+B=src-tauri/target/release/bundle
+( cd "$B/dmg" && shasum -a 256 "Froglips_${VERSION}_aarch64.dmg"
+  cd ../macos && shasum -a 256 Froglips.app.tar.gz ) > /tmp/SHA256SUMS
+npx @tauri-apps/cli signer sign --private-key-path ~/.tauri/froglips.key /tmp/SHA256SUMS
+mv /tmp/SHA256SUMS.sig /tmp/SHA256SUMS.minisig
+
+# 3. Tag the commit that was built (committed before `npm run release`)
 git status --porcelain   # must print nothing
 git tag -a v${VERSION} -m "v${VERSION} — <summary>"
 git push origin main v${VERSION}
 
-# 3. Create the GitHub release with all four assets.
+# 4. Create the GitHub release with all six assets.
 #    --notes-file CHANGELOG-derived notes keeps this consistent with the tagged
 #    CI path (see "Release notes" below). To mirror CI exactly, extract just
 #    this version's section first:
@@ -120,7 +129,9 @@ gh release create v${VERSION} \
   src-tauri/target/release/bundle/macos/Froglips.app.tar.gz \
   src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig \
   src-tauri/target/release/bundle/dmg/Froglips_${VERSION}_aarch64.dmg \
-  /tmp/latest.json
+  /tmp/latest.json \
+  /tmp/SHA256SUMS \
+  /tmp/SHA256SUMS.minisig
 ```
 
 ### Release notes (auto-derived from CHANGELOG)
@@ -218,25 +229,30 @@ clients with the flag will refuse it (the release script enforces this).
 
 This is documented behaviour, not a bug. The minisign signature on every DMG protects against a *tampered* binary; it cannot retroactively expire a *legitimate older* binary.
 
-The tagged `release.yml` CI workflow additionally publishes a `SHA256SUMS`
-file alongside the binaries so downloads can be integrity-verified, plus a
-detached minisign signature `SHA256SUMS.minisig` over that manifest (signed
-with the same key used for updater bundles — see "Signing key" below).
+Every release also carries a `SHA256SUMS` file covering its downloads, so they
+can be integrity-verified, plus a detached minisign signature
+`SHA256SUMS.minisig` over that manifest (signed with the same key used for
+updater bundles — see "Signing key" below), whether the release is cut locally
+(`scripts/release.sh` plus the publish step above) or by the manual
+`release.yml` workflow. The local publish step signs with the Tauri signer, so
+its `.minisig` is base64-wrapped; the steps below unwrap it.
 
 ### Verifying a downloaded release
 
 ```bash
-# 1. Verify the manifest signature against the project's minisign pubkey.
-#    PUBKEY is the same value embedded in tauri.conf.json under
-#    plugins.updater.pubkey (base64-decoded if necessary — the
-#    `minisign -P <pubkey>` form takes the raw key string).
-minisign -V -P "<MINISIGN_PUBKEY>" -m SHA256SUMS
-
-# 2. Now that SHA256SUMS itself is trusted, verify the asset hashes.
-sha256sum -c SHA256SUMS
+# 1. Get the public key (second line of the decoded updater key in tauri.conf.json)
+PK=$(echo "<plugins.updater.pubkey value>" | base64 -d | tail -1)
+# 2. The .minisig is base64-wrapped by the Tauri signer; unwrap it, then verify
+base64 -d < SHA256SUMS.minisig > SHA256SUMS.sig
+minisign -V -P "$PK" -m SHA256SUMS -x SHA256SUMS.sig
+# 3. Now that SHA256SUMS is trusted, check the files you downloaded
+shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
-If step 1 fails, **do not trust** the hashes in step 2 — the manifest may
+If the first line of `SHA256SUMS.minisig` already starts with
+`untrusted comment:`, skip the base64 step and pass `-x SHA256SUMS.minisig`.
+
+If step 2 fails, **do not trust** the hashes in step 3 — the manifest may
 have been tampered with after the release was published.
 
 ## Signing key
@@ -297,8 +313,9 @@ verify and auto-update onto the new key:
    - Sign each `.tar.gz` again with the new key using
      `npx tauri signer sign --private-key-path ~/.tauri/froglips-NEW.key --app-version <version> <file>`
      (the updater requires the version in the signature), rename the output
-     to `*.sig.new`, and run `minisign -S -s ~/.tauri/froglips-NEW.key -m SHA256SUMS`
-     for `SHA256SUMS.minisig.new`.
+     to `*.sig.new`, and run
+     `npx @tauri-apps/cli signer sign --private-key-path ~/.tauri/froglips-NEW.key SHA256SUMS`
+     and rename `SHA256SUMS.sig` to `SHA256SUMS.minisig.new`.
    - Upload both `*.sig` (old) and `*.sig.new` (new) to the release.
    - `latest.json` still references the **old** signature so existing
      installs can update; new installs (which ship the new pubkey in their
@@ -420,5 +437,5 @@ Mismatch between the private key used at build time and the public key in `tauri
 - [ ] `npm run release` completes cleanly (including "Updater signature carries version")
 - [ ] App launches and version shows correctly in `About Froglips`
 - [ ] Git tag created on the built commit and pushed
-- [ ] GitHub release created with all four assets
+- [ ] GitHub release created with all six assets
 - [ ] In-app "Check for updates" finds and installs the release from the previous version

@@ -532,9 +532,9 @@ On **Installed**, click **+ Add manually** and choose a type:
   start downloads its package (and, for `uvx`, a Python) even if you have it
   installed already. The command and args are saved in
   Froglips's settings file; the env values are stored in the **macOS
-  Keychain** (the settings file only notes that a value is set). Saved values
-  are given only to the same command and arguments: if those change, the
-  values are dropped and you enter them again.
+  Keychain** when it can be used, otherwise in a file only your account can
+  read. Saved values are given only to the same command and arguments: if
+  those change, the values are dropped and you enter them again.
 - **Remote (URL)** — a **name** and a streamable-HTTP endpoint URL
   (`https://…/mcp`). An optional **bearer token** is stored in the **macOS
   Keychain** (with a `0600`-file fallback), never in plaintext settings. A
