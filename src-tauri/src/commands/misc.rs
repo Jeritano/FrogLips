@@ -145,9 +145,9 @@ pub fn reveal_log_dir(app: tauri::AppHandle) -> Result<(), String> {
 ///   * the joined path is canonicalized and must stay UNDER the canonical
 ///     corpus root (defeats `..` traversal and symlink escape); and
 ///   * a path that canonicalizes into a protected/credential location
-///     (`~/.ssh`, the Keychain dir, …) is refused via `is_protected_read_path`,
-///     matching the ingest-time confinement so an indexed-then-moved symlink
-///     can't be reopened into a protected file; and
+///     (`~/.ssh`, the Keychain dir, …), or that indexing now refuses, is
+///     refused via `rag::refuses_file`, matching the ingest-time confinement so
+///     an indexed-then-moved symlink can't be reopened into a protected file; and
 ///   * the real file must be a regular file of a type RAG ingests.
 ///
 /// Byte-range jump (`RagHit.start_byte`) is NOT honored: there is no portable
@@ -187,8 +187,9 @@ pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), S
             anyhow::bail!("resolved path escapes the corpus root");
         }
         // Never reopen into a protected/credential location even if a
-        // workspace-internal symlink canonicalized there.
-        if crate::agent::is_protected_read_path(&target) {
+        // workspace-internal symlink canonicalized there, nor a file the
+        // indexing rules now refuse.
+        if crate::rag::refuses_file(&root_canon, &target) {
             anyhow::bail!("path is in a protected location");
         }
         let regular = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file());

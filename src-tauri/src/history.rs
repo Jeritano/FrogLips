@@ -1436,6 +1436,14 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    // v37 — document indexes keep nothing of files the indexing rules now
+    // refuse (protected locations, credential names, the home settings area):
+    // corpora indexed under earlier rules lose those chunks, their index
+    // entries and fingerprints (see `rag::drop_refused_files_rung`).
+    Migration {
+        version: 37,
+        apply: crate::rag::drop_refused_files_rung,
+    },
 ];
 
 /// Add the additive `conv_id INTEGER` sibling column to `table`, preferring an
@@ -1948,7 +1956,9 @@ fn prepare_schema(conn: &Connection) -> Result<()> {
     // work and a fault in the derived vector index never stops the database
     // from opening. The v36 rung and the repair below remove the vectors of
     // rows those rungs deleted.
+    let before: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     setup_schema(conn)?;
+    let migrated = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != before;
     // A build/link without vec0 (or an SQLite too old) leaves VEC0_AVAILABLE
     // false → every vector query uses the linear fallback.
     match conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
@@ -1974,6 +1984,17 @@ fn prepare_schema(conn: &Connection) -> Result<()> {
             "ensure_vec_tables_present failed (non-fatal; linear fallback active)",
             serde_json::json!({ "error": e.to_string() }),
         );
+    }
+    // Rungs delete rows (a document index's refused files among them): copies
+    // of that text in the write-ahead log go too.
+    if migrated {
+        if let Err(e) = empty_wal(conn) {
+            crate::diagnostics::warn_with(
+                "db",
+                "write-ahead log not emptied after the schema update",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+        }
     }
     Ok(())
 }
@@ -4233,6 +4254,79 @@ mod tests {
         // Re-running the rung changes nothing.
         assert_eq!(purge_orphan_vec_rows(&conn).unwrap(), 0);
         assert_eq!(vec_ids(&conn), (vec![mem], vec![chunk]));
+    }
+
+    /// The v37 rung removes what a corpus stored for files indexing now
+    /// refuses (a credential name, a hidden entry), with their keyword index
+    /// entries, vectors and fingerprints, and keeps the other files. Running
+    /// it again changes nothing.
+    #[test]
+    fn v37_rung_drops_files_indexing_now_refuses() {
+        let conn = test_open_in_memory_with_vec();
+        run_migrations(&conn).expect("full schema");
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        conn.execute(
+            "INSERT INTO rag_corpora (name, root_path, chunk_count, created_at, updated_at)
+             VALUES ('c', ?1, 3, 0, 0)",
+            params![root.to_string_lossy()],
+        )
+        .unwrap();
+        let corpus = conn.last_insert_rowid();
+        let blob = crate::util::vec_to_blob(&[0.6f32, 0.8]);
+        let refused = [
+            format!("conf/credentials.{}", "toml"),
+            "docs/.notes.md".into(),
+        ];
+        let paths = [refused[0].as_str(), refused[1].as_str(), "docs/a.md"];
+        for (i, p) in paths.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
+                 VALUES (?1, ?2, 0, 1, ?3, ?4)",
+                params![corpus, p, format!("zqword{i} body"), blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rag_files (corpus_id, path, mtime_ms, size) VALUES (?1, ?2, 1, 1)",
+                params![corpus, p],
+            )
+            .unwrap();
+        }
+        let fts = crate::rag::RAG_FTS;
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE {fts} USING fts5(text, content='rag_chunks', content_rowid='id');
+             INSERT INTO {fts}({fts}) VALUES ('rebuild');"
+        ))
+        .unwrap();
+        if vec0_on(&conn) {
+            ensure_vec_tables_present(&conn).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 36;").unwrap();
+        run_migrations(&conn).expect("upgrade across v37");
+        assert_eq!(user_version(&conn), latest_version());
+
+        let strings = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(strings("SELECT path FROM rag_chunks"), ["docs/a.md"]);
+        assert_eq!(strings("SELECT path FROM rag_files"), ["docs/a.md"]);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT chunk_count FROM rag_corpora"), 1);
+        for (i, want) in [(0, 0), (1, 0), (2, 1)] {
+            let sql = format!("SELECT COUNT(*) FROM {fts} WHERE {fts} MATCH 'zqword{i}'");
+            assert_eq!(count(&sql), want, "keyword index entries of chunk {i}");
+        }
+        if vec0_on(&conn) {
+            let kept = count("SELECT id FROM rag_chunks");
+            assert_eq!(vec_ids(&conn).1, vec![kept]);
+        }
+        assert_eq!(crate::rag::drop_refused_files(&conn).unwrap(), 0);
+        assert_eq!(strings("SELECT path FROM rag_chunks"), ["docs/a.md"]);
     }
 
     /// Every boot repairs vectors left by a delete that skipped them, also on
