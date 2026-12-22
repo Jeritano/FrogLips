@@ -10,15 +10,16 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 Security hardening release. The shell sandbox now refuses commands' writes to
 far more of the places that programs outside it later run or load code from,
-simple reading commands you did not approve are kept to the workspace (most of
-your home folder when none is set), the folders the system and installed
-programs run and load from and a few files those programs need, undo covers
-folder deletes and moves, and on a long request **Allow** in the approval
-window works only once the whole request has been scrolled through with the
-trackpad, mouse or keyboard. Read "What you will notice" before updating: the
-conversation database is upgraded on first start and Froglips 0.14.37 and
-earlier cannot open it afterwards, and Froglips' own connections no longer use
-a proxy from macOS network settings.
+and simple reading commands you did not approve are kept to the workspace
+(most of your home folder when none is set), the folders the system and
+installed programs run and load from and a few files those programs need
+(both lower the risk rather than remove it); undo covers folder deletes and
+moves, and on a long request **Allow** in the approval window works only once
+the whole request has been scrolled through with the trackpad, mouse or
+keyboard. Read "What you will notice" before updating: the conversation
+database is upgraded on first start and Froglips 0.14.37 and earlier cannot
+open it afterwards, and Froglips' own connections no longer use a proxy from
+macOS network settings.
 
 ### What is safer now
 
@@ -93,11 +94,12 @@ a proxy from macOS network settings.
   folders the system and installed programs run and load from, its own
   program file, the temporary folder the agent's commands share, and the
   ignore files (`.gitignore` and the like) of the folders above the
-  workspace; never credential files or protected settings, and a link inside
-  the workspace lets it read nothing more. One you approve in the dialog also
-  reads the paths it names itself.
+  workspace; the sandbox refuses it credential files and protected settings,
+  and a link inside the workspace lets it read nothing more. One you approve
+  in the dialog also reads the paths it names itself.
   Background tasks and Flow verify commands count as approved only when you
-  allowed them there.
+  allowed them there. Like the rest of the sandbox, these read limits lower
+  the risk rather than remove it.
 - Under these rules `rg` still skips what your global git ignore file and
   ripgrep config tell it to skip.
 - Plain reading git commands you were not asked about are kept from protected
