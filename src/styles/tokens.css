@@ -111,6 +111,9 @@ html {
   --z-popover: 50;
   --z-toast: 60;
   --z-modal: 100;
+  /* Confirmations and questions (approvals, a Flow's yes/no, ask-user): above
+     every panel, wizard and banner, so a request is never drawn under one. */
+  --z-approval: 2000;
   /* Removed 2026-05-26 SE review: --z-modal-stack/--z-wizard/--z-confirm/
      --z-drag-strip never referenced. If a future modal needs above-100,
      reintroduce inline. */

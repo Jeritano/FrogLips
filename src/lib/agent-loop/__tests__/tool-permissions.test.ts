@@ -277,6 +277,10 @@ describe("classifyToolRisk", () => {
       const risk = await classifyToolRisk(name, args);
       expect(risk, name).not.toBe("normal");
       expect(coveredByAdvanceApproval(name, args, risk, { trustRun: true }), name).toBe(false);
+      // Even were it classed routine, no advance approval covers it.
+      for (const given of [{ trustRun: true }, { trustRun: true, approveAllWrite: true }]) {
+        expect(coveredByAdvanceApproval(name, args, "normal", given), name).toBe(false);
+      }
     }
     // A routine project write is still covered.
     const w = { path: "src/a.ts", content: "x" };
@@ -296,9 +300,9 @@ describe("classifyToolRisk", () => {
       // Even were it classed routine, no advance approval covers it.
       expect(coveredByAdvanceApproval("open_app", args, "normal", given)).toBe(false);
     }
-    const policy = { auto_approve_dangerous_tools: ["open_app", "clipboard_set"] };
+    const policy = { auto_approve_dangerous_tools: ["open_app", "show_notification"] };
     expect(policyDecisionFor(policy, "open_app", args, "normal")).toBe("needs-confirm");
-    expect(policyDecisionFor(policy, "clipboard_set", { text: "x" }, "normal")).toBe("auto");
+    expect(policyDecisionFor(policy, "show_notification", { title: "x" }, "normal")).toBe("auto");
     // What it starts may change project files.
     expect(mayChangeProjectFiles("open_app", args, null, false)).toBe(true);
   });
@@ -786,5 +790,27 @@ describe("summarizeToolCall", () => {
     expect(summarizeToolCall("task_create", { command: "rm -rf x" })).toContain(
       "rm -rf x",
     );
+  });
+});
+
+describe("a run nobody can answer approvals for", () => {
+  const lasting = ["remember", "clipboard_set", "workflow_save_skill", "workflow_delete_skill"];
+
+  it("neither offers nor runs tools only a person may approve", () => {
+    const perms = resolvePermissions({ toolAllowlist: [...lasting, "read_file"], noPersonToAsk: true });
+    for (const t of lasting) expect(checkToolPermission(perms, t).ok, t).toBe(false);
+    for (const t of ["remember", "clipboard_set"]) {
+      const r = checkToolPermission(perms, t);
+      if (!r.ok) expect(r.message, t).toMatch(/a person must approve each call/);
+    }
+    expect(checkToolPermission(perms, "read_file").ok).toBe(true);
+    // Narrowing keeps the rule.
+    expect(checkToolPermission(narrowPermissions(perms, ["remember"]), "remember").ok).toBe(false);
+  });
+
+  it("leaves them to the approval step when someone can answer", () => {
+    const perms = resolvePermissions({ toolAllowlist: ["remember", "clipboard_set"] });
+    expect(checkToolPermission(perms, "remember").ok).toBe(true);
+    expect(checkToolPermission(perms, "clipboard_set").ok).toBe(true);
   });
 });

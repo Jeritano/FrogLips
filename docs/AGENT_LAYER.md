@@ -74,10 +74,14 @@ LOOP (max 20 iterations):
                  { egress?, origin, signal })
               approvals queue one at a time and are answered by id; a
               stopped run withdraws its own (resolves "aborted")
-              the window lists every argument in full (approval-view.ts),
+              the window lists every argument in full (approval-view.ts:
+              approvalView pairs the diff, never shortened, with the
+              arguments it does not cover), drawn above every other layer,
               names hidden/bidi/control characters, says which run asked,
-              and keeps Allow inactive briefly and until a long body has
-              been scrolled to the end
+              and keeps Allow inactive briefly and until the person has
+              scrolled every scrolling part to its end (inner boxes grow, so
+              the body is the one scroller; it opens at the top with Deny
+              focused, and a scroll without person input does not count)
               modal returns { approve, reason, remember, trustRun, allowHost }
               remember + routine command → remember that command form
     IF approved:
@@ -530,21 +534,28 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   confirmation modal still fires.
 - **Deny reason taxonomy.** `ConfirmDecision.reason` carries one of
   `"user_allow"` (human clicked Allow), `"user_deny"` (human clicked Deny),
-  `"aborted"` (run-level abort fired while the modal was open), or
-  `"unattended_denied"` (default deny-all gate). The taxonomy is preserved
-  in the audit row's `errorKind`; the model-facing tool body collapses all
+  `"aborted"` (run-level abort fired while the modal was open),
+  `"unattended_denied"` (default deny-all gate) or `"needs_person"` (a gate
+  with nobody to ask met a tool only a person may approve). The
+  taxonomy is preserved in the audit row's `errorKind`; the model-facing tool body collapses all
   deny paths to a single learnable `kind: "permission_denied"`.
 - **Workflow approval — per-card `unattended` flag** is the only knob. The
   run-panel "Auto-approve file writes" checkbox + the workflow's approval
   modal have both been removed; per-call gating in workflows now collapses
   to: if `card.unattended === true` the card approves its own tool calls,
-  except `IRREVERSIBLE_TOOLS` and calls whose risk class is `destructive` or
-  `pipe-from-network` (MCP tools excepted: they always classify as
-  destructive, and arming plus the site choice approve them), relying on the
+  except `IRREVERSIBLE_TOOLS`, `OUTLIVES_RUN_TOOLS` and calls whose risk
+  class is `destructive` or `pipe-from-network` (MCP tools excepted: they
+  always classify as destructive, and arming plus the site choice approve
+  them), relying on the
   Rust write-layer + shell-risk classifier as the authoritative gates;
   otherwise every call that needs
   approval is denied, because a Flow has no one to ask. Scheduled runs use the
-  same rule. A card's `verifyCmd` must be one line of visible text (no line
+  same rule. `OUTLIVES_RUN_TOOLS` never reach the card's gate
+  (`withPersonOnlyTools`): in a run the person started they go to
+  `RunWorkflowOptions.askPerson`, the provider's approval window with no
+  run-wide choices, and run only on `reason: "user_allow"`; a scheduled run has
+  no `askPerson`, so the card's run gets `noPersonToAsk` and those tools are
+  neither offered nor run (`needs_person` if called). A card's `verifyCmd` must be one line of visible text (no line
   breaks, control, format, private-use, unassigned, default-ignorable or
   blank-looking characters, and no accent marks without a letter under them);
   `create_flow`, the editor (a single-line field) and the runner refuse other
@@ -593,6 +604,8 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   skill's declared `allowed-tools` narrows the run whether it was loaded
   (directly or by a step of a replayed workflow skill, which also limits that
   replay's later steps), pinned, or is already in the history being resumed.
+  A stored list that cannot be read leaves only the skill tools, and a
+  declared name only ever matches a real tool name or alias.
   Hidden characters (invisible, direction and control marks) are removed from
   a skill body before the model reads it, loaded or pinned, and the import
   review says how many it held.

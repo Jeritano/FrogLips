@@ -1,3 +1,5 @@
+import { hasOwnKey } from "../../own-key";
+
 /**
  * Safe arithmetic evaluator for the `calculate` tool. A hand-written
  * shunting-yard parser — NEVER `eval()`/`Function()` — so a model can't smuggle
@@ -72,8 +74,9 @@ export function safeCalculate(
       let j = i + 1;
       while (j < src.length && /[a-zA-Z0-9_]/.test(src[j])) j++;
       const name = src.slice(i, j).toLowerCase();
-      if (name in CONSTS) toks.push({ t: "num", v: CONSTS[name] });
-      else if (name in FUNCS) toks.push({ t: "fn", v: name });
+      // Only the tables' own names count, never inherited ones.
+      if (hasOwnKey(CONSTS, name)) toks.push({ t: "num", v: CONSTS[name] });
+      else if (hasOwnKey(FUNCS, name)) toks.push({ t: "fn", v: name });
       else return { ok: false, error: `unknown name "${name}"` };
       i = j;
       continue;

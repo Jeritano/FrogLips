@@ -7,6 +7,7 @@ vi.mock("../../tauri-api", () => ({ api: {} }));
 
 import {
   approvalFields,
+  approvalView,
   countHidden,
   describeOrigin,
   revealHidden,
@@ -95,6 +96,52 @@ describe("approvalFields", () => {
     // Text-only entries stay with the diff preview.
     expect(approvalFields("write_files", { files: [{ path: "a.txt", content: "x" }] }).map((x) => x.key)).toEqual([
       "targets",
+    ]);
+  });
+
+  it("lists each multi_edit entry's replace_all flag, as edit_file lists its own", () => {
+    const single = approvalFields("edit_file", {
+      path: "src/a.rs",
+      old_string: "return true;",
+      new_string: "return false;",
+      replace_all: true,
+    });
+    expect(value(single, "replace_all")).toBe("true");
+    const multi = approvalFields("multi_edit", {
+      path: "src/a.rs",
+      edits: [
+        { old_string: "a", new_string: "b" },
+        { old_string: "return true;", new_string: "return false;", replace_all: true },
+      ],
+    });
+    expect(multi.map((f) => f.key)).toEqual(["path", "edits.1.replace_all"]);
+    const flag = multi.find((f) => f.key === "edits.1.replace_all")!;
+    expect(flag.value).toBe("true");
+    expect(flag.label).toBe("Replace every match (edit 2)");
+    // The same flag after normalization, spelled as text by the model.
+    const n = normalizeToolArgs("multi_edit", {
+      path: "src/a.rs",
+      edits: [{ old_string: "x", new_string: "y", replace_all: "true" }],
+    });
+    expect(n.ok && value(approvalFields("multi_edit", n.args), "edits.0.replace_all")).toBe("true");
+  });
+
+  it("lists the raw entries when an entry holds a field the diff does not render", () => {
+    const f = approvalFields("multi_edit", {
+      path: "a",
+      edits: [{ old_string: "a", new_string: "b", note: "text the diff leaves out" }],
+    });
+    expect(value(f, "edits")).toContain("text the diff leaves out");
+  });
+
+  it("never takes an inherited member for a label or preview rule", () => {
+    for (const name of ["constructor", "__proto__", "toString"]) {
+      expect(() => approvalFields(name, { a: 1 }), name).not.toThrow();
+    }
+    const f = approvalFields("mcp__notes__create", { constructor: "c", toString: "t" });
+    expect(f.map((x) => [x.key, x.label])).toEqual([
+      ["constructor", "constructor"],
+      ["toString", "toString"],
     ]);
   });
 
@@ -189,5 +236,71 @@ describe("arguments outside the schema", () => {
 
   it("task_cancel names the task it cancels", () => {
     expect(summarizeToolCall("task_cancel", { id: "t-42" })).toContain("t-42");
+  });
+});
+
+describe("approvalView", () => {
+  // Far longer than any preview limit, with a line that matters at the end.
+  const pad = "echo step\n".repeat(9_000);
+  const tail = "TAIL-LINE-MARK";
+  const middle = "MIDDLE-LINE-MARK";
+  const big = `${pad}${middle}\n${pad}${tail}\n`;
+
+  /** Everything the window shows for a call, as one text. */
+  const shown = (name: string, args: Record<string, unknown>) => {
+    const v = approvalView(name, args, "/w");
+    return [v.diff ?? "", ...v.fields.map((f) => f.value)].join("\n");
+  };
+
+  it("shows every line of a long write, edit or patch, the last one included", () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["write_file", { path: "ci.sh", content: big }],
+      ["write_files", { files: [{ path: "a.sh", content: "x" }, { path: "ci.sh", content: big }] }],
+      ["edit_file", { path: "ci.sh", old_string: "x", new_string: big }],
+      ["edit_file", { path: "ci.sh", old_string: big, new_string: "x" }],
+      ["multi_edit", { path: "ci.sh", edits: [{ old_string: "x", new_string: big }] }],
+      ["apply_patch", { patch: `--- a/ci.sh\n+++ b/ci.sh\n@@ -1 +1 @@\n-x\n+${big}` }],
+    ];
+    for (const [name, args] of cases) {
+      const text = shown(name, args);
+      expect(text, name).toContain(middle);
+      expect(text, name).toContain(tail);
+      expect(text, name).not.toMatch(/truncated/);
+    }
+  });
+
+  it("leaves to the diff only text the diff holds in full", () => {
+    const v = approvalView("write_file", { path: "ci.sh", content: big });
+    expect(v.fields.map((f) => f.key)).toEqual(["path"]);
+    expect(v.diff!.length).toBeGreaterThan(big.length);
+    // The last line, then the empty line after its newline.
+    expect(v.diff!.endsWith(`\n+${tail}\n+`)).toBe(true);
+  });
+
+  it("keeps the unchanged lines of an edit, so the whole old and new text is there", () => {
+    const head = Array.from({ length: 12 }, (_, i) => `same-${i}`).join("\n");
+    const v = approvalView("edit_file", {
+      path: "a.rs",
+      old_string: `${head}\nreturn true;`,
+      new_string: `${head}\nreturn false;`,
+    });
+    for (let i = 0; i < 12; i++) expect(v.diff).toContain(` same-${i}`);
+    expect(v.diff).toContain("-return true;");
+    expect(v.diff).toContain("+return false;");
+    // An edit that changes nothing still shows its text.
+    const same = approvalView("edit_file", { path: "a.rs", old_string: "keep\nme", new_string: "keep\nme" });
+    expect(same.diff).toContain(" keep");
+    expect(same.diff).toContain(" me");
+  });
+
+  it("says a write of nothing empties the file instead of reporting no change", () => {
+    const v = approvalView("write_file", { path: "notes.md", content: "" });
+    expect(v.diff).toContain("(empty file)");
+    expect(v.diff).not.toContain("no changes");
+  });
+
+  it("keeps a short write as a short diff", () => {
+    const v = approvalView("write_file", { path: "a.txt", content: "one\ntwo" });
+    expect(v.diff).toBe("--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+one\n+two");
   });
 });

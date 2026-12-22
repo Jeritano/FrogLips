@@ -346,6 +346,30 @@ describe("CardForm — needsReview Arm control", () => {
     await h.cleanup();
   });
 
+  it("lists the tools a Flow asks a person about, and only those", async () => {
+    const h = await mount(
+      baseCard({ needsReview: true, tools: ["read_file", "remember", "clipboard_set"] }),
+    );
+    const banner = h.container.querySelector(".wf-review-banner")!.textContent!;
+    expect(banner).toContain("Ask you about every call");
+    const line = Array.from(h.container.querySelectorAll(".wf-review-banner-line")).find((l) =>
+      l.textContent?.includes("Ask you about every call"),
+    )!;
+    expect(Array.from(line.querySelectorAll("code")).map((c) => c.textContent)).toEqual([
+      "remember",
+      "clipboard_set",
+    ]);
+    // The picker says so beside each such tool, and only beside those.
+    expect(h.container.querySelector('[data-testid="wf-tool-needs-person-remember"]')).not.toBeNull();
+    expect(h.container.querySelectorAll(".wf-tool-item-note").length).toBeLessThanOrEqual(4);
+    await h.cleanup();
+    const plain = await mount(baseCard({ needsReview: true, tools: ["read_file"] }));
+    expect(plain.container.querySelector(".wf-review-banner")!.textContent).not.toContain(
+      "Ask you about every call",
+    );
+    await plain.cleanup();
+  });
+
   it("does not show the banner when needsReview is absent", async () => {
     const h = await mount(baseCard({ needsReview: false }));
     expect(h.container.querySelector(".wf-review-banner")).toBeNull();

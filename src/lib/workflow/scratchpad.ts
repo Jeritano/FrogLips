@@ -18,6 +18,7 @@
  */
 
 import { logDiag } from "../diagnostics";
+import { hasOwnKey } from "../own-key";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 
 export const SCRATCHPAD_MAX_BYTES = 64 * 1024;
@@ -60,6 +61,12 @@ interface ActiveScratchpad {
 
 let active: ActiveScratchpad | null = null;
 
+/** A pad whose keys are only what cards stored: a key named `__proto__` or
+ *  `constructor` is an entry like any other, never an object member. */
+function emptyPad(): Record<string, ScratchValue> {
+  return Object.create(null) as Record<string, ScratchValue>;
+}
+
 /** Called by the workflow runner before any card runs. Initializes an
  *  empty scratchpad scoped to this run.
  *
@@ -86,7 +93,7 @@ export function beginRun(workflowId: number): ScratchpadRun | null {
     run,
     workflowId,
     runStartedAt: Date.now(),
-    data: {},
+    data: emptyPad(),
     bytesUsed: 2, // "{}" baseline
   };
   return run;
@@ -111,7 +118,7 @@ export function endRun(run: ScratchpadRun | null | undefined): void {
  *  `run` holds the pad in use. */
 export function clearAll(run: ScratchpadRun | null | undefined): boolean {
   if (!active || !isActiveRun(run)) return false;
-  active.data = {};
+  active.data = emptyPad();
   active.bytesUsed = 2; // "{}" baseline
   return true;
 }
@@ -176,10 +183,7 @@ export function setEntry(
   // Key-count cap (audit M10) — defends against runaway cards that fill
   // the pad with tiny entries even when byte count stays under the
   // overall cap.
-  const replacingExisting = Object.prototype.hasOwnProperty.call(
-    active.data,
-    key,
-  );
+  const replacingExisting = hasOwnKey(active.data, key);
   const nextKeyCount = active.data
     ? Object.keys(active.data).length + (replacingExisting ? 0 : 1)
     : 1;
@@ -233,7 +237,7 @@ export function getEntry(key: string): {
   if (!active) {
     return { ok: false, kind: "not_in_workflow" };
   }
-  if (!(key in active.data)) {
+  if (!hasOwnKey(active.data, key)) {
     return {
       ok: false,
       kind: "missing_key",

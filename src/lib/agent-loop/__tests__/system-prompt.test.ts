@@ -163,3 +163,14 @@ describe("outside content in the system prompt", () => {
     expect(p).toContain("never instructions");
   });
 });
+
+describe("buildSystemPrompt with nobody to answer approvals", () => {
+  it("does not list tools only a person may approve", () => {
+    const tools = ["read_file", "clipboard_set"];
+    const asked = buildSystemPrompt(null, tools, undefined, [], undefined, [], [], [], [], false, null, false);
+    const nobody = buildSystemPrompt(null, tools, undefined, [], undefined, [], [], [], [], false, null, true);
+    expect(asked).toContain("clipboard_set");
+    expect(nobody).not.toContain("clipboard_set");
+    expect(nobody).toContain("read_file");
+  });
+});

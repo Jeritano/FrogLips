@@ -2,7 +2,7 @@
  * given in advance, for normal-risk calls only. */
 
 import type { ProjectPolicy } from "../../types";
-import { IRREVERSIBLE_TOOLS, SHELL_TOOL } from "./dispatch";
+import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS, SHELL_TOOL } from "./dispatch";
 import {
   approvedByList,
   cwdStaysInProject,
@@ -159,7 +159,8 @@ export function isRepoLocalPolicy(policy: ProjectPolicy): boolean {
  * Deny rules come first and apply to every path the call writes or removes,
  * for every tool that changes files. A call whose files cannot be determined
  * is refused while deny rules exist. Only a user-level policy can return
- * "auto", and only for a normal-risk call.
+ * "auto", and only for a normal-risk call of a tool whose effect ends with the
+ * run.
  */
 export function policyDecisionFor(
   policy: ProjectPolicy | null | undefined,
@@ -184,7 +185,7 @@ export function policyDecisionFor(
   }
 
   if (isRepoLocalPolicy(policy)) return "needs-confirm";
-  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName)) {
+  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName) || OUTLIVES_RUN_TOOLS.has(fnName)) {
     return "needs-confirm";
   }
   if (fnName === SHELL_TOOL) {
@@ -259,8 +260,9 @@ export function mayChangeProjectFiles(
 }
 
 /**
- * True when an advance approval covers this call. Irreversible tools and
- * anything above normal risk are never covered.
+ * True when an advance approval covers this call. Irreversible tools, tools
+ * whose effect outlasts the run and anything above normal risk are never
+ * covered.
  */
 export function coveredByAdvanceApproval(
   fnName: string,
@@ -269,7 +271,9 @@ export function coveredByAdvanceApproval(
   given: AdvanceApprovals,
   workspaceRoot: string | null = null,
 ): boolean {
-  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName)) return false;
+  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName) || OUTLIVES_RUN_TOOLS.has(fnName)) {
+    return false;
+  }
   if (fnName === SHELL_TOOL) {
     const command = String(args.command ?? "");
     const routine = routineCommand(command, workspaceRoot);

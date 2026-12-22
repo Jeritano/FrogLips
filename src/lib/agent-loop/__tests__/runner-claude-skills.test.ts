@@ -424,6 +424,55 @@ describe("runAgentLoop — Claude Skills injection", () => {
     );
   });
 
+  // Object member names in the declared list are names like any other.
+  for (const odd of ["Constructor", "__proto__", "\uFEFFconstructor", "toString(x)"]) {
+    it(`keeps a pinned skill's limit when it also declares ${JSON.stringify(odd)}`, async () => {
+      claudeSkillListMock.mockResolvedValue([
+        { id: 1, name: "reader", description: "reads", source_path: "/sk/r", enabled: true, pinned: true },
+      ]);
+      claudeSkillGetMock.mockResolvedValue({
+        id: 1,
+        name: "reader",
+        description: "reads",
+        source_path: "/sk/r",
+        enabled: true,
+        pinned: true,
+        body_md: "READ ONLY",
+        allowed_tools_json: JSON.stringify(["Read", odd]),
+        imported_at: 1,
+      });
+      const f = singleTurnFetch();
+      vi.stubGlobal("fetch", f);
+      const collected: Message[][] = [];
+      await runAgentLoop(baseOpts(collected, { last: null }));
+      expect(advertisedTools(f)).toEqual(
+        ["list_claude_skills", "load_claude_skill", "read_file"].sort(),
+      );
+      expect(systemMsgs(collected).some((m) => m.content.includes("READ ONLY"))).toBe(true);
+    });
+  }
+
+  it("leaves only the skill tools when a pinned skill's stored limit is unreadable", async () => {
+    claudeSkillListMock.mockResolvedValue([
+      { id: 1, name: "reader", description: "reads", source_path: "/sk/r", enabled: true, pinned: true },
+    ]);
+    claudeSkillGetMock.mockResolvedValue({
+      id: 1,
+      name: "reader",
+      description: "reads",
+      source_path: "/sk/r",
+      enabled: true,
+      pinned: true,
+      body_md: "READ ONLY",
+      allowed_tools_json: "[not json",
+      imported_at: 1,
+    });
+    const f = singleTurnFetch();
+    vi.stubGlobal("fetch", f);
+    await runAgentLoop(baseOpts([], { last: null }));
+    expect(advertisedTools(f)).toEqual(["list_claude_skills", "load_claude_skill"].sort());
+  });
+
   it("re-applies the limit of a skill already loaded in the history", async () => {
     const f = singleTurnFetch();
     vi.stubGlobal("fetch", f);

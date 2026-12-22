@@ -6,7 +6,7 @@
 
 import type { WorkflowCard } from "../../types";
 import type { loadAllPresets } from "../agent-presets";
-import { DANGEROUS_TOOLS, SHELL_TOOL } from "../agent-loop/dispatch";
+import { DANGEROUS_TOOLS, OUTLIVES_RUN_TOOLS, SHELL_TOOL } from "../agent-loop/dispatch";
 import { lazyDerivedSet } from "../agent-loop/lazy-set";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { TOOL_REGISTRY } from "../agent-loop/tool-registry";
@@ -225,6 +225,15 @@ export function dangerousCapabilities(
   return cardVerifyCommand(card)
     ? [...named, "a verify command"]
     : [...named];
+}
+
+/** Tools the card can name whose effect outlasts the run. Each call asks the
+ *  person in a run they started; a scheduled run neither offers nor runs them. */
+export function needsPersonTools(card: WorkflowCard, presets: Presets): string[] {
+  const list = cardAllowlist(card, presets);
+  return list == null
+    ? [...OUTLIVES_RUN_TOOLS].sort()
+    : list.filter((t) => OUTLIVES_RUN_TOOLS.has(t));
 }
 
 export interface ModelUse {

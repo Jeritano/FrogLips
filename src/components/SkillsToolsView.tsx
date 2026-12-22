@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { announce } from "../lib/announce";
+import { hasOwnKey } from "../lib/own-key";
 import { logDiag } from "../lib/diagnostics";
 import {
   useSettingsField,
@@ -292,7 +293,7 @@ function SkillsTab({
 
   const isEnabled = useCallback(
     (s: ClaudeSkillSummary) =>
-      s.name in optimistic ? optimistic[s.name] : s.enabled,
+      hasOwnKey(optimistic, s.name) ? optimistic[s.name] : s.enabled,
     [optimistic],
   );
 
@@ -305,11 +306,9 @@ function SkillsTab({
         announce(next ? `Enabled skill ${s.name}` : `Disabled skill ${s.name}`);
       } catch (e) {
         // Revert the optimistic flag for just this skill.
-        setOptimistic((m) => {
-          const rest: Record<string, boolean> = {};
-          for (const k of Object.keys(m)) if (k !== s.name) rest[k] = m[k];
-          return rest;
-        });
+        setOptimistic((m) =>
+          Object.fromEntries(Object.entries(m).filter(([k]) => k !== s.name)),
+        );
         onError(`Toggle failed: ${e}`);
       }
     },

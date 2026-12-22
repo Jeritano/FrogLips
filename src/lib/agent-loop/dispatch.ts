@@ -23,6 +23,7 @@ import { restoreCopiedText } from "./wire-messages";
 import { maskAllHeld } from "./held-answers";
 import { argText, coerceFields, requestMethod } from "./tool-args";
 import { canonicalWebUrl, URL_ARGUMENT_TOOLS } from "./url-safety";
+import { ownValue } from "../own-key";
 
 // Re-exported for importers that resolve them from `./dispatch`.
 export { classifyToolRisk } from "./risk";
@@ -43,6 +44,7 @@ export { safeCalculate } from "./tool-handlers/calculator";
 //   • DANGEROUS_TOOLS  ← descriptor.dangerous     (confirmation-modal gate)
 //   • WRITE_TOOLS      ← descriptor.writeTool      (blanket-write eligible)
 //   • IRREVERSIBLE_TOOLS ← descriptor.irreversible (never blanket-approve)
+//   • OUTLIVES_RUN_TOOLS ← descriptor.outlivesRun  (a person approves each call)
 //
 // The rationale comments for each membership live in tool-registry.ts beside
 // the descriptor flag they justify.
@@ -76,6 +78,15 @@ export const WRITE_TOOLS = lazyDerivedSet(() =>
  */
 export const IRREVERSIBLE_TOOLS = lazyDerivedSet(() =>
   TOOL_REGISTRY.filter((d) => d.irreversible).map((d) => d.name),
+);
+
+/**
+ * Tools whose effect outlasts the run: saving a memory, setting the clipboard,
+ * saving or deleting a workflow skill. A person approves every call; no
+ * blanket, per-run, policy or unattended (Flow) approval covers them.
+ */
+export const OUTLIVES_RUN_TOOLS = lazyDerivedSet(() =>
+  TOOL_REGISTRY.filter((d) => d.outlivesRun).map((d) => d.name),
 );
 
 /**
@@ -536,7 +547,7 @@ export function cancelActiveShell(key?: ShellTrackKey | null): boolean {
  * (`content`, `old_string`, `new_string`) are truncated client-side so the
  * DB never holds whole-file write blobs.
  */
-const ARG_TRUNCATE_FIELDS: Record<string, string[]> = {
+const ARG_TRUNCATE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   write_file: ["content"],
   edit_file: ["old_string", "new_string"],
   multi_edit: [], // each edit's old_string/new_string handled below
@@ -610,7 +621,7 @@ export function redactArgsForAudit(
   // pattern test can tell in advance that nothing needs masking. Secret
   // redaction runs first, then bulky-field truncation on top.
   const copy = redactValue({ ...args }) as Record<string, unknown>;
-  const fields = ARG_TRUNCATE_FIELDS[name] ?? [];
+  const fields = ownValue(ARG_TRUNCATE_FIELDS, name) ?? [];
   for (const f of fields) {
     const v = copy[f];
     if (typeof v === "string") copy[f] = truncateString(v, 256);

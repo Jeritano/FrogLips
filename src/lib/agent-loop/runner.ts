@@ -389,13 +389,15 @@ async function injectClaudeSkillsContext(
       try {
         const row = await api.claudeSkillGet(s.name);
         if (!row || !row.enabled) continue;
+        // The limit is taken before the body goes in, so a body never
+        // reaches the run without the limit it declares.
+        const declared = declaredSkillTools(row.allowed_tools_json);
+        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
         // Pinned bodies are instructions the user chose; hidden characters
         // would make them read differently to the model than on screen.
         parts.push(
           `\n\n--- Claude Skill: ${row.name} ---\n${stripHiddenChars(row.body_md)}`,
         );
-        const declared = declaredSkillTools(row.allowed_tools_json);
-        if (declared) pinnedLimit = [...(pinnedLimit ?? []), ...declared];
       } catch (e) {
         logDiag({
           level: "warn",
@@ -432,6 +434,7 @@ const VALID_DENY_REASONS = new Set([
   "user_deny",
   "aborted",
   "unattended_denied",
+  "needs_person",
 ]);
 
 /** Per-reason text shown to the model in the rejection body. */
@@ -441,6 +444,10 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
   unattended_denied:
     "Tool call denied by the default unattended gate. " +
     "Enable the card's `unattended` flag and ensure the tool name is in the card's allowlist.",
+  needs_person:
+    "Not run: this tool keeps something after the run (a memory, the clipboard " +
+    "or a saved workflow skill), so a person must approve each call, and nobody " +
+    "answered for this run. Do not retry it; report what you would have saved instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
 // oscillation (which a one-turn-back check never catches) trips the guard.
@@ -1076,6 +1083,7 @@ async function runLeasedAgentLoop(
       switches.mcpServerConfigs,
       switches.computerUseEnabled,
       permissions.flowRun,
+      permissions.noPersonToAsk,
     ),
   };
   msgs.unshift(sysMsg);
@@ -1810,6 +1818,8 @@ async function runLeasedAgentLoop(
             );
             continue;
           }
+          // A tool whose effect outlasts the run asks a person every time:
+          // neither helper lets a policy or advance approval cover it.
           if (
             policyVerdict === "auto" ||
             coveredByAdvanceApproval(

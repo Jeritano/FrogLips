@@ -3,7 +3,7 @@
 
 import type { McpServerConfig } from "../../types";
 import { api } from "../tauri-api";
-import { COMPUTER_USE_TOOLS } from "./dispatch";
+import { COMPUTER_USE_TOOLS, OUTLIVES_RUN_TOOLS } from "./dispatch";
 import { isMcpToolName, parseMcpToolName } from "./mcp-tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import type { RunOrigin } from "./types";
@@ -20,6 +20,9 @@ export interface ToolPermissions {
   computerUse: boolean;
   /** The Flow run this run belongs to; null outside a Flow. */
   flowRun: ScratchpadRun | null;
+  /** Nobody can answer an approval in this run: tools only a person may
+   *  approve are neither offered nor run. */
+  noPersonToAsk: boolean;
 }
 
 export interface PermissionSources {
@@ -29,6 +32,8 @@ export interface PermissionSources {
   computerUseEnabled?: boolean;
   /** Handle of the Flow run the caller belongs to, if any. */
   workflowPad?: ScratchpadRun | null;
+  /** True when nobody can answer an approval in this run. */
+  noPersonToAsk?: boolean;
 }
 
 export type PermissionCheck =
@@ -54,6 +59,7 @@ export function resolvePermissions(src: PermissionSources): ToolPermissions {
     ),
     computerUse: src.computerUseEnabled === true,
     flowRun: src.workflowPad ?? null,
+    noPersonToAsk: src.noPersonToAsk === true,
   };
 }
 
@@ -153,6 +159,13 @@ export function checkToolPermission(
       ok: false,
       kind: "tool_not_allowed",
       message: `Tool '${name}' is not enabled for this conversation.`,
+    };
+  }
+  if (perms.noPersonToAsk && OUTLIVES_RUN_TOOLS.has(name)) {
+    return {
+      ok: false,
+      kind: "tool_not_allowed",
+      message: `Tool '${name}' keeps something after the run, so a person must approve each call, and nobody can in this run. Continue without it, and report what you would have saved.`,
     };
   }
   if (perms.disabled.has(name)) {

@@ -13,41 +13,55 @@ import type { Message } from "../../types";
 /** Always callable so the model can still list and load skills. */
 export const SKILL_META_TOOLS = ["load_claude_skill", "list_claude_skills"];
 
-/** Anthropic tool names used in SKILL.md frontmatter → Froglips tool names. */
-const ANTHROPIC_TOOL_NAMES: Record<string, string[]> = {
-  read: ["read_file"],
-  write: ["write_file"],
-  edit: ["edit_file"],
-  multiedit: ["multi_edit"],
-  bash: ["run_shell"],
-  glob: ["search_files"],
-  grep: ["search_files"],
-  webfetch: ["web_fetch"],
-  websearch: ["web_search"],
-  ls: ["list_dir"],
-};
+/** Anthropic tool names used in SKILL.md frontmatter → Froglips tool names.
+ *  A Map: a declared name matches only these entries, never an inherited
+ *  object member such as `constructor` or `__proto__`. */
+const ANTHROPIC_TOOL_NAMES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["read", ["read_file"]],
+  ["write", ["write_file"]],
+  ["edit", ["edit_file"]],
+  ["multiedit", ["multi_edit"]],
+  ["bash", ["run_shell"]],
+  ["glob", ["search_files"]],
+  ["grep", ["search_files"]],
+  ["webfetch", ["web_fetch"]],
+  ["websearch", ["web_search"]],
+  ["ls", ["list_dir"]],
+]);
 
 /** Normalize a declared tool name ("Bash(git:*)" → run_shell). */
-function toFroglipsNames(raw: string): string[] {
+function toFroglipsNames(raw: string): readonly string[] {
   const base = raw.replace(/\(.*$/, "").trim();
   if (!base) return [];
-  return ANTHROPIC_TOOL_NAMES[base.toLowerCase()] ?? [base];
+  return ANTHROPIC_TOOL_NAMES.get(base.toLowerCase()) ?? [base];
 }
 
-/** Declared allowed tools, or null when the skill declares no limit. */
-export function declaredSkillTools(v: unknown): string[] | null {
+/**
+ * The tool names a skill declares, as written (a list, or its stored JSON
+ * text). Null when it declares none; a declaration that is not a list of
+ * names declares no tools, so the limit holds.
+ */
+export function declaredSkillNames(v: unknown): string[] | null {
+  if (v == null) return null;
+  let list: unknown = v;
   if (typeof v === "string") {
     try {
-      return declaredSkillTools(JSON.parse(v));
+      list = JSON.parse(v);
     } catch {
-      return null;
+      return [];
     }
   }
-  if (!Array.isArray(v)) return null;
+  if (!Array.isArray(list)) return [];
+  return list.filter((t): t is string => typeof t === "string");
+}
+
+/** Declared allowed tools as Froglips names, or null when the skill declares
+ *  no limit. */
+export function declaredSkillTools(v: unknown): string[] | null {
+  const names = declaredSkillNames(v);
+  if (names == null) return null;
   const out = new Set<string>();
-  for (const t of v) {
-    if (typeof t === "string") for (const n of toFroglipsNames(t)) out.add(n);
-  }
+  for (const t of names) for (const n of toFroglipsNames(t)) out.add(n);
   return [...out];
 }
 

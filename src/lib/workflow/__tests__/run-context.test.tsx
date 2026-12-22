@@ -219,3 +219,79 @@ describe("WorkflowRunProvider.askToContinue", () => {
     expect(document.querySelector("[data-testid=flow-continue-dialog]")).toBeNull();
   });
 });
+
+describe("WorkflowRunProvider.askPerson", () => {
+  it("is handed to runs the person started, never to scheduled runs", async () => {
+    act(() => {
+      ctl.start({ workflowId: 11, graph: graphOf(card()), opts: { model: "m" } });
+    });
+    await flush();
+    const manual = (h.runWorkflow.mock.calls[0] as unknown[])[2] as { askPerson?: unknown };
+    expect(manual.askPerson).toBe(ctl.askPerson);
+
+    act(() => {
+      ctl.start({
+        workflowId: 12,
+        graph: graphOf(card({ unattended: true, tools: ["read_file", "remember"] })),
+        opts: { model: "m", scheduled: true },
+      });
+    });
+    await flush();
+    const scheduled = (h.runWorkflow.mock.calls[1] as unknown[])[2] as { askPerson?: unknown };
+    expect("askPerson" in scheduled).toBe(false);
+  });
+
+  it("shows the call over any view without run-wide choices, and allows it only on a click", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: unknown;
+      act(() => {
+        void ctl
+          .askPerson("remember", { content: "a fact" }, "privileged", {
+            origin: { kind: "flow", label: "Notes" },
+          })
+          .then((d) => (answer = d));
+      });
+      const modal = document.querySelector("[data-testid=agent-confirm-modal]");
+      expect(modal).not.toBeNull();
+      expect(modal!.textContent).toContain("a fact");
+      expect(document.querySelector("[data-testid=agent-confirm-trust-run]")).toBeNull();
+      const allow = document.querySelector<HTMLButtonElement>("[data-testid=agent-confirm-allow]")!;
+      expect(allow.disabled).toBe(true);
+      act(() => void vi.advanceTimersByTime(1000));
+      expect(allow.disabled).toBe(false);
+      await act(async () => allow.click());
+      expect(answer).toMatchObject({ approve: true, reason: "user_allow" });
+      expect(document.querySelector("[data-testid=agent-confirm-modal]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts a stopped run, or no answer in time, as no", async () => {
+    vi.useFakeTimers();
+    try {
+      const ac = new AbortController();
+      let stopped: unknown;
+      act(() => {
+        void ctl
+          .askPerson("clipboard_set", { text: "x" }, "privileged", { signal: ac.signal })
+          .then((d) => (stopped = d));
+      });
+      await act(async () => ac.abort());
+      expect(stopped).toMatchObject({ approve: false, reason: "aborted" });
+      expect(document.querySelector("[data-testid=agent-confirm-modal]")).toBeNull();
+
+      let late: unknown;
+      act(() => {
+        void ctl.askPerson("clipboard_set", { text: "y" }, "privileged").then((d) => (late = d));
+      });
+      expect(document.querySelector("[data-testid=agent-confirm-modal]")).not.toBeNull();
+      await act(async () => void vi.advanceTimersByTime(600_000));
+      expect(late).toMatchObject({ approve: false, reason: "needs_person" });
+      expect(document.querySelector("[data-testid=agent-confirm-modal]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -194,14 +194,30 @@ describe("policyDecisionFor", () => {
 
   it("respects auto_approve_dangerous_tools list", () => {
     const policy: ProjectPolicy = {
-      auto_approve_dangerous_tools: ["clipboard_set"],
+      auto_approve_dangerous_tools: ["show_notification"],
     };
-    expect(policyDecisionFor(policy, "clipboard_set", { text: "x" })).toBe(
+    expect(policyDecisionFor(policy, "show_notification", { title: "x" })).toBe(
       "auto",
     );
     expect(policyDecisionFor(policy, "applescript_run", { script: "" })).toBe(
       "needs-confirm",
     );
+  });
+
+  it("never auto-approves a tool whose effect outlasts the run", () => {
+    const lasting: [string, Record<string, unknown>][] = [
+      ["remember", { content: "x" }],
+      ["clipboard_set", { text: "x" }],
+      ["workflow_save_skill", { name: "s", steps: [] }],
+      ["workflow_delete_skill", { name: "s" }],
+    ];
+    const policy: ProjectPolicy = {
+      auto_approve_dangerous_tools: [...lasting.map(([n]) => n), "show_notification"],
+    };
+    for (const [name, args] of lasting) {
+      expect(policyDecisionFor(policy, name, args, "normal"), name).toBe("needs-confirm");
+    }
+    expect(policyDecisionFor(policy, "show_notification", { title: "x" }, "normal")).toBe("auto");
   });
 });
 

@@ -23,12 +23,15 @@ import type {
 import type { WorkflowGraph } from "../../types";
 import type { CardRunState } from "../../components/workflows/AgentCardNode";
 import { ContinueDialog } from "../../components/workflows/ContinueDialog";
+import { ToolApprovalDialog } from "../../components/ToolApprovalDialog";
+import { useApprovalQueue } from "../../hooks/useApprovalQueue";
+import type { AgentRunOptions } from "../agent-loop/types";
 import { logDiag } from "../diagnostics";
 import { announce } from "../announce";
 import { assertMayStart, cardsForRun } from "./review";
 import { notifyFlow, reportScheduledRefusal } from "./schedule-notify";
 
-/** An unanswered question counts as No after this long. */
+/** An unanswered question, or approval, counts as No after this long. */
 const QUESTION_TIMEOUT_MS = 600_000;
 
 /**
@@ -69,7 +72,10 @@ interface WorkflowRunControlCtx {
   start(args: {
     workflowId: number;
     graph: WorkflowGraph;
-    opts: Omit<RunWorkflowOptions, "signal" | "workflowId" | "askToContinue">;
+    opts: Omit<
+      RunWorkflowOptions,
+      "signal" | "workflowId" | "askToContinue" | "askPerson"
+    >;
     /** Work to do before the first card, such as loading models. Runs only
      *  after the flow has passed review and the workspace check. */
     preflight?: (signal: AbortSignal) => Promise<void>;
@@ -107,6 +113,9 @@ interface WorkflowRunControlCtx {
   clearSummary(): void;
   /** Show a card's yes/no question over whatever view is open. */
   askToContinue(ask: ContinueQuestion): Promise<boolean>;
+  /** Ask the person, over whatever view is open, to approve one call of a tool
+   *  only a person may approve. For runs the person started. */
+  askPerson: NonNullable<RunWorkflowOptions["askPerson"]>;
 }
 
 /**
@@ -217,6 +226,39 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
         }
       }),
     [],
+  );
+
+  // Approvals for tools only a person may approve, from runs the person
+  // started. One at a time; unanswered for QUESTION_TIMEOUT_MS counts as No.
+  const approvals = useApprovalQueue();
+  const requestApproval = approvals.request;
+  const askPerson = useCallback<AgentRunOptions["requestConfirmation"]>(
+    async (toolName, args, risk, context) => {
+      const outer = context?.signal;
+      const ac = new AbortController();
+      const onAbort = () => ac.abort();
+      let unanswered = false;
+      const timer = setTimeout(() => {
+        unanswered = true;
+        ac.abort();
+      }, QUESTION_TIMEOUT_MS);
+      if (outer?.aborted) ac.abort();
+      else outer?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const decision = await requestApproval(toolName, args, risk, {
+          ...context,
+          offersRunChoices: false,
+          signal: ac.signal,
+        });
+        return unanswered && !outer?.aborted
+          ? { approve: false, reason: "needs_person" }
+          : decision;
+      } finally {
+        clearTimeout(timer);
+        outer?.removeEventListener("abort", onAbort);
+      }
+    },
+    [requestApproval],
   );
 
   const start = useCallback<WorkflowRunCtx["start"]>(
@@ -408,6 +450,9 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
             workflowId,
             signal: ac.signal,
             askToContinue,
+            // Nobody is asked about a scheduled run's calls: there, tools only
+            // a person may approve are not offered and are refused.
+            ...(opts.scheduled === true ? {} : { askPerson }),
           });
         } catch (e) {
           // Stopped while it was being prepared; nothing ran.
@@ -468,7 +513,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
 
       return true;
     },
-    [updateCard, askToContinue],
+    [updateCard, askToContinue, askPerson],
   );
 
   // Stable controls — memoized on transitions only, not on cardStates.
@@ -484,6 +529,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       stopCard,
       clearSummary,
       askToContinue,
+      askPerson,
     }),
     [
       runningWorkflowId,
@@ -493,6 +539,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       stopCard,
       clearSummary,
       askToContinue,
+      askPerson,
     ],
   );
   // Hot per-card state — updates on every delta. Subscribers should be
@@ -512,6 +559,17 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
             question={question.question}
             report={question.report}
             onAnswer={question.answer}
+          />
+        )}
+        {approvals.current && (
+          <ToolApprovalDialog
+            key={approvals.current.id}
+            request={approvals.current}
+            waiting={approvals.waiting}
+            workspaceRoot={null}
+            onDecide={(d) =>
+              approvals.current && approvals.settle(approvals.current.id, d)
+            }
           />
         )}
       </CardCtx.Provider>

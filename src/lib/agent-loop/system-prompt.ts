@@ -31,6 +31,8 @@ export function buildSystemPrompt(
   /** Handle of the Flow run the caller belongs to; the workflow-only tools are
    *  listed only for it. */
   workflowPad: ScratchpadRun | null = null,
+  /** True when nobody can answer an approval in this run; see permissions.ts. */
+  noPersonToAsk = false,
 ): string {
   // Weak tool-callers (small/abliterated models) tend to narrate or emit
   // near-JSON. A short, explicit format reminder measurably lifts their
@@ -45,6 +47,7 @@ export function buildSystemPrompt(
     mcpServerConfigs,
     computerUseEnabled,
     workflowPad,
+    noPersonToAsk,
   });
   const builtIn = TOOLS.map((t) => t.function.name).filter((name) =>
     isToolPermitted(permissions, name),
