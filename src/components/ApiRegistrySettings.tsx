@@ -104,7 +104,8 @@ export function ApiRegistrySettings() {
     <div className="api-registry" data-testid="api-registry">
       <p className="settings-hint">
         Register an API once; the agent calls it by name via{" "}
-        <code>call_api</code>. Your key is stored in the macOS Keychain and
+        <code>call_api</code>. Your key is stored in the macOS Keychain (if the
+        Keychain can&apos;t be used, in a file only your account can read) and
         injected server-side — the model never sees it.
       </p>
       {err && (
