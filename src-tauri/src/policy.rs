@@ -85,15 +85,22 @@ pub fn load_for_cwd(cwd: &Path) -> Option<ProjectPolicy> {
         let Some(policy) = honored_policy_in(dir) else {
             continue;
         };
-        for rule in policy.denied_write_paths.iter().flatten() {
-            if !denied.contains(rule) {
-                denied.push(rule.clone());
+        let rules: Vec<&String> = policy
+            .denied_write_paths
+            .iter()
+            .flatten()
+            .filter(|r| !r.is_empty())
+            .collect();
+        for rule in &rules {
+            if !denied.contains(*rule) {
+                denied.push((*rule).clone());
             }
         }
         if nearest.is_none() {
             nearest = Some(policy);
-        } else if let Some(path) = policy.source_path {
-            above.push(path);
+        } else if !rules.is_empty() {
+            // Only a policy above that gives deny rules is named as their source.
+            above.extend(policy.source_path);
         }
     }
     let mut policy = nearest?;
@@ -576,6 +583,36 @@ mod tests {
         assert!(above[0].starts_with(&*root.to_string_lossy()));
         let target = repo.join("deploy").join("x").to_string_lossy().into_owned();
         assert!(denies_write(&[target], &p, false));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_policies_above_that_give_deny_rules_are_named_as_their_source() {
+        let root = tempdir();
+        let mid = root.join("code");
+        let repo = mid.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        put_policy(&root, r#"{"denied_write_paths":["deploy/"]}"#, true);
+        put_policy(
+            &mid,
+            r#"{"allowed_shell_prefixes":["ls"],"denied_write_paths":[""]}"#,
+            true,
+        );
+        put_policy(&repo, r#"{"notes":"repo"}"#, true);
+        let p = load_for_cwd(&repo).expect("policy");
+        assert_eq!(
+            p.denied_write_paths.as_deref(),
+            Some(["deploy/".to_string()].as_slice())
+        );
+        let above = p.inherited_from.clone().unwrap();
+        assert_eq!(above.len(), 1, "{above:?}");
+        assert!(!above[0].starts_with(&*mid.to_string_lossy()));
+        assert!(above[0].starts_with(&*root.to_string_lossy()));
+        // No policy above gives a deny rule: none is named.
+        put_policy(&root, r#"{"notes":"top"}"#, true);
+        let p = load_for_cwd(&repo).expect("policy");
+        assert!(p.inherited_from.is_none());
+        assert!(p.denied_write_paths.is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
