@@ -810,16 +810,7 @@ impl LocalLaunch {
 
     /// The variables the server gets in its environment, the values of those
     /// given as files written to them (removed when the returned files drop).
-    fn delivered(
-        &self,
-        name: &str,
-    ) -> std::result::Result<
-        (
-            Option<HashMap<String, String>>,
-            Option<secret_files::SecretFiles>,
-        ),
-        String,
-    > {
+    fn delivered(&self, name: &str) -> std::result::Result<Delivered, String> {
         let Some(env) = &self.env else {
             return Ok((None, None));
         };
@@ -837,6 +828,12 @@ impl LocalLaunch {
         Ok((Some(env), Some(files)))
     }
 }
+
+/// A server's environment variables, and the files of those given as files.
+type Delivered = (
+    Option<HashMap<String, String>>,
+    Option<secret_files::SecretFiles>,
+);
 
 /// The variables of `env` named in `files`, checked, sorted and each once.
 fn given_as_files(
