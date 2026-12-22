@@ -364,9 +364,11 @@ export function PrivacyPanel({
             search and page fetches send the search terms or page address to
             the web. Once a run has read files, results or other content, a
             search or a request to a site you did not name asks first and
-            shows the full address; Flow cards and remote runs refuse it
-            unless you allowed any site for them. Remove the web tools from
-            the allowed tools to keep a run offline.
+            shows the full address; remote runs refuse it, and Flow cards
+            contact only the sites listed in each card&apos;s editor (taken
+            from its instructions; check that list) unless you allowed any
+            site for them. Remove the web tools from the allowed tools to keep
+            a run offline.
           </p>
         </section>
 

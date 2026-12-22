@@ -180,8 +180,9 @@ export function CustomBackendsSettings({ onChanged }: Props) {
         <span className="agent-settings-label">Custom cloud backends:</span>
         <span className="agent-settings-hint">
           Any OpenAI-compatible endpoint (OpenRouter, Groq, Cerebras,
-          Together…). The API key is stored in the macOS Keychain, never on
-          disk.
+          Together…). The API key is stored in the macOS Keychain; if the
+          Keychain can&apos;t be used, it is kept in a file only your account
+          can read.
         </span>
       </div>
 
