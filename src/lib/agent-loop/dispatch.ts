@@ -777,11 +777,22 @@ export interface ExecuteToolOptions {
   model?: string | null;
 }
 
+/** Result of a call made after its run was stopped: it did not run. */
+function stoppedRunResult(name: string): string {
+  return JSON.stringify({
+    ok: false,
+    kind: "aborted",
+    message: `The run was stopped, so ${name} did not run.`,
+  });
+}
+
 export async function executeTool(
   name: string,
   rawArgs: Record<string, unknown>,
   options: ExecuteToolOptions = {},
 ): Promise<string> {
+  // No call starts once its run was stopped.
+  if (options.signal?.aborted) return stoppedRunResult(name);
   const permitted = checkToolPermission(
     options.permissions ?? DEFAULT_PERMISSIONS,
     name,
@@ -836,6 +847,8 @@ export async function executeTool(
     if (!sent.ok) {
       return JSON.stringify({ ok: false, kind: sent.kind, message: sent.message });
     }
+    // The run may have been stopped while a person was being asked.
+    if (options.signal?.aborted) return stoppedRunResult(name);
   }
   try {
     // The ceiling starts here, after any question the egress guard asked the

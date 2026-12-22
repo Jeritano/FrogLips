@@ -621,7 +621,10 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   gate, so it also fails closed: any step whose tool is in `DANGEROUS_TOOLS`,
   is MCP-routed, or is a recursion/subagent tool is refused
   (`kind: "forbidden_step_tool"`). The same rules apply when the skill is
-  saved, and every replayed or refused step leaves its own audit row.
+  saved, and every replayed or refused step leaves its own audit row. A
+  replay ends with its run: no step starts once the run is stopped or its Flow
+  run is over (`kind: "aborted"`), and `executeTool` starts no call of any
+  tool whose run signal has already fired.
 - **Advance approvals cover routine commands only.** "Approve all shell",
   "also approve this command" and a user policy's `allowed_shell_prefixes`
   match a short list of routine commands (`shell-approvals.ts`: `git status`,

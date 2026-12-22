@@ -4101,11 +4101,16 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async (args, options) => {
-        const { snapshot } = await import("../workflow/scratchpad");
+        const { snapshot, isActiveRun } = await import("../workflow/scratchpad");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
         }
+        // The replay ends with its run: no step starts once the run was
+        // stopped or its Flow run is over.
+        const runEnded = () =>
+          options.signal?.aborted === true ||
+          !isActiveRun(options.permissions?.flowRun);
         const skillName = String(args.name ?? "");
         if (!skillName) {
           return JSON.stringify({
@@ -4188,6 +4193,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // direct load limits the run; the runner applies it to the run too.
         let stepOptions: ExecuteToolOptions = options;
         for (let i = 0; i < steps.length; i++) {
+          if (runEnded()) {
+            stepResults.push({
+              step_index: i,
+              ok: false,
+              kind: "aborted",
+              message: "The run stopped, so the rest of the skill did not run.",
+            });
+            break;
+          }
           const step = steps[i];
           if (
             !step ||
