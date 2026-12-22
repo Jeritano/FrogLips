@@ -660,7 +660,7 @@ function ChatInputImpl({
         const code = e?.error || "unknown";
         if (code === "not-allowed" || code === "service-not-allowed") {
           setVoiceErr(
-            "Microphone permission denied. Grant access in System Settings → Privacy → Microphone.",
+            "Microphone permission denied. Grant access in System Settings → Privacy & Security → Microphone.",
           );
         } else if (code === "no-speech") {
           // silent timeout — not really an error

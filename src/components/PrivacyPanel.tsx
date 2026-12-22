@@ -262,7 +262,8 @@ export function PrivacyPanel({
             <>
               <Lock size={16} aria-hidden="true" />
               <span>
-                <strong>No model running.</strong> Nothing is being sent.
+                <strong>No model running.</strong> No chat messages are being
+                sent to a model.
                 Local models (Ollama, MLX, native) keep chats on this Mac;
                 cloud models send each message to their provider.
               </span>
@@ -408,10 +409,11 @@ export function PrivacyPanel({
             connectors, the updater, and shell commands and code the agent runs
             (the shell sandbox refuses their direct connections). Use{" "}
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
-            proxy look up site names, so this Mac never does. With plain{" "}
+            proxy look up site names, so this Mac does not look up the names of
+            requests that go through it. With plain{" "}
             <code>socks5://</code> names are looked up here. Requests to
-            localhost, 127.0.0.1 and ::1 are never proxied, so local Ollama/MLX
-            keep working. Froglips' own requests
+            localhost, 127.0.0.1, ::1 and 0.0.0.0 are never proxied, so local
+            Ollama/MLX keep working. Froglips' own requests
             use only the proxy set here: one set in macOS network settings or
             in the environment is ignored, and blank means direct.
           </p>
@@ -531,8 +533,8 @@ export function PrivacyPanel({
         <section className="privacy-section">
           <h3>Agent activity</h3>
           <p className="privacy-muted">
-            Every tool call the agent has made — stored locally, never sent
-            anywhere.
+            A record of the agent&apos;s tool calls, kept on this Mac (about
+            the newest 50,000) and not sent anywhere.
           </p>
           <AuditLog />
         </section>

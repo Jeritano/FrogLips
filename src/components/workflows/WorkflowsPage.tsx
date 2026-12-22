@@ -978,8 +978,9 @@ export function WorkflowsPage({ status }: Props) {
           collapsedLabel="Templates"
         >
           <p className="wf-templates-sub">
-            Proven Flows that chain small local models into a result that beats
-            any single call. Click one to drop it on the canvas and customize.
+            Ready-made Flows that chain several agents on the model you have
+            loaded (some send their hardest steps to an Ollama Cloud model, as
+            their notes say). Click one to drop it on the canvas and customize.
           </p>
           <div className="wf-template-grid" data-testid="wf-templates">
             {FLOW_TEMPLATES.map((t) => (

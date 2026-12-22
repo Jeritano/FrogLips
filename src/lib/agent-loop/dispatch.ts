@@ -185,7 +185,7 @@ export function summarizeToolCall(
       return `Kill process: SIG${sig} → pid ${pid}`;
     }
     case "agent_undo":
-      return "Revert the most recent agent file write";
+      return "Undo the most recent agent file change (a write, edit, move, copy or delete)";
     case "git_commit":
       return `Git commit: ${clampSummary(str("message")) || "(no message)"}`;
     case "http_request":

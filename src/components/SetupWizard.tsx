@@ -611,7 +611,7 @@ export function SetupWizard({ onDone }: Props) {
             <p className="setup-wizard-pitch">
               {TAGLINE.charAt(0).toUpperCase() + TAGLINE.slice(1)}: a fast
               local-LLM chat with file, shell, and web tools. Local models run
-              entirely on your Mac; cloud models are optional and marked ☁.
+              entirely on your Mac; cloud models are optional.
             </p>
             <p className="setup-wizard-pitch">
               First, let's check which backends are already installed.
@@ -742,8 +742,8 @@ export function SetupWizard({ onDone }: Props) {
               data-testid="setup-wizard-coldload-note"
             >
               The first load downloads the weights (a small starter is a few GB)
-              and warms the model — this can take a minute. Every load after
-              that is instant.
+              and warms the model — this can take a minute. Later loads skip
+              the download.
             </p>
 
             {/* Fast path (UI review): a user who already has a model on disk

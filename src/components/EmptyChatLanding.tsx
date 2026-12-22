@@ -119,10 +119,11 @@ export function EmptyChatLanding({
         </div>
         <div className="empty-chat-coldload" data-testid="empty-chat-coldload">
           The first load downloads the weights and warms the model — give it a
-          minute. Every load after that is instant.
+          minute. Later loads skip the download.
         </div>
         <div className="empty-chat-pointer">
-          <strong>⌘K</strong> opens the command palette from anywhere.{" "}
+          <strong>⌘K</strong> opens the command palette when you are not typing
+          in a text box.{" "}
           <button
             type="button"
             className="empty-chat-tour-link"
@@ -161,7 +162,7 @@ export function EmptyChatLanding({
       <div className="empty-chat-tagline">{TAGLINE}</div>
       <div className="empty-chat-sub">
         {modelReady
-          ? "Everything below runs on this machine. Pick a lane:"
+          ? "Pick a lane:"
           : "First, pick a model in the top bar and press Start — then pick a lane:"}
       </div>
 
@@ -185,8 +186,8 @@ export function EmptyChatLanding({
           </span>
           <span className="launchpad-title">Run an agent task</span>
           <span className="launchpad-desc">
-            A full toolkit for your files, shell and web — every risky call
-            confirmed.
+            Tools for your files, shell and web. File changes and commands ask
+            for your approval unless you allow them ahead of time.
           </span>
         </button>
         <button
@@ -229,7 +230,7 @@ export function EmptyChatLanding({
           </span>
           <span className="launchpad-title">Search your knowledge</span>
           <span className="launchpad-desc">
-            Index folders for retrieval and manage what the app remembers.
+            Index folders for retrieval and search your past chats.
           </span>
         </button>
       </div>
@@ -249,7 +250,8 @@ export function EmptyChatLanding({
         ))}
       </div>
       <div className="empty-chat-pointer">
-        <strong>⌘K</strong> opens the command palette from anywhere.{" "}
+        <strong>⌘K</strong> opens the command palette when you are not typing in
+        a text box.{" "}
         <button
           type="button"
           className="empty-chat-tour-link"

@@ -390,7 +390,7 @@ export function ToolApprovalDialog({
           ⚠ {args.recursive === true ? "Recursively delete" : "Delete"}{" "}
           <code>{typeof args.path === "string" ? args.path : "?"}</code> —{" "}
           {args.recursive === true
-            ? "agent_undo can bring a folder back only if it holds no links, no .git folder, no file over 4 MiB and no more than 32 MiB of files in all."
+            ? "agent_undo can bring a folder back only if it holds no links, no .git folder, no more than 1000 files and folders, no file over 4 MiB and no more than 32 MiB of files in all."
             : "agent_undo can bring back a file of up to 4 MiB or an empty folder."}{" "}
           The result says whether it can. If this is a link, only the link is
           removed, not what it points to, and undo cannot put it back.
@@ -409,8 +409,8 @@ export function ToolApprovalDialog({
       )}
       {toolName === "agent_undo" && (
         <div className="agent-confirm-chip danger" data-testid="agent-confirm-undo">
-          ⚠ Revert the most recent agent file write (may delete a created file) —
-          cannot be redone
+          ⚠ Undo the most recent agent file change (a write, edit, move, copy or
+          delete; may delete a file the change created) — cannot be redone
         </div>
       )}
       {egress && (

@@ -1336,9 +1336,10 @@ fn search_setting_copies(
 
 /// Added to the error output of a failed reading command, so a refused read
 /// is plain.
-const READ_LIMIT_NOTE: &str = "[Froglips: a plain reading command opens only what the file tools \
-     may read: the workspace, without credential files, protected settings or the home settings \
-     area (unless the workspace is there), and not through a link to a place outside it. One the \
+const READ_LIMIT_NOTE: &str = "[Froglips: a plain reading command opens only the workspace \
+     (without credential files, protected settings or the home settings area unless the \
+     workspace is there), the folders the system and installed programs load from and a few \
+     files they need, and nothing through a link to a place outside the workspace. One the \
      user approved in the dialog also opens the paths it names itself, but not through such a \
      link. Other reads are refused (\"Operation not permitted\"). Name the path itself so the \
      user is asked, or the user can run the command in their own terminal.]";

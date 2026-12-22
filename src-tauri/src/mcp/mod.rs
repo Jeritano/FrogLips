@@ -825,7 +825,7 @@ fn stdio_proxy_gate(name: &str, proxy: Option<&str>, agreed: bool) -> Result<()>
     if proxy.is_some() && !agreed {
         bail!(
             "'{name}' was not started: the anonymizing proxy is on and a local server may \
-             connect directly. Start it from the Tools hub to confirm."
+             connect directly. Start it from Skills & Tools to confirm."
         );
     }
     Ok(())
@@ -837,7 +837,7 @@ fn stdio_proxy_current(name: &str, at_start: Option<&str>, now: Option<&str>) ->
     if now.is_some() && now != at_start {
         bail!(
             "the anonymizing proxy changed after '{name}' started, so it may be connecting \
-             directly. Restart it from the Tools hub to use it."
+             directly. Restart it from Skills & Tools to use it."
         );
     }
     Ok(())
@@ -1207,7 +1207,8 @@ fn server_program(command: &str) -> std::result::Result<std::path::PathBuf, Stri
     use crate::programs::{locate, not_found_message, trusted, Found};
     const INSTALL: &str = "Install it with Homebrew, start the server through npx or uvx \
                            installed that way, or set its command to the absolute path of a \
-                           copy installed where the agent sandbox cannot change it.";
+                           copy installed in a place the agent sandbox write-protects or your \
+                           account cannot write.";
     if !command.contains('/') {
         return match locate(command) {
             Found::Trusted(p) => Ok(p),
@@ -1282,9 +1283,9 @@ fn child_env(
             if let Some((d, want)) = defaults.iter().find(|(d, _)| names_same(k, d)) {
                 if !keeps_switch(d, v) {
                     bail!(
-                        "its variable {k} must stay {want}, as Froglips sets it, so the \
-                         launcher reads no settings and runs no Python the agent sandbox \
-                         can change"
+                        "its variable {k} must stay {want}, as Froglips sets it, so uv \
+                         reads no settings files and uses only the Pythons it installs \
+                         itself"
                     );
                 }
             }

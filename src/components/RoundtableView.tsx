@@ -1175,7 +1175,7 @@ export function RoundtableView() {
           setOptions(opts);
           if (opts.length === 0)
             setModelErr(
-              "No cloud or Ollama models found. Add a custom backend or an OpenRouter key in Settings.",
+              "No cloud or Ollama models found. Add a custom backend in Settings → Backends, or an OpenRouter key under OpenRouter (cloud) in the model library.",
             );
         }
       } catch (e) {

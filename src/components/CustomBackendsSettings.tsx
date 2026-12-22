@@ -276,7 +276,7 @@ export function CustomBackendsSettings({ onChanged }: Props) {
           </button>
           <button
             className="agent-settings-btn"
-            title="Nous Portal — OpenAI-compatible access to Hermes + 300+ models. Add your Nous API key."
+            title="Nous Portal — OpenAI-compatible access to Hermes models. Add your Nous API key."
             onClick={() => {
               // Base URL has NO /v1 — custom_chat_stream appends
               // /v1/chat/completions (custom_backend.rs). Model + key are

@@ -191,8 +191,8 @@ export function AgentSettingsPanel({
         </div>
         <span className="agent-settings-hint">
           {simpleMode
-            ? "Beginner view — shows a short list of reading and web tools; this does not limit what the agent can use. Switch to Advanced to see and change them all."
-            : "Full controls: every tool, dry-run, session approvals."}
+            ? "Beginner view — shows a short list of reading and web tools; this does not limit what the agent can use. Switch to Advanced for more tools and settings."
+            : "Full controls: the tool list, dry-run, session approvals."}
         </span>
       </div>
       <div className="agent-settings-row">
@@ -291,9 +291,11 @@ export function AgentSettingsPanel({
             </button>
           )}
           <span className="agent-settings-hint">
-            Off by default. Needs macOS Accessibility (System Settings → Privacy
-            &amp; Security → Accessibility). Every click, drag, scroll and
-            keystroke asks for confirmation, each time. Screenshots go to the
+            Off by default. Mouse and keyboard actions need macOS
+            Accessibility, and screenshots need Screen Recording (System
+            Settings → Privacy &amp; Security). Each Computer Use click, drag,
+            scroll, typing or key-press action asks for confirmation, each
+            time. Screenshots go to the
             model you are using: with a cloud model (Ollama Cloud, OpenRouter,
             a remote custom backend) each one is sent to that provider. macOS
             keeps the Accessibility and Screen Recording permissions until you

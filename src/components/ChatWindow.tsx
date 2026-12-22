@@ -1249,7 +1249,7 @@ export function ChatWindow({
             title={
               agentMode
                 ? "Doc retrieval applies to plain chat (agent mode uses the search tool instead)"
-                : "Auto-retrieve relevant chunks from your indexed documents and add them as context"
+                : "Auto-retrieve relevant chunks from your indexed documents and add them as context. Cloud models get them only if “Send my indexed document excerpts to cloud models” is on in Privacy & safety."
             }
           >
             <BookOpen size={14} /> Use docs {ragContext ? "on" : "off"}

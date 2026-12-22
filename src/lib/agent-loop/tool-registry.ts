@@ -621,7 +621,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. ALWAYS requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only.",
+        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. Requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only.",
       parameters: {
         type: "object",
         properties: {
@@ -713,7 +713,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). ALWAYS requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`.",
+        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). Requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`.",
       parameters: {
         type: "object",
         properties: {
@@ -962,7 +962,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, scatters files OUTSIDE the workspace (shell isn't confined), and forces a separate approval per file. Write text content to a file, creating parents. ALWAYS requires user approval. Prefer edit_file for changes to existing files.",
+        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, scatters files OUTSIDE the workspace (shell isn't confined), and forces a separate approval per file. Write text content to a file, creating parents. Requires user approval. Prefer edit_file for changes to existing files.",
       parameters: {
         type: "object",
         properties: {
@@ -1510,7 +1510,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "macOS",
     schema: {
       description:
-        "Capture the screen via macOS `screencapture -x`. Saves to /tmp if no out_path. Returns the file path.",
+        "Capture the screen via macOS `screencapture -x`. Without out_path it saves in the user's private temporary folder. Returns the file path.",
       parameters: {
         type: "object",
         properties: { out_path: { type: "string" } },
@@ -1619,7 +1619,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "macOS",
     schema: {
       description:
-        'Launch a macOS app by name (e.g. "Safari", "Visual Studio Code"). Only an app installed where commands cannot write (the system, /Applications, ~/Applications, Homebrew) is started; the approval shows which bundle and who signed it, and the result gives its path. Requires approval.',
+        'Launch a macOS app by name (e.g. "Safari", "Visual Studio Code"). Only an app in a place the shell sandbox write-protects (such as the system folders, /Applications, ~/Applications and Homebrew) is started; the approval shows which bundle and who signed it, and the result gives its path. Requires approval.',
       parameters: {
         type: "object",
         properties: { name: { type: "string" } },
@@ -1699,7 +1699,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "macOS",
     schema: {
       description:
-        "Execute an AppleScript via osascript. Powerful — can drive any scriptable app. ALWAYS requires user approval. 30s timeout.",
+        "Execute an AppleScript via osascript. Powerful — can drive any scriptable app. Requires user approval. 30s timeout.",
       parameters: {
         type: "object",
         properties: { script: { type: "string" } },
@@ -2663,7 +2663,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Open a URL in a controlled Chrome/Chromium instance and return the page title + URL + a base64 PNG screenshot. SSRF-protected (no loopback/private/link-local hosts; no file://, chrome://). One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine. The browser_ prefix means actions are visible to the user — there are no silent navigations.",
+        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL + a base64 PNG screenshot. SSRF-protected (no loopback/private/link-local hosts; no file://, chrome://). One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
       parameters: {
         type: "object",
         properties: {
@@ -2895,7 +2895,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Memory/RAG",
     schema: {
       description:
-        "Semantic search over an indexed local folder (RAG). Returns top-K matching chunks with file paths and snippets. Index folders first via the RAG panel in agent settings; this tool only reads.",
+        "Search an indexed local folder (RAG). Returns top-K matching chunks with file paths and snippets. Index folders first in Knowledge → Corpora; this tool only reads.",
       parameters: {
         type: "object",
         properties: {
@@ -3042,7 +3042,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot. ALWAYS requires user approval. Cheaper than run_shell mv.",
+        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot. Requires user approval. Cheaper than run_shell mv.",
       parameters: {
         type: "object",
         properties: {
@@ -3091,7 +3091,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Copy a single file (not a directory) within the workspace. Source ≤ 256 MiB. Refuses to clobber existing destination unless overwrite=true. ALWAYS requires user approval.",
+        "Copy a single file (not a directory) within the workspace. Source ≤ 256 MiB. Refuses to clobber existing destination unless overwrite=true. Requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3140,7 +3140,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Delete a file or empty directory. A symlink is removed as the link itself; what it points to is kept. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). The result's `undo` says whether agent_undo can bring it back (a folder with links, over 32 MiB of files, or a `.git` folder inside, cannot be); when a recursive delete stops part way, its error says whether agent_undo can put back what it removed. ALWAYS requires user approval.",
+        "Delete a file or empty directory. A symlink is removed as the link itself; what it points to is kept. Pass recursive=true for non-empty directories (capped at 1000 entries — bigger trees still need shell with approval). The result's `undo` says whether agent_undo can bring it back (a link, a file over 4 MiB, or a folder holding a link or special file, a file over 4 MiB, more than 32 MiB of files in all or a `.git` folder cannot be); when a recursive delete stops part way, its error says whether agent_undo can put back what it removed. ALWAYS requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3183,7 +3183,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. A path that is or goes through a symlink is refused; use the real path the error names. ALWAYS requires user approval.",
+        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. A path that is or goes through a symlink is refused; use the real path the error names. Requires user approval.",
       parameters: {
         type: "object",
         properties: {
@@ -3396,7 +3396,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Agent",
     schema: {
       description:
-        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, recreates a deleted file or folder with everything in it, or moves a moved entry back and puts back what it replaced (when the moved entry is gone, only what it replaced; the result's `note` says so). It writes only where the file tools could write now. Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
+        "Revert the most recent recorded file change (write_file / edit_file / multi_edit / move_path / copy_path / delete_path): restores the file's prior contents, deletes a file the change created, recreates a deleted file or folder with everything in it, or moves a moved entry back and puts back what it replaced (when the moved entry is gone, only what it replaced; the result's `note` says so). Up to 50 changes are tracked in memory; the stack drops on app restart. ALWAYS requires user approval.",
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "irreversible",

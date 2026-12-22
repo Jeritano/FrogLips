@@ -165,7 +165,7 @@ export function checkToolPermission(
     return {
       ok: false,
       kind: "tool_not_allowed",
-      message: `Tool '${name}' keeps something after the run, so a person must approve each call, and nobody can in this run. Continue without it, and report what you would have saved.`,
+      message: `For tool '${name}', a person must approve each call, and nobody can in this run. Continue without it, and report what it would have done.`,
     };
   }
   if (perms.disabled.has(name)) {
@@ -200,7 +200,7 @@ export function checkToolPermission(
       ok: false,
       kind: "computer_use_disabled",
       message:
-        "Computer Use is turned off. The user must enable it in Settings → Computer Use (and grant macOS Accessibility) before cu_* tools can run.",
+        "Computer Use is turned off. The user must turn it on in Agent settings (Advanced view, Computer Use) and grant macOS Accessibility before cu_* tools can run.",
     };
   }
   return { ok: true };

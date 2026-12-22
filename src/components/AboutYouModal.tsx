@@ -139,9 +139,9 @@ export function AboutYouModal({ onClose }: Props) {
 
         <p className="profile-intro">
           Tell the AI who you are. When enabled, this is added to your chats
-          (not to flow cards) so responses fit you. It is stored on this
-          machine and sent to local models only, unless you turn on sharing
-          with cloud models in the Privacy panel.
+          (not to flow cards) so responses fit you. It is stored on this Mac
+          and sent only to models known to run on this Mac, unless you switch
+          on “Send my about you profile to cloud models” in Privacy &amp; safety.
         </p>
 
         {loading ? (

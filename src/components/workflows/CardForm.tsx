@@ -1988,9 +1988,11 @@ function NodeConfigEditor({
           />
           <small className="wf-field-hint">
             The {nodeType === "moa" ? "proposers" : "samples"} run in parallel
-            against the card's model. Same-model fan-out is cheap on RAM —
-            Ollama loads the model once and serves the requests concurrently
-            (only KV-cache grows). Choosing a <em>different</em> synthesis model
+            against the card's model; for a model on this Mac, Settings →
+            Backends → Concurrent local inference (1 by default) sets how many
+            of their model calls run at once. Same-model fan-out is cheap on
+            RAM — the model loads once (only the KV cache grows). Choosing a{" "}
+            <em>different</em> synthesis model
             loads a second model, so leave it blank on a memory-tight machine.
           </small>
         </>
@@ -2240,8 +2242,10 @@ function NodeConfigEditor({
             their outputs are collected verbatim under per-branch headings — no
             synthesis pass. Use explicit branch prompts for genuinely different
             sub-tasks, or leave them blank for N independent attempts at the same
-            task. Same-model fan-out is cheap on RAM — the model loads once and
-            serves the branches concurrently (only KV-cache grows).
+            task. Same-model fan-out is cheap on RAM — the model loads once
+            (only the KV cache grows); for a model on this Mac, Settings →
+            Backends → Concurrent local inference (1 by default) sets how many
+            branch model calls run at once.
           </small>
         </>
       )}

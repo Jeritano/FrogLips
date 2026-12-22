@@ -136,7 +136,7 @@ function WebAccess({
             {mustAllow
               ? "Unticked, this card does not run: its shell commands and MCP tools run without asking, can read data from this Mac, and nothing keeps them to named sites. A manual run asks you first; a scheduled run is skipped."
               : hosts.length > 0
-                ? `Unticked: once it has read local data, a web page or another card's text, it only contacts sites named in its instructions (${hosts.join(", ")}).`
+                ? `Unticked: once it has read local data, a web page or another card's text, it only contacts these sites, taken from its instructions: ${hosts.join(", ")}.`
                 : "Unticked: once it has read local data, a web page or another card's text, its requests are refused, because its instructions name no site."}
           </p>
         </>

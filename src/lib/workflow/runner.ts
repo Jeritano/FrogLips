@@ -299,9 +299,9 @@ function unarmedDangerousError(
   if (dangerous.length === 0) return null;
   const list = dangerous.join(", ");
   return (
-    `Card "${card.name}" needs arming — it uses ${list} but isn’t set to run ` +
-    `unattended. Open it in the editor and enable Unattended, or run it from ` +
-    `chat where you can approve each call.`
+    `Card "${card.name}" needs arming — it uses ${list} but isn’t set to ` +
+    `auto-approve its tool calls. Open it in the editor and tick its ` +
+    `"Auto-approve" box, or do this step in agent chat, where you can approve each call.`
   );
 }
 

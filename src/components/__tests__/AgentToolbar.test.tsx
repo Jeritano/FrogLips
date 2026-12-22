@@ -183,7 +183,7 @@ describe("AgentToolbar run-status pill", () => {
     expect(pill(container)).toBeNull();
   });
 
-  it("shows the executing tool name, iter N/40 and a 00:00 clock", async () => {
+  it("shows the executing tool name, iter N and a 00:00 clock", async () => {
     const { container } = await mount(
       makeProps({
         agentStatus: "tool",
@@ -194,7 +194,8 @@ describe("AgentToolbar run-status pill", () => {
     const el = pill(container);
     expect(el).not.toBeNull();
     expect(el!.textContent).toContain("read_file");
-    expect(el!.textContent).toContain("iter 3/40");
+    expect(el!.textContent).toContain("iter 3 ·");
+    expect(el!.textContent).not.toContain("/40");
     expect(el!.textContent).toContain("00:00");
   });
 
@@ -232,7 +233,7 @@ describe("AgentToolbar run-status pill", () => {
       }),
     );
     expect(pill(container)!.textContent).toContain("Thinking…");
-    expect(pill(container)!.textContent).toContain("iter 12/40");
+    expect(pill(container)!.textContent).toContain("iter 12 ·");
   });
 
   it("ticks the elapsed clock once a second and freezes it on done", async () => {

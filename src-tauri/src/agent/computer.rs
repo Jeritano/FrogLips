@@ -66,7 +66,7 @@ static LAST_SHOT: Mutex<Option<ShotGeom>> = Mutex::new(None);
 /// downscale transparent to the caller.
 const MAX_SHOT_EDGE: u32 = 1568;
 
-const PERM_MSG: &str = "Accessibility permission not granted — open System Settings → Privacy & Security → Accessibility and enable Froglips, then try again. (Check status / re-prompt from Settings → Computer Use.)";
+const PERM_MSG: &str = "Accessibility permission not granted — open System Settings → Privacy & Security → Accessibility and enable Froglips, then try again. (Check status / re-prompt from Agent settings → Computer Use, in the Advanced view.)";
 const NO_SHOT_MSG: &str =
     "No screenshot taken yet — call cu_screenshot first so the coordinate space is known.";
 

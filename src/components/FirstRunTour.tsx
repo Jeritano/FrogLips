@@ -70,18 +70,18 @@ interface Step {
 const STEPS: Step[] = [
   {
     icon: <MessageSquare size={22} />,
-    title: "Chat runs on your Mac",
-    body: "Type anything in the composer below. With a local model every token is generated on this Mac and nothing leaves it. Cloud models (marked ☁) send your messages to their provider.",
+    title: "Chat with a local model",
+    body: "Type anything in the composer below. With a local model your messages are answered on this Mac. Cloud models (Ollama Cloud, OpenRouter, a remote custom backend) send your messages to their provider, and tools you let the agent use, such as web search, contact the sites they reach.",
   },
   {
     icon: <Cpu size={22} />,
     title: "Pick a model up top",
-    body: "The model picker in the top bar is where you choose and start a model. Press ⌘L any time to browse and download more.",
+    body: "The model picker in the top bar is where you choose and start a model. Press ⌘L outside a text box to browse and download more.",
   },
   {
     icon: <Terminal size={22} />,
     title: "Agent mode = real tools",
-    body: "Flip on Agent in the chat toolbar to let the model read files, run the shell and search the web — every risky step asks first.",
+    body: "Flip on Agent in the chat toolbar to let the model read files, run the shell and search the web. File changes and commands ask for your approval unless you allow them ahead of time.",
   },
   {
     icon: <Zap size={22} />,
@@ -91,7 +91,7 @@ const STEPS: Step[] = [
   {
     icon: <BookOpen size={22} />,
     title: "Knowledge remembers",
-    body: "Index folders for retrieval and manage what the app remembers in Knowledge. Press ⌘K for the command palette from anywhere.",
+    body: "Index folders for retrieval and search past chats in Knowledge. Press ⌘K outside a text box for the command palette.",
   },
 ];
 

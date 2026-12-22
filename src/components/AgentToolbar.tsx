@@ -145,7 +145,7 @@ function AgentUndoButton() {
         <button
           type="button"
           className="agent-settings-btn"
-          title="Nothing to undo — no agent writes captured yet"
+          title="Nothing to undo — no agent file changes recorded yet"
           disabled
         >
           <RotateCcw size={16} /> Undo (none)
@@ -205,11 +205,6 @@ function AgentUndoButton() {
   );
 }
 
-/** Mirrors `MAX_ITERATIONS` in lib/agent-loop/runner.ts (module-private
- *  there). Display-only — the runner still enforces the real budget, this
- *  just labels the denominator in "iter 12/40". */
-const MAX_AGENT_ITERATIONS = 40;
-
 /** mm:ss for the live run clock. Minutes don't wrap at an hour (90:12). */
 function formatRunClock(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -247,8 +242,8 @@ function currentToolName(messages: Message[]): string | null {
 
 /**
  * Live run-status pill. Was a static "Thinking…/Running tool…" label — on a
- * 40-iteration run that's zero signal of progress. Now shows the executing
- * tool's name, "iter N/40" from the streamed metrics, and an elapsed mm:ss
+ * long run that's zero signal of progress. Now shows the executing
+ * tool's name, "iter N" from the streamed metrics, and an elapsed mm:ss
  * clock; hover lists per-tool call counts for the run (runner aggregates
  * them in `metrics.toolStats`, reset at run start by useChatSend).
  */
@@ -311,7 +306,7 @@ function AgentRunPill({
       title={title}
     >
       {label}
-      {metrics && ` · iter ${metrics.iterations}/${MAX_AGENT_ITERATIONS}`}
+      {metrics && ` · iter ${metrics.iterations}`}
       {` · ${formatRunClock(elapsedMs)}`}
     </span>
   );
@@ -432,7 +427,7 @@ export function AgentToolbar(props: Props) {
         title={
           agentAvailable
             ? "Toggle agent mode (tool calling)"
-            : "Agent mode requires the Ollama or MLX backend"
+            : "Agent mode needs Ollama, MLX, a custom backend, or an OpenRouter model with tool support"
         }
       >
         <svg

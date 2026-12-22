@@ -442,12 +442,13 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
   user_deny: "User denied this tool call.",
   aborted: "Run was aborted before this tool call could complete.",
   unattended_denied:
-    "Tool call denied by the default unattended gate. " +
-    "Enable the card's `unattended` flag and ensure the tool name is in the card's allowlist.",
+    "Not run: nobody can approve this call in this run. A Flow card runs calls " +
+    "that need approval only when its \"Auto-approve\" box is ticked, and refuses " +
+    "some even then, such as irreversible tools.",
   needs_person:
-    "Not run: this tool keeps something after the run (a memory, the clipboard " +
-    "or a saved workflow skill), so a person must approve each call, and nobody " +
-    "answered for this run. Do not retry it; report what you would have saved instead.",
+    "Not run: a person must approve each call of this tool (remember, clipboard_set, " +
+    "workflow_save_skill or workflow_delete_skill), and nobody answered for this run. " +
+    "Do not retry it; report what it would have done instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
 // oscillation (which a one-turn-back check never catches) trips the guard.

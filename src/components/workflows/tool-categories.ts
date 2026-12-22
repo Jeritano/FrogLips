@@ -129,7 +129,7 @@ export const TOOL_CATEGORIES: readonly ToolCategory[] = [
   {
     id: "media",
     label: "Media",
-    description: "Take screenshots, generate images, read/write clipboard.",
+    description: "Take screenshots and read or set the clipboard.",
     tools: ["screenshot", "clipboard_get", "clipboard_set"],
   },
   {
