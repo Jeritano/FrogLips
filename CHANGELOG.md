@@ -4,6 +4,261 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 ## [Unreleased]
 
+## [0.14.38] — 2026-12-21
+
+Security hardening release. The shell sandbox now protects far more of the
+places that programs outside it later run or load code from, reading commands
+are held to what the file tools may read, undo covers folder deletes and
+moves, and the approval window cannot be answered before you have seen the
+whole request. Read "What you will notice" before updating: the conversation
+database is upgraded on first start and 0.14.37 cannot open it afterwards,
+and Froglips no longer uses a proxy from macOS network settings.
+
+### What is safer now
+
+#### Agent shell and sandbox
+- Commands from `run_shell` and `run_code` cannot change the places listed as
+  what programs outside the sandbox later run or load. Besides the startup
+  files already protected, the list now covers zsh's startup files and
+  compiled `.zwc` files in any folder, the folders your startup files put on
+  `PATH` (outside the workspace) and the files they source, git's included
+  config files and hook and template folders, the whole Python user site,
+  Homebrew's, `/usr/local`'s and MacPorts' folders (apart from their `var`
+  data folders), `/Applications` and `~/Applications`, installed toolchains
+  and version managers (rustup, nvm, pyenv, mise, Go, Bun, Deno, Java and
+  others), program folders in your home folder such as `~/bin`, more editors'
+  settings and extensions, Jupyter kernels and extensions, `gh` extensions,
+  build-tool start files (Gradle, Maven, Ant, sbt, Leiningen), direnv's and
+  mise's trust stores, and zsh's completion dumps, prompt caches and function
+  folders.
+- Links inside protected folders are followed: what a link leads to is
+  protected too, and for a program also the folder it is installed in and the
+  code it loads. Targets inside the workspace you chose stay writable.
+- Apps Froglips starts (`open_app`, and the text editor and Preview that show
+  citations and search hits) are looked up to their app bundle and started by
+  that exact location, and only from places the sandbox keeps commands from
+  writing: the system's folders, `/Applications`, `~/Applications` and
+  Homebrew.
+- A local MCP server starts only when its own `PATH`, and its variables that
+  choose where code or settings are loaded from (`NODE_PATH`, `PYTHONPATH`,
+  `NODE_OPTIONS`, `BASH_ENV`, `OPENSSL_CONF`, git's and the package tools'
+  variables and the like), name only places the sandbox cannot change.
+  Variables that set git configuration directly are refused.
+
+#### File tools and undo
+- The file tools refuse writes inside any folder git treats as a git
+  directory, whatever its name, and any change that would turn a folder into
+  one, also when several files of one call do it together.
+- Undo goes through the same write checks and project policy as the file
+  tools, so it never writes where a file tool could not.
+- Deleting a folder is one undo entry that recreates it where it was (files up
+  to 4 MiB each and 32 MiB in all, no links). A recursive delete that stops
+  part way records what it removed, and undo writes back only that.
+- A move is one undo entry: undo moves the entry back and restores the file
+  (up to 4 MiB) or empty folder the move replaced. Results say when undo
+  cannot bring something back.
+- Files and folders come back with exactly the permissions they had, never
+  with setuid, setgid or sticky bits. An undo that cannot happen yet keeps its
+  entry so it can be tried again, and undo runs in the background, so the
+  window stays responsive.
+- `diff_files` compares two files and refuses folders.
+
+#### Git and reading commands
+- A plain reading command (`cat`, `head`, `grep`, `rg`, `ls`, `find`, `diff`
+  and the like) that you did not approve in the dialog reads only what the
+  file tools may read: inside the workspace, never credential files, protected
+  settings or your home settings area, and not through a link that leads out
+  of the workspace. One you approve in the dialog also reads the paths it
+  names itself. Background tasks and Flow verify commands count as approved
+  only when you allowed them there.
+- Under these rules `rg` still skips what your global git ignore file and
+  ripgrep config tell it to skip.
+- Reading git commands you were not asked about are kept from protected and
+  credential files the same way.
+- The git tools, and reading git commands run through the shell, refuse a
+  repository whose git folder lies elsewhere, in a place the file tools may
+  not read, or that takes its objects or refs from such a place. Only a real
+  `.git` folder counts as the work tree's own.
+
+#### Approvals and confirmations
+- The approval window shows the whole text of a write, edit or patch, however
+  long (a very long one without colors, never cut short), and for a
+  multi-part edit whether each edit replaces every match.
+- The window opens at the top of the request with **Deny** focused, and
+  **Allow** works only after you have scrolled every scrolling part of the
+  request to its end yourself; a scroll the page makes on its own does not
+  count, and nothing inside the window scrolls by itself.
+- Confirmations are drawn above every panel, so none can be hidden behind
+  one.
+- Launching an app (`open_app`) asks every time; no per-task option,
+  approve-all or policy entry covers it. The window shows the app's location
+  and who signed it before **Allow** works.
+- A delete request says whether undo will be able to bring it back.
+
+#### Web and network
+- Froglips' own connections, the updater included, use only the proxy set in
+  the Privacy panel. A proxy from macOS network settings or the environment is
+  ignored, so with the field blank requests go out directly, to the addresses
+  their checks approved, and requests to this Mac never leave it.
+- A web address is checked and sent in one spelling, its standard form; the
+  native side refuses an address its own parser would read differently.
+- A yes to an Ollama Cloud chat past the proxy covers only the proxy setting
+  you were asked about; the setting is checked again after you answer.
+- Dictation on a Mac that cannot recognise speech by itself sends the audio
+  to Apple's speech service, a connection macOS makes outside the proxy.
+  While a proxy is set it asks first (once per session for each proxy), it
+  does not start while outbound connections are paused, and it stops when a
+  proxy change no longer allows it.
+
+#### Models and local model servers
+- Commands the agent runs cannot connect to Froglips' model servers (Ollama's
+  port, and the MLX and llmpm servers' while they run) on any address, with or
+  without a proxy, and cannot change downloaded models or chat templates in
+  the Ollama, Hugging Face, llmpm and Froglips model folders.
+- llmpm refuses models whose settings name code outside the model folder,
+  now also in transformers' versioned config files and diffusers' pipeline
+  settings, under every spelling macOS opens as the same name, and adapters
+  that load a base model from outside their folder. llmpm models are served
+  only while the macOS sandbox works.
+
+#### Prompt and imported content
+- One shared rule removes invisible characters (tag characters, zero-width
+  and direction marks, invisible operators, soft hyphens, stray variation
+  selectors) from imported Flow cards, imported conversations, an imported
+  system prompt when you use it, recalled and saved memories, and skill text,
+  before a model reads them. Marks a script needs, such as joiners in
+  Arabic-script and Indic words, stay. Review screens mark each removed
+  character, so you see what the model will read.
+- Conversations restored from a backup, and the summary a continued chat
+  starts with, count as outside content: Auto memory holds facts from them for
+  review, and a request to a site they name asks first.
+- Chat-template role tokens are made inert also in the ids, names and
+  arguments of earlier tool calls, in Compare runs that include the chat, and
+  in the transcript each Roundtable seat receives. A tool call whose name is
+  not text is dropped, and earlier tool calls are sent back with only the
+  fields the API defines.
+- The Auto memory extractor reads each exchange as labelled turns inside a
+  fence, so text in a reply cannot pass for something you said.
+- A code block in a reply gets a language class only for a plain language
+  name, and replies carry no other class of the app's.
+- Name lookups (calculator names, code-block languages, cloud model tags, a
+  skill's tool names, Flow scratchpad keys) match only their own entries, and
+  the digest that stands in for trimmed chat history names only tools that
+  exist.
+
+#### Messaging
+- Matrix and Mattermost server addresses are read with the same parser the
+  requests use. Only https, or plain http to this Mac, is accepted, and an
+  address with a user name, password, query or fragment is refused, also when
+  settings are saved.
+- Turning **Answer in group chats** off stops group work that is queued or
+  running, and its replies are not sent.
+
+#### Flows and skills
+- Tools that keep something after the run (`remember`, `clipboard_set`,
+  `workflow_save_skill`, `workflow_delete_skill`) ask you on every call in a
+  Flow run you start, with or without auto-approve, and run only on your
+  **Allow**; no answer within 10 minutes counts as no. Scheduled runs do not
+  offer them.
+- Hidden characters in a card's instructions, system prompt, critic and branch
+  prompts are removed on import and before a run.
+- A Claude Skill's `allowed-tools` limit holds whatever it lists: a list that
+  cannot be read allows only the skill tools, and a name matches only a real
+  tool.
+
+#### Storage and backups
+- The upgrade, and a check at every start, remove search vectors left behind
+  by deleted memories and document chunks.
+- Model names stored with conversations, messages, checkpoints and speed
+  samples, live or imported, are limited to 2048 bytes and may not hold
+  control characters.
+- An import is refused when one conversation's system prompt and system
+  messages together pass the 1 MiB limit conversation settings have. Imports
+  are checked in full before the database is locked, in time proportional to
+  the file's size.
+- Backups and exports are never written into a git directory.
+
+#### Release and updates
+- The updater connects directly when no proxy is set in the Privacy panel,
+  ignoring system and environment proxies, like every other connection the
+  app makes.
+- The CI release workflow stops before building while any signing secret is
+  stored as a repository or organization secret.
+
+### What you will notice
+- **The database upgrade is one-way.** The first start upgrades the
+  conversation database; Froglips 0.14.37 and earlier refuse to open it
+  afterwards. If you may need to go back, use **Back up database** in
+  Diagnostics before updating.
+- **A proxy from macOS settings is no longer used.** With the Privacy panel's
+  proxy field blank, Froglips connects directly even if macOS network settings
+  or the environment name a proxy. On a network that only lets traffic out
+  through a proxy, enter it in Privacy; the panel shows the one macOS uses.
+  Programs Froglips starts and the agent's commands still follow their own
+  proxy settings while the field is blank.
+- **More installs need your own terminal.** From the agent's shell, `brew
+  install`, global npm installs (also into `~/.npm-global`), `pip install
+  --user`, `gem install --user-install` of packages with programs, first
+  corepack downloads, new toolchains or version-manager versions, new apps and
+  model downloads into the shared Hugging Face cache now fail. Run them in your
+  terminal, or use the app's model downloads. A virtual environment in your
+  project always works, and a folder on `PATH` inside your workspace stays
+  writable.
+- **The agent's commands cannot reach Ollama.** `ollama` commands and
+  requests to its port from `run_shell` fail (a failed command that names the
+  port gets a note saying why); manage models in the app or in your own
+  terminal.
+- **Reading commands stay in the workspace** unless you approve them in the
+  dialog. A `cat`, `grep`, `ls` or similar command run under approve-all, a
+  remembered command, the per-task option or an unattended Flow cannot read
+  outside the workspace or through a link that leads out of it, and its error
+  output says why. Name the path in a command you approve to read it.
+- **The approval window waits for you.** It opens at the top with **Deny**
+  focused, and on a long request **Allow** stays off ("Scroll to the end to
+  enable Allow") until you have scrolled to the end with the trackpad, mouse
+  or keyboard (Tab reaches the request). Long writes and edits are shown in
+  full, so the window can be much longer than before.
+- **Launching an app always asks** and shows where the app is and who signed
+  it. Only apps in the system's folders, `/Applications`, `~/Applications` or
+  Homebrew start; an app anywhere else is refused with its location.
+- **Flows:** saving a memory, setting the clipboard and saving or deleting a
+  workflow skill ask you on every call in runs you start, even with
+  auto-approve; the tool picker marks them **asks you**. Scheduled runs no
+  longer offer them at all.
+- **Hidden characters are shown.** Importing a Flow names the cards they were
+  removed from; the card editor shows them under the text box with **Remove
+  them**; the Params, Memory and skill review panels mark them.
+- **Undo says why.** When an undo does not happen, or happens only in part,
+  the toolbar says why beside the Undo button. Folder deletes and moves can now
+  be undone within the limits above.
+- **Chat servers:** a Matrix or Mattermost address with a user name,
+  password, `?` or `#` is refused; enter just the server address. Plain
+  `http://` works only to this Mac.
+- **Dictation** may ask before sending audio to Apple's speech service while a
+  proxy is set (**Dictate Anyway**).
+- **Some MCP servers are refused.** A server whose own `PATH` or loader
+  variables name a folder the agent's commands could change, a relative path,
+  a `..` step or an empty `PATH` entry, or that sets git configuration through
+  variables, is not started; the error names the variable and the folder.
+- **llmpm:** adapters that load a base model from outside their folder, and
+  models whose settings name code outside it, are refused; pick a GGUF build
+  of the full model. When the macOS sandbox does not work, llmpm models are not
+  served and Diagnostics shows why.
+- **Imports** are refused when a conversation's system prompt and system
+  messages together pass 1 MiB, or a model name is too long or holds control
+  characters. Facts from imported conversations wait in the Memory review
+  queue.
+
+### Notes
+- The per-call approval remains the main safeguard. The sandbox limits what an
+  approved command can change; package caches (Cargo, npm, pip, Gradle, Go and
+  others) stay writable so builds work, so it does not make building an
+  untrusted project safe.
+- Still not covered by the proxy: an Ollama service Froglips did not start,
+  apps an AppleScript drives, and dictation through Apple's speech service
+  (which asks first). The Privacy panel lists them.
+- Still macOS on Apple Silicon only.
+
 ## [0.14.37] — 2026-12-21
 
 Security hardening release. The agent, its tools, the network path, MCP

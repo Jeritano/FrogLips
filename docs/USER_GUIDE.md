@@ -743,8 +743,8 @@ Open the **Diagnostics** panel from the menu.
 - **Data backup**: take an online backup of the conversation database. The
   backup is compacted, so text you already deleted is not carried into it, and
   the file is readable only by your account. A database a newer Froglips has
-  upgraded cannot be opened by an older one (one opened by 0.14.37 cannot be
-  opened by 0.14.36 or earlier), so if you may need to go back to an older
+  upgraded cannot be opened by an older one (one opened by 0.14.38 cannot be
+  opened by 0.14.37 or earlier), so if you may need to go back to an older
   version, back it up before updating.
 - **Export / import**: export your conversations, messages, and memory to a
   versioned JSON file, and import one back. The export holds what you can see
