@@ -70,7 +70,7 @@ import {
 } from "../lib/chat-router";
 import { loadAllPresets } from "../lib/agent-presets";
 import { privateContextAllowed } from "../lib/cloud-sharing";
-import { turnHasExternalContent } from "../lib/auto-memory-trust";
+import { replyProvenance, turnHasExternalContent } from "../lib/auto-memory-trust";
 import {
   loadRunSettings,
   mergeResumeSettings,
@@ -1113,6 +1113,16 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           }
 
           if (finalText != null) {
+            // Whether this turn's context held tool output, attached files or
+            // images. Saved with the reply, so the chat is judged the same way
+            // after it is reopened.
+            const external = turnHasExternalContent({
+              text,
+              history: baseHistory,
+              images,
+              toolOutputSeen,
+            });
+            const record = replyProvenance(external);
             // Persist final assistant response to DB and assign id to message in
             // state. Strictly gate BOTH the persistence-driven setMessages AND
             // the addMessage-result handling on isStreamConvActive(): if the
@@ -1122,7 +1132,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             if (!isStreamConvActive()) {
               // Fire-and-forget DB persistence under the original conv id.
               api
-                .addMessage(conv.id, "assistant", finalText, status.model)
+                .addMessage(conv.id, "assistant", finalText, status.model, null, record)
                 .catch((err) =>
                   logDiag({
                     level: "warn",
@@ -1138,12 +1148,14 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                   "assistant",
                   finalText,
                   status.model,
+                  null,
+                  record,
                 );
                 if (isStreamConvActive()) {
                   setMessages((prev) => {
                     const last = prev[prev.length - 1];
                     if (last && !last.id && last._tmpKey) {
-                      return [...prev.slice(0, -1), { ...last, id }];
+                      return [...prev.slice(0, -1), { ...last, id, provenance: record }];
                     }
                     return prev;
                   });
@@ -1157,12 +1169,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             if (mode === "queue" || mode === "direct") {
               // Facts drawn from a turn whose context held tool output,
               // attached files or images wait for approval even in Auto mode.
-              const external = turnHasExternalContent({
-                text,
-                history: baseHistory,
-                images,
-                toolOutputSeen,
-              });
               void extractAndSaveFacts(
                 text,
                 finalText,
@@ -1464,6 +1470,16 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       }
 
       const sameConv = isStreamConvActive;
+      // Whether this turn's context held attached files, images, document
+      // excerpts or tool output. Saved with the reply, so the chat is judged
+      // the same way after it is reopened.
+      const external = turnHasExternalContent({
+        text,
+        history: baseHistory,
+        images,
+        ragUsed: ragBlock != null,
+      });
+      const record = replyProvenance(external);
 
       if (acc) {
         // Persist `acc` cleanly to the DB — never with a UI-only suffix like
@@ -1483,13 +1499,14 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           role: "assistant",
           content: displayContent,
           model: effModel,
+          provenance: record,
         };
         // Strict same-conv gate: if the user switched conversations mid-stream
         // the assistant turn STILL gets persisted under its original
         // conversation_id, but it must not be appended to the now-active
         // conversation's UI buffer. We persist fire-and-forget in that case.
         if (!sameConv()) {
-          api.addMessage(conv.id, "assistant", acc, effModel).catch((err) =>
+          api.addMessage(conv.id, "assistant", acc, effModel, null, record).catch((err) =>
             logDiag({
               level: "warn",
               source: "chat-stream",
@@ -1504,6 +1521,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               "assistant",
               acc,
               effModel,
+              null,
+              record,
             );
             asst.id = id;
             // Per-reply perf stat (wave D): footer renders from the volatile
@@ -1538,12 +1557,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         if (mode === "queue" || mode === "direct") {
           // Facts from a turn that carried attached files, images, document
           // excerpts or tool output wait for approval even in Auto mode.
-          const external = turnHasExternalContent({
-            text,
-            history: baseHistory,
-            images,
-            ragUsed: ragBlock != null,
-          });
           void extractAndSaveFacts(
             text,
             acc,
@@ -1561,10 +1574,11 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           role: "assistant",
           content: "[stopped before response]",
           model: effModel,
+          provenance: record,
         };
         if (!sameConv()) {
           api
-            .addMessage(conv.id, "assistant", tombstone.content, effModel)
+            .addMessage(conv.id, "assistant", tombstone.content, effModel, null, record)
             .catch((err) =>
               logDiag({
                 level: "warn",
@@ -1580,6 +1594,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               "assistant",
               tombstone.content,
               effModel,
+              null,
+              record,
             );
             tombstone.id = id;
           } catch (err) {

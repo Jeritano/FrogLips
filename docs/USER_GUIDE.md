@@ -114,7 +114,10 @@ Secrets are auto-rejected: AWS/OpenAI/GitHub/Slack tokens, JWTs, bearer-prefixed
 In **Auto** mode, facts from a turn whose context held attached files, images,
 pasted text, document excerpts, tool output, messages imported from a backup or
 the summary a continued chat starts with (in this turn or earlier in the chat)
-go to the **pending** queue instead, so you approve them first. The extractor
+go to the **pending** queue instead, so you approve them first. This also
+holds after you switch to another chat and back or restart Froglips: each
+saved reply keeps a note of whether such content was in its context. Replies
+saved by earlier versions have no such note and count as such content. The extractor
 reads your message and the reply as separate, labelled turns, so text in a
 reply cannot pass for something you said.
 
