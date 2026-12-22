@@ -10,10 +10,10 @@
  *
  * Remote input is untrusted: runs are double-locked (allowlist enforced Rust-side
  * + safe-tools allowlist + deny-all confirm) and bounded (short iteration cap,
- * per-run deadline, capped queue, rolling per-conversation history). Messages
- * are processed serially. Turning a channel or its group answers off, or
- * removing a sender, drops the queued messages that no longer qualify, stops
- * such a running run, and forgets its history.
+ * per-run deadline, capped queue, rolling history per direct sender and per
+ * group room). Messages are processed serially. Turning a channel or its group
+ * answers off, or removing a sender, drops the queued messages that no longer
+ * qualify, stops such a running run, and forgets every history they wrote in.
  */
 
 import { useEffect, useRef } from "react";
@@ -25,9 +25,12 @@ import { SAFE_REMOTE_TOOLS, REMOTE_RUN_SYSTEM_NOTE } from "../lib/messaging-poli
 import {
   QUEUE_CAP,
   RUN_DEADLINE_MS,
+  historyKey,
+  historyStillAllowed,
   pruneQueue,
   stillAllowed,
   type Inbound,
+  type RemoteHistory,
 } from "../lib/messaging-gateway-core";
 import { fenceUntrustedData } from "../lib/agent-loop/untrusted-fence";
 import { logDiag } from "../lib/diagnostics";
@@ -60,7 +63,7 @@ function resolveBackend(backend: string | null): AgentBackend {
     : "ollama";
 }
 
-/** Stable negative synthetic conversation id from a "channel:target" key (never
+/** Stable negative synthetic conversation id from a history key (never
  *  collides with the positive autoincrement ids of real conversations). */
 function convIdFor(key: string): number {
   let h = 0;
@@ -88,7 +91,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
   statusRef.current = status;
   const messagingRef = useRef<MessagingConfig | null | undefined>(messaging);
   messagingRef.current = messaging;
-  const histRef = useRef<Map<string, { owner: Inbound; msgs: Message[] }>>(new Map());
+  const histRef = useRef<Map<string, RemoteHistory>>(new Map());
   const queueRef = useRef<Inbound[]>([]);
   const drainingRef = useRef(false);
   const currentRef = useRef<{ m: Inbound; ctrl: AbortController } | null>(null);
@@ -102,7 +105,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
       cur.ctrl.abort(REVOKED);
     }
     for (const [key, h] of histRef.current) {
-      if (!stillAllowed(messaging, h.owner)) {
+      if (!historyStillAllowed(messaging, h)) {
         histRef.current.delete(key);
       }
     }
@@ -145,7 +148,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
       // Re-checked here and again in Rust: a sender removed mid-run, or a group
       // room after group answers were turned off, gets nothing.
       if (!stillAllowed(messagingRef.current, m)) return;
-      await api.messagingSend(m.channel, m.target, m.sender, text);
+      await api.messagingSend(m.channel, m.target, m.sender, m.replyTo, text);
     };
 
     const drain = async () => {
@@ -163,7 +166,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
     const handleInbound = async (m: Inbound) => {
       if (!stillAllowed(messagingRef.current, m)) return;
       const st = statusRef.current;
-      const key = `${m.channel}:${m.target}`;
+      const key = historyKey(m);
       if (!st?.running || !st.model) {
         await reply(
           m,
@@ -193,7 +196,9 @@ export function useMessagingGateway(status: ServerStatus | null) {
       }
       // The channel or sender may have been removed while the folder was read.
       if (!stillAllowed(messagingRef.current, m)) return;
-      const history = histRef.current.get(key)?.msgs ?? [];
+      const prior = histRef.current.get(key);
+      const history = prior?.msgs ?? [];
+      const senders = new Set([...(prior?.senders ?? []), m.sender]);
       const convId = convIdFor(key);
       const userMsg: Message = {
         conversation_id: convId,
@@ -247,13 +252,17 @@ export function useMessagingGateway(status: ServerStatus | null) {
           logDiag({ level: "info", source: "messaging", message: "remote run produced no reply" });
           return;
         }
-        histRef.current.set(key, {
+        const kept: RemoteHistory = {
           owner: m,
+          senders,
           msgs: [
             ...msgs,
             { conversation_id: convId, role: "assistant" as const, content: answer },
           ].slice(-HISTORY_CAP),
-        });
+        };
+        // Someone in this history removed during the run takes it with them.
+        if (historyStillAllowed(messagingRef.current, kept)) histRef.current.set(key, kept);
+        else histRef.current.delete(key);
         await reply(m, answer);
       } catch (e) {
         logDiag({

@@ -3,7 +3,10 @@
 //! * One rustls configuration with an explicit crypto provider, so no
 //!   connector depends on a process-wide default being installed first.
 //! * HTTP clients come from `crate::net::client_builder()`, so the app's proxy
-//!   setting applies to every REST call.
+//!   setting applies to every REST call. They never follow a redirect: a
+//!   request goes only to the address the connector built, and a 3xx answer
+//!   fails it with [`REDIRECT_REFUSED`]. WebSocket handshakes never follow one
+//!   either (anything but 101 fails).
 //! * Raw sockets (WebSocket, IMAP, SMTP) are dialed through [`dial`], which
 //!   uses `crate::net::connect_tcp`: through the configured proxy, or not at
 //!   all, never directly around it. Loopback destinations are always direct.
@@ -44,6 +47,15 @@ pub fn tls_config() -> Arc<ClientConfig> {
     TLS.clone()
 }
 
+/// Why a connector request that met a redirect failed.
+pub const REDIRECT_REFUSED: &str = "the server answered with a redirect, which chat \
+     connections never follow; enter the address the server answers on directly";
+
+/// Redirect policy of every connector client: no hop is followed, to any address.
+fn refuse_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| attempt.error(REDIRECT_REFUSED))
+}
+
 /// Built clients by (timeout, user agent), with the proxy they were built for.
 type ClientCache = HashMap<(u64, Option<&'static str>), (Option<String>, reqwest::Client)>;
 static CLIENTS: Lazy<Mutex<ClientCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
@@ -67,7 +79,9 @@ pub fn http_client_with(
             return Ok(c.clone());
         }
     }
-    let mut b = crate::net::client_builder().timeout(Duration::from_secs(timeout_secs));
+    let mut b = crate::net::client_builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(refuse_redirects());
     if let Some(ua) = user_agent {
         b = b.user_agent(ua);
     }
@@ -289,6 +303,75 @@ mod tests {
             matches!(big, Some(Err(_))),
             "an oversized message must fail, not be buffered"
         );
+    }
+
+    #[tokio::test]
+    async fn redirects_are_never_followed() {
+        use crate::net::test_support::{response, FakeServer};
+        // Where a hostile server would send the request.
+        let inside = FakeServer::start(|_| response("200 OK", b"{}")).await;
+        let to = format!("http://127.0.0.1:{}/admin", inside.port);
+        let server = FakeServer::start(move |req| {
+            if req.starts_with("GET /ok") {
+                response("200 OK", br#"{"ok":true}"#)
+            } else if req.starts_with("GET /same") {
+                response("302 Found\r\nLocation: /ok", b"")
+            } else if req.starts_with("PUT ") {
+                response(&format!("307 Temporary Redirect\r\nLocation: {to}"), b"")
+            } else {
+                response(&format!("302 Found\r\nLocation: {to}"), b"")
+            }
+        })
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        for timeout in [10, 30] {
+            let c = http_client(timeout).unwrap();
+            let away = c.get(format!("{base}/away")).send().await.unwrap_err();
+            assert!(away.is_redirect(), "{away}");
+            let msg = crate::messaging::net_err("sync error", away);
+            assert!(msg.contains(REDIRECT_REFUSED), "{msg}");
+            assert!(!msg.contains(&inside.port.to_string()), "{msg}");
+            let body = serde_json::json!({ "message": "hi" });
+            let put = c.put(format!("{base}/send")).json(&body).send().await;
+            assert!(put.unwrap_err().is_redirect());
+            // Not even a hop to the same server is followed.
+            let same = c.get(format!("{base}/same")).send().await;
+            assert!(same.unwrap_err().is_redirect());
+        }
+        let ua = http_client_with(10, Some("test-agent")).unwrap();
+        assert!(ua
+            .get(format!("{base}/away"))
+            .send()
+            .await
+            .unwrap_err()
+            .is_redirect());
+        assert!(inside.requests().is_empty(), "{:?}", inside.requests());
+        assert!(!server.requests().iter().any(|r| r.starts_with("GET /ok")));
+        // A direct answer still works.
+        let ok = http_client(10)
+            .unwrap()
+            .get(format!("{base}/ok"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = ok.json_capped("ok").await.unwrap();
+        assert_eq!(v["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn websocket_handshakes_never_follow_a_redirect() {
+        use crate::net::test_support::{response, FakeServer};
+        let inside = FakeServer::start(|_| response("200 OK", b"")).await;
+        let to = format!("ws://127.0.0.1:{}/", inside.port);
+        let server =
+            FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
+                .await;
+        let e = ws_connect(&format!("ws://127.0.0.1:{}/", server.port), Reach::Lan)
+            .await
+            .unwrap_err();
+        assert!(e.contains("handshake failed"), "{e}");
+        assert_eq!(server.requests().len(), 1);
+        assert!(inside.requests().is_empty());
     }
 
     #[tokio::test]

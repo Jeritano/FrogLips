@@ -77,14 +77,22 @@ async function rerender() {
   });
 }
 
-async function deliver(sender: string, text = "hello", isDirect = true) {
-  const target = isDirect ? "chat-1" : "room-1";
+let replyIds = 0;
+
+async function deliver(
+  sender: string,
+  text = "hello",
+  isDirect = true,
+  target = isDirect ? "chat-1" : "room-1",
+) {
+  const replyTo = `reply-${++replyIds}`;
   await act(async () => {
     inbound?.({
-      payload: { channel: "telegram", target, sender, senderName: "A", text, isDirect },
+      payload: { channel: "telegram", target, sender, senderName: "A", text, isDirect, replyTo },
     });
     await Promise.resolve();
   });
+  return replyTo;
 }
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 0)));
@@ -98,6 +106,7 @@ beforeEach(() => {
   workspace = { workspace_root: "/ws", unavailable: null };
   messagingSend.mockClear();
   runAgentLoop.mockReset();
+  replyIds = 0;
 });
 
 afterEach(async () => {
@@ -110,7 +119,7 @@ describe("useMessagingGateway", () => {
   it("runs an allowed message with the user's limits and replies to the sender", async () => {
     runAgentLoop.mockResolvedValue("the answer");
     await mount();
-    await deliver("111");
+    const id = await deliver("111");
     await flush();
     expect(runAgentLoop).toHaveBeenCalledTimes(1);
     const opts = runAgentLoop.mock.calls[0][0];
@@ -120,7 +129,7 @@ describe("useMessagingGateway", () => {
     expect(opts.workspaceRoot).toBe("/ws");
     expect(opts.workspacePinned).toBe(true);
     expect(opts.injectSkills).toBeFalsy();
-    expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", "the answer");
+    expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", id, "the answer");
   });
 
   it("does not run while the workspace folder is unavailable", async () => {
@@ -131,7 +140,12 @@ describe("useMessagingGateway", () => {
     await flush();
     expect(runAgentLoop).not.toHaveBeenCalled();
     expect(messagingSend).toHaveBeenCalledTimes(1);
-    expect(messagingSend.mock.calls[0].slice(0, 3)).toEqual(["telegram", "chat-1", "111"]);
+    expect(messagingSend.mock.calls[0].slice(0, 4)).toEqual([
+      "telegram",
+      "chat-1",
+      "111",
+      "reply-1",
+    ]);
   });
 
   it("stays silent when the run produces no text", async () => {
@@ -199,7 +213,7 @@ describe("useMessagingGateway", () => {
     await mount();
     await deliver("111", "group one", false);
     await deliver("111", "group two", false);
-    await deliver("111", "direct", true);
+    const direct = await deliver("111", "direct", true);
     await flush();
     expect(ran).toHaveLength(1);
 
@@ -216,6 +230,133 @@ describe("useMessagingGateway", () => {
     expect(ran).toHaveLength(2);
     expect(ran[1]).toContain("direct");
     expect(messagingSend).toHaveBeenCalledTimes(1);
-    expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", "direct answer");
+    expect(messagingSend).toHaveBeenCalledWith(
+      "telegram",
+      "chat-1",
+      "111",
+      direct,
+      "direct answer",
+    );
+  });
+
+  it("answers each message under its own id and keeps direct history out of group runs", async () => {
+    settings = {
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ["111"], allow_groups: true } },
+    };
+    const seen: string[][] = [];
+    runAgentLoop.mockImplementation(async (o) => {
+      const msgs = (o as unknown as { messages: { content: string }[] }).messages;
+      seen.push(msgs.map((x) => x.content));
+      return `answer ${seen.length}`;
+    });
+    await mount();
+    // One room, first as a direct chat, then as a group.
+    const first = await deliver("111", "private note", true, "room-x");
+    await flush();
+    const second = await deliver("111", "hello all", false, "room-x");
+    await flush();
+    const third = await deliver("111", "and again", true, "room-x");
+    await flush();
+    expect(messagingSend.mock.calls).toEqual([
+      ["telegram", "room-x", "111", first, "answer 1"],
+      ["telegram", "room-x", "111", second, "answer 2"],
+      ["telegram", "room-x", "111", third, "answer 3"],
+    ]);
+    // The group run saw only its own message.
+    expect(seen[1]).toHaveLength(1);
+    expect(seen[1].join("\n")).not.toContain("private note");
+    expect(seen[1].join("\n")).not.toContain("answer 1");
+    // The direct conversation keeps its own history.
+    expect(seen[2].join("\n")).toContain("private note");
+    expect(seen[2].join("\n")).toContain("answer 1");
+    expect(seen[2].join("\n")).not.toContain("hello all");
+  });
+
+  it("keeps a direct history to its sender when another person later has the room alone", async () => {
+    settings = {
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ["111", "222"] } },
+    };
+    const seen: string[][] = [];
+    runAgentLoop.mockImplementation(async (o) => {
+      const msgs = (o as unknown as { messages: { content: string }[] }).messages;
+      seen.push(msgs.map((x) => x.content));
+      return `answer ${seen.length}`;
+    });
+    await mount();
+    await deliver("111", "first person's note", true, "room-x");
+    await flush();
+    await deliver("222", "second person here", true, "room-x");
+    await flush();
+    await deliver("111", "first person again", true, "room-x");
+    await flush();
+    // The second person's run is given nothing from the first exchange.
+    expect(seen[1]).toHaveLength(1);
+    expect(seen[1].join("\n")).not.toContain("first person's note");
+    expect(seen[1].join("\n")).not.toContain("answer 1");
+    // The first person's conversation goes on with its own history.
+    expect(seen[2].join("\n")).toContain("first person's note");
+    expect(seen[2].join("\n")).toContain("answer 1");
+    expect(seen[2].join("\n")).not.toContain("second person here");
+  });
+
+  it("forgets a group history once anyone who wrote in it is removed", async () => {
+    const allow = (ids: string[]) => ({
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ids, allow_groups: true } },
+    });
+    settings = allow(["111", "222"]);
+    const seen: string[][] = [];
+    runAgentLoop.mockImplementation(async (o) => {
+      const msgs = (o as unknown as { messages: { content: string }[] }).messages;
+      seen.push(msgs.map((x) => x.content));
+      return `answer ${seen.length}`;
+    });
+    await mount();
+    await deliver("111", "from the first", false);
+    await flush();
+    await deliver("222", "from the second", false);
+    await flush();
+    // The group history is shared by the room while both stay allowed.
+    expect(seen[1].join("\n")).toContain("from the first");
+
+    settings = allow(["222"]);
+    await rerender();
+    await deliver("222", "after removal", false);
+    await flush();
+    expect(seen[2]).toHaveLength(1);
+    expect(seen[2].join("\n")).not.toContain("from the first");
+  });
+
+  it("does not keep a group history whose writer was removed during a run", async () => {
+    const allow = (ids: string[]) => ({
+      ...settings,
+      messaging: { telegram: { enabled: true, allowed_user_ids: ids, allow_groups: true } },
+    });
+    settings = allow(["111", "222"]);
+    const seen: string[][] = [];
+    let release: (() => void) | null = null;
+    runAgentLoop.mockImplementation(async (o) => {
+      const msgs = (o as unknown as { messages: { content: string }[] }).messages;
+      seen.push(msgs.map((x) => x.content));
+      if (seen.length === 2) await new Promise<void>((r) => (release = r));
+      return `answer ${seen.length}`;
+    });
+    await mount();
+    await deliver("111", "from the first", false);
+    await flush();
+    await deliver("222", "from the second", false);
+    await flush();
+    expect(seen).toHaveLength(2);
+    // The first writer is removed while the second one's run is still going.
+    settings = allow(["222"]);
+    await rerender();
+    await act(async () => release?.());
+    await flush();
+    await deliver("222", "next", false);
+    await flush();
+    expect(seen[2]).toHaveLength(1);
+    expect(seen[2].join("\n")).not.toContain("from the first");
   });
 });

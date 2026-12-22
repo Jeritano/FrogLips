@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  historyKey,
+  historyStillAllowed,
   pruneQueue,
   senderStillAllowed,
   stillAllowed,
@@ -14,6 +16,7 @@ const msg = (channel: string, sender: string, isDirect = true): Inbound => ({
   senderName: sender,
   text: "hi",
   isDirect,
+  replyTo: "r1",
 });
 
 describe("senderStillAllowed", () => {
@@ -70,5 +73,40 @@ describe("group rooms", () => {
     const queue = [msg("slack", "U1", false), msg("slack", "U1", true)];
     expect(pruneQueue(queue, on)).toEqual(queue);
     expect(pruneQueue(queue, off)).toEqual([msg("slack", "U1", true)]);
+  });
+});
+
+describe("remote histories", () => {
+  it("keep a direct conversation to its sender and a group room to the room", () => {
+    const a = msg("matrix", "@a:hs");
+    const b = msg("matrix", "@b:hs");
+    // The same room, private with one person and later with another.
+    expect(historyKey(a)).not.toBe(historyKey(b));
+    expect(historyKey(a)).toBe(historyKey({ ...a, text: "again", replyTo: "r2" }));
+    expect(historyKey(a)).not.toBe(historyKey({ ...a, isDirect: false, target: "t" }));
+    const g1 = msg("matrix", "@a:hs", false);
+    const g2 = msg("matrix", "@b:hs", false);
+    expect(historyKey(g1)).toBe(historyKey(g2));
+    // Ids with separators in them do not run into another conversation's key.
+    const direct = { ...msg("matrix", "@a:group"), target: "!r:hs" };
+    const group = { ...msg("matrix", "@a:hs", false), target: "!r:hs:direct:@a" };
+    expect(historyKey(direct)).not.toBe(historyKey(group));
+  });
+
+  it("are forgotten once anyone who wrote in them is no longer allowed", () => {
+    const cfg = (ids: string[]): MessagingConfig => ({
+      slack: { enabled: true, allowed_user_ids: ids, allow_groups: true },
+    });
+    const h = { owner: msg("slack", "U2", false), senders: new Set(["U1", "U2"]), msgs: [] };
+    expect(historyStillAllowed(cfg(["U1", "U2"]), h)).toBe(true);
+    // The latest speaker is still allowed; the earlier one is not.
+    expect(historyStillAllowed(cfg(["U2"]), h)).toBe(false);
+    expect(historyStillAllowed(cfg(["U1"]), h)).toBe(false);
+    expect(
+      historyStillAllowed(
+        { slack: { enabled: true, allowed_user_ids: ["U1", "U2"], allow_groups: false } },
+        h,
+      ),
+    ).toBe(false);
   });
 });
