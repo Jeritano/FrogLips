@@ -344,8 +344,8 @@ export function PrivacyPanel({
                   "home folder, minus protected locations (no workspace set)"}
               </code>
               {workspace
-                ? " — file reads and writes are confined to this folder."
-                : " — set a workspace to confine file access to one folder."}
+                ? " — the agent's file tools read and write only in this folder; shell commands start here and are limited by the shell sandbox."
+                : " — set a workspace to confine the agent's file tools to one folder."}
             </p>
           )}
           {sandbox && (
@@ -354,12 +354,13 @@ export function PrivacyPanel({
               data-testid="privacy-sandbox"
             >
               {sandbox.active
-                ? "Shell sandbox: on. Shell commands and code the agent runs stay inside it."
+                ? "Shell sandbox: on. It limits what shell commands and code the agent runs can read and change. It reduces the risk but does not remove it, so approve only commands you trust."
                 : `Shell sandbox: off${sandbox.reason ? ` (${sandbox.reason})` : ""}. Shell, code and AppleScript tools are refused until it is available again.`}
             </p>
           )}
           <p className="privacy-muted" data-testid="privacy-confirm-claim">
-            File writes, deletes and shell commands ask before they run. Web
+            File writes, deletes and shell commands ask before they run, unless
+            you approved them in advance. Web
             search and page fetches send the search terms or page address to
             the web. Once a run has read files, results or other content, a
             search or a request to a site you did not name asks first and
@@ -370,28 +371,29 @@ export function PrivacyPanel({
         </section>
 
         <section className="privacy-section">
-          <h3>Always blocked — even with your approval</h3>
+          <h3>Blocked for the agent's file and web tools</h3>
           <ul className="privacy-list">
             <li>
-              SSH / GPG / AWS keys, the macOS Keychain, and browser-saved
-              credentials
+              SSH and GPG keys, AWS credential files, the macOS Keychain files
+              and browser profiles
             </li>
             <li>
-              <code>.env</code> files, <code>credentials</code>, and Froglips'
-              own secret store
+              <code>.env</code> and <code>credentials</code> files (shell
+              commands can still read them), and Froglips' own secret store
             </li>
             <li>
-              System dirs (<code>/etc</code>, <code>/System</code>), launch
-              agents, and shell startup files
+              Writes to system folders (<code>/etc</code>,{" "}
+              <code>/System</code>), launch agents and shell startup files
             </li>
             <li>
-              Internal / loopback / cloud-metadata network addresses
+              Internal, loopback and cloud-metadata addresses for the web tools
               (SSRF-pinned)
             </li>
           </ul>
           <p className="privacy-muted">
-            Path checks are case-insensitive, and untrusted text from the web,
-            files, and tools is fenced as DATA so it can't hijack the agent.
+            Path checks are case-insensitive. Untrusted text from the web,
+            files and tools is fenced as data, which makes it harder for that
+            text to steer the agent; your approvals are what stop an action.
           </p>
         </section>
 
@@ -405,8 +407,9 @@ export function PrivacyPanel({
             (the shell sandbox refuses their direct connections). Use{" "}
             <code>socks5h://127.0.0.1:9050</code>: the <code>h</code> has the
             proxy look up site names, so this Mac never does. With plain{" "}
-            <code>socks5://</code> names are looked up here. Loopback is never
-            proxied, so local Ollama/MLX keep working. Froglips' own requests
+            <code>socks5://</code> names are looked up here. Requests to
+            localhost, 127.0.0.1 and ::1 are never proxied, so local Ollama/MLX
+            keep working. Froglips' own requests
             use only the proxy set here: one set in macOS network settings or
             in the environment is ignored, and blank means direct.
           </p>
@@ -496,8 +499,8 @@ export function PrivacyPanel({
           <p className="privacy-muted">
             Programs Froglips starts (the Ollama service, the Hugging Face
             downloader, llmpm installs and local MCP servers) get the proxy when
-            they start and use it only if they support it; a local MCP server
-            starts with the proxy on only after you confirm it. While the field
+            they start and use it only if they support it; Froglips asks you to
+            confirm before a local MCP server starts with the proxy on. While the field
             is blank, these programs, shell commands and code the agent runs,
             and the Native engine's own downloader follow their own proxy
             settings: one in the environment and, for Python programs such as

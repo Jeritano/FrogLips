@@ -359,7 +359,7 @@ function SkillsTable({
                   title={
                     s.pinned
                       ? "Stop adding this skill's full text to every agent run"
-                      : "Add this skill's full text to every interactive agent run (its tool limit then applies to those runs)"
+                      : "Add this skill's full text to every interactive agent run and to every Flow card whose tools include load_claude_skill (its tool limit then applies to those runs)"
                   }
                 >
                   {s.pinned ? "Unpin" : "Pin"}

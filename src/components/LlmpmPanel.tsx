@@ -313,10 +313,11 @@ export function LlmpmPanel({
         )}
         <p style={{ color: "var(--text-3)", fontSize: "var(--fs-xs)" }}>
           pipx, uv tool and Homebrew installs work too. Froglips runs llmpm
-          only where the agent sandbox cannot change it or the code it loads;
-          to use another copy, set the <code>LLMPM_BIN</code> env var to its
-          path, and the sandbox is kept out of that copy too. A copy that loads
-          code from a project folder (an editable install) is not run.
+          only from a place out of the agent sandbox's reach (write-protected by
+          it, or not writable by your account), as is the code it loads; to use
+          another copy, set the <code>LLMPM_BIN</code> env var to its path, and
+          the sandbox write-protects that copy too. A copy that loads code from
+          a project folder (an editable install) is not run.
         </p>
       </div>
     );

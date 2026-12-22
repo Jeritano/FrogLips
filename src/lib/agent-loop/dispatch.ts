@@ -225,9 +225,9 @@ export function summarizeToolCall(
     case "cu_scroll":
       return "Scroll on the desktop";
     case "cu_type":
-      return `Type into the front app: ${clampSummary(str("text"))}`;
+      return `Type (goes to whichever window has keyboard focus, which may be Froglips): ${clampSummary(str("text"))}`;
     case "cu_key":
-      return `Press keys in the front app: ${clampSummary(str("keys"))}`;
+      return `Press keys (they go to whichever window has keyboard focus, which may be Froglips): ${clampSummary(str("keys"))}`;
     case "remember":
       return `Save to memory: ${clampSummary(str("content"))}`;
     case "spawn_subagent":

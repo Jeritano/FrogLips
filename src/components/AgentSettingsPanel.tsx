@@ -217,9 +217,9 @@ export function AgentSettingsPanel({
       {!workspaceRoot && (
         <div className="agent-settings-row">
           <span className="agent-settings-hint">
-            No workspace set: the agent is confined to your home folder
-            (system and credential paths like ~/.ssh and ~/.aws are always
-            blocked). Set a workspace to narrow it to a single project.
+            No workspace set: the agent's file tools work in your home folder,
+            minus protected system and credential paths such as ~/.ssh and
+            ~/.aws. Set a workspace to narrow them to a single project.
           </span>
         </div>
       )}
@@ -295,7 +295,10 @@ export function AgentSettingsPanel({
             &amp; Security → Accessibility). Every click, drag, scroll and
             keystroke asks for confirmation, each time. Screenshots go to the
             model you are using: with a cloud model (Ollama Cloud, OpenRouter,
-            a remote custom backend) each one is sent to that provider.
+            a remote custom backend) each one is sent to that provider. macOS
+            keeps the Accessibility and Screen Recording permissions until you
+            remove them in System Settings → Privacy &amp; Security; remove
+            them when you stop using Computer Use.
           </span>
         </div>
       )}

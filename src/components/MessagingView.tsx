@@ -495,6 +495,8 @@ export function MessagingView() {
                 reply goes only to the conversation the allowed sender opened (the
                 whole room when group chats are on). The gateway runs
                 only while Froglips is open.
+                {chan.id === "matrix" &&
+                  " On Matrix, use the bot only in a private room that just you and the bot are in."}
               </div>
 
               {validateMsg && <div className="msg-validate">{validateMsg}</div>}

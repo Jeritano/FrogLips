@@ -492,7 +492,7 @@ export function AgentToolbar(props: Props) {
           title={
             workspaceRoot
               ? `Agent workspace: ${workspaceRoot}\nThe folder the agent reads/writes in — not the app. Open Agent settings → Set… to change it.`
-              : "No workspace set — the agent is confined to your home folder (system & credential paths are always blocked). Set a workspace to narrow it to one project."
+              : "No workspace set — the agent's file tools work in your home folder, minus protected system and credential paths. Set a workspace to narrow them to one project."
           }
         >
           Agent workspace: {workspaceLabel}
