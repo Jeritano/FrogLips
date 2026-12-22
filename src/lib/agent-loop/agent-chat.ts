@@ -168,8 +168,10 @@ export async function streamAgentChat(
       body.tools = tools;
     }
     // Who listens on Ollama's port is checked again here, after any wait for
-    // the slot and on every retry, right before the request goes out.
+    // the slot and on every retry, right before the request goes out; a run
+    // stopped meanwhile sends nothing.
     await admitOllamaListener();
+    if (signal.aborted) throw new Error("aborted");
     return await streamOllamaChat(
       `${OLLAMA_BASE}/api/chat`,
       body,

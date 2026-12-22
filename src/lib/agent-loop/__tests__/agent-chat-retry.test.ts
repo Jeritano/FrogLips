@@ -163,6 +163,26 @@ describe("streamAgentChat — retry / backoff predicate", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("sends nothing for a run stopped while the port is checked", async () => {
+    const stop = new AbortController();
+    let checks = 0;
+    listener.mockImplementation(async () => {
+      checks++;
+      // The check right before the request: the run is stopped meanwhile.
+      if (checks === 2) stop.abort();
+    });
+    const fetchMock = vi.fn(async () => ndjsonResponse("late"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err = await runWithTimers(
+      streamAgentChat(baseOpts(), MSGS, [], stop.signal, () => {}, () => {}),
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err.message)).toMatch(/aborted/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("retries while nothing listens on Ollama's port, checking it each time", async () => {
     const QUIET = "Not sent to Ollama: nothing is listening on 127.0.0.1:11434";
     let checks = 0;
