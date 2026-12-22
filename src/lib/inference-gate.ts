@@ -264,25 +264,46 @@ export const inferenceGate = new InferenceGate(resolveSlots());
  */
 
 /** A request to Ollama that was not sent because the program on its port is
- *  not the Ollama Froglips trusts; the message says why and what to do. */
+ *  not the Ollama Froglips trusts, or nothing listens there; the message says
+ *  why and what to do. */
 export class OllamaListenerRefused extends Error {
-  constructor(message: string) {
+  /** Nothing listened on Ollama's port (it may be starting again). */
+  readonly notListening: boolean;
+  constructor(message: string, notListening = false) {
     super(message);
     this.name = "OllamaListenerRefused";
+    this.notListening = notListening;
   }
+}
+
+/** The native check's refusal: `{ notListening, message }`, or any error. */
+function listenerRefusal(e: unknown): OllamaListenerRefused {
+  if (e && typeof e === "object" && !(e instanceof Error)) {
+    const r = e as { notListening?: unknown; message?: unknown };
+    if (typeof r.message === "string") {
+      return new OllamaListenerRefused(
+        r.message || "Not sent to Ollama.",
+        r.notListening === true,
+      );
+    }
+  }
+  const why = e instanceof Error ? e.message : String(e);
+  return new OllamaListenerRefused(why || "Not sent to Ollama.");
 }
 
 /** Throws `OllamaListenerRefused` unless the program listening on Ollama's
  *  port is Ollama, installed where the agent sandbox cannot change it and not
- *  started from inside that sandbox. A failed check refuses. */
+ *  started from inside that sandbox; also when nothing listens there
+ *  (`notListening`). A failed check refuses. Call it right before each
+ *  request: the verdict is for the moment it is given. */
 export async function admitOllamaListener(): Promise<void> {
-  let why: string | null = null;
+  let refused: OllamaListenerRefused | null = null;
   try {
     await api.ollamaListenerCheck();
   } catch (e) {
-    why = e instanceof Error ? e.message : String(e);
+    refused = listenerRefusal(e);
   }
-  if (why !== null) throw new OllamaListenerRefused(why || "Not sent to Ollama.");
+  if (refused) throw refused;
 }
 
 /** A chat with an Ollama Cloud model that was not sent; the message says why. */

@@ -102,6 +102,20 @@ describe("the program on Ollama's port", () => {
     expect(status.fn).not.toHaveBeenCalled();
   });
 
+  it("refuses when nothing listens, and says so", async () => {
+    const QUIET =
+      "Not sent to Ollama: nothing is listening on 127.0.0.1:11434. Start Ollama, then try again";
+    status.listener.mockRejectedValue({ notListening: true, message: QUIET });
+    const err = await admitOllamaCloudChat("llama3.2:3b").catch((e) => e);
+    expect(err).toBeInstanceOf(OllamaListenerRefused);
+    expect(err.message).toBe(QUIET);
+    expect(err.notListening).toBe(true);
+    status.listener.mockRejectedValue({ notListening: false, message: SANDBOXED });
+    const caged = await admitOllamaCloudChat("llama3.2:3b").catch((e) => e);
+    expect(caged.message).toBe(SANDBOXED);
+    expect(caged.notListening).toBe(false);
+  });
+
   it("refuses when the check cannot run", async () => {
     status.listener.mockRejectedValue(new Error("ipc down"));
     await expect(admitOllamaCloudChat("llama3.2:3b")).rejects.toThrow(

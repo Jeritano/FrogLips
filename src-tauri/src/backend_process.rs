@@ -1039,12 +1039,26 @@ pub async fn verify_ollama_listener() -> Result<(), String> {
         .map_err(|r| ollama_listener_refusal(&r))
 }
 
-/// [`verify_ollama_listener`], except that a port nothing listens on passes,
-/// so the request fails as it always did when Ollama is not running.
-pub async fn verify_ollama_listener_if_any() -> Result<(), String> {
-    match crate::listener::check_async(OLLAMA_PORT, OLLAMA_LISTENER).await {
-        Ok(()) | Err(crate::listener::Refusal::NotListening) => Ok(()),
-        Err(r) => Err(ollama_listener_refusal(&r)),
+/// Why nothing was sent to Ollama, for the window.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaRefusal {
+    /// Nothing listens on Ollama's port (it may be starting again).
+    pub not_listening: bool,
+    pub message: String,
+}
+
+/// [`verify_ollama_listener`], saying apart a port nothing listens on.
+pub async fn ollama_listener_verdict() -> Result<(), OllamaRefusal> {
+    crate::listener::check_async(OLLAMA_PORT, OLLAMA_LISTENER)
+        .await
+        .map_err(|r| for_window(&r))
+}
+
+fn for_window(r: &crate::listener::Refusal) -> OllamaRefusal {
+    OllamaRefusal {
+        not_listening: *r == crate::listener::Refusal::NotListening,
+        message: ollama_listener_refusal(r),
     }
 }
 
@@ -1265,6 +1279,33 @@ mod tests {
         crate::net::set_proxy(None);
         assert!(ollama_cloud_bypass().await.is_none());
         assert!(check_ollama_cloud_route("kimi-k2:cloud").await.is_ok());
+    }
+
+    #[test]
+    fn the_window_is_told_when_nothing_listens_and_why_else_nothing_was_sent() {
+        use crate::listener::{Holder, Refusal};
+        let quiet = for_window(&Refusal::NotListening);
+        assert!(quiet.not_listening);
+        assert!(
+            quiet
+                .message
+                .starts_with("Not sent to Ollama: nothing is listening on 127.0.0.1:11434"),
+            "{}",
+            quiet.message
+        );
+        let caged = for_window(&Refusal::Sandboxed(Holder {
+            pid: 9,
+            exe: "/tmp/x/python3".into(),
+            start: (1, 2),
+        }));
+        assert!(!caged.not_listening && caged.message.contains("kill 9"));
+        let shown = serde_json::to_value(&quiet).unwrap();
+        assert_eq!(shown["notListening"], true);
+        assert!(shown["message"].is_string());
+        // The window's check refuses a port nothing listens on too.
+        let cmd = include_str!("commands/server.rs");
+        let f = &cmd[cmd.find("pub async fn ollama_listener_check(").unwrap()..];
+        assert!(f[..f.find("\n}\n").unwrap()].contains("ollama_listener_verdict().await"));
     }
 
     #[test]
