@@ -6390,6 +6390,14 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
             out.contains("crontab 126") && out.contains("at 126"),
             "{out}"
         );
+        // A refused open reports the error its note is keyed on.
+        let out = run_caged(
+            &dummy_profile(&home, None, true),
+            "cd \"$1\" && /usr/bin/open -g -j Probe.app",
+            &base,
+        )
+        .unwrap();
+        assert!(out.contains("failed with error -54"), "{out}");
         // The AppleScript tool's profile keeps osascript working.
         let app_profile = dummy_profile(&home, None, false);
         let out = run_caged(&app_profile, "/usr/bin/osascript -e 'return 41 + 1'", &base).unwrap();

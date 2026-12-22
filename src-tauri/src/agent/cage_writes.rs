@@ -623,6 +623,14 @@ fn note_with(
                 .into(),
         );
     }
+    // LaunchServices refusing `open` (permErr), as `open` prints it.
+    if low.contains("lsopenurls") && low.contains("error -54") {
+        notes.push(
+            "the sandbox refuses opening apps, files and web addresses from commands (open). \
+             Use the open_app tool, which asks you first, or open it yourself."
+                .into(),
+        );
+    }
     if found.mount {
         notes.push(MOUNT_NOTE.into());
     }
@@ -757,6 +765,15 @@ mod tests {
             assert!(n.contains("the clipboard"), "{refused}: {n}");
             assert!(!n.contains("writing"), "{refused}: {n}");
         }
+        for refused in [
+            "_LSOpenURLsWithCompletionHandler() failed with error -54.",
+            "LSOpenURLsWithRole() failed with error -54 for the URL https://example.invalid/.",
+        ] {
+            let n = note_with(refused.into(), &scope, Some(&home), &rows);
+            assert!(n.contains("open_app tool"), "{refused}: {n}");
+        }
+        let other = "_LSOpenURLsWithCompletionHandler() failed with error -10814.";
+        assert_eq!(note_with(other.into(), &scope, Some(&home), &rows), other);
         // A path that only mentions mounting is still a refused write.
         std::fs::create_dir_all(home.join("mount_points")).unwrap();
         let w = home.join("mount_points/x");
