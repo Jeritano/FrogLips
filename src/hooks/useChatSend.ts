@@ -968,8 +968,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             approveAllShell: agent.approveAllShell,
             approveAllWrite: agent.approveAllWrite,
             dryRun: effectiveDryRun,
-            // Interactive chat is the one caller that offers imported skills.
+            // Interactive chat is the one caller that offers imported skills
+            // and the one that adds pinned skills' full text.
             injectSkills: true,
+            pinnedSkills: true,
             approvedShellPrefixes: agent.approvedShellPrefixes,
             onApproveShellPrefix: (p) => {
               agent.setApprovedShellPrefixes((prev) =>

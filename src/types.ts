@@ -1697,7 +1697,8 @@ export interface SkillFull extends SkillSummary {
  *
  * `enabled` controls whether the chat agent can see the skill (new imports
  * start disabled); `pinned` puts the skill's whole body into the context of
- * every interactive agent run and applies its declared tool limit there.
+ * every agent run started in chat and applies its declared tool limit there;
+ * other runs that may load skills list it like any other.
  */
 export interface ClaudeSkillSummary {
   id: number;

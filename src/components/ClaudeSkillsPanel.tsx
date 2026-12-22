@@ -358,8 +358,8 @@ function SkillsTable({
                   data-testid={`claude-skills-toggle-pinned-${s.name}`}
                   title={
                     s.pinned
-                      ? "Stop adding this skill's full text to every agent run"
-                      : "Add this skill's full text to every interactive agent run (its tool limit then applies to those runs)"
+                      ? "Stop adding this skill's full text to agent runs you start in chat"
+                      : "Add this skill's full text to every agent run you start in chat (its tool limit then applies to those runs). Flow cards only list it and load it when needed."
                   }
                 >
                   {s.pinned ? "Unpin" : "Pin"}

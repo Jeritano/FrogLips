@@ -320,7 +320,11 @@ interface SkillContext {
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
-  { catalog, scratchpad }: { catalog: boolean; scratchpad: boolean },
+  {
+    catalog,
+    scratchpad,
+    pinnedBodies,
+  }: { catalog: boolean; scratchpad: boolean; pinnedBodies: boolean },
 ): Promise<SkillContext> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
@@ -341,9 +345,11 @@ async function injectClaudeSkillsContext(
   // Union of the tool limits declared by injected pinned skills (null = none).
   let pinnedLimit: string[] | null = null;
 
-  const pinned = enabled.filter((s) => s.pinned);
+  // Pinned bodies go only to runs that ask for them; elsewhere a pinned
+  // skill is listed with the rest.
+  const pinned = pinnedBodies ? enabled.filter((s) => s.pinned) : [];
   // The list of other skills only helps a run that may load them.
-  const nonPinned = catalog ? enabled.filter((s) => !s.pinned) : [];
+  const nonPinned = catalog ? enabled.filter((s) => !pinned.includes(s)) : [];
 
   // Insert position: directly after the main system prompt that the
   // caller just unshifted. Using `splice` instead of `unshift` keeps the
@@ -1104,13 +1110,15 @@ async function runLeasedAgentLoop(
   // is preserved. Failures here are non-fatal — a Rust IPC outage at
   // chat start logs a diag and the loop runs without skills.
   // Only callers that opt in (interactive chat, flow cards that list
-  // load_claude_skill) get skill context; remote and sub-runs do not.
+  // load_claude_skill) get skill context; remote and sub-runs do not. Pinned
+  // skills' full text goes only to interactive chat.
   // Imported skill text was written by whoever made the skill: the run holds
   // outside content from its first request on.
   const skillContext: SkillContext = opts.injectSkills
     ? await injectClaudeSkillsContext(msgs, opts.conversationId, {
         catalog: isToolPermitted(permissions, "load_claude_skill"),
         scratchpad: isToolPermitted(permissions, "workflow_set"),
+        pinnedBodies: opts.pinnedSkills === true,
       })
     : { injected: false, pinnedLimit: null };
   if (skillContext.injected) {

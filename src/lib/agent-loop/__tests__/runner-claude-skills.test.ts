@@ -81,7 +81,9 @@ function baseOpts(
     },
     requestConfirmation: async () => ({ approve: true }),
     signal: new AbortController().signal,
+    // An interactive chat run: skills offered, pinned bodies added.
     injectSkills: true,
+    pinnedSkills: true,
   };
 }
 
@@ -354,6 +356,46 @@ describe("runAgentLoop — Claude Skills injection", () => {
     // Pinned-body get was called only for the pinned skill.
     expect(claudeSkillGetMock).toHaveBeenCalledWith("alpha");
     expect(claudeSkillGetMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a run that is not a chat run lists a pinned skill instead of adding its text or limit", async () => {
+    claudeSkillListMock.mockResolvedValue([
+      {
+        id: 1,
+        name: "alpha",
+        description: "pinned one",
+        source_path: "/a",
+        enabled: true,
+        pinned: true,
+      },
+    ]);
+    claudeSkillGetMock.mockResolvedValue({
+      id: 1,
+      name: "alpha",
+      description: "pinned one",
+      source_path: "/a",
+      enabled: true,
+      pinned: true,
+      body_md: "ALPHA-BODY",
+      allowed_tools_json: JSON.stringify(["Read"]),
+      imported_at: 1,
+    });
+    const fetchMock = singleTurnFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    const collected: Message[][] = [];
+    const metrics = { last: null as AgentMetrics | null };
+    await runAgentLoop({
+      ...baseOpts(collected, metrics),
+      // A Flow card that lists the skill tools: skills offered, no pinned text.
+      pinnedSkills: undefined,
+      toolAllowlist: ["read_file", "write_file", "load_claude_skill"],
+    });
+    const sys = systemMsgs(collected);
+    expect(sys.some((m) => m.content.includes("- alpha: pinned one"))).toBe(true);
+    expect(sys.some((m) => m.content.includes("ALPHA-BODY"))).toBe(false);
+    expect(claudeSkillGetMock).not.toHaveBeenCalled();
+    // The pinned skill's tool limit does not narrow this run.
+    expect(advertisedTools(fetchMock)).toContain("write_file");
   });
 
   it("does not crash when claude_skill_list throws — completes one normal turn with no skill context", async () => {
