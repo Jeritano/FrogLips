@@ -72,8 +72,9 @@ LOOP (max 20 iterations):
        nobody can answer)
     IF Computer Use → look up where it lands (computer-targets.ts): the app
        typing goes to, or the app a click at each point reaches; a point on
-       Froglips (for a drag, anywhere on its path), a consent prompt on
-       screen or no app to type into → refused: computer_use
+       Froglips (for a drag, anywhere on its path) or on the menu bar's app
+       menus, a listed macOS prompt on screen or no app to type into →
+       refused: computer_use
     IF asking → await requestConfirmation(name, args, risk,
                  { egress?, computerUse?, origin, signal })
               approvals queue one at a time and are answered by id; a
@@ -321,7 +322,7 @@ Gated, vision-driven desktop control via CoreGraphics `CGEvent` (`src-tauri/src/
 #### `cu_click(x, y, button?, count?)`
 Click at image-pixel `(x, y)`. `button`: `left` (default) | `right` | `middle`. `count`: 1 or 2 (double-click; sets `kCGMouseEventClickState`).
 
-Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it, when the window list cannot be read, while one of Froglips' own native consent questions is showing, and while a macOS permission, password or security prompt is drawn anywhere on screen (the processes that show privacy and automation prompts, keychain and administrator passwords, Touch ID, accessibility and location grants, opening downloaded apps and network sign-in). Before asking, the runner looks up the app a click at each point reaches (`agent_cu_point_owners`: the app macOS accessibility reports under the point, else the front drawn window there, passing over transparent windows, the cursor and the display shield) and the approval names it; for a drag the lookup checks the same path the driver moves through and names its two ends. The driver checks again when it posts.
+Pointer actions (`cu_click`, `cu_move`, `cu_scroll`, `cu_drag` along its whole path) are refused when a point lies on any Froglips window, whatever is in front of it; when the point a click, move or scroll lands at, or a drag's press or release point, is an element macOS accessibility reports as Froglips', or lies on the menu bar's app menus (a `kCGMainMenuWindowLevel` window, whose menus are the front app's, and Froglips is in front once an approval is answered; a status icon listed as another app's `kCGStatusWindowLevel` window, or reported by accessibility as another app's `AXMenuExtra`, is not refused for this); when the window list cannot be read; while one of Froglips' own native consent questions is showing; and while a window of one of the macOS prompt processes in `CONSENT_AGENTS` (`agent/computer.rs`) is drawn anywhere on screen: UserNotificationCenter, AuthorizationPromptService, SecurityAgent, coreautha, universalAccessAuthWarn, CoreLocationAgent, CoreServicesUIAgent, NetAuthAgent, IOUIAgent, BluetoothUIServer, OBEXAgent, WiFiAgent and Captive Network Assistant, matched by bundle id or process name. Prompts drawn by other processes (Notification Center's notification-permission alerts among them) are not detected. Before asking, the runner looks up the app a click at each point reaches (`agent_cu_point_owners`: the app macOS accessibility reports under the point, else the front drawn window there, passing over transparent windows, the cursor and the display shield) and the approval names it; for a drag the lookup checks the same path the driver moves through and names its two ends. The driver checks again when it posts.
 
 #### `cu_move(x, y)` / `cu_drag(x1, y1, x2, y2)`
 Move the cursor (hover, no click) / press-drag-release with interpolated intermediate events.
@@ -332,7 +333,7 @@ Line-unit scroll at `(x, y)` (cursor is moved there first). `dy > 0` scrolls up.
 #### `cu_type(text)` / `cu_key(keys)`
 Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`.
 
-Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process or a macOS consent prompt, at an app that has quit or one that cannot be brought forward, and any input while a consent question or prompt is showing (as for pointer actions, checked again once the app is in front) is refused. System-wide shortcuts therefore do not fire.
+Before asking, the runner looks up the app input goes to (`agent_cu_input_target`: the front normal window not owned by Froglips) and the approval names it. Its pid is bound into the approval token with the text, and the events are posted to that process only (`CGEventPostToPid`) after it is brought to the front; input aimed at Froglips' own process or one of the `CONSENT_AGENTS` prompt processes, at an app that has quit or one that cannot be brought forward, and any input while a consent question or one of those prompts is showing (as for pointer actions, checked again once the app is in front) is refused. System-wide shortcuts therefore do not fire.
 
 #### `cu_cursor_position()`
 Read-only cursor location in display points and (when a screenshot exists) image pixels. Not dangerous; no approval.

@@ -771,7 +771,9 @@ pub async fn agent_cu_move(x: i64, y: i64, approval: String) -> Result<serde_jso
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::move_to(x as f64, y as f64))
+        tokio::task::spawn_blocking(move || agent::computer::move_to(x as f64, y as f64))
+            .await
+            .map_err(|e| format!("cu_move task failed: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -797,7 +799,11 @@ pub async fn agent_cu_click(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::click(x as f64, y as f64, &button, count))
+        tokio::task::spawn_blocking(move || {
+            agent::computer::click(x as f64, y as f64, &button, count)
+        })
+        .await
+        .map_err(|e| format!("cu_click task failed: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -824,9 +830,11 @@ pub async fn agent_cu_drag(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::drag(
-            x1 as f64, y1 as f64, x2 as f64, y2 as f64,
-        ))
+        tokio::task::spawn_blocking(move || {
+            agent::computer::drag(x1 as f64, y1 as f64, x2 as f64, y2 as f64)
+        })
+        .await
+        .map_err(|e| format!("cu_drag task failed: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -852,9 +860,11 @@ pub async fn agent_cu_scroll(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::scroll(
-            x as f64, y as f64, dx as i32, dy as i32,
-        ))
+        tokio::task::spawn_blocking(move || {
+            agent::computer::scroll(x as f64, y as f64, dx as i32, dy as i32)
+        })
+        .await
+        .map_err(|e| format!("cu_scroll task failed: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -950,9 +960,9 @@ pub async fn agent_cu_input_target() -> Result<serde_json::Value, String> {
 }
 
 /// Read-only: which app a click at each screenshot point reaches, for the
-/// approval to name; refused like the action when input may not be posted or
-/// a point is on a Froglips window. With `drag`, the two points are a drag's
-/// ends and its whole path is checked.
+/// approval to name; refused like the action when input may not be posted, a
+/// point is on a Froglips window or element, or on the menu bar's app menus.
+/// With `drag`, the two points are a drag's ends and its whole path is checked.
 #[tauri::command]
 pub async fn agent_cu_point_owners(
     points: Vec<(i64, i64)>,

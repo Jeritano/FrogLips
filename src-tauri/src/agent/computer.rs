@@ -16,10 +16,12 @@
 //! `ok:false` with guidance rather than posting an event the OS drops.
 //!
 //! Input never reaches Froglips itself: a pointer action whose point lies on
-//! any Froglips window is refused, keyboard input is posted only to the app
-//! the approval names (brought to the front first), and nothing is posted
-//! while a native Froglips question is waiting for its answer or a macOS
-//! permission, password or security prompt is on screen.
+//! any Froglips window, on an element accessibility reports as Froglips', or
+//! on the menu bar's app menus (Froglips' once an approval is answered) is
+//! refused, keyboard input is posted only to the app the approval names
+//! (brought to the front first), and nothing is posted while a native
+//! Froglips question is waiting for its answer or a window of one of the
+//! macOS prompt processes in `CONSENT_AGENTS` is on screen.
 //!
 //! Coordinate model: the model works in the PIXEL space of the last
 //! `cu_screenshot` (what it actually sees). `cu_screenshot` records that
@@ -70,6 +72,11 @@ extern "C" {
         element: *mut AxElement,
     ) -> i32;
     fn AXUIElementGetPid(element: AxElement, pid: *mut i32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: AxElement,
+        attribute: CFStringRef,
+        value: *mut core_foundation::base::CFTypeRef,
+    ) -> i32;
 }
 
 /// Mapping captured by the most recent `cu_screenshot`, used to translate the
@@ -98,6 +105,14 @@ const NO_SHOT_MSG: &str =
 const ON_FROGLIPS_MSG: &str = "Refused: that point is on a Froglips window. Computer Use never \
      clicks, drags, scrolls or moves the pointer on Froglips itself. Ask the person to move the \
      Froglips window so it does not cover the target, take a new cu_screenshot, then try again.";
+const ON_FROGLIPS_ITEM_MSG: &str = "Refused: macOS reports that point is part of Froglips \
+     (one of its menus or controls). Computer Use never sends pointer input to Froglips \
+     itself. Take a new cu_screenshot and aim at the app you mean.";
+const MENU_BAR_MSG: &str = "Refused: that point is on the menu bar, whose menus belong to the \
+     app in front, and that is Froglips once the person answers an approval there. Computer Use \
+     sends no pointer input to the menu bar's app menus. Work in the app's window instead, or \
+     use the menu command's keyboard shortcut with cu_key (keys go to the app the approval \
+     names).";
 const QUESTION_MSG: &str = "Refused: a Froglips confirmation is open, so no desktop input is \
      sent until the person answers it. Try again after it is answered.";
 const NO_WINDOWS_MSG: &str = "Refused: the windows on screen could not be read, so it is not \
@@ -369,10 +384,48 @@ fn front_window_at(windows: &[ScreenWindow], p: CGPoint) -> Option<&ScreenWindow
         .find(|w| w.contains(p) && w.alpha > 0.0 && w.layer < CURSOR_LAYER)
 }
 
+/// `kCGMainMenuWindowLevel`: the menu bar, drawn by the window server with
+/// the menus of whichever app is in front.
+const MENU_BAR_LAYER: i64 = 24;
+/// `kCGStatusWindowLevel`: status icons on the menu bar, each owned by its app.
+const STATUS_ITEM_LAYER: i64 = 25;
+
+/// True when a press at `p` reaches the menu bar's app menus: `p` is on the
+/// menu bar, the front drawn window there is not a status icon's, and
+/// accessibility (`hit`) does not report another app's status icon there.
+fn on_menu_bar(windows: &[ScreenWindow], own: i32, p: CGPoint, hit: Option<Hit>) -> bool {
+    windows
+        .iter()
+        .any(|w| w.layer == MENU_BAR_LAYER && w.contains(p))
+        && front_window_at(windows, p).is_none_or(|w| w.layer != STATUS_ITEM_LAYER)
+        && !hit.is_some_and(|h| h.status_icon && h.pid != own)
+}
+
+/// Why pointer input that presses or lands at `p` may not be posted, or None.
+/// `hit` is what accessibility reports at `p` (None: it cannot say). The menu
+/// bar's app menus are refused whoever is in front: answering an approval
+/// puts Froglips there.
+fn landing_refusal(
+    windows: &[ScreenWindow],
+    own: i32,
+    p: CGPoint,
+    hit: Option<Hit>,
+) -> Option<&'static str> {
+    if on_menu_bar(windows, own, p, hit) {
+        return Some(MENU_BAR_MSG);
+    }
+    if hit.is_some_and(|h| h.pid == own) {
+        return Some(ON_FROGLIPS_ITEM_MSG);
+    }
+    None
+}
+
 /// macOS processes that ask the person to allow something or to give a
 /// password: privacy and automation prompts, keychain and administrator
 /// passwords, Touch ID, accessibility and location grants, opening downloaded
-/// apps, network sign-in. As (bundle id, process name).
+/// apps, file-server sign-in, accessory, Bluetooth and Wi-Fi prompts and Wi-Fi
+/// sign-in pages. As (bundle id, process name). Only processes that keep no
+/// window on screen while idle belong here.
 const CONSENT_AGENTS: &[(&str, &str)] = &[
     ("com.apple.UserNotificationCenter", "UserNotificationCenter"),
     (
@@ -388,6 +441,14 @@ const CONSENT_AGENTS: &[(&str, &str)] = &[
     ("com.apple.coreservices.uiagent", "CoreServicesUIAgent"),
     ("com.apple.CoreLocationAgent", "CoreLocationAgent"),
     ("com.apple.NetAuthAgent", "NetAuthAgent"),
+    ("com.apple.IOUIAgent", "IOUIAgent"),
+    ("com.apple.BluetoothUIServer", "BluetoothUIServer"),
+    ("com.apple.OBEXAgent", "OBEXAgent"),
+    ("com.apple.wifi.WiFiAgent", "WiFiAgent"),
+    (
+        "com.apple.CaptiveNetworkAssistant",
+        "Captive Network Assistant",
+    ),
 ];
 
 fn is_consent_agent(owner: &str, bundle: Option<&str>) -> bool {
@@ -414,9 +475,9 @@ fn bundle_of(pid: i32) -> Option<String> {
 
 fn consent_msg(w: &ScreenWindow) -> String {
     format!(
-        "Refused: a macOS permission, password or security prompt ({}) is on screen. \
-         Computer Use sends no input while one is showing. Ask the person to answer \
-         it themselves, then try again.",
+        "Refused: a window of {}, which shows macOS permission, password and security \
+         prompts, is on screen. Computer Use sends no input while one is showing. Ask the \
+         person to answer it themselves, then try again.",
         w.owner
     )
 }
@@ -435,17 +496,35 @@ fn input_windows() -> Result<Vec<ScreenWindow>, String> {
     Ok(windows)
 }
 
-/// Why pointer input at `points` may not be posted now, or None.
-fn pointer_refusal(points: &[CGPoint]) -> Option<String> {
-    let windows = match input_windows() {
-        Ok(w) => w,
-        Err(msg) => return Some(msg),
-    };
+/// Checks pointer input posted at every point of `path`, whose press or click
+/// lands at `landing` (a click's point, a drag's two ends). Gives the windows
+/// on screen and the process accessibility reports at each landing point, or
+/// why the input may not be posted.
+fn check_pointer(
+    path: &[CGPoint],
+    landing: &[CGPoint],
+) -> Result<(Vec<ScreenWindow>, Vec<Option<Hit>>), String> {
+    let windows = input_windows()?;
     let own = own_pid();
-    if points.iter().any(|p| on_own_window(&windows, own, *p)) {
-        return Some(ON_FROGLIPS_MSG.into());
+    if path.iter().any(|p| on_own_window(&windows, own, *p)) {
+        return Err(ON_FROGLIPS_MSG.into());
     }
-    None
+    let hits = landing
+        .iter()
+        .map(|&p| {
+            let hit = hit_test(p);
+            match landing_refusal(&windows, own, p, hit) {
+                Some(msg) => Err(msg.to_string()),
+                None => Ok(hit),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((windows, hits))
+}
+
+/// Why pointer input may not be posted now, as it is posted.
+fn pointer_refusal(path: &[CGPoint], landing: &[CGPoint]) -> Option<String> {
+    check_pointer(path, landing).err()
 }
 
 /// The points a drag from `start` to `end` moves through after pressing at
@@ -471,11 +550,19 @@ fn drag_points(start: CGPoint, end: CGPoint) -> Vec<CGPoint> {
         .collect()
 }
 
-/// The process macOS accessibility reports at global point `p` (the app whose
-/// element is under it), or None when it cannot say.
-fn hit_test_pid(p: CGPoint) -> Option<i32> {
-    // SAFETY: documented HIServices calls. The system-wide element and the
-    // element found are Create/Copy-rule CF objects released here once each.
+/// What macOS accessibility reports at a point: the process whose element is
+/// there, and whether that element is a menu-bar status icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hit {
+    pid: i32,
+    status_icon: bool,
+}
+
+/// What accessibility reports at global point `p`, or None when it cannot say.
+fn hit_test(p: CGPoint) -> Option<Hit> {
+    // SAFETY: documented HIServices calls. The system-wide element, the
+    // element found and its subrole value are Create/Copy-rule CF objects,
+    // each released once here (the subrole by its wrapper).
     unsafe {
         let system = AXUIElementCreateSystemWide();
         if system.is_null() {
@@ -489,9 +576,18 @@ fn hit_test_pid(p: CGPoint) -> Option<i32> {
             return None;
         }
         let mut pid = 0;
-        let err = AXUIElementGetPid(found, &mut pid);
+        let pid_err = AXUIElementGetPid(found, &mut pid);
+        let subrole = CFString::from_static_string("AXSubrole");
+        let mut value: core_foundation::base::CFTypeRef = std::ptr::null();
+        let sub_err =
+            AXUIElementCopyAttributeValue(found, subrole.as_concrete_TypeRef(), &mut value);
+        let value = (!value.is_null()).then(|| CFType::wrap_under_create_rule(value));
         core_foundation::base::CFRelease(found);
-        (err == 0 && pid > 0).then_some(pid)
+        let status_icon = sub_err == 0
+            && value
+                .and_then(|v| v.downcast::<CFString>())
+                .is_some_and(|s| s == CFString::from_static_string("AXMenuExtra"));
+        (pid_err == 0 && pid > 0).then_some(Hit { pid, status_icon })
     }
 }
 
@@ -605,8 +701,8 @@ pub fn input_target() -> Result<InputApp, String> {
 /// For each image-pixel point, the app a click there reaches: the one macOS
 /// accessibility reports under it, else the app with the front drawn window
 /// there, else "the desktop". Refused like the action itself (for a drag,
-/// along its whole path) when input may not be posted or a point lies on a
-/// Froglips window.
+/// along its whole path) when input may not be posted, a point lies on a
+/// Froglips window or element, or a point is on the menu bar's app menus.
 pub fn point_owners(points: &[(f64, f64)], drag: bool) -> Result<Vec<String>, String> {
     let mapped: Option<Vec<CGPoint>> = points.iter().map(|&(x, y)| map_point(x, y)).collect();
     let mapped = mapped.ok_or(NO_SHOT_MSG)?;
@@ -615,15 +711,15 @@ pub fn point_owners(points: &[(f64, f64)], drag: bool) -> Result<Vec<String>, St
         (true, &[start, end]) => drag_points(start, end),
         (true, _) => return Err(DRAG_POINTS_MSG.into()),
     };
-    if let Some(msg) = pointer_refusal(&checked) {
-        return Err(msg);
-    }
-    let windows = screen_windows().ok_or(NO_WINDOWS_MSG)?;
+    let (windows, hits) = check_pointer(&checked, &mapped)?;
     let own = own_pid();
     mapped
         .iter()
-        .map(|&p| {
-            let pid = hit_test_pid(p).or_else(|| front_window_at(&windows, p).map(|w| w.pid));
+        .zip(hits)
+        .map(|(&p, hit)| {
+            let pid = hit
+                .map(|h| h.pid)
+                .or_else(|| front_window_at(&windows, p).map(|w| w.pid));
             match pid {
                 Some(pid) if pid == own => Err(ON_FROGLIPS_MSG.to_string()),
                 Some(pid) => Ok(app_name(pid, &windows)),
@@ -737,7 +833,7 @@ pub fn move_to(x: f64, y: f64) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_move", NO_SHOT_MSG);
     };
-    if let Some(msg) = pointer_refusal(&[pt]) {
+    if let Some(msg) = pointer_refusal(&[pt], &[pt]) {
         return soft_fail("cu_move", &msg);
     }
     let Ok(src) = source() else {
@@ -759,7 +855,7 @@ pub fn click(x: f64, y: f64, button: &str, count: u32) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_click", NO_SHOT_MSG);
     };
-    if let Some(msg) = pointer_refusal(&[pt]) {
+    if let Some(msg) = pointer_refusal(&[pt], &[pt]) {
         return soft_fail("cu_click", &msg);
     }
     let Ok(src) = source() else {
@@ -794,7 +890,7 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
     let (Some(start), Some(end)) = (map_point(x1, y1), map_point(x2, y2)) else {
         return soft_fail("cu_drag", NO_SHOT_MSG);
     };
-    if let Some(msg) = pointer_refusal(&drag_points(start, end)) {
+    if let Some(msg) = pointer_refusal(&drag_points(start, end), &[start, end]) {
         return soft_fail("cu_drag", &msg);
     }
     let Ok(src) = source() else {
@@ -830,7 +926,7 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
     let Some(pt) = map_point(x, y) else {
         return soft_fail("cu_scroll", NO_SHOT_MSG);
     };
-    if let Some(msg) = pointer_refusal(&[pt]) {
+    if let Some(msg) = pointer_refusal(&[pt], &[pt]) {
         return soft_fail("cu_scroll", &msg);
     }
     let Ok(src) = source() else {
@@ -1143,6 +1239,7 @@ mod tests {
         let bundle = |pid: i32| match pid {
             20 => Some("com.apple.SecurityAgent".to_string()),
             21 => Some("com.apple.tcc.AuthorizationPromptService".to_string()),
+            30 => Some("com.apple.CaptiveNetworkAssistant".to_string()),
             _ => Some(format!("com.example.p{pid}")),
         };
         let apps = [
@@ -1166,6 +1263,11 @@ mod tests {
                 "CoreServicesUIAgent",
                 win(25, 3, 600.0, 280.0, 420.0, 160.0),
             ),
+            named("IOUIAgent", win(26, 0, 600.0, 280.0, 420.0, 160.0)),
+            named("BluetoothUIServer", win(27, 0, 600.0, 280.0, 420.0, 160.0)),
+            named("OBEXAgent", win(28, 0, 600.0, 280.0, 420.0, 160.0)),
+            named("WiFiAgent", win(29, 0, 600.0, 280.0, 420.0, 160.0)),
+            win(30, 0, 600.0, 280.0, 700.0, 500.0),
         ] {
             let mut wins = apps.to_vec();
             wins.insert(1, prompt.clone());
@@ -1223,6 +1325,89 @@ mod tests {
         assert!(!on_own_window(&wins, own, CGPoint::new(800.0, 800.0)));
         // The edge just past a window is outside it.
         assert!(!on_own_window(&wins, own, CGPoint::new(500.0, 200.0)));
+    }
+
+    fn at(pid: i32) -> Option<Hit> {
+        Some(Hit {
+            pid,
+            status_icon: false,
+        })
+    }
+
+    fn icon_of(pid: i32) -> Option<Hit> {
+        Some(Hit {
+            pid,
+            status_icon: true,
+        })
+    }
+
+    #[test]
+    fn the_menu_bar_app_menus_are_refused_but_other_apps_status_icons_are_not() {
+        let own = 7;
+        let other = 9;
+        let bar = named(
+            "Window Server",
+            win(422, MENU_BAR_LAYER, 0.0, 0.0, 1728.0, 33.0),
+        );
+        let wins = [
+            win(3, STATUS_ITEM_LAYER, 1500.0, 0.0, 30.0, 33.0), // another app's status icon
+            bar.clone(),
+            win(other, 0, 0.0, 33.0, 1728.0, 1000.0),
+        ];
+        let title = CGPoint::new(60.0, 10.0);
+        let status = CGPoint::new(1510.0, 10.0);
+        let window = CGPoint::new(400.0, 400.0);
+        // Its menus are Froglips' once an approval is answered, so the bar is
+        // refused whatever accessibility reports there now, or when it cannot say.
+        for hit in [at(own), at(other), None, icon_of(own)] {
+            assert!(on_menu_bar(&wins, own, title, hit), "{hit:?}");
+            assert_eq!(
+                landing_refusal(&wins, own, title, hit),
+                Some(MENU_BAR_MSG),
+                "{hit:?}"
+            );
+        }
+        // Another app's status icon, listed as its own window or reported by
+        // accessibility inside the bar, belongs to that app.
+        assert!(!on_menu_bar(&wins, own, status, None));
+        assert_eq!(landing_refusal(&wins, own, status, at(3)), None);
+        let drawn_in_bar = CGPoint::new(1300.0, 10.0);
+        assert_eq!(landing_refusal(&wins, own, drawn_in_bar, icon_of(3)), None);
+        assert_eq!(
+            landing_refusal(&wins, own, drawn_in_bar, at(3)),
+            Some(MENU_BAR_MSG)
+        );
+        // Below the bar: the app whose window is there.
+        assert!(!on_menu_bar(&wins, own, window, None));
+        assert_eq!(landing_refusal(&wins, own, window, at(other)), None);
+        assert_eq!(landing_refusal(&wins, own, window, None), None);
+        // An overlay drawn over the bar does not make it usable.
+        let covered = [win(5, 1000, 0.0, 0.0, 200.0, 200.0), bar.clone()];
+        assert!(on_menu_bar(&covered, own, title, None));
+        // No menu bar on screen (hidden): accessibility decides.
+        let hidden = [win(other, 0, 0.0, 0.0, 1728.0, 1117.0)];
+        assert!(!on_menu_bar(&hidden, own, title, None));
+        assert_eq!(landing_refusal(&hidden, own, title, at(other)), None);
+        assert_eq!(
+            landing_refusal(&hidden, own, title, at(own)),
+            Some(ON_FROGLIPS_ITEM_MSG)
+        );
+    }
+
+    #[test]
+    fn a_point_accessibility_reports_as_froglips_is_refused_off_its_windows() {
+        let own = 7;
+        let wins = [win(9, 0, 0.0, 0.0, 1728.0, 1117.0)];
+        let p = CGPoint::new(400.0, 400.0);
+        assert!(!on_own_window(&wins, own, p));
+        for hit in [at(own), icon_of(own)] {
+            assert_eq!(
+                landing_refusal(&wins, own, p, hit),
+                Some(ON_FROGLIPS_ITEM_MSG)
+            );
+        }
+        assert_eq!(landing_refusal(&wins, own, p, at(9)), None);
+        assert_eq!(landing_refusal(&wins, own, p, None), None);
     }
 
     #[test]

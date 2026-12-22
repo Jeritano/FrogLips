@@ -1781,7 +1781,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly. A point on a Froglips window is refused.",
+        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly. A point on a Froglips window is refused, and so is a point on the menu bar's app menus (Froglips is in front once the click is approved); for a menu command use its keyboard shortcut with cu_key.",
       parameters: {
         type: "object",
         properties: {
@@ -1858,7 +1858,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space. A drag whose path crosses a Froglips window is refused.",
+        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space. A drag whose path crosses a Froglips window, or that starts or ends on the menu bar's app menus, is refused.",
       parameters: {
         type: "object",
         properties: {
