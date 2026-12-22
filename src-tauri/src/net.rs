@@ -176,7 +176,8 @@ fn update_route<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
     out
 }
 
-/// Loopback hosts that must never be proxied — the local inference backends.
+/// Hosts the child processes the app starts must not send through the proxy:
+/// the local inference backends.
 const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1,0.0.0.0";
 
 /// Validate a proxy URL before storing it. Accepts socks5h/socks5/http/https
@@ -279,14 +280,20 @@ fn proxy_label(url: &str) -> String {
     }
 }
 
-/// The `reqwest::Proxy` for `url`, with loopback bypass. A URL that cannot be
-/// used becomes a proxy nothing listens on, so requests fail instead of
-/// connecting directly. Loopback destinations keep working either way.
+/// The `reqwest::Proxy` for `url`. A request to a host [`is_loopback_host`]
+/// accepts, the rule that also lets a key go over plain http, goes direct and
+/// stays on this Mac; every other request goes to the proxy. A URL that cannot
+/// be used becomes a proxy nothing listens on, so requests fail instead of
+/// connecting directly.
 fn proxy_for(url: &str) -> reqwest::Proxy {
-    reqwest::Proxy::all(url)
-        .or_else(|_| reqwest::Proxy::all(DEAD_PROXY))
-        .expect("the fallback proxy URL is valid")
-        .no_proxy(reqwest::NoProxy::from_string(NO_PROXY_HOSTS))
+    let target = if reqwest::Proxy::all(url).is_ok() {
+        url.to_string()
+    } else {
+        DEAD_PROXY.to_string()
+    };
+    reqwest::Proxy::custom(move |dst| {
+        (!dst.host_str().is_some_and(is_loopback_host)).then(|| target.clone())
+    })
 }
 
 /// Nothing listens here.
@@ -925,6 +932,68 @@ mod tests {
         assert!(ok("http://localhost:8080"));
         assert!(!ok("http://api.example.com"));
         assert!(!ok("http://192.168.1.5:8080"));
+    }
+
+    /// Every address a key may reach over plain http is reached without the
+    /// proxy, so the key never leaves this Mac; any other goes to the proxy.
+    #[tokio::test]
+    async fn a_key_over_plain_http_never_goes_to_the_proxy() {
+        use test_support::{response, FakeServer};
+        let site = FakeServer::start(|_| response("200 OK", b"here")).await;
+        let proxy = FakeServer::as_proxy(|_| response("200 OK", b"proxy")).await;
+        let client = client_builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let port = site.port;
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "localhost.",
+            "LocalHost",
+            "app.localhost",
+            "127.0.0.2",
+            "127.1.2.3",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[0:0:0:0:0:ffff:7f00:1]",
+        ] {
+            let url = url::Url::parse(&format!("http://{host}:{port}/k")).unwrap();
+            assert!(key_may_travel(&url), "{host}");
+            if let Ok(r) = client.get(url).send().await {
+                assert_eq!(r.text().await.unwrap(), "here", "{host}");
+            }
+            assert!(proxy.requests().is_empty(), "{host} went to the proxy");
+        }
+        for host in ["api.example.com", "192.168.1.5", "10.0.0.1", "[fe80::1]"] {
+            let url = url::Url::parse(&format!("http://{host}:{port}/k")).unwrap();
+            assert!(!key_may_travel(&url), "{host}");
+            let r = client.get(url).send().await.unwrap();
+            assert_eq!(r.text().await.unwrap(), "proxy", "{host}");
+        }
+        assert_eq!(proxy.requests().len(), 4);
+        assert!(site.requests().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_proxy_address_sends_nothing_direct() {
+        use test_support::{response, FakeServer};
+        let site = FakeServer::start(|_| response("200 OK", b"here")).await;
+        set_proxy(Some("socks5h://".into()));
+        set_confirmed_proxy(Some("socks5h://".into()));
+        let client = client_builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let away = format!("http://site.example:{}/", site.port);
+        assert!(client.get(away).send().await.is_err());
+        let here = format!("http://localhost:{}/", site.port);
+        assert_eq!(
+            client.get(here).send().await.unwrap().text().await.unwrap(),
+            "here"
+        );
+        set_proxy(None);
+        set_confirmed_proxy(None);
     }
 
     #[test]
