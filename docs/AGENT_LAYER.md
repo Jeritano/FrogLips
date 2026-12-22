@@ -4,9 +4,10 @@ Reference for the agent system — what tools exist, how they're sandboxed, how 
 
 ## Backend support
 
-Agent mode runs on **Ollama, MLX and Native**, and on **OpenRouter and custom
-(OpenAI-compatible) backends**. The agent runner dispatches its LLM call by
-backend via `agent-chat.ts`:
+The agent runner dispatches its LLM call by backend via `agent-chat.ts`
+(**Ollama, MLX, Native, OpenRouter and custom OpenAI-compatible backends**).
+In chat, the Agent button is off while a Native model is loaded; Flow cards can
+run on Native.
 
 - **Ollama** — NDJSON `/api/chat` with `tools` (the original path).
 - **MLX** — OpenAI-compatible `/v1/chat/completions` with `tools`; `tool_calls`
@@ -14,8 +15,7 @@ backend via `agent-chat.ts`:
 - **Native** — `mistralrs-core` 0.8.1 exposes a real `tools`/`tool_choice` API
   and returns `tool_calls` in its stream, so the native chat command accepts
   tool definitions and tool-role messages, and the agent loop routes the native
-  backend through a native agent-chat path. Agent mode is no longer rejected on
-  Native.
+  backend through a native agent-chat path, which Flow cards use.
 - **OpenRouter and custom backends** — OpenAI-compatible chat with `tools`,
   sent through the Rust command `custom_chat_stream_tools`
   (`streamCustomAgentChat` in `custom-client.ts`).
@@ -295,7 +295,7 @@ Commits already-staged changes. Does NOT stage files itself — use `run_shell "
 
 All share one address check (`net::host_allowed` / `net::ip_allowed`; MCP servers and custom backends use the same check but may also reach loopback and the local network). For the web tools, loopback, RFC1918 private, carrier-grade NAT, link-local (incl. `169.254.169.254` metadata), reserved ranges, single-label names and local suffixes such as `.local` / `.internal` / `.lan` are rejected, including IPv4 addresses carried in IPv6 forms (mapped, compatible, NAT64, 6to4) or written in notations only resolvers read (`127.1`, `0x7f.1`). Redirects are followed manually; each hop is checked again and the connection is **pinned to that hop's validated IP set**, closing the DNS-rebinding TOCTOU. Headers and body supplied by the model are only sent again to the same origin (scheme, host and port; http to https on the same host also counts). Once the run holds content, `web_fetch`, `http_request` and `call_api` pass `stay_on_host`: a redirect to another host is not followed, and the result carries `redirect_to` so a request to that address goes through the egress check like any other. `browser_navigate`, `browser_click` and `browser_fill` pass the same flag: the browser session pauses every document load (CDP `Fetch`) and fails a main-frame load to another site before it is sent, whether it comes from a redirect, a refresh, a script or a click, and reports the address as `redirect_to`. The `Host:` header is also blocked from being overridden on `http_request` to prevent SNI-based bypasses.
 
-With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy & safety panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
+With a proxy that looks names up (`socks5h://`, `http://`, `https://` in the Privacy & safety panel), nothing is looked up on this Mac and address literals are still checked. Such a proxy is used by the web tools only if it is Tor (recognised automatically) or the user confirmed in the Privacy & safety panel that it cannot reach the local network; otherwise the tool fails with a message saying so. With plain `socks5://` names are looked up and checked here, then pinned.
 
 The browser tool (off-by-default `browser-automation` feature) applies the same rules to everything Chrome loads: Chrome is started with a SOCKS relay inside the app as its only proxy, loopback included, and with no name lookups of its own. The relay checks each connection (public address, web port, the proxy rules above) and connects to the checked address or through the configured proxy. An `https://` proxy cannot carry these connections, so the browser tool refuses to start with one.
 

@@ -55,7 +55,7 @@ The app's outbound network traffic is limited to:
 
 No analytics SDK, and no usage data, metrics or crash reports are sent.
 SECURITY.md lists which of these connections go through the proxy set in
-the Privacy panel.
+the Privacy & safety panel.
 
 ## Consequences
 
