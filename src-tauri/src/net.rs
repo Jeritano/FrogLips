@@ -947,6 +947,11 @@ mod tests {
             "probes of the local Ollama service",
         ),
         (
+            "src/listener.rs",
+            "TcpStream::connect_timeout(",
+            "whether a port of this Mac's loopback answers",
+        ),
+        (
             "src/mcp/mod.rs",
             ".to_socket_addrs()",
             "MCP address checks, only when no proxy looks names up",

@@ -16,6 +16,7 @@ mod embedder;
 mod gguf;
 mod health;
 mod history;
+mod listener;
 mod logging;
 mod maintenance;
 mod mcp;

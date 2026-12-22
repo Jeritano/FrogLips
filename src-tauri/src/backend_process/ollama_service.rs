@@ -171,40 +171,11 @@ struct Identity {
 
 /// The running process `pid`, or `None` when there is none (an exited one
 /// waiting to be reaped counts as none).
-#[cfg(target_os = "macos")]
 fn identity(pid: u32) -> Option<Identity> {
-    let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
-    // SAFETY: both calls write at most the given sizes into buffers we own.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut libc::c_void,
-            size,
-        )
-    };
-    if n != size || info.pbi_status == libc::SZOMB {
-        return None;
-    }
-    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if len <= 0 {
-        return None;
-    }
-    buf.truncate(len as usize);
-    let exe = PathBuf::from(String::from_utf8_lossy(&buf).into_owned());
-    Some(Identity {
-        exe,
-        start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+    crate::listener::identity(pid).map(|h| Identity {
+        exe: h.exe,
+        start: h.start,
     })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn identity(_pid: u32) -> Option<Identity> {
-    None
 }
 
 /// The status of the recorded service against the process running under its
@@ -400,7 +371,34 @@ pub(crate) async fn restart_if_off_proxy(service: &Service) -> Result<Restart> {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // Restarted only when the process it started is the one listening.
+    if !started_one_listens(service).await {
+        return Ok(Restart::Stopped(TAKEN.to_string()));
+    }
     Ok(Restart::Restarted)
+}
+
+/// Why a restarted service was not used.
+const TAKEN: &str = "another program took the Ollama port while the service Froglips \
+                     started was stopped, so nothing is sent to it. Quit that program, \
+                     then start the model again";
+
+/// Whether the process [`spawn_recorded`] recorded holds the service port.
+async fn started_one_listens(service: &Service) -> bool {
+    let Some(record) = read_record(&service.record) else {
+        return false;
+    };
+    let port = service.port;
+    for _ in 0..10 {
+        let pids = tokio::task::spawn_blocking(move || crate::listener::listening_pids(port))
+            .await
+            .unwrap_or_default();
+        if pids.contains(&record.pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 /// [`restart_if_off_proxy`] for the real service, in the background, with the
@@ -671,6 +669,48 @@ mod tests {
         assert!(!port_open(port).await);
         assert_eq!(status(&service).await, OllamaServiceStatus::default());
         crate::net::set_proxy(None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_restart_counts_only_when_the_started_process_holds_the_port() {
+        let dir = temp_dir();
+        crate::net::set_proxy(None);
+        // Another test may take the free port first; the stand-in then exits.
+        let mut attempts = 0;
+        let (service, started) = loop {
+            attempts += 1;
+            assert!(attempts <= 5, "no free port held long enough");
+            let service = fake_service(&dir.0, free_port());
+            remove_record(&service.record);
+            start_if_closed(&service).await.unwrap();
+            wait_listening(service.port).await;
+            let Some(started) = read_record(&service.record) else {
+                continue;
+            };
+            if started_one_listens(&service).await {
+                break (service, started);
+            }
+            assert!(
+                identity(started.pid).is_none(),
+                "the stand-in runs but does not listen"
+            );
+        };
+        // The record names a live process that does not hold the port.
+        let me = std::process::id();
+        let other = Started {
+            pid: me,
+            start: identity(me).unwrap().start,
+            proxy: None,
+        };
+        write_record(&service.record, &other).unwrap();
+        assert!(!started_one_listens(&service).await);
+        remove_record(&service.record);
+        assert!(!started_one_listens(&service).await);
+        // SAFETY: plain syscall on the stand-in this test started.
+        unsafe {
+            libc::kill(started.pid as libc::pid_t, libc::SIGTERM);
+        }
     }
 
     #[tokio::test]
