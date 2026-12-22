@@ -2,18 +2,99 @@ import { describe, expect, it } from "vitest";
 import { OUTLIVES_RUN_TOOLS } from "../dispatch";
 import { coveredByAdvanceApproval } from "../approvals";
 import { TOOL_REGISTRY } from "../tool-registry";
+import { api } from "../../tauri-api";
 
-/** Calls that save app state a later run or the person relies on: memories,
- *  the clipboard, Flows, workflow skills, settings and imported skills. */
-const SAVES_APP_STATE =
-  /\b(?:saveMemory|addMemory|updateMemoryStatus|deleteMemory|memorySetContext|workflowSave|workflowDelete|workflowSkillSave|workflowSkillDelete|agentClipboardSet|settingsSet|claudeSkillImport|claudeSkillSetEnabled|claudeSkillSetPinned|claudeSkillDelete)\(/;
+/** API wrappers that save app state a later run or the person relies on, with
+ *  the Rust command each one calls: memories, the clipboard, Flows, workflow
+ *  skills, settings, imported skills, MCP servers, knowledge bases, chats,
+ *  keys and saved records. */
+const STATE_SAVING_COMMANDS: Record<string, string> = {
+  addMemory: "add_memory",
+  deleteMemory: "delete_memory",
+  updateMemoryStatus: "update_memory_status",
+  memoryPromote: "memory_promote",
+  memoryDemote: "memory_demote",
+  memorySetContext: "memory_set_context",
+  workflowSave: "workflow_save",
+  workflowDelete: "workflow_delete",
+  workflowSkillSave: "workflow_skill_save",
+  workflowSkillDelete: "workflow_skill_delete",
+  agentClipboardSet: "agent_clipboard_set",
+  settingsSet: "settings_set",
+  setupCompleteSet: "setup_complete_set",
+  claudeSkillImport: "claude_skill_import",
+  claudeSkillSetEnabled: "claude_skill_set_enabled",
+  claudeSkillSetPinned: "claude_skill_set_pinned",
+  claudeSkillDelete: "claude_skill_delete",
+  mcpStartServer: "mcp_start_server",
+  mcpStartRemoteServer: "mcp_start_remote_server",
+  mcpRemoveServer: "mcp_remove_server",
+  mcpAcceptTools: "mcp_accept_tools",
+  mcpOauthConnect: "mcp_oauth_connect",
+  ragIngestFolder: "rag_ingest_folder",
+  ragDeleteCorpus: "rag_delete_corpus",
+  ragRebuildHybridIndex: "rag_rebuild_hybrid_index",
+  createConversation: "create_conversation",
+  deleteConversation: "delete_conversation",
+  renameConversation: "rename_conversation",
+  setConversationPinned: "set_conversation_pinned",
+  setConversationTags: "set_conversation_tags",
+  updateConversationParams: "update_conversation_params",
+  conversationFork: "conversation_fork",
+  importData: "import_data",
+  messagingSetToken: "messaging_set_token",
+  openrouterSetKey: "openrouter_set_key",
+  agentAuditPurge: "agent_audit_purge",
+  agentClearUndoStack: "agent_clear_undo_stack",
+  roundtableRunSave: "roundtable_run_save",
+  roundtableRunDelete: "roundtable_run_delete",
+};
+
+/** Helpers outside the API wrapper that save memories. */
+const STATE_SAVING_HELPERS = ["saveMemory", "promoteMemory", "demoteMemory"];
+
+/** A call of one of `names`, written directly (`api.name(`, `name(`) or in the
+ *  form a module transform gives an imported call (`(0, mod.name)(`). */
+function callOf(names: readonly string[]): RegExp {
+  return new RegExp(`\\b(?:${names.join("|")})\\)?\\(`);
+}
+
+const SAVES_APP_STATE = callOf([...Object.keys(STATE_SAVING_COMMANDS), ...STATE_SAVING_HELPERS]);
 
 describe("tools whose effect outlives the run", () => {
-  it("include every tool whose handler saves app state", () => {
-    const saving = TOOL_REGISTRY.filter((d) => SAVES_APP_STATE.test(String(d.handler.run)));
-    expect(saving.map((d) => d.name)).toContain("create_flow");
-    for (const d of saving) {
-      expect(OUTLIVES_RUN_TOOLS.has(d.name), d.name).toBe(true);
+  it("the command table matches the API wrapper", () => {
+    const wrappers = api as unknown as Record<string, unknown>;
+    for (const [name, command] of Object.entries(STATE_SAVING_COMMANDS)) {
+      expect(typeof wrappers[name], name).toBe("function");
+      expect(String(wrappers[name]), name).toContain(`"${command}"`);
+    }
+  });
+
+  it("the call scan sees imported calls as well as API calls", () => {
+    expect(SAVES_APP_STATE.test("(0, __vi_import_3__.saveMemory)({ content })")).toBe(true);
+    expect(SAVES_APP_STATE.test("await api.workflowSave(null, n, j)")).toBe(true);
+    expect(SAVES_APP_STATE.test("api.workflowSkillList()")).toBe(false);
+  });
+
+  it("are exactly the tools whose handler saves app state", () => {
+    const saving = TOOL_REGISTRY.filter((d) => SAVES_APP_STATE.test(String(d.handler.run))).map(
+      (d) => d.name,
+    );
+    // The scan must see every known one, so a blind spot fails here.
+    expect(saving).toContain("remember");
+    expect(saving).toContain("create_flow");
+    expect([...saving].sort()).toEqual([...OUTLIVES_RUN_TOOLS].sort());
+  });
+
+  it("include every tool bound to a command that saves app state", () => {
+    const commands = new Set(Object.values(STATE_SAVING_COMMANDS));
+    for (const d of TOOL_REGISTRY) {
+      const bound = [d.rustCommand, d.approval?.rustCommand].filter(
+        (c): c is string => typeof c === "string",
+      );
+      if (bound.some((c) => commands.has(c))) {
+        expect(OUTLIVES_RUN_TOOLS.has(d.name), d.name).toBe(true);
+      }
     }
   });
 
