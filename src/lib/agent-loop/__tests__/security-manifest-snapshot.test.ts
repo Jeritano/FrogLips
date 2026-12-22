@@ -67,8 +67,20 @@ describe("role-framing token catalog (snapshot, additive)", () => {
  * intentionally-twinned implementations cannot drift (Step 5). */
 describe("matchesPolicyPattern fixture (cross-language parity)", () => {
   it("produces the pinned verdict for every fixture row", () => {
-    for (const c of policyFixture.cases) {
-      expect(matchesPolicyPattern(c.path, c.pattern)).toBe(c.expect);
+    type Case = {
+      path: string;
+      pattern: string;
+      expect?: boolean;
+      deny?: boolean;
+      allow?: boolean;
+    };
+    for (const c of policyFixture.cases as Case[]) {
+      const deny = c.deny ?? c.expect;
+      const allow = c.allow ?? c.expect;
+      expect(deny, `${c.path} ${c.pattern}`).toBeTypeOf("boolean");
+      expect(matchesPolicyPattern(c.path, c.pattern, "deny"), c.path).toBe(deny);
+      expect(matchesPolicyPattern(c.path, c.pattern, "allow"), c.path).toBe(allow);
+      expect(matchesPolicyPattern(c.path, c.pattern), c.path).toBe(allow);
     }
   });
 });

@@ -519,8 +519,10 @@ export function AgentToolbar(props: Props) {
           className="agent-status-pill policy-pill"
           data-testid="agent-policy-chip"
           title={`Project policy active${projectPolicy.source_path ? ` (${projectPolicy.source_path})` : ""}${
-            projectPolicy.notes ? `\n\n${projectPolicy.notes}` : ""
-          }`}
+            projectPolicy.inherited_from?.length
+              ? `\nDeny rules also from: ${projectPolicy.inherited_from.join(", ")}`
+              : ""
+          }${projectPolicy.notes ? `\n\n${projectPolicy.notes}` : ""}`}
         >
           Policy: project
           {projectPolicy.notes
