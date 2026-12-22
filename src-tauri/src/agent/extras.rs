@@ -479,7 +479,7 @@ pub async fn list_processes(filter: Option<String>) -> Result<ProcessList, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let fut = capped_output(cmd, 512 * 1024, false);
+    let fut = capped_output(cmd, 512 * 1024, super::cage::Spawn::Direct);
     let timeout = Duration::from_secs(5);
     let (out, _err, exit) = match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(t)) => t,
@@ -583,7 +583,7 @@ pub async fn kill_process(req: KillRequest) -> Result<KillResult, String> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let timeout = Duration::from_secs(5);
-    let fut = capped_output(cmd, 4096, false);
+    let fut = capped_output(cmd, 4096, super::cage::Spawn::Direct);
     let (_out, err, exit) = match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => return Err(ok_err("io", e.to_string())),

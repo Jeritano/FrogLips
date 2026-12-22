@@ -94,6 +94,7 @@ commands.allow = [
   "agent_workspace_status",
   "agent_write_file",
   "agent_write_files",
+  "agent_write_folders_list",
   "append_diag_log",
   "claude_skill_get",
   "claude_skill_list",

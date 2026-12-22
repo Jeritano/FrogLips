@@ -985,6 +985,22 @@ fn validate_settings_patch(
     Ok(())
 }
 
+/// Refuses a settings patch that changes the folders commands may write to:
+/// only the native folder picker adds one (`agent_write_folders_add`).
+fn write_folders_kept(
+    before: &Option<Vec<String>>,
+    after: &Option<Vec<String>>,
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    Err(
+        "Folders commands may write to are added with the Add folder button in Agent \
+         settings, which asks you to pick the folder."
+            .into(),
+    )
+}
+
 /// Settings a window other than the main one may change: view preferences
 /// only. Everything else (servers, keys, backends, tools) is set from main.
 const SECONDARY_WINDOW_SETTINGS: &[&str] = &["hardware_profile", "simple_mode"];
@@ -1028,8 +1044,9 @@ pub fn settings_set(
     // write can't clobber this one (lost update). MED (2026-05-29).
     let _guard = settings::lock_for_update();
     let proxy_before = crate::net::proxy_url();
-    let mut current = serde_json::to_value(settings::load_for_update().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let stored = settings::load_for_update().map_err(|e| e.to_string())?;
+    let write_folders = stored.agent_write_folders.clone();
+    let mut current = serde_json::to_value(stored).map_err(|e| e.to_string())?;
     if let Some(c) = current.as_object_mut() {
         for (k, v) in patch_obj {
             c.insert(k.clone(), v.clone());
@@ -1037,6 +1054,7 @@ pub fn settings_set(
     }
     let mut updated: settings::Settings =
         serde_json::from_value(current).map_err(|e| e.to_string())?;
+    write_folders_kept(&write_folders, &updated.agent_write_folders)?;
     // Only a patch that names the proxy changes it; other saves keep it.
     if patch_obj.contains_key("web_proxy") {
         crate::net::set_proxy(updated.web_proxy.clone());
@@ -1296,6 +1314,21 @@ fn list_open_conversation_windows_impl<R: tauri::Runtime>(
         .filter(|l| l.starts_with("conv-"))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod write_folder_patch_tests {
+    use super::write_folders_kept;
+
+    #[test]
+    fn a_settings_patch_cannot_add_or_change_a_write_folder() {
+        let one = Some(vec!["/Users/x/work".to_string()]);
+        assert!(write_folders_kept(&None, &None).is_ok());
+        assert!(write_folders_kept(&one, &one).is_ok());
+        assert!(write_folders_kept(&None, &one).is_err());
+        assert!(write_folders_kept(&one, &Some(vec!["/".to_string()])).is_err());
+        assert!(write_folders_kept(&one, &None).is_err());
+    }
 }
 
 #[cfg(test)]

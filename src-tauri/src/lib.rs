@@ -175,6 +175,10 @@ pub fn run() {
     }
     // The Ollama service an earlier launch started may have another proxy.
     backend_process::ollama_check_at_launch();
+    // Folders the person added that sandboxed commands may write to.
+    agent::cage_writes::set_granted(persisted.agent_write_folders.as_deref().unwrap_or_default());
+    // Sandboxed processes an earlier run of the app left when it crashed.
+    std::thread::spawn(agent::cage::stop_orphans_at_start);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
@@ -764,6 +768,9 @@ pub fn run() {
             commands::agent::mint_tool_approval,
             commands::agent::agent_run_shell,
             commands::agent::agent_sandbox_status,
+            commands::agent::agent_write_folders_list,
+            commands::agent::agent_write_folders_add,
+            commands::agent::agent_write_folders_remove,
             commands::agent::agent_run_code,
             commands::agent::agent_write_file,
             commands::agent::agent_write_files,
@@ -980,6 +987,8 @@ pub fn run() {
                 .await;
             });
             agent::fs_watcher::shutdown_all();
+            // Every sandboxed process this app started, detached ones too.
+            agent::cage::stop_all_at_exit();
         }
     });
 }

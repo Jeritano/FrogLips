@@ -445,6 +445,58 @@ pub fn agent_sandbox_status() -> agent::shell::SandboxStatus {
     agent::shell::sandbox_status()
 }
 
+/// The folders the person added that commands may write to.
+#[tauri::command]
+pub fn agent_write_folders_list() -> Vec<agent::cage_writes::WriteFolder> {
+    agent::cage_writes::write_folders()
+}
+
+/// Ask the person to pick a folder commands may write to, in the native
+/// folder picker (the only way one is added), and add it. Unchanged when
+/// they cancel.
+#[tauri::command]
+pub async fn agent_write_folders_add(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<Vec<agent::cage_writes::WriteFolder>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if webview.label() != "main" {
+        return Err(
+            "Folders commands may write to are added from the main Froglips window.".into(),
+        );
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a folder commands may write to")
+        .pick_folder(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let Some(picked) = rx.await.ok().flatten() else {
+        return Ok(agent::cage_writes::write_folders());
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("the chosen folder can't be used: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || agent::cage_writes::add_write_folder(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Stop letting commands write to `path`.
+#[tauri::command]
+pub fn agent_write_folders_remove(
+    path: String,
+    webview: tauri::Webview,
+) -> Result<Vec<agent::cage_writes::WriteFolder>, String> {
+    if webview.label() != "main" {
+        return Err(
+            "Folders commands may write to are changed from the main Froglips window.".into(),
+        );
+    }
+    agent::cage_writes::remove_write_folder(&path)
+}
+
 #[tauri::command]
 pub async fn agent_run_code(
     language: String,

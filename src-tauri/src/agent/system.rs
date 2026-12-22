@@ -34,12 +34,12 @@ pub async fn applescript_run(
         .kill_on_drop(true);
     let timeout = std::time::Duration::from_secs(APPLESCRIPT_TIMEOUT_SECS);
     // capped_output bounds stdout/stderr buffering (concurrent drain + hard cap)
-    // so an osascript spewing unbounded output can't OOM the app. `harden=true`
-    // also puts it in its own process group so a backgrounded `do shell script &`
-    // is reaped on timeout.
+    // so an osascript spewing unbounded output can't OOM the app, and stops
+    // every process the script left behind (a `do shell script` with `&`) when
+    // it ends, times out or is cancelled.
     let (out, err, exit_code) = match tokio::time::timeout(
         timeout,
-        super::shell::capped_output(cmd, MAX_SHELL_OUTPUT, true),
+        super::shell::capped_output(cmd, MAX_SHELL_OUTPUT, super::cage::Spawn::Scripting),
     )
     .await
     {
@@ -194,9 +194,10 @@ pub async fn clipboard_get() -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("/usr/bin/pbpaste");
     cmd.kill_on_drop(true);
     // capped_output bounds stdout buffering — clipboard contents are unbounded.
-    let (out, _err, code) = super::shell::capped_output(cmd, MAX_READ_BYTES, false)
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    let (out, _err, code) =
+        super::shell::capped_output(cmd, MAX_READ_BYTES, super::cage::Spawn::Direct)
+            .await
+            .map_err(|e| err_string(ToolError::io(e.to_string())))?;
     if code != 0 {
         return Err(err_string(ToolError::io("pbpaste failed")));
     }
@@ -380,7 +381,7 @@ async fn app_signer(bundle: &std::path::Path) -> Option<String> {
         .kill_on_drop(true);
     let (_out, err, code) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        super::shell::capped_output(cmd, 64 * 1024, false),
+        super::shell::capped_output(cmd, 64 * 1024, super::cage::Spawn::Direct),
     )
     .await
     .ok()?

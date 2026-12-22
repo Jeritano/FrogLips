@@ -162,7 +162,12 @@ struct Output {
 
 async fn run(mut cmd: Command, cap: usize) -> Result<Output, String> {
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null());
-    match tokio::time::timeout(GIT_TIMEOUT, capped_output(cmd, cap, true)).await {
+    match tokio::time::timeout(
+        GIT_TIMEOUT,
+        capped_output(cmd, cap, super::cage::Spawn::Caged),
+    )
+    .await
+    {
         Ok(Ok((stdout, stderr, code))) => Ok(Output {
             stdout,
             stderr,

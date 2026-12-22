@@ -1634,6 +1634,112 @@ const SHARED_HOME_FOLDERS: &[&str] = &[
     "Library/Preferences",
 ];
 
+/// System folders caged children never write in, whatever was chosen.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/private",
+    "/etc",
+    "/var",
+    "/tmp",
+    "/dev",
+    "/cores",
+    "/Library",
+    "/Applications",
+    "/opt",
+    "/nix",
+];
+
+/// Folders that only hold other folders of many owners.
+const CONTAINER_FOLDERS: &[&str] = &["/Volumes", "/Users"];
+
+/// Why caged children may not write in `dir` (as a folder the person added,
+/// or with `project` as the workspace, which may hold protected entries that
+/// stay refused), or None when they may. Refused: `/`, home or a folder above
+/// it, system folders, folders many tools share in home, app settings, and a
+/// folder that is, lies inside or (unless `project`) holds a protected entry.
+pub fn cage_write_refusal(
+    dir: &Path,
+    home: Option<&Path>,
+    rows: &ProtectedRows,
+    project: bool,
+) -> Option<String> {
+    if !dir.is_absolute() {
+        return Some("it is not a full path".into());
+    }
+    let dir = &without_data_volume_prefix(dir);
+    if dir.parent().is_none() {
+        return Some("it is the whole disk".into());
+    }
+    if home.is_some_and(|h| path_under(h, dir)) {
+        return Some(
+            "it is the home folder or holds it, where your settings and startup files are".into(),
+        );
+    }
+    let same = |a: &Path, b: &Path| path_under(a, b) && path_under(b, a);
+    let in_home = home.is_some_and(|h| path_under(dir, h));
+    if !in_home
+        && (SYSTEM_FOLDERS.iter().any(|f| path_under(dir, Path::new(f)))
+            || CONTAINER_FOLDERS.iter().any(|f| same(dir, Path::new(f))))
+    {
+        return Some("it is a system folder".into());
+    }
+    if let Some(h) = home {
+        if SHARED_HOME_FOLDERS.iter().any(|f| same(dir, &h.join(f))) {
+            return Some("many apps and tools keep their settings there".into());
+        }
+        if path_under(dir, &h.join("Library/Preferences")) {
+            return Some("apps keep their settings there".into());
+        }
+    }
+    if rows.cage_blocks_write(dir) {
+        return Some(
+            "it is protected: programs outside the sandbox later run or load what is in it".into(),
+        );
+    }
+    if !project {
+        if let Some(inside) = rows.rows_inside(dir).first() {
+            return Some(format!(
+                "it holds a protected entry ({inside}) that programs outside the sandbox later \
+                 run or load; choose a folder inside it that does not"
+            ));
+        }
+    }
+    None
+}
+
+/// The manifest's tool caches in `home` that caged children may write, with
+/// whether each is a single file: those that are not, or are not inside, a
+/// protected entry and hold none but the ones they name. Named as spelled
+/// under `home`, so a cache replaced by a link stays refused where it leads.
+pub fn tool_cache_places(home: &Path, rows: &ProtectedRows) -> Vec<(PathBuf, bool)> {
+    let declared = |globs: &[String], rel: &str| {
+        let rel: Vec<String> = rel.split('/').map(fold_name).collect();
+        globs.iter().any(|g| {
+            let g: Vec<String> = g.split('/').map(fold_name).collect();
+            g.len() <= rel.len() && g.iter().zip(&rel).all(|(p, n)| glob_name(p, n))
+        })
+    };
+    manifest()
+        .cage_writes
+        .tool_caches
+        .iter()
+        .filter_map(|c| {
+            let p = home.join(&c.path);
+            if rows.cage_blocks_write(&p) {
+                return None;
+            }
+            let held = rows.rows_inside(&p);
+            if held.iter().any(|r| !declared(&c.rows_inside, r)) {
+                return None;
+            }
+            Some((p, c.file))
+        })
+        .collect()
+}
+
 /// The folder the user chose for the agent to work in, when it is a
 /// project: not home or a folder above it, and not in home's hidden folders
 /// or `~/Library`, where tools keep what they run.
@@ -2240,11 +2346,12 @@ impl ProtectedRows {
         self.blocks_read(p) || manifest().in_write_protected_dir(p) || self.cage_blocks_write(p)
     }
 
-    /// What the shell cage's profile denies writing, and only that: every
-    /// write and `sandboxDeny` row, the links on the way to a row,
-    /// startup-code entries and entries with a protected name or ending.
-    /// Credential names and `.git` folders are refused by the file tools
-    /// only, so they do not count here.
+    /// What the shell cage's profile denies writing wherever the workspace
+    /// and the other writable places are, and only that: every write and
+    /// `sandboxDeny` row, the links on the way to a row, startup-code
+    /// entries, entries with a protected name or ending and the cage's
+    /// protected folder names (`.froglips`). Credential names and `.git`
+    /// folders are refused by the file tools only, so they do not count here.
     pub fn cage_blocks_write(&self, p: &Path) -> bool {
         let p = &without_data_volume_prefix(p);
         self.write
@@ -2257,6 +2364,47 @@ impl ProtectedRows {
                 .any(|l| path_under(p, l) && path_under(l, p))
             || self.startup_code.iter().any(|f| f.covers(p))
             || self.has_protected_name(p)
+            || manifest().in_cage_protected_dir(p)
+    }
+
+    /// The protected entries strictly inside `dir`: rows and links, and the
+    /// startup-code patterns whose folder is `dir` or inside it, each as a
+    /// path relative to `dir` (patterns with their `*`).
+    pub fn rows_inside(&self, dir: &Path) -> Vec<String> {
+        let dir = &without_data_volume_prefix(dir);
+        let depth = dir.components().count();
+        let rel = |p: &Path| -> String {
+            p.components()
+                .skip(depth)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let mut out: Vec<String> = self
+            .write
+            .iter()
+            .chain(&self.sandbox_deny)
+            .chain(&self.links)
+            .filter(|r| path_under(r, dir) && !path_under(dir, r))
+            .map(|r| rel(r))
+            .collect();
+        let folded = folded_components(dir);
+        for f in &self.startup_code {
+            let inside = f.folder.len() >= folded.len()
+                && f.folder.iter().zip(&folded).all(|(g, c)| glob_name(g, c));
+            if !inside {
+                continue;
+            }
+            let base = f.raw[folded.len()..].join("/");
+            for n in &f.raw_names {
+                out.push(if base.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{base}/{n}")
+                });
+            }
+        }
+        out
     }
 
     /// True when `p` is, or is inside, an entry whose folded name ends with
@@ -2358,6 +2506,31 @@ pub struct ProtectedPaths {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WriteProtectedDirNames {
     pub names: Vec<String>,
+    /// The names whose contents the shell cage also refuses writing.
+    #[serde(default)]
+    pub cage: Vec<String>,
+}
+
+/// Where caged children may write besides the workspace, the temporary
+/// folders, the devices and the folders the person added (see the
+/// manifest's `cageWrites._doc`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CageWrites {
+    #[serde(rename = "toolCaches")]
+    pub tool_caches: Vec<ToolCache>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolCache {
+    /// Relative to home.
+    pub path: String,
+    /// A single file rather than a folder.
+    #[serde(default)]
+    pub file: bool,
+    /// Protected entries inside it, relative to it (`*` within one name),
+    /// which stay refused.
+    #[serde(default, rename = "rowsInside")]
+    pub rows_inside: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2461,6 +2634,8 @@ pub struct SecurityManifest {
     pub runs_later: RunsLater,
     #[serde(rename = "secretPatterns")]
     pub secret_patterns: SecretPatterns,
+    #[serde(rename = "cageWrites")]
+    pub cage_writes: CageWrites,
 }
 
 /// Raw manifest text, baked into the binary at compile time.
@@ -2524,6 +2699,19 @@ impl SecurityManifest {
             };
             let folded = fold_name(&name.to_string_lossy());
             self.write_protected_dir_names.names.contains(&folded)
+        })
+    }
+
+    /// True when `p` is, or is inside, a folder whose name the shell cage
+    /// refuses writing in (`.froglips`), compared as
+    /// [`Self::in_write_protected_dir`] does.
+    pub fn in_cage_protected_dir(&self, p: &Path) -> bool {
+        p.components().any(|c| {
+            let Component::Normal(name) = c else {
+                return false;
+            };
+            let folded = fold_name(&name.to_string_lossy());
+            self.write_protected_dir_names.cage.contains(&folded)
         })
     }
 
@@ -3461,6 +3649,34 @@ mod tests {
         assert!(none.blocks_write(&proj.join("tools/run.sh")));
     }
 
+    /// The pager's and the search tool's start files, where they are by
+    /// default and where their variables put them.
+    #[test]
+    fn pager_and_search_settings_are_protected() {
+        let (_t, home) = throwaway_home();
+        let moved = home.join("dots/keys");
+        let rc = home.join("dots/rg.conf");
+        let env = |k: &str| match k {
+            "LESSKEYIN" => Some(moved.clone().into_os_string()),
+            "RIPGREP_CONFIG_PATH" => Some(rc.clone().into_os_string()),
+            _ => None,
+        };
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &env);
+        for p in [
+            home.join(".lesskey"),
+            home.join(".less"),
+            home.join(".config/lesskey"),
+            home.join(".ripgreprc"),
+            home.join(".config/ripgrep/config"),
+            moved.clone(),
+            rc.clone(),
+        ] {
+            assert!(rows.cage_blocks_write(&p), "{p:?}");
+            assert!(rows.blocks_write(&p), "{p:?}");
+        }
+        assert!(!rows.cage_blocks_write(&home.join("dots/other")));
+    }
+
     /// The cage-only check counts what the sandbox profile denies, not what
     /// only the file tools refuse (credential names, `.git` folders).
     #[test]
@@ -3471,12 +3687,19 @@ mod tests {
         for p in [
             proj.join(".git/node"),
             proj.join(".git/config"),
-            proj.join(".froglips/x"),
             proj.join(".env.cjs"),
             proj.join("x.p12"),
         ] {
             assert!(rows.blocks_write(&p), "{p:?}");
             assert!(!rows.cage_blocks_write(&p), "{p:?}");
+        }
+        // A project's policy folder is refused in the cage too.
+        for p in [
+            proj.join(".froglips/x"),
+            proj.join("sub/.Froglips/policy.json"),
+        ] {
+            assert!(rows.blocks_write(&p), "{p:?}");
+            assert!(rows.cage_blocks_write(&p), "{p:?}");
         }
         for p in [
             home.join(".zshrc"),

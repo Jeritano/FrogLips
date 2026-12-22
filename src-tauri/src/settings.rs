@@ -69,6 +69,10 @@ pub struct Settings {
     /// User-registered APIs the agent can call by name via `call_api`. Keys
     /// live in the Keychain (account "api:{id}"); never in chat.
     pub saved_apis: Option<Vec<SavedApi>>,
+    /// Folders the person added under Agent settings that the shell sandbox
+    /// lets commands write to, as full real paths. Only the native folder
+    /// picker adds one (`agent_write_folders_add`); a settings patch cannot.
+    pub agent_write_folders: Option<Vec<String>>,
     /// Max agent tool-turns per run. `None` → the runner default (80). The
     /// frontend clamps to [5, 400]. Raise for long multi-file builds.
     pub agent_max_iterations: Option<i64>,
