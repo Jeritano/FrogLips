@@ -8,12 +8,14 @@ All notable changes to Froglips are documented in this file. Format loosely foll
 
 Security hardening release. The shell sandbox now refuses commands' writes to
 far more of the places that programs outside it later run or load code from,
-simple reading commands you did not approve are held to what the file tools
-may read, undo covers folder deletes and moves, and **Allow** in the approval
-window works only after you have scrolled through the whole request. Read
-"What you will notice" before updating: the conversation database is upgraded
-on first start and 0.14.37 cannot open it afterwards, and Froglips no longer
-uses a proxy from macOS network settings.
+simple reading commands you did not approve are kept to the workspace (most of
+your home folder when none is set), the system's and installed programs'
+folders and a few files those programs need, undo covers folder deletes and
+moves, and **Allow** in the approval window works only after you have scrolled
+through the whole request. Read "What you will notice" before updating: the
+conversation database is upgraded on first start and 0.14.37 cannot open it
+afterwards, and Froglips' own connections no longer use a proxy from macOS
+network settings.
 
 ### What is safer now
 
@@ -47,9 +49,9 @@ uses a proxy from macOS network settings.
 - A local MCP server starts only when its own `PATH`, and its variables that
   choose where code or settings are loaded from (`NODE_PATH`, `PYTHONPATH`,
   `NODE_OPTIONS`, `BASH_ENV`, `OPENSSL_CONF`, git's and the package tools'
-  variables and the like), name only places out of the sandbox's reach
-  (write-protected by it, or not writable by your account).
-  Variables that set git configuration directly are refused.
+  variables and the like), name only places the sandbox write-protects or
+  your account cannot write. Variables that set git configuration directly
+  are refused.
 
 #### File tools and undo
 - The file tools refuse writes inside any folder git treats as a git
@@ -58,7 +60,8 @@ uses a proxy from macOS network settings.
 - Undo now checks the places it writes with the file tools' write checks and
   the project policy.
 - Deleting a folder is one undo entry that recreates it where it was (files up
-  to 4 MiB each and 32 MiB in all, no links). A recursive delete that stops
+  to 4 MiB each and 32 MiB in all, no links, and nothing the file tools' write
+  checks refuse, such as a `.git` folder). A recursive delete that stops
   part way records what it removed, and undo writes back only that.
 - A move is one undo entry: undo moves the entry back and restores the file
   (up to 4 MiB) or empty folder the move replaced. Results say when undo
@@ -73,15 +76,20 @@ uses a proxy from macOS network settings.
 - A plain reading command (`cat`, `head`, `grep`, `rg`, `ls`, `find`, `diff`
   and the like, written as one program and its arguments, with no pipes, `~`,
   variables, wildcards or other shell syntax) that you did not approve in the
-  dialog reads only what the file tools may read: inside the workspace, never
-  credential files, protected settings or your home settings area, and not
-  through a link that leads out of the workspace. One you approve in the
-  dialog also reads the paths it names itself. Background tasks and Flow
-  verify commands count as approved only when you allowed them there.
+  dialog reads only inside the workspace (when none is set, your home folder
+  apart from its hidden files and folders and most of `~/Library`), in the
+  folders the system and installed programs run and load from, its own
+  program file and temporary folder, and the ignore files (`.gitignore` and
+  the like) of the folders above the workspace; never credential files or
+  protected settings, and a link inside the workspace lets it read nothing
+  more. One you approve in the dialog also reads the paths it names itself.
+  Background tasks and Flow verify commands count as approved only when you
+  allowed them there.
 - Under these rules `rg` still skips what your global git ignore file and
   ripgrep config tell it to skip.
 - Plain reading git commands you were not asked about are kept from protected
-  and credential files the same way.
+  and credential files the same way, apart from git's own config files, which
+  git reads to run.
 - The git tools, and reading git commands run through the shell, refuse a
   repository whose git folder lies elsewhere, in a place the file tools may
   not read, or that takes its objects or refs from such a place. Only a real
@@ -101,7 +109,8 @@ uses a proxy from macOS network settings.
   approve-all or policy entry covers it (a Flow card with auto-approve on runs
   it without asking). The window shows the app's location and who signed it
   before **Allow** works.
-- A delete request says whether undo will be able to bring it back.
+- A delete request says when undo can bring it back, and the result says
+  whether it can.
 
 #### Web and network
 - Froglips' own connections, the updater included, use only the proxy set in
@@ -201,10 +210,11 @@ uses a proxy from macOS network settings.
   conversation database; Froglips 0.14.37 and earlier refuse to open it
   afterwards. If you may need to go back, use **Back up database** in
   Diagnostics before updating.
-- **A proxy from macOS settings is no longer used.** With the Privacy panel's
-  proxy field blank, Froglips connects directly even if macOS network settings
-  or the environment name a proxy. On a network that only lets traffic out
-  through a proxy, enter it in Privacy; the panel shows the one macOS uses.
+- **Froglips' own connections no longer use a proxy from macOS settings.**
+  With the Privacy panel's proxy field blank, Froglips connects directly even
+  if macOS network settings or the environment name a proxy. On a network
+  that only lets traffic out through a proxy, enter it in Privacy; the panel
+  shows the one macOS uses.
   Programs Froglips starts, the agent's commands and the Native engine's own
   downloader still follow their own proxy settings while the field is blank.
 - **More installs need your own terminal.** From the agent's shell, `brew
@@ -215,17 +225,20 @@ uses a proxy from macOS network settings.
   terminal, or use the app's model downloads. A virtual environment in your
   project always works, and a folder on `PATH` inside your workspace stays
   writable.
-- **The agent's commands cannot reach Ollama.** `ollama` commands and
-  requests to its port from `run_shell` fail (a failed command that names the
-  port gets a note saying why); manage models in the app or in your own
-  terminal.
-- **Reading commands stay in the workspace** unless you approve them in the
-  dialog. A plain `cat`, `grep`, `ls` or similar command (one program and its
-  arguments, with no pipes, `~`, variables, wildcards or other shell syntax)
-  run under approve-all, a remembered command, the per-task option or an
-  unattended Flow cannot read outside the workspace or through a link that
-  leads out of it, and its error output says why. Name the path in a command
-  you approve to read it.
+- **`ollama` no longer works from the agent's shell.** The sandbox refuses
+  connections from `run_shell` commands to Ollama's port, so `ollama` commands
+  and other requests to it fail there (a failed command that names the port
+  gets a note saying why); manage models in the app or in your own terminal.
+- **Reading commands are mostly kept to the workspace**, apart from paths you
+  approve in the dialog. A plain `cat`, `grep`, `ls` or similar command (one
+  program and its arguments, with no pipes, `~`, variables, wildcards or other
+  shell syntax) run under approve-all, a remembered command, the per-task
+  option or an unattended Flow reads only in the workspace (when none is set,
+  your home folder apart from its hidden files and folders and most of
+  `~/Library`), in the system's and installed programs' folders and a few
+  files those programs need, and a link inside the workspace lets it read
+  nothing more. One that fails because a read was refused gets a note in its
+  error output saying why. Name the path in a command you approve to read it.
 - **The approval window waits for you.** It opens at the top with **Deny**
   focused, and on a long request **Allow** stays off ("Scroll to the end to
   enable Allow") until you have scrolled to the end with the trackpad, mouse
@@ -286,21 +299,23 @@ start and older versions cannot open it afterwards.
 
 #### Agent shell and git
 - Commands from `run_shell` and `run_code` run only inside the macOS
-  sandbox. It keeps them away from your keys, token stores, password managers,
-  shell histories, browser data and Froglips' own data; stops them changing
-  shell, editor and tool startup files (also where a linked dotfile really
-  lives) or adding Python startup code; and blocks your SSH agent, other
-  programs' local sockets (tmux, screen, Docker), Apple Events, launching apps
-  and scheduling cron or `at` jobs. If the sandbox cannot start, these tools
-  stay off instead of running unprotected.
+  sandbox. Its rules deny them your keys, token stores, password managers,
+  shell histories, browser data and Froglips' own data; writes to shell,
+  editor and tool startup files (also where a linked dotfile really lives)
+  and Python startup code; and your SSH agent, other programs' local sockets
+  (tmux, screen, Docker), Apple Events, launching apps and scheduling cron or
+  `at` jobs. This reduces the risk but does not remove it, so approve only
+  commands you trust. If the sandbox cannot start, these tools stay off
+  instead of running unprotected.
 - Programs Froglips starts itself (Ollama, the MLX server, the Hugging Face
   CLI, llmpm, editors) are found by verified absolute path, never through a
-  `PATH` entry the agent can change, and the agent's commands cannot change
-  them or the code they load. They start with OpenSSL's config file and
-  modules switched off.
-- The git tools, and reading git commands run through the shell, never start
-  programs a repository names (hooks, filters, external diff, text conversion,
-  fsmonitor, signing or credential helpers). The git tools run git with no
+  `PATH` entry the agent can change, and are started only from places the
+  shell sandbox write-protects or your account cannot write. They start with
+  OpenSSL's config file and modules switched off.
+- The git tools never start programs a repository names (hooks, filters,
+  external diff, text conversion, fsmonitor, signing or credential helpers),
+  and reading git commands run through the shell run with those settings
+  switched off in the repository's own config. The git tools run git with no
   network and no other programs, and refuse a bare repository nested inside a
   project.
 - Reading commands (`git diff`/`show`/`log`, `rg`, recursive `grep`, `diff`)
@@ -349,8 +364,8 @@ start and older versions cannot open it afterwards.
   `cargo build`, `make`) ask again in that project. This is remembered across
   restarts and in every window.
 - Reading the clipboard now asks. Setting it and saving a memory ask every
-  time, and no blanket approval covers them. Clipboard content a password
-  manager marks as concealed is never read.
+  time, and no blanket approval covers them. `clipboard_get` does not return
+  clipboard content a password manager marks as concealed.
 - `http_request` and `call_api` calls with `PUT`, `PATCH` or `DELETE` always
   ask, even with session approvals on.
 - Computer Use clicks, drags, scrolls, typing and key presses ask every time.
@@ -380,13 +395,13 @@ start and older versions cannot open it afterwards.
   startup, requests that would use it wait until you save a choice in the
   Privacy panel. The panel lists what the proxy does not cover yet.
 - Stored API keys and remote MCP tokens are tied to the address they were
-  entered for and are never sent anywhere else. A saved API key is masked in
-  redirect addresses and error messages.
+  entered for; requests to any other address do not carry them. A saved API
+  key is masked in redirect addresses and error messages.
 
 #### MCP servers
-- A server starts or connects only after you allow it in a native macOS dialog
-  (Cancel is the default). The dialog shows the program, every argument and
-  every variable, or the server's full address, with hidden and look-alike
+- Before a server first starts or connects, Froglips asks in a native macOS
+  dialog (Cancel is the default). The dialog shows the program, every argument
+  and every variable, or the server's full address, with hidden and look-alike
   characters shown as codes and a value that is a single credential shown by
   kind, length and last four characters. You are asked again when any of these
   change.
@@ -395,9 +410,9 @@ start and older versions cannot open it afterwards.
 - The tool list a server sends is recorded at the first connection; if it
   changes later, its tools stay off until you review and accept the new list.
   Tool descriptions are kept out of the system prompt.
-- A local server starts only from a copy of its program that the agent's
-  commands cannot change. `npx`, `uvx`, `bunx` and `deno` keep the packages
-  they fetch in Froglips' own data folder.
+- A local server starts only from a copy of its program in a place the shell
+  sandbox write-protects or your account cannot write. `npx`, `uvx`, `bunx`
+  and `deno` keep the packages they fetch in Froglips' own data folder.
 - Remote sign-in checks the authorization server, asks before signing in on a
   different site, and refuses a public server's sign-in addresses on your own
   machine or local network. Removing a server deletes every token and sign-in

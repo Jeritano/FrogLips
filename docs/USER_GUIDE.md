@@ -307,19 +307,19 @@ Each preset comes with a system prompt tailored to its purpose. Switching preset
 - Path traversal (`..`) is collapsed before risk classification so `~/foo/../../etc/hosts` doesn't slip through as "normal". Symlink escape (including a link swapped in after the check), writes inside `.git` folders (or any folder git takes for a git directory) and a project's `.froglips` policy folder, reads/writes to `~/.ssh`, `~/.aws`, `~/Library/Keychains`, `.env*`, sudoers, browser profiles, `.netrc`, `gh`/`gcloud` config, etc. are blocked by the Rust side regardless of UI risk.
 - Writes to a hidden folder in your home folder (`~/.something`) or to `~/Library`, moves of a folder that holds protected files (such as `~/.config`), and file names that use look-alike characters always show the red `destructive` badge, unless the file is inside the workspace you chose. The AppleScript tool always asks, because a script can drive other apps.
 - **Shell sandbox.** The sandbox is set to keep commands from `run_shell` and `run_code` from reading your keys, tokens, password managers, shell history or browser data; from changing the listed shell, terminal, editor, REPL and tool startup files (also where a linked dotfile really lives, or the links leading there, zsh's startup files (`.zshrc`, `.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`) and compiled `.zwc` files in any folder), the folders your startup files put on `PATH` or the files they source (also through helper variables, loops and continued lines), what links in protected program folders lead to, or your Python user site (`~/Library/Python`, `~/.local/lib`); from creating the missing folders those files would sit in; from adding or changing programs in Homebrew's or `/usr/local`'s folders, installed toolchains (rustup, nvm, pyenv and other version managers, `~/bin` and other program folders in home), apps in Applications or downloaded models; from reaching the app's model servers (Ollama's port and the MLX and llmpm servers'); from using your SSH agent; and from opening apps, sending Apple Events to other apps, running AppleScript or scheduling cron jobs. It reduces what an approved command can do but does not remove the risk, so approve only commands you trust. Installers that set up something under a hidden home folder for the first time (for example nvm or Oh My Zsh), `brew install`, global npm installs (also into `~/.npm-global`), `pip install --user`, `gem install --user-install` of packages with programs, first corepack downloads, new toolchains and model downloads into the shared Hugging Face cache need to run in your own terminal (or, for models, the app); a virtual environment in your project always works, and a folder on `PATH` inside the workspace you chose stays writable for its builds. If the sandbox can't start on your Mac, Froglips logs why in Diagnostics and the shell, code and AppleScript tools don't run until it works again; you can run the command in your own terminal.
-- **Home settings stay out of reach without a workspace.** While no workspace is chosen (or the workspace is your whole home folder), the file tools, search, folder watches and document ingest skip hidden folders in your home folder (`~/.something`) and `~/Library`, except iCloud Drive and `~/Library/CloudStorage`. To work in one of them, choose it as the workspace.
+- **The file tools skip home settings without a workspace.** While no workspace is chosen (or the workspace is your whole home folder), the file tools, search, folder watches and document ingest skip hidden folders in your home folder (`~/.something`) and `~/Library`, except iCloud Drive and `~/Library/CloudStorage`. To work in one of them, choose it as the workspace.
 - Content the agent reads from outside the model — files, PDFs, the clipboard, web pages, and git output — is scanned for prompt-injection before it reaches the model.
 - Subagents do not inherit your session-wide "approve all" choices; their shell and write calls each ask again.
 - **MCP server tools require confirmation** — a session "approve all" or a policy does not cover them. The exception is a Flow card with **Auto-approve this agent's tool calls.** ticked, which runs them without asking (see §7).
 - The agent loop manages the model's context window for you: on long runs it trims oversized tool results and summarizes the oldest turns so a small-context model doesn't overflow and forget its tools mid-task.
 - If tool calls keep failing turn after turn, the agent stops with a clear message rather than burning its whole iteration budget retrying.
-- An optional **workspace root** confines the agent's file tools (read, write, search, watch, ingest) to a chosen directory. Shell commands and code start there and are limited by the shell sandbox, not by the workspace. Set in agent settings (⚙).
+- An optional **workspace root** confines the agent's file tools (read, write, search, watch, ingest) to a chosen directory. Shell commands and code start there and are limited by the shell sandbox, not by the workspace, apart from plain reading commands such as `cat` or `grep`, which are mostly kept to it (see the 0.14.38 changelog). Set in agent settings (⚙).
 
 ### Agent settings (⚙)
 
 The cog button next to the Agent toggle opens a panel:
 
-- **Workspace** — sets the sandbox root. Persisted across app restarts.
+- **Workspace** — sets the folder the agent's file tools work in (shell commands start there). Persisted across app restarts.
 - **Approve all this session** — chat-mode only. Two checkboxes (shell routine commands only / writes-and-edits) bypass per-call confirmation for the rest of the chat session. "Routine commands" are a fixed list of reading and build commands (`git status`, `git log`, `ls`, `cat`, `cargo test`, `npm run <script>`…) written without shell operators, environment prefixes or paths outside the workspace, and run in the workspace; anything else still asks. Reading git commands run with the repository's own program settings switched off. Destructive-risk calls and sensitive-path writes still gate explicitly (see *Path-aware risk escalation* above). Workflows use a different model — the per-card **Auto-approve this agent's tool calls.** checkbox, see §7 — and there is no equivalent session-level toggle on the Workflows surface.
 - **Allowed tools** — restrict tools per conversation (overridden by preset when preset has its own allowlist). Tools switched off in Skills & Tools are never offered or run, whatever this list says — in chat, Flow cards and remote messages alike.
 - **Approved commands** — appears once you've checked "Also approve `<command>` this session" on a confirm dialog. It remembers that command form only (for example `git log`), never every command that starts with the same word, and is cleared when you switch chats.
@@ -522,10 +522,10 @@ On **Installed**, click **+ Add manually** and choose a type:
   **args** (e.g. `-y @modelcontextprotocol/server-filesystem ~/dir`), and an
   optional **env JSON** field. Local servers run with your full user
   privileges — only add commands you trust. The command runs only from a copy
-  in a place out of the agent's reach (write-protected by the shell sandbox,
-  or not writable by your account), such as Homebrew, the system folders or
-  `~/.local/bin`; a copy in a folder the agent's commands can write is refused
-  with a message naming it. `npx`, `uvx`, `bunx` and `deno` keep the
+  in a place the shell sandbox write-protects or your account cannot write,
+  such as Homebrew, the system folders or `~/.local/bin`; a copy in a folder
+  the agent's commands may write is refused with a message naming it.
+  `npx`, `uvx`, `bunx` and `deno` keep the
   packages they download in Froglips' own data folder, so a server's first
   start downloads its package (and, for `uvx`, a Python) even if you have it
   installed already. The command and args are saved in
@@ -714,7 +714,7 @@ Shift+Enter) to step through hits; Esc closes the bar.
 
 - **Cmd+N** — new chat
 - **Cmd+L** — open model library
-- **Cmd+K** — focus model picker
+- **Cmd+K** — open the command palette (type "model" to reach the model picker)
 - **Cmd+F** — find in the open conversation (see §11)
 - **Cmd+,** — open settings
 - **?** (no modifier, outside any text field) — toggle the **keyboard-shortcuts cheatsheet**, a small overlay listing these shortcuts so they're discoverable without leaving the keyboard.
