@@ -55,8 +55,8 @@ pub use git::{git_branches, git_commit, git_diff, git_log, git_show, git_status,
 
 pub use system::{
     applescript_run, classify_applescript_risk, clipboard_get, clipboard_set, open_app,
-    open_path_in_editor, resolve_open_target, screenshot, show_notification, OpenTarget,
-    ScreenshotResult,
+    open_path_in_editor, resolve_app, resolve_open_target, screenshot, show_notification,
+    AppTarget, OpenTarget, ScreenshotResult,
 };
 
 pub use code::{find_definition, find_references, read_pdf, PdfResult};

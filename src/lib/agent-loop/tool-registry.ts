@@ -1619,7 +1619,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "macOS",
     schema: {
       description:
-        'Launch a macOS app by name via `open -a` (e.g. "Safari", "Visual Studio Code"). Requires approval.',
+        'Launch a macOS app by name (e.g. "Safari", "Visual Studio Code"). Only an app installed where commands cannot write (the system, /Applications, ~/Applications, Homebrew) is started; the approval shows which bundle and who signed it, and the result gives its path. Requires approval.',
       parameters: {
         type: "object",
         properties: { name: { type: "string" } },
@@ -1646,8 +1646,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "api",
       run: async (args) => {
-        await api.agentOpenApp(String(args.name ?? ""));
-        return JSON.stringify({ ok: true, app: args.name });
+        const path = await api.agentOpenApp(String(args.name ?? ""));
+        return JSON.stringify({ ok: true, app: args.name, path });
       },
     },
   },

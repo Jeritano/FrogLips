@@ -71,6 +71,7 @@ commands.allow = [
   "agent_read_file",
   "agent_read_files",
   "agent_read_pdf",
+  "agent_resolve_app",
   "agent_resolve_open_target",
   "agent_run_begin",
   "agent_run_checkpoint",

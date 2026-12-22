@@ -240,7 +240,7 @@ The agent has direct access via these tools. Grouped:
 |---|---|
 | `run_shell` | Execute via `sh -c` (approval, 30 s timeout, optional cwd+env) |
 | `applescript_run` | Execute AppleScript via osascript (approval) |
-| `open_app` | Launch an app by name via `open -a` (approval) |
+| `open_app` | Launch an app by name (approval shows the app's location and signer; only apps in the system's folders, `/Applications`, `~/Applications` or Homebrew start) |
 | `show_notification` | Native notification |
 | `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
 | `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; content a password manager marks as concealed is never read) |

@@ -941,8 +941,15 @@ pub async fn agent_clipboard_set(text: String, approval: String) -> Result<(), S
     agent::clipboard_set(text).await
 }
 
+/// Which app bundle `agent_open_app` would start for `name`, and who signed
+/// it, for the approval window. Starts nothing.
 #[tauri::command]
-pub async fn agent_open_app(name: String, approval: String) -> Result<(), String> {
+pub async fn agent_resolve_app(name: String) -> Result<agent::AppTarget, String> {
+    agent::resolve_app(name).await
+}
+
+#[tauri::command]
+pub async fn agent_open_app(name: String, approval: String) -> Result<String, String> {
     // Approval gate (sec review S-C2): launching an arbitrary app is a real
     // capability — e.g. opening 1Password or System Settings under the
     // user's session. Bind to the app identifier so a token for `Calculator`

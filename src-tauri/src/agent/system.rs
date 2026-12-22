@@ -239,29 +239,215 @@ pub async fn clipboard_set(text: String) -> Result<(), String> {
     Ok(())
 }
 
-/* ── Open app + notifications ────────────────────────────────────────────── */
+/* ── Apps started through LaunchServices ─────────────────────────────────── */
 
-pub async fn open_app(name: String) -> Result<(), String> {
-    // Validate app name — alphanumeric + space + dot/dash. Block argv injection.
+/// The app bundle a launch starts, as the approval window shows it.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct AppTarget {
+    /// Where the bundle really is.
+    pub path: String,
+    /// The first signing authority `codesign` names, when it is signed.
+    pub signer: Option<String>,
+}
+
+/// How LaunchServices is asked for an app.
+#[derive(Debug, Clone)]
+enum AppQuery {
+    Name(String),
+    BundleId(String),
+}
+
+/// The bundle LaunchServices finds for `q`, or None.
+#[cfg(target_os = "macos")]
+fn lookup_app(q: &AppQuery) -> Option<std::path::PathBuf> {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    autoreleasepool(|_| {
+        // SAFETY: documented NSWorkspace class and instance methods with their
+        // documented argument and return types; each result may be nil.
+        unsafe {
+            let ws: Option<Retained<AnyObject>> = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let ws = ws?;
+            let path: Option<Retained<NSString>> = match q {
+                AppQuery::Name(n) => {
+                    let n = NSString::from_str(n);
+                    msg_send![&*ws, fullPathForApplication: &*n]
+                }
+                AppQuery::BundleId(id) => {
+                    let id = NSString::from_str(id);
+                    let url: Option<Retained<AnyObject>> =
+                        msg_send![&*ws, URLForApplicationWithBundleIdentifier: &*id];
+                    match url {
+                        Some(u) => msg_send![&*u, path],
+                        None => None,
+                    }
+                }
+            };
+            path.map(|p| std::path::PathBuf::from(p.to_string()))
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_app(_q: &AppQuery) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The bundle id of the app the user chose to edit plain text with (what
+/// `open -t` starts), TextEdit when none is set.
+#[cfg(target_os = "macos")]
+fn text_editor_id() -> String {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::{CFString, CFStringRef};
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSCopyDefaultRoleHandlerForContentType(
+            content_type: CFStringRef,
+            role: u32,
+        ) -> CFStringRef;
+    }
+    const ROLES_EDITOR: u32 = 0x0000_0004;
+    let plain = CFString::from_static_string("public.plain-text");
+    // SAFETY: a documented LaunchServices function; the result follows the
+    // Copy rule (owned, or NULL), so it is wrapped under the create rule.
+    let id = unsafe {
+        LSCopyDefaultRoleHandlerForContentType(plain.as_concrete_TypeRef(), ROLES_EDITOR)
+    };
+    if id.is_null() {
+        return "com.apple.TextEdit".into();
+    }
+    unsafe { CFString::wrap_under_create_rule(id) }.to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn text_editor_id() -> String {
+    "com.apple.TextEdit".into()
+}
+
+/// Where the app bundle `bundle` really is, when that is a place the shell
+/// cage may not write (the system's folders, `/Applications`,
+/// `~/Applications`, Homebrew's prefix and the like): no command the agent
+/// ran can have made or changed it. Otherwise why it is not started.
+pub(crate) fn launchable_app(
+    bundle: &std::path::Path,
+    rows: &crate::security_manifest::ProtectedRows,
+) -> Result<std::path::PathBuf, String> {
+    let real = std::fs::canonicalize(bundle)
+        .map_err(|e| format!("{} could not be read: {e}", bundle.display()))?;
+    let is_bundle = real
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && real.is_dir();
+    if !is_bundle {
+        return Err(format!("{} is not an app bundle", real.display()));
+    }
+    if !rows.cage_blocks_write(&real) {
+        return Err(format!(
+            "the app is at {}, outside the folders apps are installed in, where commands \
+             the agent runs may write, so it was not started. The user can open it \
+             themselves, or move it to Applications.",
+            real.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// The bundle LaunchServices finds for `q`, checked by [`launchable_app`].
+async fn find_launchable(q: AppQuery) -> Result<std::path::PathBuf, String> {
+    let missing = match &q {
+        AppQuery::Name(n) => format!("no app named {n} was found"),
+        AppQuery::BundleId(id) => format!("no app with the id {id} was found"),
+    };
+    let found = tokio::task::spawn_blocking(move || lookup_app(&q))
+        .await
+        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    let Some(found) = found else {
+        return Err(err_string(ToolError::NotFound { message: missing }));
+    };
+    launchable_app(&found, &crate::security_manifest::protected_rows())
+        .map_err(|message| err_string(ToolError::Protected { message }))
+}
+
+/// The first signing authority `codesign` names for `bundle`, None when it is
+/// not signed or could not be checked.
+async fn app_signer(bundle: &std::path::Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("/usr/bin/codesign");
+    cmd.args(["-dv", "--verbose=2"])
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let (_out, err, code) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::shell::capped_output(cmd, 64 * 1024, false),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if code != 0 {
+        return None;
+    }
+    String::from_utf8_lossy(&err)
+        .lines()
+        .find_map(|l| l.strip_prefix("Authority="))
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+}
+
+/// Refuse a name that is not a plain app name (no paths, no options).
+fn check_app_name(name: &str) -> Result<(), String> {
     static APP_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9 ._-]+$").unwrap());
-    if name.is_empty() || name.len() > 128 || !APP_RE.is_match(&name) {
+    if name.is_empty() || name.len() > 128 || !APP_RE.is_match(name) {
         return Err(err_string(ToolError::invalid(
             "app name has illegal characters",
         )));
     }
+    Ok(())
+}
+
+/// Which bundle [`open_app`] would start for `name` now, and who signed it.
+/// Starts nothing.
+pub async fn resolve_app(name: String) -> Result<AppTarget, String> {
+    check_app_name(&name)?;
+    let real = find_launchable(AppQuery::Name(name)).await?;
+    let signer = app_signer(&real).await;
+    Ok(AppTarget {
+        path: real.to_string_lossy().into_owned(),
+        signer,
+    })
+}
+
+/// Start the app bundle at `app` (checked), handing it `args`.
+async fn launch(app: &std::path::Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let status = tokio::process::Command::new("/usr/bin/open")
         .arg("-a")
-        .arg(&name)
+        .arg(app)
+        .args(args)
         .kill_on_drop(true)
         .status()
         .await
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
     if !status.success() {
-        return Err(err_string(ToolError::io(format!("open -a {name} failed"))));
+        return Err(err_string(ToolError::io(format!(
+            "open -a {} exited {status}",
+            app.display()
+        ))));
     }
     Ok(())
 }
+
+/// Start the app named `name`: the bundle [`resolve_app`] shows, by its path.
+/// Returns that path.
+pub async fn open_app(name: String) -> Result<String, String> {
+    check_app_name(&name)?;
+    let real = find_launchable(AppQuery::Name(name)).await?;
+    launch(&real, &[]).await?;
+    Ok(real.to_string_lossy().into_owned())
+}
+
+/* ── Notifications ───────────────────────────────────────────────────────── */
 
 pub async fn show_notification(title: String, body: String) -> Result<(), String> {
     // Parameterize via environment variables rather than interpolating user
@@ -429,35 +615,25 @@ pub async fn open_path_in_editor(path: String, line: Option<u32>) -> Result<Stri
     Ok("open".to_string())
 }
 
-/// `open` arguments that show a document and never run it: the app is named, so
-/// macOS does not pick one by the file's type, permissions or attributes.
-fn show_document_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+/// The app that shows `path`: Preview for a PDF, the plain-text editor
+/// otherwise. Named, so macOS does not pick one by the file's type,
+/// permissions or attributes.
+fn document_app(path: &std::path::Path) -> String {
     let is_pdf = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    let mut args: Vec<std::ffi::OsString> = if is_pdf {
-        vec!["-b".into(), "com.apple.Preview".into()]
+    if is_pdf {
+        "com.apple.Preview".into()
     } else {
-        // The default text editor.
-        vec!["-t".into()]
-    };
-    args.push(path.into());
-    args
+        text_editor_id()
+    }
 }
 
 /// Show a checked file: PDFs in Preview, everything else in the default text
-/// editor.
+/// editor, each started from a place [`launchable_app`] accepts.
 pub(crate) async fn show_document(path: &std::path::Path) -> Result<(), String> {
-    let status = tokio::process::Command::new("/usr/bin/open")
-        .args(show_document_args(path))
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-    if !status.success() {
-        return Err(err_string(ToolError::io(format!("open exited {status}"))));
-    }
-    Ok(())
+    let app = find_launchable(AppQuery::BundleId(document_app(path))).await?;
+    launch(&app, &[path.as_os_str()]).await
 }
 
 /// Whitelist of roots an editor-open is allowed to target. Anything outside
@@ -789,9 +965,72 @@ mod tests {
 
     #[test]
     fn documents_open_in_a_named_app() {
-        let args = |p: &str| show_document_args(std::path::Path::new(p));
-        assert_eq!(args("/w/a.md"), ["-t", "/w/a.md"]);
-        assert_eq!(args("/w/a.PDF"), ["-b", "com.apple.Preview", "/w/a.PDF"]);
+        let app = |p: &str| document_app(std::path::Path::new(p));
+        assert_eq!(app("/w/a.PDF"), "com.apple.Preview");
+        let editor = app("/w/a.md");
+        assert!(!editor.is_empty() && !editor.contains('/'), "{editor}");
+    }
+
+    #[test]
+    fn apps_start_only_from_places_commands_cannot_write() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let home = base.join("h");
+        let installed = home.join("Applications/Real.app");
+        let planted = base.join("project/build/Fake.app");
+        std::fs::create_dir_all(installed.join("Contents")).unwrap();
+        std::fs::create_dir_all(planted.join("Contents")).unwrap();
+        std::fs::create_dir_all(home.join("Desktop")).unwrap();
+        let shortcut = home.join("Desktop/Shortcut.app");
+        std::os::unix::fs::symlink(&planted, &shortcut).unwrap();
+        let rows =
+            |home: &std::path::Path| crate::security_manifest::ProtectedRows::for_home(Some(home));
+        let now = rows(&home);
+        // The system's apps and the user's own Applications folder.
+        let calculator = std::path::Path::new("/System/Applications/Calculator.app");
+        if calculator.exists() {
+            assert_eq!(launchable_app(calculator, &now).unwrap(), calculator);
+        }
+        assert_eq!(launchable_app(&installed, &now).unwrap(), installed);
+        // A bundle a command could have written, also reached through a link,
+        // is not started; the message names where it really is.
+        for bundle in [&planted, &shortcut] {
+            let err = launchable_app(bundle, &now).unwrap_err();
+            assert!(
+                err.contains(&planted.to_string_lossy().into_owned()),
+                "{err}"
+            );
+            assert!(err.contains("not started"), "{err}");
+        }
+        assert!(launchable_app(&home.join("Applications"), &now)
+            .unwrap_err()
+            .contains("not an app bundle"));
+        // A link the user put in an app folder makes the cage protect its
+        // target, which then starts by its real path.
+        std::os::unix::fs::symlink(&planted, home.join("Applications/Linked.app")).unwrap();
+        let linked = launchable_app(&home.join("Applications/Linked.app"), &rows(&home));
+        assert_eq!(linked.unwrap(), planted);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_app_is_found_by_name_with_its_signer() {
+        let found = resolve_app("Calculator".into()).await.unwrap();
+        assert!(found.path.ends_with("/Calculator.app"), "{found:?}");
+        assert!(found.path.starts_with("/System/"), "{found:?}");
+        assert!(found.signer.is_some(), "{found:?}");
+        let missing = format!("NoSuchApp{}", std::process::id());
+        let err = resolve_app(missing).await.unwrap_err();
+        assert!(err.contains("no app named"), "{err}");
+        for bad in ["", "../Calculator", "/System/Applications/Calculator.app"] {
+            let err = resolve_app(bad.into()).await.unwrap_err();
+            assert!(err.contains("illegal characters"), "{bad}: {err}");
+        }
+        // The document viewer is found by its id the same way.
+        let preview = find_launchable(AppQuery::BundleId("com.apple.Preview".into()))
+            .await
+            .unwrap();
+        assert!(preview.starts_with("/System/"), "{preview:?}");
     }
 
     #[test]

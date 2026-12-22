@@ -298,7 +298,7 @@ Generic HTTP. Methods: `GET | POST | PUT | PATCH | DELETE | HEAD`; any other met
 `pbpaste` / `pbcopy`. Get truncates at `MAX_READ_BYTES` (64 KiB). Both need approval: get because the clipboard often holds secrets, set because it replaces what the user copied. Get never returns content a password manager marked as concealed or transient.
 
 #### `open_app(name)`
-`open -a <name>`. Name validated against `^[A-Za-z0-9 ._-]+$`. Privileged: an app runs its own code outside the sandbox, so every call asks, and no per-run trust, approve-all or policy entry covers it.
+Name validated against `^[A-Za-z0-9 ._-]+$`, then looked up through LaunchServices (`NSWorkspace`) to the bundle it names, with links followed. That bundle starts by its path (`open -a <path>`), and only when it is in a place the shell sandbox may not write (`cage_blocks_write`: the system's folders, `/Applications`, `~/Applications`, Homebrew's prefix and the other protected rows), so no command the agent ran can have planted or changed it; otherwise the error names where it is. The approval window looks the bundle up first (`agent_resolve_app`, which starts nothing) and shows its path and first signing authority before Allow works; the result gives the path started. Showing a document (citations, search hits) follows the same rule: Preview by its id for a PDF, the user's plain-text editor otherwise. Privileged: an app runs its own code outside the sandbox, so every call asks, and no per-run trust, approve-all or policy entry covers it.
 
 #### `show_notification(title, body)`
 `osascript -e 'display notification …'`. Both fields strip embedded `"` before AppleScript interpolation. Combined length capped at 4 KiB. Not dangerous.

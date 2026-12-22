@@ -1154,11 +1154,16 @@ export const api = {
       text,
       approval: await mintApproval("agent_clipboard_set", { text }),
     }),
+  /** Starts the app named `name`; returns the bundle it started. */
   agentOpenApp: async (name: string) =>
-    invoke<void>("agent_open_app", {
+    invoke<string>("agent_open_app", {
       name,
       approval: await mintApproval("agent_open_app", { bundle_id: name }),
     }),
+  /** Which bundle `agentOpenApp(name)` would start, and who signed it.
+   *  Starts nothing. */
+  agentResolveApp: (name: string) =>
+    invoke<{ path: string; signer: string | null }>("agent_resolve_app", { name }),
   agentShowNotification: async (title: string, body: string) =>
     invoke<void>("agent_show_notification", {
       title,

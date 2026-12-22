@@ -806,6 +806,7 @@ pub fn run() {
             commands::agent::agent_clipboard_get,
             commands::agent::agent_clipboard_set,
             commands::agent::agent_open_app,
+            commands::agent::agent_resolve_app,
             commands::agent::agent_show_notification,
             commands::agent::agent_resolve_open_target,
             commands::agent::agent_open_path_in_editor,

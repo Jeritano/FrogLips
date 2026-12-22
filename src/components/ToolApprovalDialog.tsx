@@ -20,6 +20,7 @@ import {
   revealHidden,
 } from "../lib/agent-loop/approval-view";
 import type { ApprovalRequest } from "../hooks/useApprovalQueue";
+import { api } from "../lib/tauri-api";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 /** How long Allow stays inactive after a request appears. */
@@ -182,6 +183,47 @@ const ConfirmDiff = memo(function ConfirmDiff({ diff }: { diff: string }) {
   );
 });
 
+/** The bundle an app launch by name starts, or why it would not start. */
+type AppLookup =
+  | { state: "finding" }
+  | { state: "found"; path: string; signer: string | null }
+  | { state: "refused"; message: string };
+
+/** The message of a native error, which arrives as `{kind, message}` JSON. */
+function nativeMessage(e: unknown): string {
+  const s = String((e as { message?: unknown })?.message ?? e);
+  try {
+    const parsed: unknown = JSON.parse(s);
+    if (parsed && typeof parsed === "object" && "message" in parsed) {
+      return String((parsed as { message: unknown }).message);
+    }
+  } catch {
+    /* plain text */
+  }
+  return s;
+}
+
+/** Look up, for an `open_app` request (`name` set), which bundle it starts. */
+function useAppLookup(name: string | null): AppLookup | null {
+  const [found, setFound] = useState<AppLookup | null>(
+    name == null ? null : { state: "finding" },
+  );
+  useEffect(() => {
+    if (name == null) return;
+    let live = true;
+    Promise.resolve()
+      .then(() => api.agentResolveApp(name))
+      .then(
+      (r) => live && setFound({ state: "found", path: r.path, signer: r.signer }),
+      (e: unknown) => live && setFound({ state: "refused", message: nativeMessage(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [name]);
+  return found;
+}
+
 interface Props {
   request: ApprovalRequest;
   /** Requests waiting behind this one. */
@@ -216,6 +258,8 @@ export function ToolApprovalDialog({
   const bodyRef = useRef<HTMLDivElement>(null);
   const denyRef = useRef<HTMLButtonElement>(null);
   const unread = useUnreadContent(bodyRef);
+  const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
+  const finding = app?.state === "finding";
 
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
@@ -240,7 +284,8 @@ export function ToolApprovalDialog({
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
     : null;
-  const blocked = !armed || (risk === "destructive" && !destructiveAck) || unread;
+  const blocked =
+    !armed || (risk === "destructive" && !destructiveAck) || unread || finding;
 
   const decide = (approve: boolean) => {
     if (approve && blocked) return;
@@ -278,9 +323,13 @@ export function ToolApprovalDialog({
       }
       actions={
         <>
-          {(!armed || unread) && (
+          {(!armed || unread || finding) && (
             <span className="agent-confirm-hold" data-testid="agent-confirm-hold">
-              {unread ? "Scroll to the end to enable Allow" : "Read the request first"}
+              {unread
+                ? "Scroll to the end to enable Allow"
+                : finding
+                  ? "Finding the app…"
+                  : "Read the request first"}
             </span>
           )}
           <button
@@ -345,6 +394,17 @@ export function ToolApprovalDialog({
             : "agent_undo can bring back a file of up to 4 MiB or an empty folder."}{" "}
           The result says whether it can. If this is a link, only the link is
           removed, not what it points to, and undo cannot put it back.
+        </div>
+      )}
+      {app?.state === "found" && (
+        <div className="agent-confirm-chip" data-testid="agent-confirm-app">
+          Starts <code>{app.path}</code> —{" "}
+          {app.signer ? <>signed by {app.signer}</> : "no signature found"}
+        </div>
+      )}
+      {app?.state === "refused" && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-app">
+          This app will not start: {app.message}
         </div>
       )}
       {toolName === "agent_undo" && (

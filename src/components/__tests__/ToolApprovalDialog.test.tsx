@@ -11,6 +11,7 @@ vi.mock("../../lib/tauri-api", () => ({ api: {} }));
 
 import { APPROVAL_ARM_MS, DIFF_COLOR_MAX, ToolApprovalDialog } from "../ToolApprovalDialog";
 import { useApprovalQueue, type ApprovalQueue } from "../../hooks/useApprovalQueue";
+import { api } from "../../lib/tauri-api";
 import type { ConfirmDecision } from "../../lib/agent-loop/types";
 
 let host: HTMLDivElement;
@@ -228,6 +229,52 @@ describe("ToolApprovalDialog", () => {
     const chip = q('[data-testid="agent-confirm-delete"]');
     expect(chip?.textContent).toContain("/w/build");
     expect(chip?.textContent).toContain("only the link is removed");
+  });
+
+  it("shows which app bundle a launch starts and who signed it before Allow works", async () => {
+    let answer!: (r: { path: string; signer: string | null }) => void;
+    const resolve = vi.fn(
+      () => new Promise<{ path: string; signer: string | null }>((r) => (answer = r)),
+    );
+    (api as Record<string, unknown>).agentResolveApp = resolve;
+    const { queue } = mount();
+    act(() => void queue().request("open_app", { name: "Notes" }, "privileged"));
+    await act(async () => {});
+    expect(resolve).toHaveBeenCalledWith("Notes");
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    expect(allow().disabled).toBe(true);
+    expect(q('[data-testid="agent-confirm-hold"]')?.textContent).toBe("Finding the app…");
+    await act(async () => answer({ path: "/System/Applications/Notes.app", signer: "Software Signing" }));
+    const shown = q('[data-testid="agent-confirm-app"]')!.textContent ?? "";
+    expect(shown).toContain("/System/Applications/Notes.app");
+    expect(shown).toContain("signed by Software Signing");
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("says why a launch would not start an app found outside the app folders", async () => {
+    (api as Record<string, unknown>).agentResolveApp = vi.fn(async () => {
+      throw JSON.stringify({
+        kind: "protected",
+        message: "the app is at /w/build/Notes.app, outside the folders apps are installed in",
+      });
+    });
+    const { queue } = mount();
+    act(() => void queue().request("open_app", { name: "Notes" }, "privileged"));
+    await act(async () => {});
+    const shown = q('[data-testid="agent-confirm-app"]')!.textContent ?? "";
+    expect(shown).toContain("will not start");
+    expect(shown).toContain("/w/build/Notes.app");
+    expect(shown).not.toContain("kind");
+  });
+
+  it("looks up no app for other tools", async () => {
+    const resolve = vi.fn();
+    (api as Record<string, unknown>).agentResolveApp = resolve;
+    const { queue } = mount();
+    act(() => void queue().request("run_shell", { command: "ls" }, "normal"));
+    await act(async () => {});
+    expect(resolve).not.toHaveBeenCalled();
+    expect(q('[data-testid="agent-confirm-app"]')).toBeNull();
   });
 
   it("says before a delete when undo can bring it back", () => {
