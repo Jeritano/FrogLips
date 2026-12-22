@@ -859,21 +859,22 @@ pub async fn validate(channel: &str) -> Result<String, String> {
         .map_err(|e| scrub(&e, &secrets))
 }
 
-/// Why a reply may not be delivered, if it may not. A reply goes only to a
-/// conversation an allowed sender opened on a channel that is still enabled,
-/// and to a group room only while the channel still answers in groups.
-fn reply_refusal(
+/// The conversation a reply may be delivered to, or why it may not. A reply
+/// goes only to a conversation an allowed sender opened on a channel that is
+/// still enabled, and to a group room only while the channel still answers in
+/// groups.
+fn reply_check(
     channel: &str,
     target: &str,
     sender: &str,
     allowed: &HashSet<String>,
     fields: &Value,
-) -> Option<String> {
+) -> Result<Opened, String> {
     if !channel_enabled(fields) {
-        return Some(format!("{channel} is turned off; the reply was not sent"));
+        return Err(format!("{channel} is turned off; the reply was not sent"));
     }
     if !sender_in(channel, allowed, sender) {
-        return Some("the sender is no longer allowed; the reply was not sent".into());
+        return Err("the sender is no longer allowed; the reply was not sent".into());
     }
     let now = now_unix();
     let opened = REG
@@ -883,26 +884,29 @@ fn reply_refusal(
         .copied()
         .filter(|o| now - o.at < SEEN_TTL_SECS);
     let Some(opened) = opened else {
-        return Some("no recent message from this sender here; the reply was not sent".into());
+        return Err("no recent message from this sender here; the reply was not sent".into());
     };
     if opened.group && !groups_allowed(fields) {
-        return Some(format!(
+        return Err(format!(
             "{channel} no longer answers in group chats; the reply was not sent"
         ));
     }
-    None
+    Ok(opened)
 }
 
 /// Route an agent reply back to the originating platform, defanged.
 pub async fn send(channel: &str, target: &str, sender: &str, text: &str) -> Result<(), String> {
     let (token, allowed, fields) = channel_config(channel)?;
-    if let Some(why) = reply_refusal(channel, target, sender, &allowed, &fields) {
-        return Err(why);
-    }
+    let opened = reply_check(channel, target, sender, &allowed, &fields)?;
     let safe = defang_reply(text);
     let res = match channel {
         "telegram" => telegram::send(&token, &fields, target, &safe).await,
-        "matrix" => matrix::send(&token, &fields, target, &safe).await,
+        // A Matrix room can gain members after it was judged direct, so a
+        // direct conversation is checked again before the reply is posted.
+        "matrix" => {
+            let private_with = (!opened.group).then_some(sender);
+            matrix::send(&token, &fields, target, &safe, private_with).await
+        }
         "discord" => discord::send(&token, &fields, target, &safe).await,
         "slack" => slack::send(&token, &fields, target, &safe).await,
         "mattermost" => mattermost::send(&token, &fields, target, &safe).await,
@@ -915,6 +919,17 @@ pub async fn send(channel: &str, target: &str, sender: &str, text: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`reply_check`]'s refusal, if any.
+    fn reply_refusal(
+        channel: &str,
+        target: &str,
+        sender: &str,
+        allowed: &HashSet<String>,
+        fields: &Value,
+    ) -> Option<String> {
+        reply_check(channel, target, sender, allowed, fields).err()
+    }
 
     #[test]
     fn normalize_base_url_rejects_plaintext_to_remote() {
@@ -1113,6 +1128,31 @@ mod tests {
         forget_group_rooms(&mut REG.lock(), ch);
         assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_some());
         assert!(reply_refusal(ch, "dm", "u1", &allowed, &groups).is_none());
+        stop(ch);
+    }
+
+    #[test]
+    fn a_reply_knows_whether_its_conversation_was_direct() {
+        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let groups = serde_json::json!({ "enabled": true, "allow_groups": true });
+        let ch = "test-reply-kind";
+        {
+            let mut r = REG.lock();
+            let now = now_unix();
+            note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
+            note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
+        }
+        assert!(
+            !reply_check(ch, "dm", "u1", &allowed, &groups)
+                .unwrap()
+                .group
+        );
+        assert!(
+            reply_check(ch, "room", "u1", &allowed, &groups)
+                .unwrap()
+                .group
+        );
+        assert!(reply_check(ch, "other", "u1", &allowed, &groups).is_err());
         stop(ch);
     }
 

@@ -6,7 +6,10 @@
 //! super::save_cursor/load_cursor so syncing resumes across restarts. On a
 //! fresh start (no saved cursor) the very first sync only records the cursor
 //! (filtered to zero timeline events) so old history is never replayed.
-//! A room counts as direct only while it has exactly two joined members.
+//! A room counts as direct only while it is a private chat of the bot and the
+//! sender: invite-only, history not world-readable, and nobody else joined,
+//! invited or knocking. That is checked when a message arrives and again
+//! before each reply to a conversation opened as direct.
 //! send(): PUTs an `m.notice` (the bot message type other bots ignore) with a
 //! unique transaction id.
 //! validate(): `/account/whoami` -> the bot's user_id.
@@ -77,40 +80,150 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
         .ok_or_else(|| "whoami returned no user_id".to_string())
 }
 
-/// True when the room has exactly two joined members (the bot and the
-/// sender). Any lookup failure counts as "not direct".
-async fn is_direct_room(client: &reqwest::Client, hs: &str, token: &str, room_id: &str) -> bool {
-    let url = format!(
-        "{hs}/_matrix/client/v3/rooms/{}/joined_members",
-        enc_path(room_id)
-    );
-    let Ok(resp) = client.get(&url).bearer_auth(token).send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
+/// One homeserver session: the shared client, the base address and the token.
+#[derive(Clone, Copy)]
+struct Session<'a> {
+    client: &'a reqwest::Client,
+    hs: &'a str,
+    token: &'a str,
+}
+
+/// A string field of one room state event.
+#[derive(Debug, PartialEq, Eq)]
+enum StateField {
+    Value(String),
+    /// The room has no such state event.
+    Absent,
+    /// The lookup failed, or the field is missing or not a string.
+    Unknown,
+}
+
+/// The only join rule of a private room: nobody joins without an invite.
+const PRIVATE_JOIN_RULE: &str = "invite";
+/// History settings under which only members read a room (not world-readable).
+const PRIVATE_HISTORY: &[&str] = &["invited", "joined", "shared"];
+
+impl Session<'_> {
+    async fn get_json(&self, url: &str, what: &'static str) -> Option<(u16, Value)> {
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status().as_u16();
+        let v = resp.json_capped::<Value>(what).await.ok()?;
+        Some((status, v))
     }
-    let Ok(v) = resp.json_capped::<Value>("joined_members").await else {
+
+    /// `field` of the room's `kind` state event (empty state key).
+    async fn state_field(&self, room_id: &str, kind: &str, field: &str) -> StateField {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/state/{kind}",
+            self.hs,
+            enc_path(room_id)
+        );
+        match self.get_json(&url, "room state").await {
+            Some((200, v)) => v
+                .get(field)
+                .and_then(Value::as_str)
+                .map_or(StateField::Unknown, |s| StateField::Value(s.to_string())),
+            Some((404, v)) if v.get("errcode").and_then(Value::as_str) == Some("M_NOT_FOUND") => {
+                StateField::Absent
+            }
+            _ => StateField::Unknown,
+        }
+    }
+
+    /// The room's member events other than those who left.
+    async fn members(&self, room_id: &str) -> Option<Value> {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/members?not_membership=leave",
+            self.hs,
+            enc_path(room_id)
+        );
+        match self.get_json(&url, "room members").await? {
+            (200, v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// True when the room is a private chat of `bot` and `sender` only: its
+    /// join rule is invite, its history is not world-readable, and its member
+    /// list (joined, invited and knocking) is exactly those two, both joined.
+    /// Any failed or unclear lookup counts as "not private".
+    async fn is_private_pair(&self, room_id: &str, bot: Option<&str>, sender: &str) -> bool {
+        let Some(bot) = bot.filter(|b| !b.is_empty() && *b != sender) else {
+            return false;
+        };
+        let rule = self
+            .state_field(room_id, "m.room.join_rules", "join_rule")
+            .await;
+        if rule != StateField::Value(PRIVATE_JOIN_RULE.to_string()) {
+            return false;
+        }
+        // A room without a history setting is "shared" (the spec default).
+        match self
+            .state_field(room_id, "m.room.history_visibility", "history_visibility")
+            .await
+        {
+            StateField::Absent => {}
+            StateField::Value(h) if PRIVATE_HISTORY.contains(&h.as_str()) => {}
+            _ => return false,
+        }
+        let Some(members) = self.members(room_id).await else {
+            return false;
+        };
+        only_members(&members, bot, sender)
+    }
+}
+
+/// True when the `/members` answer lists exactly `bot` and `sender`, both
+/// joined, besides people who left or were banned. An invited or knocking
+/// person, or an event that cannot be read, makes it false.
+fn only_members(members: &Value, bot: &str, sender: &str) -> bool {
+    let Some(events) = members.get("chunk").and_then(Value::as_array) else {
         return false;
     };
-    v.get("joined")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.len() == 2)
+    let mut present = std::collections::BTreeMap::new();
+    for ev in events {
+        if ev.get("type").and_then(Value::as_str) != Some("m.room.member") {
+            continue;
+        }
+        let Some(user) = ev.get("state_key").and_then(Value::as_str) else {
+            return false;
+        };
+        let membership = ev
+            .pointer("/content/membership")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(membership, "leave" | "ban") {
+            continue;
+        }
+        present.insert(user, membership);
+    }
+    present.len() == 2 && present.get(bot) == Some(&"join") && present.get(sender) == Some(&"join")
 }
 
 /// Room gate for an allowed sender's message: `Some(is_direct)` when it may
-/// reach the agent. The kind always comes from the membership lookup, so a
-/// direct room where the bot was mentioned is still recorded as direct.
+/// reach the agent. The kind always comes from the room lookup, so a direct
+/// room where the bot was mentioned is still recorded as direct.
 async fn gate_room(
-    client: &reqwest::Client,
-    hs: &str,
-    token: &str,
+    s: Session<'_>,
     room_id: &str,
     fields: &Value,
-    mentions_bot: bool,
+    bot: Option<&str>,
+    m: &Incoming,
 ) -> Option<bool> {
-    let direct = is_direct_room(client, hs, token, room_id).await;
-    super::room_passes(fields, direct, mentions_bot).then_some(direct)
+    let direct = s.is_private_pair(room_id, bot, &m.sender).await;
+    super::room_passes(fields, direct, m.mentions_bot).then_some(direct)
+}
+
+/// The id the bot's own membership is checked under: the whoami answer, or
+/// else the configured one.
+fn bot_member<'a>(self_id: Option<&'a str>, configured: &'a str) -> Option<&'a str> {
+    self_id.or((!configured.is_empty()).then_some(configured))
 }
 
 /// A room message that may reach the agent, before the room check.
@@ -172,7 +285,7 @@ pub async fn run(ctx: GwCtx) {
     // own messages so it can't get into an echo loop (review H1). This is the
     // reliable source; the optional `bot_user_id` config field is only a
     // fallback for when whoami can't be reached at startup.
-    let self_id: Option<String> = validate(&ctx.token, &ctx.fields).await.ok();
+    let mut self_id: Option<String> = validate(&ctx.token, &ctx.fields).await.ok();
     if let Some(uid) = &self_id {
         super::set_username("matrix", Some(uid.clone()));
     }
@@ -232,6 +345,13 @@ pub async fn run(ctx: GwCtx) {
         };
         set_error("matrix", None);
         backoff.reset();
+        // Asked again until it answers: without it no mention can be confirmed.
+        if self_id.is_none() {
+            self_id = validate(&ctx.token, &ctx.fields).await.ok();
+            if let Some(uid) = &self_id {
+                super::set_username("matrix", Some(uid.clone()));
+            }
+        }
 
         let next_batch = v
             .get("next_batch")
@@ -271,16 +391,13 @@ pub async fn run(ctx: GwCtx) {
                     super::bump_blocked("matrix");
                     continue;
                 }
-                let Some(direct) = gate_room(
-                    &client,
-                    &hs,
-                    &ctx.token,
-                    room_id,
-                    &ctx.fields,
-                    m.mentions_bot,
-                )
-                .await
-                else {
+                let session = Session {
+                    client: &client,
+                    hs: &hs,
+                    token: &ctx.token,
+                };
+                let bot = bot_member(self_id.as_deref(), &bot_id);
+                let Some(direct) = gate_room(session, room_id, &ctx.fields, bot, &m).await else {
                     super::bump_blocked(&ctx.channel);
                     continue;
                 };
@@ -303,12 +420,44 @@ pub(crate) fn send_payload(part: &str) -> Value {
     })
 }
 
-pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
+/// Why a reply to a direct conversation is not posted once its room stopped
+/// being a private chat of the bot and that person.
+const NO_LONGER_PRIVATE: &str = "the reply was not sent: this Matrix room is not, or \
+     could not be confirmed as, a private chat of the bot and the sender (someone else \
+     joined, was invited or asked to join, or the room is public or world-readable). Write \
+     to the bot in a private room, or turn on group answers and @mention it";
+
+/// Post `text` to room `target`. With `private_with`, the conversation was
+/// opened as direct by that person, and nothing is posted unless the room is
+/// still a private chat of the bot and them.
+pub async fn send(
+    token: &str,
+    fields: &Value,
+    target: &str,
+    text: &str,
+    private_with: Option<&str>,
+) -> Result<(), String> {
     if target.trim().is_empty() {
         return Err("no room id".into());
     }
     let hs = base(fields)?;
     let client = super::transport::http_client(30)?;
+    if let Some(sender) = private_with {
+        let session = Session {
+            client: &client,
+            hs: &hs,
+            token,
+        };
+        let self_id = validate(token, fields).await.ok();
+        let configured = fields
+            .get("bot_user_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let bot = bot_member(self_id.as_deref(), configured);
+        if !session.is_private_pair(target, bot, sender).await {
+            return Err(NO_LONGER_PRIVATE.into());
+        }
+    }
     let room = enc_path(target);
     for part in chunk(text, MAX_CHARS) {
         let txn = format!(
@@ -384,36 +533,177 @@ mod tests {
         assert!(!read_event(&tagged, None, "").unwrap().mentions_bot);
     }
 
-    /// A homeserver whose rooms have the given joined-member counts; any other
-    /// room answers with an error.
-    async fn homeserver() -> crate::net::test_support::FakeServer {
-        use crate::net::test_support::{response, FakeServer};
-        FakeServer::start(|req| {
-            let members = |n: usize| {
-                let joined: serde_json::Map<String, Value> =
-                    (0..n).map(|i| (format!("@u{i}:hs"), json!({}))).collect();
-                json!({ "joined": joined }).to_string().into_bytes()
+    const BOT: &str = "@bot:hs";
+    const ALICE: &str = "@alice:hs";
+    const PAIR: &[(&str, &str)] = &[(BOT, "join"), (ALICE, "join")];
+
+    fn members(list: &[(&str, &str)]) -> Value {
+        let chunk: Vec<Value> = list
+            .iter()
+            .map(|(user, membership)| {
+                json!({ "type": "m.room.member", "state_key": user,
+                    "content": { "membership": membership } })
+            })
+            .collect();
+        json!({ "chunk": chunk })
+    }
+
+    #[test]
+    fn only_the_bot_and_the_sender_make_a_private_pair() {
+        assert!(only_members(&members(PAIR), BOT, ALICE));
+        // People who left or were banned read nothing new.
+        let left = members(&[
+            (BOT, "join"),
+            (ALICE, "join"),
+            ("@x:hs", "leave"),
+            ("@y:hs", "ban"),
+        ]);
+        assert!(only_members(&left, BOT, ALICE));
+        // A pending invite, a knock or a third member makes it a group.
+        for extra in ["invite", "knock", "join", ""] {
+            let m = members(&[(BOT, "join"), (ALICE, "join"), ("@x:hs", extra)]);
+            assert!(!only_members(&m, BOT, ALICE), "{extra:?}");
+        }
+        // Both must have joined, and nobody stands in for either of them.
+        let invited = members(&[(BOT, "join"), (ALICE, "invite")]);
+        assert!(!only_members(&invited, BOT, ALICE));
+        let other = members(&[(BOT, "join"), ("@x:hs", "join")]);
+        assert!(!only_members(&other, BOT, ALICE));
+        assert!(!only_members(&members(&[(ALICE, "join")]), BOT, ALICE));
+        // An answer that cannot be read is not private.
+        assert!(!only_members(&json!({}), BOT, ALICE));
+        let mut no_key = members(PAIR);
+        no_key["chunk"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "m.room.member", "content": { "membership": "join" } }));
+        assert!(!only_members(&no_key, BOT, ALICE));
+    }
+
+    /// A room of the fake homeserver. `None` means the room has no such state.
+    struct Room {
+        id: &'static str,
+        join_rule: Option<&'static str>,
+        history: Option<&'static str>,
+        members: &'static [(&'static str, &'static str)],
+    }
+
+    const fn room(
+        id: &'static str,
+        join_rule: Option<&'static str>,
+        history: Option<&'static str>,
+        members: &'static [(&'static str, &'static str)],
+    ) -> Room {
+        Room {
+            id,
+            join_rule,
+            history,
+            members,
+        }
+    }
+
+    const INVITE: Option<&str> = Some("invite");
+    const SHARED: Option<&str> = Some("shared");
+
+    const ROOMS: &[Room] = &[
+        room("!dm:hs", INVITE, SHARED, PAIR),
+        room("!nohistory:hs", INVITE, None, PAIR),
+        room("!joinedonly:hs", INVITE, Some("joined"), PAIR),
+        room(
+            "!pending:hs",
+            INVITE,
+            SHARED,
+            &[(BOT, "join"), (ALICE, "join"), ("@x:hs", "invite")],
+        ),
+        room("!public:hs", Some("public"), SHARED, PAIR),
+        room("!knock:hs", Some("knock"), SHARED, PAIR),
+        room("!restricted:hs", Some("restricted"), SHARED, PAIR),
+        room("!norule:hs", None, SHARED, PAIR),
+        room("!readable:hs", INVITE, Some("world_readable"), PAIR),
+        room(
+            "!grp:hs",
+            INVITE,
+            SHARED,
+            &[(BOT, "join"), (ALICE, "join"), ("@x:hs", "join")],
+        ),
+    ];
+
+    const PRIVATE_ROOMS: &[&str] = &["!dm:hs", "!nohistory:hs", "!joinedonly:hs"];
+    const NOT_PRIVATE: &[&str] = &[
+        "!pending:hs",
+        "!public:hs",
+        "!knock:hs",
+        "!restricted:hs",
+        "!norule:hs",
+        "!readable:hs",
+        "!grp:hs",
+        "!unknown:hs",
+    ];
+
+    /// The fake homeserver's answer. whoami fails for the token "down".
+    fn homeserver_reply(req: &str) -> Vec<u8> {
+        use crate::net::test_support::response;
+        let ok = |v: Value| response("200 OK", v.to_string().as_bytes());
+        let state = |field: &str, value: Option<&str>| match value {
+            Some(v) => ok(json!({ field: v })),
+            None => response("404 Not Found", br#"{"errcode":"M_NOT_FOUND"}"#),
+        };
+        let path = req.split_whitespace().nth(1).unwrap_or("");
+        if path == "/_matrix/client/v3/account/whoami" && !req.contains("Bearer down") {
+            return ok(json!({ "user_id": BOT }));
+        }
+        for r in ROOMS {
+            let prefix = format!("/_matrix/client/v3/rooms/{}", enc_path(r.id));
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                continue;
             };
-            let path = req.split_whitespace().nth(1).unwrap_or("");
-            if path
-                == format!(
-                    "/_matrix/client/v3/rooms/{}/joined_members",
-                    enc_path("!dm:hs")
-                )
-            {
-                response("200 OK", &members(2))
-            } else if path
-                == format!(
-                    "/_matrix/client/v3/rooms/{}/joined_members",
-                    enc_path("!grp:hs")
-                )
-            {
-                response("200 OK", &members(3))
-            } else {
-                response("500 Internal Server Error", b"{}")
-            }
-        })
-        .await
+            return match rest {
+                "/state/m.room.join_rules" => state("join_rule", r.join_rule),
+                "/state/m.room.history_visibility" => state("history_visibility", r.history),
+                "/members?not_membership=leave" => ok(members(r.members)),
+                _ if rest.starts_with("/send/m.room.message/") => ok(json!({ "event_id": "$e" })),
+                _ => response("500 Internal Server Error", b"{}"),
+            };
+        }
+        response("500 Internal Server Error", b"{}")
+    }
+
+    async fn homeserver() -> crate::net::test_support::FakeServer {
+        crate::net::test_support::FakeServer::start(homeserver_reply).await
+    }
+
+    fn incoming(mentions_bot: bool) -> Incoming {
+        Incoming {
+            sender: ALICE.to_string(),
+            body: "hi".to_string(),
+            mentions_bot,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_private_two_person_rooms_count_as_direct() {
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let c = crate::messaging::transport::http_client(10).unwrap();
+        let s = Session {
+            client: &c,
+            hs: &hs,
+            token: "t",
+        };
+        for room in PRIVATE_ROOMS {
+            assert!(s.is_private_pair(room, Some(BOT), ALICE).await, "{room}");
+        }
+        for room in NOT_PRIVATE {
+            assert!(!s.is_private_pair(room, Some(BOT), ALICE).await, "{room}");
+        }
+        // Without the bot's own id, or with a wrong one, nothing is private.
+        assert!(!s.is_private_pair("!dm:hs", None, ALICE).await);
+        assert!(!s.is_private_pair("!dm:hs", Some(""), ALICE).await);
+        assert!(!s.is_private_pair("!dm:hs", Some(ALICE), ALICE).await);
+        assert!(!s.is_private_pair("!dm:hs", Some("@other:hs"), ALICE).await);
+        assert_eq!(bot_member(Some(BOT), "@cfg:hs"), Some(BOT));
+        assert_eq!(bot_member(None, "@cfg:hs"), Some("@cfg:hs"));
+        assert_eq!(bot_member(None, ""), None);
     }
 
     #[tokio::test]
@@ -421,13 +711,19 @@ mod tests {
         let server = homeserver().await;
         let hs = format!("http://127.0.0.1:{}", server.port);
         let c = crate::messaging::transport::http_client(10).unwrap();
+        let s = Session {
+            client: &c,
+            hs: &hs,
+            token: "t",
+        };
         let on = json!({ "allow_groups": true });
+        let bot = Some(BOT);
         assert_eq!(
-            gate_room(&c, &hs, "t", "!dm:hs", &on, true).await,
+            gate_room(s, "!dm:hs", &on, bot, &incoming(true)).await,
             Some(true)
         );
         assert_eq!(
-            gate_room(&c, &hs, "t", "!dm:hs", &on, false).await,
+            gate_room(s, "!dm:hs", &on, bot, &incoming(false)).await,
             Some(true)
         );
         // The lookup ran for the mention too.
@@ -435,7 +731,7 @@ mod tests {
             server
                 .requests()
                 .iter()
-                .filter(|r| r.contains("/joined_members"))
+                .filter(|r| r.contains("/members?"))
                 .count(),
             2
         );
@@ -446,23 +742,109 @@ mod tests {
         let server = homeserver().await;
         let hs = format!("http://127.0.0.1:{}", server.port);
         let c = crate::messaging::transport::http_client(10).unwrap();
+        let s = Session {
+            client: &c,
+            hs: &hs,
+            token: "t",
+        };
         let on = json!({ "allow_groups": true });
         let off = json!({ "allow_groups": false });
+        let bot = Some(BOT);
+        // Pending invites, public or world-readable rooms and failed lookups
+        // are groups, like a room with a third member.
+        for room in NOT_PRIVATE {
+            assert_eq!(
+                gate_room(s, room, &on, bot, &incoming(true)).await,
+                Some(false),
+                "{room}"
+            );
+            assert_eq!(
+                gate_room(s, room, &on, bot, &incoming(false)).await,
+                None,
+                "{room}"
+            );
+            assert_eq!(
+                gate_room(s, room, &off, bot, &incoming(true)).await,
+                None,
+                "{room}"
+            );
+            assert_eq!(
+                gate_room(s, room, &off, bot, &incoming(false)).await,
+                None,
+                "{room}"
+            );
+        }
         assert_eq!(
-            gate_room(&c, &hs, "t", "!grp:hs", &on, true).await,
-            Some(false)
-        );
-        assert_eq!(gate_room(&c, &hs, "t", "!grp:hs", &on, false).await, None);
-        assert_eq!(gate_room(&c, &hs, "t", "!grp:hs", &off, true).await, None);
-        assert_eq!(
-            gate_room(&c, &hs, "t", "!dm:hs", &off, false).await,
+            gate_room(s, "!dm:hs", &off, bot, &incoming(false)).await,
             Some(true)
         );
-        // A failed lookup counts as a group room.
+        // Without a known bot id no room is direct.
         assert_eq!(
-            gate_room(&c, &hs, "t", "!x:hs", &on, true).await,
-            Some(false)
+            gate_room(s, "!dm:hs", &off, None, &incoming(false)).await,
+            None
         );
-        assert_eq!(gate_room(&c, &hs, "t", "!x:hs", &off, false).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_reply_is_posted_only_while_the_room_stays_private() {
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let fields = json!({ "homeserver": hs });
+        let puts = || {
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.starts_with("PUT "))
+                .count()
+        };
+        send("t", &fields, "!dm:hs", "answer", Some(ALICE))
+            .await
+            .unwrap();
+        assert_eq!(puts(), 1);
+        for room in NOT_PRIVATE {
+            let e = send("t", &fields, room, "answer", Some(ALICE))
+                .await
+                .unwrap_err();
+            assert_eq!(e, NO_LONGER_PRIVATE, "{room}");
+        }
+        assert_eq!(puts(), 1, "nothing went to a room that is not private");
+        // When whoami does not answer, the configured bot id is used, and
+        // without one nothing is posted.
+        let with_id = json!({ "homeserver": hs, "bot_user_id": BOT });
+        send("down", &with_id, "!dm:hs", "answer", Some(ALICE))
+            .await
+            .unwrap();
+        assert_eq!(puts(), 2);
+        let e = send("down", &fields, "!dm:hs", "answer", Some(ALICE))
+            .await
+            .unwrap_err();
+        assert_eq!(e, NO_LONGER_PRIVATE);
+        // A group conversation was already held to the group rules.
+        send("t", &fields, "!grp:hs", "answer", None).await.unwrap();
+        assert_eq!(puts(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_homeserver_cannot_redirect_the_connector_elsewhere() {
+        use crate::net::test_support::{response, FakeServer};
+        let inside = FakeServer::start(|_| response("200 OK", b"{}")).await;
+        let to = format!("http://127.0.0.1:{}/", inside.port);
+        let server =
+            FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
+                .await;
+        let fields = json!({ "homeserver": format!("http://127.0.0.1:{}", server.port) });
+        let e = validate("t", &fields).await.unwrap_err();
+        assert!(
+            e.contains(crate::messaging::transport::REDIRECT_REFUSED),
+            "{e}"
+        );
+        let e = send("t", &fields, "!dm:hs", "answer", None)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains(crate::messaging::transport::REDIRECT_REFUSED),
+            "{e}"
+        );
+        assert!(inside.requests().is_empty());
     }
 }

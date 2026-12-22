@@ -58,7 +58,7 @@ const CHANNELS: ChannelSpec[] = [
   },
   {
     id: "matrix", name: "Matrix", color: "#0A1B2A", badge: "m", available: true,
-    desc: "Run Froglips from Matrix direct rooms (group rooms optional).",
+    desc: "Run Froglips from Matrix direct rooms (group rooms optional). A room is direct only while it is invite-only, not world-readable, and holds just the bot and one allowed person, with no pending invites or requests to join; any other room is a group room, and a reply is not sent if a direct room stops being one meanwhile.",
     groups: true,
     secretLabel: "Access token",
     secretHint: "A bot/user access token. Stored in your macOS Keychain.",
