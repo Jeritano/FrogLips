@@ -123,7 +123,12 @@ const CHUNK_BUDGETS = [
   // ~2.6 KB; the approval window ~2.8 KB (full-length text, undo and app
   // bundle lines); imported-content marking, workflow card text and the rest
   // of the chat path's safety checks the remaining ~9 KB.
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 470 * KB },
+  // 470→480 KB (v0.14.39): ~473 KB. Tool argument and target checks ~2.5 KB,
+  // the write-folders row ~1.7 KB, hidden-character marks in rendered
+  // markdown ~1.4 KB, the approval window ~1.4 KB (input delay before its
+  // choices arm, the undo target line), the citation confirm dialog and recall list ~1.9 KB, backend
+  // and MCP settings rows ~1.6 KB, and the startup-file inventory ~1 KB.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 480 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
