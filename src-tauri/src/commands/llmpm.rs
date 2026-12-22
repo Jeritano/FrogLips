@@ -773,7 +773,7 @@ pub async fn llmpm_serve(
         return Err(
             "The macOS sandbox is not working on this Mac, and llmpm loads models with \
              their own code allowed, so Froglips serves llmpm models only inside that \
-             sandbox. Diagnostics shows why it is not working"
+             sandbox."
                 .into(),
         );
     }

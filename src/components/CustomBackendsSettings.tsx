@@ -327,7 +327,7 @@ export function CustomBackendsSettings({ onChanged }: Props) {
           <div style={{ display: "flex", gap: 4 }}>
             <input
               type={showKey ? "text" : "password"}
-              placeholder="API key (stored in Keychain; blank if none)"
+              placeholder="API key (Keychain, or a file only you can read; blank if none)"
               aria-label="Custom backend API key"
               value={draftKey}
               onChange={(e) => setDraftKey(e.target.value)}

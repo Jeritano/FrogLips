@@ -200,7 +200,7 @@ export function ModelScopeBrowserTab({
             whiteSpace: "nowrap",
           }}
         >
-          stored in Keychain on connect
+          kept in Keychain on connect (else in a file only you can read)
         </span>
       </div>
 

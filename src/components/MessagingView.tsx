@@ -50,7 +50,7 @@ const CHANNELS: ChannelSpec[] = [
     desc: "Run Froglips from Telegram direct messages (groups optional).",
     groups: true,
     secretLabel: "Bot token",
-    secretHint: "Create a bot with @BotFather, then paste the token. Stored in your macOS Keychain.",
+    secretHint: "Create a bot with @BotFather, then paste the token. Stored in your macOS Keychain (if the Keychain can't be used, in a file only your account can read).",
     allowedLabel: "Allowed user IDs",
     allowedHint: "Comma-separated numeric IDs from @userinfobot.",
     creds: "Message @BotFather, run /newbot, copy the token. Get your numeric ID from @userinfobot.",
@@ -61,7 +61,7 @@ const CHANNELS: ChannelSpec[] = [
     desc: "Run Froglips from Matrix direct rooms (group rooms optional).",
     groups: true,
     secretLabel: "Access token",
-    secretHint: "A bot/user access token. Stored in your macOS Keychain.",
+    secretHint: "A bot/user access token. Stored in your macOS Keychain (if the Keychain can't be used, in a file only your account can read).",
     allowedLabel: "Allowed user IDs",
     allowedHint: "Comma-separated Matrix IDs, e.g. @alice:matrix.org.",
     fields: [
@@ -98,7 +98,7 @@ const CHANNELS: ChannelSpec[] = [
     desc: "Run Froglips from Mattermost direct messages (channels optional).",
     groups: true,
     secretLabel: "Bot token",
-    secretHint: "A bot access token. Stored in your macOS Keychain.",
+    secretHint: "A bot access token. Stored in your macOS Keychain (if the Keychain can't be used, in a file only your account can read).",
     allowedLabel: "Allowed user IDs",
     allowedHint: "Comma-separated Mattermost user IDs.",
     fields: [{ key: "server_url", label: "Server URL", placeholder: "https://your.mattermost.com" }],
@@ -109,7 +109,7 @@ const CHANNELS: ChannelSpec[] = [
     id: "email", name: "Email", color: "#EA4335", badge: "@", available: true,
     desc: "Run Froglips over IMAP/SMTP email.",
     secretLabel: "Password",
-    secretHint: "Your mailbox password or an app-specific password. Stored in your macOS Keychain.",
+    secretHint: "Your mailbox password or an app-specific password. Stored in your macOS Keychain (if the Keychain can't be used, in a file only your account can read).",
     allowedLabel: "Allowed sender addresses",
     allowedHint: "Comma-separated email addresses allowed to drive the agent.",
     fields: [
@@ -468,13 +468,14 @@ export function MessagingView() {
                     <div className="msg-field-meta">
                       <div className="msg-field-name">Answer in group chats</div>
                       <div className="msg-field-desc">
-                        Off by default: only direct messages from allowed senders
-                        are answered. When on, the bot also answers an allowed
-                        sender in a group, but only when they @mention it, and{" "}
+                        Off by default: allowed senders are answered only in
+                        chats Froglips counts as direct messages. When on, the
+                        bot also answers an allowed sender in a group, but only
+                        when they @mention it, and{" "}
                         <strong>everyone in that room can read the reply</strong>,
                         which may quote your local files. Turning it off stops
-                        group work already waiting or running, and its replies
-                        are not sent.
+                        work already waiting or running from chats Froglips
+                        counts as group chats, and their replies are not sent.
                       </div>
                     </div>
                     <input
