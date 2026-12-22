@@ -158,6 +158,39 @@ impl Backoff {
     }
 }
 
+/// The ports of this Mac that the chat and mail servers set up in `m` are
+/// named on, by a loopback name or one of this Mac's own addresses.
+fn local_server_ports(m: &crate::settings::MessagingConfig) -> Vec<u16> {
+    let mut urls: Vec<String> = [&m.matrix.homeserver, &m.mattermost.server_url]
+        .into_iter()
+        .filter_map(|raw| normalize_base_url(raw).ok())
+        .collect();
+    let mail = [
+        (&m.email.imap_host, m.email.imap_port, 993),
+        (&m.email.smtp_host, m.email.smtp_port, 465),
+    ];
+    for (host, port, default) in mail {
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let port = if port == 0 { default } else { port };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        urls.push(format!("tcp://{host}:{port}"));
+    }
+    crate::listener::ports_named_on_this_mac(urls.iter().map(String::as_str))
+}
+
+/// Keep shell, code and AppleScript children away from the chat and mail
+/// servers `m` names on this Mac, as from the app's model servers.
+pub fn register_local_server_ports(m: &crate::settings::MessagingConfig) {
+    crate::agent::shell::set_model_server_ports("messaging", &local_server_ports(m));
+}
+
 /// Validate and normalize a user-configured server base URL (Matrix
 /// homeserver, Mattermost server), read with the URL parser the requests use.
 /// A bare host counts as https. Only https, or plain http to this Mac, is
@@ -1006,6 +1039,53 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chat and mail servers set up on this Mac have their ports held back
+    /// from the agent sandbox, whenever the settings are loaded or saved;
+    /// servers elsewhere do not.
+    #[test]
+    fn the_ports_of_chat_and_mail_servers_on_this_mac_are_held_back() {
+        let mut m = crate::settings::MessagingConfig::default();
+        assert!(local_server_ports(&m).is_empty());
+        m.matrix.homeserver = "http://localhost:8008".into();
+        m.mattermost.server_url = "https://chat.example.com:8065".into();
+        m.email.imap_host = "127.0.0.1".into();
+        m.email.imap_port = 1143;
+        m.email.smtp_host = "::1".into();
+        assert_eq!(local_server_ports(&m), vec![8008, 1143, 465]);
+        m.email.smtp_host = "smtp.example.com".into();
+        m.mattermost.server_url = "http://127.0.0.1".into();
+        assert_eq!(local_server_ports(&m), vec![8008, 80, 1143]);
+        let settings = include_str!("../settings.rs");
+        assert!(settings.contains("crate::messaging::register_local_server_ports(&s.messaging)"));
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("messaging::register_local_server_ports(&persisted.messaging)"));
+    }
+
+    /// Every request that carries a token to a server the user set up, and
+    /// every raw connection, checks first who takes it on this Mac.
+    #[test]
+    fn requests_with_a_sign_in_check_who_takes_them() {
+        for (name, code) in module_sources() {
+            if !matches!(name.as_str(), "matrix.rs" | "mattermost.rs") {
+                continue;
+            }
+            let body = &code[..code.find("#[cfg(test)]").unwrap_or(code.len())];
+            assert!(
+                !body.contains("transport::http_client("),
+                "{name} skips the check"
+            );
+        }
+        let (_, transport) = module_sources()
+            .into_iter()
+            .find(|(n, _)| n == "transport.rs")
+            .unwrap();
+        let dial = &transport[transport.find("pub async fn dial(").unwrap()..];
+        let check = dial
+            .find("check_landing(host, port, route.addrs()).await?")
+            .unwrap();
+        assert!(check < dial.find("connect_route(").unwrap());
+    }
 
     /// A reply to the message `id` of `sender` in `target`.
     pub(super) fn reply<'a>(

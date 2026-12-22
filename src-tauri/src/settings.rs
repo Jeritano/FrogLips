@@ -1756,6 +1756,7 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
         s.custom_backends.as_deref().unwrap_or_default(),
     );
     crate::mcp::register_loopback_ports(s.mcp_servers.as_deref().unwrap_or_default());
+    crate::messaging::register_local_server_ports(&s.messaging);
     Ok(SaveOutcome { dropped, mcp_env })
 }
 

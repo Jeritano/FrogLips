@@ -162,6 +162,7 @@ pub fn run() {
         persisted.custom_backends.as_deref().unwrap_or_default(),
     );
     mcp::register_loopback_ports(persisted.mcp_servers.as_deref().unwrap_or_default());
+    messaging::register_local_server_ports(&persisted.messaging);
     #[cfg(feature = "browser-automation")]
     agent::browser::reserve_devtools_port();
     // Apply the outbound proxy (if configured) before any HTTP client is built,

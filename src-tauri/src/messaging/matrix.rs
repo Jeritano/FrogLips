@@ -53,7 +53,7 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
         return Err("no access token stored".into());
     }
     let hs = base(fields)?;
-    let client = super::transport::http_client(15)?;
+    let client = super::transport::server_client(&hs, 15).await?;
     let resp = client
         .get(format!("{hs}/_matrix/client/v3/account/whoami"))
         .bearer_auth(token)
@@ -306,14 +306,6 @@ pub async fn run(ctx: GwCtx) {
         .unwrap_or("")
         .to_string();
 
-    let client = match super::transport::http_client(40) {
-        Ok(c) => c,
-        Err(e) => {
-            set_error("matrix", Some(e));
-            return;
-        }
-    };
-
     // Filter that drops all timeline/state/account events so the first sync is
     // cheap and only yields a next_batch cursor — we never replay old history.
     let initial_filter = "%7B%22room%22%3A%7B%22timeline%22%3A%7B%22limit%22%3A0%7D%7D%7D";
@@ -323,6 +315,16 @@ pub async fn run(ctx: GwCtx) {
     let mut backoff = super::Backoff::new();
 
     loop {
+        // Whatever takes the homeserver's address on this Mac is checked
+        // before each sync carries the token.
+        let client = match super::transport::server_client(&hs, 40).await {
+            Ok(c) => c,
+            Err(e) => {
+                set_error("matrix", Some(e));
+                backoff.sleep().await;
+                continue;
+            }
+        };
         let url = match &since {
             Some(tok) => format!(
                 "{hs}/_matrix/client/v3/sync?timeout=25000&since={}",
@@ -453,7 +455,7 @@ pub async fn send(
         return Err("no room id".into());
     }
     let hs = base(fields)?;
-    let client = super::transport::http_client(30)?;
+    let client = super::transport::server_client(&hs, 30).await?;
     if let Some(sender) = private_with {
         let session = Session {
             client: &client,
@@ -837,8 +839,24 @@ mod tests {
         response("403 Forbidden", br#"{"errcode":"M_FORBIDDEN"}"#)
     }
 
-    async fn homeserver() -> crate::net::test_support::FakeServer {
-        crate::net::test_support::FakeServer::start(homeserver_reply).await
+    /// The fake homeserver, taken to pass the check of who listens on its
+    /// port while it lives.
+    struct Homeserver {
+        server: crate::net::test_support::FakeServer,
+        _here: crate::listener::test_support::StandIn,
+    }
+
+    impl std::ops::Deref for Homeserver {
+        type Target = crate::net::test_support::FakeServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
+    }
+
+    async fn homeserver() -> Homeserver {
+        let server = crate::net::test_support::FakeServer::start(homeserver_reply).await;
+        let _here = crate::listener::test_support::stand_in(server.port);
+        Homeserver { server, _here }
     }
 
     /// Requests the fake homeserver got for room state.
@@ -1103,6 +1121,7 @@ mod tests {
             FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
                 .await;
         let fields = json!({ "homeserver": format!("http://127.0.0.1:{}", server.port) });
+        let _here = crate::listener::test_support::stand_in(server.port);
         let e = validate("t", &fields).await.unwrap_err();
         assert!(
             e.contains(crate::messaging::transport::REDIRECT_REFUSED),

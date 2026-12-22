@@ -247,6 +247,10 @@ fn taker(at: SocketAddr) -> Result<(Holder, Standing), Refusal> {
 /// takes it are `want` and run outside the agent sandbox, and unless
 /// `untrusted_ok` come from a program the sandbox cannot change.
 fn judge(at: SocketAddr, want: Want, untrusted_ok: bool) -> Result<(), Refusal> {
+    #[cfg(test)]
+    if test_support::stands_in(at.port()) {
+        return Ok(());
+    }
     let at = SocketAddr::new(canonical(at.ip()), at.port());
     // Every loopback (and unspecified) address reaches the same listeners.
     let surveyed = if is_loopback(&at.ip()) || at.ip().is_unspecified() {
@@ -1114,6 +1118,32 @@ pub mod test_support {
     use std::net::{IpAddr, Ipv4Addr};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    /// Ports whose server, in this test binary, stands in for a real one that
+    /// passes every check: see [`stand_in`].
+    static STAND_INS: parking_lot::Mutex<Vec<u16>> = parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn stands_in(port: u16) -> bool {
+        STAND_INS.lock().contains(&port)
+    }
+
+    /// While the guard lives, the server a test runs on `port` is taken to
+    /// pass the listener check without being looked at, for tests of other
+    /// things than that check (it makes test connections of its own).
+    pub fn stand_in(port: u16) -> StandIn {
+        STAND_INS.lock().push(port);
+        StandIn(port)
+    }
+
+    pub struct StandIn(u16);
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let mut ports = STAND_INS.lock();
+            if let Some(i) = ports.iter().position(|p| *p == self.0) {
+                ports.remove(i);
+            }
+        }
+    }
 
     pub fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")

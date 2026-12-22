@@ -8,8 +8,12 @@
 //!   fails it with [`REDIRECT_REFUSED`]. WebSocket handshakes never follow one
 //!   either (anything but 101 fails).
 //! * Raw sockets (WebSocket, IMAP, SMTP) are dialed through [`dial`], which
-//!   uses `crate::net::connect_tcp`: through the configured proxy, or not at
-//!   all, never directly around it. Loopback destinations are always direct.
+//!   connects the way `crate::net::route_to` allows: through the configured
+//!   proxy, or not at all, never directly around it. Loopback destinations
+//!   are always direct.
+//! * A server that connects to this Mac gets a credential only when the
+//!   program that takes it passes `crate::listener::check_landing`: checked
+//!   in [`dial`] and [`check_server`], right before each use.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -131,12 +135,63 @@ fn check_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Err unless whatever takes a connection to `host` at `port`, connecting to
+/// `addrs` (empty when a proxy looks the name up), may get a connector's
+/// credentials: at each address of this Mac it can land on, the program
+/// listening and the one taking a test connection run outside the agent
+/// sandbox, can be named, and are installed where the sandbox cannot change
+/// them ([`crate::listener::check_landing`]). Addresses elsewhere pass.
+async fn check_landing(
+    host: &str,
+    port: u16,
+    addrs: &[std::net::SocketAddr],
+) -> Result<(), String> {
+    crate::listener::check_landing(host, port, addrs, true)
+        .await
+        .map_err(|(shown, r)| {
+            format!(
+                "Not sent (with this connection's sign-in): {}",
+                r.message("the chat or mail server", &shown)
+            )
+        })
+}
+
+/// [`check_landing`] for the server at `base`, a URL the user set up
+/// ([`Reach::Lan`]). Call right before each request that carries a token.
+pub async fn check_server(base: &str) -> Result<(), String> {
+    let url = url::Url::parse(base).map_err(|_| "invalid server url".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "the server url has no host".to_string())?;
+    let Some(port) = url.port_or_known_default() else {
+        return Err("the server url has no port".into());
+    };
+    let route = crate::net::route_to(host, port, Reach::Lan)
+        .await
+        .map_err(|e| format!("{host}: {e}"))?;
+    check_landing(host, port, route.addrs()).await
+}
+
+/// [`http_client`] for requests with a token to the server at `base`, after
+/// [`check_server`].
+pub async fn server_client(base: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    check_server(base).await?;
+    http_client(timeout_secs)
+}
+
 /// Open a TCP connection to `host:port` within `reach`. With a proxy
 /// configured the connection is tunnelled through it, or this fails; it never
-/// falls back to a direct connection. Loopback hosts are dialed directly.
+/// falls back to a direct connection. Loopback hosts are dialed directly. A
+/// connection that would land on this Mac is made only to a program that
+/// passes [`check_landing`], since every caller sends credentials over it.
 pub async fn dial(host: &str, port: u16, reach: Reach) -> Result<TcpStream, String> {
     check_host(host)?;
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, crate::net::connect_tcp(host, port, reach))
+    let route = tokio::time::timeout(DIAL_TIMEOUT, crate::net::route_to(host, port, reach))
+        .await
+        .map_err(|_| format!("connect {host}:{port} timed out"))?
+        .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
+    check_landing(host, port, route.addrs()).await?;
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, crate::net::connect_route(host, port, &route))
         .await
         .map_err(|_| format!("connect {host}:{port} timed out"))?
         .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
@@ -222,6 +277,7 @@ mod tests {
             c.read_exact(&mut b).await.unwrap();
             c.write_all(&b).await.unwrap();
         });
+        let _here = crate::listener::test_support::stand_in(port);
         crate::net::set_proxy(Some("socks5h://127.0.0.1:1".into()));
         let mut s = dial("127.0.0.1", port, Reach::Lan).await.unwrap();
         crate::net::set_proxy(None);
@@ -241,6 +297,51 @@ mod tests {
         crate::net::set_proxy(None);
         assert!(e.contains("imap.example.com:993"), "{e}");
         assert_eq!(asked.lock().unwrap().as_slice(), ["imap.example.com"]);
+    }
+
+    /// A chat or mail server on this Mac gets a sign-in only from a program
+    /// the agent sandbox neither runs nor could have changed; one elsewhere
+    /// is not checked here.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sign_ins_go_only_to_a_server_the_sandbox_cannot_have_changed() {
+        use crate::listener::test_support::{free_port, listener, listening_here};
+        crate::net::set_proxy(None);
+        let port = free_port();
+        let caged = listener(
+            port,
+            Some("127.0.0.1"),
+            Some("(version 1)\n(allow default)\n"),
+        );
+        let e = dial("127.0.0.1", port, Reach::Lan).await.unwrap_err();
+        assert!(
+            e.contains("Not sent") && e.contains("inside a macOS sandbox"),
+            "{e}"
+        );
+        let base = format!("http://127.0.0.1:{port}");
+        let e = check_server(&base).await.unwrap_err();
+        assert!(e.contains("inside a macOS sandbox"), "{e}");
+        assert!(server_client(&format!("http://localhost:{port}"), 5)
+            .await
+            .is_err());
+        let e = ws_connect(&format!("ws://127.0.0.1:{port}/"), Reach::Lan)
+            .await
+            .unwrap_err();
+        assert!(e.contains("inside a macOS sandbox"), "{e}");
+        drop(caged);
+        // This test binary is built where the sandbox can write.
+        let here = listening_here();
+        let e = dial("127.0.0.1", here.port, Reach::Lan).await.unwrap_err();
+        assert!(e.contains("can change"), "{e}");
+        // A system program outside the sandbox gets it.
+        let port = free_port();
+        let _real = listener(port, Some("127.0.0.1"), None);
+        assert!(dial("127.0.0.1", port, Reach::Lan).await.is_ok());
+        check_server(&format!("http://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        // A server on another machine is not checked here.
+        check_server("https://93.184.216.34").await.unwrap();
     }
 
     #[tokio::test]
@@ -293,6 +394,7 @@ mod tests {
                 .send(Message::Binary(vec![0u8; MAX_JSON_BYTES + 1]))
                 .await;
         });
+        let _here = crate::listener::test_support::stand_in(port);
         let mut ws = ws_connect(&format!("ws://127.0.0.1:{port}/"), Reach::Lan)
             .await
             .unwrap();
@@ -366,6 +468,7 @@ mod tests {
         let server =
             FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
                 .await;
+        let _here = crate::listener::test_support::stand_in(server.port);
         let e = ws_connect(&format!("ws://127.0.0.1:{}/", server.port), Reach::Lan)
             .await
             .unwrap_err();
