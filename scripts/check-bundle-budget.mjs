@@ -117,7 +117,13 @@ const CHUNK_BUDGETS = [
   // 430→440 KB (v0.14.37, second pass): ~433 KB with the stricter routine
   // shell and git command rules, pasted-text and held-answer handling, and
   // typed tool arguments on the chat path.
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 440 * KB },
+  // 440→470 KB (v0.14.38): ~463 KB. The shared security manifest the risk
+  // badge reads grew ~8.5 KB (startup-file, launcher and app-folder inventory,
+  // name and link rules); the hidden-character rules for reviewed text add
+  // ~2.6 KB; the approval window ~2.8 KB (full-length text, undo and app
+  // bundle lines); imported-content marking, workflow card text and the rest
+  // of the chat path's safety checks the remaining ~9 KB.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 470 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
