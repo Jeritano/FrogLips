@@ -368,8 +368,12 @@ export function PrivacyPanel({
             shows the full address; remote runs refuse it, and Flow cards
             contact only the sites listed in each card&apos;s editor (taken
             from its instructions; check that list) unless you allowed any
-            site for them. Remove the web tools from the allowed tools to keep
-            a run offline.
+            site for them. Removing the web and browser tools stops the
+            agent&apos;s own web requests. Other tools can still reach the
+            network, among them shell commands, code, AppleScript, background
+            tasks, apps the agent opens, Computer Use and MCP tools. For a run
+            that should stay offline, allow only the tools it needs, leave
+            those out, and use a model that runs on this Mac.
           </p>
         </section>
 

@@ -968,8 +968,12 @@ export function CardForm({
             <p className="wf-field-hint" style={{ marginTop: "-4px" }}>
               When checked, this agent runs its tool calls without asking, in
               manual and scheduled runs, inside the folder you approve it for.
-              Irreversible actions such as deleting files stay blocked. The
-              tools that save a memory (<code>remember</code>), set the
+              Irreversible tools such as <code>delete_path</code> stay refused,
+              and so do calls the risk check marks destructive or piped from
+              the network (MCP tools aside). That check knows only some
+              patterns, so other commands and code the card&apos;s tools
+              allow, file deletes included, run without asking. The tools
+              that save a memory (<code>remember</code>), set the
               clipboard (<code>clipboard_set</code>) or save or delete a skill
               ask you about every call in a run you start, checked or not, and
               are refused in scheduled runs. Unchecked: other tools that need
