@@ -164,10 +164,11 @@ fn content_str<'a>(content: Option<&'a Value>, name: &str) -> Option<&'a str> {
 }
 
 /// True when a room's state events show a private chat of `bot` and `sender`:
-/// the join rule is invite, the history is not world-readable, no invite by
-/// email or other third-party id is pending, and the members besides those
-/// who left or were banned are exactly those two, both joined. An invited or
-/// knocking person, or a state that cannot be read in full, makes it false.
+/// the join rule is invite, the history is not world-readable, the room holds
+/// no invite by email or other third-party id that was not revoked, and the
+/// members besides those who left or were banned are exactly those two, both
+/// joined. An invited or knocking person, or a state that cannot be read in
+/// full, makes it false.
 fn private_pair(state: &Value, bot: &str, sender: &str) -> bool {
     let Some(events) = state.as_array() else {
         return false;
@@ -200,7 +201,8 @@ fn private_pair(state: &Value, bot: &str, sender: &str) -> bool {
                     present.insert(key, membership);
                 }
             }
-            // Whoever holds the invite can join; a revoked one has empty content.
+            // Until revoked (empty content), an invite lets its holder be
+            // invited again, also after it was accepted and they left.
             "m.room.third_party_invite" if !is_empty_object(content) => return false,
             _ => {}
         }
@@ -432,9 +434,10 @@ pub(crate) fn send_payload(part: &str) -> Value {
 /// being a private chat of the bot and that person.
 const NO_LONGER_PRIVATE: &str = "the reply was not sent: this Matrix room is not, or \
      could not be confirmed as, a private chat of the bot and the sender (someone else \
-     joined, was invited, also by email, or asked to join, or the room is public or \
-     world-readable). Write to the bot in a private room with no pending invites, or turn \
-     on group answers and @mention it";
+     joined, was invited or asked to join, the room holds an email invite that was not \
+     revoked, even one already accepted, or the room is public or world-readable). Write \
+     to the bot in a new private room to which only the bot was invited, or turn on group \
+     answers and @mention it";
 
 /// Post `text` to room `target`. With `private_with`, the reply answers a
 /// direct message from that person, and nothing is posted unless the room is
@@ -662,6 +665,39 @@ mod tests {
             json!({ "type": "m.room.third_party_invite", "state_key": "t2" }),
         );
         assert!(!private_pair(&no_content, BOT, ALICE));
+    }
+
+    #[test]
+    fn an_accepted_email_invite_counts_until_it_is_revoked() {
+        const GUEST: &str = "@guest:hs";
+        let signed = json!({ "mxid": GUEST, "token": "tok", "signatures": {} });
+        let used = |membership: &str| json!({ "membership": membership, "third_party_invite": { "signed": signed } });
+        let room_with = |guest: Value, invite: &str| {
+            let mut s = room_state(Some("invite"), Some("shared"), PAIR, Some(invite));
+            push(&mut s, state_event("m.room.member", GUEST, guest));
+            s
+        };
+        // The used token still lets that person be invited again, so neither
+        // a guest who left (whatever their leave event holds) nor one who is
+        // still there leaves a private room behind.
+        for guest in [
+            json!({ "membership": "leave" }),
+            used("leave"),
+            used("invite"),
+            json!({ "membership": "join" }),
+        ] {
+            assert!(
+                !private_pair(&room_with(guest.clone(), EMAIL_INVITE), BOT, ALICE),
+                "{guest}"
+            );
+        }
+        // Revoked after the guest left, the room is private again.
+        let revoked = room_with(json!({ "membership": "leave" }), "{}");
+        assert!(private_pair(&revoked, BOT, ALICE));
+        // The refusal says an accepted email invite counts and what to do.
+        assert!(NO_LONGER_PRIVATE.contains("even one already accepted"));
+        assert!(NO_LONGER_PRIVATE.contains("new private room"));
+        assert!(!NO_LONGER_PRIVATE.contains("pending invites"));
     }
 
     #[test]
