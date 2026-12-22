@@ -56,7 +56,9 @@ security-framework = "2"
 # dictionary, hence the direct core-foundation dep.
 # `highsierra` gates CGEvent::new_scroll_event (CGEventCreateScrollWheelEvent2),
 # which the cu_scroll tool needs; the macOS floor is 13.0 so it's always present.
-core-graphics = { version = "0.25", features = ["highsierra"] }
+# `elcapitan` gates CGEventPostToPid, which delivers cu_type / cu_key input to
+# the one app the approval names.
+core-graphics = { version = "0.25", features = ["highsierra", "elcapitan"] }
 core-foundation = "0.10"
 
 
@@ -66,6 +68,10 @@ tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
+# The dialog library under tauri-plugin-dialog (same version, already in the
+# tree). Native consent questions read its answer directly, so only a press of
+# the accepting button counts as yes.
+rfd = { version = "0.18", default-features = false }
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
