@@ -641,7 +641,20 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   cannot be listed in full (it fails, or is larger than 1 MiB) the command is
   refused instead of run with fewer protections, and such a command takes no
   `PATH`, `HOME`, `XDG_CONFIG_HOME` or `GIT_*` variables. The user's own
-  signing setup is kept. Options that enter submodules make a command
+  signing setup is kept. The native side reads the words of the line's first
+  command as `sh` passes them (quotes, escapes and line continuations
+  removed, redirections left out) and refuses one that would bring submodules
+  back in, however it is approved: an `--ignore-submodules` value other than
+  `all` or `dirty` (only `all` with `--submodule=diff`, which gets `all`),
+  `--no-ignore-submodules`, `--recurse-submodules`, `git describe
+  --dirty`/`--broken`, any of them abbreviated, or a word the shell makes
+  from a variable, a substitution or an unquoted file pattern that could turn
+  into one. Words after `--` are paths, except in `git stash list`, which
+  hands every word on to `git log` and gets the same protective options.
+  Other commands on a compound line run as written. `git stash list` with an option
+  that shows changes is refused: no pathspec can leave a file out there
+  (`git log -g --first-parent -p refs/stash` shows the same and does). Options
+  that enter submodules make a command
   non-routine, and so do `git describe --dirty`/`--broken`, which check each
   submodule with its own config, `git log --full-diff`/`--follow`, `git show`
   and `git diff` with options that add every ref or the index (`--all`,

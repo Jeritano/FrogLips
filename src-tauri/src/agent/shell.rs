@@ -346,7 +346,7 @@ pub async fn run_shell(
         )));
     }
     let cmd_str = if read_only_git {
-        super::git::without_external_programs(&command)
+        super::git::without_external_programs(&command)?
     } else {
         command.clone()
     };
