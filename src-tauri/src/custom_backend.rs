@@ -31,7 +31,6 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
@@ -354,31 +353,10 @@ pub fn check_key_transport(base: &str, allow_http_key: Option<bool>) -> Result<(
     )
 }
 
-/// True when `host` itself names this Mac: a loopback name, or an address of
-/// this Mac ([`crate::listener::on_this_mac`]).
-fn names_this_mac(host: &str) -> bool {
-    net::is_loopback_host(host)
-        || net::bare_host(host)
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| crate::listener::on_this_mac(&ip))
-}
-
 /// The ports of this Mac that `backends` name by a loopback name or by an
 /// address of this Mac.
 fn loopback_ports(backends: &[settings::CustomBackend]) -> Vec<u16> {
-    let mut out = Vec::new();
-    for b in backends {
-        let Ok(url) = url::Url::parse(b.base_url.trim()) else {
-            continue;
-        };
-        let on_this_mac = url.host_str().is_some_and(names_this_mac);
-        if let Some(port) = url.port_or_known_default().filter(|_| on_this_mac) {
-            if !out.contains(&port) {
-                out.push(port);
-            }
-        }
-    }
-    out
+    crate::listener::ports_named_on_this_mac(backends.iter().map(|b| b.base_url.as_str()))
 }
 
 /// Keep shell, code and AppleScript children away from the servers the saved
@@ -874,6 +852,7 @@ pub fn has_openrouter_key() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     #[test]
     fn a_backend_id_two_entries_share_is_refused() {

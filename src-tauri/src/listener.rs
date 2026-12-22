@@ -341,6 +341,33 @@ pub async fn check_landing(
     Ok(())
 }
 
+/// True when `host` (a URL host) itself names this Mac: a loopback name, or
+/// an address of this Mac ([`on_this_mac`]).
+pub fn names_this_mac(host: &str) -> bool {
+    crate::net::is_loopback_host(host)
+        || crate::net::bare_host(host)
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| on_this_mac(&ip))
+}
+
+/// The ports of this Mac that `urls` name by a loopback name or by an
+/// address of this Mac, each once.
+pub fn ports_named_on_this_mac<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<u16> {
+    let mut out = Vec::new();
+    for u in urls {
+        let Ok(url) = url::Url::parse(u.trim()) else {
+            continue;
+        };
+        let here = url.host_str().is_some_and(names_this_mac);
+        if let Some(port) = url.port_or_known_default().filter(|_| here) {
+            if !out.contains(&port) {
+                out.push(port);
+            }
+        }
+    }
+    out
+}
+
 /// The ids of the processes listening on `port` of this Mac that loopback
 /// connections reach, unjudged.
 pub fn listening_pids(port: u16) -> Vec<u32> {
