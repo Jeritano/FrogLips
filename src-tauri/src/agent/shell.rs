@@ -291,26 +291,35 @@ pub async fn run_shell(
     opts: Option<ShellOpts>,
     op_id: Option<String>,
 ) -> Result<ShellResult, String> {
-    run_shell_with(command, opts, op_id, false).await
+    run_shell_with(command, opts, op_id, None).await
 }
 
-/// [`run_shell`] for a background task: no time limit, it runs until its
-/// command ends or `op_id` is cancelled (and stops when the app quits), and
-/// output past the cap is read and dropped, so a server that keeps printing
-/// keeps running.
-pub async fn run_shell_until_cancelled(
+/// [`run_shell`] for a background task: output past the cap is read and
+/// dropped, so a server that keeps printing keeps running, and it runs until
+/// its command ends or `op_id` is cancelled (and stops when the app quits),
+/// or for at most `limit` seconds when one is given.
+pub async fn run_shell_in_background(
     command: String,
     opts: Option<ShellOpts>,
     op_id: String,
+    limit: Option<u64>,
 ) -> Result<ShellResult, String> {
-    run_shell_with(command, opts, Some(op_id), true).await
+    run_shell_with(command, opts, Some(op_id), Some(limit)).await
 }
 
+/// What a background task that reached its limit is told.
+pub(crate) const BACKGROUND_LIMIT_NOTE: &str = "a background task that no person approved in \
+     the approval dialog (one approved automatically, or started by a scheduled, unattended or \
+     remote run) stops at its time limit; one a person approves in the dialog runs until it is \
+     cancelled.";
+
+/// `background` is None for a command the caller waits for, else the
+/// background task's limit in seconds (None: until cancelled).
 async fn run_shell_with(
     command: String,
     opts: Option<ShellOpts>,
     op_id: Option<String>,
-    until_cancelled: bool,
+    background: Option<Option<u64>>,
 ) -> Result<ShellResult, String> {
     if command.is_empty() || command.len() > 4096 {
         return Err(err_string(ToolError::invalid("command length invalid")));
@@ -329,6 +338,10 @@ async fn run_shell_with(
         .timeout_secs
         .map(|t| t.clamp(1, SHELL_TIMEOUT_MAX_SECS))
         .unwrap_or(SHELL_TIMEOUT_DEFAULT_SECS);
+    let limit_secs = match background {
+        None => Some(timeout_secs),
+        Some(limit) => limit,
+    };
 
     // NOTE: only the cwd is path-validated here — the command itself is NOT
     // contained to the workspace and can touch any path the user could.
@@ -444,15 +457,14 @@ async fn run_shell_with(
             _ => None,
         };
 
-        let timeout = std::time::Duration::from_secs(timeout_secs);
         // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
         // so a child spewing gigabytes can't OOM the app before truncation
         // (the old cmd.output() buffered the entire output first).
-        let run = capped_output_with(cmd, MAX_SHELL_OUTPUT, Spawn::Caged, until_cancelled);
-        let ran = if until_cancelled {
-            Ok(run.await)
-        } else {
-            tokio::time::timeout(timeout, run).await
+        let run = capped_output_with(cmd, MAX_SHELL_OUTPUT, Spawn::Caged, background.is_some());
+        // Dropping `run` at the limit stops the command and what it started.
+        let ran = match limit_secs {
+            None => Ok(run.await),
+            Some(s) => tokio::time::timeout(std::time::Duration::from_secs(s), run).await,
         };
         let (out, err, exit_code) = match ran {
             Ok(Ok(triple)) => triple,
@@ -460,9 +472,13 @@ async fn run_shell_with(
                 return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
             }
             Err(_) => {
+                let secs = limit_secs.unwrap_or(timeout_secs);
                 return Ok(ShellResult {
                     stdout: String::new(),
-                    stderr: format!("timed out after {timeout_secs}s"),
+                    stderr: match background {
+                        None => format!("timed out after {secs}s"),
+                        Some(_) => format!("stopped after {secs}s: {BACKGROUND_LIMIT_NOTE}"),
+                    },
                     exit_code: -1,
                     duration_ms: started.elapsed().as_millis() as u64,
                     timed_out: true,

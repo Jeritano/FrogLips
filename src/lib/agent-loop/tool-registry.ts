@@ -2284,7 +2284,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background, such as a dev server. Returns a task_id immediately. Use task_status to check its state (its output is there once it ends), task_list to see all tasks, and task_cancel to stop one. It runs in the shell sandbox like run_shell but with no time limit: it and what it starts keep running until the command ends or is cancelled, and stop when Froglips quits.",
+        "Start a long-running shell command in the background, such as a dev server. Returns a task_id immediately. Use task_status to check its state (its output is there once it ends), task_list to see all tasks, and task_cancel to stop one. It runs in the shell sandbox like run_shell. When the user approved it in the approval dialog, it and what it starts keep running until the command ends or is cancelled; otherwise (approved automatically, or in a scheduled, unattended or remote run) it stops after 10 minutes. It always stops when Froglips quits.",
       parameters: {
         type: "object",
         properties: {
