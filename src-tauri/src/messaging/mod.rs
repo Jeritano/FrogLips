@@ -309,7 +309,11 @@ pub fn scrub(text: &str, secrets: &[String]) -> String {
 }
 
 /// Format a reqwest error without the request URL (which can embed a token).
+/// A refused redirect says so, without the address it pointed to.
 pub fn net_err(what: &str, e: reqwest::Error) -> String {
+    if e.is_redirect() {
+        return format!("{what}: {}", transport::REDIRECT_REFUSED);
+    }
     scrub(&format!("{what}: {}", e.without_url()), &[])
 }
 
