@@ -92,6 +92,33 @@
   overflow-wrap: anywhere;
 }
 
+/* ── Hidden characters in code ──────────────────────────────────────────────
+   revealHiddenInCode (lib/markdown.ts) replaces each hidden, bidi or control
+   character in code with an empty span; the mark is drawn here from its
+   data-hidden label, so it is never part of copied or selected text. */
+.code-hidden-char::before {
+  content: attr(data-hidden);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-radius: var(--radius-2xs);
+  padding: 0 2px;
+  font-size: 0.9em;
+}
+.markdown .code-hidden-badge {
+  font-size: var(--fs-xs);
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+  border-radius: var(--radius-xs);
+  padding: 1px var(--space-2);
+  margin-right: auto;
+  user-select: none;
+}
+/* Direction marks in the text around code cannot reorder what is inside it. */
+.markdown code,
+.md-plain-fallback {
+  unicode-bidi: isolate;
+}
+
 /* ── User-message pasted code ────────────────────────────────────────────────
    User bubbles are white-on-accent prose; when a user PASTES code we render it
    through the same code-block + inline-code chrome (see renderUserContent in

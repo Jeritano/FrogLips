@@ -10,6 +10,7 @@ import type { LanguageFn } from "highlight.js";
 import plaintext from "highlight.js/lib/languages/plaintext";
 import createDOMPurify from "dompurify";
 import { ownValue } from "./own-key";
+import { countHiddenChars, hasHiddenChars, revealHiddenChars } from "./hidden-text";
 // KaTeX (the ~260 KB typesetter + its ~270 KB of bundled fonts/CSS) is loaded
 // LAZILY — see the "Lazy KaTeX" section below. A static `import katex from
 // "katex"` here would drag the whole library + stylesheet into the synchronous
@@ -596,6 +597,71 @@ export function chipifyCitations(root: HTMLElement | DocumentFragment): void {
   }
 }
 
+/* ── Hidden characters in code ──────────────────────────────────────────── */
+//
+// Code is what people copy and run, so in code blocks and inline code every
+// character the shared hidden-text rule removes (bidi controls, zero-width,
+// tag and control characters) is taken out of the text and shown in its place
+// as a mark drawn by CSS from `data-hidden`. Marks are not text, so what is
+// shown is exactly what Copy, Download and a selection take, in that order.
+
+const HIDDEN_MARK_CLASS = "code-hidden-char";
+const HIDDEN_TITLE =
+  "Hidden character, shown as a mark. It is left out when you copy or download the code.";
+
+/** Text nodes under `node`, in document order. */
+function textNodesUnder(node: Node, out: Text[] = []): Text[] {
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) out.push(child as Text);
+    else if (child.nodeType === Node.ELEMENT_NODE) textNodesUnder(child, out);
+  }
+  return out;
+}
+
+/**
+ * Replace hidden characters in every `code` element under `root` with marks,
+ * and note on each `code` how many it held (`data-hidden-chars`).
+ *
+ * Exported for unit tests — production code should use `renderMarkdown`.
+ */
+export function revealHiddenInCode(root: HTMLElement | DocumentFragment): void {
+  for (const code of Array.from(root.querySelectorAll("code"))) {
+    let count = 0;
+    for (const node of textNodesUnder(code)) {
+      const text = node.nodeValue ?? "";
+      if (!hasHiddenChars(text)) continue;
+      count += countHiddenChars(text);
+      const doc = node.ownerDocument ?? document;
+      const frag = doc.createDocumentFragment();
+      for (const part of revealHiddenChars(text)) {
+        if (!part.hidden) {
+          frag.appendChild(doc.createTextNode(part.text));
+          continue;
+        }
+        const mark = doc.createElement("span");
+        mark.className = HIDDEN_MARK_CLASS;
+        mark.setAttribute("data-hidden", part.text);
+        mark.setAttribute("title", HIDDEN_TITLE);
+        frag.appendChild(mark);
+      }
+      node.parentNode?.replaceChild(frag, node);
+    }
+    if (count > 0) code.setAttribute("data-hidden-chars", String(count));
+  }
+}
+
+/** `text` escaped as HTML, with hidden characters shown as the same marks. */
+function revealedHtml(text: string): string {
+  if (!hasHiddenChars(text)) return escapeHtml(text);
+  return revealHiddenChars(text)
+    .map((p) =>
+      p.hidden
+        ? `<span class="${HIDDEN_MARK_CLASS}" data-hidden="${escapeHtml(p.text).replace(/"/g, "&quot;")}" title="${HIDDEN_TITLE}"></span>`
+        : escapeHtml(p.text),
+    )
+    .join("");
+}
+
 /* ── Code-block header post-processor ───────────────────────────────────── */
 //
 // Runs AFTER DOMPurify, same as chipifyCitations. Wraps each fenced
@@ -668,6 +734,15 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     const label = doc.createElement("span");
     label.className = "code-lang";
     label.textContent = lang;
+    // Code that held hidden characters says so in its header.
+    const hidden = Number(code.getAttribute("data-hidden-chars") ?? 0);
+    const badge = hidden > 0 ? doc.createElement("span") : null;
+    if (badge) {
+      badge.className = "code-hidden-badge";
+      badge.textContent = `${hidden} hidden character${hidden === 1 ? "" : "s"}`;
+      badge.title =
+        "This code held characters that do not show or that change the order text is drawn in. Each is shown as a mark and left out when you copy or download the code.";
+    }
     // Button group: soft-wrap toggle, Download, Copy. All handled by the
     // delegated listener in MessageList — no inline handlers.
     const actions = doc.createElement("span");
@@ -694,6 +769,7 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     actions.appendChild(dlBtn);
     actions.appendChild(btn);
     header.appendChild(label);
+    if (badge) header.appendChild(badge);
     header.appendChild(actions);
     pre.replaceWith(wrapper);
     wrapper.appendChild(header);
@@ -1335,7 +1411,7 @@ function tooComplexForMarkdown(text: string): boolean {
 
 /** Escaped plain-text rendering used when markdown cannot be rendered. */
 function plainTextHtml(md: string): string {
-  return `<pre class="md-plain-fallback">${escapeHtml(md)}</pre>`;
+  return `<pre class="md-plain-fallback">${revealedHtml(md)}</pre>`;
 }
 
 interface PreparedMarkdown {
@@ -1387,6 +1463,7 @@ function renderPrepared({ text, segments }: PreparedMarkdown): string {
   const container = document.createElement("div");
   container.innerHTML = sanitized;
   chipifyCitations(container);
+  revealHiddenInCode(container);
   wrapCodeBlocks(container);
   renderMathPlaceholders(container, segments);
   return container.innerHTML;
@@ -1446,7 +1523,7 @@ function renderUserProse(text: string): string {
   let m: RegExpExecArray | null;
   while ((m = USER_INLINE_CODE_RE.exec(text)) !== null) {
     if (m.index > last) out += escapeHtml(text.slice(last, m.index));
-    out += "<code>" + escapeHtml(m[2]) + "</code>";
+    out += "<code>" + revealedHtml(m[2]) + "</code>";
     last = m.index + m[0].length;
   }
   if (last < text.length) out += escapeHtml(text.slice(last));

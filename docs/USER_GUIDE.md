@@ -691,6 +691,7 @@ appears above the composer:
 
 - **Export**: ⤓ Export button in the agent toolbar saves the current conversation as Markdown (timestamps, model tags, tool calls + results included).
 - **Per-message actions**: hover any message — Copy (clipboard), Regenerate (assistant only, deletes the prior pair and re-asks), Edit (user only — drafts your last prompt back into the input so you can change it and resend).
+- **Hidden characters in code**: in code blocks and inline code, every invisible, text-direction or control character is shown as a marked label in its place (a code block's header also says how many it held), so the code reads in the order it would run. The Flow run panel and the quick prompt show their output the same way. Copy and Download on a code block, the message Copy, the Roundtable transcript copy and the Copy buttons of the Flow run panel and the quick prompt leave these characters out, so what you paste is what was shown.
 - **Reasoning disclosure**: reasoning models (DeepSeek-R1, Qwen3, gpt-oss, …) emit a chain-of-thought before their answer. Froglips splits that out of the prose: while the model is still thinking it streams into an expanded **Thinking…** disclosure; once the answer arrives the disclosure collapses to **Thought for a moment**, which you can re-open to read the reasoning. The final answer is never cluttered with the raw `<think>` text.
 
 ### Find in a conversation (Cmd+F)

@@ -59,6 +59,7 @@ import {
   serializeConversationParams,
 } from "../lib/conversation-params";
 import { logDiag } from "../lib/diagnostics";
+import { shownText } from "../lib/copy-text";
 import { useAgentSettings } from "../hooks/useAgentSettings";
 import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useApprovalQueue } from "../hooks/useApprovalQueue";
@@ -1642,7 +1643,7 @@ export function ChatWindow({
             // Activate → dump the reply into the clipboard as a starting point.
             // Strict v1.3: no auto-resubmit, no conversation creation.
             try {
-              navigator.clipboard.writeText(quickToast.reply).catch((err) =>
+              navigator.clipboard.writeText(shownText(quickToast.reply)).catch((err) =>
                 logDiag({
                   level: "info",
                   source: "chat-window",

@@ -13,6 +13,7 @@ import type { Message, MemoryScope } from "../types";
 import type { AgentStatus } from "../lib/agent-loop";
 import { saveMemory } from "../lib/memory-client";
 import { logDiag } from "../lib/diagnostics";
+import { copyShownText, shownText } from "../lib/copy-text";
 import { getReplyStat, subscribeReplyStats } from "../lib/reply-stats";
 import {
   renderMarkdown,
@@ -339,14 +340,6 @@ function UserContent({ content }: { content: string }) {
   );
 }
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function MessageActions({
   msg,
@@ -369,7 +362,7 @@ function MessageActions({
         className="msg-action"
         title="Copy message text"
         onClick={async () => {
-          const ok = await copyText(msg.content);
+          const ok = await copyShownText(msg.content);
           if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
@@ -1261,7 +1254,7 @@ export function MessageList({
         const code = dlBtn.closest(".code-block")?.querySelector("pre code");
         if (!code) return;
         const name = dlBtn.getAttribute("data-filename") || "snippet.txt";
-        const blob = new Blob([code.textContent ?? ""], {
+        const blob = new Blob([shownText(code.textContent ?? "")], {
           type: "text/plain;charset=utf-8",
         });
         const href = URL.createObjectURL(blob);
@@ -1280,7 +1273,7 @@ export function MessageList({
       if (!(btn instanceof HTMLElement)) return;
       const code = btn.closest(".code-block")?.querySelector("pre code");
       if (!code) return;
-      const ok = await copyText(code.textContent ?? "");
+      const ok = await copyShownText(code.textContent ?? "");
       if (!ok) return;
       btn.classList.add("copied");
       btn.textContent = "Copied";

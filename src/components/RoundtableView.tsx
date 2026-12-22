@@ -14,6 +14,7 @@ import {
 import { EmptyState } from "./EmptyState";
 import { CollapsibleSidebar } from "./CollapsibleSidebar";
 import { api } from "../lib/tauri-api";
+import { shownText } from "../lib/copy-text";
 import { Button, Input, Spinner, Badge } from "./ui";
 import { usePersistedState } from "../hooks/usePersistedState";
 import { useSettingsGetter } from "../contexts/SettingsContext";
@@ -1352,7 +1353,7 @@ export function RoundtableView() {
       .map((t) => `**${t.speaker}:** ${t.text}`)
       .join("\n\n");
     void navigator.clipboard.writeText(
-      `# Roundtable — ${run.config?.topic ?? ""}\n\n${md}`,
+      shownText(`# Roundtable — ${run.config?.topic ?? ""}\n\n${md}`),
     );
   }, [run.turns, run.config]);
 
