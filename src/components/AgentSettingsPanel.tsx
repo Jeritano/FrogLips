@@ -198,7 +198,7 @@ export function AgentSettingsPanel({
       <div className="agent-settings-row">
         <span
           className="agent-settings-label"
-          title="The folder the agent reads and writes in (its file-access root) — not the app or project identity. Set… changes it; Use home folder clears it. Changing it also ends the session approvals below."
+          title="The folder the agent's file tools read and write in, and where its shell commands start — not the app or project identity. Set… changes it; Use home folder clears it. Changing it also ends the session approvals below."
         >
           Agent workspace:
         </span>
