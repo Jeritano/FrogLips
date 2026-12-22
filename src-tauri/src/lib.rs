@@ -157,6 +157,10 @@ pub fn run() {
         .filter(|p| p.exists())
         .map(std::fs::read_to_string);
     let persisted = settings::load();
+    // The sandbox keeps away from the model servers saved backends name here.
+    custom_backend::register_loopback_ports(
+        persisted.custom_backends.as_deref().unwrap_or_default(),
+    );
     // Apply the outbound proxy (if configured) before any HTTP client is built,
     // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());

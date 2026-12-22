@@ -754,25 +754,32 @@ fn child_profile_reading(
     p
 }
 
-/// The ports of the app's model servers that are not Ollama's fixed one, by
-/// owner, while each one runs.
-static MODEL_SERVER_PORTS: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u16>> =
+/// The ports of the app's model servers and other local services that are
+/// not Ollama's fixed one, by owner, while each one is in use.
+static MODEL_SERVER_PORTS: parking_lot::Mutex<std::collections::BTreeMap<&'static str, Vec<u16>>> =
     parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 /// Record (`Some`) or forget (`None`) the port the app's model server `owner`
 /// listens on, so shell, code and AppleScript children cannot reach its API.
 pub fn set_model_server_port(owner: &'static str, port: Option<u16>) {
-    let mut ports = MODEL_SERVER_PORTS.lock();
-    match port {
-        Some(p) => ports.insert(owner, p),
-        None => ports.remove(owner),
-    };
+    set_model_server_ports(owner, port.as_slice());
 }
 
-/// Ollama's port, and the ports [`set_model_server_port`] recorded.
+/// [`set_model_server_port`] for an owner with several ports; an empty list
+/// forgets them all.
+pub fn set_model_server_ports(owner: &'static str, ports: &[u16]) {
+    let mut map = MODEL_SERVER_PORTS.lock();
+    if ports.is_empty() {
+        map.remove(owner);
+    } else {
+        map.insert(owner, ports.to_vec());
+    }
+}
+
+/// Ollama's port, and the ports [`set_model_server_ports`] recorded.
 fn model_server_ports() -> Vec<u16> {
     let mut out = vec![crate::backend_process::OLLAMA_PORT];
-    for p in MODEL_SERVER_PORTS.lock().values() {
+    for p in MODEL_SERVER_PORTS.lock().values().flatten() {
         if !out.contains(p) {
             out.push(*p);
         }
@@ -4708,6 +4715,21 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
             assert!(real.contains(want), "{want}");
         }
         drop(d);
+    }
+
+    #[test]
+    fn an_owner_with_several_ports_registers_and_forgets_them_together() {
+        // Ports no other test registers.
+        let (a, b) = (65011, 65012);
+        set_model_server_ports("test-several", &[a, b]);
+        let ports = model_server_ports();
+        assert!(ports.contains(&a) && ports.contains(&b), "{ports:?}");
+        let rules = model_server_rules(&ports);
+        assert!(rules.contains("(remote ip \"*:65011\")"), "{rules}");
+        set_model_server_ports("test-several", &[b]);
+        assert!(!model_server_ports().contains(&a));
+        set_model_server_ports("test-several", &[]);
+        assert!(!model_server_ports().contains(&b));
     }
 
     /// The model servers' ports are refused on every address, with or

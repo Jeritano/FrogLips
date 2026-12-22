@@ -353,6 +353,59 @@ pub fn check_key_transport(base: &str, allow_http_key: Option<bool>) -> Result<(
     )
 }
 
+/// The ports of this Mac that `backends` name by a loopback address.
+fn loopback_ports(backends: &[settings::CustomBackend]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for b in backends {
+        let Ok(url) = url::Url::parse(b.base_url.trim()) else {
+            continue;
+        };
+        let on_this_mac = url.host_str().is_some_and(net::is_loopback_host);
+        if let Some(port) = url.port_or_known_default().filter(|_| on_this_mac) {
+            if !out.contains(&port) {
+                out.push(port);
+            }
+        }
+    }
+    out
+}
+
+/// Keep shell, code and AppleScript children away from the servers the saved
+/// backends name on this Mac, as from the app's own model servers.
+pub fn register_loopback_ports(backends: &[settings::CustomBackend]) {
+    crate::agent::shell::set_model_server_ports("custom-backends", &loopback_ports(backends));
+}
+
+/// Ok when a request to `base` may go out. On this Mac, every program
+/// listening on its port must run outside the agent sandbox and be one the
+/// listener check can name; a key goes only to one installed where that
+/// sandbox cannot change it. A port nothing listens on is left to fail as a
+/// connection would.
+async fn check_loopback_listener(base: &str, with_key: bool) -> Result<()> {
+    use crate::listener::{self, Refusal, Want};
+    let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
+    let host = url.host_str().unwrap_or_default();
+    if !net::is_loopback_host(host) {
+        return Ok(());
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return Ok(());
+    };
+    match listener::check_async(port, Want::Any).await {
+        Ok(()) | Err(Refusal::NotListening) => Ok(()),
+        Err(Refusal::Untrusted(_)) if !with_key => Ok(()),
+        Err(r) => {
+            let what = if with_key {
+                "Not sent (with this backend's API key)"
+            } else {
+                "Not sent"
+            };
+            let addr = format!("{host}:{port}");
+            Err(anyhow!("{what}: {}", r.message("the model server", &addr)))
+        }
+    }
+}
+
 fn base_host(base: &str) -> Result<String> {
     let url = url::Url::parse(base).map_err(|e| anyhow!("invalid base_url: {e}"))?;
     url.host_str()
@@ -485,6 +538,10 @@ async fn chat_stream_inner(
             .try_state::<crate::commands::llmpm::LlmpmState>()
             .ok_or_else(|| anyhow!("llmpm is not available"))?;
         key = Some(crate::commands::llmpm::live_token(&state, &base).map_err(|e| anyhow!(e))?);
+    } else {
+        // The llmpm server is checked above by process and launch secret.
+        let with_key = key.as_deref().is_some_and(|k| !k.is_empty());
+        check_loopback_listener(&base, with_key).await?;
     }
     // Per-call model wins (OpenRouter picks any catalogue model with one
     // shared backend); fall back to the backend's stored model.
@@ -1056,6 +1113,90 @@ mod tests {
         }
         for base in ["https://api.example.com", "http://127.0.0.1:1234"] {
             assert!(configured_backend(backend(base), key()).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_ports_saved_backends_name_on_this_mac_are_the_ones_registered() {
+        let ports = loopback_ports(&[
+            backend("http://127.0.0.1:1234"),
+            backend("http://localhost:8080/"),
+            backend("http://[::1]:1337"),
+            backend("http://127.0.0.2:1234"),
+            backend("http://localhost"),
+            backend("http://192.168.1.5:8000"),
+            backend("https://api.example.com"),
+            backend("not a url"),
+        ]);
+        assert_eq!(ports, vec![1234, 8080, 1337, 80]);
+    }
+
+    #[test]
+    fn every_send_checks_the_listener_unless_the_launch_secret_does() {
+        let src = include_str!("custom_backend.rs");
+        let f = &src[src.find("async fn chat_stream_inner(").unwrap()..];
+        let check = f
+            .find("check_loopback_listener(&base, with_key).await?")
+            .unwrap();
+        assert!(check < f.find(".bearer_auth(").unwrap());
+        assert!(check < f.find("client.post(").unwrap());
+        let settings = include_str!("settings.rs");
+        assert!(settings.contains("crate::custom_backend::register_loopback_ports("));
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("custom_backend::register_loopback_ports("));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_key_goes_only_to_a_listener_the_sandbox_cannot_have_changed() {
+        use crate::listener::test_support::{free_port, nc};
+        // A system program: anything may go to it.
+        let port = free_port();
+        let _system = nc(port, Some("127.0.0.1"), None);
+        for base in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+        ] {
+            check_loopback_listener(&base, true).await.unwrap();
+        }
+        // This test binary is built where the sandbox can write.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let err = check_loopback_listener(&base, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("API key") && err.contains("can change"),
+            "{err}"
+        );
+        check_loopback_listener(&base, false).await.unwrap();
+        // Nothing listening: the connection fails on its own.
+        let free = format!("http://127.0.0.1:{}", free_port());
+        check_loopback_listener(&free, true).await.unwrap();
+        // Not on this Mac: not checked here.
+        check_loopback_listener("https://api.example.com", true)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn nothing_goes_to_a_listener_started_inside_the_sandbox() {
+        use crate::listener::test_support::{free_port, nc};
+        let port = free_port();
+        let _caged = nc(
+            port,
+            Some("127.0.0.1"),
+            Some("(version 1)\n(allow default)\n"),
+        );
+        let base = format!("http://127.0.0.1:{port}");
+        for with_key in [false, true] {
+            let err = check_loopback_listener(&base, with_key)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("inside a macOS sandbox"), "{err}");
         }
     }
 
