@@ -388,6 +388,8 @@ struct Refusals {
     mount: bool,
     /// A signal to a process outside the command's sandbox was refused.
     signal: bool,
+    /// A connection to a local socket was refused.
+    socket: bool,
 }
 
 /// Whether lowercased `low`, one line of output that reports a refusal, is
@@ -463,6 +465,11 @@ fn refusals(stderr: &str) -> Refusals {
         if !low.contains("operation not permitted") && !low.contains("eperm") {
             continue;
         }
+        // A refused connection names the socket, which is no write.
+        if found.iter().any(|p| is_socket(p)) {
+            r.socket = true;
+            continue;
+        }
         for p in found {
             if !r.paths.contains(&p) && r.paths.len() < 3 {
                 r.paths.push(p);
@@ -471,6 +478,17 @@ fn refusals(stderr: &str) -> Refusals {
     }
     r
 }
+
+/// Whether `p` is a local socket.
+fn is_socket(p: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket())
+}
+
+const SOCKET_NOTE: &str = "the sandbox refuses connecting to local sockets outside the \
+     command's own temporary folder (name lookups and the system log excepted), so local \
+     servers such as Docker, tmux or an editor can't be driven from commands. Run the \
+     command in your own terminal.";
 
 /// The nearest folder at or above `p` that exists.
 fn existing_folder(p: &Path) -> Option<PathBuf> {
@@ -488,6 +506,13 @@ fn explain(
     rows: &ProtectedRows,
 ) -> Option<String> {
     let shown = p.display();
+    if rows.cage_blocks_read(p) {
+        return Some(format!(
+            "{shown} holds private data (keys, tokens, passwords, history, mail, messages, \
+             browser or app data), so commands can neither read nor change it. Use it in your \
+             own terminal."
+        ));
+    }
     if rows.cage_blocks_write(p) {
         return Some(format!(
             "{shown} is protected: programs outside the sandbox later run or load it, so \
@@ -637,6 +662,9 @@ fn note_with(
     if found.signal {
         notes.push(SIGNAL_NOTE.into());
     }
+    if found.socket {
+        notes.push(SOCKET_NOTE.into());
+    }
     if let Workspace::None(Some(why)) = &scope.workspace {
         if !notes.is_empty() {
             notes.push(format!(
@@ -696,6 +724,19 @@ mod tests {
         );
         assert!(noted.contains("is protected"), "{noted}");
         assert!(!noted.contains(GRANT_PLACE), "{noted}");
+        // A file the sandbox also keeps from being read is private data,
+        // not a startup file.
+        for secret in [".aws/credentials", ".ssh/id_test", ".ssh"] {
+            let p = home.join(secret);
+            let noted = note_with(
+                format!("cat: {}: Operation not permitted", p.display()),
+                &scope,
+                Some(&home),
+                &rows,
+            );
+            assert!(noted.contains("neither read nor change"), "{noted}");
+            assert!(!noted.contains("run or load"), "{noted}");
+        }
         // The home folder's settings area can't be added.
         let cfg = home.join(".config/tool/x.json");
         std::fs::create_dir_all(home.join(".config")).unwrap();
@@ -784,6 +825,37 @@ mod tests {
             &rows,
         );
         assert!(n.contains("writing") && !n.contains("mounting"), "{n}");
+    }
+
+    /// A refused connection to a local socket is explained as one, not as
+    /// a refused write to the socket's path.
+    #[test]
+    fn a_refused_socket_connection_is_no_write() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(t.path()).unwrap();
+        let home = dir.join("h");
+        std::fs::create_dir_all(home.join("proj")).unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = scope_for(&home, &rows, Workspace::Folder(home.join("proj")));
+        let sock = dir.join("s.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let line = format!(
+            "dial unix {}: connect: operation not permitted",
+            sock.display()
+        );
+        let n = note_with(line.clone(), &scope, Some(&home), &rows);
+        assert!(n.contains("local sockets"), "{n}");
+        assert!(!n.contains("writing"), "{n}");
+        // A plain file at a path is still a refused write.
+        let file = dir.join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+        let n = note_with(
+            format!("sh: {}: Operation not permitted", file.display()),
+            &scope,
+            Some(&home),
+            &rows,
+        );
+        assert!(!n.contains("local sockets"), "{n}");
     }
 
     /// A refused signal gets its own note, as each shell and `kill` print

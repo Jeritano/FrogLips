@@ -2389,6 +2389,13 @@ impl ProtectedRows {
         self.blocks_read(p) || manifest().in_write_protected_dir(p) || self.cage_blocks_write(p)
     }
 
+    /// What the shell cage's profile denies reading as well as writing: the
+    /// `sandboxDeny` rows.
+    pub fn cage_blocks_read(&self, p: &Path) -> bool {
+        let p = &without_data_volume_prefix(p);
+        self.sandbox_deny.iter().any(|r| path_under(p, r))
+    }
+
     /// What the shell cage's profile denies writing wherever the workspace
     /// and the other writable places are, and only that: every write and
     /// `sandboxDeny` row, the links on the way to a row, startup-code
