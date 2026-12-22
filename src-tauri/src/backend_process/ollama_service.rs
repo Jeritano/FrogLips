@@ -620,6 +620,11 @@ mod tests {
         if std::env::var_os("FROGLIPS_FAKE_OLLAMA_EXIT").is_some() {
             return;
         }
+        // Never outlives a test that failed before stopping it.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(120));
+            std::process::exit(0);
+        });
         if let Some(ms) = std::env::var("FROGLIPS_FAKE_OLLAMA_DELAY_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -658,22 +663,29 @@ mod tests {
         }
     }
 
-    /// Stop the stand-ins listening on `port`.
+    /// Stops the stand-ins listening on its port when dropped, also when a
+    /// test fails.
     #[cfg(target_os = "macos")]
-    fn stop_stand_ins(port: u16) {
-        for pid in crate::listener::listening_pids(port) {
-            if pid != std::process::id() {
-                // SAFETY: plain syscall on a stand-in this test started.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    struct StandIns(u16);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for StandIns {
+        fn drop(&mut self) {
+            for pid in crate::listener::listening_pids(self.0) {
+                if pid != std::process::id() {
+                    // SAFETY: plain syscall on a stand-in this test started.
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
                 }
             }
         }
     }
 
-    /// A stand-in started on a free port and listening there, with its record.
+    /// A stand-in started on a free port and listening there, with its record
+    /// and what stops it.
     #[cfg(target_os = "macos")]
-    async fn running_stand_in(dir: &Path) -> (Service, Started) {
+    async fn running_stand_in(dir: &Path) -> (Service, Started, StandIns) {
         // Another test may take the free port first; the stand-in then exits.
         for _ in 0..5 {
             let service = fake_service(dir, free_port());
@@ -683,8 +695,9 @@ mod tests {
             let Some(started) = read_record(&service.record) else {
                 continue;
             };
+            let stop = StandIns(service.port);
             if crate::listener::listening_pids(service.port).contains(&started.pid) {
-                return (service, started);
+                return (service, started, stop);
             }
         }
         panic!("no free port held long enough");
@@ -760,7 +773,7 @@ mod tests {
     async fn a_started_service_counts_only_when_its_own_process_holds_the_port() {
         let dir = temp_dir();
         crate::net::set_proxy(None);
-        let (service, started) = running_stand_in(&dir.0).await;
+        let (service, started, _stop) = running_stand_in(&dir.0).await;
         let wait = Duration::from_millis(500);
         assert_eq!(
             came_up(service.port, Some(&started), wait).await,
@@ -792,7 +805,6 @@ mod tests {
         let free = free_port();
         assert_eq!(came_up(free, Some(&other), wait).await, CameUp::Late);
         assert_eq!(came_up(free, None, wait).await, CameUp::Exited);
-        stop_stand_ins(service.port);
     }
 
     #[cfg(target_os = "macos")]
@@ -800,7 +812,7 @@ mod tests {
     async fn a_restarted_service_that_takes_a_while_to_listen_is_restarted() {
         let dir = temp_dir();
         crate::net::set_proxy(None);
-        let (first, _) = running_stand_in(&dir.0).await;
+        let (first, _, _stop) = running_stand_in(&dir.0).await;
         let slow = fake_service_with(
             &dir.0,
             first.port,
@@ -814,7 +826,6 @@ mod tests {
             std::fs::read_to_string(dir.0.join("proxy-seen")).unwrap(),
             TOR
         );
-        stop_stand_ins(first.port);
     }
 
     #[cfg(target_os = "macos")]
@@ -822,7 +833,7 @@ mod tests {
     async fn a_restarted_service_counts_even_when_its_record_cannot_be_written() {
         let dir = temp_dir();
         crate::net::set_proxy(None);
-        let (service, _) = running_stand_in(&dir.0).await;
+        let (service, _, _stop) = running_stand_in(&dir.0).await;
         let tmp = service.record.with_extension("json.tmp");
         std::fs::create_dir_all(tmp.join("blocked")).unwrap();
         crate::net::set_proxy(Some(TOR.into()));
@@ -830,7 +841,6 @@ mod tests {
         crate::net::set_proxy(None);
         assert_eq!(got, Restart::Restarted);
         assert!(read_record(&service.record).is_none());
-        stop_stand_ins(service.port);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -839,7 +849,7 @@ mod tests {
     async fn a_restarted_service_that_exits_at_once_says_so_without_waiting() {
         let dir = temp_dir();
         crate::net::set_proxy(None);
-        let (first, _) = running_stand_in(&dir.0).await;
+        let (first, _, _stop) = running_stand_in(&dir.0).await;
         let quits = fake_service_with(&dir.0, first.port, &[("FROGLIPS_FAKE_OLLAMA_EXIT", "1")]);
         crate::net::set_proxy(Some(TOR.into()));
         let began = std::time::Instant::now();
