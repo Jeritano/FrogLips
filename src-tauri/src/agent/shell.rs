@@ -2736,6 +2736,12 @@ mod tests {
 
     #[test]
     fn run_shell_gives_reading_commands_the_reading_rules() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "run_shell_gives_reading_commands_the_reading_rules",
+        ) else {
+            return;
+        };
         if !sandbox_active() {
             return;
         }
@@ -2794,16 +2800,11 @@ mod tests {
         // Build settings the cage leaves to builds, reached through links in
         // the workspace, stay unread by searches that follow links and by
         // values attached to options, also once the user approved the line.
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
         let m2 = home.join(".m2");
-        let made_m2 = !m2.exists();
         std::fs::create_dir_all(&m2).unwrap();
         let settings = m2.join("settings.xml");
-        let had_settings = settings.exists();
-        if !had_settings {
-            let pass = format!("<password>{}{}</password>\n", "dummy-m2-", "pass");
-            std::fs::write(&settings, pass).unwrap();
-        }
+        let pass = format!("<password>{}{}</password>\n", "dummy-m2-", "pass");
+        std::fs::write(&settings, pass).unwrap();
         std::os::unix::fs::symlink(&settings, ws.join("conf.xml")).unwrap();
         std::os::unix::fs::symlink(&m2, ws.join("m2")).unwrap();
         let mut lines = vec![
@@ -2835,12 +2836,6 @@ mod tests {
                     assert!(!out.contains(leak), "{c} (asked: {asked}): {out}");
                 }
             }
-        }
-        if !had_settings {
-            std::fs::remove_file(&settings).unwrap();
-        }
-        if made_m2 {
-            let _ = std::fs::remove_dir(&m2);
         }
         // Other commands, such as a build reading the project's own `.env`,
         // still read it.
@@ -2917,11 +2912,19 @@ mod tests {
 
     #[test]
     fn helper_children_still_cannot_read_protected_files() {
+        use std::os::unix::fs::DirBuilderExt;
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "helper_children_still_cannot_read_protected_files",
+        ) else {
+            return;
+        };
         assert!(sandbox_active(), "{:?}", sandbox_status());
-        let home = dirs::home_dir().unwrap();
-        let tag = format!("helper-{}", std::process::id());
-        let key = home.join(".ssh").join(&tag);
-        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        let key = home.join(".ssh/helper");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(key.parent().unwrap())
+            .unwrap();
         std::fs::write(&key, "private words\n").unwrap();
         let open_dir = tempfile::tempdir().unwrap();
         let open = open_dir.path().join("notes.txt");
@@ -2940,7 +2943,6 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         let refused = cat(&key);
-        std::fs::remove_file(&key).unwrap();
         assert!(!refused.contains("private words"), "{refused}");
         assert_eq!(cat(&open), "open words\n");
     }

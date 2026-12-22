@@ -1888,8 +1888,10 @@ async fn changes_a_refused_file(
 #[cfg(test)]
 mod tests {
     //! Every case uses real repositories. A setting that could start a program
-    //! points at a command that only creates a marker file.
+    //! points at a command that only creates a marker file. Cases that need
+    //! repositories in the home folder run in a throwaway one.
     use super::*;
+    use crate::util::in_throwaway_home;
     use std::cell::{Cell, RefCell};
 
     thread_local! {
@@ -2429,8 +2431,13 @@ mod tests {
 
     #[test]
     fn a_git_file_naming_a_git_folder_elsewhere_is_refused() {
+        let Some(home) = in_throwaway_home(
+            module_path!(),
+            "a_git_file_naming_a_git_folder_elsewhere_is_refused",
+        ) else {
+            return;
+        };
         let lab = Lab::new();
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
         let tag = format!("hist-{}", std::process::id());
         let area = home.join(".config").join(&tag);
         let docs = home.join("Documents").join(&tag);
@@ -2469,8 +2476,6 @@ mod tests {
                 }
             }
         }
-        std::fs::remove_dir_all(&area).unwrap();
-        std::fs::remove_dir_all(&docs).unwrap();
     }
 
     /// `command` through `run_shell`, as the agent runs it, in `dir`.
@@ -2492,8 +2497,13 @@ mod tests {
 
     #[test]
     fn a_git_link_naming_a_git_folder_elsewhere_is_refused() {
+        let Some(home) = in_throwaway_home(
+            module_path!(),
+            "a_git_link_naming_a_git_folder_elsewhere_is_refused",
+        ) else {
+            return;
+        };
         let lab = Lab::new();
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
         let tag = format!("link-{}", std::process::id());
         let area = home.join(".config").join(&tag);
         let docs = home.join("Documents").join(&tag);
@@ -2558,14 +2568,17 @@ mod tests {
             let shown = shell_run(&lab, &kept, "git show HEAD:f.txt").unwrap();
             assert!(shown.contains("six"), "{shown}");
         }
-        std::fs::remove_dir_all(&area).unwrap();
-        std::fs::remove_dir_all(&docs).unwrap();
     }
 
     #[test]
     fn a_git_folder_that_takes_history_from_elsewhere_is_refused() {
+        let Some(home) = in_throwaway_home(
+            module_path!(),
+            "a_git_folder_that_takes_history_from_elsewhere_is_refused",
+        ) else {
+            return;
+        };
         let lab = Lab::new();
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
         let area = home
             .join(".config")
             .join(format!("alt-{}", std::process::id()));
@@ -2624,7 +2637,6 @@ mod tests {
             .with_tools(guarded(&local, "git log --oneline"))
             .unwrap_err();
         assert!(err.contains("takes history from"), "{err}");
-        std::fs::remove_dir_all(&area).unwrap();
     }
 
     #[test]
@@ -2655,6 +2667,12 @@ mod tests {
 
     #[test]
     fn a_home_work_tree_leaves_out_each_refused_index_entry_by_its_spelling() {
+        let Some(home) = in_throwaway_home(
+            module_path!(),
+            "a_home_work_tree_leaves_out_each_refused_index_entry_by_its_spelling",
+        ) else {
+            return;
+        };
         let lab = Lab::new();
         let dir = lab.repo("r");
         let gradle = ".gradle/gradle.propertie\u{17f}";
@@ -2662,7 +2680,6 @@ mod tests {
             write(dir.join(name), "x\n");
         }
         git(&dir, &["add", "."]);
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
         let specs = |root: Option<&Path>| {
             let _g = super::super::workspace::WS_TEST_LOCK.lock();
             super::super::workspace::set_root_for_tests(root.map(|r| r.to_string_lossy().into()))
@@ -2705,7 +2722,6 @@ mod tests {
         std::fs::create_dir_all(&inside).unwrap();
         let s = specs(Some(&inside));
         assert!(!settings.iter().any(|w| s.iter().any(|x| x == w)), "{s:?}");
-        std::fs::remove_dir_all(&inside).unwrap();
     }
 
     #[test]
