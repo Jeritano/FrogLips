@@ -11,9 +11,11 @@
 //! per-sender rate limit before anything is emitted, and `room_passes()`,
 //! which admits direct messages only unless the channel opted in to groups
 //! (and then only when the bot is mentioned). The gateway refuses to start a
-//! channel with an empty allowlist (fail closed). Replies are sent only to a
-//! conversation an allowed sender opened, with links defanged and room-wide
-//! mentions broken (Discord, Slack and Matrix replies mention nobody at all).
+//! channel with an empty allowlist (fail closed). A reply names the accepted
+//! message it answers and is sent only to that message's conversation, under
+//! the rules for that message's kind (direct or group), with links defanged
+//! and room-wide mentions broken (Discord, Slack and Matrix replies mention
+//! nobody at all).
 //! Secrets (bot tokens / passwords) live in the Keychain (`messaging:<channel>`), never in
 //! events or settings, and are scrubbed from every status and error string.
 
@@ -31,6 +33,7 @@ pub use defang::defang_reply;
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::FutureExt;
 use once_cell::sync::Lazy;
@@ -45,8 +48,10 @@ const RATE_MAX: u32 = 20;
 const RATE_WINDOW_SECS: i64 = 60;
 /// Longest inbound text handed to the agent.
 const MAX_INBOUND_CHARS: usize = 20_000;
-/// How long a conversation stays eligible for replies after its last message.
+/// How long an accepted message stays eligible for a reply.
 const SEEN_TTL_SECS: i64 = 24 * 3600;
+/// Most accepted messages kept answerable at once; the oldest go first.
+const MAX_OPEN: usize = 4096;
 
 /// The channels the gateway knows how to run.
 pub const CHANNELS: &[&str] = &[
@@ -78,8 +83,8 @@ struct Registry {
     cfg_fp: HashMap<String, String>,   // channel -> config fingerprint (for hot-reload)
     /// channel -> secret strings to scrub from status text.
     secrets: HashMap<String, Vec<String>>,
-    /// (channel, target, sender) conversations opened by an accepted message.
-    seen: HashMap<String, Opened>,
+    /// reply id -> the accepted message a reply with that id answers.
+    open: HashMap<String, Opened>,
     /// channel -> the proxy its connections were opened under (`None` = direct).
     proxy_at: HashMap<String, Option<String>>,
     /// The app the channels were started for, to start them again after a
@@ -89,13 +94,16 @@ struct Registry {
 
 static REG: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
 
-/// A conversation an accepted message opened.
-#[derive(Clone, Copy, Debug)]
+/// An accepted message a reply may answer.
+#[derive(Clone, Debug)]
 struct Opened {
-    /// When the last accepted message in it arrived (unix seconds).
+    /// Its conversation: channel, target and sender ([`seen_key`]).
+    conversation: String,
+    /// When it arrived (unix seconds).
     at: i64,
-    /// A group room, where everyone in the room reads the reply.
-    group: bool,
+    /// It came as a direct message. False for a group room, where everyone
+    /// in the room reads the reply.
+    direct: bool,
 }
 
 /// Install the process-wide rustls provider once, before any networking, so
@@ -342,6 +350,8 @@ struct Inbound {
     text: String,
     /// False for a group room: its work stops when group answers are turned off.
     is_direct: bool,
+    /// The id a reply to this message must name.
+    reply_to: String,
 }
 
 /// Allowlist + rate-limit gate. Connectors MUST call this before emitting; it
@@ -430,33 +440,83 @@ fn seen_key(channel: &str, target: &str, sender: &str) -> String {
     format!("{channel}\u{1f}{target}\u{1f}{sender}")
 }
 
-/// Record that an accepted message opened (or continued) a conversation. A
-/// conversation seen in a group room stays a group one.
-fn note_opened(r: &mut Registry, key: String, now: i64, is_direct: bool) {
-    if r.seen.len() > 1024 {
-        r.seen.retain(|_, o| now - o.at < SEEN_TTL_SECS);
-        if r.seen.len() > 4096 {
-            r.seen.clear();
-        }
+static REPLY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh id for one accepted message: unique in this process and not
+/// guessable.
+fn new_reply_id() -> String {
+    use std::fmt::Write;
+    let mut random = [0u8; 16];
+    let _ = getrandom::getrandom(&mut random);
+    let mut id = format!("{:x}-", REPLY_SEQ.fetch_add(1, Ordering::Relaxed));
+    for b in random {
+        let _ = write!(id, "{b:02x}");
     }
-    let was_group = r
-        .seen
-        .get(&key)
-        .is_some_and(|o| o.group && now - o.at < SEEN_TTL_SECS);
-    let group = !is_direct || was_group;
-    r.seen.insert(key, Opened { at: now, group });
+    id
 }
 
-/// Forget the group-room conversations of `channel`, so replies still on their
+/// Record an accepted message in `conversation` ([`seen_key`]) and return the
+/// id a reply to it names. Each message keeps its own kind, so a reply is
+/// held to the rules of the message it answers, whatever came later.
+fn note_opened(r: &mut Registry, conversation: String, now: i64, is_direct: bool) -> String {
+    if r.open.len() > 1024 {
+        r.open.retain(|_, o| now - o.at < SEEN_TTL_SECS);
+    }
+    if r.open.len() >= MAX_OPEN {
+        let mut by_age: Vec<(i64, String)> =
+            r.open.iter().map(|(id, o)| (o.at, id.clone())).collect();
+        by_age.sort_unstable();
+        let extra = r.open.len() - MAX_OPEN * 3 / 4;
+        for (_, id) in by_age.into_iter().take(extra) {
+            r.open.remove(&id);
+        }
+    }
+    let id = new_reply_id();
+    r.open.insert(
+        id.clone(),
+        Opened {
+            conversation,
+            at: now,
+            direct: is_direct,
+        },
+    );
+    id
+}
+
+/// Forget the group-room messages of `channel`, so replies still on their
 /// way to a group room are refused.
 fn forget_group_rooms(r: &mut Registry, channel: &str) {
     let prefix = format!("{channel}\u{1f}");
-    r.seen.retain(|k, o| !(o.group && k.starts_with(&prefix)));
+    r.open
+        .retain(|_, o| o.direct || !o.conversation.starts_with(&prefix));
+}
+
+/// Record an accepted message and build its inbound event, which carries the
+/// id a reply to it must name.
+fn open_message(
+    r: &mut Registry,
+    channel: &str,
+    target: &str,
+    sender: &str,
+    sender_name: &str,
+    text: &str,
+    is_direct: bool,
+) -> Inbound {
+    let reply_to = note_opened(r, seen_key(channel, target, sender), now_unix(), is_direct);
+    Inbound {
+        channel: channel.to_string(),
+        target: target.to_string(),
+        sender: sender.to_string(),
+        sender_name: sender_name.chars().take(200).collect(),
+        text: text.chars().take(MAX_INBOUND_CHARS).collect(),
+        is_direct,
+        reply_to,
+    }
 }
 
 /// Emit an accepted inbound message + bump the accepted counter. Records the
-/// conversation so a reply to it is allowed while the sender stays allowed,
-/// and, for a group room (`is_direct` false), while group answers stay on.
+/// message so a reply to it is allowed while the sender stays allowed, and,
+/// for a group room (`is_direct` false), while group answers stay on.
 pub fn emit(
     ctx: &GwCtx,
     target: &str,
@@ -465,31 +525,22 @@ pub fn emit(
     text: &str,
     is_direct: bool,
 ) {
-    let now = now_unix();
-    {
+    let event = {
         let mut r = REG.lock();
         if let Some(s) = r.status.get_mut(&ctx.channel) {
             s.messages_accepted += 1;
         }
-        note_opened(
+        open_message(
             &mut r,
-            seen_key(&ctx.channel, target, sender),
-            now,
-            is_direct,
-        );
-    }
-    let text: String = text.chars().take(MAX_INBOUND_CHARS).collect();
-    let _ = ctx.app.emit(
-        "messaging://inbound",
-        Inbound {
-            channel: ctx.channel.clone(),
-            target: target.to_string(),
-            sender: sender.to_string(),
-            sender_name: sender_name.chars().take(200).collect(),
+            &ctx.channel,
+            target,
+            sender,
+            sender_name,
             text,
             is_direct,
-        },
-    );
+        )
+    };
+    let _ = ctx.app.emit("messaging://inbound", event);
 }
 
 pub fn bump_blocked(channel: &str) {
@@ -815,7 +866,7 @@ pub fn save_state(channel: &str, kind: &str, text: &str) {
     }
 }
 
-/// Stop a channel and forget its open conversations, so replies still queued
+/// Stop a channel and forget its accepted messages, so replies still queued
 /// for it are refused.
 pub fn stop(channel: &str) {
     let mut r = REG.lock();
@@ -825,7 +876,7 @@ pub fn stop(channel: &str) {
     r.cfg_fp.remove(channel);
     r.proxy_at.remove(channel);
     let prefix = format!("{channel}\u{1f}");
-    r.seen.retain(|k, _| !k.starts_with(&prefix));
+    r.open.retain(|_, o| !o.conversation.starts_with(&prefix));
     if let Some(s) = r.status.get_mut(channel) {
         s.running = false;
     }
@@ -859,34 +910,45 @@ pub async fn validate(channel: &str) -> Result<String, String> {
         .map_err(|e| scrub(&e, &secrets))
 }
 
-/// The conversation a reply may be delivered to, or why it may not. A reply
-/// goes only to a conversation an allowed sender opened on a channel that is
-/// still enabled, and to a group room only while the channel still answers in
-/// groups.
+/// One agent reply: where it goes and the accepted message it answers.
+struct Reply<'a> {
+    channel: &'a str,
+    target: &'a str,
+    /// The allowed sender whose message it answers.
+    sender: &'a str,
+    /// The id that message was emitted with.
+    reply_to: &'a str,
+    text: &'a str,
+}
+
+/// The accepted message a reply answers, or why it may not be sent. A reply
+/// goes only to the conversation of a recent message from a sender who is
+/// still allowed, on a channel that is still enabled, and in answer to a group
+/// message only while the channel still answers in groups.
 fn reply_check(
-    channel: &str,
-    target: &str,
-    sender: &str,
+    reply: &Reply<'_>,
     allowed: &HashSet<String>,
     fields: &Value,
 ) -> Result<Opened, String> {
+    let channel = reply.channel;
     if !channel_enabled(fields) {
         return Err(format!("{channel} is turned off; the reply was not sent"));
     }
-    if !sender_in(channel, allowed, sender) {
+    if !sender_in(channel, allowed, reply.sender) {
         return Err("the sender is no longer allowed; the reply was not sent".into());
     }
     let now = now_unix();
+    let conversation = seen_key(channel, reply.target, reply.sender);
     let opened = REG
         .lock()
-        .seen
-        .get(&seen_key(channel, target, sender))
-        .copied()
-        .filter(|o| now - o.at < SEEN_TTL_SECS);
+        .open
+        .get(reply.reply_to)
+        .filter(|o| o.conversation == conversation && now - o.at < SEEN_TTL_SECS)
+        .cloned();
     let Some(opened) = opened else {
         return Err("no recent message from this sender here; the reply was not sent".into());
     };
-    if opened.group && !groups_allowed(fields) {
+    if !opened.direct && !groups_allowed(fields) {
         return Err(format!(
             "{channel} no longer answers in group chats; the reply was not sent"
         ));
@@ -894,41 +956,83 @@ fn reply_check(
     Ok(opened)
 }
 
-/// Route an agent reply back to the originating platform, defanged.
-pub async fn send(channel: &str, target: &str, sender: &str, text: &str) -> Result<(), String> {
+/// Route an agent reply to the message `reply_to` back to the originating
+/// platform, defanged.
+pub async fn send(
+    channel: &str,
+    target: &str,
+    sender: &str,
+    reply_to: &str,
+    text: &str,
+) -> Result<(), String> {
     let (token, allowed, fields) = channel_config(channel)?;
-    let opened = reply_check(channel, target, sender, &allowed, &fields)?;
-    let safe = defang_reply(text);
-    let res = match channel {
-        "telegram" => telegram::send(&token, &fields, target, &safe).await,
-        // A Matrix room can gain members after it was judged direct, so a
-        // direct conversation is checked again before the reply is posted.
-        "matrix" => {
-            let private_with = (!opened.group).then_some(sender);
-            matrix::send(&token, &fields, target, &safe, private_with).await
-        }
-        "discord" => discord::send(&token, &fields, target, &safe).await,
-        "slack" => slack::send(&token, &fields, target, &safe).await,
-        "mattermost" => mattermost::send(&token, &fields, target, &safe).await,
-        "email" => email::send(&token, &fields, target, &safe).await,
-        _ => Err(format!("unknown channel: {channel}")),
+    let reply = Reply {
+        channel,
+        target,
+        sender,
+        reply_to,
+        text,
     };
-    res.map_err(|e| scrub(&e, &secret_pieces(&token)))
+    deliver(&reply, &token, &allowed, &fields).await
+}
+
+/// [`send`] once the channel's secret, allowlist and settings are read.
+async fn deliver(
+    reply: &Reply<'_>,
+    token: &str,
+    allowed: &HashSet<String>,
+    fields: &Value,
+) -> Result<(), String> {
+    let opened = reply_check(reply, allowed, fields)?;
+    let safe = defang_reply(reply.text);
+    let target = reply.target;
+    let res = match reply.channel {
+        "telegram" => telegram::send(token, fields, target, &safe).await,
+        // A Matrix room can gain members after a message in it was judged
+        // direct, so a reply to a direct message checks the room again.
+        "matrix" => {
+            let private_with = opened.direct.then_some(reply.sender);
+            matrix::send(token, fields, target, &safe, private_with).await
+        }
+        "discord" => discord::send(token, fields, target, &safe).await,
+        "slack" => slack::send(token, fields, target, &safe).await,
+        "mattermost" => mattermost::send(token, fields, target, &safe).await,
+        "email" => email::send(token, fields, target, &safe).await,
+        other => Err(format!("unknown channel: {other}")),
+    };
+    res.map_err(|e| scrub(&e, &secret_pieces(token)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A reply to the message `id` of `sender` in `target`.
+    pub(super) fn reply<'a>(
+        channel: &'a str,
+        target: &'a str,
+        sender: &'a str,
+        id: &'a str,
+    ) -> Reply<'a> {
+        Reply {
+            channel,
+            target,
+            sender,
+            reply_to: id,
+            text: "the answer",
+        }
+    }
+
     /// [`reply_check`]'s refusal, if any.
     fn reply_refusal(
         channel: &str,
         target: &str,
         sender: &str,
+        id: &str,
         allowed: &HashSet<String>,
         fields: &Value,
     ) -> Option<String> {
-        reply_check(channel, target, sender, allowed, fields).err()
+        reply_check(&reply(channel, target, sender, id), allowed, fields).err()
     }
 
     #[test]
@@ -1084,25 +1188,29 @@ mod tests {
 
     #[test]
     fn replies_go_only_to_open_conversations_of_allowed_senders() {
-        let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let allowed: HashSet<String> = ["u1".to_string(), "u2".to_string()].into_iter().collect();
         let on = serde_json::json!({ "enabled": true });
         let off = serde_json::json!({ "enabled": false });
         // Never opened: refused.
-        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
-        note_opened(
+        assert!(reply_refusal("discord", "room-a", "u1", "made-up", &allowed, &on).is_some());
+        let id = note_opened(
             &mut REG.lock(),
             seen_key("discord", "room-a", "u1"),
             now_unix(),
             true,
         );
-        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_none());
+        assert!(reply_refusal("discord", "room-a", "u1", &id, &allowed, &on).is_none());
+        // The id answers only its own conversation.
+        assert!(reply_refusal("discord", "room-b", "u1", &id, &allowed, &on).is_some());
+        assert!(reply_refusal("discord", "room-a", "u2", &id, &allowed, &on).is_some());
+        assert!(reply_refusal("slack", "room-a", "u1", &id, &allowed, &on).is_some());
         // Channel turned off, or sender removed: refused.
-        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &off).is_some());
+        assert!(reply_refusal("discord", "room-a", "u1", &id, &allowed, &off).is_some());
         let none: HashSet<String> = HashSet::new();
-        assert!(reply_refusal("discord", "room-a", "u1", &none, &on).is_some());
-        // Stopping the channel forgets the conversation.
+        assert!(reply_refusal("discord", "room-a", "u1", &id, &none, &on).is_some());
+        // Stopping the channel forgets the message.
         stop("discord");
-        assert!(reply_refusal("discord", "room-a", "u1", &allowed, &on).is_some());
+        assert!(reply_refusal("discord", "room-a", "u1", &id, &allowed, &on).is_some());
     }
 
     #[test]
@@ -1111,90 +1219,215 @@ mod tests {
         let groups = serde_json::json!({ "enabled": true, "allow_groups": true });
         let direct_only = serde_json::json!({ "enabled": true });
         let ch = "test-groups-off";
-        {
+        let (group, dm, later) = {
             let mut r = REG.lock();
             let now = now_unix();
-            note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
-            note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
-            // A direct message later in the same room does not make it private.
-            note_opened(&mut r, seen_key(ch, "room", "u1"), now, true);
-        }
-        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_none());
-        let why = reply_refusal(ch, "room", "u1", &allowed, &direct_only).unwrap();
+            let group = note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
+            let dm = note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
+            // A direct message later in the same room does not make the
+            // group message private.
+            let later = note_opened(&mut r, seen_key(ch, "room", "u1"), now, true);
+            (group, dm, later)
+        };
+        assert!(reply_refusal(ch, "room", "u1", &group, &allowed, &groups).is_none());
+        let why = reply_refusal(ch, "room", "u1", &group, &allowed, &direct_only).unwrap();
         assert!(why.contains("group"), "{why}");
-        assert!(reply_refusal(ch, "dm", "u1", &allowed, &direct_only).is_none());
-        // Starting with groups off forgets the group rooms, so turning groups
-        // back on does not revive replies already refused.
+        assert!(reply_refusal(ch, "dm", "u1", &dm, &allowed, &direct_only).is_none());
+        // Starting with groups off forgets the group messages, so turning
+        // groups back on does not revive replies already refused.
         forget_group_rooms(&mut REG.lock(), ch);
-        assert!(reply_refusal(ch, "room", "u1", &allowed, &groups).is_some());
-        assert!(reply_refusal(ch, "dm", "u1", &allowed, &groups).is_none());
+        assert!(reply_refusal(ch, "room", "u1", &group, &allowed, &groups).is_some());
+        assert!(reply_refusal(ch, "dm", "u1", &dm, &allowed, &groups).is_none());
+        assert!(reply_refusal(ch, "room", "u1", &later, &allowed, &groups).is_none());
         stop(ch);
     }
 
     #[test]
-    fn a_reply_knows_whether_its_conversation_was_direct() {
+    fn each_reply_follows_the_kind_of_the_message_it_answers() {
         let allowed: HashSet<String> = ["u1".to_string()].into_iter().collect();
         let groups = serde_json::json!({ "enabled": true, "allow_groups": true });
         let ch = "test-reply-kind";
-        {
+        // A direct message, then a group one in the same room from the same
+        // sender: the reply to the first is still a reply to a direct message.
+        let (first, second) = {
             let mut r = REG.lock();
             let now = now_unix();
-            note_opened(&mut r, seen_key(ch, "dm", "u1"), now, true);
-            note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
-        }
-        assert!(
-            !reply_check(ch, "dm", "u1", &allowed, &groups)
-                .unwrap()
-                .group
-        );
-        assert!(
-            reply_check(ch, "room", "u1", &allowed, &groups)
-                .unwrap()
-                .group
-        );
-        assert!(reply_check(ch, "other", "u1", &allowed, &groups).is_err());
+            let first = note_opened(&mut r, seen_key(ch, "room", "u1"), now, true);
+            let second = note_opened(&mut r, seen_key(ch, "room", "u1"), now, false);
+            (first, second)
+        };
+        assert_ne!(first, second);
+        let check = |id: &str| reply_check(&reply(ch, "room", "u1", id), &allowed, &groups);
+        assert!(check(&first).unwrap().direct);
+        assert!(!check(&second).unwrap().direct);
+        assert!(check("other").is_err());
         stop(ch);
     }
 
     #[test]
+    fn every_inbound_message_names_the_record_its_reply_must_match() {
+        let mut r = Registry::default();
+        let dm = open_message(&mut r, "slack", "D1", "U1", "Ann", "hi", true);
+        let room = open_message(&mut r, "slack", "C1", "U1", "Ann", "hi", false);
+        assert_ne!(dm.reply_to, room.reply_to);
+        let opened = &r.open[&dm.reply_to];
+        assert_eq!(opened.conversation, seen_key("slack", "D1", "U1"));
+        assert!(opened.direct);
+        assert!(!r.open[&room.reply_to].direct);
+        // The frontend reads it as `replyTo`.
+        let v = serde_json::to_value(&dm).unwrap();
+        assert_eq!(v["replyTo"], serde_json::json!(dm.reply_to));
+        assert_eq!(v["isDirect"], serde_json::json!(true));
+        // Ids are not a counter alone.
+        assert!(dm.reply_to.len() > 32, "{}", dm.reply_to);
+    }
+
+    #[test]
+    fn the_oldest_messages_are_forgotten_first() {
+        let mut r = Registry::default();
+        let now = now_unix();
+        let first = note_opened(&mut r, seen_key("slack", "D1", "U1"), now - 10, true);
+        let mut last = String::new();
+        for _ in 0..MAX_OPEN {
+            last = note_opened(&mut r, seen_key("slack", "D1", "U1"), now, true);
+        }
+        assert!(r.open.len() <= MAX_OPEN);
+        assert!(!r.open.contains_key(&first));
+        assert!(r.open.contains_key(&last));
+        // Messages older than a day are gone too.
+        let mut r = Registry::default();
+        let stale = note_opened(
+            &mut r,
+            seen_key("slack", "D1", "U1"),
+            now - SEEN_TTL_SECS,
+            true,
+        );
+        for _ in 0..1100 {
+            note_opened(&mut r, seen_key("slack", "D1", "U1"), now, true);
+        }
+        assert!(!r.open.contains_key(&stale));
+    }
+
+    /// Every source file of this module, by name, without its test code and
+    /// comment lines.
+    fn module_sources() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/messaging");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(
+                path.extension().is_some_and(|e| e == "rs"),
+                "{} is not a single source file; scan it too",
+                path.display()
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = match text.find("#[cfg(test)]\nmod tests {") {
+                Some(at) => &text[..at],
+                None => &text[..],
+            };
+            let code: Vec<&str> = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            let code = code.join("\n");
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, code));
+        }
+        out.sort();
+        out
+    }
+
+    /// Ways to get an HTTP client or a socket other than transport.rs, whose
+    /// clients refuse every redirect and go through the app's proxy.
+    const OWN_CLIENTS: &[&str] = &[
+        "Client::builder",
+        "Client::new",
+        "Client::default",
+        "ClientBuilder",
+        "reqwest::get(",
+        "reqwest::blocking",
+        "reqwest013",
+        "client_builder",
+        "SharedClient",
+        "pinned_client",
+        "connect_async",
+        "client_async",
+        "TcpStream::connect",
+        "TcpSocket",
+        "connect_tcp",
+        "AsyncSmtpTransport",
+        "install_default",
+        "ureq::",
+        "isahc::",
+        "attohttpc::",
+        "hyper::",
+    ];
+
+    #[test]
     fn connectors_only_use_the_shared_transport() {
-        // Every client and socket must come from transport.rs (proxy + TLS).
-        let files = [
-            ("telegram", include_str!("telegram.rs")),
-            ("discord", include_str!("discord.rs")),
-            ("slack", include_str!("slack.rs")),
-            ("mattermost", include_str!("mattermost.rs")),
-            ("matrix", include_str!("matrix.rs")),
-            ("email", include_str!("email.rs")),
-        ];
-        for (name, src) in files {
-            for bad in [
-                "reqwest::Client::builder",
-                "Client::new()",
-                "connect_async(",
-                "TcpStream::connect",
-                "AsyncSmtpTransport",
-                "install_default",
-            ] {
-                assert!(!src.contains(bad), "{name}.rs uses {bad}");
+        let sources = module_sources();
+        for name in ["telegram.rs", "matrix.rs", "email.rs", "transport.rs"] {
+            assert!(sources.iter().any(|(n, _)| n == name), "{name} not scanned");
+        }
+        for (name, code) in &sources {
+            // The exact calls a file may make: the process-wide TLS provider,
+            // and an IMAP session over a stream from transport::dial.
+            let allowed: &[&str] = match name.as_str() {
+                "transport.rs" => continue,
+                "mod.rs" => &["default_provider().install_default()"],
+                "email.rs" => &["async_imap::Client::new(tls)"],
+                _ => &[],
+            };
+            let mut code = code.clone();
+            for call in allowed {
+                assert!(code.contains(call), "{name} no longer needs {call:?}");
+                code = code.replace(call, "");
+            }
+            for bad in OWN_CLIENTS {
+                assert!(!code.contains(bad), "{name} uses {bad}");
             }
         }
+        // transport.rs builds HTTP clients in one place, which refuses redirects.
+        let (_, transport) = sources.iter().find(|(n, _)| n == "transport.rs").unwrap();
+        assert_eq!(transport.matches("client_builder").count(), 1);
+        let build = &transport[transport.find("client_builder()").unwrap()..];
+        let build = &build[..build.find(".build()").unwrap()];
+        assert!(build.contains(".redirect(refuse_redirects())"), "{build}");
+        for bad in [
+            "Client::builder",
+            "Client::new",
+            "ClientBuilder",
+            "SharedClient",
+            "pinned_client",
+        ] {
+            assert!(!transport.contains(bad), "transport.rs uses {bad}");
+        }
+    }
+
+    #[test]
+    fn the_transport_guard_sees_other_ways_to_build_a_client() {
+        for line in [
+            "let c = crate::net::client_builder().build()?;",
+            "let c = reqwest::ClientBuilder::new().build()?;",
+            "let r = reqwest::get(url).await?;",
+            "static C: crate::net::SharedClient = crate::net::SharedClient::new(|b| b);",
+            "let c = crate::net::pinned_client(host, &route, t)?;",
+            "use reqwest::Client; let c = Client::builder().build()?;",
+            "let c = reqwest::Client::default();",
+            "let s = crate::net::connect_tcp(host, port, reach).await?;",
+        ] {
+            assert!(OWN_CLIENTS.iter().any(|b| line.contains(b)), "{line}");
+        }
+        assert!(!OWN_CLIENTS
+            .iter()
+            .any(|b| "let c = super::transport::http_client(30)?;".contains(b)));
     }
 
     #[test]
     fn connectors_read_response_bodies_only_within_a_cap() {
         // Bodies go through transport::CappedBody; reqwest's own readers
         // buffer whatever the server sends.
-        let files = [
-            ("telegram", include_str!("telegram.rs")),
-            ("discord", include_str!("discord.rs")),
-            ("slack", include_str!("slack.rs")),
-            ("mattermost", include_str!("mattermost.rs")),
-            ("matrix", include_str!("matrix.rs")),
-            ("email", include_str!("email.rs")),
-        ];
-        for (name, src) in files {
-            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for (name, code) in module_sources() {
             for bad in [
                 ".json::<",
                 ".json().await",
@@ -1203,7 +1436,7 @@ mod tests {
                 ".bytes_stream(",
                 ".chunk().await",
             ] {
-                assert!(!code.contains(bad), "{name}.rs reads a body with {bad}");
+                assert!(!code.contains(bad), "{name} reads a body with {bad}");
             }
         }
     }
@@ -1236,7 +1469,7 @@ mod tests {
         crate::net::set_proxy(None);
         let (spawn_direct, direct_gone) = parked();
         assert!(install(&mut r, "discord", fp, vec![], 1, spawn_direct));
-        note_opened(&mut r, seen_key("discord", "room", "u1"), now_unix(), true);
+        let id = note_opened(&mut r, seen_key("discord", "room", "u1"), now_unix(), true);
 
         // Turning the proxy on: the open connection must not stay direct.
         crate::net::set_proxy(Some(TOR.into()));
@@ -1249,7 +1482,7 @@ mod tests {
         assert!(!r.cfg_fp.contains_key("discord"));
         assert!(!r.status["discord"].running);
         // Its conversations stay open so replies still reach them after the restart.
-        assert!(r.seen.contains_key(&seen_key("discord", "room", "u1")));
+        assert!(r.open.contains_key(&id));
         // The channel opened through the proxy keeps running.
         assert!(tor_gone
             .try_recv()
@@ -1308,19 +1541,22 @@ mod tests {
     #[tokio::test]
     async fn a_channel_that_cannot_restart_stays_stopped_and_says_why() {
         let (ok, bad) = ("test-restart-ok", "test-restart-bad");
-        {
+        let ids: Vec<String> = {
             let mut r = REG.lock();
-            for c in [ok, bad] {
-                r.status.insert(
-                    c.to_string(),
-                    ChannelStatus {
-                        channel: c.to_string(),
-                        ..Default::default()
-                    },
-                );
-                note_opened(&mut r, seen_key(c, "room", "u1"), now_unix(), true);
-            }
-        }
+            [ok, bad]
+                .into_iter()
+                .map(|c| {
+                    r.status.insert(
+                        c.to_string(),
+                        ChannelStatus {
+                            channel: c.to_string(),
+                            ..Default::default()
+                        },
+                    );
+                    note_opened(&mut r, seen_key(c, "room", "u1"), now_unix(), true)
+                })
+                .collect()
+        };
         let started = std::sync::Arc::new(Mutex::new(Vec::new()));
         let log = started.clone();
         restart_channels(vec![ok.to_string(), bad.to_string()], move |c| {
@@ -1338,11 +1574,11 @@ mod tests {
         assert_eq!(*started.lock(), vec![ok.to_string(), bad.to_string()]);
         let r = REG.lock();
         assert_eq!(r.status[ok].last_error, None);
-        assert!(r.seen.contains_key(&seen_key(ok, "room", "u1")));
+        assert!(r.open.contains_key(&ids[0]));
         let err = r.status[bad].last_error.clone().unwrap_or_default();
         assert!(err.contains("could not start again"), "{err}");
         assert!(!r.status[bad].running);
-        assert!(!r.seen.contains_key(&seen_key(bad, "room", "u1")));
+        assert!(!r.open.contains_key(&ids[1]));
     }
 
     #[test]

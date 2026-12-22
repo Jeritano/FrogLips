@@ -14,6 +14,7 @@ const msg = (channel: string, sender: string, isDirect = true): Inbound => ({
   senderName: sender,
   text: "hi",
   isDirect,
+  replyTo: "r1",
 });
 
 describe("senderStillAllowed", () => {

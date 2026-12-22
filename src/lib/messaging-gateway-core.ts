@@ -19,6 +19,9 @@ export interface Inbound {
   text: string;
   /** False for a group room, where everyone in the room reads the reply. */
   isDirect: boolean;
+  /** The id a reply to this message names; the reply is held to this
+   *  message's kind (direct or group). */
+  replyTo: string;
 }
 
 /** Most messages waiting for a run at once; newer ones are dropped. */

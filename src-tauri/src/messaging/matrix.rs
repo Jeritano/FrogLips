@@ -8,8 +8,8 @@
 //! (filtered to zero timeline events) so old history is never replayed.
 //! A room counts as direct only while it is a private chat of the bot and the
 //! sender: invite-only, history not world-readable, and nobody else joined,
-//! invited or knocking. That is checked when a message arrives and again
-//! before each reply to a conversation opened as direct.
+//! invited (by email too) or knocking. That is checked when a message arrives
+//! and again before each reply to a message that came as direct.
 //! send(): PUTs an `m.notice` (the bot message type other bots ignore) with a
 //! unique transaction id.
 //! validate(): `/account/whoami` -> the bot's user_id.
@@ -88,16 +88,6 @@ struct Session<'a> {
     token: &'a str,
 }
 
-/// A string field of one room state event.
-#[derive(Debug, PartialEq, Eq)]
-enum StateField {
-    Value(String),
-    /// The room has no such state event.
-    Absent,
-    /// The lookup failed, or the field is missing or not a string.
-    Unknown,
-}
-
 /// The only join rule of a private room: nobody joins without an invite.
 const PRIVATE_JOIN_RULE: &str = "invite";
 /// History settings under which only members read a room (not world-readable).
@@ -117,93 +107,111 @@ impl Session<'_> {
         Some((status, v))
     }
 
-    /// `field` of the room's `kind` state event (empty state key).
-    async fn state_field(&self, room_id: &str, kind: &str, field: &str) -> StateField {
+    /// The room's join rule, when it can be read.
+    async fn join_rule(&self, room_id: &str) -> Option<String> {
         let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/{kind}",
+            "{}/_matrix/client/v3/rooms/{}/state/m.room.join_rules",
             self.hs,
             enc_path(room_id)
         );
-        match self.get_json(&url, "room state").await {
-            Some((200, v)) => v
-                .get(field)
-                .and_then(Value::as_str)
-                .map_or(StateField::Unknown, |s| StateField::Value(s.to_string())),
-            Some((404, v)) if v.get("errcode").and_then(Value::as_str) == Some("M_NOT_FOUND") => {
-                StateField::Absent
-            }
-            _ => StateField::Unknown,
+        match self.get_json(&url, "room join rule").await? {
+            (200, v) => v.get("join_rule").and_then(Value::as_str).map(String::from),
+            _ => None,
         }
     }
 
-    /// The room's member events other than those who left.
-    async fn members(&self, room_id: &str) -> Option<Value> {
+    /// Every current state event of the room, in one answer.
+    async fn room_state(&self, room_id: &str) -> Option<Value> {
         let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/members?not_membership=leave",
+            "{}/_matrix/client/v3/rooms/{}/state",
             self.hs,
             enc_path(room_id)
         );
-        match self.get_json(&url, "room members").await? {
+        match self.get_json(&url, "room state").await? {
             (200, v) => Some(v),
             _ => None,
         }
     }
 
-    /// True when the room is a private chat of `bot` and `sender` only: its
-    /// join rule is invite, its history is not world-readable, and its member
-    /// list (joined, invited and knocking) is exactly those two, both joined.
-    /// Any failed or unclear lookup counts as "not private".
+    /// True when the room is a private chat of `bot` and `sender` only, judged
+    /// from one read of its whole state ([`private_pair`]). Any failed or
+    /// unclear lookup counts as "not private".
     async fn is_private_pair(&self, room_id: &str, bot: Option<&str>, sender: &str) -> bool {
         let Some(bot) = bot.filter(|b| !b.is_empty() && *b != sender) else {
             return false;
         };
-        let rule = self
-            .state_field(room_id, "m.room.join_rules", "join_rule")
-            .await;
-        if rule != StateField::Value(PRIVATE_JOIN_RULE.to_string()) {
+        // A room that is not invite-only is not private, which its join rule
+        // shows without reading a large room's whole state.
+        if self.join_rule(room_id).await.as_deref() != Some(PRIVATE_JOIN_RULE) {
             return false;
         }
-        // A room without a history setting is "shared" (the spec default).
-        match self
-            .state_field(room_id, "m.room.history_visibility", "history_visibility")
+        self.room_state(room_id)
             .await
-        {
-            StateField::Absent => {}
-            StateField::Value(h) if PRIVATE_HISTORY.contains(&h.as_str()) => {}
-            _ => return false,
-        }
-        let Some(members) = self.members(room_id).await else {
-            return false;
-        };
-        only_members(&members, bot, sender)
+            .is_some_and(|state| private_pair(&state, bot, sender))
     }
 }
 
-/// True when the `/members` answer lists exactly `bot` and `sender`, both
-/// joined, besides people who left or were banned. An invited or knocking
-/// person, or an event that cannot be read, makes it false.
-fn only_members(members: &Value, bot: &str, sender: &str) -> bool {
-    let Some(events) = members.get("chunk").and_then(Value::as_array) else {
+/// True for content that is an object with no fields.
+fn is_empty_object(content: Option<&Value>) -> bool {
+    content
+        .and_then(Value::as_object)
+        .is_some_and(|c| c.is_empty())
+}
+
+/// The string `name` of a state event's content.
+fn content_str<'a>(content: Option<&'a Value>, name: &str) -> Option<&'a str> {
+    content.and_then(|c| c.get(name)).and_then(Value::as_str)
+}
+
+/// True when a room's state events show a private chat of `bot` and `sender`:
+/// the join rule is invite, the history is not world-readable, no invite by
+/// email or other third-party id is pending, and the members besides those
+/// who left or were banned are exactly those two, both joined. An invited or
+/// knocking person, or a state that cannot be read in full, makes it false.
+fn private_pair(state: &Value, bot: &str, sender: &str) -> bool {
+    let Some(events) = state.as_array() else {
         return false;
     };
+    let mut keys = std::collections::HashSet::new();
+    let mut join_rule = None;
+    let mut history = None;
     let mut present = std::collections::BTreeMap::new();
     for ev in events {
-        if ev.get("type").and_then(Value::as_str) != Some("m.room.member") {
-            continue;
-        }
-        let Some(user) = ev.get("state_key").and_then(Value::as_str) else {
+        let kind = ev.get("type").and_then(Value::as_str);
+        let key = ev.get("state_key").and_then(Value::as_str);
+        let (Some(kind), Some(key)) = (kind, key) else {
             return false;
         };
-        let membership = ev
-            .pointer("/content/membership")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(membership, "leave" | "ban") {
-            continue;
+        // A room holds one event per type and key; a repeat is not readable.
+        if !keys.insert((kind, key)) {
+            return false;
         }
-        present.insert(user, membership);
+        let content = ev.get("content");
+        match kind {
+            "m.room.join_rules" if key.is_empty() => {
+                join_rule = Some(content_str(content, "join_rule"));
+            }
+            "m.room.history_visibility" if key.is_empty() => {
+                history = Some(content_str(content, "history_visibility"));
+            }
+            "m.room.member" => {
+                let membership = content_str(content, "membership").unwrap_or("");
+                if !matches!(membership, "leave" | "ban") {
+                    present.insert(key, membership);
+                }
+            }
+            // Whoever holds the invite can join; a revoked one has empty content.
+            "m.room.third_party_invite" if !is_empty_object(content) => return false,
+            _ => {}
+        }
     }
-    present.len() == 2 && present.get(bot) == Some(&"join") && present.get(sender) == Some(&"join")
+    // A room without a history setting is "shared" (the spec default).
+    let history_private = history.is_none_or(|h| h.is_some_and(|h| PRIVATE_HISTORY.contains(&h)));
+    join_rule == Some(Some(PRIVATE_JOIN_RULE))
+        && history_private
+        && present.len() == 2
+        && present.get(bot) == Some(&"join")
+        && present.get(sender) == Some(&"join")
 }
 
 /// Room gate for an allowed sender's message: `Some(is_direct)` when it may
@@ -424,11 +432,12 @@ pub(crate) fn send_payload(part: &str) -> Value {
 /// being a private chat of the bot and that person.
 const NO_LONGER_PRIVATE: &str = "the reply was not sent: this Matrix room is not, or \
      could not be confirmed as, a private chat of the bot and the sender (someone else \
-     joined, was invited or asked to join, or the room is public or world-readable). Write \
-     to the bot in a private room, or turn on group answers and @mention it";
+     joined, was invited, also by email, or asked to join, or the room is public or \
+     world-readable). Write to the bot in a private room with no pending invites, or turn \
+     on group answers and @mention it";
 
-/// Post `text` to room `target`. With `private_with`, the conversation was
-/// opened as direct by that person, and nothing is posted unless the room is
+/// Post `text` to room `target`. With `private_with`, the reply answers a
+/// direct message from that person, and nothing is posted unless the room is
 /// still a private chat of the bot and them.
 pub async fn send(
     token: &str,
@@ -536,48 +545,163 @@ mod tests {
     const BOT: &str = "@bot:hs";
     const ALICE: &str = "@alice:hs";
     const PAIR: &[(&str, &str)] = &[(BOT, "join"), (ALICE, "join")];
+    /// The content of a pending invite by email.
+    const EMAIL_INVITE: &str = r#"{"display_name":"x...@example.org","public_key":"k"}"#;
 
-    fn members(list: &[(&str, &str)]) -> Value {
-        let chunk: Vec<Value> = list
-            .iter()
-            .map(|(user, membership)| {
-                json!({ "type": "m.room.member", "state_key": user,
-                    "content": { "membership": membership } })
-            })
-            .collect();
-        json!({ "chunk": chunk })
+    fn state_event(kind: &str, key: &str, content: Value) -> Value {
+        json!({ "type": kind, "state_key": key, "sender": BOT, "content": content })
+    }
+
+    /// The state events of a room. `None` leaves that event out.
+    fn room_state(
+        join_rule: Option<&str>,
+        history: Option<&str>,
+        members: &[(&str, &str)],
+        third_party: Option<&str>,
+    ) -> Value {
+        let mut events = vec![state_event("m.room.create", "", json!({ "creator": BOT }))];
+        if let Some(rule) = join_rule {
+            events.push(state_event(
+                "m.room.join_rules",
+                "",
+                json!({ "join_rule": rule }),
+            ));
+        }
+        if let Some(h) = history {
+            events.push(state_event(
+                "m.room.history_visibility",
+                "",
+                json!({ "history_visibility": h }),
+            ));
+        }
+        for (user, membership) in members {
+            events.push(state_event(
+                "m.room.member",
+                user,
+                json!({ "membership": membership }),
+            ));
+        }
+        if let Some(content) = third_party {
+            let content: Value = serde_json::from_str(content).unwrap();
+            events.push(state_event("m.room.third_party_invite", "tok", content));
+        }
+        Value::Array(events)
+    }
+
+    fn with_members(list: &[(&str, &str)]) -> Value {
+        room_state(Some("invite"), Some("shared"), list, None)
+    }
+
+    fn push(state: &mut Value, ev: Value) {
+        state.as_array_mut().unwrap().push(ev);
     }
 
     #[test]
     fn only_the_bot_and_the_sender_make_a_private_pair() {
-        assert!(only_members(&members(PAIR), BOT, ALICE));
+        assert!(private_pair(&with_members(PAIR), BOT, ALICE));
         // People who left or were banned read nothing new.
-        let left = members(&[
+        let left = with_members(&[
             (BOT, "join"),
             (ALICE, "join"),
             ("@x:hs", "leave"),
             ("@y:hs", "ban"),
         ]);
-        assert!(only_members(&left, BOT, ALICE));
+        assert!(private_pair(&left, BOT, ALICE));
         // A pending invite, a knock or a third member makes it a group.
         for extra in ["invite", "knock", "join", ""] {
-            let m = members(&[(BOT, "join"), (ALICE, "join"), ("@x:hs", extra)]);
-            assert!(!only_members(&m, BOT, ALICE), "{extra:?}");
+            let m = with_members(&[(BOT, "join"), (ALICE, "join"), ("@x:hs", extra)]);
+            assert!(!private_pair(&m, BOT, ALICE), "{extra:?}");
         }
         // Both must have joined, and nobody stands in for either of them.
-        let invited = members(&[(BOT, "join"), (ALICE, "invite")]);
-        assert!(!only_members(&invited, BOT, ALICE));
-        let other = members(&[(BOT, "join"), ("@x:hs", "join")]);
-        assert!(!only_members(&other, BOT, ALICE));
-        assert!(!only_members(&members(&[(ALICE, "join")]), BOT, ALICE));
+        let invited = with_members(&[(BOT, "join"), (ALICE, "invite")]);
+        assert!(!private_pair(&invited, BOT, ALICE));
+        let other = with_members(&[(BOT, "join"), ("@x:hs", "join")]);
+        assert!(!private_pair(&other, BOT, ALICE));
+        assert!(!private_pair(&with_members(&[(ALICE, "join")]), BOT, ALICE));
         // An answer that cannot be read is not private.
-        assert!(!only_members(&json!({}), BOT, ALICE));
-        let mut no_key = members(PAIR);
-        no_key["chunk"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "type": "m.room.member", "content": { "membership": "join" } }));
-        assert!(!only_members(&no_key, BOT, ALICE));
+        assert!(!private_pair(&json!({}), BOT, ALICE));
+        let mut no_key = with_members(PAIR);
+        push(
+            &mut no_key,
+            json!({ "type": "m.room.member", "content": { "membership": "join" } }),
+        );
+        assert!(!private_pair(&no_key, BOT, ALICE));
+        let mut no_type = with_members(PAIR);
+        push(&mut no_type, json!({ "state_key": "", "content": {} }));
+        assert!(!private_pair(&no_type, BOT, ALICE));
+        // The same state event twice is not a readable state.
+        let mut twice = with_members(PAIR);
+        push(
+            &mut twice,
+            state_event("m.room.member", "@x:hs", json!({ "membership": "leave" })),
+        );
+        push(
+            &mut twice,
+            state_event("m.room.member", "@x:hs", json!({ "membership": "invite" })),
+        );
+        assert!(!private_pair(&twice, BOT, ALICE));
+    }
+
+    #[test]
+    fn a_pending_email_invite_makes_a_room_a_group() {
+        let shared = Some("shared");
+        let invite = Some("invite");
+        let pending = room_state(invite, shared, PAIR, Some(EMAIL_INVITE));
+        assert!(!private_pair(&pending, BOT, ALICE));
+        // An invite that was revoked has empty content.
+        let revoked = room_state(invite, shared, PAIR, Some("{}"));
+        assert!(private_pair(&revoked, BOT, ALICE));
+        // Content that cannot be read counts as pending.
+        for content in ["null", "[]", r#""x""#] {
+            let odd = room_state(invite, shared, PAIR, Some(content));
+            assert!(!private_pair(&odd, BOT, ALICE), "{content}");
+        }
+        let mut no_content = room_state(invite, shared, PAIR, None);
+        push(
+            &mut no_content,
+            json!({ "type": "m.room.third_party_invite", "state_key": "t2" }),
+        );
+        assert!(!private_pair(&no_content, BOT, ALICE));
+    }
+
+    #[test]
+    fn the_join_rule_and_history_come_from_the_room_itself() {
+        // No join rule, or another one, is not private.
+        assert!(!private_pair(
+            &room_state(None, None, PAIR, None),
+            BOT,
+            ALICE
+        ));
+        for rule in ["public", "knock", "restricted", "knock_restricted", ""] {
+            let s = room_state(Some(rule), None, PAIR, None);
+            assert!(!private_pair(&s, BOT, ALICE), "{rule}");
+        }
+        // A join-rules event under another state key is not the room's rule.
+        let mut aside = room_state(Some("public"), None, PAIR, None);
+        push(
+            &mut aside,
+            state_event("m.room.join_rules", "x", json!({ "join_rule": "invite" })),
+        );
+        assert!(!private_pair(&aside, BOT, ALICE));
+        // History: absent reads as shared; world-readable or unreadable is not private.
+        for h in [None, Some("shared"), Some("joined"), Some("invited")] {
+            assert!(
+                private_pair(&room_state(Some("invite"), h, PAIR, None), BOT, ALICE),
+                "{h:?}"
+            );
+        }
+        let readable = room_state(Some("invite"), Some("world_readable"), PAIR, None);
+        assert!(!private_pair(&readable, BOT, ALICE));
+        let mut odd = room_state(Some("invite"), None, PAIR, None);
+        push(
+            &mut odd,
+            state_event(
+                "m.room.history_visibility",
+                "",
+                json!({ "history_visibility": 1 }),
+            ),
+        );
+        assert!(!private_pair(&odd, BOT, ALICE));
     }
 
     /// A room of the fake homeserver. `None` means the room has no such state.
@@ -586,6 +710,7 @@ mod tests {
         join_rule: Option<&'static str>,
         history: Option<&'static str>,
         members: &'static [(&'static str, &'static str)],
+        third_party: Option<&'static str>,
     }
 
     const fn room(
@@ -599,6 +724,7 @@ mod tests {
             join_rule,
             history,
             members,
+            third_party: None,
         }
     }
 
@@ -609,12 +735,20 @@ mod tests {
         room("!dm:hs", INVITE, SHARED, PAIR),
         room("!nohistory:hs", INVITE, None, PAIR),
         room("!joinedonly:hs", INVITE, Some("joined"), PAIR),
+        Room {
+            third_party: Some("{}"),
+            ..room("!revoked:hs", INVITE, SHARED, PAIR)
+        },
         room(
             "!pending:hs",
             INVITE,
             SHARED,
             &[(BOT, "join"), (ALICE, "join"), ("@x:hs", "invite")],
         ),
+        Room {
+            third_party: Some(EMAIL_INVITE),
+            ..room("!emailinvite:hs", INVITE, SHARED, PAIR)
+        },
         room("!public:hs", Some("public"), SHARED, PAIR),
         room("!knock:hs", Some("knock"), SHARED, PAIR),
         room("!restricted:hs", Some("restricted"), SHARED, PAIR),
@@ -628,9 +762,10 @@ mod tests {
         ),
     ];
 
-    const PRIVATE_ROOMS: &[&str] = &["!dm:hs", "!nohistory:hs", "!joinedonly:hs"];
+    const PRIVATE_ROOMS: &[&str] = &["!dm:hs", "!nohistory:hs", "!joinedonly:hs", "!revoked:hs"];
     const NOT_PRIVATE: &[&str] = &[
         "!pending:hs",
+        "!emailinvite:hs",
         "!public:hs",
         "!knock:hs",
         "!restricted:hs",
@@ -644,10 +779,6 @@ mod tests {
     fn homeserver_reply(req: &str) -> Vec<u8> {
         use crate::net::test_support::response;
         let ok = |v: Value| response("200 OK", v.to_string().as_bytes());
-        let state = |field: &str, value: Option<&str>| match value {
-            Some(v) => ok(json!({ field: v })),
-            None => response("404 Not Found", br#"{"errcode":"M_NOT_FOUND"}"#),
-        };
         let path = req.split_whitespace().nth(1).unwrap_or("");
         if path == "/_matrix/client/v3/account/whoami" && !req.contains("Bearer down") {
             return ok(json!({ "user_id": BOT }));
@@ -658,18 +789,29 @@ mod tests {
                 continue;
             };
             return match rest {
-                "/state/m.room.join_rules" => state("join_rule", r.join_rule),
-                "/state/m.room.history_visibility" => state("history_visibility", r.history),
-                "/members?not_membership=leave" => ok(members(r.members)),
+                "/state" => ok(room_state(r.join_rule, r.history, r.members, r.third_party)),
+                "/state/m.room.join_rules" => match r.join_rule {
+                    Some(rule) => ok(json!({ "join_rule": rule })),
+                    None => response("404 Not Found", br#"{"errcode":"M_NOT_FOUND"}"#),
+                },
                 _ if rest.starts_with("/send/m.room.message/") => ok(json!({ "event_id": "$e" })),
                 _ => response("500 Internal Server Error", b"{}"),
             };
         }
-        response("500 Internal Server Error", b"{}")
+        response("403 Forbidden", br#"{"errcode":"M_FORBIDDEN"}"#)
     }
 
     async fn homeserver() -> crate::net::test_support::FakeServer {
         crate::net::test_support::FakeServer::start(homeserver_reply).await
+    }
+
+    /// Requests the fake homeserver got for room state.
+    fn state_reads(server: &crate::net::test_support::FakeServer) -> usize {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.contains("/state HTTP/1.1"))
+            .count()
     }
 
     fn incoming(mentions_bot: bool) -> Incoming {
@@ -693,9 +835,19 @@ mod tests {
         for room in PRIVATE_ROOMS {
             assert!(s.is_private_pair(room, Some(BOT), ALICE).await, "{room}");
         }
+        // Each check decides from one read of the whole room state, pending
+        // email invites included, after a look at the join rule.
+        assert_eq!(server.requests().len(), 2 * PRIVATE_ROOMS.len());
+        assert_eq!(state_reads(&server), PRIVATE_ROOMS.len());
         for room in NOT_PRIVATE {
             assert!(!s.is_private_pair(room, Some(BOT), ALICE).await, "{room}");
         }
+        // A room that is not invite-only is not read in full.
+        let before = state_reads(&server);
+        for room in ["!public:hs", "!knock:hs", "!restricted:hs", "!norule:hs"] {
+            assert!(!s.is_private_pair(room, Some(BOT), ALICE).await, "{room}");
+        }
+        assert_eq!(state_reads(&server), before);
         // Without the bot's own id, or with a wrong one, nothing is private.
         assert!(!s.is_private_pair("!dm:hs", None, ALICE).await);
         assert!(!s.is_private_pair("!dm:hs", Some(""), ALICE).await);
@@ -727,14 +879,7 @@ mod tests {
             Some(true)
         );
         // The lookup ran for the mention too.
-        assert_eq!(
-            server
-                .requests()
-                .iter()
-                .filter(|r| r.contains("/members?"))
-                .count(),
-            2
-        );
+        assert_eq!(state_reads(&server), 2);
     }
 
     #[tokio::test]
@@ -822,6 +967,95 @@ mod tests {
         // A group conversation was already held to the group rules.
         send("t", &fields, "!grp:hs", "answer", None).await.unwrap();
         assert_eq!(puts(), 3);
+    }
+
+    /// Settings of an enabled Matrix channel on the fake homeserver.
+    fn channel(hs: &str, groups: bool) -> Value {
+        json!({ "enabled": true, "homeserver": hs, "allow_groups": groups })
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_held_to_the_kind_of_the_message_it_answers() {
+        use crate::messaging::{deliver, note_opened, now_unix, seen_key, tests::reply, REG};
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let allowed: std::collections::HashSet<String> = [ALICE.to_string()].into();
+        let puts = || {
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.starts_with("PUT "))
+                .count()
+        };
+        // A room that has stopped being private: a direct message came while
+        // it was, then a group message that mentions the bot.
+        let room = "!grp:hs";
+        let (direct, group) = {
+            let mut r = REG.lock();
+            let now = now_unix();
+            let d = note_opened(&mut r, seen_key("matrix", room, ALICE), now, true);
+            let g = note_opened(&mut r, seen_key("matrix", room, ALICE), now, false);
+            (d, g)
+        };
+        let on = channel(&hs, true);
+        let off = channel(&hs, false);
+        let e = deliver(&reply("matrix", room, ALICE, &direct), "t", &allowed, &on)
+            .await
+            .unwrap_err();
+        assert_eq!(e, NO_LONGER_PRIVATE);
+        assert_eq!(puts(), 0, "the direct message's answer stayed unsent");
+        deliver(&reply("matrix", room, ALICE, &group), "t", &allowed, &on)
+            .await
+            .unwrap();
+        assert_eq!(puts(), 1);
+        let e = deliver(&reply("matrix", room, ALICE, &group), "t", &allowed, &off)
+            .await
+            .unwrap_err();
+        assert!(e.contains("group"), "{e}");
+        assert_eq!(puts(), 1);
+        // A direct message in a room that is still private is answered.
+        let dm = note_opened(
+            &mut REG.lock(),
+            seen_key("matrix", "!dm:hs", ALICE),
+            now_unix(),
+            true,
+        );
+        deliver(&reply("matrix", "!dm:hs", ALICE, &dm), "t", &allowed, &off)
+            .await
+            .unwrap();
+        assert_eq!(puts(), 2);
+        // Each direct reply read the room again; the group one did not.
+        assert_eq!(state_reads(&server), 2);
+        let mut r = REG.lock();
+        for id in [direct, group, dm] {
+            r.open.remove(&id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_direct_message_is_refused_once_an_email_invite_is_pending() {
+        use crate::messaging::{deliver, note_opened, now_unix, seen_key, tests::reply, REG};
+        let server = homeserver().await;
+        let hs = format!("http://127.0.0.1:{}", server.port);
+        let allowed: std::collections::HashSet<String> = [ALICE.to_string()].into();
+        let room = "!emailinvite:hs";
+        let id = note_opened(
+            &mut REG.lock(),
+            seen_key("matrix", room, ALICE),
+            now_unix(),
+            true,
+        );
+        let e = deliver(
+            &reply("matrix", room, ALICE, &id),
+            "t",
+            &allowed,
+            &channel(&hs, false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, NO_LONGER_PRIVATE);
+        assert!(!server.requests().iter().any(|r| r.starts_with("PUT ")));
+        REG.lock().open.remove(&id);
     }
 
     #[tokio::test]

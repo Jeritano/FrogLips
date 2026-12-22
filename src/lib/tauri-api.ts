@@ -1140,10 +1140,16 @@ export const api = {
   messagingStop: (channel: string) =>
     invoke<void>("messaging_stop", { channel }),
   messagingStatus: () => invoke<GatewayStatus[]>("messaging_status"),
-  /** `sender` is the allowed user whose message opened the conversation; the
-   *  reply is refused if that sender or the channel was removed meanwhile. */
-  messagingSend: (channel: string, target: string, sender: string, text: string) =>
-    invoke<void>("messaging_send", { channel, target, sender, text }),
+  /** Answers the inbound message `replyTo` from `sender`; the reply is
+   *  refused if that sender or the channel was removed meanwhile, or the
+   *  message no longer qualifies for an answer there. */
+  messagingSend: (
+    channel: string,
+    target: string,
+    sender: string,
+    replyTo: string,
+    text: string,
+  ) => invoke<void>("messaging_send", { channel, target, sender, replyTo, text }),
 
   agentClipboardGet: async () =>
     invoke<string>("agent_clipboard_get", {

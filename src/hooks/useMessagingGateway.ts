@@ -60,7 +60,7 @@ function resolveBackend(backend: string | null): AgentBackend {
     : "ollama";
 }
 
-/** Stable negative synthetic conversation id from a "channel:target" key (never
+/** Stable negative synthetic conversation id from a history key (never
  *  collides with the positive autoincrement ids of real conversations). */
 function convIdFor(key: string): number {
   let h = 0;
@@ -145,7 +145,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
       // Re-checked here and again in Rust: a sender removed mid-run, or a group
       // room after group answers were turned off, gets nothing.
       if (!stillAllowed(messagingRef.current, m)) return;
-      await api.messagingSend(m.channel, m.target, m.sender, text);
+      await api.messagingSend(m.channel, m.target, m.sender, m.replyTo, text);
     };
 
     const drain = async () => {
@@ -163,7 +163,10 @@ export function useMessagingGateway(status: ServerStatus | null) {
     const handleInbound = async (m: Inbound) => {
       if (!stillAllowed(messagingRef.current, m)) return;
       const st = statusRef.current;
-      const key = `${m.channel}:${m.target}`;
+      // Direct and group messages keep separate histories, so a group run is
+      // not given a direct exchange (a Matrix room can turn from one into the
+      // other).
+      const key = `${m.channel}:${m.target}:${m.isDirect ? "direct" : "group"}`;
       if (!st?.running || !st.model) {
         await reply(
           m,
