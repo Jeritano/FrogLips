@@ -663,16 +663,45 @@ mod tests {
         }
     }
 
-    /// Stops the stand-ins listening on its port when dropped, also when a
-    /// test fails.
+    /// Stops the stand-ins a test started when dropped, also when the test
+    /// fails: the first one, the one its record names now, and any copy of
+    /// this test binary listening on its port. Each is signalled only while
+    /// its process id still has the start time seen, so a process that took
+    /// the id or the port since is left alone.
     #[cfg(target_os = "macos")]
-    struct StandIns(u16);
+    struct StandIns {
+        port: u16,
+        record: PathBuf,
+        first: Started,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl StandIns {
+        /// The stand-ins to stop, as (process id, start time).
+        fn ours(&self) -> Vec<(u32, (u64, u64))> {
+            let me = std::process::id();
+            let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+            let mut out = vec![(self.first.pid, self.first.start)];
+            out.extend(read_record(&self.record).map(|r| (r.pid, r.start)));
+            for pid in crate::listener::listening_pids(self.port) {
+                if let Some(id) = identity(pid) {
+                    let exe = std::fs::canonicalize(&id.exe).ok();
+                    if exe.is_some() && exe == this {
+                        out.push((pid, id.start));
+                    }
+                }
+            }
+            out.retain(|(pid, _)| *pid != me);
+            out.dedup();
+            out
+        }
+    }
 
     #[cfg(target_os = "macos")]
     impl Drop for StandIns {
         fn drop(&mut self) {
-            for pid in crate::listener::listening_pids(self.0) {
-                if pid != std::process::id() {
+            for (pid, start) in self.ours() {
+                if identity(pid).is_some_and(|id| id.start == start) {
                     // SAFETY: plain syscall on a stand-in this test started.
                     unsafe {
                         libc::kill(pid as libc::pid_t, libc::SIGTERM);
@@ -695,7 +724,11 @@ mod tests {
             let Some(started) = read_record(&service.record) else {
                 continue;
             };
-            let stop = StandIns(service.port);
+            let stop = StandIns {
+                port: service.port,
+                record: service.record.clone(),
+                first: started.clone(),
+            };
             if crate::listener::listening_pids(service.port).contains(&started.pid) {
                 return (service, started, stop);
             }
@@ -766,6 +799,38 @@ mod tests {
         assert!(!port_open(port).await);
         assert_eq!(status(&service).await, OllamaServiceStatus::default());
         crate::net::set_proxy(None);
+    }
+
+    /// The guard stops only the stand-ins this test started: another
+    /// program on the freed port, or under a reused id, is left alone.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_stand_in_guard_signals_only_its_own_stand_ins() {
+        use crate::listener::test_support::listener;
+        let dir = temp_dir();
+        crate::net::set_proxy(None);
+        let (service, started, stop) = running_stand_in(&dir.0).await;
+        assert!(stop.ours().contains(&(started.pid, started.start)));
+        // The stand-in goes; another program takes the freed port.
+        unsafe {
+            libc::kill(started.pid as libc::pid_t, libc::SIGTERM);
+        }
+        for _ in 0..100 {
+            if identity(started.pid).is_none() && !port_open(service.port).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let other = listener(service.port, Some("127.0.0.1"), None);
+        let other_pid = other.0.id();
+        assert!(stop.ours().iter().all(|(pid, _)| *pid != other_pid));
+        drop(stop);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            identity(other_pid).is_some(),
+            "the other program was signalled"
+        );
+        drop(other);
     }
 
     #[cfg(target_os = "macos")]
