@@ -420,7 +420,8 @@ start and older versions cannot open it afterwards.
 
 #### Messaging
 - Chat connectors answer direct messages from allowed senders only, unless
-  you turn on group chats for a channel.
+  you turn on group chats for a channel. On Matrix, use the bot only in a
+  private room that just you and the bot are in.
 - A reply goes only to the conversation an allowed sender opened. Links in
   replies are defanged, link previews are switched off and room-wide mentions
   are broken.
