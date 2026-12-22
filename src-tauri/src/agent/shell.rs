@@ -1718,7 +1718,8 @@ fn names_port(text: &str, port: u16) -> bool {
 /// `stderr` of a failed sandboxed command, with the reason when it was
 /// refused a model server's or local service's port: `stderr` names the
 /// port, or `source` (the command or code) names it and `stderr` reports a
-/// refusal, as a refused listen often prints no port.
+/// refusal without a path (a refused file names one), as a refused listen
+/// often prints no port.
 fn note_model_server_refusal(
     stderr: String,
     exit_code: i32,
@@ -1735,8 +1736,11 @@ fn note_model_server_refusal(
         .filter(|p| names_port(&stderr, *p))
         .collect();
     if hit.is_empty() {
-        let low = stderr.to_ascii_lowercase();
-        if low.contains("operation not permitted") || low.contains("eperm") {
+        let socket_refused = stderr.lines().any(|l| {
+            let low = l.to_ascii_lowercase();
+            (low.contains("operation not permitted") || low.contains("eperm")) && !l.contains('/')
+        });
+        if socket_refused {
             hit = ports
                 .into_iter()
                 .filter(|p| names_port(source, *p))
@@ -5099,6 +5103,13 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         assert_eq!(
             note_model_server_refusal(plain.clone(), 1, true, &cmd),
             plain
+        );
+        // A refused file is not blamed on a port the command also names.
+        let file = "sh: /tmp/x/.zshrc: Operation not permitted".to_string();
+        let write = format!("echo {port} >> /tmp/x/.zshrc");
+        assert_eq!(
+            note_model_server_refusal(file.clone(), 1, true, &write),
+            file
         );
     }
 
