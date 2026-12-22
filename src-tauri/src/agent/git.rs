@@ -1063,10 +1063,13 @@ pub(super) fn is_read_only_git(command: &str) -> bool {
     reading_git_head(command).is_some()
 }
 
-/// Environment variables a reading git command may not be given: they choose
-/// which git runs and which settings it reads, past the protections here.
+/// Environment variables a reading git command may not be given, with every
+/// name that starts with `GIT_`: they choose which git runs and which settings
+/// it reads, past the protections here.
+const STEERS_GIT: [&str; 3] = ["PATH", "HOME", "XDG_CONFIG_HOME"];
+
 pub(super) fn steers_git(key: &str) -> bool {
-    key.starts_with("GIT_") || matches!(key, "PATH" | "HOME" | "XDG_CONFIG_HOME")
+    key.starts_with("GIT_") || STEERS_GIT.contains(&key)
 }
 
 /// The options for a reading subcommand that keep git from starting external
@@ -1097,6 +1100,106 @@ pub(super) fn without_external_programs(command: &str) -> Result<String, String>
     }
     let flags = reading_flags(sub, asks_submodule_diff);
     Ok(format!("{}{}{}", &command[..head], flags, &command[head..]))
+}
+
+/// Shell code defining a function `git`, run before a reading line (see
+/// [`with_checked_reading_git`]). It applies [`submodule_options`] and
+/// [`reading_flags`] to the words git really gets; `READING` stands for
+/// [`READ_ONLY_SUBCOMMANDS`] but `remote`, which takes no such option, and
+/// `STEERING` for the exported variables of [`steers_git`]. Joined with
+/// spaces, so every line ends in a separator.
+const CHECKED_GIT: &[&str] = &[
+    "__fl_pre() { case $2 in \"$1\"*) return 0;; esac; return 1; };",
+    "__fl_env() { export -p | while IFS= read -r __fl_l; do case $__fl_l in STEERING)",
+    "printf '%s\\n' \"$__fl_l\";; esac; done; };",
+    "__fl_no() { printf 'git %s: %s: git would look inside submodules, whose own settings \
+     can start programs, so this git command was not run. Leave that out, or the user can \
+     run it in their own terminal.\\n' \"$__fl_s\" \"$1\" >&2; exit 126; };",
+    "git() {",
+    "__fl_s=${1-};",
+    "case $__fl_s in READING) __fl_n=1;;",
+    "stash|worktree) if [ \"${2-}\" = list ]; then __fl_n=2; else __fl_n=0; fi;;",
+    "--version|--help) __fl_n=0;;",
+    "-*) printf 'git %s: a git command on a reading line that starts with an option is \
+     not checked as it runs (it could read another repository or other settings), so it \
+     was not run. Write the subcommand first, or run it as a command of its own.\\n' \
+     \"$__fl_s\" >&2; exit 126;;",
+    "*) __fl_n=0;; esac;",
+    "if [ \"$__fl_n\" = 0 ]; then command git \"$@\"; return; fi;",
+    "if ! [ . -ef \"$__fl_at\" ]; then printf 'git %s: this reading git command would run in \
+     another folder than the one its line started in, which the protections set up for the \
+     line do not cover, so it was not run. Run it as a command of its own with that folder \
+     as its working folder.\\n' \"$__fl_s\" >&2; exit 126; fi;",
+    "if [ \"$(__fl_env)\" != \"$__fl_e\" ]; then printf 'git %s: this reading git command \
+     would run with a variable the line changed that chooses which git runs or which \
+     settings it reads (PATH, HOME, XDG_CONFIG_HOME or a GIT_ variable), which the \
+     protections set up for the line do not cover, so it was not run. Leave that change \
+     out.\\n' \"$__fl_s\" >&2; exit 126; fi;",
+    "shift \"$__fl_n\"; __fl_d=0; __fl_f=0;",
+    // Options the line's own check put first give way to the ones these
+    // words call for.
+    "case $__fl_s in status) if [ \"${1-}\" = --ignore-submodules=dirty ]; then shift; fi;;",
+    "blame) if [ \"${1-}\" = --no-textconv ]; then shift; fi;;",
+    "diff|show|log|stash) if [ \"${1-}\" = --no-ext-diff ] && [ \"${2-}\" = --no-textconv ] \
+     && { [ \"${3-}\" = --ignore-submodules=dirty ] \
+     || [ \"${3-}\" = --ignore-submodules=all ]; }; then shift 3; fi;;",
+    "esac;",
+    "for __fl_a do",
+    "case $__fl_a in --) if [ \"$__fl_s\" != stash ]; then break; fi; continue;;",
+    "--*) ;; *) continue;; esac;",
+    "__fl_o=${__fl_a#--}; __fl_m=${__fl_o%%=*};",
+    "if [ -z \"$__fl_m\" ]; then continue; fi;",
+    "if [ \"$__fl_m\" = \"$__fl_o\" ]; then __fl_h=0; __fl_v=;",
+    "else __fl_h=1; __fl_v=${__fl_o#*=}; fi;",
+    "if __fl_pre \"$__fl_m\" ignore-submodules; then",
+    "if [ \"$__fl_h\" = 1 ]; then case $__fl_v in all) ;; dirty) __fl_f=1;;",
+    "*) __fl_no \"--$__fl_o\";; esac; fi;",
+    "elif [ \"${#__fl_m}\" -ge 3 ] && __fl_pre \"$__fl_m\" submodule; then",
+    "if [ \"$__fl_h\" = 1 ]; then case $__fl_v in log|short) ;; *) __fl_d=1;; esac; fi;",
+    "elif { [ \"${#__fl_m}\" -ge 4 ] && __fl_pre \"$__fl_m\" no-ignore-submodules; } \
+     || __fl_pre \"$__fl_m\" recurse-submodules; then __fl_no \"--$__fl_o\";",
+    "elif [ \"$__fl_s\" = describe ] && { __fl_pre \"$__fl_m\" dirty \
+     || __fl_pre \"$__fl_m\" broken; }; then __fl_no \"--$__fl_o\";",
+    "fi;",
+    "done;",
+    "if [ \"$__fl_d$__fl_f\" = 11 ]; then __fl_no 'submodule diffs with \
+     --ignore-submodules=dirty'; fi;",
+    "if [ \"$__fl_d\" = 1 ]; then __fl_i=all; else __fl_i=dirty; fi;",
+    "case $__fl_s in status) set -- --ignore-submodules=dirty \"$@\";;",
+    "blame) set -- --no-textconv \"$@\";;",
+    "diff|show|log|stash) set -- --no-ext-diff --no-textconv \
+     \"--ignore-submodules=$__fl_i\" \"$@\";;",
+    "esac;",
+    "case $__fl_s in stash|worktree) command git \"$__fl_s\" list \"$@\";;",
+    "*) command git \"$__fl_s\" \"$@\";; esac;",
+    "};",
+    "__fl_at=$(pwd -P); __fl_e=$(__fl_env);",
+];
+
+/// `line`, a reading git line (see [`is_read_only_git`]), as `sh` runs it:
+/// with a function `git` defined first, so every git its shell starts by that
+/// name (after `;`, `&&` or `|`, in a subshell, a substitution, a condition
+/// or a loop, quoted, or with variables set before it) is checked as the
+/// line's first command is, on the words git really gets: a reading
+/// subcommand gets the options of [`reading_flags`], and is refused when its
+/// words would look inside submodules, or when it runs in another folder than
+/// the line's own or with a variable of [`steers_git`] the line changed, as
+/// the protections set up for the line cover neither. A git whose first word
+/// is an option (`-C`, `-c`, …) is refused; other git commands run as
+/// written.
+pub(super) fn with_checked_reading_git(line: &str) -> String {
+    let reading: Vec<&str> = READ_ONLY_SUBCOMMANDS
+        .into_iter()
+        .filter(|s| *s != "remote")
+        .collect();
+    let steering: Vec<String> = std::iter::once("*\" GIT_\"*".to_string())
+        .chain(STEERS_GIT.iter().map(|v| format!("*\" {v}=\"*")))
+        .collect();
+    let function = CHECKED_GIT
+        .join(" ")
+        .replace("READING", &reading.join("|"))
+        .replace("STEERING", &steering.join("|"));
+    format!("{function} {line}")
 }
 
 /// One word of the first command of a shell line, as `sh` hands it on.
@@ -1339,9 +1442,10 @@ fn looks_inside_submodules(why: &str) -> String {
 /// `--ignore-submodules` value other than `all` or `dirty` (only `all` with
 /// submodule diffs), `--no-ignore-submodules`, `--recurse-submodules`,
 /// `git describe --dirty/--broken`, any of them abbreviated, and a word the
-/// shell makes (a variable, a substitution, a file pattern) that could turn
-/// into one. Words after `--` are paths, except for `git stash list`, which
-/// passes them on to `git log` as options.
+/// shell completes after such an option's name. Other words the shell makes
+/// (a variable, a substitution, a file pattern) are checked as git gets them,
+/// by [`with_checked_reading_git`]. Words after `--` are paths, except for
+/// `git stash list`, which passes them on to `git log` as options.
 fn submodule_options(sub: &str, rest: &str) -> Result<bool, String> {
     let words = leading_command_words(rest).map_err(|()| {
         refused(
@@ -1363,21 +1467,22 @@ fn submodule_options(sub: &str, rest: &str) -> Result<bool, String> {
     for w in &words {
         let Some(text) = &w.text else {
             // What the word becomes starts with `lead`: refused when that
-            // can be such an option, or one with any value.
-            let could_be_risky = match w.lead.strip_prefix("--") {
-                _ if w.splits || w.lead.is_empty() || w.lead == "-" => true,
+            // names such an option, or one with any value. Any other word is
+            // checked again as git gets it.
+            let names_risky = match w.lead.strip_prefix("--") {
                 Some(long) => match long.split_once('=') {
                     Some((name, _)) => !name.is_empty() && risky(name),
-                    None => risky(long),
+                    None => !long.is_empty() && risky(long),
                 },
                 None => false,
             };
-            if could_be_risky {
-                return Err(looks_inside_submodules(
-                    "a word the shell makes here (from a variable, a substitution or a file \
-                     pattern) could become an option that looks inside submodules; write it \
-                     out, or quote a file pattern so git matches it",
-                ));
+            if names_risky {
+                return Err(looks_inside_submodules(&format!(
+                    "a word starting `{}` that the shell completes (from a variable, a \
+                     substitution or a file pattern) could become an option that looks inside \
+                     submodules; write it out",
+                    w.lead
+                )));
             }
             continue;
         };
@@ -3395,9 +3500,10 @@ mod tests {
     /// [`guarded`], for a command the user approved as written when `asked`.
     async fn guarded_as(dir: &Path, command: &str, asked: bool) -> Result<String, String> {
         let overrides = read_only_overrides(Some(dir)).await?;
-        let line =
-            guard_reading_output(without_external_programs(command)?, dir, &overrides, asked)
-                .await?;
+        let line = with_checked_reading_git(
+            &guard_reading_output(without_external_programs(command)?, dir, &overrides, asked)
+                .await?,
+        );
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &line]).current_dir(dir);
         apply_overrides(&mut cmd, &overrides);
@@ -3407,6 +3513,31 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ))
+    }
+
+    /// `run_shell` checks every git a reading line starts, not only the
+    /// first: a later one that would look inside submodules, or that runs in
+    /// another folder, is refused as it runs; other lines work as before.
+    #[test]
+    fn run_shell_checks_every_git_a_reading_line_starts() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        for line in [
+            "git status --short; git diff --ignore-submodules=none",
+            "git status --short && git log -1 $(printf -- --recurse-submodules)",
+            "git status --short; cd d && git log -1",
+        ] {
+            let out = shell_run(&lab, &dir, line).unwrap();
+            assert!(out.contains("was not run"), "{line}: {out}");
+        }
+        let line = "git status --short && git log --oneline -1 $(git rev-parse HEAD)";
+        let out = shell_run(&lab, &dir, line).unwrap();
+        assert!(
+            out.contains("f.txt") && out.contains("second commit"),
+            "{out}"
+        );
+        assert!(!out.contains("was not run"), "{out}");
     }
 
     #[test]
@@ -3645,6 +3776,12 @@ mod shell_git_tests {
                 refused,
                 "{command:?}"
             );
+            if let Some(as_it_runs) = c["refusedAsItRuns"].as_bool() {
+                let (bin, cwd) = (stand_in_git(), tempfile::tempdir().unwrap());
+                let (rc, out, err) = with_stand_in(bin.path(), cwd.path(), command, &[]);
+                let stopped = rc == 126 && err.contains("was not run");
+                assert_eq!(stopped, as_it_runs, "{command:?}: {rc} {out} {err}");
+            }
         }
     }
 
@@ -3718,16 +3855,10 @@ mod shell_git_tests {
             "git branch --recurse-submodules",
             "git stash list -p --submodule=diff --ignore-submodules=dirty",
             "git stash list -- --ignore-submodules=none",
-            "git diff $X",
-            "git diff -$X",
             "git diff \"--ignore-submodules=$V\"",
             "git diff \"--submodule=${V}\"",
             "git diff --ign*",
-            "git diff *",
-            "git diff {--stat,--ignore-submodules=none}",
-            "git diff $(printf x)",
-            "git status `printf x`",
-            "git log --since=\"$(date)\" -- x",
+            "git diff --rec$X",
             "git diff --ignore-submodules=none | cat",
             "git diff --ignore-submodules=none 2>/dev/null",
             "git diff 'unfinished",
@@ -3781,9 +3912,264 @@ mod shell_git_tests {
             "git log src/*.rs",
             "git log --grep=fix* stash@{0} HEAD~1 ~/x",
             "git log --since=yesterday -- \"$(printf x)\"",
-            "git status; git diff --ignore-submodules=none",
+            // Checked as git gets them, as the line runs.
+            "git diff $X",
+            "git diff -$X",
+            "git diff --$X",
+            "git diff *",
+            "git log $(git merge-base main HEAD)..HEAD",
+            "git status `printf x`",
+            "git log --since=\"$(date)\" -- x",
         ] {
             assert!(without_external_programs(c).is_ok(), "{c:?} was refused");
+        }
+    }
+
+    /// A folder holding a stand-in `git` that prints the words of each call
+    /// as `@@ [word] [word]`.
+    fn stand_in_git() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\nprintf '@@'; for a do printf ' [%s]' \"$a\"; done; echo\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// `script` run by `sh` in `cwd` as `run_shell` runs a reading line
+    /// (checked, then after the checking function), with the stand-in git in
+    /// `bin` first on `PATH`: exit code, output, errors.
+    fn with_stand_in(
+        bin: &Path,
+        cwd: &Path,
+        script: &str,
+        env: &[(&str, &str)],
+    ) -> (i32, String, String) {
+        let line = with_checked_reading_git(&without_external_programs(script).unwrap());
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &line])
+            .current_dir(cwd)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// The check the shell makes on the words git gets agrees with the check
+    /// of the line's own words, for every reading subcommand: it refuses the
+    /// same words, and runs the rest with the same protective options.
+    #[test]
+    fn the_shell_check_agrees_with_the_line_check() {
+        let bin = stand_in_git();
+        let words = [
+            "--ignore-submodules",
+            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
+            "--ignore-submodules=none",
+            "--ignore-submodules=untracked",
+            "--ignore-submodules=",
+            "--ignore-s=none",
+            "--ignore-sub",
+            "--i=none",
+            "--submodule",
+            "--submodule=diff",
+            "--submodule=log",
+            "--submodule=short",
+            "--sub=diff",
+            "--su=diff",
+            "--no-ignore-submodules",
+            "--no-ig",
+            "--no-",
+            "--no-i",
+            "--recurse-submodules",
+            "--recurse-submodules=no",
+            "--rec",
+            "--r",
+            "--dirty",
+            "--dirty=-x",
+            "--di",
+            "--d",
+            "--broken",
+            "--b",
+            "--",
+            "--=x",
+            "---ignore-submodules=none",
+            "-p",
+            "--stat",
+            "it's a word",
+        ];
+        let pair_words = [
+            "--ignore-submodules=dirty",
+            "--ignore-submodules=all",
+            "--ignore-submodules=none",
+            "--submodule=diff",
+            "--submodule=log",
+            "--recurse-submodules",
+            "--dirty",
+            "--",
+            "-p",
+        ];
+        let subs = [
+            "status",
+            "diff",
+            "show",
+            "log",
+            "blame",
+            "describe",
+            "ls-files",
+            "rev-parse",
+            "branch",
+            "tag",
+            "remote",
+            "stash list",
+            "worktree list",
+        ];
+        let mut cases: Vec<(&str, Vec<&str>)> = Vec::new();
+        for sub in subs {
+            cases.extend(words.iter().map(|w| (sub, vec![*w])));
+        }
+        for sub in ["diff", "describe", "stash list"] {
+            for a in pair_words {
+                cases.extend(pair_words.iter().map(|b| (sub, vec![a, *b])));
+            }
+        }
+        let lines: Vec<String> = cases
+            .iter()
+            .map(|(sub, ws)| {
+                let args: Vec<String> = ws.iter().map(|w| sh_quote(w)).collect();
+                format!("git {sub} {}", args.join(" "))
+            })
+            .collect();
+        // One shell runs every case, each in a subshell of its own: as the
+        // line's check leaves it, or as written where that check refuses it.
+        let mut script = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            let ran = without_external_programs(line).unwrap_or_else(|_| line.clone());
+            script.push_str(&format!("echo '##{i}'; ({ran}); echo \"##rc $?\"\n"));
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let (_, out, _) = with_stand_in(bin.path(), cwd.path(), &script, &[]);
+        let runs: Vec<&str> = out.split("##").skip(1).collect();
+        assert_eq!(runs.len(), cases.len() * 2, "{out}");
+        for (i, line) in lines.iter().enumerate() {
+            let (called, rc) = (runs[2 * i], runs[2 * i + 1]);
+            let at = format!("{line:?}");
+            match without_external_programs(line) {
+                Err(_) => {
+                    assert_eq!(rc.trim(), "rc 126", "{at} ran: {called}");
+                    assert!(!called.contains("@@"), "{at} ran: {called}");
+                }
+                Ok(flagged) => {
+                    assert_eq!(rc.trim(), "rc 0", "{at}");
+                    let want: Vec<String> = leading_command_words(&flagged).unwrap()[1..]
+                        .iter()
+                        .map(|w| format!("[{}]", w.text.as_deref().unwrap()))
+                        .collect();
+                    let got = called.lines().nth(1).unwrap_or_default();
+                    assert_eq!(got, format!("@@ {}", want.join(" ")), "{at}");
+                }
+            }
+        }
+    }
+
+    /// Every git a reading line starts by name is checked as it runs, on the
+    /// words it really gets, wherever it is on the line; one in another
+    /// folder than the line's own is refused. Words the shell makes that
+    /// stay harmless run, and so do other git commands.
+    #[test]
+    fn every_git_a_reading_line_starts_is_checked_as_it_runs() {
+        let bin = stand_in_git();
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(cwd.path()).unwrap();
+        std::fs::create_dir(cwd.join("d")).unwrap();
+        std::fs::write(cwd.join("--ignore-submodules=none"), "").unwrap();
+        std::fs::write(cwd.join("a.rs"), "").unwrap();
+        let env = [
+            ("X", "--ignore-submodules=none"),
+            ("Y", "-no-ignore-submodules"),
+            ("F", "a.rs"),
+        ];
+        for line in [
+            "git diff $X",
+            "git diff -$Y",
+            "git diff *",
+            "git diff {--stat,--ignore-submodules=none}",
+            "git diff $(printf -- --ignore-submodules=none)",
+            "git status `printf -- --no-ignore-submodules`",
+            "git status --short; git diff --ignore-submodules=none",
+            "git status --short && git diff --stat --ignore-submodules=none",
+            "git status --short | git diff --ignore-submodules=none",
+            "git status --short && (git diff --ignore-submodules=none)",
+            "git status --short; echo \"$(git describe --dirty)\"",
+            "git status --short; V=1 git status --ignore-submodules=none",
+            "git status --short; \\git diff --ignore-submodules=none",
+            "git status --short; \"git\" diff --ignore-submodules=none",
+            "git status --short; if git diff --ignore-submodules=none; then :; fi",
+            "git status --short; for x in 1; do git ls-files --recurse-submodules; done",
+            "git status --short; cd d && git status",
+            "git status --short; (cd d; git log -1)",
+            "git status --short; GIT_DIR=d git log -1",
+            "git status --short; HOME=d git log -1",
+            "git status --short; export GIT_CONFIG_COUNT=0; git diff",
+            "git status --short; PATH=d:$PATH git status",
+            "git status --short; git -C d log",
+            "git status --short && git -c core.pager=cat log",
+            "git status --short; git --no-pager diff",
+        ] {
+            assert!(is_read_only_git(line), "{line:?}");
+            let (rc, out, err) = with_stand_in(bin.path(), &cwd, line, &env);
+            assert!(err.contains("was not run"), "{line:?}: {rc} {out} {err}");
+            assert!(
+                !out.contains("none")
+                    && !out.contains("--no-ignore")
+                    && !out.contains("--dirty")
+                    && !out.contains("--recurse")
+                    && out.matches("@@").count() <= 1,
+                "a refused git ran: {out}"
+            );
+        }
+        for (line, want) in [
+            (
+                "git diff $F",
+                "@@ [diff] [--no-ext-diff] [--no-textconv] [--ignore-submodules=dirty] [a.rs]",
+            ),
+            ("git ls-files *.rs", "@@ [ls-files] [a.rs]"),
+            (
+                "git log $(printf HEAD) -1",
+                "@@ [log] [--no-ext-diff] [--no-textconv] [--ignore-submodules=dirty] [HEAD] [-1]",
+            ),
+            (
+                "git log --since=\"$(printf yesterday)\" -- x",
+                "@@ [log] [--no-ext-diff] [--no-textconv] [--ignore-submodules=dirty] \
+                 [--since=yesterday] [--] [x]",
+            ),
+            (
+                "git status --short; cd . && git rev-parse HEAD",
+                "@@ [rev-parse] [HEAD]",
+            ),
+            (
+                "git status --short && git commit -m 'a b'",
+                "@@ [commit] [-m] [a b]",
+            ),
+            ("git status --short; git --version", "@@ [--version]"),
+            (
+                "git status --short; V=1 git log -1; G=x; git log -2",
+                "@@ [log] [--no-ext-diff] [--no-textconv] [--ignore-submodules=dirty] [-2]",
+            ),
+        ] {
+            assert!(is_read_only_git(line), "{line:?}");
+            let (rc, out, err) = with_stand_in(bin.path(), &cwd, line, &env);
+            assert_eq!(rc, 0, "{line:?}: {err}");
+            assert!(out.lines().any(|l| l == want), "{line:?}: {out}");
         }
     }
 
@@ -3956,7 +4342,7 @@ mod shell_git_tests {
     /// Run `command` the way `run_shell` runs a reading git command.
     async fn shell_in(dir: &std::path::Path, command: &str, harden: bool) -> String {
         let line = if harden {
-            without_external_programs(command).unwrap()
+            with_checked_reading_git(&without_external_programs(command).unwrap())
         } else {
             command.to_string()
         };
@@ -4183,6 +4569,56 @@ mod shell_git_tests {
         .await;
     }
 
+    /// Later git commands on a reading line stay out of submodules too, and
+    /// one run inside the submodule's own folder is refused: as written,
+    /// without the shell's check, each of these lines starts the submodule's
+    /// filter. A reading line whose commands stay out of submodules runs.
+    #[tokio::test]
+    async fn later_git_commands_on_a_reading_line_do_not_enter_submodules() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_hostile_submodule();
+        let parent = dir.path().join("parent");
+        run_git(
+            &parent,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.sub.ignore",
+                "none",
+            ],
+        );
+        for line in [
+            "git status --short && git diff --stat --ignore-submodules=none",
+            "git status --short; git status --short --ignore-submodules=none",
+            "git status --short; (git diff --stat --ignore-submodules=untracked)",
+            "git status --short; echo \"$(git status --porcelain --ignore-submodules=none)\"",
+            "git status --short; cd sub && git status --short",
+        ] {
+            let out = shell_out(&parent, line).await;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("was not run"), "{line}: {err}");
+            assert!(!marker.exists(), "the submodule's filter ran on {line}");
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", &without_external_programs(line).unwrap()])
+                .current_dir(&parent);
+            apply_overrides(&mut cmd, &read_only_overrides(Some(&parent)).await.unwrap());
+            cmd.output().await.unwrap();
+            assert!(
+                marker.exists(),
+                "test repository is not set up as expected: {line}"
+            );
+            std::fs::remove_file(&marker).unwrap();
+        }
+        let line =
+            "git status --short && git diff --stat && git log --oneline -1 $(git rev-parse HEAD)";
+        let out = shell_in(&parent, line, true).await;
+        assert!(out.contains("top.txt") && out.contains("init"), "{out}");
+        assert!(!marker.exists(), "the submodule's filter ran");
+    }
+
     #[test]
     fn config_hooks_are_named_by_their_command_key() {
         assert_eq!(config_hook_name("hook.lint.command"), Some("lint"));
@@ -4228,7 +4664,7 @@ mod shell_git_tests {
     /// Run `command` the way `run_shell` runs it, and return the output even
     /// when git fails.
     async fn shell_out(dir: &std::path::Path, command: &str) -> std::process::Output {
-        let line = without_external_programs(command).unwrap();
+        let line = with_checked_reading_git(&without_external_programs(command).unwrap());
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &line]).current_dir(dir);
         apply_overrides(&mut cmd, &read_only_overrides(Some(dir)).await.unwrap());

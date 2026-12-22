@@ -647,11 +647,25 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   back in, however it is approved: an `--ignore-submodules` value other than
   `all` or `dirty` (only `all` with `--submodule=diff`, which gets `all`),
   `--no-ignore-submodules`, `--recurse-submodules`, `git describe
-  --dirty`/`--broken`, any of them abbreviated, or a word the shell makes
-  from a variable, a substitution or an unquoted file pattern that could turn
-  into one. Words after `--` are paths, except in `git stash list`, which
-  hands every word on to `git log` and gets the same protective options.
-  Other commands on a compound line run as written. `git stash list` with an option
+  --dirty`/`--broken`, any of them abbreviated, or a word the shell completes
+  from a variable, a substitution or a file pattern whose written start
+  already names one.
+  Words after `--` are paths, except in `git stash list`, which hands every
+  word on to `git log` and gets the same protective options. On such a line
+  every git the shell starts by the name `git` (the first one too, and any
+  after `;`, `&&` or `|`, in a subshell, a substitution, a condition or a
+  loop, quoted or escaped) is checked again on the words it really gets, with
+  variables, substitutions and file patterns filled in: a reading subcommand
+  gets the same protective options and is refused when those words would
+  look inside submodules, when it runs in another folder than the one the
+  line started in, or when the line changed `PATH`, `HOME`,
+  `XDG_CONFIG_HOME` or a `GIT_*` variable before it; a git whose first word
+  is an option (`-C`, `-c`, `--no-pager`, …) is refused; other git
+  subcommands run as written. A git the line starts another way (`command
+  git`, `exec git`, a path to git, through another program such as `env`,
+  `xargs` or `sh -c`, or after the line defines its own `git`) is not checked
+  again and only keeps the line's environment above. A line that does not
+  start with a plain reading git command gets none of this. `git stash list` with an option
   that shows changes is refused: no pathspec can leave a file out there
   (`git log -g --first-parent -p refs/stash` shows the same and does). Options
   that enter submodules make a command

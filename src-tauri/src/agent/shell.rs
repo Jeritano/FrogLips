@@ -378,8 +378,12 @@ pub async fn run_shell(
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
+        // Every git a reading line starts by name is checked again on the
+        // words it gets, in the line's own folder.
         let cmd_str = match &git_overrides {
-            Some(o) => super::git::guard_reading_output(cmd_str, &here, o, asked).await?,
+            Some(o) => super::git::with_checked_reading_git(
+                &super::git::guard_reading_output(cmd_str, &here, o, asked).await?,
+            ),
             None => guard_plain_readers(cmd_str, &here)?,
         };
         let reader = match reader {
