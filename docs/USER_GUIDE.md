@@ -199,7 +199,16 @@ cloud models** is on.
 **Index a folder:** enter a corpus **name**, an **absolute folder path** (or
 drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
 **Ingest folder**. Indexing runs on the backend and reports how many files and
-chunks it created.
+chunks it created. Hidden files and folders, files the file tools protect
+(credential names such as `.env*` or `credentials.*`, and protected locations)
+and, unless the folder itself is there, hidden home folders, `~/Library`
+(apart from iCloud Drive and cloud-storage folders) and a settings folder you
+moved into your home folder with an XDG variable are left out. Search never
+returns stored text of a file these rules leave out, nor of a file in one of
+those home settings folders unless the workspace is a folder there that holds
+it (the file tools refuse the same files), and what a corpus indexed by an
+earlier version stored for files these rules leave out is removed the first
+time this version opens its database.
 
 **The corpus manifest:** each indexed corpus shows its **chunk count**, how
 long ago it was last indexed, and its glob filter if it has one. When the

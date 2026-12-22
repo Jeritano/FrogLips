@@ -3057,7 +3057,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot. Requires user approval. Cheaper than run_shell mv.",
+        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot, and undo refuses the move back if a protected location would by then sit inside it. Requires user approval. Cheaper than run_shell mv.",
       parameters: {
         type: "object",
         properties: {

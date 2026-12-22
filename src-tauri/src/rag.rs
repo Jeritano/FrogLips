@@ -223,6 +223,86 @@ pub(crate) fn corpus_state_rung(conn: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
+/// v37 rung: remove what corpora store for files that indexing now refuses
+/// ([`refuses_file`]): their chunks with the keyword and vector index entries,
+/// and their fingerprints, so a corpus indexed under earlier rules holds none
+/// of them. Idempotent.
+pub(crate) fn drop_refused_files_rung(conn: &rusqlite::Connection) -> Result<()> {
+    drop_refused_files(conn).map(|_| ())
+}
+
+/// [`drop_refused_files_rung`]; returns the chunks removed.
+pub(crate) fn drop_refused_files(conn: &rusqlite::Connection) -> Result<usize> {
+    use crate::history::table_exists;
+    if !table_exists(conn, "rag_corpora")? || !table_exists(conn, "rag_chunks")? {
+        return Ok(0);
+    }
+    let has_files = table_exists(conn, "rag_files")?;
+    let corpora: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, root_path FROM rag_corpora")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut removed = 0usize;
+    for (corpus_id, root_path) in corpora {
+        let root = PathBuf::from(root_path);
+        let listed = if has_files {
+            "SELECT path FROM rag_chunks WHERE corpus_id = ?1
+             UNION SELECT path FROM rag_files WHERE corpus_id = ?1"
+        } else {
+            "SELECT DISTINCT path FROM rag_chunks WHERE corpus_id = ?1"
+        };
+        let refused: Vec<String> = {
+            let mut stmt = conn.prepare(listed)?;
+            let rows = stmt
+                .query_map(params![corpus_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .filter(|p| refuses_file(&root, &root.join(p)))
+                .collect()
+        };
+        for path in &refused {
+            // The keyword index needs the chunk text to drop its entries.
+            fts_delete_where(
+                conn,
+                "c.corpus_id = ?1 AND c.path = ?2",
+                &[&corpus_id, path],
+            );
+            removed += conn.execute(
+                "DELETE FROM rag_chunks WHERE corpus_id = ?1 AND path = ?2",
+                params![corpus_id, path],
+            )?;
+            if has_files {
+                conn.execute(
+                    "DELETE FROM rag_files WHERE corpus_id = ?1 AND path = ?2",
+                    params![corpus_id, path],
+                )?;
+            }
+        }
+        if !refused.is_empty() {
+            conn.execute(
+                "UPDATE rag_corpora SET chunk_count =
+                    (SELECT COUNT(*) FROM rag_chunks WHERE corpus_id = ?1)
+                 WHERE id = ?1",
+                params![corpus_id],
+            )?;
+        }
+    }
+    if removed > 0 {
+        // Vectors of the removed chunks; also retried at every start.
+        if let Err(e) = crate::history::purge_orphan_vec_rows(conn) {
+            crate::diagnostics::warn_with(
+                "rag",
+                "removing vectors of refused files failed (retried at next start)",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+        }
+    }
+    Ok(removed)
+}
+
 /// v21 ladder rung: install the RAG schema in migration-version order. Thin
 /// alias over `ensure_schema` (which is already idempotent + guarded) so the
 /// `Migration { apply: ... }` slot has a stable function pointer and the
@@ -407,7 +487,7 @@ fn fts_backfill_above(tx: &rusqlite::Transaction<'_>, corpus_id: i64, path: &str
 /// touched: an external-content 'delete' for a row that was never indexed
 /// corrupts the index. Must run BEFORE the rag_chunks delete (the text is
 /// needed). Failures are logged and mark the index for rebuild.
-fn fts_delete_where(tx: &rusqlite::Transaction<'_>, filter: &str, args: &[&dyn rusqlite::ToSql]) {
+fn fts_delete_where(tx: &rusqlite::Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) {
     if !matches!(crate::history::table_exists(tx, RAG_FTS_DOCSIZE), Ok(true)) {
         return;
     }
@@ -941,6 +1021,31 @@ fn enters_settings_area(root: &Path, file: &Path) -> bool {
     crate::agent::fs::in_home_settings_area(file) && !crate::agent::fs::in_home_settings_area(root)
 }
 
+/// True when indexing refuses `file` of the corpus folder `root`, by the rules
+/// in force now: it is not plainly below the root, a hidden entry is on the way
+/// to it, the read tools protect it (a protected location or a credential
+/// name), or it is in the home settings area and the root is not. Search never
+/// returns what is stored for such a file.
+pub(crate) fn refuses_file(root: &Path, file: &Path) -> bool {
+    let Ok(rel) = file.strip_prefix(root) else {
+        return true;
+    };
+    let plain_below = rel.components().all(|c| match c {
+        std::path::Component::Normal(n) => !n.to_string_lossy().starts_with('.'),
+        _ => false,
+    });
+    !plain_below || crate::agent::is_protected_read_path(file) || enters_settings_area(root, file)
+}
+
+/// True when search, and opening a hit, withhold what a corpus stored for
+/// `file` of the corpus folder `root`: indexing refuses it ([`refuses_file`]),
+/// or the read tools refuse it with the workspace as it is now (a place in the
+/// home settings area outside the workspace, also when the corpus folder is
+/// itself there).
+pub(crate) fn withheld(root: &Path, file: &Path) -> bool {
+    refuses_file(root, file) || crate::agent::fs::read_tools_refuse(file)
+}
+
 fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mut Vec<PathBuf>) {
     // Iterative DFS — avoids unbounded recursion on pathological symlinks.
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -1345,7 +1450,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
         // SEC-MED F2 (2026-05-30): a workspace rooted at $HOME still contains
         // ~/.ssh, ~/.aws, .env files, etc. Skip protected paths so credentials
         // never enter the corpus (and can't be exfiltrated via rag_search).
-        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
+        if refuses_file(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -1859,17 +1964,18 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
     let k = top_k.clamp(1, 50) as usize;
 
     let conn = get_db()?;
-    let row: Option<(i64, String)> = conn
+    let row: Option<(i64, String, String)> = conn
         .query_row(
-            "SELECT id, embedder FROM rag_corpora WHERE name = ?1",
+            "SELECT id, embedder, root_path FROM rag_corpora WHERE name = ?1",
             params![corpus_name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    let (corpus_id, embedder_id) = match row {
+    let (corpus_id, embedder_id, root_path) = match row {
         Some(v) => v,
         None => anyhow::bail!("corpus '{}' not found", corpus_name),
     };
+    let root = PathBuf::from(root_path);
     // The query MUST be embedded in the same vector space as the corpus —
     // cross-space scoring silently returns garbage ranks.
     let q_emb = crate::embedder::Embedder::from_id(&embedder_id)
@@ -1924,24 +2030,27 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
     // empty (a brand-new corpus that has never been (re)indexed since this
     // feature shipped) we keep the dense-only ranking verbatim — preserving the
     // exact pre-hybrid behavior and the linear-fallback parity tests.
+    //
+    // Ranked past `k` (up to `dense_k`), so that chunks of files indexing now
+    // refuses, which are dropped below, leave room for the next best ones.
     let winners: Vec<(f32, i64)> = if ensure_fts_populated(&conn) {
         let sparse = search_fts(&conn, corpus_id, trimmed, dense_k);
         if sparse.is_empty() {
             // No keyword matches (or no usable query tokens) → dense is the
-            // ranking; just trim to k so the contract is unchanged.
+            // ranking.
             let mut w = dense;
-            w.truncate(k);
+            w.truncate(dense_k);
             w
         } else {
-            rrf_fuse(&dense, &sparse, k)
+            rrf_fuse(&dense, &sparse, dense_k)
         }
     } else {
         let mut w = dense;
-        w.truncate(k);
+        w.truncate(dense_k);
         w
     };
 
-    // Pass 2: fetch the winners' payloads (k ≤ 50, so the IN list is tiny).
+    // Pass 2: fetch the winners' payloads (at most 100, so the IN list is small).
     let mut scored: Vec<(f32, String, i64, i64, String)> = Vec::with_capacity(winners.len());
     if !winners.is_empty() {
         let placeholders = vec!["?"; winners.len()].join(",");
@@ -1971,6 +2080,11 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
             }
         }
     }
+    // A file indexed under earlier rules, or under another workspace, that
+    // the rules now refuse is never served from what was stored for it.
+    drop(conn);
+    scored.retain(|(_, path, ..)| !withheld(&root, &root.join(path)));
+    scored.truncate(k);
     // Sec re-review H-NEW-3: RAG hits flow back into the agent loop as
     // primary input. Until now they bypassed the injection scanner that
     // wraps every other external-content tool. Wrap the snippet so any
@@ -2102,7 +2216,7 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
 
     let mut seen = 0usize;
     for file in &files {
-        if crate::agent::is_protected_read_path(file) || enters_settings_area(&root_canon, file) {
+        if refuses_file(&root_canon, file) {
             continue;
         }
         let meta = match std::fs::metadata(file) {
@@ -2772,6 +2886,128 @@ mod tests {
         );
         let _ = delete_corpus(&name);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Chunks a corpus holds for a file indexing now refuses (stored by an
+    /// earlier version, under earlier rules) are never returned, by the
+    /// keyword or the vector ranking; the other files' chunks still are.
+    #[test]
+    fn search_never_returns_a_file_indexing_now_refuses() {
+        let tag = format!("{}_refused", std::process::id());
+        let name = format!("__test_refused_{tag}");
+        let dir = std::env::temp_dir().join(format!("rag_refused_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "zqrefusedword notes about the setup").unwrap();
+        ingest_folder_unchecked(IngestOpts {
+            name: name.clone(),
+            root: dir.to_string_lossy().into_owned(),
+            glob: None,
+        })
+        .expect("ingest");
+        let cid: i64 = get_db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM rag_corpora WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored = [format!("credentials.{}", "yaml"), "sub/.hidden.md".into()];
+        crate::history::with_write(|tx| {
+            for p in &stored {
+                tx.execute(
+                    "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
+                     VALUES (?1, ?2, 0, 30, 'zqrefusedword zqrefusedword value', ?3)",
+                    params![cid, p, vec_to_blob(&embed("zqrefusedword zqrefusedword value"))],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // The keyword index picks up the stored rows on the next search.
+        FTS_IN_SYNC.store(false, std::sync::atomic::Ordering::Relaxed);
+        let hits = search(&name, "zqrefusedword", 10).unwrap();
+        assert!(
+            hits.iter().all(|h| !stored.contains(&h.path)),
+            "a refused file was returned: {hits:?}"
+        );
+        assert!(hits.iter().any(|h| h.path == "notes.md"), "{hits:?}");
+        let n = crate::history::with_write(|tx| drop_refused_files(tx)).unwrap();
+        assert_eq!(n, stored.len());
+        let _ = delete_corpus(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A corpus whose folder is in the home settings area (a hidden home
+    /// folder or `~/Library`), indexed while the workspace was there or by an
+    /// earlier version, serves nothing while the workspace is elsewhere, as
+    /// the read tools refuse its files then; with the workspace chosen there
+    /// it is served again. A corpus elsewhere in home is served as before.
+    #[test]
+    fn a_corpus_in_the_settings_area_is_served_only_while_the_workspace_holds_it() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_corpus_in_the_settings_area_is_served_only_while_the_workspace_holds_it",
+        ) else {
+            return;
+        };
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let settings = home.join("Library/Application Support/zqnotes");
+        let project = home.join("proj");
+        let mut names = Vec::new();
+        for (dir, tag) in [(&settings, "set"), (&project, "proj")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("notes.md"), format!("zqservedword {tag} notes")).unwrap();
+            let name = format!("__test_area_{tag}_{}", std::process::id());
+            ingest_folder_unchecked(IngestOpts {
+                name: name.clone(),
+                root: dir.to_string_lossy().into_owned(),
+                glob: None,
+            })
+            .expect("ingest");
+            names.push(name);
+        }
+        let hits = |name: &str| search(name, "zqservedword", 5).unwrap().len();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        assert_eq!(
+            hits(&names[0]),
+            0,
+            "served while the workspace is home-wide"
+        );
+        assert!(withheld(&settings, &settings.join("notes.md")));
+        assert_eq!(hits(&names[1]), 1);
+        crate::agent::workspace::set_root_for_tests(Some(s(&project))).unwrap();
+        assert_eq!(
+            hits(&names[0]),
+            0,
+            "served while the workspace is elsewhere"
+        );
+
+        crate::agent::workspace::set_root_for_tests(Some(s(&settings))).unwrap();
+        assert_eq!(hits(&names[0]), 1);
+        assert!(!withheld(&settings, &settings.join("notes.md")));
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        for name in &names {
+            let _ = delete_corpus(name);
+        }
+    }
+
+    #[test]
+    fn a_file_outside_or_hidden_below_the_root_is_refused() {
+        let root = Path::new("/srv/corpus");
+        assert!(!refuses_file(root, &root.join("docs/a.md")));
+        assert!(refuses_file(root, &root.join("docs/.a.md")));
+        assert!(refuses_file(root, &root.join(".git/config")));
+        assert!(refuses_file(root, Path::new("/srv/other/a.md")));
+        assert!(refuses_file(root, &root.join("docs/../../x.md")));
+        assert!(refuses_file(
+            root,
+            &root.join(format!("id_{}.txt", "ed25519"))
+        ));
     }
 
     /// A corpus whose chunks were never put in the keyword index (it predates

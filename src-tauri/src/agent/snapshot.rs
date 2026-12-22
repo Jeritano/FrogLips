@@ -901,13 +901,10 @@ fn restore_move(path: &Path, m: &Move) -> Result<MoveUndo, Refusal> {
         Err(e) => return Err(failed(&m.from, e)),
     };
     // The entry leaves `path` and goes to `m.from`, and what it replaced
-    // comes back at `path`: each place passes the gates, and together they
-    // complete no git directory.
-    gate(super::fs::check_restore(path, true))?;
-    gate(super::fs::check_restore_together(&[
-        m.from.clone(),
-        path.to_path_buf(),
-    ]))?;
+    // comes back at `path`: each place passes the gates, together they
+    // complete no git directory, and the move back passes the checks
+    // `move_path` gives the same move.
+    gate(super::fs::check_restore_move(path, &m.from))?;
     here.rename_to(&there, same)
         .map_err(|e| Refusal::Keep(format!("moving {} back failed: {e}", path.display())))?;
     // Whatever this makes is removed again when it fails.

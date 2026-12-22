@@ -143,8 +143,14 @@ interface Rule {
   runsProjectCode?: boolean;
 }
 
-/** Git options that enter submodules, whose own config may start programs. */
-const GIT_SUBMODULES = ["--ignore-submodules", "--submodule", "--recurse-submodules"];
+/** Git options that enter submodules, whose own config may start programs.
+ *  The native side refuses these in every reading git command. */
+const GIT_SUBMODULES = [
+  "--ignore-submodules",
+  "--no-ignore-submodules",
+  "--submodule",
+  "--recurse-submodules",
+];
 const GIT_OUTPUT = [
   "--output",
   "--ext-diff",
@@ -218,11 +224,11 @@ const READ_ONLY: Readonly<Record<string, Rule>> = {
   "git log": { deny: [...GIT_OUTPUT, ...GIT_PAST_PATHSPECS, ...GIT_MERGE_REDO] },
   "git diff": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS] },
   "git show": { deny: [...GIT_OUTPUT, ...GIT_ALL_OBJECTS, ...GIT_MERGE_REDO, "--full-diff"] },
-  "git blame": { deny: ["--contents"] },
-  "git ls-files": {},
-  "git rev-parse": {},
+  "git blame": { deny: ["--contents", ...GIT_SUBMODULES] },
+  "git ls-files": { deny: GIT_SUBMODULES },
+  "git rev-parse": { deny: GIT_SUBMODULES },
   // --dirty and --broken check each submodule with the submodule's own config.
-  "git describe": { deny: ["--dirty", "--broken"] },
+  "git describe": { deny: ["--dirty", "--broken", ...GIT_SUBMODULES] },
   "git branch": {
     only: ["-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current"],
   },
