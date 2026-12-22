@@ -308,7 +308,7 @@ describe("runWorkflow — unattended opt-in", () => {
     });
     const keeps = [...OUTLIVES_RUN_TOOLS].sort();
     expect(keeps).toEqual(
-      ["clipboard_set", "remember", "workflow_delete_skill", "workflow_save_skill"],
+      ["clipboard_set", "create_flow", "remember", "workflow_delete_skill", "workflow_save_skill"],
     );
     for (const scheduled of [true, false]) {
       await runWorkflow(

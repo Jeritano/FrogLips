@@ -177,8 +177,9 @@ export interface ToolDescriptor {
   /** Membership in IRREVERSIBLE_TOOLS — never eligible for blanket approval. */
   irreversible: boolean;
   /** Membership in OUTLIVES_RUN_TOOLS: what the call saves outlasts the run
-   *  (a memory, the clipboard, a saved workflow skill), so a person approves
-   *  every call and no blanket, per-run or unattended approval covers it. */
+   *  (a memory, the clipboard, a saved workflow skill, a saved Flow), so a
+   *  person approves every call and no blanket, per-run or unattended
+   *  approval covers it. */
   outlivesRun?: true;
   /** Flow / picker curation flags (mirror create-flow.ts + tool-categories.ts;
    *  asserted, not regenerated). */
@@ -3542,7 +3543,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
-    risk: "normal",
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
@@ -3550,6 +3551,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    // The saved Flow stays in the Flows view after the run.
+    outlivesRun: true,
     flow: {},
     scope: "chat",
     handler: {
