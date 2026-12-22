@@ -259,8 +259,31 @@ export const inferenceGate = new InferenceGate(resolveSlots());
  * a proxy is set, a chat with such a model goes ahead only when that service is
  * current, or when a person agreed for this session (per proxy setting).
  * Nobody to ask = refused. While outbound is held it is always refused.
- * Every Ollama chat call site goes through `admitOllamaCloudChat`.
+ * Every Ollama chat call site goes through `admitOllamaCloudChat`, which
+ * first has the program on Ollama's port checked (see `admitOllamaListener`).
  */
+
+/** A request to Ollama that was not sent because the program on its port is
+ *  not the Ollama Froglips trusts; the message says why and what to do. */
+export class OllamaListenerRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OllamaListenerRefused";
+  }
+}
+
+/** Throws `OllamaListenerRefused` unless the program listening on Ollama's
+ *  port is Ollama, installed where the agent sandbox cannot change it and not
+ *  started from inside that sandbox. A failed check refuses. */
+export async function admitOllamaListener(): Promise<void> {
+  let why: string | null = null;
+  try {
+    await api.ollamaListenerCheck();
+  } catch (e) {
+    why = e instanceof Error ? e.message : String(e);
+  }
+  if (why !== null) throw new OllamaListenerRefused(why || "Not sent to Ollama.");
+}
 
 /** A chat with an Ollama Cloud model that was not sent; the message says why. */
 export class OllamaCloudRouteRefused extends Error {
@@ -341,16 +364,19 @@ function askOnce(
 }
 
 /**
- * Before an Ollama chat with `model`: throws `OllamaCloudRouteRefused` when
- * the model runs on Ollama Cloud and the request would not go through the
- * proxy that is set. `askPerson` = a person is at this window and can answer;
- * they are asked once per session and proxy setting. Models known to run on
- * this Mac pass without a check; one whose location is unknown is checked.
+ * Before an Ollama chat with `model`: throws `OllamaListenerRefused` when the
+ * program on Ollama's port is not the Ollama Froglips trusts, and
+ * `OllamaCloudRouteRefused` when the model runs on Ollama Cloud and the
+ * request would not go through the proxy that is set. `askPerson` = a person
+ * is at this window and can answer; they are asked once per session and proxy
+ * setting. Models known to run on this Mac pass without the proxy check; one
+ * whose location is unknown is checked.
  */
 export async function admitOllamaCloudChat(
   model: string | null | undefined,
   opts: { askPerson?: boolean; signal?: AbortSignal } = {},
 ): Promise<void> {
+  await admitOllamaListener();
   if (!model) return;
   // A model whose location cannot be learned is checked like a cloud model.
   await resolveModelLocality("ollama", model);

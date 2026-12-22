@@ -188,6 +188,7 @@ commands.allow = [
   "native_supported",
   "native_unload_model",
   "ollama_library_fetch",
+  "ollama_listener_check",
   "ollama_probe",
   "ollama_service_status",
   "ollama_status",

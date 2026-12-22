@@ -843,6 +843,7 @@ pub fn run() {
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,
+            commands::server::ollama_listener_check,
             commands::server::ollama_probe,
             commands::server::ollama_status,
             commands::server::ollama_service_status,

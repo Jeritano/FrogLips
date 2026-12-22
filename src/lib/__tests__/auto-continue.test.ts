@@ -5,6 +5,8 @@ const addMessage = vi.fn(async (..._a: unknown[]) => 1);
 const updateConversationParams = vi.fn(async (..._a: unknown[]) => undefined);
 vi.mock("../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     createConversation: vi.fn(async () => 42),
     addMessage: (...a: unknown[]) => addMessage(...a),
     updateConversationParams: (...a: unknown[]) => updateConversationParams(...a),

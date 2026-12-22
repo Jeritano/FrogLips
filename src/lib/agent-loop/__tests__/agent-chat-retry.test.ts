@@ -15,6 +15,8 @@ vi.mock("../../tauri-api", async (importOriginal) => {
     ...real,
     api: {
       ...real.api,
+      // The program on Ollama's port passes the native check.
+      ollamaListenerCheck: vi.fn(async () => undefined),
       ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
     },
   };

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // The daemon reports every model in these tests as running on this Mac.
 vi.mock("../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     modelMetadata: async () => ({
       context_length: null,
       vision: null,

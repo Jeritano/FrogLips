@@ -168,7 +168,9 @@ fn embed_client() -> &'static reqwest::blocking::Client {
     })
 }
 
-/// True when the local Ollama daemon is up AND has nomic-embed-text pulled.
+/// True when the local Ollama daemon is up, is the Ollama Froglips trusts
+/// (see `backend_process::verify_ollama_listener`), AND has nomic-embed-text
+/// pulled.
 fn ollama_has_embed_model() -> bool {
     #[derive(Deserialize)]
     struct Tags {
@@ -178,6 +180,9 @@ fn ollama_has_embed_model() -> bool {
     #[derive(Deserialize)]
     struct TagModel {
         name: String,
+    }
+    if crate::backend_process::verify_ollama_listener_blocking().is_err() {
+        return false;
     }
     let Ok(resp) = probe_client().get(format!("{OLLAMA_BASE}/api/tags")).send() else {
         return false;
@@ -197,6 +202,8 @@ fn ollama_embed_batch(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         #[serde(default)]
         embeddings: Vec<Vec<f32>>,
     }
+    // The chunks go only to the Ollama Froglips trusts.
+    crate::backend_process::verify_ollama_listener_blocking().map_err(|e| anyhow!(e))?;
     // keep_alive: without it the daemon unloads nomic-embed-text after its
     // 5m default, putting a cold-load in front of the next recall/ingest.
     let keep_alive = crate::settings::load()
