@@ -118,9 +118,9 @@ const REPO_EDIT_TOOLS = ["edit_file", "multi_edit", "write_file", "run_shell"];
  * Scanning cards lean on run_shell — the scanner (semgrep / trufflehog /
  * npm|cargo|osv audit) is ground truth, exactly like verifyCmd in the
  * dev-workforce critics. Exposure cards lean on call_api so a breach-API key
- * lives in the Keychain and is injected server-side: the model never sees the
- * secret, can't exfiltrate it, and the request is confined to the registered
- * host. */
+ * is kept by Froglips (Keychain, or the 0600 file fallback) and injected
+ * server-side: the model never sees the secret, can't exfiltrate it, and the
+ * request is confined to the registered host. */
 /** Read-only security code review — auditors must never mutate the target. */
 const SEC_NAV_TOOLS = [
   "read_file",
@@ -144,7 +144,7 @@ const SEC_SHELL_TOOLS = [
   "find_references",
   ...PAD_TOOLS,
 ];
-/** Exposure self-monitoring: call_api (Keychain-injected breach key) + web. */
+/** Exposure self-monitoring: call_api (server-injected breach key) + web. */
 const EXPOSURE_TOOLS = [
   "call_api",
   "http_request",
@@ -299,7 +299,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     name: "Feature Crew",
     category: "Code",
     summary:
-      "Spec → architect → implement → review → ship. Local models do the work; weak plans escalate to a flat-rate :cloud tier, and a block verdict halts before anything is committed.",
+      "Spec → architect → implement → review → ship. The model you have loaded does the work (on this Mac unless you picked a cloud model or a server on another machine); weak plans escalate to a flat-rate :cloud tier, and a block verdict halts before anything is committed.",
     graph: {
       cards: [
         card("fc1", 0, {
@@ -414,7 +414,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     name: "Bug Hunter",
     category: "Code",
     summary:
-      "Reproduce → 3 analysts vote on the fault → test-gated fix → independent verify + commit. All local; halts early if the bug won't reproduce.",
+      "Reproduce → 3 analysts vote on the fault → test-gated fix → independent verify + commit. Runs on the model you have loaded (on this Mac unless you picked a cloud model or a server on another machine); halts early if the bug won't reproduce.",
     graph: {
       cards: [
         card("bh1", 0, {
@@ -534,7 +534,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     name: "Security Auditor",
     category: "Security",
     summary:
-      "High-recall multi-lens SAST of YOUR OWN code → an adversarial verifier refutes false positives → severity-ranked report. Read-only; all local.",
+      "High-recall multi-lens SAST of YOUR OWN code → an adversarial verifier refutes false positives → severity-ranked report. The audit cards only read your code; the last card writes SECURITY_AUDIT.md. Runs on the model you have loaded (on this Mac unless you picked a cloud model or a server on another machine); the optional semgrep check contacts Semgrep's servers.",
     graph: {
       cards: [
         card("sec1", 0, {
@@ -679,7 +679,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     name: "Supply-Chain Sentinel",
     category: "Security",
     summary:
-      "Run real dependency + secret scanners (npm/cargo/osv audit, trufflehog --only-verified) → triage CVEs by whether the vulnerable code is actually reachable → prioritized remediation plan. All local.",
+      "Run real dependency + secret scanners (npm/cargo/osv audit, trufflehog --only-verified) → triage CVEs by whether the vulnerable code is actually reachable → prioritized remediation plan. Runs on the model you have loaded; the scanners contact their own services (npm audit and osv-scanner look up your dependency list, and trufflehog --only-verified checks each secret it finds with the service that issued it).",
     graph: {
       cards: [
         card("scs1", 0, {
@@ -718,7 +718,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
     name: "Exposure Monitor",
     category: "Security",
     summary:
-      "DEFENSIVE self-check of YOUR OWN exposure: breach lookups (HIBP via call_api, key stays in the Keychain) + a password checkup guide (it never asks for a password) + email-spoofability (SPF/DKIM/DMARC) → what to rotate, where to enable 2FA. Refuses assets you don't own.",
+      "DEFENSIVE self-check of YOUR OWN exposure: breach lookups (HIBP via call_api; the key is kept in the Keychain, or a file only your account can read) + a password checkup guide (it never asks for a password) + email-spoofability (SPF/DKIM/DMARC) → what to rotate, where to enable 2FA. Refuses assets you don't own.",
     graph: {
       cards: [
         card("exp1", 0, {
@@ -739,7 +739,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           name: "Breach Sweep",
           preset: "researcher",
           prompt:
-            "You are the Breach Sweep analyst. For each address in workflow_get('emails'), query Have I Been Pwned via call_api using a registered API named 'HIBP' (register it in Settings → APIs with your hibp-api-key as the auth header 'hibp-api-key' and a template of just '{key}'; the key stays in the Keychain and is injected server-side — you never see it). Call the breach account and paste account endpoints (path like '/api/v3/breachedaccount/<email>?truncateResponse=false' and '/api/v3/pasteaccount/<email>'). Respect rate limits — space requests. If the 'HIBP' API isn't registered, say so clearly and write workflow_set('breaches', 'HIBP not configured — register it in Settings → APIs to enable breach lookups') instead of guessing. Otherwise call workflow_set('breaches', '<per email: breach names, dates, the data classes exposed (passwords? tokens?)>'). Report only — never attempt any login anywhere.",
+            "You are the Breach Sweep analyst. For each address in workflow_get('emails'), query Have I Been Pwned via call_api using a registered API named 'HIBP' (register it in Settings → APIs with your hibp-api-key as the auth header 'hibp-api-key' and a template of just '{key}'; the key is stored by Froglips (in the Keychain, or a file only your account can read) and added to the request by the app — you never see it). Call the breach account and paste account endpoints (path like '/api/v3/breachedaccount/<email>?truncateResponse=false' and '/api/v3/pasteaccount/<email>'). Respect rate limits — space requests. If the 'HIBP' API isn't registered, say so clearly and write workflow_set('breaches', 'HIBP not configured — register it in Settings → APIs to enable breach lookups') instead of guessing. Otherwise call workflow_set('breaches', '<per email: breach names, dates, the data classes exposed (passwords? tokens?)>'). Report only — never attempt any login anywhere.",
           tools: EXPOSURE_TOOLS,
           unattended: true,
           nodeConfig: { maxMs: 1_200_000 },

@@ -191,7 +191,7 @@ export function AgentSettingsPanel({
         </div>
         <span className="agent-settings-hint">
           {simpleMode
-            ? "Beginner view — a curated set of safe tools. Switch to Advanced for everything."
+            ? "Beginner view — shows a short list of reading and web tools; this does not limit what the agent can use. Switch to Advanced to see and change them all."
             : "Full controls: every tool, dry-run, session approvals."}
         </span>
       </div>
@@ -307,7 +307,7 @@ export function AgentSettingsPanel({
         <span className="agent-settings-hint">
           {agent.allowlist.length === 0
             ? simpleMode && !advancedOpen
-              ? "(all enabled — showing safe tools)"
+              ? "(all enabled — showing reading and web tools)"
               : "(all enabled)"
             : `${agent.allowlist.length} selected`}
         </span>
