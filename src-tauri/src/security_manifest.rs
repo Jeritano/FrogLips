@@ -2941,6 +2941,30 @@ mod tests {
         assert_eq!(inside("/Users/u/.cargo-tools"), 0);
     }
 
+    /// What a move's destination is judged by, without the real home: the
+    /// file tools' placement check runs only where its folders exist.
+    #[test]
+    fn move_destinations_see_startup_code_and_protected_rows_below_them() {
+        let home = Path::new("/Users/u");
+        let rows = ProtectedRows::for_home(Some(home));
+        let support = home.join("Library/Application Support");
+        // Android Studio's settings run as code when the editor starts.
+        assert!(rows.holds_startup_code(&support.join("Google")));
+        assert!(rows.holds_startup_code(&support));
+        // iTerm2's Scripts folder is a protected row, not a pattern.
+        let iterm = support.join("iTerm2");
+        assert!(!rows.holds_startup_code(&iterm));
+        assert!(rows.inside(&iterm).count() > 0);
+        let new = support.join("froglips-test-new-folder");
+        assert!(!rows.holds_startup_code(&new));
+        assert_eq!(rows.inside(&new).count(), 0);
+        // A version folder of the Python user site holds startup code, and
+        // the whole user site is protected besides.
+        let python = home.join("Library/Python/3.77");
+        assert!(rows.holds_startup_code(&python));
+        assert!(rows.blocks_write(&python));
+    }
+
     fn no_env(_: &str) -> Option<OsString> {
         None
     }

@@ -3323,8 +3323,10 @@ mod tests {
         // Path checks only; nothing is created or moved.
         set_root_for_tests(Some(site.to_string_lossy().into_owned())).unwrap();
         let p = |sub: &str| site.join(sub).to_string_lossy().into_owned();
+        // The whole Python user site is protected, so the write gate refuses
+        // the move before the placement rule is reached.
         let err = validate_for_placement(&p("3.77")).unwrap_err().to_string();
-        assert!(err.contains("run as code"), "{err}");
+        assert!(err.contains("restricted for writes"), "{err}");
         set_root_for_tests(None).unwrap();
     }
 
@@ -3340,11 +3342,15 @@ mod tests {
         // Path checks only; nothing is created or moved.
         set_root_for_tests(Some(support.to_string_lossy().into_owned())).unwrap();
         let p = |sub: &str| support.join(sub).to_string_lossy().into_owned();
-        let err = validate_for_placement(&p("Google"))
-            .unwrap_err()
-            .to_string();
+        let refusal = |sub: &str| validate_for_placement(&p(sub)).unwrap_err().to_string();
+        // iTerm2 holds protected entries (its Scripts folder).
+        let err = refusal("iTerm2");
         assert!(err.contains("protected location"), "{err}");
-        assert!(validate_for_placement(&p("iTerm2")).is_err());
+        // Google holds the Chrome profiles and also Android Studio's
+        // settings, which run as code when the editor starts; that refusal
+        // is checked first.
+        let err = refusal("Google");
+        assert!(err.contains("run as code"), "{err}");
         assert!(validate_for_placement(&p("froglips-test-new-folder")).is_ok());
         set_root_for_tests(None).unwrap();
     }
