@@ -582,9 +582,12 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   allowedHosts: <hosts named in its prompt>}` unless the user ticked **Let it
   send requests to any site** for it (`egressAck`, then `"allow"`). The agent
   loop applies the rule once the run holds local, private or untrusted content.
-  A listed host matches only itself: a link whose host is not one exact site
-  (a wildcard such as `*.example.com`, written out or percent-encoded) adds
-  nothing to the list, and the card's safety panel shows such addresses.
+  A listed host matches only itself, never a sub-domain (both compared in
+  `canonicalHost` form after URL parsing, so letter case, a trailing dot, a
+  leading `www.` and IDN or full-width spellings of the same name are
+  ignored): a link whose host is not one exact site (a wildcard such as
+  `*.example.com`, written out or percent-encoded) adds nothing to the list,
+  and the card's safety panel shows such addresses.
   Shell commands (`run_shell`, `verifyCmd`) and MCP servers reach the network
   on their own and the site limit does not cover them, so an auto-approved
   card that has them runs only with `egressAck` set: the banner and card
