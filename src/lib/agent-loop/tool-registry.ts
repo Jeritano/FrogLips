@@ -621,7 +621,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. ALWAYS requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only. It runs in the shell sandbox: commands write only in the workspace, temporary folders, package caches and folders the user added in Agent settings, so installing into the home folder or the system (brew install, npm install -g, pip install --user, cargo install, git config --global) is refused and the user does it in their own terminal. Every process a command starts, background ones included, stops when the command ends; use task_start for a server that has to keep running.",
+        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. ALWAYS requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only. It runs in the shell sandbox: commands write only in the workspace, temporary folders, package caches and folders the user added in Agent settings, so installing into the home folder or the system (brew install, npm install -g, pip install --user, cargo install, git config --global) is refused and the user does it in their own terminal. Every process a command starts, background ones included, stops when the command ends; use task_create for a server that has to keep running.",
       parameters: {
         type: "object",
         properties: {
@@ -2284,7 +2284,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background. Returns a task_id immediately. Use task_status to check progress and read output, task_list to see all tasks, and task_cancel to stop one. It runs in the shell sandbox like run_shell; what it starts keeps running until the command ends or is cancelled, and stops when Froglips quits.",
+        "Start a long-running shell command in the background, such as a dev server. Returns a task_id immediately. Use task_status to check its state (its output is there once it ends), task_list to see all tasks, and task_cancel to stop one. It runs in the shell sandbox like run_shell but with no time limit: it and what it starts keep running until the command ends or is cancelled, and stop when Froglips quits.",
       parameters: {
         type: "object",
         properties: {

@@ -362,7 +362,7 @@ export function PrivacyPanel({
               data-testid="privacy-sandbox"
             >
               {sandbox.active
-                ? `Shell sandbox: on. Shell commands and code the agent runs write only in the workspace, temporary folders, package caches${writeFolders.length > 0 ? ` and ${writeFolders.map((f) => f.path).join(", ")}` : ""} (Agent settings › Folders commands may write to). They can't change startup or settings files, use the clipboard, mount disks or use Froglips' macOS permissions, and what they start stops when the command ends.`
+                ? `Shell sandbox: on. Shell commands and code the agent runs write only in the workspace, temporary folders, package caches${writeFolders.length > 0 ? ` and ${writeFolders.map((f) => f.path).join(", ")}` : ""} (Agent settings › Folders commands may write to). They can't change startup or settings files, use the clipboard, mount or eject disks or use Froglips' macOS permissions, and what they start stops when the command ends.`
                 : `Shell sandbox: off${sandbox.reason ? ` (${sandbox.reason})` : ""}. Shell, code and AppleScript tools are refused until it is available again.`}
             </p>
           )}

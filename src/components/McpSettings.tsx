@@ -429,7 +429,9 @@ export function McpSettings({ onConfigsChanged }: Props) {
           />
           <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
             ⚠ This command runs with full user privileges. Only add servers you
-            trust.
+            trust. While it runs, other programs you run, commands the agent
+            runs included, can read its environment variables: give it only
+            the tokens it needs.
           </div>
           <div style={{ display: "flex", gap: 4 }}>
             <button
