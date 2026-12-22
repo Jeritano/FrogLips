@@ -123,13 +123,16 @@ pub async fn mlx_probe() -> bool {
         return false;
     };
     // Under the model server's own sandbox and offline environment.
-    let fut = crate::mlx_server::server_command(&program)
-        .arg("--help")
+    let mut cmd = crate::mlx_server::server_command(&program);
+    cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status();
+        .kill_on_drop(true);
+    if crate::mlx_server::start_alone(&mut cmd).is_err() {
+        return false;
+    }
+    let fut = cmd.status();
     match tokio::time::timeout(MLX_PROBE_TIMEOUT, fut).await {
         Ok(Ok(status)) => status.success(),
         _ => false,
