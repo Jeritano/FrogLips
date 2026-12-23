@@ -737,8 +737,10 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   are tested against `src-tauri/shell-git-fixture.json`. Reading git commands
   run by `run_shell` get the git tools' fixed settings and environment (no
   lazy fetch of missing objects, no network protocols, no ssh, credential,
-  editor or askpass programs), plus inert values for the fsmonitor, pager,
-  hooks, filter, text conversion, external diff, remote upload/receive-pack
+  editor or askpass programs; help pages shown by `man` only, with no HTML
+  pages to open in a browser), plus inert values for the fsmonitor, pager,
+  hooks, filter, text conversion, external diff, help viewer, browser,
+  trailer command, remote upload/receive-pack
   and signing settings of the repository's own and per-worktree config; external diff and text
   conversion are switched off, git is told not to look inside submodules'
   working files (their config is not overridden; this reduces the risk from a
@@ -757,6 +759,13 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   --dirty`/`--broken`, any of them abbreviated, or a word the shell completes
   from a variable, a substitution or a file pattern whose written start
   already names one.
+  A request for a help page (`git help …`, `git --help …`, or any
+  `git <command> --help`, which git runs as `git help <command>` and hands
+  to a viewer program) counts as a reading git command on the native side,
+  whatever command it asks about, and is never routine: it always asks, and
+  runs as written with the settings above. On a reading line a later one is
+  refused, like a reading subcommand, outside the work tree the line started
+  in or after the line changed one of the variables named below.
   Words after `--` are paths, except in `git stash list`, which hands every
   word on to `git log` and gets the same protective options. A line starts
   with a plain reading git command only when its first two words, split on

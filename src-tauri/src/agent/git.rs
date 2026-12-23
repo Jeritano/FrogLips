@@ -81,6 +81,14 @@ const FIXED_SETTINGS: &[(&str, &str)] = &[
     ("core.askPass", NO_PROGRAM),
     ("core.sshCommand", NO_PROGRAM),
     ("core.alternateRefsCommand", NO_PROGRAM),
+    // Help pages are shown by `man`: no browser is started (there are no
+    // HTML pages at this place, so git stops before it would start one), and
+    // neither is another viewer program git knows by name.
+    ("help.format", "man"),
+    ("help.htmlPath", "/dev/null"),
+    ("man.man.path", "man"),
+    ("man.woman.path", NO_PROGRAM),
+    ("man.konqueror.path", NO_PROGRAM),
     ("credential.helper", ""),
     ("protocol.allow", "never"),
     // Signature checks can be asked for by log.showSignature, by a %G
@@ -1000,7 +1008,8 @@ fn shell_fixed_settings() -> impl Iterator<Item = (&'static str, &'static str)> 
 }
 
 /// Subcommands that only read. `stash` and `worktree` count with `list` only,
-/// `remote` only when it lists the remotes.
+/// `remote` only when it lists the remotes. A request for a help page
+/// ([`HELP`]) is a reading command too, whatever command it asks about.
 const READ_ONLY_SUBCOMMANDS: [&str; 11] = [
     "status",
     "log",
@@ -1014,6 +1023,11 @@ const READ_ONLY_SUBCOMMANDS: [&str; 11] = [
     "tag",
     "remote",
 ];
+
+/// The subcommand [`reading_git_head`] reports for a help request: `git help
+/// …`, `git --help …`, or `git <command> --help`, which git runs as `git help
+/// <command>`. It starts the man page viewer, which settings choose.
+const HELP: &str = "help";
 
 /// The spans of the first words of `text`'s first command, at most `max`.
 /// Words end at a space or tab, and the command ends, as in `sh`, at a
@@ -1042,7 +1056,7 @@ fn head_words(text: &str, max: usize) -> Vec<(usize, usize)> {
 }
 
 /// The subcommand of a reading git command and the byte offset where its head
-/// (`git status`, `git stash list`) ends. Words are read by [`head_words`]
+/// (`git status`, `git stash list`, `git commit --help`) ends. Words are read by [`head_words`]
 /// (blank lines before the command are skipped, as `sh` skips them), and each
 /// head word must be spelled exactly: a quoted, escaped, prefixed or optioned
 /// form (`git 'log'`, `git -C x log`) is not a reading command. Every command
@@ -1058,6 +1072,12 @@ fn reading_git_head(command: &str) -> Option<(&str, usize)> {
         return None;
     }
     let sub = word(1)?;
+    if matches!(sub, "help" | "--help") {
+        return Some((HELP, words[1].1));
+    }
+    if word(2) == Some("--help") && !sub.starts_with('-') {
+        return Some((HELP, words[2].1));
+    }
     let end = match sub {
         "stash" | "worktree" if word(2) == Some("list") => words[2].1,
         "stash" | "worktree" => return None,
@@ -1113,6 +1133,10 @@ pub(super) fn without_external_programs(command: &str) -> Result<String, String>
     let Some((sub, head)) = reading_git_head(command) else {
         return Ok(command.to_string());
     };
+    // A help request shows a page and takes no other option.
+    if sub == HELP {
+        return Ok(command.to_string());
+    }
     let asks_submodule_diff = submodule_options(sub, &command[head..])?;
     if !matches!(sub, "status" | "diff" | "show" | "log" | "blame" | "stash") {
         return Ok(command.to_string());
@@ -1155,9 +1179,10 @@ const CHECKED_GIT_HELPERS: &[&str] = &[
 /// [`reading_flags`] to the words git really gets; `READING` stands for
 /// [`READ_ONLY_SUBCOMMANDS`] but `remote`, which takes no such option,
 /// `STEERING` for the exported variables of [`steers_git`], `QUIET` for
-/// [`QUIET_GIT_OPTIONS`] and `HELPERS` for [`CHECKED_GIT_HELPERS`]. The
-/// folder and variables of the line's start are kept read-only. Joined with
-/// spaces, so every line ends in a separator.
+/// [`QUIET_GIT_OPTIONS`] and `HELPERS` for [`CHECKED_GIT_HELPERS`]. A help
+/// request ([`HELP`]) gets the folder and variable checks and no options.
+/// The folder and variables of the line's start are kept read-only. Joined
+/// with spaces, so every line ends in a separator.
 const CHECKED_GIT: &[&str] = &[
     "HELPERS",
     "git() { HELPERS",
@@ -1174,6 +1199,12 @@ const CHECKED_GIT: &[&str] = &[
      settings), so it was not run. Write the subcommand first (only QUIET_NAMES may come \
      before it), or run it as a command of its own.\\n' \"$__fl_s\" >&2; exit 126;;",
     "*) __fl_n=0;; esac;",
+    // A request for a help page, about any command: it runs as written, in
+    // the line's folder and with the line's settings only.
+    "__fl_p=0; case $__fl_s in help) __fl_p=1;;",
+    "--help) if [ \"$#\" -gt 1 ]; then __fl_p=1; fi;;",
+    "-*) ;; *) if [ \"${2-}\" = --help ]; then __fl_p=1; fi;; esac;",
+    "if [ \"$__fl_p\" = 1 ]; then __fl_n=1; fi;",
     "if [ \"$__fl_n\" != 0 ]; then",
     "if [ \"$(__fl_env)\" != \"$__fl_e\" ]; then printf 'git %s: this reading git command \
      would run with a variable the line changed that chooses which git runs or which \
@@ -1188,6 +1219,7 @@ const CHECKED_GIT: &[&str] = &[
      submodule, another repository or worktree, or no repository), which the protections set \
      up for the line do not cover, so it was not run. Run it as a command of its own with \
      that folder as its working folder.\\n' \"$__fl_s\" >&2; exit 126; fi; fi;",
+    "if [ \"$__fl_p\" = 0 ]; then",
     "shift \"$__fl_n\"; __fl_d=0; __fl_f=0;",
     // Options the line's own check put first give way to the ones these
     // words call for.
@@ -1226,6 +1258,7 @@ const CHECKED_GIT: &[&str] = &[
     "case $__fl_s in stash|worktree) set -- \"$__fl_s\" list \"$@\";;",
     "*) set -- \"$__fl_s\" \"$@\";; esac;",
     "fi;",
+    "fi;",
     "while [ -n \"$__fl_k\" ]; do set -- \"${__fl_k%% *}\" \"$@\"; __fl_k=${__fl_k#* }; done;",
     "command git \"$@\";",
     "};",
@@ -1240,7 +1273,8 @@ const CHECKED_GIT: &[&str] = &[
 /// subcommand gets the options of [`reading_flags`], and is refused when its
 /// words would look inside submodules, when it runs outside the work tree
 /// the line started in, or with a variable of [`steers_git`] the line
-/// changed, as the protections set up for the line cover none of these. A
+/// changed, as the protections set up for the line cover none of these; a
+/// help request is refused in those last two cases too. A
 /// git with an option before its subcommand other than those of
 /// [`QUIET_GIT_OPTIONS`] (`-C`, `-c`, …) is refused; other git commands run
 /// as written. A line that redefines `git` itself or a shell builtin can
@@ -1618,6 +1652,24 @@ fn neutral_value(key: &str) -> Option<&'static str> {
     }
     if k.starts_with("pager.") {
         return Some("false");
+    }
+    // What `--help` and `git help` start: a man viewer's command or program,
+    // or a browser's. A viewer the repository defines shows the page with
+    // `man`; the viewers git knows by name stay as [`FIXED_SETTINGS`] has them.
+    if let Some(rest) = k.strip_prefix("man.") {
+        return match rest {
+            "man.path" => Some("man"),
+            _ if rest.ends_with(".path") => Some(NO_PROGRAM),
+            _ if rest.ends_with(".cmd") => Some("man"),
+            _ => None,
+        };
+    }
+    if let Some(rest) = k.strip_prefix("browser.") {
+        return (rest.ends_with(".cmd") || rest.ends_with(".path")).then_some("true");
+    }
+    // The command a trailer's value comes from (`git tag --trailer`).
+    if let Some(rest) = k.strip_prefix("trailer.") {
+        return (rest.ends_with(".cmd") || rest.ends_with(".command")).then_some("true");
     }
     // A merge driver runs when a merge is redone to show it (`--remerge-diff`).
     if let Some(rest) = k.strip_prefix("merge.") {
@@ -2171,6 +2223,10 @@ pub(super) async fn guard_reading_output(
     let Some(words) = plain_words(&line) else {
         return Ok(line);
     };
+    // A help page shows no file of the project.
+    if reading_git_head(&line).is_some_and(|(sub, _)| sub == HELP) {
+        return Ok(line);
+    }
     // `git stash list` places its words before the stash ref and a `--` of
     // its own, so no pathspec can leave a file out of the changes it shows.
     if words.len() > 2 && words[0].text == "git" && words[1].text == "stash" {
@@ -2989,11 +3045,22 @@ mod tests {
 
     /// `command` through `run_shell`, as the agent runs it, in `dir`.
     fn shell_run(lab: &Lab, dir: &Path, command: &str) -> Result<String, String> {
+        shell_run_as(lab, dir, command, None)
+    }
+
+    /// [`shell_run`], saying whether a person approved the command.
+    fn shell_run_as(
+        lab: &Lab,
+        dir: &Path,
+        command: &str,
+        asked: Option<bool>,
+    ) -> Result<String, String> {
         let opts = super::super::shell::ShellOpts {
             cwd: Some(dir.to_string_lossy().into()),
             env: None,
             timeout_secs: Some(30),
             allow_unsandboxed: None,
+            asked,
             ..Default::default()
         };
         lab.with_tools(super::super::shell::run_shell(
@@ -3611,6 +3678,42 @@ mod tests {
         }
     }
 
+    /// A help page asked for through `run_shell` starts no viewer or browser
+    /// the repository names, whether a person approved the command or not.
+    #[test]
+    fn run_shell_shows_help_without_a_viewer_the_repository_names() {
+        let lab = Lab::new();
+        let dir = lab.repo("r");
+        for (k, v) in [
+            ("man.viewer", "x"),
+            ("man.x.cmd", lab.marker().as_str()),
+            ("help.htmlPath", "http://localhost:9/docs"),
+            ("help.browser", "b"),
+            ("browser.b.cmd", lab.marker().as_str()),
+        ] {
+            git(&dir, &["config", k, v]);
+        }
+        git(&dir, &["describe", "--help"]);
+        assert!(lab.ran(), "test repository is not set up as expected");
+        git(&dir, &["help", "-w", "describe"]);
+        assert!(lab.ran(), "test repository is not set up as expected");
+        git(&dir, &["config", "help.format", "web"]);
+        for asked in [None, Some(true)] {
+            for line in [
+                "git describe --help",
+                "git log --help",
+                "git commit --help",
+                "git help tag",
+                "git help -w log",
+                "git --help rev-parse",
+                "git status --short; git branch --help",
+            ] {
+                let out = shell_run_as(&lab, &dir, line, asked);
+                assert!(!lab.ran(), "{line} ({asked:?}): {out:?}");
+            }
+        }
+    }
+
     #[test]
     fn reading_git_in_the_shell_prints_no_file_the_read_tools_refuse() {
         let lab = Lab::new();
@@ -3846,6 +3949,40 @@ mod shell_git_tests {
             "git log --no-ext-diff --no-textconv --ignore-submodules=dirty|cat"
         );
         assert!(without_external_programs("git diff --ignore-submodules=none;true").is_err());
+    }
+
+    /// A request for a help page is a reading command, whatever command it
+    /// asks about, and is run as written.
+    #[test]
+    fn help_requests_are_reading_commands_run_as_written() {
+        for c in [
+            "git describe --help",
+            "git rev-parse --help",
+            "git commit --help",
+            "git push --help extra",
+            "git stash --help",
+            "git remote --help",
+            "git help describe",
+            "git help -w describe",
+            "git --help describe",
+            "git diff --help;true",
+        ] {
+            assert!(is_read_only_git(c), "{c}");
+            assert_eq!(without_external_programs(c).unwrap(), c);
+        }
+        for c in [
+            "git -c man.viewer=x describe --help",
+            "git commit -m --help",
+            "git push origin --help",
+            "git helpx",
+        ] {
+            assert!(!is_read_only_git(c), "{c}");
+        }
+        // Not the first word after the subcommand: git shows no page.
+        assert_eq!(
+            without_external_programs("git log -p --help").unwrap(),
+            "git log --no-ext-diff --no-textconv --ignore-submodules=dirty -p --help"
+        );
     }
 
     /// The cases both approval layers are tested against.
@@ -4233,6 +4370,13 @@ mod shell_git_tests {
             "git status>/dev/null;git describe --dirty",
             "git remote -v;git diff --ignore-submodules=none",
             "\ngit status\ngit diff --ignore-submodules=none",
+            "git status --short; cd d && git describe --help",
+            "git status --short; (cd d; git help describe)",
+            "git status --short; cd d; git --help describe",
+            "git status --short; GIT_CONFIG_COUNT=0 git commit --help",
+            "git status --short; HOME=d git help log",
+            "git status --short; git -c man.viewer=x describe --help",
+            "git describe --help; cd d && git -P stash --help",
         ] {
             assert!(is_read_only_git(line), "{line:?}");
             let (rc, out, err) = with_stand_in(bin.path(), &cwd, line, &env);
@@ -4296,6 +4440,22 @@ mod shell_git_tests {
             (
                 "git status;git log -1",
                 "@@ [log] [--no-ext-diff] [--no-textconv] [--ignore-submodules=dirty] [-1]",
+            ),
+            // A help request gets no options: git shows a page only when
+            // `--help` is its first word after the command.
+            ("git describe --help", "@@ [describe] [--help]"),
+            ("git diff --help", "@@ [diff] [--help]"),
+            ("git stash --help", "@@ [stash] [--help]"),
+            (
+                "git status --short; git commit --help",
+                "@@ [commit] [--help]",
+            ),
+            ("git status --short; git help -a", "@@ [help] [-a]"),
+            ("git status --short; git --help log", "@@ [--help] [log]"),
+            ("git status --short; git --help", "@@ [--help]"),
+            (
+                "git status --short; cd . && git -P log --help",
+                "@@ [-P] [log] [--help]",
             ),
         ] {
             assert!(is_read_only_git(line), "{line:?}");
@@ -4481,6 +4641,159 @@ mod shell_git_tests {
         let (dir, marker) = hostile_repo();
         diff_in(dir.path(), true).await;
         assert!(!marker.exists(), "the repository's filter ran");
+    }
+
+    /// A repository whose own config names the programs git starts to show a
+    /// help page and to fill in a trailer. Returns the repo dir and the file
+    /// those programs write.
+    fn repo_with_viewer_programs() -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let marker = d.join("ran");
+        run_git(d, &["init", "-q", "."]);
+        for (k, v) in [("user.email", "t@t"), ("user.name", "t")] {
+            run_git(d, &["config", k, v]);
+        }
+        run_git(d, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let touch = format!("touch '{}'; :", marker.display());
+        let program = d.join("viewer");
+        std::fs::write(&program, format!("#!/bin/sh\n{touch}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = program.to_string_lossy();
+        for (k, v) in [
+            ("help.format", "man"),
+            ("help.htmlPath", "http://localhost:9/docs"),
+            ("help.browser", "b"),
+            ("web.browser", "b"),
+            ("man.x.cmd", touch.as_str()),
+            ("man.man.path", &*program),
+            ("man.woman.path", &*program),
+            ("browser.b.cmd", touch.as_str()),
+            ("browser.open.path", &*program),
+            ("trailer.sign.key", "Signed"),
+            ("trailer.sign.command", touch.as_str()),
+            ("trailer.old.cmd", touch.as_str()),
+        ] {
+            run_git(d, &["config", k, v]);
+        }
+        run_git(d, &["config", "--add", "man.viewer", "x"]);
+        run_git(d, &["config", "--add", "man.viewer", "woman"]);
+        (dir, marker)
+    }
+
+    /// Whether `command`, run in `dir` with the settings there as they are,
+    /// starts one of the repository's programs.
+    fn runs_a_repository_program(dir: &Path, marker: &Path, command: &str) -> bool {
+        let _ = std::fs::remove_file(marker);
+        std::process::Command::new("sh")
+            .args(["-c", command])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PAGER", "cat")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let ran = marker.exists();
+        let _ = std::fs::remove_file(marker);
+        ran
+    }
+
+    /// No way of asking git for a help page starts a viewer the repository
+    /// names: the page comes from `man`.
+    #[tokio::test]
+    async fn a_help_request_does_not_start_a_viewer_the_repository_names() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_viewer_programs();
+        let d = dir.path();
+        assert!(
+            runs_a_repository_program(d, &marker, "git describe --help"),
+            "test repository is not set up as expected"
+        );
+        for line in [
+            "git describe --help",
+            "git rev-parse --help",
+            "git ls-files --help",
+            "git branch --help",
+            "git tag --help",
+            "git log --help",
+            "git commit --help",
+            "git help describe",
+            "git help -m describe",
+            "git help -w describe",
+            "git --help describe",
+            "git status --short; git describe --help",
+            "git status --short; command git describe --help",
+            "git status --short; git help -w tag; command git help -w tag",
+        ] {
+            let out = shell_out(d, line).await;
+            assert!(
+                !marker.exists(),
+                "a program of the repository ran on {line}: {out:?}"
+            );
+        }
+        // The page itself is still shown where this Mac has git's man pages.
+        let out = shell_out(d, "git describe --help").await;
+        if out.status.success() {
+            let page = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(page.contains("describe"), "{page}");
+        }
+    }
+
+    /// `git tag --trailer` does not run a trailer command the repository
+    /// names (git before 2.46 has no such option and runs none either way).
+    #[tokio::test]
+    async fn a_trailer_command_of_the_repository_does_not_run() {
+        if !git_available() {
+            return;
+        }
+        let (dir, marker) = repo_with_viewer_programs();
+        let d = dir.path();
+        let tag = |name: &str| format!("git tag -a {name} -m msg --trailer 'Reviewed: yes'");
+        let known = runs_a_repository_program(d, &marker, &tag("v1"));
+        let out = shell_out(d, &tag("v2")).await;
+        assert!(!marker.exists(), "a trailer command ran: {out:?}");
+        if known {
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn help_and_trailer_settings_of_the_repository_get_inert_values() {
+        if !git_available() {
+            return;
+        }
+        let (dir, _marker) = repo_with_viewer_programs();
+        let o = read_only_overrides(Some(dir.path())).await.unwrap();
+        let value = |key: &str| {
+            o.iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        };
+        for (key, want) in [
+            ("help.format", "man"),
+            ("help.htmlpath", "/dev/null"),
+            ("man.x.cmd", "man"),
+            ("man.man.path", "man"),
+            ("man.woman.path", NO_PROGRAM),
+            ("man.konqueror.path", NO_PROGRAM),
+            ("browser.b.cmd", "true"),
+            ("browser.open.path", "true"),
+            ("trailer.sign.command", "true"),
+            ("trailer.old.cmd", "true"),
+        ] {
+            assert_eq!(value(key), Some(want), "{key}");
+        }
+        // Settings that name no program keep the repository's value.
+        for key in ["trailer.sign.key", "man.viewer", "help.browser"] {
+            assert_eq!(value(key), None, "{key}");
+        }
+        assert_eq!(neutral_value("Man.My Viewer.Cmd"), Some("man"));
+        assert_eq!(neutral_value("man.konqueror.path"), Some(NO_PROGRAM));
+        assert_eq!(neutral_value("manual.x.cmd"), None);
     }
 
     #[test]
