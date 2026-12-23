@@ -270,6 +270,18 @@ describe("PrivacyPanel trust labeling", () => {
     expect(sb?.textContent).toContain("clipboard");
   });
 
+  it("with no workspace set, does not say unasked commands write in one", async () => {
+    apiMocks.agentWorkspaceStatus.mockResolvedValueOnce({
+      workspace_root: null,
+      unavailable: null,
+    });
+    await mount(st("ollama", "llama3.1:8b"));
+    const sb = container.querySelector('[data-testid="privacy-sandbox"]');
+    expect(sb?.textContent).toContain(
+      "without asking you write only in temporary folders",
+    );
+  });
+
   it("says requests to sites you did not name ask once content is read", async () => {
     await mount(st("ollama", "llama3.1:8b"));
     const claim = container.querySelector(

@@ -212,12 +212,18 @@ pub(crate) fn in_home_settings_area(p: &Path) -> bool {
         .any(|h| in_settings_area_with(&p, h, &moved.settings_areas))
 }
 
+/// True when `root` is one of `homes` or a folder above one, so it names no
+/// project. The file tools and the shell sandbox both ask this.
+pub(super) fn holds_a_home(root: &Path, homes: &[PathBuf]) -> bool {
+    homes
+        .iter()
+        .any(|h| crate::security_manifest::path_under(h, root))
+}
+
 /// True when `root` is the home folder or a folder above it, so it does not
 /// name a project.
 fn is_home_wide(root: &Path) -> bool {
-    home_dirs()
-        .iter()
-        .any(|h| crate::security_manifest::path_under(h, root))
+    holds_a_home(root, &home_dirs())
 }
 
 /// Inside the workspace (see [`super::workspace::within_workspace`]). When the

@@ -237,7 +237,8 @@ export function AgentSettingsPanel({
           <span className="agent-settings-hint">
             No workspace set: the agent's file tools work in your home folder,
             minus protected system and credential paths such as ~/.ssh and
-            ~/.aws. Set a workspace to narrow them to a single project.
+            ~/.aws. Commands that run without asking you write nothing in your
+            home folder. Set a workspace to give both a single project.
           </span>
         </div>
       )}

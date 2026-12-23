@@ -1,8 +1,12 @@
-//! Where sandboxed children may write. Every write is refused except in the
+//! Where sandboxed children may write. For a command no person approved,
+//! every write is refused except in the project folder chosen as the
 //! workspace, the command's own and the system's temporary folders, the
 //! devices programs write to, the manifest's tool caches and the folders the
-//! person added under Agent settings. The protected-path rules that follow in
-//! the profile still refuse their rows inside any of these.
+//! person added under Agent settings. With no project folder chosen (none, or
+//! home or a folder above it) the workspace adds nothing. A command a person
+//! approved, and Full access, reach further (see [`Reach`]).
+//! The protected-path rules that follow in the profile still refuse their
+//! rows inside any of these.
 
 use std::path::{Path, PathBuf};
 
@@ -152,14 +156,10 @@ pub(crate) enum Workspace {
     None(Option<String>),
     /// The chosen folder.
     Folder(PathBuf),
-    /// No folder chosen (or home chosen): home as spelled and where it really
-    /// is (`homes`), without its settings area (hidden entries, `~/Library`
-    /// apart from iCloud Drive and cloud storage, and `settings`, the folders
-    /// the XDG variables move settings to), as the file tools use it.
-    HomeWide {
-        homes: Vec<PathBuf>,
-        settings: Vec<PathBuf>,
-    },
+    /// No project folder chosen (none, or home or a folder above it):
+    /// nothing. Home holds the startup files and program folders that run
+    /// outside the sandbox later, and a command does not say what it writes.
+    HomeWide,
     /// Everywhere but home's settings area, for a command a person approved.
     Everywhere {
         homes: Vec<PathBuf>,
@@ -234,10 +234,6 @@ impl WriteScope {
         reach: Reach,
     ) -> Self {
         let homes: Vec<PathBuf> = home.map(home_spellings).unwrap_or_default();
-        let home_wide = || Workspace::HomeWide {
-            homes: homes.clone(),
-            settings: rows.settings_areas.clone(),
-        };
         let mut temps: Vec<PathBuf> = own.map(Path::to_path_buf).into_iter().collect();
         temps.extend(system_temps());
         // A workspace inside a temporary folder is writable through it, so it
@@ -265,8 +261,8 @@ impl WriteScope {
             },
             Err(unavailable) => Workspace::None(Some(unavailable)),
             Ok(None) if homes.is_empty() => Workspace::None(None),
-            Ok(None) => home_wide(),
-            Ok(Some(root)) if homes.iter().any(|h| path_under(h, &root)) => home_wide(),
+            Ok(None) => Workspace::HomeWide,
+            Ok(Some(root)) if super::fs::holds_a_home(&root, &homes) => Workspace::HomeWide,
             Ok(Some(root)) => match cage_write_refusal(&root, home, rows, true) {
                 Some(_) if in_temps(&root) => Workspace::Folder(root),
                 Some(why) => Workspace::None(Some(why)),
@@ -297,11 +293,9 @@ impl WriteScope {
             Workspace::Everywhere { homes, settings } => {
                 r.push_str(&home_wide_rules(homes, settings));
             }
-            Workspace::HomeWide { homes, settings } => {
+            Workspace::None(_) | Workspace::HomeWide | Workspace::Folder(_) => {
                 r.push_str("(deny file-write*)\n");
-                r.push_str(&home_wide_rules(homes, settings));
             }
-            Workspace::None(_) | Workspace::Folder(_) => r.push_str("(deny file-write*)\n"),
         }
         let mut items: Vec<String> = DEVICES
             .iter()
@@ -332,11 +326,8 @@ impl WriteScope {
     /// protected rows (for the note on a refused write).
     fn allows(&self, p: &Path) -> bool {
         let workspace = match &self.workspace {
-            Workspace::None(_) => false,
+            Workspace::None(_) | Workspace::HomeWide => false,
             Workspace::Folder(w) => path_under(p, w),
-            Workspace::HomeWide { homes, settings } => homes
-                .iter()
-                .any(|h| path_under(p, h) && !super::fs::in_settings_area_with(p, h, settings)),
             Workspace::Everywhere { homes, settings } => homes
                 .iter()
                 .all(|h| !super::fs::in_settings_area_with(p, h, settings)),
@@ -354,8 +345,9 @@ impl WriteScope {
     }
 }
 
-/// Allow writing in `homes`, then refuse their settings area again,
-/// `settings` included.
+/// Allow writing in `homes`, then refuse their settings area again (hidden
+/// entries, `~/Library` apart from iCloud Drive and cloud storage), `settings`
+/// included.
 fn home_wide_rules(homes: &[PathBuf], settings: &[PathBuf]) -> String {
     let library = sbpl_regex_any_case("Library");
     let kept = format!(
@@ -395,6 +387,15 @@ fn home_wide_rules(homes: &[PathBuf], settings: &[PathBuf]) -> String {
 
 /// Where the person adds a folder.
 pub(crate) const GRANT_PLACE: &str = "Agent settings > Folders commands may write to";
+/// Where the person chooses the workspace.
+pub(crate) const WORKSPACE_PLACE: &str = "Agent settings > Agent workspace";
+
+/// What a refused write is told while no project folder is the workspace.
+const NO_PROJECT_NOTE: &str = "no project folder is chosen as the workspace, so commands no \
+     person approved write nothing in the home folder: only in temporary folders, package caches \
+     and the folders you added. If a write was refused, choose the project folder as the \
+     workspace under Agent settings > Agent workspace, or add a folder under Agent settings > \
+     Folders commands may write to.";
 
 /// Programs the profile never lets a command start, with what the person
 /// is told when one is refused.
@@ -469,6 +470,8 @@ struct Refusals {
     signal: bool,
     /// A connection to a local socket was refused.
     socket: bool,
+    /// Something was refused that names no full path (a relative one).
+    unnamed: bool,
 }
 
 /// Whether lowercased `low`, one line of output that reports a refusal, is
@@ -548,6 +551,7 @@ fn refusals(stderr: &str) -> Refusals {
             r.socket = true;
             continue;
         }
+        r.unnamed |= found.is_empty();
         for p in found {
             if !r.paths.contains(&p) && r.paths.len() < 3 {
                 r.paths.push(p);
@@ -602,17 +606,30 @@ fn explain(
     }
     let folder = existing_folder(p)?;
     let refused = |f: &Path| cage_write_refusal(f, home, rows, false);
+    // Choosing a project folder helps only for a path in home.
+    let no_project = scope.workspace == Workspace::HomeWide
+        && home.is_some_and(|h| home_spellings(h).iter().any(|h| path_under(p, h)));
     let only = if matches!(scope.workspace, Workspace::Everywhere { .. }) {
         "commands do not change app and tool settings in the home folder, apart from the folders \
          you added"
+    } else if no_project {
+        "no project folder is chosen as the workspace, so commands no person approved write only \
+         in temporary folders, package caches and the folders you added"
     } else {
         "commands no person approved write only in the workspace, temporary folders, package \
          caches and the folders you added"
     };
+    // With no project folder, choosing one is the first way out.
+    let choose = if no_project {
+        format!("choose the project folder as the workspace under {WORKSPACE_PLACE}, ")
+    } else {
+        String::new()
+    };
     let Some(why) = refused(&folder) else {
         return Some(format!(
-            "{only}, so writing {shown} was refused. To allow it, add {}{} under {GRANT_PLACE}, \
-             turn on Full access for this project, or run the command in your own terminal.",
+            "{only}, so writing {shown} was refused. To allow it, {choose}add {}{} under \
+             {GRANT_PLACE}, turn on Full access for this project, or run the command in your own \
+             terminal.",
             folder.display(),
             hidden_hint(&folder, home),
         ));
@@ -636,6 +653,12 @@ fn explain(
              terminal.",
             m.display(),
             hidden_hint(m, home),
+        ),
+        None if no_project => format!(
+            "{only}, and never in {} ({why}), so writing {shown} was refused. To work on a \
+             project, choose its folder as the workspace under {WORKSPACE_PLACE}, or run the \
+             command in your own terminal.",
+            folder.display()
         ),
         None => format!(
             "commands never write in {} ({why}), so writing {shown} was refused. Run the \
@@ -759,6 +782,10 @@ fn note_with(
                 "the workspace is not writable for commands: {why}."
             ));
         }
+    }
+    // A refused write named by a relative path is explained here.
+    if scope.workspace == Workspace::HomeWide && found.unnamed {
+        notes.push(NO_PROJECT_NOTE.into());
     }
     if notes.is_empty() {
         return stderr;
@@ -1212,6 +1239,110 @@ mod tests {
         );
         let n = note_with(refused, &scope, Some(&home), &rows);
         assert!(n.contains("workspace is not writable"), "{n}");
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    /// With no project folder chosen, a refused write in home says to choose
+    /// one or, where the folder may be added, to add it; a refusal that
+    /// names a relative path is explained too. A chosen project says none
+    /// of this.
+    #[test]
+    fn without_a_project_folder_a_refused_write_says_to_choose_one() {
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap().join("h");
+        std::fs::create_dir_all(home.join("work/app")).unwrap();
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = scope_for(&home, &rows, Workspace::HomeWide);
+        let allowed = format!("(subpath {})", sbpl_quote(&home.to_string_lossy()));
+        assert!(!scope.rules().contains(&allowed), "{}", scope.rules());
+        assert!(!scope.allows(&home.join("work/app/out.txt")));
+        assert!(!scope.allows(&home.join("notes.txt")));
+        let note = |line: String| note_with(line, &scope, Some(&home), &rows);
+        // In a project in home: both ways out are named.
+        let p = home.join("work/app/out.txt");
+        let n = note(format!("sh: {}: Operation not permitted", p.display()));
+        assert!(n.contains("no project folder is chosen"), "{n}");
+        assert!(
+            n.contains(WORKSPACE_PLACE) && n.contains(GRANT_PLACE),
+            "{n}"
+        );
+        assert!(
+            n.contains(&format!("add {}", home.join("work/app").display())),
+            "{n}"
+        );
+        // Right in home, which can't be added: only the workspace helps.
+        let p = home.join("notes.txt");
+        let n = note(format!("sh: {}: Operation not permitted", p.display()));
+        assert!(n.contains("no project folder is chosen"), "{n}");
+        assert!(
+            n.contains(WORKSPACE_PLACE) && !n.contains(GRANT_PLACE),
+            "{n}"
+        );
+        // A relative path, as a shell started in home reports it.
+        for line in [
+            "sh: notes.txt: Operation not permitted",
+            "/bin/sh: line 1: out/x.txt: Operation not permitted",
+        ] {
+            let n = note(line.into());
+            assert!(n.starts_with(line) && n.contains(NO_PROJECT_NOTE), "{n}");
+        }
+        assert!(NO_PROJECT_NOTE.contains(WORKSPACE_PLACE) && NO_PROJECT_NOTE.contains(GRANT_PLACE));
+        // Outside home a project folder would not help, so none is offered.
+        let n = note("sh: /usr/local/lib/x: Operation not permitted".into());
+        assert!(!n.contains("no project folder"), "{n}");
+        // A protected file is still told as one, and nothing refused adds nothing.
+        let n = note(format!(
+            "sh: {}: Operation not permitted",
+            home.join(".zshrc").display()
+        ));
+        assert!(n.contains("is protected"), "{n}");
+        assert_eq!(note("all good".into()), "all good");
+        // With a project chosen the same refusals say nothing about choosing one.
+        let chosen = scope_for(&home, &rows, Workspace::Folder(home.join("work/app")));
+        let line = "sh: notes.txt: Operation not permitted";
+        assert_eq!(note_with(line.into(), &chosen, Some(&home), &rows), line);
+        let n = note_with(
+            format!(
+                "sh: {}: Operation not permitted",
+                home.join("notes.txt").display()
+            ),
+            &chosen,
+            Some(&home),
+            &rows,
+        );
+        assert!(!n.contains("no project folder"), "{n}");
+    }
+
+    /// No folder, home itself and a folder above home are no project folder:
+    /// the workspace then adds no place to write. A folder in home is one.
+    #[test]
+    fn home_or_a_folder_above_it_is_no_project_folder() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "home_or_a_folder_above_it_is_no_project_folder",
+        ) else {
+            return;
+        };
+        // SAFETY: this test runs alone in its own process.
+        std::env::set_var("FROGLIPS_SETTINGS_DIR", home.join("cfg"));
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        std::fs::create_dir_all(home.join("work/app")).unwrap();
+        let rows = crate::security_manifest::protected_rows();
+        let above = home.parent().unwrap().to_path_buf();
+        for root in [None, Some(home.clone()), Some(above)] {
+            let named = root.as_ref().map(|r| r.to_string_lossy().into_owned());
+            super::super::workspace::set_root_for_tests(named).unwrap();
+            let scope = WriteScope::current(Some(&home), &rows, None, Reach::Unasked);
+            assert_eq!(scope.workspace, Workspace::HomeWide, "{root:?}");
+            let allowed = format!("(subpath {})", sbpl_quote(&home.to_string_lossy()));
+            assert!(!scope.rules().contains(&allowed), "{root:?}");
+        }
+        let proj = home.join("work/app");
+        super::super::workspace::set_root_for_tests(Some(proj.to_string_lossy().into())).unwrap();
+        let scope = WriteScope::current(Some(&home), &rows, None, Reach::Unasked);
+        assert_eq!(scope.workspace, Workspace::Folder(proj.clone()));
+        let allowed = format!("(subpath {})", sbpl_quote(&proj.to_string_lossy()));
+        assert!(scope.rules().contains(&allowed));
         super::super::workspace::set_root_for_tests(None).unwrap();
     }
 
