@@ -238,7 +238,7 @@ Runs `git diff --no-color --no-ext-diff --no-textconv` (plus `--staged` when `st
 { "exists": true, "kind": "file", "size": 1234 }
 ```
 
-Applies the same protected-path and workspace checks as `read_file`: for a path the read tools refuse, or one outside the workspace, it answers `exists: false` instead of an error.
+Applies the same protected-path and workspace checks as `read_file`: for a path the read tools refuse, or one outside the workspace, it answers `exists: false` instead of an error, and so it does for a path under a folder that is missing, wherever that is. Only a spelling no file tool takes (empty, too long, a `..` part) is an error. The other file tools answer the same way for such places: a path the tools refuse, or outside the workspace, gets the same error whether or not anything is there (`read_file`, `list_dir`, `search_files`, `hash_file`, `diff_files`, `read_pdf`, the git tools' folder, `watch_path`, opening a file in the editor, and the write tools), so their answers do not tell which files and folders exist outside what the tools may read. A missing path says so only inside the workspace.
 
 ### `edit_file(path, old_string, new_string, replace_all?)`
 
@@ -449,9 +449,9 @@ The agent loop passes this to the model as `{"ok": false, "kind": ..., "message"
 |---|---|
 | `not_found` | The OS reports a file missing, or `old_string` not found (edit) |
 | `permission_denied` | OS-level denied, or the call was not approved (Deny, Stop, or a gate with nobody to ask; the reason is kept in the audit row) |
-| `protected` | Path matches a protected row or name in the manifest |
-| `outside_workspace` | Path falls outside the workspace (home when none is chosen, minus its settings area), or the chosen folder is unavailable |
-| `invalid_argument` | Args malformed or path not reachable (empty path, null bytes, `..`, too long, path not accessible) |
+| `protected` | Path matches a protected row or name in the manifest, whether or not anything is there |
+| `outside_workspace` | Path falls outside the workspace (home when none is chosen, minus its settings area), whether or not anything is there, or the chosen folder is unavailable |
+| `invalid_argument` | Args malformed or path not reachable (empty path, null bytes, `..`, too long, a path the tools may use that is not accessible) |
 | `too_large` | Content exceeds its size cap (1 MiB for writes, edits and request bodies; 2 MiB for a patch) |
 | `timeout` | The call passed `TOOL_CALL_CEILING_MS` without a reply, or a git or `format_code` call passed its own limit (run_shell reports its own limit in the `timed_out` field instead) |
 | `cancelled` | A subagent was stopped |

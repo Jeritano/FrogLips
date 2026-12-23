@@ -553,12 +553,17 @@ pub fn resolve_open_target(path: &str) -> Result<OpenTarget, String> {
     }
     // Resolve + canonicalize. `resolve_path(_, true)` rejects `..` and
     // surfaces NotFound errors for nonexistent targets.
-    let resolved = super::fs::resolve_path(path, true)
-        .map_err(|e| err_string(ToolError::invalid(e.to_string())))?;
-    if !is_open_target_allowed(&resolved) {
-        return Err(err_string(ToolError::Protected {
+    // A place that may not be opened gets one answer, whether or not
+    // anything is there.
+    let refusal = |place: &std::path::Path| {
+        (!is_open_target_allowed(place)).then(|| ToolError::Protected {
             message: "path is outside user-writable areas".into(),
-        }));
+        })
+    };
+    let resolved = super::fs::resolve_path(path, true)
+        .map_err(|e| err_string(super::fs::unresolved(path, e, refusal, ToolError::invalid)))?;
+    if let Some(refused) = refusal(&resolved) {
+        return Err(err_string(refused));
     }
     let known_type = resolved
         .extension()

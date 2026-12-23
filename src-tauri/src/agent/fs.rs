@@ -61,7 +61,10 @@ fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fu
     })
 }
 
-fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
+/// `p` made a full path (see [`expand_path`]). A spelling no file tool takes is
+/// refused here, before the disk is asked anything, so this error says nothing
+/// about what exists.
+fn spelled(p: &str) -> Result<PathBuf> {
     let raw = expand_path(p)?;
     // Reject explicit `..` traversal in the source string outright — prevents
     // write-side path tricks even if the parent canonicalizes elsewhere.
@@ -71,6 +74,11 @@ fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
     {
         return Err(anyhow!("path may not contain '..'"));
     }
+    Ok(raw)
+}
+
+fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
+    let raw = spelled(p)?;
     if must_exist {
         std::fs::canonicalize(&raw)
             .map(|c| (c, true))
@@ -302,19 +310,30 @@ fn outside_workspace(p: &Path) -> ToolError {
 /// readable directory (e.g. `~/.ssh`, `~/.aws`), whose contents could then be
 /// exfiltrated through `rag_search`.
 pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
-    let canon =
-        std::fs::canonicalize(root).map_err(|e| format!("ingest root not accessible: {e}"))?;
-    if !within_workspace(&canon) {
-        return Err(format!(
-            "ingest root: {}. Only folders inside the agent's workspace can be indexed: choose \
-             a workspace that holds this folder, then try again.",
-            outside_workspace(&canon)
-        ));
+    let refusal = |place: &Path| {
+        if !within_workspace(place) {
+            return Some(format!(
+                "ingest root: {}. Only folders inside the agent's workspace can be indexed: \
+                 choose a workspace that holds this folder, then try again.",
+                outside_workspace(place)
+            ));
+        }
+        is_protected_for_read(place).then(|| "ingest root is a protected directory".to_string())
+    };
+    // A root that is not there is refused like one that is, when its place
+    // is one that may not be read (see [`unresolved`]).
+    let canon = std::fs::canonicalize(root).map_err(|e| {
+        unresolved(
+            &root.to_string_lossy(),
+            anyhow!("ingest root not accessible: {e}"),
+            refusal,
+            |m| m,
+        )
+    })?;
+    match refusal(&canon) {
+        Some(refused) => Err(refused),
+        None => Ok(canon),
     }
-    if is_protected_for_read(&canon) {
-        return Err("ingest root is a protected directory".into());
-    }
-    Ok(canon)
 }
 
 /// Public predicate so the RAG walker can skip protected files/dirs mid-walk
@@ -587,30 +606,56 @@ pub(super) fn classify_io(e: &std::io::Error) -> ToolError {
     }
 }
 
-pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
-    let resolved = resolve_path(p, true).map_err(|e| ToolError::invalid(e.to_string()))?;
-    if is_protected_for_read(&resolved) {
-        return Err(ToolError::Protected {
+/// The place `p` names when it cannot be resolved: made absolute, every link
+/// on the way followed as far as it leads and the rest joined as written. It
+/// is the place an existing path of that spelling resolves to, so a gate can
+/// judge a path that is not there like one that is. None for a spelling that
+/// is refused before the disk is asked.
+pub(super) fn named_place(p: &str) -> Option<PathBuf> {
+    let (real, _) = crate::security_manifest::link_chain(&spelled(p).ok()?);
+    Some(crate::security_manifest::without_data_volume_prefix(&real))
+}
+
+/// Why the read tools refuse the place `real`, if they do. The answer comes
+/// from the place alone, never from what is or is not there.
+fn read_refusal(real: &Path) -> Option<ToolError> {
+    if is_protected_for_read(real) {
+        return Some(ToolError::Protected {
             message: "path is restricted".into(),
         });
     }
-    if !within_workspace(&resolved) {
-        return Err(outside_workspace(&resolved));
+    (!within_workspace(real)).then(|| outside_workspace(real))
+}
+
+/// The error for a path that could not be resolved, for a gate whose
+/// `refusal` judges a place: a place the gate refuses gets that refusal, as
+/// an existing path there does, so the answer does not tell whether anything
+/// is there. Only a path the gate would let through says what went wrong.
+pub(super) fn unresolved<E>(
+    p: &str,
+    err: anyhow::Error,
+    refusal: impl FnOnce(&Path) -> Option<E>,
+    other: impl FnOnce(String) -> E,
+) -> E {
+    named_place(p)
+        .and_then(|real| refusal(&real))
+        .unwrap_or_else(|| other(err.to_string()))
+}
+
+pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
+    let resolved =
+        resolve_path(p, true).map_err(|e| unresolved(p, e, read_refusal, ToolError::invalid))?;
+    match read_refusal(&resolved) {
+        Some(refused) => Err(refused),
+        None => Ok(resolved),
     }
-    Ok(resolved)
 }
 
 /// The entry `p` names, without following its last component: the parent
 /// canonicalized and the leaf joined as given, plus what is there now (`None`
 /// when nothing is).
 fn resolve_entry(p: &str) -> Result<(PathBuf, Option<std::fs::FileType>)> {
-    let raw = expand_path(p)?;
-    if raw
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(anyhow!("path may not contain '..'"));
-    }
+    let raw = spelled(p)?;
     let entry = crate::security_manifest::without_data_volume_prefix(&resolve_new(&raw)?);
     let kind = std::fs::symlink_metadata(&entry)
         .ok()
@@ -669,6 +714,18 @@ fn check_place(resolved: &Path, restricted: bool) -> Result<(), ToolError> {
         return Err(outside_workspace(resolved));
     }
     Ok(())
+}
+
+/// The error for a write target that could not be resolved (a folder on the
+/// way is missing): the refusal of [`check_write_gates`] for a place they
+/// refuse, as for an existing path there (see [`unresolved`]).
+fn unresolved_for_write(p: &str, err: anyhow::Error) -> ToolError {
+    unresolved(
+        p,
+        err,
+        |real| check_write_gates(real).err(),
+        ToolError::invalid,
+    )
 }
 
 /// A new hidden file or folder spelled with characters that fold to an ASCII
@@ -784,8 +841,15 @@ pub(super) fn refuse_link_on_route(p: &str, with_leaf: bool) -> Result<(), ToolE
 
 pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     let (resolved, fully_canonical) =
-        resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+        resolve_path_status(p, false).map_err(|e| unresolved_for_write(p, e))?;
     check_write_gates(&resolved)?;
+    if !fully_canonical {
+        // A last component that is a link to nothing is judged by the place
+        // it leads to, as a link to something there is.
+        if let Some(real) = named_place(p) {
+            check_write_gates(&real)?;
+        }
+    }
     // Every component, the leaf included, is the real entry from here on.
     refuse_link_on_route(p, true)?;
     if !fully_canonical {
@@ -893,7 +957,7 @@ fn validate_entry(
     p: &str,
     removes: bool,
 ) -> Result<(PathBuf, Option<std::fs::FileType>), ToolError> {
-    let (entry, kind) = resolve_entry(p).map_err(|e| ToolError::invalid(e.to_string()))?;
+    let (entry, kind) = resolve_entry(p).map_err(|e| unresolved_for_write(p, e))?;
     check_write_gates(&entry)?;
     // The folders on the way are real; only the entry itself may be a link.
     refuse_link_on_route(p, false)?;
@@ -1713,20 +1777,27 @@ pub struct ExistsResult {
 }
 
 pub async fn file_exists(path: String) -> Result<ExistsResult, String> {
-    let resolved = match resolve_path(&path, false) {
-        Ok(p) => p,
-        Err(e) => return Err(err_string(ToolError::invalid(e.to_string()))),
+    const NOTHING: ExistsResult = ExistsResult {
+        exists: false,
+        kind: None,
+        size: None,
     };
+    // Only a spelling no file tool takes is an error.
+    if let Err(e) = spelled(&path) {
+        return Err(err_string(ToolError::invalid(e.to_string())));
+    }
     // Honor the same read denylist + workspace confinement as read_file/list_dir.
     // file_exists must not leak existence/size/kind of a protected or out-of-
     // workspace path, so fail CLOSED to exists:false rather than erroring (which
-    // would itself disclose that the path is restricted/exists).
-    if is_protected_for_read(&resolved) || !within_workspace(&resolved) {
-        return Ok(ExistsResult {
-            exists: false,
-            kind: None,
-            size: None,
-        });
+    // would itself disclose that the path is restricted/exists). A path that
+    // cannot be resolved (a folder on the way is missing) gets the same
+    // answer, wherever it is, so no answer tells a missing folder outside the
+    // workspace from one that is there.
+    let Ok(resolved) = resolve_path(&path, false) else {
+        return Ok(NOTHING);
+    };
+    if read_refusal(&resolved).is_some() {
+        return Ok(NOTHING);
     }
     match tokio::fs::metadata(&resolved).await {
         Ok(m) => {
@@ -3842,6 +3913,172 @@ mod tests {
         assert!(in_home_settings_area(&home.join("cfg")));
         assert!(!in_home_settings_area(&home.join("cfgs/bat/config")));
         assert!(!in_home_settings_area(&home.join("work/app.rs")));
+    }
+
+    /// In a place the file tools refuse, a path that is there and one that is
+    /// not get the same answer from every tool, so no answer tells which
+    /// files and folders exist outside what the tools may read.
+    #[test]
+    fn a_refused_place_answers_the_same_whether_or_not_anything_is_there() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_refused_place_answers_the_same_whether_or_not_anything_is_there",
+        ) else {
+            return;
+        };
+        let _g = WS_TEST_LOCK.lock();
+        let ws = home.join("Documents/proj");
+        let other = home.join("Documents/other");
+        for d in [
+            ws.clone(),
+            other.join("there"),
+            home.join(".ssh/there"),
+            home.join(".config/tool"),
+            home.join("Library"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            ws.join("in.txt"),
+            ws.join(".env"),
+            other.join("there/f.txt"),
+            home.join(".ssh/there/key"),
+            home.join(".config/tool/token.txt"),
+        ] {
+            std::fs::write(f, "words\n").unwrap();
+        }
+        std::os::unix::fs::symlink(other.join("there"), ws.join("link")).unwrap();
+        std::os::unix::fs::symlink(other.join("gone"), ws.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), ws.join("keys")).unwrap();
+        let text = |p: PathBuf| p.to_string_lossy().into_owned();
+        // (a path that is there, one that is not), both in a refused place.
+        let chosen: Vec<(String, String)> = [
+            (other.join("there/f.txt"), other.join("gone/f.txt")),
+            (other.join("there"), other.join("gone")),
+            (other.join("there/f.txt"), other.join("there/f.txt/x")),
+            (home.join(".ssh/there/key"), home.join(".ssh/gone/key")),
+            (home.join(".ssh/there"), home.join(".ssh/gone")),
+            (ws.join("link/f.txt"), ws.join("link/gone.txt")),
+            (ws.join("link"), ws.join("dangling")),
+            (ws.join("link/f.txt"), ws.join("dangling/f.txt")),
+            (ws.join("keys/there/key"), ws.join("keys/gone/key")),
+        ]
+        .into_iter()
+        .map(|(a, b)| (text(a), text(b)))
+        .chain([(
+            "~/.ssh/there/key".to_string(),
+            "~/.ssh/gone/key".to_string(),
+        )])
+        .collect();
+        let home_wide: Vec<(String, String)> = [
+            (
+                home.join(".config/tool/token.txt"),
+                home.join(".config/gone/token.txt"),
+            ),
+            (home.join(".ssh/there/key"), home.join(".ssh/gone/key")),
+            (home.join("Library"), home.join("Library/gone/x")),
+        ]
+        .into_iter()
+        .map(|(a, b)| (text(a), text(b)))
+        .collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Every answer of the tools that take a path with no approval.
+        let answers = |p: &str| -> Vec<String> {
+            let p = || p.to_string();
+            let said = |r: Result<String, String>| match r {
+                Ok(v) => format!("ok: {v}"),
+                Err(e) => format!("error: {e}"),
+            };
+            let exists = rt
+                .block_on(file_exists(p()))
+                .map(|r| format!("exists={} kind={:?} size={:?}", r.exists, r.kind, r.size));
+            vec![
+                said(
+                    validate_for_read(&p())
+                        .map(|_| "read".into())
+                        .map_err(err_string),
+                ),
+                said(exists),
+                said(rt.block_on(read_file(p(), None, None)).map(|r| r.content)),
+                said(rt.block_on(list_dir(p())).map(|_| "listed".into())),
+                said(
+                    rt.block_on(search_files(p(), "words".into(), None, None, None))
+                        .map(|_| "searched".into()),
+                ),
+                said(
+                    rt.block_on(super::super::extras::hash_file(p(), "sha256".into()))
+                        .map(|_| "hashed".into()),
+                ),
+                said(
+                    rt.block_on(super::super::fs_watcher::watch_path(p(), None, None))
+                        .map(|_| "watching".into()),
+                ),
+                said(confine_ingest_root(Path::new(&p())).map(|_| "ingest".into())),
+                said(super::super::system::resolve_open_target(&p()).map(|_| "open".into())),
+                // Changes ask first, and still say nothing more.
+                said(
+                    validate_for_write(&p())
+                        .map(|_| "write".into())
+                        .map_err(err_string),
+                ),
+                said(
+                    validate_for_write(&format!("{}/new.txt", p()))
+                        .map(|_| "write".into())
+                        .map_err(err_string),
+                ),
+                said(
+                    validate_entry(&p(), true)
+                        .map(|_| "remove".into())
+                        .map_err(err_string),
+                ),
+            ]
+        };
+        for (root, pairs) in [(Some(text(ws.clone())), chosen), (None, home_wide)] {
+            set_root_for_tests(root.clone()).unwrap();
+            for (there, gone) in &pairs {
+                let is_there = |p: &str| expand_home(p).unwrap().exists();
+                assert!(is_there(there) && !is_there(gone));
+                let (a, b) = (answers(there), answers(gone));
+                assert_eq!(a, b, "{there} and {gone} with workspace {root:?}");
+                // Nothing is read, listed, watched or written there.
+                let quiet = ["ok: exists=false kind=None size=None", "ok: remove"];
+                assert!(
+                    a.iter()
+                        .all(|x| !x.starts_with("ok: ") || quiet.contains(&x.as_str())),
+                    "{a:?}"
+                );
+            }
+        }
+
+        // A credential file name is refused by its name, in the workspace
+        // too: reading one that is there says what reading a missing one says.
+        set_root_for_tests(Some(text(ws.clone()))).unwrap();
+        let (there, gone) = (text(ws.join(".env")), text(ws.join("gone/.env")));
+        const READING: usize = 9;
+        assert_eq!(answers(&there)[..READING], answers(&gone)[..READING]);
+
+        // Inside the workspace the tools work, and say what is wrong.
+        let inside = rt.block_on(file_exists(text(ws.join("in.txt")))).unwrap();
+        assert!(inside.exists && inside.kind.as_deref() == Some("file"));
+        for gone in [ws.join("gone.txt"), ws.join("gone/x.txt")] {
+            let r = rt.block_on(file_exists(text(gone.clone()))).unwrap();
+            assert!(!r.exists);
+            let err = validate_for_read(&text(gone)).unwrap_err().to_string();
+            assert!(err.contains("path not accessible"), "{err}");
+        }
+        let read = rt.block_on(read_file(text(ws.join("in.txt")), None, None));
+        assert_eq!(read.map(|r| r.content).as_deref(), Ok("words\n"));
+        assert!(validate_for_write(&text(ws.join("new.txt"))).is_ok());
+        assert!(validate_for_write(&text(ws.join("gone/new.txt"))).is_ok());
+        // A spelling no tool takes is an error everywhere, as before.
+        let err = rt
+            .block_on(file_exists(text(ws.join("../other/there"))))
+            .err();
+        assert!(err.is_some_and(|e| e.contains("'..'")));
+        set_root_for_tests(None).unwrap();
     }
 
     #[test]

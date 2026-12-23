@@ -131,8 +131,6 @@ fn random_id() -> String {
     format!("w_{:x}_{:x}_{:x}", crate::util::now_nanos() as u64, n, r)
 }
 
-use super::fs::expand_path;
-
 fn classify(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::Create(_) => "created",
@@ -255,23 +253,13 @@ pub async fn watch_path(
 ) -> Result<WatchHandle, String> {
     ensure_gc_running();
 
-    let resolved = expand_path(&path).map_err(|e| e.to_string())?;
-    if !resolved.exists() {
-        return Err(format!("path does not exist: {}", resolved.display()));
-    }
-    let canonical =
-        std::fs::canonicalize(&resolved).map_err(|e| format!("canonicalize failed: {e}"))?;
     // Sandbox parity with the read tools: a watch leaks filenames + write
     // activity for whatever it points at, so confine it to the workspace and
     // refuse protected (credential/system) locations (~/.ssh, ~/.aws,
     // Keychains). Without this an injected agent could watch_path("~/.ssh") and
-    // observe credential-file activity.
-    if super::fs::is_protected_read_path(&canonical) || !super::fs::within_workspace(&canonical) {
-        return Err(format!(
-            "path is outside the workspace or is a protected location: {}",
-            canonical.display()
-        ));
-    }
+    // observe credential-file activity. The read tools' own check, so a path
+    // in a place they refuse gets one answer whether or not it exists.
+    let canonical = super::fs::validate_for_read(&path).map_err(|e| e.to_string())?;
     let recursive = canonical.is_dir();
 
     let matcher: Option<GlobMatcher> = match glob.as_deref() {
