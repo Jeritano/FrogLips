@@ -208,6 +208,7 @@ pub fn run() {
     std::thread::spawn(mcp::secret_files::sweep_left_over);
     // Folders the app staged its own files in before an earlier run crashed.
     std::thread::spawn(staging::sweep_left_over);
+    std::thread::spawn(agent::system::sweep_captures_at_start);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {

@@ -282,72 +282,21 @@ pub struct CuScreenshotResult {
     pub mime: String,
 }
 
-/// Owner-only temp directory for one capture; removed (with its contents) on
-/// drop.
-struct PrivateShotDir(std::path::PathBuf);
-
-impl PrivateShotDir {
-    fn create() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("froglips-cu-{}-{stamp}", std::process::id()));
-        // `create` (not `create_all`) fails if the path already exists, so a
-        // pre-planted directory or link is never reused.
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for PrivateShotDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Capture the main display, downscale, and return base64 PNG + the geometry
 /// needed to map click coordinates back to display points.
 pub async fn screenshot() -> Result<Value, String> {
     check_screen_permission()?;
     // With Froglips alone on screen, its own window is the picture.
     let _ = tokio::task::spawn_blocking(give_way).await;
-    // The capture lives in an owner-only (0700) directory that is removed on
-    // every return path, so no copy of the screen is left on disk.
-    let shot_dir = PrivateShotDir::create().map_err(|e| format!("screenshot dir failed: {e}"))?;
-    let target = shot_dir.0.join("screen.png");
-    let path_str = target.to_string_lossy().into_owned();
-
-    // Capture: -x silent, -t png. Main display only (consistent coordinate
-    // space). No -i so it can never block on interactive selection.
-    let status = tokio::process::Command::new("/usr/sbin/screencapture")
-        .arg("-x")
-        .arg("-t")
-        .arg("png")
-        .arg(&path_str)
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| format!("screencapture failed: {e}"))?;
-    if !status.success() {
-        return Err(format!("screencapture exited {status}"));
-    }
-
-    // Downscale to cap vision-token cost. Best-effort: if sips is unavailable
-    // or errors, fall through with the full-resolution capture.
-    let _ = tokio::process::Command::new("/usr/bin/sips")
-        .arg("-Z")
-        .arg(MAX_SHOT_EDGE.to_string())
-        .arg(&path_str)
-        .kill_on_drop(true)
-        .status()
-        .await;
-
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|e| format!("read screenshot failed: {e}"))?;
-    drop(shot_dir);
+    // Main display only (one coordinate space), scaled down to cap the cost
+    // in vision tokens. The capture is made in a folder of the app's own
+    // that sandboxed commands can neither read nor write, and removed once
+    // it is read, so no copy of the screen is left on disk.
+    let bytes = super::system::capture_png(
+        std::path::Path::new(super::system::SCREENCAPTURE),
+        Some(MAX_SHOT_EDGE),
+    )
+    .await?;
     let (img_w, img_h) = png_dimensions(&bytes).ok_or("unreadable PNG header")?;
 
     // Display geometry in points (CGEvent coordinate space). Done on a blocking
@@ -1371,18 +1320,6 @@ mod tests {
         assert_eq!(next_app(&windows, ME, |pid| pid != 4), Some(5));
         assert_eq!(next_app(&windows[..5], ME, |pid| pid != 4), None);
         assert_eq!(next_app(&[], ME, |_| true), None);
-    }
-
-    #[test]
-    fn shot_dir_is_owner_only_and_removed_on_drop() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = PrivateShotDir::create().unwrap();
-        let path = d.0.clone();
-        std::fs::write(path.join("screen.png"), b"x").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        drop(d);
-        assert!(!path.exists());
     }
 
     #[test]
