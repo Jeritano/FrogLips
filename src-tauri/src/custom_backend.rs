@@ -1312,15 +1312,72 @@ mod tests {
             backend("http://[::1]:1337"),
             backend("http://127.0.0.2:1234"),
             backend("http://localhost"),
+            backend("https://localhost/v1"),
+            backend("http://localhost:443"),
+            backend("https://127.0.0.1:80"),
             backend("http://198.51.100.5:8000"),
             backend("https://api.example.com"),
             backend("not a url"),
         ]);
-        assert_eq!(ports, vec![1234, 8080, 1337, 80]);
+        // Only a port of its own: an address without one, or on a port the
+        // web uses on every host, closes nothing for sandboxed commands.
+        assert_eq!(ports, vec![1234, 8080, 1337]);
         // An address of one of this Mac's network interfaces is this Mac too.
         if let Some(lan) = this_macs_network_address() {
             let ports = loopback_ports(&[backend(&format!("http://{lan}:4321"))]);
             assert_eq!(ports, vec![4321]);
+        }
+    }
+
+    /// With backends saved on this Mac without a port and on a port of
+    /// their own, a sandboxed command still gets through the sandbox on the
+    /// web and mail ports, and is refused the backend's own port.
+    #[test]
+    fn a_backend_saved_without_a_port_leaves_the_web_ports_open_to_commands() {
+        const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+        let Ok(server) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let own = server.local_addr().unwrap().port();
+        let ports = loopback_ports(&[
+            backend("https://localhost/v1"),
+            backend("http://localhost"),
+            backend("http://127.0.0.1:993"),
+            backend(&format!("http://127.0.0.1:{own}/v1")),
+        ]);
+        assert_eq!(ports, vec![own]);
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("h");
+        std::fs::create_dir_all(&home).unwrap();
+        crate::agent::shell::set_model_server_ports("test-portless-backend", &ports);
+        let profile = crate::agent::shell::child_profile_for_tests(&home);
+        crate::agent::shell::set_model_server_ports("test-portless-backend", &[]);
+        for p in [80, 443, 465, 993] {
+            assert!(!profile.contains(&format!("\"*:{p}\")")), "port {p}");
+        }
+        assert!(profile.contains(&format!("(deny network-outbound (remote ip \"*:{own}\"))")));
+        if !std::path::Path::new(SANDBOX_EXEC).exists() {
+            return;
+        }
+        // What the sandbox answers, whether or not anything listens there.
+        let connect = |port: u16| {
+            let out = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &profile, "/usr/bin/nc", "-z", "-v", "-G", "2"])
+                .args(["127.0.0.1", &port.to_string()])
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stderr).to_lowercase()
+        };
+        let refused_by_sandbox = |said: &str| said.contains("not permitted");
+        let said = connect(own);
+        assert!(refused_by_sandbox(&said), "{own}: {said}");
+        for p in [80, 443, 465, 993] {
+            let said = connect(p);
+            assert!(
+                !said.is_empty() && !refused_by_sandbox(&said),
+                "{p}: {said}"
+            );
         }
     }
 

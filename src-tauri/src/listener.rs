@@ -354,8 +354,16 @@ pub fn names_this_mac(host: &str) -> bool {
             .is_ok_and(|ip| on_this_mac(&ip))
 }
 
+/// The lowest port [`ports_named_on_this_mac`] gives. The ports below it are
+/// the ones the web, mail and other common services use on every host, and
+/// the sandbox can only refuse a port on all hosts at once.
+pub const LOWEST_PORT_HELD_BACK: u16 = 1024;
+
 /// The ports of this Mac that `urls` name by a loopback name or by an
-/// address of this Mac, each once.
+/// address of this Mac, each once. Only a port written in the address
+/// counts, and only from [`LOWEST_PORT_HELD_BACK`] up: an address that leaves
+/// the port to its scheme, or names a common service's port, gives none, so
+/// holding a server's port back never closes the web or mail ports.
 pub fn ports_named_on_this_mac<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<u16> {
     let mut out = Vec::new();
     for u in urls {
@@ -363,7 +371,8 @@ pub fn ports_named_on_this_mac<'a>(urls: impl IntoIterator<Item = &'a str>) -> V
             continue;
         };
         let here = url.host_str().is_some_and(names_this_mac);
-        if let Some(port) = url.port_or_known_default().filter(|_| here) {
+        let own = url.port().filter(|p| here && *p >= LOWEST_PORT_HELD_BACK);
+        if let Some(port) = own {
             if !out.contains(&port) {
                 out.push(port);
             }
@@ -825,6 +834,31 @@ mod tests {
     fn the_kernel_structures_have_the_sdk_layout() {
         assert_eq!(sys::SOCKET_FDINFO_SIZE, 792);
         assert_eq!(sys::layout_offsets(), [24, 232, 240, 80, 48]);
+    }
+
+    #[test]
+    fn only_a_port_of_its_own_on_this_mac_is_listed() {
+        let ports = ports_named_on_this_mac([
+            "https://localhost",
+            "http://localhost/",
+            "wss://127.0.0.1/socket",
+            "http://127.0.0.1/mcp",
+            "http://localhost:443",
+            "https://localhost:80/v1",
+            "tcp://localhost:993",
+            "tcp://[::1]:465",
+            "http://localhost:1023",
+            " https://localhost:8443/v1 ",
+            "http://[::1]:1234/v1",
+            "tcp://127.0.0.1:1143",
+            "http://localhost:1024",
+            "https://example.com:8444",
+            "https://localhost:8443",
+        ]);
+        assert_eq!(ports, vec![8443, 1234, 1143, 1024]);
+        for standard in [25, 80, 143, 443, 465, 587, 993] {
+            assert!(standard < LOWEST_PORT_HELD_BACK);
+        }
     }
 
     fn holder(exe: &str) -> Holder {
