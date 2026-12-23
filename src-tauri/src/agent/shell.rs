@@ -909,7 +909,7 @@ fn child_profile(
 }
 
 /// [`child_profile`] for `home` without a proxy, for tests elsewhere.
-#[cfg(all(test, feature = "browser-automation"))]
+#[cfg(test)]
 pub(crate) fn child_profile_for_tests(home: &Path) -> String {
     child_profile(home, true, None, None)
 }

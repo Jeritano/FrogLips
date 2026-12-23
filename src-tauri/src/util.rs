@@ -44,6 +44,9 @@ pub fn lexically_normalize(p: &std::path::Path) -> PathBuf {
     out
 }
 
+/// The state folder's name in the home folder.
+pub(crate) const STATE_DIR_IN_HOME: &str = ".local-llm-app";
+
 /// Directory holding Froglips runtime state (`~/.local-llm-app`: database,
 /// archive, logs). Test builds use a per-process temp directory instead, so
 /// the test suite can never read, migrate or clean up a real profile.
@@ -59,7 +62,7 @@ pub fn app_state_dir() -> Result<PathBuf> {
     {
         Ok(dirs::home_dir()
             .ok_or_else(|| anyhow!("cannot determine home directory"))?
-            .join(".local-llm-app"))
+            .join(STATE_DIR_IN_HOME))
     }
 }
 

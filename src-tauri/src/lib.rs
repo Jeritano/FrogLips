@@ -38,6 +38,7 @@ mod roundtable;
 mod security_manifest;
 mod settings;
 mod sse_decode;
+mod staging;
 mod stream_cancel;
 mod task_queue;
 mod util;
@@ -205,6 +206,8 @@ pub fn run() {
     // Sandboxed processes an earlier run of the app left when it crashed.
     std::thread::spawn(agent::cage::stop_orphans_at_start);
     std::thread::spawn(mcp::secret_files::sweep_left_over);
+    // Folders the app staged its own files in before an earlier run crashed.
+    std::thread::spawn(staging::sweep_left_over);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
