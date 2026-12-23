@@ -233,15 +233,32 @@ export function parseFileVariables(text: string): string[] {
   return [...new Set(names)];
 }
 
+/** The one of `keys` that a name typed for "give as files" means: the
+ *  variable spelled exactly so, else the only one that differs from it in
+ *  letter case alone. npm reads its `npm_config_` variables in any letter
+ *  case, so two spellings of one of those are one setting and neither is
+ *  picked. Null when no variable, or more than one, could be meant (the
+ *  start is then refused). Same rule as the native side (`variable_named` in
+ *  `src-tauri/src/mcp/mod.rs`). */
+export function fileVariableKey(keys: string[], name: string): string | null {
+  const lower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const want = lower(name);
+  const twins = [...new Set(keys.filter((k) => lower(k) === want))];
+  if (twins.length === 1) return twins[0];
+  const npm = want.startsWith("npm_config_");
+  return twins.length > 1 && !npm && twins.includes(name) ? name : null;
+}
+
 /** The variables a local server still gets in its environment, sorted.
  *  Every saved value is a Keychain value; while the server runs, other
  *  programs of the user can read all of them. */
 export function variablesInEnvironment(cfg: McpServerConfig): string[] {
   if (cfg.url) return [];
-  const files = new Set(cfg.env_files ?? []);
-  return Object.keys(cfg.env ?? {})
-    .filter((k) => !files.has(k))
-    .sort();
+  const keys = Object.keys(cfg.env ?? {});
+  const files = new Set(
+    (cfg.env_files ?? []).map((name) => fileVariableKey(keys, name.trim())),
+  );
+  return keys.filter((k) => !files.has(k)).sort();
 }
 
 /** The line shown with a local server whose variables are in its

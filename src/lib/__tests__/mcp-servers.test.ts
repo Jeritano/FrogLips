@@ -24,6 +24,7 @@ import {
   migrateLegacyMcpCache,
   parseFileVariables,
   variablesInEnvironment,
+  fileVariableKey,
   environmentNote,
 } from "../mcp-servers";
 
@@ -442,5 +443,44 @@ describe("variables in a local server's environment", () => {
     expect(environmentNote(["A_URL", "Z_TOKEN"])).toMatch(
       /any program you run, approved agent commands included, can read A_URL, Z_TOKEN/,
     );
+  });
+
+  it("a name typed in another letter case means the variable it matches", () => {
+    const cfg: McpServerConfig = {
+      name: "gh",
+      command: "npx",
+      env: {
+        npm_config_token: "__keychain__",
+        API_TOKEN: "__keychain__",
+        LOG_LEVEL: "__keychain__",
+      },
+      env_files: ["NPM_CONFIG_TOKEN", " api_token "],
+    };
+    expect(variablesInEnvironment(cfg)).toEqual(["LOG_LEVEL"]);
+    const keys = Object.keys(cfg.env ?? {});
+    expect(fileVariableKey(keys, "NPM_CONFIG_TOKEN")).toBe("npm_config_token");
+    expect(fileVariableKey(keys, "Api_Token")).toBe("API_TOKEN");
+    expect(fileVariableKey(keys, "MISSING")).toBeNull();
+  });
+
+  it("a name that could mean two variables moves neither", () => {
+    // Two spellings of one npm setting: npm reads both, so neither is picked.
+    const npm = ["npm_config_token", "NPM_CONFIG_TOKEN", "OTHER"];
+    for (const name of ["npm_config_token", "NPM_CONFIG_TOKEN", "Npm_Config_Token"]) {
+      expect(fileVariableKey(npm, name), name).toBeNull();
+    }
+    expect(
+      variablesInEnvironment({
+        name: "n",
+        command: "npx",
+        env: { npm_config_token: "__keychain__", NPM_CONFIG_TOKEN: "__keychain__" },
+        env_files: ["npm_config_token"],
+      }),
+    ).toEqual(["NPM_CONFIG_TOKEN", "npm_config_token"]);
+    // Two variables of another program: only the exact spelling is meant.
+    const two = ["API_TOKEN", "api_token"];
+    expect(fileVariableKey(two, "api_token")).toBe("api_token");
+    expect(fileVariableKey(two, "API_TOKEN")).toBe("API_TOKEN");
+    expect(fileVariableKey(two, "Api_Token")).toBeNull();
   });
 });

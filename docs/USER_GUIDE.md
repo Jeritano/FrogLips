@@ -650,7 +650,11 @@ On **Installed**, click **+ Add manually** and choose a type:
   a `NAME_FILE` variable, list `NAME` under **give as files**: Froglips
   writes the value to a file only your account can open, in its own data
   folder where agent commands can't read, gives the server only the path in
-  `NAME_FILE`, and removes the file when the server stops. The start
+  `NAME_FILE`, and removes the file when the server stops. A name typed in
+  another letter case (`api_key` for `API_KEY`) means the variable it
+  matches, and the path variable takes that variable's spelling; when two
+  variables differ only in letter case, type the name exactly (two spellings
+  of one `npm_config_` setting are refused, since npm reads either). The start
   dialog shows which variables go as files and which stay readable in the
   environment.
 - **Remote (URL)** — a **name** and a streamable-HTTP endpoint URL
