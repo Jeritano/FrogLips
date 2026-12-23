@@ -1,11 +1,17 @@
 //! `format_code`: run the user's installed formatter on one file.
 //!
 //! The formatter never works inside the project. It gets the file's text on
-//! stdin, in a private folder that mirrors where the file sits and holds only
-//! settings copied from the project as data. Prettier can load a JavaScript
-//! config or plugins named by a config; such a project is refused with a message
-//! that names the setting, because formatting a file must not run project code.
-//! The result is written back like any other edit, with an undo snapshot.
+//! stdin, in a folder of the app's own that mirrors where the file sits and
+//! holds only settings copied from the project as data. Prettier can load a
+//! JavaScript config or plugins named by a config; such a project is refused
+//! with a message that names the setting, because formatting a file must not
+//! run project code. The result is written back like any other edit, with an
+//! undo snapshot.
+//!
+//! Nothing the app reads back or hands over sits where sandboxed commands can
+//! write: the settings go in a folder they cannot write
+//! ([`crate::staging`]), and the text reaches the formatter through a handle
+//! to a file with no name.
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -632,11 +638,17 @@ fn cargo_edition(dirs: &[PathBuf]) -> Result<String, String> {
     Ok("2021".to_string())
 }
 
-/* ── Private folder ──────────────────────────────────────────────────────── */
+/* ── What the formatter is given ─────────────────────────────────────────── */
 
-/// A private folder the formatter runs in, deleted when dropped.
+/// What one run of the formatter is given, removed when dropped.
 struct Stage {
-    root: PathBuf,
+    /// Holds `tree`, in a folder of the app's own that sandboxed commands
+    /// (the formatter included) cannot write.
+    settings: crate::staging::Stage,
+    /// The formatter's own temporary folder. Nothing in it is read back.
+    scratch: crate::staging::Scratch,
+    /// The file's text, in a file with no name, until it is handed over.
+    input: Option<std::fs::File>,
     /// Stands in for the project's top settings folder.
     tree: PathBuf,
     /// What `tree` stands for.
@@ -648,61 +660,61 @@ struct Stage {
     edition: Option<String>,
 }
 
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
+/// The name of the folder inside the stage that stands for the project.
+const TREE: &str = "tree";
 
 impl Stage {
     fn build(tool: Tool, file: &Path, text: &[u8]) -> Result<Stage, String> {
-        use std::os::unix::fs::DirBuilderExt;
+        use crate::staging::Place;
         let dirs = settings_dirs(file);
         let (Some(parent), Some(project), Some(name)) =
             (dirs.first(), dirs.last(), file.file_name())
         else {
             return Err(err_string(ToolError::invalid("path has no folder")));
         };
-        let mut id = [0u8; 16];
-        getrandom::getrandom(&mut id).map_err(|e| err_string(ToolError::io(e.to_string())))?;
-        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .map_err(io_err)?
-            .join(format!("froglips-format-{id}"));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .map_err(io_err)?;
-        let tree = root.join("tree");
+        let settings = crate::staging::Stage::new(Place::Shown, "format").map_err(io_err)?;
+        let scratch = crate::staging::scratch_in_temp().map_err(io_err)?;
+        let input = crate::staging::unnamed_file(text).map_err(io_err)?;
+        // Where a project folder is mirrored, relative to the stage.
         let mirror = |dir: &Path| match dir.strip_prefix(project) {
-            Ok(rel) => tree.join(rel),
-            Err(_) => tree.clone(),
+            Ok(rel) => Path::new(TREE).join(rel),
+            Err(_) => PathBuf::from(TREE),
         };
+        let tree = settings.path().join(TREE);
         let mut stage = Stage {
-            file: mirror(parent).join(name),
+            file: settings.path().join(mirror(parent)).join(name),
             project: project.clone(),
             config: None,
             edition: None,
-            tree: tree.clone(),
-            root,
+            tree,
+            input: Some(input),
+            scratch,
+            settings,
         };
-        std::fs::create_dir_all(mirror(parent)).map_err(io_err)?;
+        stage.settings.dir(&mirror(parent)).map_err(io_err)?;
         // Marks the top of the tree, so the tools do not search above it.
-        std::fs::create_dir(tree.join(".git")).map_err(io_err)?;
-        std::fs::write(stage.input(), text).map_err(io_err)?;
+        stage
+            .settings
+            .dir(&Path::new(TREE).join(".git"))
+            .map_err(io_err)?;
 
         if tool == Tool::Prettier {
             for dir in &dirs {
                 if let Some(text) = read_settings(dir, ".editorconfig")? {
-                    std::fs::write(mirror(dir).join(".editorconfig"), text).map_err(io_err)?;
+                    stage
+                        .settings
+                        .write(&mirror(dir).join(".editorconfig"), text.as_bytes())
+                        .map_err(io_err)?;
                 }
             }
             let (dir, config) = match prettier_settings(&dirs)? {
                 Some((dir, config)) => (mirror(dir), config),
-                None => (tree.clone(), Value::Object(Map::new())),
+                None => (PathBuf::from(TREE), Value::Object(Map::new())),
             };
-            let path = dir.join(".prettierrc.json");
-            std::fs::write(&path, config.to_string()).map_err(io_err)?;
+            let path = stage
+                .settings
+                .write(&dir.join(".prettierrc.json"), config.to_string().as_bytes())
+                .map_err(io_err)?;
             stage.config = Some(path);
         }
         let mut settings_edition = false;
@@ -710,7 +722,10 @@ impl Stage {
             for name in tool.data_settings() {
                 if let Some(text) = read_settings(dir, name)? {
                     settings_edition = toml_value(&text, "", "edition").is_some();
-                    std::fs::write(mirror(dir).join(name), text).map_err(io_err)?;
+                    stage
+                        .settings
+                        .write(&mirror(dir).join(name), text.as_bytes())
+                        .map_err(io_err)?;
                     break 'search;
                 }
             }
@@ -720,10 +735,6 @@ impl Stage {
             stage.edition = Some(cargo_edition(&dirs)?);
         }
         Ok(stage)
-    }
-
-    fn input(&self) -> PathBuf {
-        self.root.join("input")
     }
 
     /// Arguments that make the tool read stdin and print the result.
@@ -785,16 +796,22 @@ async fn format_file(tool: Tool, program: &Path, file: PathBuf) -> Result<Format
     let mut argv = vec![program.to_string_lossy().into_owned()];
     argv.extend(stage.args(tool));
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    // The formatter may write in its scratch folder and nowhere else.
     let rules = format!(
         "(deny network*)\n(deny file-write*)\n\
          (allow file-write* (literal \"/dev/null\") (subpath {}))\n",
-        sbpl_quote(&stage.root.to_string_lossy())
+        sbpl_quote(&stage.scratch.path().to_string_lossy())
     );
+    let mut stage = stage;
+    let input = stage
+        .input
+        .take()
+        .ok_or_else(|| err_string(ToolError::io("the text was already handed over")))?;
     let mut cmd = confined_command(&argv, &rules);
     harden_env(&mut cmd, None);
-    cmd.env("TMPDIR", &stage.root)
+    cmd.env("TMPDIR", stage.scratch.path())
         .current_dir(stage.file.parent().unwrap_or(&stage.tree))
-        .stdin(std::fs::File::open(stage.input()).map_err(io_err)?)
+        .stdin(input)
         .kill_on_drop(true);
     let run = capped_output(cmd, MAX_WRITE_BYTES, super::cage::Spawn::Caged);
     let (out, err, mut exit_code) = match tokio::time::timeout(FORMAT_TIMEOUT, run).await {
@@ -1122,9 +1139,146 @@ echo "text=$(cat)""#;
     fn stages_are_removed() {
         let (_t, root) = project();
         let stage = Stage::build(Tool::Gofmt, &root.join("src/m.go"), b"x").unwrap();
-        let dir = stage.root.clone();
-        assert!(dir.exists());
+        let dirs = [
+            stage.settings.path().to_path_buf(),
+            stage.scratch.path().to_path_buf(),
+        ];
+        assert!(dirs.iter().all(|d| d.exists()));
         drop(stage);
-        assert!(!dir.exists());
+        assert!(dirs.iter().all(|d| !d.exists()));
+    }
+
+    /// Every entry under `dir`, relative to it.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                out.push(p.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+                if e.file_type().unwrap().is_dir() {
+                    todo.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The text is in a file with no name, so there is no path another
+    /// process could put something else at before the formatter reads it,
+    /// and the settings are in the app's own folder, not the temporary one.
+    #[test]
+    fn the_text_has_no_path_and_the_settings_are_not_in_a_temporary_folder() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let (_t, root) = project();
+        std::fs::write(root.join(".editorconfig"), "root = true\n").unwrap();
+        std::fs::write(root.join(".prettierrc"), "semi: false\n").unwrap();
+        let mut stage = Stage::build(Tool::Prettier, &root.join("src/a.ts"), b"const a=1").unwrap();
+
+        let mut input = stage.input.take().unwrap();
+        assert_eq!(input.metadata().unwrap().nlink(), 0);
+        let mut text = String::new();
+        input.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "const a=1");
+
+        // Only the settings are on disk, and the scratch folder is empty.
+        assert_eq!(
+            entries(stage.settings.path()),
+            [
+                "tree",
+                "tree/.editorconfig",
+                "tree/.git",
+                "tree/.prettierrc.json",
+                "tree/src"
+            ]
+        );
+        assert!(entries(stage.scratch.path()).is_empty());
+        let config = stage.config.clone().unwrap();
+        assert!(config.starts_with(stage.settings.path()));
+        assert!(stage.file.starts_with(stage.settings.path()));
+        assert!(!stage.settings.path().starts_with(stage.scratch.path()));
+    }
+
+    /// The formatter can read its settings and use its temporary folder, but
+    /// cannot change the settings, their folder or the project.
+    #[test]
+    fn the_formatter_cannot_change_what_it_is_given() {
+        with_undo_lock(async {
+            if !crate::agent::shell::sandbox_active() {
+                return;
+            }
+            let (_t, root) = project();
+            let body = r#"config="$2"
+echo "config=$(cat "$config")"
+echo x > "$config" 2>/dev/null && echo "WROTE config"
+echo x > ./planted 2>/dev/null && echo "WROTE tree"
+ln -s /etc/hosts "$(dirname "$config")/.editorconfig" 2>/dev/null && echo "LINKED tree"
+echo x > "$TMPDIR/own" && echo "OK scratch"
+echo "text=$(cat)""#;
+            let (r, text) = run_fake(&root, body).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert!(text.contains("config={}"), "{text}");
+            assert!(text.contains("OK scratch"), "{text}");
+            assert!(text.contains("text=const a=1"), "{text}");
+            assert!(
+                !text.contains("WROTE") && !text.contains("LINKED"),
+                "{text}"
+            );
+        });
+    }
+
+    /// Run alone in a child process with a throwaway home, where the folders
+    /// are laid out as in a real one: the settings go in the app's data
+    /// folder, which the formatter's own sandbox keeps it from writing, and
+    /// formatting works from there.
+    #[test]
+    fn formatting_works_from_the_apps_own_folders() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "formatting_works_from_the_apps_own_folders",
+        ) else {
+            return;
+        };
+        crate::staging::test_layout::use_home(&home);
+        let (_, shown) = crate::staging::test_layout::roots_in(&home);
+        with_undo_lock(async {
+            let (_t, root) = project();
+            std::fs::write(root.join(".prettierrc"), "semi: false\n").unwrap();
+            let body = r#"config="$2"
+echo "cwd=$(pwd)"; echo "config=$(cat "$config")"
+echo x > "$config" 2>/dev/null && echo "WROTE config"
+echo x > ./planted 2>/dev/null && echo "WROTE tree"
+echo x > "$TMPDIR/own" && echo "OK scratch"
+echo "text=$(cat)""#;
+            let (r, text) = run_fake(&root, body).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert!(
+                text.contains(&format!("cwd={}/", shown.display())),
+                "{text}"
+            );
+            assert!(text.contains(r#"config={"semi":false}"#), "{text}");
+            assert!(text.contains("text=const a=1"), "{text}");
+            if crate::agent::shell::sandbox_active() {
+                assert!(text.contains("OK scratch"), "{text}");
+                assert!(!text.contains("WROTE"), "{text}");
+            }
+            // Nothing is left in either folder.
+            assert_eq!(std::fs::read_dir(&shown).unwrap().count(), 0);
+
+            let Some(rustfmt) = find_program("rustfmt") else {
+                return;
+            };
+            std::fs::write(root.join("rustfmt.toml"), "tab_spaces = 2\n").unwrap();
+            let file = root.join("src/m.rs");
+            std::fs::write(&file, "fn  main( ){\nlet x=1;}\n").unwrap();
+            let r = format_file(Tool::Rustfmt, &rustfmt, file.clone())
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text, "fn main() {\n  let x = 1;\n}\n");
+        });
     }
 }
