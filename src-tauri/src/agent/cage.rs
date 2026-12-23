@@ -258,6 +258,32 @@ pub fn stop_all_at_exit() {
     }
 }
 
+/// Set from the moment an app update is about to be unpacked until the app
+/// restarts: no sandboxed child is started then.
+static PAUSED_FOR_UPDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What is said in place of starting a sandboxed child then.
+pub(crate) const UPDATE_PAUSE_NOTE: &str = "Froglips is installing an update, so nothing was \
+started. Commands and model servers run again once Froglips has restarted; quit and reopen it \
+if it does not restart by itself";
+
+/// Before an app update is unpacked: from now on no sandboxed child is
+/// started ([`prepare_with`] refuses). Those running are stopped with
+/// [`stop_all`].
+pub fn pause_for_update() {
+    PAUSED_FOR_UPDATE.store(true, Ordering::SeqCst);
+}
+
+/// After an update that was not installed: sandboxed children start again.
+pub fn resume_after_update() {
+    PAUSED_FOR_UPDATE.store(false, Ordering::SeqCst);
+}
+
+/// Stop every caged process this app started. Returns how many there were.
+pub fn stop_all() -> usize {
+    stop_carrying(&app_mark(std::process::id()))
+}
+
 /// Stop caged processes whose app is no longer running (left over after a
 /// crash), among those `also` picks. Those of a running copy of the app go
 /// on.
@@ -465,7 +491,8 @@ impl ExecPlan {
 /// and, unless `how` is [`Spawn::Scripting`], as its own responsible process,
 /// with only its standard streams open. Called last, once the command's
 /// arguments and environment are final; the environment starts from the
-/// app's own.
+/// app's own. Refused while an app update is installed (see
+/// [`pause_for_update`]).
 pub(crate) fn prepare(cmd: &mut tokio::process::Command, how: Spawn) -> std::io::Result<()> {
     prepare_with(cmd, how, EnvBase::App)
 }
@@ -481,6 +508,12 @@ pub(crate) fn prepare_with(
 ) -> std::io::Result<()> {
     if how == Spawn::Direct {
         return Ok(());
+    }
+    if PAUSED_FOR_UPDATE.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            UPDATE_PAUSE_NOTE,
+        ));
     }
     let plan = ExecPlan::new(cmd.as_std(), how == Spawn::Caged, base).ok_or_else(|| {
         std::io::Error::new(
