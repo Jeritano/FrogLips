@@ -499,7 +499,7 @@ fn glob_matches(m: &GlobMatcher, p: &Path, root: &Path) -> bool {
 /// file tools could read: not protected, and inside the workspace (so a
 /// home-wide watch stays out of hidden settings folders and ~/Library).
 fn event_visible(p: &Path, root: &Path) -> bool {
-    crate::agent::fs::path_starts_with_ci(p, root)
+    crate::agent::fs::path_starts_with_on_disk(p, root)
         && !crate::agent::fs::is_protected_read_path(p)
         && crate::agent::fs::within_workspace(p)
 }

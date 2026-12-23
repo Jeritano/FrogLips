@@ -317,11 +317,12 @@ pub(super) fn boundary_root() -> Option<PathBuf> {
 /// folder's settings area (see `fs::excluded_from_home_wide_root`).
 pub(super) fn within_workspace(p: &Path) -> bool {
     let p = &crate::security_manifest::without_data_volume_prefix(p);
-    // Case-insensitive component match, consistent with the protected-path
-    // gates: on case-insensitive APFS a plain `starts_with` could disagree with
-    // the denylist about path identity.
+    // Names compared the way the volume holding them does: on
+    // case-insensitive APFS a plain `starts_with` could disagree with the
+    // denylist about path identity, and on a case-sensitive volume a folder
+    // spelled in another case is another folder.
     boundary_root().is_some_and(|root| {
-        super::fs::path_starts_with_ci(p, &root)
+        super::fs::path_starts_with_on_disk(p, &root)
             && !super::fs::excluded_from_home_wide_root(&root, p)
     })
 }

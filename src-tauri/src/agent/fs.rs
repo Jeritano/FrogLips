@@ -114,33 +114,66 @@ fn resolve_new(raw: &Path) -> Result<PathBuf> {
     Err(anyhow!("path resolution failed"))
 }
 
-/// Component-wise `Path::starts_with` that ignores ASCII case, for ALLOW
-/// checks (is this path inside the workspace?).
+/// Component-wise `Path::starts_with` that compares names the way the disk
+/// does, for ALLOW checks (is this path inside the workspace?).
 ///
 /// `std::fs::canonicalize` keeps the caller's spelling of a component unless it
 /// crossed a symlink, so on case-insensitive APFS `~/PROJ` and `~/proj` are one
-/// folder. Non-ASCII bytes compare exactly here on purpose: folding them too
-/// would let a differently spelled sibling folder count as inside the
-/// workspace. Deny checks use the full Unicode fold in
+/// folder: a name of `prefix` in another ASCII letter case matches when the
+/// folder holding it does not tell names apart by case
+/// ([`folder_folds_case`]). On a case-sensitive volume those are two folders,
+/// and only the exact name matches. Non-ASCII bytes compare exactly here on
+/// purpose: folding them too would let a differently spelled sibling folder
+/// count as inside the workspace. Deny checks use the full Unicode fold in
 /// [`crate::security_manifest::path_under`] instead, which errs the other way.
-pub(crate) fn path_starts_with_ci(p: &Path, prefix: &Path) -> bool {
+pub(crate) fn path_starts_with_on_disk(p: &Path, prefix: &Path) -> bool {
+    starts_with_folding(p, prefix, &folder_folds_case)
+}
+
+/// [`path_starts_with_on_disk`] with `folds` saying whether a folder of
+/// `prefix` holds names that differ only in letter case as one name.
+fn starts_with_folding(p: &Path, prefix: &Path, folds: &dyn Fn(&Path) -> bool) -> bool {
     let mut pc = p.components();
+    // The part of `prefix` matched so far: the folder holding the next name.
+    let mut holder = PathBuf::new();
     for pre in prefix.components() {
-        match pc.next() {
-            None => return false, // prefix is longer than the path
-            Some(c) => {
-                let (a, b) = (c.as_os_str(), pre.as_os_str());
-                if a == b {
-                    continue; // fast path: exact match (incl. non-UTF-8)
-                }
-                match (a.to_str(), b.to_str()) {
-                    (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => continue,
-                    _ => return false,
-                }
+        let Some(c) = pc.next() else {
+            return false; // prefix is longer than the path
+        };
+        let (a, b) = (c.as_os_str(), pre.as_os_str());
+        // Exact match first (incl. non-UTF-8), which asks the disk nothing.
+        if a != b {
+            let same_letters = matches!(
+                (a.to_str(), b.to_str()),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+            );
+            if !same_letters || !folds(&holder) {
+                return false;
             }
         }
+        holder.push(pre);
     }
     true
+}
+
+/// Whether folder `dir` holds names that differ only in letter case as one
+/// name, as the volume it is on says. A folder that cannot be asked counts
+/// as telling them apart, so nothing is let in by a guess.
+fn folder_folds_case(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c` is a NUL-terminated path that pathconf only reads.
+        unsafe { libc::pathconf(c.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 /// Read gate: the manifest's read rows (and where linked rows really are),
@@ -711,7 +744,7 @@ fn link_on_route(raw: &Path, with_leaf: bool) -> Option<RouteLink> {
             let inside = crate::security_manifest::path_under(&norm(&real), &root);
             let target = std::fs::canonicalize(&next).ok().map(|t| norm(&t));
             match target {
-                Some(t) if !inside && path_starts_with_ci(&root, &t) => {
+                Some(t) if !inside && path_starts_with_on_disk(&root, &t) => {
                     real = t;
                     continue;
                 }
@@ -880,7 +913,7 @@ fn validate_entry(
 
 /// `path` relative to `base` with `/` between names, when it is inside it.
 fn relative_to(path: &Path, base: &Path) -> Option<String> {
-    if !path_starts_with_ci(path, base) {
+    if !path_starts_with_on_disk(path, base) {
         return None;
     }
     let names: Vec<String> = path
@@ -3984,18 +4017,162 @@ mod tests {
     }
 
     #[test]
-    fn path_starts_with_ci_is_component_wise() {
-        use super::path_starts_with_ci;
-        assert!(path_starts_with_ci(Path::new("/A/B/c"), Path::new("/a/b")));
-        assert!(path_starts_with_ci(Path::new("/a/b/c"), Path::new("/A/B")));
-        assert!(path_starts_with_ci(Path::new("/a/b"), Path::new("/a/b")));
-        // Not a substring match: "bfoo" must not match prefix component "b".
-        assert!(!path_starts_with_ci(
-            Path::new("/a/bfoo"),
-            Path::new("/a/b")
-        ));
-        // Prefix longer than path → false.
-        assert!(!path_starts_with_ci(Path::new("/a"), Path::new("/a/b")));
+    fn the_inside_check_is_component_wise_and_folds_case_only_where_the_disk_does() {
+        use super::starts_with_folding;
+        let folding = |p: &str, prefix: &str| {
+            starts_with_folding(Path::new(p), Path::new(prefix), &|_: &Path| true)
+        };
+        let exact = |p: &str, prefix: &str| {
+            starts_with_folding(Path::new(p), Path::new(prefix), &|_: &Path| false)
+        };
+        assert!(folding("/A/B/c", "/a/b"));
+        assert!(folding("/a/b/c", "/A/B"));
+        for inside in [folding, exact] {
+            assert!(inside("/a/b", "/a/b"));
+            assert!(inside("/a/b/C", "/a/b"));
+            // Not a substring match: "bfoo" must not match prefix component "b".
+            assert!(!inside("/a/bfoo", "/a/b"));
+            // Prefix longer than path → false.
+            assert!(!inside("/a", "/a/b"));
+            // Letters outside ASCII are never folded.
+            assert!(!inside("/a/\u{C9}t\u{E9}/x", "/a/\u{E9}t\u{E9}"));
+        }
+        // A disk that tells names apart by case: another spelling of any
+        // folder of the prefix is another folder.
+        assert!(!exact("/A/b/c", "/a/b"));
+        assert!(!exact("/a/B/c", "/a/b"));
+        // Each name is judged by the folder that holds it: here only the
+        // names in /vol are told apart.
+        let mixed = |p: &str, prefix: &str| {
+            starts_with_folding(Path::new(p), Path::new(prefix), &|dir: &Path| {
+                dir != Path::new("/vol")
+            })
+        };
+        assert!(mixed("/VOL/Proj/x", "/vol/Proj"));
+        assert!(!mixed("/vol/proj/x", "/vol/Proj"));
+        assert!(mixed("/vol/Proj/SRC/x", "/vol/Proj/src"));
+    }
+
+    /// A small case-sensitive volume, mounted in a temporary folder and
+    /// detached again when dropped.
+    #[cfg(target_os = "macos")]
+    struct CaseSensitiveVolume {
+        _dir: tempfile::TempDir,
+        mount: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CaseSensitiveVolume {
+        const HDIUTIL: &'static str = "/usr/bin/hdiutil";
+
+        /// None where no image can be made or mounted.
+        fn attach() -> Option<Self> {
+            let ran = |args: &[&std::ffi::OsStr]| {
+                std::process::Command::new(Self::HDIUTIL)
+                    .args(args)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            };
+            let dir = tempfile::tempdir().ok()?;
+            let image = dir.path().join("volume.dmg");
+            let mount = dir.path().join("mount");
+            std::fs::create_dir(&mount).ok()?;
+            let word = std::ffi::OsStr::new;
+            let made = ran(&[
+                word("create"),
+                word("-quiet"),
+                word("-size"),
+                word("8m"),
+                word("-fs"),
+                word("Case-sensitive APFS"),
+                word("-volname"),
+                word("fl-case-test"),
+                image.as_os_str(),
+            ]);
+            if !made {
+                return None;
+            }
+            let attached = ran(&[
+                word("attach"),
+                word("-quiet"),
+                word("-nobrowse"),
+                word("-mountpoint"),
+                mount.as_os_str(),
+                image.as_os_str(),
+            ]);
+            if !attached {
+                return None;
+            }
+            // Detached on drop from here on, also when the next step fails.
+            let mut volume = Self { _dir: dir, mount };
+            volume.mount = std::fs::canonicalize(&volume.mount).ok()?;
+            Some(volume)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for CaseSensitiveVolume {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(Self::HDIUTIL)
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.mount)
+                .output();
+        }
+    }
+
+    /// On a volume that tells names apart by case, a folder spelled like the
+    /// workspace in another case is another folder and stays outside; on the
+    /// usual volume it is the workspace itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_differs_from_the_workspace_only_in_case_is_outside_it() {
+        use super::path_starts_with_on_disk;
+        let _g = WS_TEST_LOCK.lock();
+        // The usual volume: one folder under either spelling.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(base.join("Proj")).unwrap();
+        std::fs::write(base.join("Proj/f.txt"), "in").unwrap();
+        if std::fs::read_to_string(base.join("proj/f.txt")).is_ok() {
+            set_root_for_tests(Some(base.join("Proj").to_string_lossy().into_owned())).unwrap();
+            let other = base.join("proj/f.txt");
+            assert!(path_starts_with_on_disk(&other, &base.join("Proj")));
+            assert!(super::validate_for_read(&other.to_string_lossy()).is_ok());
+            set_root_for_tests(None).unwrap();
+        }
+
+        let Some(volume) = CaseSensitiveVolume::attach() else {
+            eprintln!("skipped: no case-sensitive volume could be mounted");
+            return;
+        };
+        let (root, twin) = (volume.mount.join("Proj"), volume.mount.join("proj"));
+        for d in [&root, &twin] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(root.join("f.txt"), "in").unwrap();
+        std::fs::write(twin.join("f.txt"), "out").unwrap();
+        assert_eq!(std::fs::read_to_string(twin.join("f.txt")).unwrap(), "out");
+        assert!(path_starts_with_on_disk(&root.join("f.txt"), &root));
+        assert!(!path_starts_with_on_disk(&twin.join("f.txt"), &root));
+        // The folders above the volume still fold as their own volume does.
+        let upper = PathBuf::from(root.to_string_lossy().replace("/mount/", "/MOUNT/"));
+        assert_eq!(
+            path_starts_with_on_disk(&upper.join("f.txt"), &root),
+            std::fs::metadata(&upper).is_ok()
+        );
+
+        set_root_for_tests(Some(root.to_string_lossy().into_owned())).unwrap();
+        let read = |p: &Path| super::validate_for_read(&p.to_string_lossy());
+        let inside = read(&root.join("f.txt"));
+        let outside = read(&twin.join("f.txt"));
+        let write = super::validate_for_write(&twin.join("new.txt").to_string_lossy());
+        set_root_for_tests(None).unwrap();
+        assert!(inside.is_ok());
+        let Err(err) = outside else {
+            panic!("the twin folder counts as inside the workspace");
+        };
+        assert!(err.to_string().contains("outside"), "{err}");
+        assert!(write.is_err());
     }
 
     #[test]
