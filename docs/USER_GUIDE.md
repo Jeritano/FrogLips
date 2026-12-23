@@ -289,7 +289,7 @@ The agent has direct access via these tools. Grouped:
 | `open_app` | Launch an app by name (approval shows the app's location and signer; only apps in places the shell sandbox write-protects start, such as the system's folders, `/Applications`, `~/Applications` and Homebrew) |
 | `open_result` | Show you a finished file or a web app on this Mac: pages in your browser, pictures and PDFs in Preview, sound and video in QuickTime Player, text in your text editor. Folders, programs and other types are only shown in Finder. Asks every time |
 | `show_notification` | Native notification (approval) |
-| `screenshot` | `screencapture -x -t png` (optionally saved to a path you approve) |
+| `screenshot` | `screencapture -x -t png`, saved to a path you approve; without a path the image is kept for an hour in Froglips' own folder (`~/.local-llm-app/screenshots`), which the agent's commands and file tools cannot read |
 | `clipboard_get` / `clipboard_set` | pbpaste / pbcopy (both require approval; `clipboard_get` does not return content a password manager marks as concealed) |
 
 **Git**
@@ -916,7 +916,7 @@ fresh instead of failing to launch.
 
 Two ways to get a new version:
 
-- **In-app**: Settings → Updates → **Check for updates**. Downloads, installs, relaunches.
+- **In-app**: Settings → Updates → **Check for updates**. Downloads, installs, relaunches. Installing stops the agent's running commands and background tasks and the MLX or llmpm model server, and none starts again until Froglips has restarted.
 - **Manual**: download the DMG from the Releases page.
 
 **Automatic update checks** run quietly in the background (about 90 seconds
