@@ -13,8 +13,8 @@ your Mac, programs that use your Ollama models, and opening the result for you.
 Each of these asks you every time, whatever else you approved.
 
 The pages, buttons and tools were also gone through one by one, and the faults
-found are fixed below. Not part of that check: screen control, dictation, and
-connecting an MCP server.
+found are fixed below. Not part of that check: screen control, dictation,
+connecting an MCP server, the built-in GGUF engine, and a real drag from Finder.
 
 ### Added
 
