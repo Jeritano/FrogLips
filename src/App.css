@@ -10,6 +10,8 @@
  */
 @import "./styles/tokens.css";
 @import "./styles/layout.css";
+/* After the reset in layout.css, before every class that refines a control. */
+@import "./styles/controls.css";
 @import "./styles/chat.css";
 @import "./styles/panels.css";
 @import "./styles/modals.css";

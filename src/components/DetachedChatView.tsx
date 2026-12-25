@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri-api";
 import { releaseEarlierPageRuns } from "../lib/run-lease";
 import { configureMemory } from "../lib/memory-client";
 import { registerCustomBackendHosts } from "../lib/model-locality";
+import { SettingsProvider } from "../contexts/SettingsContext";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import type { Conversation, ServerStatus } from "../types";
 import { ModelPicker } from "./ModelPicker";
@@ -24,10 +25,26 @@ interface Props {
   conversationId: number;
 }
 
-export function DetachedChatView({ conversationId }: Props) {
+/** The model picker and the chat read the settings, so this window needs its own provider. */
+export function DetachedChatView(props: Props) {
+  return (
+    <SettingsProvider>
+      <DetachedChat {...props} />
+    </SettingsProvider>
+  );
+}
+
+function DetachedChat({ conversationId }: Props) {
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const shownIdRef = useRef(conversationId);
+  shownIdRef.current = conversation?.id ?? conversationId;
+  const startRef = useRef<(() => Promise<boolean>) | null>(null);
+  const ensureModel = useCallback(
+    () => startRef.current?.() ?? Promise.resolve(false),
+    [],
+  );
   // Bumped to re-run the initial fetch (e.g. after a transient load failure).
   const [retryTick, setRetryTick] = useState(0);
 
@@ -92,25 +109,24 @@ export function DetachedChatView({ conversationId }: Props) {
   // deferred.
   useTauriEvent<number>(
     "conversation-updated",
-    useCallback(
-      (e) => {
-        const cid = e.payload;
-        if (cid === conversationId || cid === -1) {
-          // Re-fetch the bare conversation row so the header reflects
-          // remote renames. Message list refresh deferred.
-          void api
-            .listConversations()
-            .then((rows) => {
-              const fresh = rows.find((r) => r.id === conversationId);
-              if (fresh) setConversation(fresh);
-            })
-            .catch(() => {
-              /* best-effort */
-            });
-        }
-      },
-      [conversationId],
-    ),
+    useCallback((e) => {
+      const cid = e.payload;
+      // The chat on screen, which is another one after a fork.
+      const shown = shownIdRef.current;
+      if (cid === shown || cid === -1) {
+        // Re-fetch the bare conversation row so the header reflects
+        // remote renames. Message list refresh deferred.
+        void api
+          .listConversations()
+          .then((rows) => {
+            const fresh = rows.find((r) => r.id === shown);
+            if (fresh) setConversation(fresh);
+          })
+          .catch(() => {
+            /* best-effort */
+          });
+      }
+    }, []),
   );
 
   // Server-status follow: same flow as the main window.
@@ -151,20 +167,15 @@ export function DetachedChatView({ conversationId }: Props) {
       <OllamaCloudRouteHost />
       <main className="main detached-main">
         <header>
-          <ModelPicker status={status} onStatusChange={setStatus} />
-          <span
-            className="detached-title"
-            title={conversation.title}
-            style={{
-              marginLeft: 12,
-              color: "var(--text-2)",
-              fontSize: 13,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              flex: 1,
+          <ModelPicker
+            status={status}
+            onStatusChange={setStatus}
+            desiredModel={conversation.model}
+            exposeStart={(fn) => {
+              startRef.current = fn;
             }}
-          >
+          />
+          <span className="detached-title" title={conversation.title}>
             {conversation.title}
           </span>
         </header>
@@ -187,6 +198,17 @@ export function DetachedChatView({ conversationId }: Props) {
           status={status}
           conversation={conversation}
           onConversationCreated={(c) => setConversation(c)}
+          onForked={(id) => {
+            void api
+              .listConversations()
+              .then((rows) => {
+                const fork = rows.find((r) => r.id === id);
+                if (fork) setConversation(fork);
+              })
+              .catch((e) => setLoadError(String(e)));
+          }}
+          ensureModel={ensureModel}
+          ownWindow
         />
       </main>
     </div>

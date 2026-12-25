@@ -227,6 +227,21 @@ export function dangerousCapabilities(
     : [...named];
 }
 
+/**
+ * What an un-armed card would be refused in a Flow run: {@link
+ * dangerousCapabilities} without the tools that ask the person each time,
+ * whatever the card's arming. Empty for an armed card.
+ */
+export function unarmedCapabilities(
+  card: WorkflowCard,
+  presets: Presets,
+): string[] {
+  if (card.unattended === true) return [];
+  return dangerousCapabilities(card, presets).filter(
+    (t) => !OUTLIVES_RUN_TOOLS.has(t),
+  );
+}
+
 /** Tools the card can name whose effect outlasts the run. Each call asks the
  *  person in a run they started; a scheduled run neither offers nor runs them. */
 export function needsPersonTools(card: WorkflowCard, presets: Presets): string[] {

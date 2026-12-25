@@ -1205,6 +1205,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // the chat UI renders) is the canonical plan. Stateless by design: the
         // plan lives in the tool-result message, not in runner state.
         const VALID = new Set(["pending", "in_progress", "done"]);
+        // Models trained on other checklists use their words.
+        const SAME_STATUS: Record<string, string | undefined> = {
+          completed: "done",
+          complete: "done",
+          finished: "done",
+          active: "in_progress",
+          doing: "in_progress",
+          started: "in_progress",
+        };
         const rawSteps = Array.isArray(args.plan) ? args.plan : [];
         const plan = rawSteps
           .map((s) => {
@@ -1212,9 +1221,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             const rec = s as Record<string, unknown>;
             const step = String(rec.step ?? "").trim();
             if (!step) return null;
-            const status = VALID.has(String(rec.status))
-              ? String(rec.status)
-              : "pending";
+            const said = String(rec.status ?? "")
+              .trim()
+              .toLowerCase()
+              .replace(/[\s-]+/g, "_");
+            const word = SAME_STATUS[said] ?? said;
+            const status = VALID.has(word) ? word : "pending";
             return { step, status };
           })
           .filter((s): s is { step: string; status: string } => s !== null)
@@ -2766,7 +2778,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL + a base64 PNG screenshot. Private and link-local addresses, file:// and chrome:// are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time; there the page reaches only that port and public sites, so calls it makes to another port on this Mac fail. One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
+        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL, with a picture of the page for a model that can see images; read the words with browser_get_text. Private and link-local addresses, file:// and chrome:// are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time; there the page reaches only that port and public sites, so calls it makes to another port on this Mac fail. One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
       parameters: {
         type: "object",
         properties: {
@@ -2896,7 +2908,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Capture a PNG screenshot of the current browser tab. Returns {base64}. Fails if no browser session is open.",
+        "Take a picture of the current browser tab. It is attached for a model that can see images; other models should use browser_get_text. Fails if no browser session is open.",
       parameters: { type: "object", properties: {} },
     },
     sideEffect: "write",

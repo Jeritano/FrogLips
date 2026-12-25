@@ -1,7 +1,7 @@
 //! Miscellaneous commands: external links, settings, setup wizard, quick
 //! prompt, and multi-window (detached conversation) management.
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{utils::config::BackgroundThrottlingPolicy, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 use super::map_err;
@@ -1276,6 +1276,10 @@ fn open_conversation_window_impl<R: tauri::Runtime>(
         .title(display_title)
         .inner_size(700.0, 500.0)
         .min_inner_size(420.0, 320.0)
+        // Files dropped on the message box go to the page, as in the main window.
+        .disable_drag_drop_handler()
+        // A reply keeps streaming while the window is hidden, as in the main one.
+        .background_throttling(BackgroundThrottlingPolicy::Disabled)
         .build()
         .map_err(|e| e.to_string())?;
     Ok(label)

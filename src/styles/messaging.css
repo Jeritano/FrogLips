@@ -175,6 +175,8 @@
 }
 .msg-field {
   display: flex;
+  /* In a narrow window the field goes below its text. */
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-5);
@@ -182,7 +184,7 @@
   border-top: var(--border-hairline);
 }
 .msg-field-meta {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
 }
 .msg-field-name {
@@ -196,8 +198,8 @@
   line-height: var(--leading-body, 1.45);
 }
 .msg-field-input {
-  flex: 0 0 300px;
-  max-width: 300px;
+  flex: 0 1 300px;
+  min-width: 180px;
   padding: var(--space-2) var(--space-3);
   border: var(--border-hairline);
   border-radius: var(--radius-md, 8px);

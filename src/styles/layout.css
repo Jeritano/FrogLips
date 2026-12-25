@@ -294,6 +294,20 @@ body {
   gap: 0;
 }
 
+/* A chat in its own window has no sidebar, only the chat. */
+.app.detached {
+  grid-template-columns: minmax(0, 1fr);
+}
+.detached-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ── Stacked view-nav buttons (top of the sidebar) ────────────────────── */
 .view-nav {
   display: flex;
@@ -771,6 +785,7 @@ body {
 }
 
 .new-chat {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;

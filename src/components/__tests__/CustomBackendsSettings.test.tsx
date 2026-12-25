@@ -45,7 +45,7 @@ describe("CustomBackendsSettings", () => {
   async function mount() {
     await render();
     await act(async () => {
-      buttonNamed("+ Add cloud backend").click();
+      buttonNamed("+ Add server").click();
     });
   }
 

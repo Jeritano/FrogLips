@@ -978,9 +978,9 @@ export function CardForm({
               that save a memory (<code>remember</code>), set the
               clipboard (<code>clipboard_set</code>) or save or delete a skill
               ask you about every call in a run you start, checked or not, and
-              are refused in scheduled runs. Unchecked: other tools that need
-              approval are refused,
-              because a Flow does not stop to ask about them.
+              are refused in scheduled runs. Unchecked: a run you start asks
+              you once, before it begins, to allow the other tools that need
+              approval for that run; scheduled runs refuse them.
             </p>
             {draft.needsReview !== true && (
               <CardApprovals

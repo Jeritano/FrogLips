@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Wrench, X } from "lucide-react";
+import { useModalA11y } from "../lib/use-modal-a11y";
 import { EmptyState } from "./EmptyState";
 import type { Message } from "../types";
 
@@ -54,6 +55,8 @@ function cachedResult(m: Message): { ok: boolean; pretty: string } {
 }
 
 export function ToolHistory({ messages, onClose }: Props) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalA11y({ open: true, onClose, containerRef: ref });
   const [expandedArgs, setExpandedArgs] = useState<Set<string>>(new Set());
   const [expandedResults, setExpandedResults] = useState<Set<string>>(
     new Set(),
@@ -104,12 +107,7 @@ export function ToolHistory({ messages, onClose }: Props) {
       className="tool-history-overlay"
       role="dialog"
       aria-label="Tool history"
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
-        }
-      }}
+      ref={ref}
     >
       <div className="tool-history-header">
         <span className="tool-history-title">

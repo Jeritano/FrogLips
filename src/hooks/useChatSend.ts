@@ -1,11 +1,13 @@
+import {
+  asksWhichModel,
+  DEFAULT_PROMPT,
+  identityPrompt,
+} from "../lib/model-identity";
 import { useCallback, useRef } from "react";
 import { api, type CheckpointTurn } from "../lib/tauri-api";
 import { streamChat } from "../lib/mlx-client";
 import { streamOllamaPlain } from "../lib/ollama-plain-client";
-import {
-  prefetchContextLength,
-  resolveContextTokens,
-} from "../lib/model-context-lookup";
+import { runContextTokens } from "../lib/model-context-lookup";
 import { streamNativeChat } from "../lib/native-client";
 import { streamCustomChat } from "../lib/custom-client";
 import {
@@ -661,24 +663,17 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         if (isStreamConvActive()) setRecalled([]);
       }
 
-      // Authoritative model-identity preamble. Some cloud-routed Ollama tags
-      // (e.g. *:cloud) return inconsistent self-identity in reply text — this
-      // pins the model to its actual tag so "what model are you?" answers
-      // truthfully regardless of the upstream training data.
-      const identityPrompt =
-        `You are model "${effModel}" running via the ${effBackend} backend on the user's machine. ` +
-        `When asked about your identity, name, version, or which model you are, respond with the exact identifier above ("${effModel}"). ` +
-        `Do not claim to be GPT, Claude, Gemini, DeepSeek, Kimi, Llama, Qwen, or any other model unless that name appears literally inside "${effModel}". ` +
-        `If you genuinely don't know, say "I'm running as ${effModel}; I don't have additional details about my training."`;
-
-      const systemPreamble: Message[] = [
-        {
+      // Models on cloud-routed Ollama tags name other models when asked who they
+      // are, so a message that asks carries the actual tag (model-identity.ts).
+      const systemPreamble: Message[] = [];
+      if (asksWhichModel(text)) {
+        systemPreamble.push({
           _tmpKey: tmpKey(),
           conversation_id: conv.id,
           role: "system",
-          content: identityPrompt,
-        },
-      ];
+          content: identityPrompt(effModel),
+        });
+      }
       // "About You" profile — the user-authored identity block. Injected here so
       // it reaches both plain chat and agent mode (both consume `historyForApi`).
       // A failed settings read just omits the block; chat proceeds normally.
@@ -734,6 +729,15 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           });
         }
       }
+      // Agent mode brings its own instructions.
+      if (systemPreamble.length === 0 && !(agentMode && agentAvailable)) {
+        systemPreamble.push({
+          _tmpKey: tmpKey(),
+          conversation_id: conv.id,
+          role: "system",
+          content: DEFAULT_PROMPT,
+        });
+      }
       // Item 2: retrieved RAG context (plain chat only; ragHits is empty when
       // the toggle is off, in agent mode, or no corpus matched).
       const ragBlock = allowCtx.documents
@@ -782,23 +786,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         max_tokens: convParams.max_tokens,
       };
 
-      // Inference perf O1/O2 (2026-06-11): resolve ONE context number per
-      // local-Ollama model and use it for BOTH the prompt budget and the
-      // request's num_ctx. Before this, the budgeter packed prompts for the
-      // model's full window while the daemon ran at its own (much smaller)
-      // default and silently head-truncated — dropping the system prompt and,
-      // in agent mode, the tool schemas. Clamped: /api/show can report
-      // 256k-1M windows whose KV would eat the machine. Cached per model.
-      const SEND_CTX_CEILING = 65_536;
+      // One number for both the prompt budget and, for a model Ollama runs on
+      // this Mac, the request's num_ctx: when they differ the daemon silently
+      // cuts the head of the prompt.
       const isLocalOllama =
         effBackend === "ollama" && !isOllamaCloudModel(effModel);
-      let sendCtx: number | undefined;
-      if (isLocalOllama) {
-        const real =
-          (await prefetchContextLength(effModel, status)) ??
-          resolveContextTokens(effModel, status);
-        sendCtx = Math.min(real, SEND_CTX_CEILING);
-      }
+      const sendCtx = await runContextTokens(effModel, effBackend);
       const keepAlive =
         (await getCachedSettings().catch(() => null))?.ollama_keep_alive ??
         "30m";
@@ -1201,6 +1194,36 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                 ctrl.signal,
               );
             }
+          } else if (ctrl.signal.aborted && abortRef.current === ctrl) {
+            // Stopped by the user (not replaced by a newer send): keep what was
+            // written so far, as plain chat does. Without a reply the next turn
+            // would also carry this question again, still unanswered.
+            const partial = agentAcc;
+            const stopped: Message = {
+              _tmpKey: tmpKey(),
+              conversation_id: conv.id,
+              role: "assistant",
+              content: partial
+                ? `${partial}\n\n[stopped]`
+                : "[stopped before response]",
+              model: status.model,
+            };
+            try {
+              stopped.id = await api.addMessage(
+                conv.id,
+                "assistant",
+                partial || stopped.content,
+                status.model,
+              );
+            } catch (err) {
+              logDiag({
+                level: "warn",
+                source: "agent-loop",
+                message: "a stopped reply could not be saved",
+                detail: err,
+              });
+            }
+            if (isStreamConvActive()) setMessages((m) => [...m, stopped]);
           }
         } catch (e) {
           if (!ctrl.signal.aborted && isStreamConvActive()) {

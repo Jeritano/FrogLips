@@ -313,7 +313,7 @@ export function ReviewBanner({
         <strong>
           {card.unattended
             ? "runs its tools without asking"
-            : "tools that need approval are refused"}
+            : "asks once before each run you start; refused in scheduled runs"}
         </strong>
       </Line>
       {personOnly.length > 0 && (

@@ -666,16 +666,23 @@ export interface McpToolReview {
 /** A normalized MCP registry listing (official registry or PulseMCP). */
 export interface McpRegistryEntry {
   id: string;
-  name: string;
   title: string;
   description: string;
   transport: "remote" | "package" | "unknown";
   remote_url: string | null;
   package_registry: string | null; // "npm" | "pypi" | …
   package_name: string | null;
-  stars: number | null;
+  /** Needed to start it; `<name>` stands for a value the user has to give. */
+  package_args: string[];
+  /** Environment variables it cannot start without. */
+  env_required: string[];
   homepage: string | null;
-  source: string; // "official" | "pulse"
+}
+
+export interface McpRegistryPage {
+  servers: McpRegistryEntry[];
+  /** Pass back to get the servers after these; null at the end. */
+  next: string | null;
 }
 
 export interface McpToolDescriptor {

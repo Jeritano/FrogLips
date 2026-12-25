@@ -225,14 +225,13 @@ async fn resolve_default(app: &AppHandle) -> Result<(String, String)> {
         return Ok((model, backend));
     }
     let s = settings::load();
-    let backend = s
-        .last_backend
-        .ok_or_else(|| anyhow!("no default backend in settings — start a model first"))?;
-    let model = s
-        .last_model
-        .ok_or_else(|| anyhow!("no default model in settings — start a model first"))?;
+    let (Some(backend), Some(model)) = (s.last_backend, s.last_model) else {
+        return Err(anyhow!("Start a model in Froglips first."));
+    };
     if backend != "mlx" && backend != "ollama" {
-        return Err(anyhow!("unsupported backend for quick prompt: {backend}"));
+        return Err(anyhow!(
+            "The quick prompt answers with Ollama and MLX models. Start one in Froglips first."
+        ));
     }
     Ok((model, backend))
 }

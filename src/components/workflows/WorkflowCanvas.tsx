@@ -369,13 +369,9 @@ function WorkflowCanvasInner({
           markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
         }}
       >
-        <Background
-          variant={BackgroundVariant.Dots}
-          gap={16}
-          size={1}
-          className="wf-bg"
-        />
-        <Controls className="wf-controls" showInteractive={false} />
+        <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+        {/* Bottom left belongs to the card deck. */}
+        <Controls position="bottom-right" showInteractive={false} />
       </ReactFlow>
       <CardDeck onCreate={handleCreateFromDeck} />
     </div>

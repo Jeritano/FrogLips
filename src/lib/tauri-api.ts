@@ -298,7 +298,7 @@ import type {
   McpServerInfo,
   McpToolDescriptor,
   McpToolReview,
-  McpRegistryEntry,
+  McpRegistryPage,
   McpTokenStatus,
   Memory,
   Message,
@@ -1546,11 +1546,8 @@ export const api = {
   // Stop a server and delete every credential stored for it.
   mcpRemoveServer: (name: string) =>
     invoke<void>("mcp_remove_server", { name }),
-  mcpRegistrySearch: (source: string, query?: string) =>
-    invoke<McpRegistryEntry[]>("mcp_registry_search", {
-      source,
-      query: query ?? null,
-    }),
+  mcpRegistrySearch: (query: string, cursor: string | null) =>
+    invoke<McpRegistryPage>("mcp_registry_search", { query, cursor }),
   mcpStopServer: (name: string) => invoke<void>("mcp_stop_server", { name }),
   mcpListServers: () => invoke<McpServerInfo[]>("mcp_list_servers"),
   mcpListTools: (name: string) =>

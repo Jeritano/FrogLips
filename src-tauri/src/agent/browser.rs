@@ -171,6 +171,8 @@ mod backend {
     struct SiteHold {
         site: Option<String>,
         refused: Option<String>,
+        /// Main-frame page loads let through, ever.
+        loads: u64,
     }
 
     static HOLD: Lazy<std::sync::Mutex<SiteHold>> =
@@ -245,15 +247,20 @@ mod backend {
                     main_frame_move_allowed(h.site.as_deref(), &ev.request.url)
                 };
                 if allowed {
+                    if in_main {
+                        hold().loads += 1;
+                    }
                     let _ = page
                         .execute(ContinueRequestParams::new(ev.request_id.clone()))
                         .await;
                 } else {
                     hold().refused.get_or_insert_with(|| ev.request.url.clone());
+                    // Aborted, not blocked: the page stays as it is instead of
+                    // giving way to an error page.
                     let _ = page
                         .execute(FailRequestParams::new(
                             ev.request_id.clone(),
-                            ErrorReason::BlockedByClient,
+                            ErrorReason::Aborted,
                         ))
                         .await;
                 }
@@ -484,15 +491,50 @@ mod backend {
         })
     }
 
+    /// Which document the page shows, and whether it has finished loading.
+    async fn document(page: &Page) -> Option<(f64, bool)> {
+        let js = "[performance.timeOrigin, document.readyState === 'complete']";
+        let seen = tokio::time::timeout(Duration::from_secs(1), page.evaluate(js)).await;
+        seen.ok()?.ok()?.into_value().ok()
+    }
+
+    /// Run `act`, then wait for a page load it starts to be refused or to
+    /// finish, so the next call sees the page it led to.
+    async fn act_and_settle(
+        page: &Page,
+        act: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        let before = document(page).await.map(|d| d.0);
+        let loads = hold().loads;
+        act.await?;
+        let acted = std::time::Instant::now();
+        while acted.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if hold().refused.is_some() {
+                break;
+            }
+            let loading = hold().loads != loads;
+            let arrived =
+                matches!(document(page).await, Some((origin, true)) if Some(origin) != before);
+            if arrived || (!loading && acted.elapsed() > Duration::from_millis(400)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn click(selector: String, stay_on_host: bool) -> Result<BrowserOkResult, String> {
         on_page(|page| {
             Box::pin(async move {
                 let el = find(page, &selector).await?;
                 hold_current_site(page, stay_on_host).await;
-                el.click()
-                    .await
-                    .map_err(|e| err_string(ToolError::io(format!("click: {e}"))))?;
-                Ok(())
+                act_and_settle(page, async {
+                    el.click()
+                        .await
+                        .map_err(|e| err_string(ToolError::io(format!("click: {e}"))))?;
+                    Ok(())
+                })
+                .await
             })
         })
         .await?;
@@ -511,13 +553,16 @@ mod backend {
             Box::pin(async move {
                 let el = find(page, &selector).await?;
                 hold_current_site(page, stay_on_host).await;
-                el.click()
-                    .await
-                    .map_err(|e| err_string(ToolError::io(format!("focus: {e}"))))?;
-                el.type_str(&value)
-                    .await
-                    .map_err(|e| err_string(ToolError::io(format!("type: {e}"))))?;
-                Ok(())
+                act_and_settle(page, async {
+                    el.click()
+                        .await
+                        .map_err(|e| err_string(ToolError::io(format!("focus: {e}"))))?;
+                    el.type_str(&value)
+                        .await
+                        .map_err(|e| err_string(ToolError::io(format!("type: {e}"))))?;
+                    Ok(())
+                })
+                .await
             })
         })
         .await?;
@@ -855,6 +900,43 @@ mod tests {
         assert_eq!(other.requests().len(), 0);
         assert_eq!(later.expect("a data: page opens").title, "hi");
         assert_eq!(app.requests().len(), own);
+    }
+
+    /// After a click the next call sees the page the link led to. A link to
+    /// another site is reported and leaves the page as it was.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn a_click_waits_for_its_page_and_a_refused_one_keeps_the_page() {
+        use crate::net::test_support::{response, FakeServer};
+        let _one = BROWSER_TESTS.lock().await;
+        if which_chrome().is_none() {
+            eprintln!("skipping: no chrome/chromium binary on PATH");
+            return;
+        }
+        let app = FakeServer::start(|req| {
+            let page = if format!("{req:?}").contains("/two") {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                "<body>second page <a href='https://other.invalid/x'>out</a>"
+            } else {
+                "<body>first page <a href='/two'>on</a>"
+            };
+            response("200 OK\r\nContent-Type: text/html", page.as_bytes())
+        })
+        .await;
+        let opened = navigate_local_app(format!("http://localhost:{}/", app.port)).await;
+        let on = click("a".into(), true).await;
+        let second = get_text(None).await;
+        let out = click("a".into(), true).await;
+        let still = get_text(None).await;
+        let _ = close().await;
+        opened.expect("the app opens");
+        assert_eq!(on.unwrap().redirect_to, None);
+        assert!(format!("{second:?}").contains("second page"), "{second:?}");
+        assert_eq!(
+            out.unwrap().redirect_to.as_deref(),
+            Some("https://other.invalid/x")
+        );
+        assert!(format!("{still:?}").contains("second page"), "{still:?}");
     }
 
     /// A page that moves itself to another site while the session is held is

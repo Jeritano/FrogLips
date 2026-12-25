@@ -478,9 +478,9 @@
   display: inline-block;
   font-family: ui-monospace, SFMono-Regular, monospace;
   max-width: 280px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 .setup-wizard-cards {
   display: grid;
@@ -1604,6 +1604,9 @@
 .settings-tuning-title {
   font-weight: 600;
   font-size: var(--fs-sm, 13px);
+}
+.settings-tuning-row > span:first-child {
+  margin-right: var(--space-2);
 }
 .settings-tuning-row {
   font-size: var(--fs-sm, 13px);

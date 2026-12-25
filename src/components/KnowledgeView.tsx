@@ -24,9 +24,7 @@ export function KnowledgeView() {
   return (
     <div className="knowledge-view" data-testid="knowledge-view">
       <header className="knowledge-view-header">
-        <h2 className="knowledge-view-title">
-          <span aria-hidden="true">📚</span> Knowledge
-        </h2>
+        <h2 className="knowledge-view-title">Knowledge</h2>
         <div
           className="knowledge-tabs"
           role="tablist"
@@ -59,9 +57,10 @@ export function KnowledgeView() {
         {tab === "corpora" && (
           <p className="knowledge-view-hint">
             Indexed folders the agent can search via{" "}
-            <code>search_project_knowledge</code>. Drop in code, docs — and now
-            PDFs. With Ollama&apos;s <code>nomic-embed-text</code> installed,
-            indexing upgrades to semantic embeddings automatically.
+            <code>search_project_knowledge</code>: code, documents and PDFs.
+            With Ollama&apos;s <code>nomic-embed-text</code> installed, search
+            also finds text by meaning. The folder has to be inside the
+            agent&apos;s workspace.
           </p>
         )}
       </header>

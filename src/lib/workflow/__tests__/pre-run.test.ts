@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowCard } from "../../../types";
-import { applyRunAnswers, nothingToAsk, questionsBeforeRun } from "../pre-run";
+import {
+  applyRunAnswers,
+  cardsForThisRun,
+  nothingToAsk,
+  questionsBeforeRun,
+} from "../pre-run";
 import { FlowBlockedError } from "../review";
 
 const presets = [
@@ -80,14 +85,52 @@ describe("questions before a manual run", () => {
       armedWorkspace: "/proj",
       egressAck: true,
     });
-    // Asking first, not refusing: approvals are not auto-approved here.
+    // Not armed: approving arms it for the one run, so the same question holds.
     const asks = card("asks", { tools: ["run_shell"], armedWorkspace: "/proj" });
     const q = questionsBeforeRun([shell, mcp, allowed, asks], here, presets);
-    expect(q.direct.map((c) => c.id)).toEqual(["s", "m"]);
+    expect(q.direct.map((c) => c.id)).toEqual(["s", "m", "asks"]);
     // Its site choice is this question, not the web one.
     expect(q.web).toEqual([]);
     const answered = applyRunAnswers([shell, mcp, allowed, asks], q, false);
     expect(answered.map((c) => c.egressAck)).toEqual([true, true, true, undefined]);
-    expect(nothingToAsk(questionsBeforeRun(answered, here, presets))).toBe(true);
+    const again = questionsBeforeRun(answered, here, presets);
+    expect(again.arm.map((a) => a.card.id)).toEqual(["asks"]);
+    expect(nothingToAsk(questionsBeforeRun(answered.slice(0, 3), here, presets))).toBe(true);
+  });
+});
+
+describe("approvals for one run", () => {
+  it("offers the tools of a card that is not armed, and saves none of it", () => {
+    const writer = card("w", { tools: ["write_file"] });
+    const shell = card("s", { tools: ["run_shell"] });
+    const q = questionsBeforeRun([card("r"), writer, shell], here, presets);
+    expect(q.arm).toEqual([
+      { card: writer, tools: ["write_file"] },
+      { card: shell, tools: ["run_shell"] },
+    ]);
+    expect(q.direct.map((c) => c.id)).toEqual(["s"]);
+    expect(nothingToAsk(q)).toBe(false);
+
+    const saved = applyRunAnswers([card("r"), writer, shell], q, false);
+    expect(saved[1]).toBe(writer);
+    expect(saved[2]).toBe(shell);
+
+    const run = cardsForThisRun(saved, q, "");
+    expect(run[0].unattended).toBeUndefined();
+    expect(run[1]).toMatchObject({ unattended: true, armedWorkspace: "/proj" });
+    expect(run[2]).toMatchObject({ unattended: true, egressAck: true });
+  });
+
+  it("asks for the request a card's instructions refer to, and gives it to every card", () => {
+    const first = card("a", { prompt: "Research the user's question." });
+    const second = card("b");
+    const q = questionsBeforeRun([first, second], here, presets);
+    expect(q.request).toBe(true);
+    expect(questionsBeforeRun([second], here, presets).request).toBe(false);
+    const run = cardsForThisRun([first, second], q, "  Which frogs climb? ");
+    for (const c of run) {
+      expect(c.prompt).toMatch(/request for this run:\nWhich frogs climb\?$/);
+    }
+    expect(cardsForThisRun([first], q, " ")[0]).toBe(first);
   });
 });

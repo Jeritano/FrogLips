@@ -427,7 +427,7 @@ export function AgentToolbar(props: Props) {
         title={
           agentAvailable
             ? "Toggle agent mode (tool calling)"
-            : "Agent mode needs Ollama, MLX, a custom backend, or an OpenRouter model with tool support"
+            : "Agent mode needs a running model that can use tools. Pick one above and press Start."
         }
       >
         <svg

@@ -102,6 +102,8 @@ interface Props {
    * waiting on (tool approval, cloud send) still show over the other view.
    */
   active?: boolean;
+  /** True in a window that shows only this chat, without the other views. */
+  ownWindow?: boolean;
   /** Reports when a reply or agent run starts and ends. */
   onRunningChange?: (running: boolean) => void;
 }
@@ -323,6 +325,7 @@ export function ChatWindow({
   conversation,
   onConversationCreated,
   onMemoriesChanged,
+  ownWindow = false,
   onForked,
   ensureModel,
   active = true,
@@ -477,7 +480,19 @@ export function ChatWindow({
       api
         .listMessages(conversation.id)
         .then((msgs) => {
-          if (!ignore) setMessages(msgs);
+          if (ignore) return;
+          // The send that created this chat may already show a message this
+          // fetch was too early to see; keep it.
+          const loaded = new Set(msgs.map((m) => m.id));
+          setMessages((prev) =>
+            prev.some(
+              (m) =>
+                m.conversation_id === conversation.id &&
+                (m.id == null || !loaded.has(m.id)),
+            )
+              ? prev
+              : msgs,
+          );
         })
         .catch((e) => {
           if (!ignore) setErr(String(e));
@@ -809,6 +824,8 @@ export function ChatWindow({
     }
   }
 
+  // Whether the status `send` will read already names a running model.
+  const modelReady = useEvent(() => !!status?.running && !!status.model);
   // Stable onSend for the (now memoized) ChatInput. Was an inline arrow that
   // recreated on every ChatWindow render (agentStatus transitions, the App-level
   // 5s RAM/health polls cascading down via `status`), busting ChatInput's
@@ -826,14 +843,21 @@ export function ChatWindow({
       // restores it when we report false.
       setWarming(true);
       return ensureModel()
-        .then((ok) => {
-          if (ok) send(text, images);
-          return ok;
+        .then(async (ok) => {
+          if (!ok) return false;
+          // The start resolves before the new status has rendered, and `send`
+          // refuses until it has.
+          for (let i = 0; i < 500 && !modelReady(); i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          if (!modelReady()) return false;
+          send(text, images);
+          return true;
         })
         .catch(() => false)
         .finally(() => setWarming(false));
     },
-    [status?.running, ensureModel, send],
+    [status?.running, ensureModel, modelReady, send],
   );
 
   // Persist the auto-route toggle; clear the live notice when turned off.
@@ -1175,7 +1199,7 @@ export function ChatWindow({
           />
         </Suspense>
       ) : showLanding ? (
-        <EmptyChatLanding modelReady={!!status?.running} />
+        <EmptyChatLanding modelReady={!!status?.running} ownWindow={ownWindow} />
       ) : (
         <StreamingMessageList
           registerStreamSetter={registerStreamSetter}

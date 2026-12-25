@@ -206,11 +206,10 @@ pub async fn mcp_oauth_connect(
 // frontend caller. Token refresh is handled internally by `try_oauth_refresh`
 // on a 401 (mcp/mod.rs), which also updates the live transport bearer.
 
-/// A normalized MCP registry listing (from the official registry or PulseMCP).
-#[derive(serde::Serialize, Clone)]
+/// One server of the MCP registry, as the Browse tab shows it.
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct McpRegistryEntry {
     pub id: String,
-    pub name: String,
     pub title: String,
     pub description: String,
     /// "remote" (has an http endpoint) | "package" (npm/pypi → stdio) | "unknown".
@@ -218,259 +217,203 @@ pub struct McpRegistryEntry {
     pub remote_url: Option<String>,
     pub package_registry: Option<String>,
     pub package_name: Option<String>,
-    pub stars: Option<u64>,
+    /// Arguments the package cannot start without, `<name>` where the user has
+    /// to put a value.
+    pub package_args: Vec<String>,
+    /// Environment variables the package cannot start without.
+    pub env_required: Vec<String>,
     pub homepage: Option<String>,
-    pub source: String,
 }
 
-fn registry_client() -> Result<reqwest::Client, String> {
-    crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client: {e}"))
+#[derive(serde::Serialize, Debug)]
+pub struct McpRegistryPage {
+    pub servers: Vec<McpRegistryEntry>,
+    /// Pass back to get the servers after these; none at the end.
+    pub next: Option<String>,
 }
 
-/// In-memory cache of the full (unfiltered, deduped) listing per source. The
-/// Browse UI refetches on every tab switch / search keystroke; without this
-/// the proxy hammers the upstreams and PulseMCP's edge starts answering `410`
-/// (its rate-limit response). A short TTL keeps the catalogue fresh enough.
-/// Cache map: source key → (inserted-at, full listing). Aliased so the static
-/// below isn't a clippy `type_complexity` violation.
-type RegistryCacheMap =
-    std::collections::HashMap<String, (std::time::Instant, Vec<McpRegistryEntry>)>;
-static REGISTRY_CACHE: once_cell::sync::Lazy<std::sync::Mutex<RegistryCacheMap>> =
-    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-const REGISTRY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-/// Hard byte cap on a registry response body (fix: perf/low). Both upstreams are
-/// hardcoded so this is not attacker-controlled, but `.json()` buffers the whole
-/// body first; cap it so a compromised/misbehaving upstream (or a MITM) can't
-/// force an unbounded allocation, matching the rest of the codebase's discipline.
-/// Official `/v0/servers?limit=30` and PulseMCP `count_per_page=100` are both far
-/// under this.
+const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers";
+const REGISTRY_PAGE: usize = 60;
 const REGISTRY_BODY_CAP: usize = 4 * 1024 * 1024;
 
-/// Browse MCP server registries. `source` = "official" (the canonical
-/// modelcontextprotocol.io registry) or "pulse" (PulseMCP). `query` filters
-/// over name/description. Proxied through Rust (no CORS / keeps the call
-/// uniform) and cached per source so rapid UI refetches don't hit the network.
+/// Search the official MCP registry. The registry does the searching, so every
+/// listed server can be found; each is given in its latest version.
 #[tauri::command]
 pub async fn mcp_registry_search(
-    source: Option<String>,
     query: Option<String>,
-) -> Result<Vec<McpRegistryEntry>, String> {
-    let source = source.as_deref().unwrap_or("official").to_string();
-    if !matches!(source.as_str(), "official" | "pulse") {
-        return Err(format!("unknown registry source: {source}"));
+    cursor: Option<String>,
+) -> Result<McpRegistryPage, String> {
+    let mut url = url::Url::parse(REGISTRY_URL).map_err(|e| e.to_string())?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("version", "latest");
+        q.append_pair("limit", &REGISTRY_PAGE.to_string());
+        for (key, value) in [("search", &query), ("cursor", &cursor)] {
+            if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                q.append_pair(key, v);
+            }
+        }
     }
-    let q = query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-
-    // Serve the full list from cache when fresh (lock released before await).
-    // The cache is a pure perf optimization (fix: bug/low) — recover a poisoned
-    // guard with `into_inner()` rather than `.unwrap()` so a panic-while-held
-    // elsewhere can't brick this command for the rest of the process lifetime.
-    let cached = {
-        let guard = REGISTRY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(&source)
-            .filter(|(t, _)| t.elapsed() < REGISTRY_CACHE_TTL)
-            .map(|(_, v)| v.clone())
-    };
-
-    let full = if let Some(v) = cached {
-        v
-    } else {
-        let mut v = if source == "pulse" {
-            fetch_pulse().await?
-        } else {
-            fetch_official(&registry_client()?).await?
-        };
-        // The official registry lists one row per published version — collapse
-        // to the first occurrence of each server id.
-        let mut seen = std::collections::HashSet::new();
-        v.retain(|e| seen.insert(e.id.clone()));
-        REGISTRY_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(source.clone(), (std::time::Instant::now(), v.clone()));
-        v
-    };
-
-    let out = match &q {
-        Some(q) => full
-            .into_iter()
-            .filter(|e| {
-                format!("{} {} {}", e.name, e.title, e.description)
-                    .to_lowercase()
-                    .contains(q)
-            })
-            .collect(),
-        None => full,
-    };
-    Ok(out)
-}
-
-async fn fetch_official(client: &reqwest::Client) -> Result<Vec<McpRegistryEntry>, String> {
-    // Smaller page than PulseMCP's: the official registry's `/v0/servers` route
-    // has been observed to hang on large `limit` values (server-side). 30 keeps
-    // the response light; the frontend falls back to PulseMCP if this still
-    // fails.
-    let resp = client
-        .get("https://registry.modelcontextprotocol.io/v0/servers?limit=30")
+    let resp = crate::net::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("registry request failed: {e}"))?;
-    // Cap the buffered body (fix: perf/low) — `.json()` buffers the whole
-    // response first; stream with a hard cap instead.
-    let v: serde_json::Value = mcp::read_json_capped(resp, REGISTRY_BODY_CAP)
-        .await
-        .map_err(|e| format!("registry bad JSON: {e}"))?;
-
-    let mut out = Vec::new();
-    for item in v["servers"].as_array().cloned().unwrap_or_default() {
-        // Newer payloads nest under `server`; older are flat.
-        let s = if item.get("server").is_some() {
-            item["server"].clone()
-        } else {
-            item.clone()
-        };
-        let name = s["name"].as_str().unwrap_or_default().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let remote_url = s["remotes"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|r| r["url"].as_str())
-            .map(str::to_string);
-        let pkg = s["packages"].as_array().and_then(|a| a.first()).cloned();
-        let package_registry = pkg.as_ref().and_then(|p| {
-            p["registry_type"]
-                .as_str()
-                .or_else(|| p["registry_name"].as_str())
-                .map(str::to_string)
-        });
-        let package_name = pkg.as_ref().and_then(|p| {
-            p["identifier"]
-                .as_str()
-                .or_else(|| p["name"].as_str())
-                .map(str::to_string)
-        });
-        let transport = if remote_url.is_some() {
-            "remote"
-        } else if package_name.is_some() {
-            "package"
-        } else {
-            "unknown"
-        };
-        out.push(McpRegistryEntry {
-            id: name.clone(),
-            title: s["title"].as_str().unwrap_or(&name).to_string(),
-            name,
-            description: s["description"].as_str().unwrap_or_default().to_string(),
-            transport: transport.to_string(),
-            remote_url,
-            package_registry,
-            package_name,
-            stars: None,
-            homepage: s["repository"]["url"].as_str().map(str::to_string),
-            source: "official".to_string(),
-        });
+        .map_err(|e| format!("The MCP registry could not be reached: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("The MCP registry answered {}", resp.status()));
     }
-    Ok(out)
+    let v = mcp::read_json_capped(resp, REGISTRY_BODY_CAP)
+        .await
+        .map_err(|e| format!("The MCP registry sent an unreadable answer: {e}"))?;
+    Ok(registry_page(&v))
 }
 
-async fn fetch_pulse() -> Result<Vec<McpRegistryEntry>, String> {
-    // PulseMCP's edge throttles with HTTP 410 ("Gone") and is picky about the
-    // request shape: a plain/automation-looking request (no Accept-Encoding,
-    // or the `gzip, br, deflate` combo reqwest sends by default) gets 410,
-    // while a browser-like request (real UA + `Accept-Encoding: gzip`) gets
-    // 200. Keep gzip enabled so reqwest decompresses the body; disable
-    // brotli/deflate so we advertise only `gzip`.
-    const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-        AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
-    let client = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(BROWSER_UA)
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-
-    // The 410 throttle is intermittent — retry a couple of times with backoff.
-    let url = "https://api.pulsemcp.com/v0beta/servers?count_per_page=100";
-    let mut last = String::from("PulseMCP request failed");
-    let mut resp_ok = None;
-    for attempt in 0..3 {
-        match client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                resp_ok = Some(r);
-                break;
-            }
-            Ok(r) => last = format!("PulseMCP returned HTTP {}", r.status()),
-            Err(e) => last = format!("PulseMCP request failed: {e}"),
-        }
-        if attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1))).await;
-        }
+fn registry_page(v: &serde_json::Value) -> McpRegistryPage {
+    let mut seen = std::collections::HashSet::new();
+    let servers = v["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| registry_entry(row.get("server").unwrap_or(row)))
+        .filter(|e| seen.insert(e.id.clone()))
+        .collect();
+    let next = v["metadata"]["nextCursor"].as_str();
+    McpRegistryPage {
+        servers,
+        next: next.filter(|c| !c.is_empty()).map(str::to_string),
     }
-    let resp = resp_ok.ok_or(last)?;
-    // Cap the buffered body (fix: perf/low) — see fetch_official.
-    let v: serde_json::Value = mcp::read_json_capped(resp, REGISTRY_BODY_CAP)
-        .await
-        .map_err(|e| format!("PulseMCP bad JSON: {e}"))?;
+}
 
-    let mut out = Vec::new();
-    for s in v["servers"].as_array().cloned().unwrap_or_default() {
-        let name = s["name"].as_str().unwrap_or_default().to_string();
-        if name.is_empty() {
-            continue;
+/// The text at the first of `keys` that has one: older entries use snake_case.
+fn text_at(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| v[*k].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn registry_entry(s: &serde_json::Value) -> Option<McpRegistryEntry> {
+    let id = text_at(s, &["name"])?;
+    let list = |key: &str| s[key].as_array().cloned().unwrap_or_default();
+    let remotes = list("remotes");
+    let remote_url = remotes
+        .iter()
+        .find(|r| r["type"] == "streamable-http")
+        .or(remotes.first())
+        .and_then(|r| text_at(r, &["url"]));
+    let kind = |p: &serde_json::Value| text_at(p, &["registryType", "registry_type"]);
+    let packages = list("packages");
+    // One this app can start: npx or uvx, talking over stdio.
+    let pkg = packages
+        .iter()
+        .find(|p| {
+            matches!(kind(p).as_deref(), Some("npm" | "pypi"))
+                && p["transport"]["type"].as_str().unwrap_or("stdio") == "stdio"
+        })
+        .or(packages.first());
+    let required = |key: &str| -> Vec<serde_json::Value> {
+        pkg.and_then(|p| p[key].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|a| a["isRequired"] == true)
+            .cloned()
+            .collect()
+    };
+    let mut package_args = Vec::new();
+    for a in required("packageArguments") {
+        if a["type"] == "named" {
+            package_args.extend(text_at(&a, &["name"]));
         }
-        let package_name = s["package_name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let package_registry = s["package_registry"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let remote_url = s["remote_url"].as_str().map(str::to_string);
-        let transport = if remote_url.is_some() {
-            "remote"
-        } else if package_name.is_some() {
-            "package"
-        } else {
-            "unknown"
+        package_args.push(text_at(&a, &["value", "default"]).unwrap_or_else(|| {
+            let hint = text_at(&a, &["valueHint", "name"]).unwrap_or_else(|| "value".into());
+            format!("<{}>", hint.trim_start_matches('-').replace(' ', "-"))
+        }));
+    }
+    let package_name = pkg.and_then(|p| text_at(p, &["identifier"]));
+    let transport = match (&remote_url, &package_name) {
+        (Some(_), _) => "remote",
+        (None, Some(_)) => "package",
+        _ => "unknown",
+    };
+    Some(McpRegistryEntry {
+        title: text_at(s, &["title"]).unwrap_or_else(|| id.clone()),
+        description: text_at(s, &["description"]).unwrap_or_default(),
+        transport: transport.into(),
+        remote_url,
+        package_registry: pkg.and_then(kind),
+        package_name,
+        package_args,
+        env_required: required("environmentVariables")
+            .iter()
+            .filter_map(|v| text_at(v, &["name"]))
+            .collect(),
+        homepage: text_at(&s["repository"], &["url"]).or_else(|| text_at(s, &["websiteUrl"])),
+        id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_registry_page_keeps_what_is_needed_to_start_each_server() {
+        let page = registry_page(&json!({
+            "servers": [
+                {"server": {"name": "a/files", "title": "Files", "packages": [
+                    {"registryType": "oci", "identifier": "a/files:1"},
+                    {"registryType": "npm", "identifier": "files-mcp",
+                     "transport": {"type": "stdio"},
+                     "packageArguments": [
+                        {"type": "positional", "valueHint": "folder path", "isRequired": true},
+                        {"type": "named", "name": "--mode", "default": "ro", "isRequired": true},
+                        {"type": "named", "name": "--extra"}],
+                     "environmentVariables": [
+                        {"name": "KEY", "isRequired": true}, {"name": "DEBUG"}]}]}},
+                {"server": {"name": "b/web", "remotes": [
+                    {"type": "sse", "url": "https://b/sse"},
+                    {"type": "streamable-http", "url": "https://b/mcp"}]}},
+                {"server": {"name": "b/web"}},
+                {"name": "c/old", "packages": [{"registry_type": "pypi", "identifier": "c"}]},
+                {"server": {"description": "no name"}}],
+            "metadata": {"nextCursor": "c/old:1"}
+        }));
+        assert_eq!(page.next.as_deref(), Some("c/old:1"));
+        let ids: Vec<_> = page.servers.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a/files", "b/web", "c/old"]);
+        let [files, web, old] = &page.servers[..] else {
+            panic!("three servers")
         };
-        out.push(McpRegistryEntry {
-            id: name.clone(),
-            title: name.clone(),
-            name,
-            description: s["short_description"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            transport: transport.to_string(),
-            remote_url,
-            package_registry,
-            package_name,
-            stars: s["github_stars"].as_u64(),
-            homepage: s["external_url"]
-                .as_str()
-                .or_else(|| s["source_code_url"].as_str())
-                .or_else(|| s["url"].as_str()) // PulseMCP listing page (always present)
-                .map(str::to_string),
-            source: "pulse".to_string(),
-        });
+        assert_eq!(files.package_registry.as_deref(), Some("npm"));
+        assert_eq!(files.package_name.as_deref(), Some("files-mcp"));
+        assert_eq!(files.package_args, ["<folder-path>", "--mode", "ro"]);
+        assert_eq!(files.env_required, ["KEY"]);
+        assert_eq!(web.transport, "remote");
+        assert_eq!(web.remote_url.as_deref(), Some("https://b/mcp"));
+        assert_eq!(old.transport, "package");
+        assert_eq!(old.title, "c/old");
+        assert!(registry_page(&json!({"servers": [], "metadata": {}}))
+            .next
+            .is_none());
     }
-    Ok(out)
+
+    #[tokio::test]
+    #[ignore = "asks the public registry"]
+    async fn the_live_registry_finds_servers_by_name() {
+        let first = mcp_registry_search(Some("filesystem".into()), None)
+            .await
+            .unwrap();
+        assert!(first.servers.iter().any(|e| e.package_registry.is_some()));
+        let all = mcp_registry_search(None, None).await.unwrap();
+        let more = mcp_registry_search(None, all.next.clone()).await.unwrap();
+        assert_eq!(all.servers.len(), REGISTRY_PAGE);
+        assert!(more
+            .servers
+            .iter()
+            .all(|e| all.servers.iter().all(|a| a.id != e.id)));
+    }
 }

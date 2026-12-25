@@ -153,8 +153,14 @@ function splitThought(content: string): SplitThought {
   }
   const closed = THINK_BLOCK_RE.exec(content);
   if (closed) {
-    const answer = content.slice(0, closed.index) + content.slice(closed.index + closed[0].length);
-    return { thought: closed[1].trim(), answer: answer.replace(/^\n+/, ""), open: false };
+    const answer =
+      content.slice(0, closed.index) +
+      content.slice(closed.index + closed[0].length);
+    return {
+      thought: closed[1].trim(),
+      answer: answer.replace(/^\n+/, ""),
+      open: false,
+    };
   }
   const open = THINK_OPEN_RE.exec(content);
   if (open) {
@@ -266,7 +272,11 @@ function PlanChecklist({ plan }: { plan: PlanStep[] }) {
         {plan.map((s, i) => (
           <li key={i} className={`plan-step ${s.status}`}>
             <span className="plan-step-mark" aria-hidden="true">
-              {s.status === "done" ? "✓" : s.status === "in_progress" ? "◐" : "○"}
+              {s.status === "done"
+                ? "✓"
+                : s.status === "in_progress"
+                  ? "◐"
+                  : "○"}
             </span>
             <span className="plan-step-text">{s.step}</span>
           </li>
@@ -485,26 +495,28 @@ function MessageRowImpl({
         ) : (
           <AssistantContent content={msg.content} />
         )}
-        {!isUser && <ReplyStatFooter msg={msg} />}
-        <MessageActions
-          msg={msg}
-          isLast={isLast}
-          isLastUser={isLastUser}
-          onRegenerate={onRegenerate}
-          onEditUser={onEditUser}
-        />
-        <PinControl
-          msg={msg}
-          rowKey={rowKey}
-          isPinned={isPinned}
-          isPinning={isPinning}
-          onPin={onPin}
-          canPinProject={canPinProject}
-          canPinConversation={canPinConversation}
-        />
-        {isUser && canFork && onFork && (
-          <ForkButton msg={msg} onFork={onFork} />
-        )}
+        <div className="message-tools">
+          {!isUser && <ReplyStatFooter msg={msg} />}
+          <MessageActions
+            msg={msg}
+            isLast={isLast}
+            isLastUser={isLastUser}
+            onRegenerate={onRegenerate}
+            onEditUser={onEditUser}
+          />
+          <PinControl
+            msg={msg}
+            rowKey={rowKey}
+            isPinned={isPinned}
+            isPinning={isPinning}
+            onPin={onPin}
+            canPinProject={canPinProject}
+            canPinConversation={canPinConversation}
+          />
+          {isUser && canFork && onFork && (
+            <ForkButton msg={msg} onFork={onFork} />
+          )}
+        </div>
       </div>
     </>
   );
@@ -599,14 +611,15 @@ function PinControl({
         value={scope}
         onChange={(e) => setScope(e.target.value as MemoryScope)}
         disabled={isPinning || isPinned}
-        title="Pin scope"
+        title="Where the pinned text is remembered"
+        aria-label="Where the pinned text is remembered"
       >
-        <option value="global">G</option>
+        <option value="global">All chats</option>
         <option value="project" disabled={!canPinProject}>
-          P
+          This project
         </option>
         <option value="conversation" disabled={!canPinConversation}>
-          C
+          This chat
         </option>
       </select>
       <button
@@ -614,7 +627,7 @@ function PinControl({
         className={`pin-btn ${isPinned ? "pinned" : ""}`}
         onClick={() => onPin(msg, rowKey, scope)}
         disabled={isPinning || isPinned}
-        title={isPinned ? "Saved to memory" : `Pin to ${scope} memory`}
+        title={isPinned ? "Saved to memory" : "Pin to memory"}
         aria-label="Pin to memory"
       >
         {isPinning ? (
@@ -715,7 +728,12 @@ function freshScanState(): FenceScanState {
 // into `s`. `consumedNl` is 1 when the line was terminated by a real "\n"
 // (a complete line) and 0 for the trailing partial line. Mirrors the original
 // per-line body exactly so the computed boundary is byte-for-byte identical.
-function foldLine(s: FenceScanState, line: string, pos: number, consumedNl: 0 | 1) {
+function foldLine(
+  s: FenceScanState,
+  line: string,
+  pos: number,
+  consumedNl: 0 | 1,
+) {
   const fence = FENCE_RE.exec(line);
   if (fence) {
     const run = fence[1];
@@ -1125,7 +1143,8 @@ function applyFindMarks(root: HTMLElement, query: string): HTMLElement[] {
     let last = 0;
     let idx = lower.indexOf(needle, last);
     while (idx !== -1) {
-      if (idx > last) frag.appendChild(doc.createTextNode(text.slice(last, idx)));
+      if (idx > last)
+        frag.appendChild(doc.createTextNode(text.slice(last, idx)));
       const mark = doc.createElement("mark");
       mark.className = FIND_HIT_CLASS;
       mark.textContent = text.slice(idx, idx + needle.length);
@@ -1134,7 +1153,8 @@ function applyFindMarks(root: HTMLElement, query: string): HTMLElement[] {
       last = idx + needle.length;
       idx = lower.indexOf(needle, last);
     }
-    if (last < text.length) frag.appendChild(doc.createTextNode(text.slice(last)));
+    if (last < text.length)
+      frag.appendChild(doc.createTextNode(text.slice(last)));
     // M5: guard against a node React already reconciled out from under us.
     try {
       node.parentNode?.replaceChild(frag, node);
@@ -1516,7 +1536,11 @@ export function MessageList({
   useEffect(() => {
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "f"
+      ) {
         // Only hijack when a message list is present (chat view active).
         if (!listRef.current) return;
         e.preventDefault();
@@ -1540,7 +1564,9 @@ export function MessageList({
     const marks = findMarksRef.current;
     if (marks.length === 0) return;
     const clamped = ((i % marks.length) + marks.length) % marks.length;
-    marks.forEach((m, j) => m.classList.toggle(FIND_CURRENT_CLASS, j === clamped));
+    marks.forEach((m, j) =>
+      m.classList.toggle(FIND_CURRENT_CLASS, j === clamped),
+    );
     const target = marks[clamped];
     // L25: the streaming bubble re-renders per token (the rebuild effect
     // excludes `streaming` from deps), which can detach previously-marked nodes
@@ -1552,8 +1578,14 @@ export function MessageList({
     setFindActive(clamped);
   }, []);
 
-  const findNext = useCallback(() => focusMatch(findActive + 1), [focusMatch, findActive]);
-  const findPrev = useCallback(() => focusMatch(findActive - 1), [focusMatch, findActive]);
+  const findNext = useCallback(
+    () => focusMatch(findActive + 1),
+    [focusMatch, findActive],
+  );
+  const findPrev = useCallback(
+    () => focusMatch(findActive - 1),
+    [focusMatch, findActive],
+  );
 
   // (Re)apply highlights whenever the query, the rendered content, or a lazy
   // grammar load changes. Runs post-commit so force-expanded rows are present

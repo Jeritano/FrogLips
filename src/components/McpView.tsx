@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { api } from "../lib/tauri-api";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 import {
@@ -20,7 +19,7 @@ import {
 import { Button, Input, Spinner, Badge } from "./ui";
 import { ClaudeSkillsPanel } from "./ClaudeSkillsPanel";
 import { EmptyState } from "./EmptyState";
-import { Globe, Plug, Star, Check, X } from "lucide-react";
+import { Globe, Plug, Check, X } from "lucide-react";
 import type {
   McpServerConfig,
   McpServerInfo,
@@ -59,17 +58,34 @@ function tokenHint(st: McpTokenStatus | null): string | null {
   }
 }
 
-/** Map a package entry to a stdio launch command, or null if unsupported. */
+/** The command that starts a package entry, or null if this app cannot. */
 function packageLaunch(
   e: McpRegistryEntry,
 ): { command: string; args: string[] } | null {
   if (!e.package_name) return null;
-  const reg = (e.package_registry ?? "").toLowerCase();
-  if (reg.includes("npm"))
-    return { command: "npx", args: ["-y", e.package_name] };
-  if (reg.includes("pypi") || reg.includes("pip"))
-    return { command: "uvx", args: [e.package_name] };
-  return null;
+  switch (e.package_registry) {
+    case "npm":
+      return {
+        command: "npx",
+        args: ["-y", e.package_name, ...e.package_args],
+      };
+    case "pypi":
+      return { command: "uvx", args: [e.package_name, ...e.package_args] };
+    default:
+      return null;
+  }
+}
+
+/** What the user has to fill in before a package can start, if anything. */
+function stillNeeded(e: McpRegistryEntry): string | null {
+  const values = e.package_args.filter((a) => a.startsWith("<"));
+  const needs = [
+    values.length > 0 && `a value for ${values.join(", ")} in the arguments`,
+    e.env_required.length > 0 && `${e.env_required.join(", ")} in the env JSON`,
+  ].filter(Boolean);
+  return needs.length
+    ? `Before you connect, fill in ${needs.join(" and ")}.`
+    : null;
 }
 
 export function McpView() {
@@ -118,9 +134,9 @@ export function McpView() {
   }, [getSettings, updateSettings]);
 
   // Browse state
-  const [source, setSource] = useState("official");
   const [query, setQuery] = useState("");
   const [entries, setEntries] = useState<McpRegistryEntry[]>([]);
+  const [next, setNext] = useState<string | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
   // Soft info banner (e.g. "fell back to PulseMCP") — distinct from the red err.
   const [note, setNote] = useState<string | null>(null);
@@ -142,14 +158,6 @@ export function McpView() {
     for (const s of servers) m[s.name] = s;
     return m;
   }, [servers]);
-
-  // Portal target in the App header — lets the tab bar + "Add manually" share
-  // the theme-toggle's row instead of stacking a second bar below it.
-  const [topbarSlot, setTopbarSlot] = useState<HTMLElement | null>(null);
-  useEffect(
-    () => setTopbarSlot(document.getElementById("mcp-topbar-slot")),
-    [],
-  );
 
   const refreshing = useRef(false);
   const refresh = useCallback(async () => {
@@ -201,49 +209,38 @@ export function McpView() {
     };
   }, [refresh]);
 
-  const loadBrowse = useCallback((src: string, q: string) => {
+  // Only the newest question may answer: a slow reply to an earlier search must
+  // not replace the results of the current one.
+  const browseTurn = useRef(0);
+  const loadBrowse = useCallback((q: string, cursor: string | null) => {
+    const turn = ++browseTurn.current;
     setBrowseLoading(true);
-    setNote(null);
     api
-      .mcpRegistrySearch(src, q || undefined)
-      .then((e) => {
-        setEntries(e);
+      .mcpRegistrySearch(q, cursor)
+      .then((page) => {
+        if (turn !== browseTurn.current) return;
+        setEntries((had) =>
+          cursor ? [...had, ...page.servers] : page.servers,
+        );
+        setNext(page.next);
         setErr(null);
       })
-      .catch(async (e) => {
-        const msg = e instanceof Error ? e.message : String(e);
-        // The official registry's /v0/servers route is intermittently slow/
-        // hangs server-side — auto-fall back to PulseMCP so the user still gets
-        // results instead of an empty error screen.
-        if (src === "official") {
-          try {
-            const pulse = await api.mcpRegistrySearch("pulse", q || undefined);
-            setEntries(pulse);
-            setErr(null);
-            setNote(
-              "Official registry didn't respond — showing PulseMCP results.",
-            );
-            return;
-          } catch {
-            /* fall through to the original error */
-          }
-        }
-        // Don't leave the previous source's cards showing under an error.
-        setEntries([]);
-        setErr(
-          msg.includes("410")
-            ? "PulseMCP is rate-limiting right now — try again in a minute, or use the Official registry."
-            : msg,
-        );
+      .catch((e) => {
+        if (turn !== browseTurn.current) return;
+        if (!cursor) setEntries([]);
+        setErr(errorText(e));
       })
-      .finally(() => setBrowseLoading(false));
+      .finally(() => {
+        if (turn === browseTurn.current) setBrowseLoading(false);
+      });
   }, []);
 
   useEffect(() => {
     if (tab !== "browse") return;
-    const t = setTimeout(() => loadBrowse(source, query.trim()), 250);
+    setBrowseLoading(true);
+    const t = setTimeout(() => loadBrowse(query.trim(), null), 250);
     return () => clearTimeout(t);
-  }, [tab, source, query, loadBrowse]);
+  }, [tab, query, loadBrowse]);
 
   // Saved-token hint for the remote form (name + URL decide which applies).
   const [tokenStatus, setTokenStatus] = useState<McpTokenStatus | null>(null);
@@ -454,7 +451,7 @@ export function McpView() {
       });
       setTab("installed");
       setErr(
-        "This server has no npm/pypi package — fill the command manually.",
+        "This server has no npm or PyPI package. Fill in the command yourself.",
       );
       return;
     }
@@ -464,11 +461,14 @@ export function McpView() {
       name,
       command: launch.command,
       args: launch.args.join(" "),
-      env: "",
+      env: e.env_required.length
+        ? JSON.stringify(Object.fromEntries(e.env_required.map((v) => [v, ""])))
+        : "",
       url: "",
       token: "",
     });
     setTab("installed");
+    setNote(stillNeeded(e));
   }, []);
 
   const tabBarInner = (
@@ -479,6 +479,7 @@ export function McpView() {
         className={`mcp-tab${tab === "installed" ? " sel" : ""}`}
         onClick={() => {
           setErr(null);
+          setNote(null);
           setTab("installed");
         }}
       >
@@ -491,6 +492,7 @@ export function McpView() {
         onClick={() => {
           setForm(null);
           setErr(null);
+          setNote(null);
           setTab("browse");
         }}
       >
@@ -529,18 +531,9 @@ export function McpView() {
 
   return (
     <div className="mcp-root" data-testid="mcp-view">
-      {topbarSlot ? (
-        createPortal(
-          <div className="mcp-tabs in-topbar" role="tablist">
-            {tabBarInner}
-          </div>,
-          topbarSlot,
-        )
-      ) : (
-        <div className="mcp-tabs" role="tablist">
-          {tabBarInner}
-        </div>
-      )}
+      <div className="mcp-tabs" role="tablist">
+        {tabBarInner}
+      </div>
 
       <ClaudeSkillsPanel
         open={skillsOpen}
@@ -779,17 +772,6 @@ export function McpView() {
       ) : (
         <div className="mcp-browse">
           <div className="mcp-browse-bar">
-            <div className="mcp-src">
-              {["official", "pulse"].map((s) => (
-                <button
-                  key={s}
-                  className={`mcp-srcbtn${source === s ? " sel" : ""}`}
-                  onClick={() => setSource(s)}
-                >
-                  {s === "official" ? "Official registry" : "PulseMCP"}
-                </button>
-              ))}
-            </div>
             <Input
               placeholder="Search MCP servers…"
               value={query}
@@ -809,7 +791,7 @@ export function McpView() {
             </div>
           ) : (
             <div className="mcp-cards">
-              {entries.slice(0, 60).map((e) => {
+              {entries.map((e) => {
                 const installed = configs.some(
                   (c) => c.name === deriveName(e.id),
                 );
@@ -817,10 +799,10 @@ export function McpView() {
                   e.transport === "package" ? packageLaunch(e) : null;
                 const canAdd = e.transport === "remote" || launch !== null;
                 return (
-                  <div className="mcp-card" key={`${e.source}:${e.id}`}>
+                  <div className="mcp-card" key={e.id}>
                     <div className="mcp-card-head">
                       <span className="mcp-card-name" title={e.id}>
-                        {e.title || e.name}
+                        {e.title}
                       </span>
                       <Badge
                         tone={
@@ -837,11 +819,6 @@ export function McpView() {
                     <div className="mcp-card-desc">{e.description}</div>
                     <div className="mcp-card-foot">
                       <span className="mcp-card-meta">
-                        {e.stars != null && (
-                          <span title="GitHub stars">
-                            <Star size={12} /> {e.stars}
-                          </span>
-                        )}
                         {e.package_registry && (
                           <span className="mcp-card-pkg">
                             {e.package_registry}
@@ -879,9 +856,16 @@ export function McpView() {
               {!browseLoading && entries.length === 0 && (
                 <div className="mcp-empty">No servers found.</div>
               )}
-              {entries.length > 60 && (
-                <div className="mcp-empty">
-                  Showing 60 of {entries.length} — refine your search to narrow.
+              {next && entries.length > 0 && (
+                <div className="mcp-more">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={browseLoading}
+                    onClick={() => loadBrowse(query.trim(), next)}
+                  >
+                    {browseLoading ? "Loading…" : "Show more"}
+                  </Button>
                 </div>
               )}
             </div>

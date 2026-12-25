@@ -16,7 +16,9 @@ async function* reply(history: Message[]) {
 vi.mock("../../lib/custom-client", () => ({
   streamCustomChat: vi.fn((_id: string, history: Message[]) => reply(history)),
 }));
-vi.mock("../../lib/tauri-api", () => ({ api: {} }));
+vi.mock("../../lib/tauri-api", () => ({
+  api: { settingsGet: vi.fn(async () => ({})) },
+}));
 vi.mock("../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
 
 import { useCompare, type UseCompare } from "../useCompare";
@@ -52,7 +54,8 @@ describe("Compare with the chat included", () => {
       );
     });
     expect(sent).toHaveLength(1);
-    const [user, asst, prompt] = sent[0];
+    const [instructions, user, asst, prompt] = sent[0];
+    expect(instructions.role).toBe("system");
     expect(user.content).toContain('source="attached-file"');
     expect(user.content).not.toContain("<|im_start|>");
     expect(asst.content).not.toContain("<|im_end|>");

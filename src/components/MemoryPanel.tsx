@@ -23,6 +23,8 @@ interface Props {
   workspaceRoot?: string | null;
   /** Current conversation id, used to bind newly-created conversation memories. */
   conversationId?: number | null;
+  /** Start unfolded, as in a window of its own. */
+  startOpen?: boolean;
 }
 
 type ScopeFilter = "all" | MemoryScope;
@@ -78,8 +80,9 @@ export function MemoryPanel({
   refreshToken,
   workspaceRoot,
   conversationId,
+  startOpen = false,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(startOpen);
   const [active, setActive] = useState<Memory[]>([]);
   const [pending, setPending] = useState<Memory[]>([]);
   const [mode, setMode] = useState<MemoryMode>(getMemoryMode());

@@ -177,10 +177,10 @@ export function CustomBackendsSettings({ onChanged }: Props) {
   return (
     <div style={{ marginTop: 8 }}>
       <div className="agent-settings-row">
-        <span className="agent-settings-label">Custom cloud backends:</span>
+        <span className="agent-settings-label">Your own servers:</span>
         <span className="agent-settings-hint">
-          Any OpenAI-compatible endpoint (OpenRouter, Groq, Cerebras,
-          Together…). The API key is stored in the macOS Keychain; if the
+          Any OpenAI-compatible server, on this Mac, your network or the
+          internet (LM Studio, llama.cpp, Groq, Cerebras, Together…). The API key is stored in the macOS Keychain; if the
           Keychain can&apos;t be used, it is kept in a file only your account
           can read.
         </span>
@@ -272,7 +272,7 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       {!adding ? (
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
           <button className="agent-settings-btn" onClick={() => setAdding(true)}>
-            + Add cloud backend
+            + Add server
           </button>
           <button
             className="agent-settings-btn"

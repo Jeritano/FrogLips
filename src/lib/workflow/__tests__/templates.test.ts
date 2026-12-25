@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { FLOW_TEMPLATES, cloneTemplateGraph } from "../templates";
 import { validateGraph } from "../graph";
+import { unarmedCapabilities } from "../capabilities";
+import { loadAllPresets } from "../../agent-presets";
 import { parseWorkflow } from "../../../types";
 
 describe("FLOW_TEMPLATES", () => {
@@ -18,6 +20,16 @@ describe("FLOW_TEMPLATES", () => {
         expect(c.name).toBeTruthy();
         expect(c.preset).toBeTruthy();
         expect(c.prompt.length).toBeGreaterThan(10);
+      }
+    }
+  });
+
+  it("the thinking-only templates need no tool approval", () => {
+    const presets = loadAllPresets();
+    for (const id of ["deep-research", "code-review", "brainstorm-moa", "summarize-folder"]) {
+      const t = FLOW_TEMPLATES.find((x) => x.id === id)!;
+      for (const c of t.graph.cards) {
+        expect(unarmedCapabilities(c, presets), `${id}: ${c.name}`).toEqual([]);
       }
     }
   });

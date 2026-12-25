@@ -5,6 +5,7 @@ use tauri::{Emitter, State};
 
 use super::{map_err, ServerHandle};
 use crate::backend_process::ServerStatus;
+use crate::settings;
 
 /// Process-static client for the Ollama availability probe. Rebuilding a
 /// `reqwest::Client` per call (TLS ctx + connection pool init) is wasteful when
@@ -26,7 +27,25 @@ pub async fn start_server(
 ) -> Result<ServerStatus, String> {
     let status = start_model(&state, model, backend).await?;
     let _ = app.emit("server-status", &status);
+    if let (true, Some(model), Some(backend)) = (status.running, &status.model, &status.backend) {
+        remember_model(model, backend);
+    }
     Ok(status)
+}
+
+/// Keep the model for the next launch and for the quick prompt. Best effort: a
+/// settings file that cannot be written must not stop a model that runs.
+fn remember_model(model: &str, backend: &str) {
+    let _guard = settings::lock_for_update();
+    let Ok(mut s) = settings::load_for_update() else {
+        return;
+    };
+    if s.last_model.as_deref() == Some(model) && s.last_backend.as_deref() == Some(backend) {
+        return;
+    }
+    s.last_model = Some(model.into());
+    s.last_backend = Some(backend.into());
+    let _ = settings::save(&s);
 }
 
 /// Validate the pick, finish its download if needed, and start it.

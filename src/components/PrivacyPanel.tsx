@@ -398,6 +398,12 @@ export function PrivacyPanel({
             </li>
           </ul>
           <p className="privacy-muted">
+            Three exceptions, each asked about every time: creating a new{" "}
+            <code>.env</code> file (existing ones are never opened or changed),
+            opening a web app that runs on this Mac in the agent&apos;s browser,
+            and letting a program the agent runs use your Ollama models.
+          </p>
+          <p className="privacy-muted">
             Path checks are case-insensitive. Untrusted text from the web,
             files and tools is fenced as data, which makes it harder for that
             text to steer the agent; your approvals are what stop an action.

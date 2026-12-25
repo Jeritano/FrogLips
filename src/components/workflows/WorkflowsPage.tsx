@@ -49,6 +49,7 @@ import {
 import { useWorkspaceStatus } from "../../hooks/useWorkspaceRoot";
 import {
   applyRunAnswers,
+  cardsForThisRun,
   nothingToAsk,
   questionsBeforeRun,
 } from "../../lib/workflow/pre-run";
@@ -677,6 +678,8 @@ export function WorkflowsPage({ status }: Props) {
 
   /** Approvals a run still needs from the user, asked before anything starts. */
   const [preRun, setPreRun] = useState<PreRunCheck | null>(null);
+  /** What the user typed for the last run of each flow, offered again. */
+  const lastRequestRef = useRef(new Map<Workflow["id"], string>());
 
   /** Cards that run before the one being edited. */
   const formUpstream = useMemo(
@@ -733,18 +736,24 @@ export function WorkflowsPage({ status }: Props) {
         }
         setPreRun({
           ...questions,
-          approve: (anySite) => {
+          lastRequest: selected ? lastRequestRef.current.get(selected.id) : "",
+          approve: (anySite, request) => {
             setPreRun(null);
-            const approved = applyRunAnswers(cards, questions, anySite);
-            setCards(approved);
-            launch({ cards: approved, edges }, scope);
+            if (selected) lastRequestRef.current.set(selected.id, request);
+            const answered = applyRunAnswers(cards, questions, anySite);
+            setCards(answered);
+            // Asked about the cards in scope; a run never leaves that scope.
+            launch(
+              { cards: cardsForThisRun(answered, questions, request), edges },
+              scope,
+            );
           },
         });
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     },
-    [cards, edges, launch],
+    [cards, edges, launch, selected],
   );
 
   function runWorkflowNow() {
@@ -804,8 +813,32 @@ export function WorkflowsPage({ status }: Props) {
           "Load a model first (assign one to this card, or load a default in the chat picker).",
         );
       }
-      await assertMayStart([card], { scheduled: false });
-      await preloadCardModels([card], {
+      assertCardsReviewed([card]);
+      const questions = {
+        ...questionsBeforeRun(
+          [card],
+          await api.agentWorkspaceStatus(),
+          loadAllPresets(),
+        ),
+        // The sample input stands in for what the user would type.
+        request: false,
+      };
+      const tested = nothingToAsk(questions)
+        ? card
+        : await new Promise<WorkflowCard>((resolve, reject) =>
+            setPreRun({
+              ...questions,
+              title: "Before this card is tested",
+              cancel: () => reject(new Error("Test cancelled.")),
+              approve: (anySite) => {
+                setPreRun(null);
+                const answered = applyRunAnswers([card], questions, anySite);
+                resolve(cardsForThisRun(answered, questions, "")[0]);
+              },
+            }),
+          );
+      await assertMayStart([tested], { scheduled: false });
+      await preloadCardModels([tested], {
         getStatus: () => statusRef.current,
         signal,
       });
@@ -816,7 +849,7 @@ export function WorkflowsPage({ status }: Props) {
         // The card as edited, in its place in the flow, so a question asked
         // before it in a real run is asked here too.
         {
-          cards: [...cards.filter((c) => c.id !== card.id), card],
+          cards: [...cards.filter((c) => c.id !== card.id), tested],
           edges,
         },
         {
@@ -925,13 +958,16 @@ export function WorkflowsPage({ status }: Props) {
       </>
     );
     return (
-      <div className="wf-page wf-picker wf-picker-split" data-testid="workflows-page">
+      <div
+        className="wf-page wf-picker wf-picker-split"
+        data-testid="workflows-page"
+      >
         {topbarSlot && createPortal(pickerHeader, topbarSlot)}
 
         {/* Middle column: the user's saved / ongoing Flows. */}
         <div className="wf-picker-main">
           {err && (
-            <div className="wf-error" onClick={() => setErr(null)}>
+            <div className="wf-error" role="alert" onClick={() => setErr(null)}>
               {err}
             </div>
           )}
@@ -953,7 +989,8 @@ export function WorkflowsPage({ status }: Props) {
                   >
                     <span className="wf-list-name">{w.name}</span>
                     <span className="wf-list-meta">
-                      {w.graph.cards.length} cards
+                      {w.graph.cards.length}{" "}
+                      {w.graph.cards.length === 1 ? "card" : "cards"}
                     </span>
                   </button>
                   <button
@@ -1161,7 +1198,7 @@ export function WorkflowsPage({ status }: Props) {
     <div className="wf-page wf-editor" data-testid="workflows-page">
       {topbarSlot && createPortal(editorHeader, topbarSlot)}
       {err && (
-        <div className="wf-error" onClick={() => setErr(null)}>
+        <div className="wf-error" role="alert" onClick={() => setErr(null)}>
           {err}
         </div>
       )}
@@ -1173,13 +1210,6 @@ export function WorkflowsPage({ status }: Props) {
         >
           {notice}
         </div>
-      )}
-      {preRun && (
-        <PreRunDialog
-          check={preRun}
-          onCancel={() => setPreRun(null)}
-          onApprove={preRun.approve}
-        />
       )}
       <div className="wf-editor-body">
         <RunSurface
@@ -1208,6 +1238,16 @@ export function WorkflowsPage({ status }: Props) {
           onSave={saveCard}
           onClose={closeForm}
           onTest={testCard}
+        />
+      )}
+      {preRun && (
+        <PreRunDialog
+          check={preRun}
+          onCancel={() => {
+            setPreRun(null);
+            preRun.cancel?.();
+          }}
+          onApprove={preRun.approve}
         />
       )}
       <SkillsPanel
@@ -1461,7 +1501,7 @@ function RunHistoryPanel({
         </header>
 
         {err && (
-          <div className="wf-error" onClick={() => setErr(null)}>
+          <div className="wf-error" role="alert" onClick={() => setErr(null)}>
             {err}
           </div>
         )}

@@ -196,8 +196,8 @@ RAG panel from the Knowledge surface. With a cloud model the tool returns
 excerpts only if **Privacy & safety → Send my indexed document excerpts to
 cloud models** is on.
 
-**Index a folder:** enter a corpus **name**, an **absolute folder path** (or
-drag a folder in), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
+**Index a folder:** enter a corpus **name**, a folder inside the agent's workspace
+(**Choose folder…**, or its **absolute path**), and an optional **glob filter** (e.g. `**/*.{ts,tsx}`), then
 **Ingest folder**. Indexing runs on the backend and reports how many files and
 chunks it created.
 
@@ -217,7 +217,7 @@ If the recorded folder has since been replaced by a link, or now resolves to
 another place, neither the button nor the maintenance pass reads it; the error
 names where it leads, and you can add that folder by its own path to index it.
 
-**Click-to-open hits:** the **Test search (debug)** box runs the real retriever
+**Click-to-open hits:** the **Try a search** box runs the real retriever
 against a corpus and lists the top hits with their relevance score and a
 snippet. Each hit's path is a **clickable link** that opens the source file in
 Preview (PDFs) or your text editor (other files). Froglips rebuilds the path
@@ -425,10 +425,15 @@ sidebar (the **Flows** entry).
   opens the approval window over whatever view is open (only your **Allow**
   runs it; no answer within 10 minutes counts as no), and a scheduled run does
   not offer them to the card at all. The tool picker marks them **asks you**
-  and the review step lists them. When the box is NOT ticked, a Flow does not
-  stop to ask about other tools: those that need approval are refused, and a
-  card that needs one fails at the start with a message saying so. The flag
-  persists with the card.
+  and the review step lists them. When the box is NOT ticked, a run you start
+  with **Run workflow** first lists the tools (and any verify command) the card
+  needs approval for. **Approve and run** allows them for that one run, within
+  the limits above; the card itself stays as it was. A scheduled run has nobody
+  to ask, so a card that needs such a tool fails at the start with a message
+  saying so. The flag persists with the card.
+- **What to work on** — when a card's instructions speak of your question, goal
+  or request, as the built-in templates do, the window before the run has a box
+  for it. Every card sees what you type; it is not saved with the Flow.
 - **Approved folder** — turning on auto-approve, setting a schedule or arming a
   card records the workspace folder that is open at that moment. Such a card
   only runs in that folder: if the workspace has changed, a manual run asks you
@@ -525,18 +530,19 @@ browser has an **Installed** tab and a **Browse** tab.
 
 ### Browsing and adding a server
 
-1. Open **Browse**. Pick a registry source at the top: **Official registry** or
-   **PulseMCP**. Type in **Search MCP servers…** to filter.
-2. Each card shows the server's name, description, GitHub stars (when the
-   registry lists them), and a transport badge (`remote` / `package`). Click
-   **Add**:
+1. Open **Browse** and type in **Search MCP servers…**. The search runs on the
+   official MCP registry (`registry.modelcontextprotocol.io`) and looks at
+   server names; **Show more** loads the next ones.
+2. Each card shows the server's name, description, and a transport badge
+   (`remote` / `package`). Click **Add**:
    - **Package servers** (npm or PyPI) prefill a launch command — `npx` for npm,
      `uvx` for Python.
    - **Remote servers** open the add form with the endpoint URL prefilled.
    - A server with no npm or PyPI package shows **Open ↗** instead of **Add**,
      which opens its homepage.
-3. The add form lands on **Installed** with the fields filled. Review and click
-   **Connect**.
+3. The add form lands on **Installed** with the fields filled. If the server
+   needs values only you have, such as a folder or an API key, a line above the
+   form names them. Review and click **Connect**.
 
 ### Adding a server manually
 
@@ -644,7 +650,8 @@ off — turn on the ones you still want.
 > all" or a policy does not cover them. In a Flow, a card with **Auto-approve
 > this agent's tool calls.** ticked runs them without asking, on manual and
 > scheduled runs alike, once **Let it send requests to any site** is also
-> ticked for it (see §7); without auto-approve they are refused.
+> ticked for it (see §7); without auto-approve, a run you start asks once
+> before it begins, and a scheduled run refuses them.
 
 ## 8. About You
 
@@ -768,7 +775,7 @@ When this Mac can recognise speech by itself, the audio stays on the Mac. Otherw
 
 ## 14. File drag-drop
 
-Drag any text file into the chat input area. Its text is added to your message inside a marked block, so the model (and the cloud provider, if you use one) receives the file's contents. Your message and the dropped files' text together are capped at 1 MiB; a file that would pass that is skipped.
+Drag files onto the message box. A picture is attached when the model can see pictures; a large one is made smaller first. PDFs and other files that are not text are not attached. A text file's text is added to your message inside a marked block, so the model (and the cloud provider, if you use one) receives the file's contents. Your message and the dropped files' text together are capped at 1 MiB; a file that would pass that is skipped.
 
 ## 15. Diagnostics, backup, and crash logs
 

@@ -23,9 +23,15 @@ import { HardwareWarningBanner } from "./HardwareWarningBanner";
 import {
   classifyToolFitness,
   formatContextTokens,
-  modelSupportsVision,
 } from "../lib/model-capabilities";
-import { modelContextTokens } from "../lib/agent-loop/context-manager";
+import {
+  prefetchVisionSupport,
+  resolveVisionSupport,
+} from "../lib/model-capability-lookup";
+import {
+  prefetchContextLength,
+  reportedContextTokens,
+} from "../lib/model-context-lookup";
 import type {
   AllModels,
   CustomBackend,
@@ -33,23 +39,21 @@ import type {
   ServerStatus,
 } from "../types";
 
-/**
- * Compact per-row capability suffix for an `<option>` label. Native `<option>`
- * elements render plain text only (no JSX), so capability hints in the dropdown
- * list itself are appended as a terse text tail: a context-window marker, a
- * vision marker, and a tool-calling caution. Resolved from the same name
- * heuristics the agent loop + composer already use (model-capabilities.ts /
- * context-manager.ts) — fast, backend-independent, and good enough for a hint.
- * The richer, colored badge cluster (incl. RAM headroom) is rendered as real
- * JSX for the CURRENTLY-SELECTED model beside the picker.
- */
-function optionCapabilitySuffix(modelId: string): string {
-  const parts: string[] = [];
-  const ctx = formatContextTokens(modelContextTokens(modelId));
-  if (ctx) parts.push(ctx);
-  if (modelSupportsVision(modelId)) parts.push("vision");
-  if (classifyToolFitness(modelId) === "weak") parts.push("weak tools");
-  return parts.length ? ` · ${parts.join(" · ")}` : "";
+/** What each model's own backend says about it, shown in the list and beside
+ *  the picked model. A window size nobody reported is left out. */
+function capabilitiesOf(backend: string, id: string, name = id) {
+  return {
+    tool: classifyToolFitness(name),
+    vision: resolveVisionSupport(id, { backend } as ServerStatus),
+    ctx: formatContextTokens(reportedContextTokens(id, backend) ?? 0),
+  };
+}
+
+/** The same as plain text: an `<option>` can hold nothing else. */
+function optionCapabilitySuffix(backend: string, id: string): string {
+  const { ctx, vision, tool } = capabilitiesOf(backend, id);
+  const parts = [ctx, vision && "vision", tool === "weak" && "weak tools"];
+  return parts.map((p) => (p ? ` · ${p}` : "")).join("");
 }
 
 /**
@@ -138,6 +142,21 @@ interface Props {
   exposeStart?: (fn: () => Promise<boolean>) => void;
 }
 
+/** What the picker shows: an installed model, one of the user's own servers, or nothing. */
+interface Pick {
+  entry: ModelEntry | null;
+  custom: CustomBackend | null;
+}
+
+/**
+ * Keep the pick for the next launch. The app itself does this for models it
+ * starts through Ollama or MLX. A chat in its own window may not change
+ * settings, so there this does nothing.
+ */
+function rememberPick(id: string, backend: string) {
+  api.settingsSet({ last_model: id, last_backend: backend }).catch(() => {});
+}
+
 export function ModelPicker({
   status,
   onStatusChange,
@@ -147,7 +166,8 @@ export function ModelPicker({
   // Cloud badges follow where each model runs.
   useModelLocality();
   const [models, setModels] = useState<AllModels>({ mlx: [], ollama: [] });
-  const [selected, setSelected] = useState<ModelEntry | null>(null);
+  const [pick, setPick] = useState<Pick>({ entry: null, custom: null });
+  const { entry: selected, custom: selectedCustom } = pick;
   const [browserOpen, setBrowserOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -165,9 +185,19 @@ export function ModelPicker({
   // store owns the single `settings-changed` listener that used to live here,
   // so this slice refreshes automatically after any settings save.
   const customBackends = useSettingsField((s) => s?.custom_backends ?? []);
-  const [selectedCustom, setSelectedCustom] = useState<CustomBackend | null>(
-    null,
-  );
+  const lastModel = useSettingsField((s) => s?.last_model);
+  const lastBackend = useSettingsField((s) => s?.last_backend);
+
+  /** The installed model or own server with this id, if there is one. */
+  function find(id: string, backend?: string | null): Pick | null {
+    const custom = customBackends.find((b) => b.id === id);
+    if (custom && (!backend || backend === "custom"))
+      return { entry: null, custom };
+    const entry = [...models.mlx, ...models.ollama].find(
+      (m) => m.id === id && (!backend || m.backend === backend),
+    );
+    return entry ? { entry, custom: null } : null;
+  }
 
   // Hardware-aware sizing: classify the picked model against this Mac's RAM so
   // the user sees an honest "fits / tight / too big" verdict BEFORE Start.
@@ -187,6 +217,27 @@ export function ModelPicker({
   useEffect(() => {
     void loadModels(true);
   }, []);
+
+  // Ask each backend about its models, then draw the answers. A custom server
+  // is asked only about the model that is picked.
+  const [, setCapsRead] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    const ask = async (model: string, backend: string) => {
+      const about = { backend } as ServerStatus;
+      await prefetchContextLength(model, about);
+      await prefetchVisionSupport(model, about);
+    };
+    void Promise.all([
+      ...[...models.ollama, ...models.mlx].map((m) => ask(m.id, m.backend)),
+      ...(selectedCustom ? [ask(selectedCustom.id, "custom")] : []),
+    ]).then(() => {
+      if (!gone) setCapsRead((n) => n + 1);
+    });
+    return () => {
+      gone = true;
+    };
+  }, [models, selectedCustom]);
 
   // Native models load in-process: progress only surfaces via Tauri events.
   useTauriEvent<string>(
@@ -247,18 +298,39 @@ export function ModelPicker({
     if (!status?.model || !status?.backend) return;
     const key = `${status.backend}:${status.model}:${status.running}`;
     const statusChanged = syncedStatusRef.current !== key;
-    if (!selected || (status.running && statusChanged)) {
-      const all = [...models.mlx, ...models.ollama];
-      const match = all.find(
-        (m) => m.id === status.model && m.backend === status.backend,
-      );
+    if ((!selected && !selectedCustom) || (status.running && statusChanged)) {
+      const match = find(status.model, status.backend);
       if (match) {
-        setSelected(match);
+        setPick(match);
         syncedStatusRef.current = key;
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, models]);
+  }, [status, models, customBackends]);
+
+  // After a launch the picker starts with the model that was used last, so the
+  // first message has a model to start.
+  const triedLastRef = useRef(false);
+  useEffect(() => {
+    if (triedLastRef.current || !lastModel) return;
+    if (selected || selectedCustom || desiredModel || status?.running) {
+      triedLastRef.current = true;
+      return;
+    }
+    const last = find(lastModel, lastBackend);
+    if (!last) return; // the list may still be loading
+    triedLastRef.current = true;
+    setPick(last);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    lastModel,
+    lastBackend,
+    models,
+    customBackends,
+    pick,
+    desiredModel,
+    status?.running,
+  ]);
 
   // Tracks the desiredModel value already restored, so a restore that can't
   // run yet (models still loading) retries once models arrive — even if
@@ -283,21 +355,21 @@ export function ModelPicker({
       appliedDesiredRef.current = null;
     }
     if (status?.running) return;
-    if (selected?.id === desiredModel) {
+    if ((selected ?? selectedCustom)?.id === desiredModel) {
       appliedDesiredRef.current = desiredModel;
       return;
     }
     if (appliedDesiredRef.current === desiredModel) return;
-    const all = [...models.mlx, ...models.ollama];
-    const match = all.find((m) => m.id === desiredModel);
+    const match = find(desiredModel);
     if (match) {
-      setSelected(match);
+      setPick(match);
       appliedDesiredRef.current = desiredModel;
     }
     // Not found yet = models may still be loading; leave the marker unset so
     // the effect retries when `models` populates. Stale config silently
     // keeps whatever was there once models are confirmed loaded.
-  }, [desiredModel, models, selected, status?.running]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desiredModel, models, customBackends, pick, status?.running]);
 
   function onChange(e: React.ChangeEvent<HTMLSelectElement>) {
     const v = e.target.value;
@@ -305,34 +377,23 @@ export function ModelPicker({
       setBrowserOpen(true);
       return;
     }
-    // Custom cloud backend: value is `__custom__:<id>`. These aren't
-    // ModelEntry rows; track them separately and clear the normal pick.
-    if (v.startsWith("__custom__:")) {
-      const id = v.slice("__custom__:".length);
-      const cb = customBackends.find((b) => b.id === id) ?? null;
-      setSelectedCustom(cb);
-      setSelected(null);
-      // Live switch (self-healing send, 2026-06-11): picking a different
-      // model while one runs swaps it in place — no Stop ceremony.
-      if (cb && status?.running) void liveSwitch(null, cb);
-      return;
-    }
+    // Own servers have the value `__custom__:<id>`, models `<backend>:<id>`.
+    const custom = v.startsWith("__custom__:");
     const [backend, ...rest] = v.split(":");
-    const id = rest.join(":");
-    const all = [...models.mlx, ...models.ollama];
-    const entry = all.find((m) => m.id === id && m.backend === backend);
-    setSelected(entry ?? null);
-    setSelectedCustom(null);
-    if (entry && status?.running && entry.id !== status.model) {
-      void liveSwitch(entry, null);
-    }
+    const next = find(
+      custom ? v.slice("__custom__:".length) : rest.join(":"),
+      custom ? "custom" : backend,
+    );
+    setPick(next ?? { entry: null, custom: null });
+    // Live switch (self-healing send, 2026-06-11): picking a different
+    // model while one runs swaps it in place — no Stop ceremony.
+    const id = (next?.entry ?? next?.custom)?.id;
+    if (next && status?.running && id !== status.model) void liveSwitch(next);
   }
 
   /** Stop whatever runs, then start the given pick — one user gesture. */
-  async function liveSwitch(
-    entry: ModelEntry | null,
-    cb: CustomBackend | null,
-  ) {
+  async function liveSwitch(next: Pick) {
+    const { entry } = next;
     // M6: if the target is still downloading, start() bails AFTER stop() and
     // leaves NOTHING running where a model was working. Check before tearing
     // down the current model.
@@ -349,19 +410,14 @@ export function ModelPicker({
       }
     }
     await stop();
-    await start(entry ?? undefined, cb ?? undefined);
+    await start(next);
   }
 
   /**
    * Start the given (or currently-selected) pick. Returns true when the
    * backend actually came up — the contract `exposeStart` consumers rely on.
    */
-  async function start(
-    entryArg?: ModelEntry,
-    customArg?: CustomBackend,
-  ): Promise<boolean> {
-    const custom = customArg ?? selectedCustom;
-    const entry = entryArg ?? selected;
+  async function start({ entry, custom }: Pick = pick): Promise<boolean> {
     // Custom cloud backend: no local process to start — synthesize a
     // ready status. `model` carries the backend id so `useChatSend`'s
     // custom dispatch can resolve it; the chat header shows the friendly
@@ -376,6 +432,7 @@ export function ModelPicker({
         port: 0,
         last_error: null,
       });
+      rememberPick(custom.id, "custom");
       return true;
     }
     if (!entry) return false;
@@ -414,6 +471,7 @@ export function ModelPicker({
           port: 0,
           last_error: null,
         });
+        rememberPick(entry.id, "native");
         return true;
       }
       const s = await api.startServer(entry.id, entry.backend);
@@ -453,7 +511,6 @@ export function ModelPicker({
     try {
       if (status?.backend === "custom" || status?.backend === "openrouter") {
         // No local process — just clear the synthesized status.
-        setSelectedCustom(null);
         onStatusChange({
           running: false,
           ready: false,
@@ -511,25 +568,16 @@ export function ModelPicker({
 
   /** Recovery action: pick + start the suggested smaller model. */
   async function startSuggested(entry: ModelEntry) {
-    setSelected(entry);
-    setSelectedCustom(null);
-    await start(entry);
+    const next = { entry, custom: null };
+    setPick(next);
+    await start(next);
   }
 
-  // Capability badges for the currently-selected pick (item 1). Cloud/custom
-  // backends carry their model id in `selectedCustom`; resolve from whichever
-  // is active. Uses the synchronous name heuristics (model-capabilities.ts /
-  // context-manager.ts) — the same source the composer + agent loop already
-  // trust as the safe fallback. Cloud/custom rows have no on-disk size, so the
-  // RAM headroom badge above already self-suppresses for them.
-  const badgeModelId = selected?.id ?? selectedCustom?.model ?? null;
-  const caps = badgeModelId
-    ? {
-        tool: classifyToolFitness(badgeModelId),
-        vision: modelSupportsVision(badgeModelId),
-        ctx: formatContextTokens(modelContextTokens(badgeModelId)),
-      }
-    : null;
+  const caps = selected
+    ? capabilitiesOf(selected.backend, selected.id)
+    : selectedCustom
+      ? capabilitiesOf("custom", selectedCustom.id, selectedCustom.model)
+      : null;
 
   return (
     <>
@@ -561,7 +609,7 @@ export function ModelPicker({
               {ollamaLocal.map((m) => (
                 <option key={`ollama:${m.id}`} value={`ollama:${m.id}`}>
                   {m.id}
-                  {optionCapabilitySuffix(m.id)}
+                  {optionCapabilitySuffix(m.backend, m.id)}
                 </option>
               ))}
             </optgroup>
@@ -571,7 +619,7 @@ export function ModelPicker({
               {ollamaCloud.map((m) => (
                 <option key={`ollama:${m.id}`} value={`ollama:${m.id}`}>
                   ☁ {m.id}
-                  {optionCapabilitySuffix(m.id)}
+                  {optionCapabilitySuffix(m.backend, m.id)}
                 </option>
               ))}
             </optgroup>
@@ -582,7 +630,7 @@ export function ModelPicker({
                 <option key={`mlx:${m.id}`} value={`mlx:${m.id}`}>
                   {m.id}
                   {formatSize(m.size_bytes)}
-                  {optionCapabilitySuffix(m.id)}
+                  {optionCapabilitySuffix(m.backend, m.id)}
                 </option>
               ))}
             </optgroup>
@@ -646,7 +694,7 @@ export function ModelPicker({
             {caps.ctx && (
               <span
                 className="cap-badge"
-                title={`Estimated context window ≈ ${caps.ctx} tokens`}
+                title={`Holds about ${caps.ctx} tokens`}
               >
                 {caps.ctx} ctx
               </span>

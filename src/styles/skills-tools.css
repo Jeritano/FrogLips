@@ -1,8 +1,7 @@
 /* Skills & Tools hub — a unified main-pane destination modeled on the Hermes
  * "Skills & Tools" surface: top tabs (Skills | Toolsets), a right-aligned
  * search box, wrapping category chips with counts, then category-grouped rows
- * with a per-item toggle. Reuses existing tokens; the tab bar portals into the
- * shared App header slot (`#mcp-topbar-slot`) the same way McpView does. */
+ * with a per-item toggle. */
 
 .st-root {
   display: flex;
@@ -11,7 +10,7 @@
   min-height: 0;
 }
 
-/* ── Tab bar (portaled into the App header row) ─────────────────────────── */
+/* ── Tab bar ────────────────────────────────────────────────────────────── */
 
 .st-tabs {
   display: flex;
@@ -20,11 +19,6 @@
   padding: 10px 16px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
-}
-.st-tabs.in-topbar {
-  padding: 0;
-  border-bottom: none;
-  flex: 1;
 }
 .st-tab {
   background: transparent;

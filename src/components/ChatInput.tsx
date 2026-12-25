@@ -117,11 +117,16 @@ interface Props {
   active?: boolean;
 }
 
-const IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif|bmp)$/i;
+const IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif|bmp|heic|heif|tiff)$/i;
+/** Longest side of a sent picture, in pixels; models scale down further. */
+const IMAGE_SIDE = 2048;
+/** A larger file is not opened at all. */
+const IMAGE_FILE_BYTES = 64 * 1024 * 1024;
 
 /** Re-encode an image File to PNG via Canvas. This strips EXIF (privacy)
- *  and gives us a uniform `image/png` MIME going forward. Returns the raw
- *  base64 (no data: prefix), plus the byte count of the new PNG. */
+ *  and gives us a uniform `image/png` MIME going forward. A photo is made
+ *  smaller until it fits {@link MAX_IMAGE_BYTES}. Returns the raw base64 (no
+ *  data: prefix), plus the byte count of the new PNG. */
 async function fileToScrubbedPng(
   file: File,
 ): Promise<{ base64: string; size_bytes: number }> {
@@ -137,20 +142,24 @@ async function fileToScrubbedPng(
     i.onerror = () => reject(new Error("decode failed"));
     i.src = dataUrl;
   });
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
   const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth || img.width;
-  canvas.height = img.naturalHeight || img.height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("canvas unavailable");
-  ctx.drawImage(img, 0, 0);
-  // toDataURL is sync; toBlob would let us measure size before reading,
-  // but the extra await pays for itself only on huge images.
-  const png = canvas.toDataURL("image/png");
-  const comma = png.indexOf(",");
-  const base64 = comma >= 0 ? png.slice(comma + 1) : png;
-  // 4 base64 chars ≈ 3 bytes; ignore padding for an estimate
-  const size_bytes = Math.floor((base64.length * 3) / 4);
-  return { base64, size_bytes };
+  for (let side = IMAGE_SIDE; ; side *= 0.7) {
+    const scale = Math.min(1, side / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const png = canvas.toDataURL("image/png");
+    const base64 = png.slice(png.indexOf(",") + 1);
+    // 4 base64 chars ≈ 3 bytes; ignore padding for an estimate
+    const size_bytes = Math.floor((base64.length * 3) / 4);
+    if (size_bytes <= MAX_IMAGE_BYTES || side < 256) {
+      return { base64, size_bytes };
+    }
+  }
 }
 
 function ChatInputImpl({
@@ -284,7 +293,7 @@ function ChatInputImpl({
   // pile up rejection toasts.
   useEffect(() => {
     if (!dropMsg) return;
-    const t = setTimeout(() => setDropMsg(null), 4000);
+    const t = setTimeout(() => setDropMsg(null), 4000 + dropMsg.length * 50);
     return () => clearTimeout(t);
   }, [dropMsg]);
 
@@ -396,35 +405,28 @@ function ChatInputImpl({
     const imageFiles = files.filter((f) => IMAGE_MIME_RE.test(f.type));
     const otherFiles = files.filter((f) => !IMAGE_MIME_RE.test(f.type));
 
+    const notes: string[] = [];
     if (imageFiles.length > 0) {
       if (!visionOK) {
-        setDropMsg(
-          "Selected model doesn't support images. Switch to a vision-capable model (llava, qwen2-vl, gemma3, etc).",
+        notes.push(
+          "The selected model can't see pictures. Switch to one marked Vision.",
         );
       } else {
         const slotsLeft = MAX_IMAGES_PER_MESSAGE - images.length;
         const accepted: ChatImage[] = [];
-        let rejectedSize = 0;
+        const unread: string[] = [];
         let rejectedSlots = 0;
         for (const f of imageFiles) {
           if (accepted.length >= slotsLeft) {
             rejectedSlots++;
             continue;
           }
-          if (f.size > MAX_IMAGE_BYTES) {
-            rejectedSize++;
+          if (f.size > IMAGE_FILE_BYTES) {
+            unread.push(f.name);
             continue;
           }
           try {
             const { base64, size_bytes } = await fileToScrubbedPng(f);
-            // Re-check AFTER the canvas PNG re-encode: a lossy source (JPEG/
-            // WebP) routinely balloons 3–6× as lossless PNG, so a sub-4 MiB
-            // file can exceed the cap once scrubbed. Reject rather than ship a
-            // payload several times larger than the stated limit. (2026-05-30)
-            if (size_bytes > MAX_IMAGE_BYTES) {
-              rejectedSize++;
-              continue;
-            }
             accepted.push({
               base64,
               mime: "image/png",
@@ -432,30 +434,25 @@ function ChatInputImpl({
               size_bytes,
             });
           } catch {
-            // decode/canvas failed — silently skip the offender
+            unread.push(f.name);
           }
         }
         if (accepted.length > 0) setImages((prev) => [...prev, ...accepted]);
-        if (rejectedSize > 0 || rejectedSlots > 0) {
-          const parts: string[] = [];
-          if (rejectedSize > 0)
-            parts.push(`${rejectedSize} too large (>4 MiB — crop first)`);
-          if (rejectedSlots > 0)
-            parts.push(
-              `${rejectedSlots} over the ${MAX_IMAGES_PER_MESSAGE}-image limit`,
-            );
-          setDropMsg(`Skipped: ${parts.join(", ")}`);
-        }
+        if (unread.length > 0)
+          notes.push(`Could not open ${unread.join(", ")}.`);
+        if (rejectedSlots > 0)
+          notes.push(
+            `A message takes up to ${MAX_IMAGES_PER_MESSAGE} pictures; ${rejectedSlots} left out.`,
+          );
       }
     }
-
-    if (otherFiles.length === 0) return;
 
     // Legacy text-attachment path (unchanged behaviour for non-image drops).
     const MAX_TOTAL_BYTES = 1_048_576; // 1 MiB combined cap, matches backend MAX_MESSAGE_BYTES
     const enc = new TextEncoder();
     let usedBytes = enc.encode(text).length;
     let added = "";
+    const notText: string[] = [];
     for (const f of otherFiles) {
       const headerEst = f.name.length + 96;
       if (usedBytes + f.size + headerEst > MAX_TOTAL_BYTES) {
@@ -464,6 +461,10 @@ function ChatInputImpl({
       }
       try {
         const content = await f.text();
+        if (content.includes("\u0000")) {
+          notText.push(f.name);
+          continue;
+        }
         // Each file gets its own random block id, so text inside it cannot
         // end the block; its sites are recorded as not named by the user.
         const chunk = fenceAttachment(f.name, content);
@@ -476,10 +477,15 @@ function ChatInputImpl({
         added += chunk;
         usedBytes += chunkBytes;
       } catch {
-        // binary; skip
+        notText.push(f.name);
       }
     }
     if (added) setText((t) => t + added);
+    if (notText.length > 0)
+      notes.push(
+        `${notText.join(", ")}: only text files and pictures can be attached. For a PDF, add its folder on the Knowledge page.`,
+      );
+    if (notes.length > 0) setDropMsg(notes.join(" "));
   }
 
   async function onDrop(e: React.DragEvent) {
@@ -781,7 +787,7 @@ function ChatInputImpl({
           setDropping(true);
           if (!visionOK && dragHasImage(e)) {
             setDropMsg(
-              "Selected model doesn't support images. Switch to a vision-capable model.",
+              "The selected model can't see pictures. Switch to one marked Vision.",
             );
           }
         }}
@@ -865,7 +871,7 @@ function ChatInputImpl({
             warming
               ? "Warming up the model…"
               : !status?.running
-                ? "Message… (the selected model starts automatically)"
+                ? "Message… (the model starts on send)"
                 : listening
                   ? "Listening…"
                   : "Message… (drop files, / for prompts)"
@@ -876,7 +882,7 @@ function ChatInputImpl({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp"
+          accept="image/*"
           multiple
           style={{ display: "none" }}
           onChange={onPickFiles}

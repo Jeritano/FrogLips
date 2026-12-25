@@ -1,126 +1,102 @@
 import type { ServerStatus } from "../types";
 import { modelContextTokens } from "./agent-loop/context-manager";
+import { isCloudModel, isOllamaCloudModel } from "./model-locality";
 import { api } from "./tauri-api";
-import { logDiag } from "./diagnostics";
 
 /**
- * Authoritative context-window lookup, with the static name-heuristic from
- * `context-manager.ts` as a safe fallback.
- *
- * The heuristic — regex on the model id — is fast but lies often: a model
- * named `qwen3.5:latest` may actually be a long-context fine-tune, an Ollama
- * Modelfile may have set `PARAMETER num_ctx 65536`, etc. So when the active
- * backend exposes the value we cache it and report it instead.
- *
- * Resolution order (item 2):
- *   1. Rust `model_metadata` command — authoritative for ALL local backends
- *      (Ollama `/api/show`, plus MLX/native via their HF `config.json`
- *      `max_position_embeddings`).
- *   2. Direct Ollama `/api/show` fetch — fallback when the Rust command is
- *      unavailable (older build) but the daemon is reachable.
- *   3. The name heuristic from `context-manager.ts`.
+ * How many tokens a model can hold, as its backend reports it: Ollama, the
+ * `config.json` of an MLX or built-in model, the OpenRouter catalogue, or a
+ * custom server's model list. The name heuristic of `context-manager.ts` is
+ * the fallback.
  */
 
-/** Cache: `${backend}:${modelId}` -> resolved tokens. */
+/** Cache: `${backend}:${modelId}` -> reported tokens. */
 const cache = new Map<string, number>();
 
 function key(model: string, backend: string): string {
   return `${backend}:${model}`;
 }
 
-/**
- * Sync resolver — returns the cached authoritative value if we've fetched
- * it, otherwise the static heuristic. Safe to call from render.
- */
+/** The reported size if it is known already, else the heuristic. For render. */
 export function resolveContextTokens(
   model: string | null | undefined,
-  status: ServerStatus | null,
+  status: Pick<ServerStatus, "backend"> | null,
 ): number {
   if (!model) return modelContextTokens(model);
-  const backend = status?.backend ?? "";
-  const cached = cache.get(key(model, backend));
-  if (cached && cached > 0) return cached;
-  return modelContextTokens(model);
+  return (
+    reportedContextTokens(model, status?.backend ?? "") ??
+    modelContextTokens(model)
+  );
 }
 
-/**
- * Best-effort async fetch of the model's true context length. Resolves to
- * the size in tokens, or `null` when the backend doesn't expose it or the
- * call fails. Caches successful lookups so repeated calls are free.
- */
+/** The size a backend reported, if it was asked and said one. */
+export function reportedContextTokens(
+  model: string,
+  backend: string,
+): number | undefined {
+  return cache.get(key(model, backend));
+}
+
+/** Ask the backend; null when it does not say. Successful answers are kept. */
 export async function prefetchContextLength(
   model: string | null | undefined,
-  status: ServerStatus | null,
+  status: Pick<ServerStatus, "backend"> | null,
 ): Promise<number | null> {
-  if (!model || !status || !status.backend) return null;
+  if (!model || !status?.backend) return null;
   const k = key(model, status.backend);
-  const existing = cache.get(k);
-  if (existing && existing > 0) return existing;
-
-  // 1. Authoritative Rust command — works for ollama AND mlx/native. Failures
-  //    (older build without the command, unreachable daemon, no HF config)
-  //    fall through to the legacy direct fetch / heuristic below.
+  const known = cache.get(k);
+  if (known) return known;
   try {
-    const meta = await api.modelMetadata(model, status.backend);
-    const n = meta?.context_length;
-    if (typeof n === "number" && n > 0) {
-      cache.set(k, n);
-      return n;
-    }
+    const n = (await api.modelMetadata(model, status.backend))?.context_length;
+    if (typeof n !== "number" || n <= 0) return null;
+    cache.set(k, n);
+    return n;
   } catch {
-    /* fall through to the direct fetch below */
-  }
-
-  // 2. Direct Ollama /api/show — only meaningful for the ollama backend.
-  if (status.backend !== "ollama") return null;
-
-  try {
-    const res = await fetch(`http://${status.host}:${status.port}/api/show`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: model }),
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      model_info?: Record<string, unknown>;
-      parameters?: string;
-    };
-
-    // `parameters` is the Modelfile text — `num_ctx <N>` here is what the
-    // model is actually run with, which overrides the architectural default.
-    // Prefer it when present.
-    if (typeof json.parameters === "string") {
-      const m = /(?:^|\n)\s*num_ctx\s+(\d+)/i.exec(json.parameters);
-      if (m) {
-        const n = Number(m[1]);
-        if (Number.isFinite(n) && n > 0) {
-          cache.set(k, n);
-          return n;
-        }
-      }
-    }
-
-    const info = json.model_info ?? {};
-    // Ollama exposes context length under an architecture-prefixed key like
-    // `llama.context_length`, `qwen3.context_length`, etc. Match by suffix.
-    for (const [name, value] of Object.entries(info)) {
-      if (
-        name.endsWith(".context_length") &&
-        typeof value === "number" &&
-        value > 0
-      ) {
-        cache.set(k, value);
-        return value;
-      }
-    }
-    return null;
-  } catch (e) {
-    logDiag({
-      level: "info",
-      source: "model-context-lookup",
-      message: `ollama /api/show context lookup failed for ${model}`,
-      detail: e,
-    });
     return null;
   }
+}
+
+/** A larger window would take too much of this Mac's memory. */
+const LOCAL_CEILING = 65_536;
+/** Each turn sends the conversation again, and hosted models charge for it. */
+const HOSTED_CEILING = 131_072;
+/** A hosted model whose server gives no size; few are smaller. */
+const HOSTED_UNKNOWN = 32_768;
+
+/**
+ * The window one run works with: its messages are fitted into it, and for a
+ * model Ollama runs on this Mac it is also the `num_ctx` of every request.
+ * Undefined when nothing better than the name heuristic is known.
+ */
+export async function runContextTokens(
+  model: string,
+  backend: string | undefined,
+): Promise<number | undefined> {
+  const on = backend ?? "ollama";
+  const reported = await prefetchContextLength(model, {
+    backend: on as ServerStatus["backend"],
+  });
+  if (on === "openrouter" || (on === "ollama" && isOllamaCloudModel(model))) {
+    return Math.min(
+      reported ?? Math.max(modelContextTokens(model), HOSTED_UNKNOWN),
+      HOSTED_CEILING,
+    );
+  }
+  if (on === "custom") {
+    // `model` is the backend's id; its settings name the model.
+    const name = reported
+      ? null
+      : (await api.settingsGet().catch(() => null))?.custom_backends?.find(
+          (b) => b.id === model,
+        )?.model;
+    const guess = Math.max(
+      modelContextTokens(name),
+      isCloudModel(on, model) ? HOSTED_UNKNOWN : 0,
+    );
+    return Math.min(reported ?? guess, HOSTED_CEILING);
+  }
+  if (on === "ollama") {
+    return Math.min(reported ?? modelContextTokens(model), LOCAL_CEILING);
+  }
+  return reported == null ? undefined : Math.min(reported, LOCAL_CEILING);
 }

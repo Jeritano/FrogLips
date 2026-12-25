@@ -589,7 +589,11 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   applying (the shell-risk check is a pattern heuristic, not a security
   boundary);
   otherwise every call that needs
-  approval is denied, because a Flow has no one to ask. Scheduled runs use the
+  approval is denied, because a Flow has no one to ask. A run the user starts
+  asks before it begins (`questionsBeforeRun`, `PreRunDialog`): approving runs
+  copies of those cards with `unattended: true` for that run only
+  (`cardsForThisRun`); the saved cards are not changed. Cards marked
+  `needsReview` are refused before any question. Scheduled runs use the
   same rule. `OUTLIVES_RUN_TOOLS` never reach the card's gate
   (`withPersonOnlyTools`): in a run the person started they go to
   `RunWorkflowOptions.askPerson`, the provider's approval window with no

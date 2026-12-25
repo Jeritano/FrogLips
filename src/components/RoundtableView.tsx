@@ -1,4 +1,3 @@
-import { isOllamaCloudModel } from "../lib/model-locality";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -29,6 +28,8 @@ import {
 } from "../lib/roundtable/cost";
 import { renderMarkdown } from "../lib/markdown";
 import { logDiag } from "../lib/diagnostics";
+import { localReloadWarning } from "../lib/roundtable/local-seats";
+import { useHardwareProfile } from "../hooks/useHardwareProfile";
 import type { RoundtableRunSummary } from "../types";
 import type {
   RoundtableConfig,
@@ -117,6 +118,8 @@ interface ModelOption {
   label: string;
   group: "OpenRouter" | "Custom backends" | "Ollama";
   price?: SeatPrice | null;
+  /** Size on disk of a model on this Mac. */
+  sizeBytes?: number;
 }
 
 interface PersonaTemplate {
@@ -445,21 +448,6 @@ let cachedOptions: ModelOption[] | null = null;
 let cachedOptionsAt = 0;
 const OPTIONS_TTL_MS = 30 * 1000;
 
-/** Ollama Cloud models (`…:cloud` / `…-cloud`) run remotely on ollama.com —
- *  they don't occupy local VRAM. */
-function isCloudOllama(model: string | undefined): boolean {
-  return isOllamaCloudModel(model);
-}
-/** A genuinely LOCAL Ollama seat that reloads between turns. Excludes Ollama
- *  Cloud, which is served remotely and never reloads — so it must NOT trigger
- *  the "2+ local models reload each turn" warning/gate. */
-function isLocalReloading(
-  backend: SeatBackend | undefined,
-  model: string | undefined,
-): boolean {
-  return backend === "ollama" && !isCloudOllama(model);
-}
-
 /**
  * The blob stored per saved outcome. `editor` is the snapshot needed to re-run
  * (seats/topic/settings); `run` is the result (transcript + totals) for display
@@ -535,7 +523,8 @@ export function RoundtableView() {
     (v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0,
   );
   const [confirmLocal, setConfirmLocal] = useState(false);
-  // Re-arm the 2-local-models confirm whenever the resolved MODEL set changes,
+  const { profile } = useHardwareProfile();
+  // Re-arm the reload confirm whenever the resolved MODEL set changes,
   // so a user who edited the config gets warned again. L35: key on the
   // optionKey signature, not `seats` identity — `seats` changes on every
   // name/persona keystroke (via updateSeat), which used to reset the confirm
@@ -1096,7 +1085,7 @@ export function RoundtableView() {
     [],
   );
 
-  // ── Load available models once (cloud-first: custom + OpenRouter + Ollama) ──
+  // ── Load available models once (custom + OpenRouter + Ollama) ──
   useEffect(() => {
     // Reuse the cached list (avoids a Keychain prompt on every Table open).
     if (cachedOptions && Date.now() - cachedOptionsAt < OPTIONS_TTL_MS) {
@@ -1144,6 +1133,7 @@ export function RoundtableView() {
             model: e.id,
             label: e.id,
             group: "Ollama",
+            sizeBytes: e.size_bytes,
           });
         }
         if (!cancelled) {
@@ -1228,10 +1218,10 @@ export function RoundtableView() {
     [setSeats, setTopic, setMaxRounds],
   );
 
-  const localCount = seats.filter((s) => {
-    const o = optionByKey.get(s.optionKey);
-    return isLocalReloading(o?.backend, o?.model);
-  }).length;
+  const reloadWarning = localReloadWarning(
+    seats.flatMap((s) => optionByKey.get(s.optionKey) ?? []),
+    profile?.total_ram_gb,
+  );
 
   const startRun = useCallback(() => {
     setSetupErr(null);
@@ -1245,18 +1235,11 @@ export function RoundtableView() {
     const unset = resolved.find((r) => !r.opt);
     if (unset) return setSetupErr(`Pick a model for "${unset.d.name}".`);
 
-    // Gate the known-bad "2+ local models" config (resolved backends, not the
-    // possibly-stale draft): Ollama keeps ~1 model resident, so each turn
-    // reloads the other and usually times out → "all failed". Two-click confirm
-    // so a user with the VRAM for it can still proceed.
-    const localSeats = resolved.filter((r) =>
-      isLocalReloading(r.opt?.backend, r.opt?.model),
-    ).length;
-    if (localSeats >= 2 && !confirmLocal) {
+    // Models that cannot stay loaded together may time out while one loads
+    // again. Two clicks, so a user who knows better can still go ahead.
+    if (reloadWarning && !confirmLocal) {
       setConfirmLocal(true);
-      return setSetupErr(
-        `${localSeats} local models will reload every turn and usually time out ("all failed"). Use cloud models, or click Start again to run anyway.`,
-      );
+      return setSetupErr("Click Start again to run anyway.");
     }
 
     const builtSeats: Seat[] = resolved.map(({ d, opt }) => ({
@@ -1305,6 +1288,7 @@ export function RoundtableView() {
     maxRounds,
     maxUsd,
     confirmLocal,
+    reloadWarning,
     run,
     loadedId,
     saveOutcome,
@@ -1420,13 +1404,6 @@ export function RoundtableView() {
                 <span className="rt-dot" /> {s.name}
               </span>
             ))}
-            {run.config.seats.filter((s) =>
-              isLocalReloading(s.backend, s.model),
-            ).length >= 2 && (
-              <span className="rt-warn">
-                ⚠ 2+ local models reload each turn
-              </span>
-            )}
           </div>
         )}
 
@@ -1913,12 +1890,7 @@ export function RoundtableView() {
           {setupErr}
         </div>
       )}
-      {localCount >= 2 && (
-        <div className="rt-warn-banner">
-          ⚠ Two local (Ollama) models reload on every turn — slow. Prefer cloud
-          models, or one local at most.
-        </div>
-      )}
+      {reloadWarning && <div className="rt-warn-banner">⚠ {reloadWarning}</div>}
 
       <div className="rt-start-row">
         <Button variant="primary" onClick={startRun} disabled={loadingModels}>
@@ -1931,8 +1903,7 @@ export function RoundtableView() {
           )}
         </Button>
         <Badge tone="neutral">
-          {seats.length} seats · {Math.min(30, Math.max(1, maxRounds))} rounds ·
-          cloud-first
+          {seats.length} seats · {Math.min(30, Math.max(1, maxRounds))} rounds
         </Badge>
       </div>
     </div>

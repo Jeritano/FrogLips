@@ -62,7 +62,8 @@ export function ContextMeter({ messages, model, status }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, model, status, lookupTick]);
 
-  if (messages.length === 0) return null;
+  // Without a model there is no window to measure against.
+  if (messages.length === 0 || !model) return null;
 
   // Tint shifts amber past 75%, red past 90% — purely a CSS hook.
   const level = pct >= 90 ? "high" : pct >= 75 ? "mid" : "low";

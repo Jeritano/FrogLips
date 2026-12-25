@@ -1,0 +1,471 @@
+/* ── Plain controls and small parts ──────────────────────────────────────────
+ * 1. The look of buttons, fields and menus that carry no class of their own.
+ *    `:where()` keeps the specificity at zero, so any class still wins.
+ * 2. Small parts of panels whose class had no rule.
+ * Colors, sizes and spacing come from tokens.css.
+ */
+
+:where(button:not([class])) {
+  padding: 5px 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+:where(button:not([class])):hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+:where(button:not([class])):disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+:where(
+  input:not([class]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  select:not([class]),
+  textarea:not([class])
+) {
+  padding: 5px 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-sm);
+  max-width: 100%;
+}
+:where(input:not([class]), select:not([class]), textarea:not([class])):focus {
+  border-color: var(--accent);
+}
+:where(input:not([class]), select:not([class]), textarea:not([class])):disabled {
+  opacity: 0.55;
+}
+
+/* Knowledge page */
+.knowledge-view {
+  height: 100%;
+  overflow-y: auto;
+  padding: var(--space-5) var(--space-6) 32px;
+}
+.knowledge-view-header,
+.knowledge-view-body {
+  max-width: 860px;
+  margin: 0 auto;
+}
+.knowledge-view-header {
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.knowledge-view-title {
+  margin: 0;
+  font-size: var(--fs-xl);
+  white-space: nowrap;
+}
+.knowledge-view-hint {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.rag-panel .rag-ingest-form button {
+  justify-self: start;
+}
+.rag-table th {
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+}
+.rag-table th,
+.rag-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.rag-table td button {
+  padding: 4px 7px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+.rag-filter,
+.rag-filter-ask {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.rag-filter-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.rag-hit-open {
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--accent);
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.rag-hit-open:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.rag-hit-path-text {
+  overflow-wrap: anywhere;
+}
+.history-hit-role,
+.history-hit-date {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.history-search-busy {
+  color: var(--text-2);
+}
+
+/* Memories */
+.memory-mode-desc {
+  padding: 0 6px 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.memory-scope-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding: var(--space-2) 6px;
+}
+.memory-new-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0 6px var(--space-2);
+}
+.memory-new-input,
+.memory-new-scope,
+.rag-search-corpus,
+.rag-search-query,
+.st-search,
+.audit-input-conv,
+.route-kw-input,
+.route-label-input,
+.route-model-select,
+.route-preset-select,
+.routes-config-name,
+.routes-config-select {
+  padding: 5px 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+.memory-new-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.memory-new-input:focus,
+.memory-new-scope:focus,
+.rag-search-corpus:focus,
+.rag-search-query:focus,
+.st-search:focus,
+.audit-input-conv:focus,
+.route-kw-input:focus,
+.route-label-input:focus,
+.route-model-select:focus,
+.route-preset-select:focus,
+.routes-config-name:focus,
+.routes-config-select:focus {
+  border-color: var(--accent);
+}
+.memory-list {
+  display: grid;
+  gap: var(--space-1);
+  padding: 0 6px;
+}
+.memory-scope-badge {
+  flex: none;
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+}
+
+/* Under a reply */
+.fork-btn {
+  padding: 2px 8px;
+  background: transparent;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fork-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.pin-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.pin-scope {
+  padding: 1px 3px;
+  background: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-xs);
+}
+.pin-scope:disabled {
+  opacity: 0.5;
+}
+.conv-branch-marker {
+  color: var(--text-3);
+  margin-right: 2px;
+}
+.recall-pill-wrap {
+  margin: var(--space-1) 0 var(--space-2);
+}
+.empty-chat-coldload {
+  margin-top: var(--space-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* Model could not start */
+.backend-recovery {
+  flex-basis: 100%;
+  margin: var(--space-2) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius);
+  background: var(--danger-bg);
+  font-size: var(--fs-sm);
+}
+.backend-recovery-head,
+.backend-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.backend-recovery-head {
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+}
+.backend-recovery-dismiss {
+  padding: 2px 7px;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.backend-recovery-dismiss:hover {
+  background: var(--surface-hover);
+}
+.backend-recovery-hint {
+  margin: var(--space-2) 0 0;
+  overflow-wrap: anywhere;
+}
+.backend-recovery-log pre {
+  max-height: 180px;
+  overflow: auto;
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+}
+
+/* Diagnostics */
+.diag-health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.diag-health-list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-sm);
+}
+.diag-health-list li {
+  display: grid;
+  grid-template-columns: 130px 90px 1fr;
+  gap: var(--space-2);
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.diag-health-state,
+.diag-health-reason {
+  color: var(--text-2);
+}
+
+/* Setup */
+.setup-wizard-lead-badge {
+  display: inline-block;
+  margin-left: var(--space-2);
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  background: var(--accent-bg);
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+}
+.setup-wizard-coldload-note {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.setup-wizard-fastpath {
+  padding: 6px 12px;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.setup-wizard-fastpath:hover {
+  background: var(--surface-hover);
+}
+
+/* Settings, Privacy, Parameters */
+.privacy-share-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 0;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.routes-tester-hint {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.params-imported-prompt {
+  max-height: 160px;
+  overflow: auto;
+  margin: var(--space-2) 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.image-error-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  font-size: var(--fs-sm);
+}
+
+/* Before a Flow runs */
+.wf-prerun-request {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  resize: vertical;
+}
+.wf-prerun-request:focus {
+  border-color: var(--accent);
+}
+.wf-prerun-command {
+  max-height: 160px;
+  overflow: auto;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rag-stale-badge {
+  margin-left: 6px;
+  padding: 0 7px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-full);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: var(--fs-2xs);
+  vertical-align: middle;
+}
+
+/* Export menu */
+.export-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+.export-menu,
+.export-saved {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: var(--z-popover);
+  margin-top: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-toast);
+}
+.export-menu {
+  min-width: 180px;
+  padding: 4px;
+}
+.export-menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--text);
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.export-menu-item:hover {
+  background: var(--surface-hover);
+}
+.export-saved {
+  width: max-content;
+  max-width: 320px;
+  padding: 6px 10px;
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.rag-folder-row {
+  display: flex;
+  gap: var(--space-2);
+}
+.rag-folder-row > input {
+  flex: 1;
+  min-width: 0;
+}

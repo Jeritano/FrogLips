@@ -34,6 +34,7 @@ import {
 } from "../lib/mcp-servers";
 import { TOOL_REGISTRY, type ToolCategory } from "../lib/agent-loop/tool-registry";
 import { EmptyState } from "./EmptyState";
+import { useModalA11y } from "../lib/use-modal-a11y";
 import { McpView } from "./McpView";
 import { McpToolReviewPanel } from "./McpToolReview";
 import type {
@@ -96,10 +97,6 @@ export function SkillsToolsView() {
     setErr(null);
   }, []);
 
-  // The hub renders its own in-pane tab/search bar rather than portaling into
-  // the shared `#mcp-topbar-slot`. The slot is deliberately LEFT FREE so the
-  // embedded <McpView/> (opened from "Browse / add servers") can portal ITS
-  // Installed/Browse tabs there without colliding with the hub's bar.
   const tabBar = (
     <div className="st-tabs" role="tablist" aria-label="Skills & Tools">
       <button
@@ -1083,13 +1080,10 @@ function ToolsetsTab({
   );
 }
 
-/**
- * Overlay that embeds the existing <McpView/> so the registry browse + add /
- * connect / OAuth flow is reused verbatim (never re-implemented). McpView
- * portals its own tab bar into `#mcp-topbar-slot`, which exists while this hub
- * is the active view, so its Installed/Browse tabs render in the header row.
- */
+/** The MCP server window: installed servers, the registries, adding by hand. */
 function McpBrowseOverlay({ onClose }: { onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalA11y({ open: true, onClose, containerRef: ref });
   return (
     <div
       className="cs-body-overlay"
@@ -1100,6 +1094,7 @@ function McpBrowseOverlay({ onClose }: { onClose: () => void }) {
       role="dialog"
       aria-modal="true"
       aria-label="Browse and add MCP servers"
+      ref={ref}
     >
       <div className="cs-body-box cs-body-box--wide">
         <header className="cs-body-header">

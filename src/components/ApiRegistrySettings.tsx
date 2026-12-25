@@ -200,11 +200,7 @@ export function ApiRegistrySettings() {
           </div>
         </div>
       ) : (
-        <button
-          type="button"
-          className="api-add"
-          onClick={() => setDraft(blankDraft())}
-        >
+        <button type="button" onClick={() => setDraft(blankDraft())}>
           + Add API
         </button>
       )}

@@ -1,6 +1,7 @@
 import { isOllamaCloudModel } from "../lib/model-locality";
 import { useCallback, useRef, useState } from "react";
 import { streamChat } from "../lib/mlx-client";
+import { runContextTokens } from "../lib/model-context-lookup";
 import { streamOllamaPlain } from "../lib/ollama-plain-client";
 import { streamNativeChat } from "../lib/native-client";
 import { streamCustomChat } from "../lib/custom-client";
@@ -11,6 +12,7 @@ import {
 import type { ReplyUsage } from "../lib/mlx-client";
 import { buildReplyStat, type ReplyStat } from "../lib/reply-stats";
 import { logDiag } from "../lib/diagnostics";
+import { DEFAULT_PROMPT } from "../lib/model-identity";
 import { wireHistory } from "../lib/agent-loop/wire-messages";
 import type { Message, ServerStatus } from "../types";
 
@@ -199,7 +201,6 @@ async function runColumn(
   history: Message[],
   status: ServerStatus,
   params: CompareParams,
-  sendCtx: number | undefined,
   keepAlive: string | undefined,
   signal: AbortSignal,
   setColumns: React.Dispatch<React.SetStateAction<CompareColumn[]>>,
@@ -238,7 +239,7 @@ async function runColumn(
       history,
       status,
       params,
-      sendCtx,
+      await runContextTokens(target.model, target.backend),
       keepAlive,
       signal,
     );
@@ -323,14 +324,18 @@ export function useCompare(): UseCompare {
       };
       // The same wire pass as a plain send: dropped files fenced, role tokens
       // inert, imported rows without hidden characters.
-      const compareHistory: Message[] = wireHistory([...history, userTurn]);
+      const instructions: Message[] = history.some((m) => m.role === "system")
+        ? []
+        : [{ conversation_id: 0, role: "system", content: DEFAULT_PROMPT }];
+      const compareHistory: Message[] = wireHistory([
+        ...instructions,
+        ...history,
+        userTurn,
+      ]);
 
       // host/port come from the live running status (loopback backends need the
-      // real mlx/ollama address). Context budgeting is intentionally skipped —
-      // compare is short and exploratory, and reusing applyContextBudget would
-      // add a per-column dependency for little gain. Long histories still
-      // stream; the daemon truncates as it would for any over-budget prompt.
-      const sendCtx = undefined;
+      // real mlx/ollama address). A history over the model's
+      // window is not shortened here, unlike in a normal send.
       const keepAlive = "30m";
 
       try {
@@ -341,7 +346,6 @@ export function useCompare(): UseCompare {
               compareHistory,
               status,
               params,
-              sendCtx,
               keepAlive,
               ctrl.signal,
               setColumns,

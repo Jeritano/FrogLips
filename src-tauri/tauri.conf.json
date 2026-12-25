@@ -15,13 +15,17 @@
         "title": "",
         "width": 800,
         "height": 600,
+        "minWidth": 640,
+        "minHeight": 480,
+        "dragDropEnabled": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {
           "x": 19,
           "y": 36
         },
-        "visible": false
+        "visible": false,
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {

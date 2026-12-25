@@ -291,7 +291,7 @@ export function SetupWizard({ onDone }: Props) {
       hint: "Apple's MLX framework, installed via pip.",
       installAction: {
         kind: "inline",
-        text: "Run: python3 -m pip install mlx-lm — then re-run setup.",
+        text: "Run in Terminal: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
       },
     },
     {
@@ -396,7 +396,7 @@ export function SetupWizard({ onDone }: Props) {
                       hint: "Installed, but the daemon isn't running.",
                       installAction: {
                         kind: "inline",
-                        text: "Run: ollama serve — then re-run setup.",
+                        text: "Open the Ollama app, or run in Terminal: ollama serve",
                       },
                     }
                   : p,
@@ -672,21 +672,27 @@ export function SetupWizard({ onDone }: Props) {
                       )}
                     </td>
                     <td>
-                      {p.installAction === null && (
+                      {p.available === true && (
                         <span className="setup-wizard-action-none">
-                          Already available
+                          Ready to use
                         </span>
                       )}
-                      {p.installAction?.kind === "url" && (
-                        <button
-                          className="setup-wizard-install-btn"
-                          onClick={() => handleInstall(p.installAction)}
-                          disabled={p.available === true}
-                        >
-                          Install…
-                        </button>
+                      {p.available === false && p.installAction === null && (
+                        <span className="setup-wizard-action-none">
+                          Not available on this Mac
+                        </span>
                       )}
-                      {p.installAction?.kind === "inline" && (
+                      {p.available === false &&
+                        p.installAction?.kind === "url" && (
+                          <button
+                            className="setup-wizard-install-btn"
+                            onClick={() => handleInstall(p.installAction)}
+                          >
+                            Install…
+                          </button>
+                        )}
+                      {p.available === false &&
+                        p.installAction?.kind === "inline" && (
                         <code
                           className="setup-wizard-install-inline"
                           title={p.installAction.text}

@@ -58,10 +58,30 @@ function navigate(view: string) {
   );
 }
 
+function PalettePointer() {
+  return (
+    <div className="empty-chat-pointer">
+      <strong>⌘K</strong> opens the command palette when you are not typing in a
+      text box.{" "}
+      <button
+        type="button"
+        className="empty-chat-tour-link"
+        data-testid="empty-chat-tour-link"
+        onClick={() => startFirstRunTour()}
+      >
+        Take a tour
+      </button>
+    </div>
+  );
+}
+
 export function EmptyChatLanding({
   modelReady = true,
+  ownWindow = false,
 }: {
   modelReady?: boolean;
+  /** A chat in its own window has no other views and no tour to go to. */
+  ownWindow?: boolean;
 }) {
   // True only when we POSITIVELY confirmed zero installed models — default
   // false so users with models never see a flash of the download card. Only
@@ -122,18 +142,7 @@ export function EmptyChatLanding({
           The first load downloads the weights and warms the model — give it a
           minute. Later loads skip the download.
         </div>
-        <div className="empty-chat-pointer">
-          <strong>⌘K</strong> opens the command palette when you are not typing
-          in a text box.{" "}
-          <button
-            type="button"
-            className="empty-chat-tour-link"
-            data-testid="empty-chat-tour-link"
-            onClick={() => startFirstRunTour()}
-          >
-            Take a tour
-          </button>
-        </div>
+        {!ownWindow && <PalettePointer />}
 
         {browserOpen && (
           <Suspense
@@ -163,8 +172,10 @@ export function EmptyChatLanding({
       <div className="empty-chat-tagline">{TAGLINE}</div>
       <div className="empty-chat-sub">
         {modelReady
-          ? "Pick a lane:"
-          : "First, pick a model in the top bar and press Start — then pick a lane:"}
+          ? ownWindow
+            ? "Ask anything:"
+            : "Pick a lane:"
+          : `First, pick a model in the top bar and press Start${ownWindow ? "." : " — then pick a lane:"}`}
       </div>
 
       <div className="launchpad-cards">
@@ -191,49 +202,53 @@ export function EmptyChatLanding({
             for your approval unless you allow them ahead of time.
           </span>
         </button>
-        <button
-          type="button"
-          className="launchpad-card"
-          data-testid="launchpad-flows"
-          onClick={() => navigate("workflows")}
-        >
-          <span className="launchpad-icon">
-            <Zap size={18} />
-          </span>
-          <span className="launchpad-title">Build a Flow</span>
-          <span className="launchpad-desc">
-            Chain models with MoA, critic loops and cascades — small models,
-            punching up.
-          </span>
-        </button>
-        <button
-          type="button"
-          className="launchpad-card"
-          data-testid="launchpad-table"
-          onClick={() => navigate("roundtable")}
-        >
-          <span className="launchpad-icon">
-            <Users size={18} />
-          </span>
-          <span className="launchpad-title">Open the Table</span>
-          <span className="launchpad-desc">
-            Seat several models for a debate, brainstorm or interview.
-          </span>
-        </button>
-        <button
-          type="button"
-          className="launchpad-card"
-          data-testid="launchpad-knowledge"
-          onClick={() => navigate("knowledge")}
-        >
-          <span className="launchpad-icon">
-            <BookOpen size={18} />
-          </span>
-          <span className="launchpad-title">Search your knowledge</span>
-          <span className="launchpad-desc">
-            Index folders for retrieval and search your past chats.
-          </span>
-        </button>
+        {!ownWindow && (
+          <>
+            <button
+              type="button"
+              className="launchpad-card"
+              data-testid="launchpad-flows"
+              onClick={() => navigate("workflows")}
+            >
+              <span className="launchpad-icon">
+                <Zap size={18} />
+              </span>
+              <span className="launchpad-title">Build a Flow</span>
+              <span className="launchpad-desc">
+                Chain models with MoA, critic loops and cascades — small models,
+                punching up.
+              </span>
+            </button>
+            <button
+              type="button"
+              className="launchpad-card"
+              data-testid="launchpad-table"
+              onClick={() => navigate("roundtable")}
+            >
+              <span className="launchpad-icon">
+                <Users size={18} />
+              </span>
+              <span className="launchpad-title">Open the Table</span>
+              <span className="launchpad-desc">
+                Seat several models for a debate, brainstorm or interview.
+              </span>
+            </button>
+            <button
+              type="button"
+              className="launchpad-card"
+              data-testid="launchpad-knowledge"
+              onClick={() => navigate("knowledge")}
+            >
+              <span className="launchpad-icon">
+                <BookOpen size={18} />
+              </span>
+              <span className="launchpad-title">Search your knowledge</span>
+              <span className="launchpad-desc">
+                Index folders for retrieval and search your past chats.
+              </span>
+            </button>
+          </>
+        )}
       </div>
 
       <div className="empty-chat-chips">
@@ -250,18 +265,7 @@ export function EmptyChatLanding({
           </button>
         ))}
       </div>
-      <div className="empty-chat-pointer">
-        <strong>⌘K</strong> opens the command palette when you are not typing in
-        a text box.{" "}
-        <button
-          type="button"
-          className="empty-chat-tour-link"
-          data-testid="empty-chat-tour-link"
-          onClick={() => startFirstRunTour()}
-        >
-          Take a tour
-        </button>
-      </div>
+      {!ownWindow && <PalettePointer />}
     </div>
   );
 }

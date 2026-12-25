@@ -229,13 +229,6 @@
 .knowledge-tab.sel {
   font-weight: var(--fw-semibold);
 }
-.rag-title {
-  font-size: var(--fs-xs);
-  font-weight: var(--fw-bold);
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--text-3);
-}
 .rag-search-query:focus,
 .rag-search-corpus:focus {
   outline: none;

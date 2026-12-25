@@ -7,14 +7,6 @@
  */
 
 /* ── RagPanel ── */
-.rag-title {
-  margin: 8px 0;
-}
-.rag-intro {
-  font-size: var(--fs-sm);
-  opacity: 0.75;
-  margin: 4px 0 12px;
-}
 .rag-msg {
   font-size: var(--fs-sm);
   margin-bottom: 8px;
@@ -31,13 +23,6 @@
   grid-template-columns: 1fr;
   gap: 6px;
   margin-bottom: 16px;
-  border-radius: var(--radius-xs);
-  outline: none;
-  padding: 0;
-}
-.rag-ingest-form.drag-over {
-  padding: 4px;
-  outline: 2px dashed var(--accent);
 }
 
 .rag-corpora {
@@ -263,7 +248,7 @@
 }
 .diag-footer {
   font-size: var(--fs-xs);
-  padding: 6px 0;
+  padding: 6px 18px 12px;
   color: var(--text-muted);
 }
 

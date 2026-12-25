@@ -50,6 +50,8 @@ static CATALOGUE_HTTP: SharedClient = SharedClient::new(|b| {
 
 /// The OpenRouter catalogue is about 1 MiB.
 const CATALOGUE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// A run waits for this answer once, so a silent server must not hold it long.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Hard cap on the accumulated reply, mirroring the quick-prompt ceiling.
 /// A hostile or buggy endpoint could stream unbounded bytes; 8 MiB is far
@@ -772,6 +774,76 @@ pub async fn list_openrouter_models() -> Result<Vec<OpenRouterModel>, String> {
     Ok(out)
 }
 
+/// Names servers use for the size of a model's context window: OpenRouter and
+/// Together, Groq, vLLM, LM Studio.
+const WINDOW_KEYS: [&str; 4] = [
+    "context_length",
+    "context_window",
+    "max_model_len",
+    "max_context_length",
+];
+
+/// The context window a `/v1/models` answer gives for `model`.
+fn window_in_listing(listing: &serde_json::Value, model: &str) -> Option<u64> {
+    let rows = listing
+        .get("data")
+        .unwrap_or(listing)
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(|id| id.as_str()) == Some(model))?;
+    WINDOW_KEYS
+        .iter()
+        .find_map(|k| rows.get(k).and_then(|v| v.as_u64()))
+        .filter(|n| *n > 0)
+}
+
+/// What a server says about a model: `model` is an OpenRouter catalogue id, or
+/// for a custom backend the backend's id. Empty when it does not say.
+pub async fn reported_metadata(model: &str, backend: &str) -> crate::models::ModelMetadata {
+    let mut out = crate::models::ModelMetadata::default();
+    if backend == OPENROUTER_ID {
+        let row = list_openrouter_models()
+            .await
+            .ok()
+            .and_then(|all| all.into_iter().find(|m| m.id == model));
+        if let Some(m) = row {
+            out.context_length = Some(m.context_length).filter(|n| *n > 0);
+            out.vision = Some(m.vision);
+            out.source = OPENROUTER_ID.into();
+        }
+        return out;
+    }
+    match listed_window(model).await {
+        Ok(Some(n)) => {
+            out.context_length = Some(n);
+            out.source = "custom".into();
+        }
+        Ok(None) => {}
+        Err(e) => tracing::info!("custom backend model list: {e}"),
+    }
+    out
+}
+
+async fn listed_window(backend_id: &str) -> Result<Option<u64>> {
+    let b = resolve_backend(backend_id)?;
+    let mut req = client_for(&b.base, b.reach)
+        .await?
+        .get(format!("{}/v1/models", b.base))
+        .timeout(LISTING_TIMEOUT);
+    if let Some(k) = b.key.as_deref().filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(k);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow!(unreachable_message(&b.base, &e)))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("{} from its model list", resp.status()));
+    }
+    let listing = net::read_json_capped(resp, CATALOGUE_MAX_BYTES).await?;
+    Ok(window_in_listing(&listing, &b.model))
+}
+
 /// Store the OpenRouter API key in the Keychain (under `OPENROUTER_ID`).
 /// Empty string clears it. The key never crosses back to the webview.
 pub fn set_openrouter_key(key: &str) -> Result<(), String> {
@@ -798,6 +870,25 @@ pub fn has_openrouter_key() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_is_read_from_the_row_of_the_model() {
+        let listing = serde_json::json!({"data": [
+            {"id": "a", "context_length": 1000},
+            {"id": "b", "context_window": 131072},
+            {"id": "c", "max_model_len": 32768},
+            {"id": "d"},
+            {"id": "e", "context_length": 0},
+        ]});
+        assert_eq!(window_in_listing(&listing, "b"), Some(131_072));
+        assert_eq!(window_in_listing(&listing, "c"), Some(32_768));
+        for none in ["d", "e", "missing"] {
+            assert_eq!(window_in_listing(&listing, none), None, "{none}");
+        }
+        // Together answers with the bare list.
+        assert_eq!(window_in_listing(&listing["data"], "a"), Some(1000));
+        assert_eq!(window_in_listing(&serde_json::json!({}), "a"), None);
+    }
 
     #[test]
     fn a_backend_id_two_entries_share_is_refused() {

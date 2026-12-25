@@ -40,6 +40,7 @@ import { DetachedChatView } from "./components/DetachedChatView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { installPasteRecorder } from "./lib/agent-loop/pasted-text";
 import { installExactInputs } from "./lib/exact-inputs";
+import { ignoreStrayDrops } from "./lib/stray-drops";
 import { recordBootTiming } from "./lib/diagnostics";
 import "./App.css";
 
@@ -47,6 +48,7 @@ import "./App.css";
 // text is not treated as named by the user.
 installPasteRecorder();
 installExactInputs();
+ignoreStrayDrops();
 
 // The dedicated entry IS the detached window, so it implies `detached=1` even
 // when the URL only carries `?conversation_id=NN`. Rather than re-implement the

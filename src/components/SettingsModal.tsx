@@ -487,9 +487,7 @@ export function SettingsModal({
                 <CustomBackendsSettings onChanged={onBackendsChanged} />
               </>
             )}
-            {pane === "routes" && (
-              <RoutesSettings status={status} onClose={onClose} />
-            )}
+            {pane === "routes" && <RoutesSettings status={status} />}
             {pane === "apis" && <ApiRegistrySettings />}
           </div>
         </div>

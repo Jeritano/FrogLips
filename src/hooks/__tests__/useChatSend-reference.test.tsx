@@ -55,6 +55,8 @@ vi.mock("../../lib/native-client", () => ({
 type AgentOpts = {
   messages: { id?: number; role: string; content: string }[];
   onUpdate: (m: unknown[]) => void;
+  onAssistantDelta: (d: string) => void;
+  signal: AbortSignal;
 };
 const runAgentLoop = vi.fn(async (_o: AgentOpts): Promise<string | null> => null);
 vi.mock("../../lib/agent-loop", () => ({
@@ -277,5 +279,30 @@ describe("useChatSend reference data", () => {
     expect(shown.some((m) => m.content === "ok")).toBe(true);
     expect(shown.find((m) => m.role === "user")?.content).toBe("remind me");
     expect(shown.some((m) => m.content.includes("MEMORY-TEXT"))).toBe(false);
+  });
+
+  it.each([
+    ["Half a repl", "Half a repl", "Half a repl\n\n[stopped]"],
+    ["", "[stopped before response]", "[stopped before response]"],
+  ])("agent mode: Stop keeps what was written (%j)", async (typed, saved, shown) => {
+    const { api } = await import("../../lib/tauri-api");
+    vi.mocked(api.addMessage).mockClear();
+    runAgentLoop.mockImplementation(async (o: AgentOpts) => {
+      if (typed) o.onAssistantDelta(typed);
+      captured!.abort();
+      expect(o.signal.aborted).toBe(true);
+      return null;
+    });
+    const setMessages = vi.fn();
+    await render(makeConfig({ agentMode: true, routingEnabled: false, setMessages }));
+    await act(async () => {
+      await captured!.send("tell me a story");
+    });
+    expect(vi.mocked(api.addMessage).mock.calls.pop()?.slice(1, 3)).toEqual([
+      "assistant",
+      saved,
+    ]);
+    const append = setMessages.mock.calls.pop()![0] as (m: unknown[]) => { content: string }[];
+    expect(append([]).map((m) => m.content)).toEqual([shown]);
   });
 });

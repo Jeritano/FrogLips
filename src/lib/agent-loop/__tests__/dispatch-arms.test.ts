@@ -218,6 +218,22 @@ describe("executeTool: arm routing (sample one per category)", () => {
     expect(JSON.parse(out).ok).toBe(false);
   });
 
+  it("'update_plan' accepts other words for done and in progress", async () => {
+    const out = await executeTool("update_plan", {
+      plan: ["completed", "Finished", "in-progress", "In Progress", "later"].map(
+        (status) => ({ step: "s", status }),
+      ),
+    });
+    const { plan } = JSON.parse(out) as { plan: { status: string }[] };
+    expect(plan.map((p) => p.status)).toEqual([
+      "done",
+      "done",
+      "in_progress",
+      "in_progress",
+      "pending",
+    ]);
+  });
+
   it("'update_plan' normalizes + echoes the plan with no IPC", async () => {
     const out = await executeTool("update_plan", {
       plan: [

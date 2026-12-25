@@ -44,6 +44,7 @@ import {
   type PaletteAction,
 } from "./components/CommandPalette";
 import { FirstRunTour, startFirstRunTour } from "./components/FirstRunTour";
+import { topOfBranches } from "./lib/branches";
 import { api } from "./lib/tauri-api";
 import { releaseEarlierPageRuns } from "./lib/run-lease";
 import { applyAllAppearance } from "./lib/appearance";
@@ -1647,14 +1648,6 @@ function App() {
             data-testid="workflow-topbar-slot"
             hidden={view !== "workflows"}
           />
-          {/* Tools view portals its tabs + "Add manually" here so they share
-              this header row with the theme toggle (no second stacked bar). */}
-          <div
-            id="mcp-topbar-slot"
-            className="topbar-slot"
-            data-testid="mcp-topbar-slot"
-            hidden={view !== "mcp"}
-          />
           {/* Roundtable view portals its title + presets/Reset (or live
               meter/actions) here so they share the theme-toggle's row. */}
           <div
@@ -1778,6 +1771,7 @@ function App() {
               </button>
             </div>
             <MemoryPanel
+              startOpen
               refreshToken={memoryTick}
               workspaceRoot={panelWorkspace}
               conversationId={current?.id ?? null}
@@ -1828,8 +1822,9 @@ function App() {
       {/* First-run guided tour (W5B). Self-gating: auto-opens once for a fresh
           user (localStorage `froglips.tourSeen`), never for returning users
           (App seeds the flag above), and re-openable via the palette / landing
-          link. Always skippable — it never blocks the UI. */}
-      <FirstRunTour />
+          link. Always skippable — it never blocks the UI. Waits for the
+          setup wizard, so a new user never gets two dialogs at once. */}
+      {wizardOpen === false && <FirstRunTour />}
       {shortcutsOpen && (
         <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />
       )}
@@ -1850,7 +1845,7 @@ function App() {
           <ForkTreeModal
             open={forkTreeOpen}
             onClose={() => setForkTreeOpen(false)}
-            rootId={current?.id ?? null}
+            rootId={current ? topOfBranches(current.id, conversations) : null}
             onSelect={(id) => {
               const c = conversations.find((x) => x.id === id);
               if (c) setCurrent(c);

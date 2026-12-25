@@ -8,7 +8,7 @@ import type { ForkTree } from "../types";
 interface Props {
   open: boolean;
   onClose: () => void;
-  /** The conversation id used as the root for the tree query. */
+  /** Where the tree starts: the original chat the current one came from. */
   rootId: number | null;
   /** Called when the user picks a node — host should switch the active conv. */
   onSelect: (id: number) => void;
@@ -37,11 +37,6 @@ export function ForkTreeModal({ open, onClose, rootId, onSelect }: Props) {
     let cancelled = false;
     setLoading(true);
     setErr(null);
-    // If the current conversation is itself a branch we still call with its
-    // id as the root — the backend treats any conv as a valid root and walks
-    // its descendants. Users wanting "show me from the top" can navigate to
-    // the originating root manually; we don't auto-walk upward here because
-    // a conversation may be reachable from multiple paths after edits.
     api
       .conversationForkTree(rootId)
       .then((t) => {

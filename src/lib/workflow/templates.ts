@@ -196,7 +196,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           preset: "summarizer",
           prompt:
             "Write a tight, well-structured brief from the verified facts. Lead with the answer, then supporting points, then a Sources list. No fluff.",
-          tools: [],
+          tools: ["read_file"],
         }),
       ],
       edges: chain(["r1", "r2", "r3"]),
@@ -248,21 +248,21 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           preset: "general",
           prompt:
             "Propose the most PRACTICAL approach to the user's goal — what ships fastest with least risk. Be concrete.",
-          tools: [],
+          tools: ["workflow_get"],
         }),
         card("b2", 320, {
           name: "Ambitious",
           preset: "general",
           prompt:
             "You're given a pragmatic proposal. Now propose a MORE AMBITIOUS alternative — ignore short-term cost, aim for the best possible outcome — and name what it buys over the pragmatic one.",
-          tools: [],
+          tools: ["workflow_get"],
         }),
         card("b3", 640, {
           name: "Synthesize",
           preset: "summarizer",
           prompt:
             "You're given a pragmatic proposal and an ambitious alternative. Merge their best ideas into one recommended plan, stating the trade-off you chose and why.",
-          tools: [],
+          tools: ["workflow_get"],
         }),
       ],
       edges: chain(["b1", "b2", "b3"]),
@@ -288,7 +288,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
           preset: "summarizer",
           prompt:
             "From the project map, write a clear overview: what it does, the main components, and how to get started. Aimed at a new contributor.",
-          tools: [],
+          tools: ["read_file"],
         }),
       ],
       edges: chain(["s1", "s2"]),

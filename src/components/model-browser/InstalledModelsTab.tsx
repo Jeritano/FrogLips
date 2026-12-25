@@ -83,10 +83,7 @@ export function InstalledModelsTab({
         </div>
       )}
       {installedOllama
-        .filter(
-          (m) =>
-            !query.trim() || m.id.toLowerCase().includes(query.toLowerCase()),
-        )
+        .filter((m) => m.id.toLowerCase().includes(query.trim().toLowerCase()))
         .map((m) => {
           const isDeleting = deleting === m.id;
           const err = errors.get(m.id);
@@ -123,10 +120,10 @@ export function InstalledModelsTab({
               </div>
               <div className="mb-card-actions">
                 <span className="mb-card-size">
-                  {m.size_bytes > 0
-                    ? fmtBytes(m.size_bytes)
-                    : isCloud
-                      ? "cloud"
+                  {isCloud
+                    ? "Runs online"
+                    : m.size_bytes > 0
+                      ? fmtBytes(m.size_bytes)
                       : "—"}
                 </span>
                 <button
@@ -155,10 +152,7 @@ export function InstalledModelsTab({
         </div>
       )}
       {installedMlx
-        .filter(
-          (m) =>
-            !query.trim() || m.id.toLowerCase().includes(query.toLowerCase()),
-        )
+        .filter((m) => m.id.toLowerCase().includes(query.trim().toLowerCase()))
         .map((m) => {
           const isDeleting = deleting === m.id;
           const err = errors.get(m.id);
@@ -219,9 +213,8 @@ export function InstalledModelsTab({
       {ggufInstalled
         .filter(
           (f) =>
-            !query.trim() ||
-            f.filename.toLowerCase().includes(query.toLowerCase()) ||
-            f.repo.toLowerCase().includes(query.toLowerCase()),
+            f.filename.toLowerCase().includes(query.trim().toLowerCase()) ||
+            f.repo.toLowerCase().includes(query.trim().toLowerCase()),
         )
         .map((f) => {
           const id = `gguf:${f.repo}/${f.filename}`;

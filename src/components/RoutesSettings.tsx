@@ -36,7 +36,8 @@ export function RoutesSettings({
   onClose,
 }: {
   status: ServerStatus | null;
-  onClose: () => void;
+  /** Shows a close button; left out where the panel is part of a window. */
+  onClose?: () => void;
 }) {
   const [configs, setConfigs] = useState(() => loadConfigs());
   const [activeId, setActiveId] = useState<string | null>(() =>
@@ -127,14 +128,16 @@ export function RoutesSettings({
     <div className="routes-panel">
       <div className="routes-panel-head">
         <span className="routes-panel-title">Router configurations</span>
-        <button
-          type="button"
-          className="wf-form-close"
-          onClick={onClose}
-          aria-label="Close"
-        >
-          <X size={16} />
-        </button>
+        {onClose && (
+          <button
+            type="button"
+            className="wf-form-close"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <X size={16} />
+          </button>
+        )}
       </div>
 
       {/* ── Configuration switcher + actions ── */}

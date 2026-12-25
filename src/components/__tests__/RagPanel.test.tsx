@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(async () => "/tmp/work/frogs"),
+}));
 vi.mock("../../lib/tauri-api", () => {
   return {
     api: {
@@ -33,6 +36,9 @@ vi.mock("../../lib/tauri-api", () => {
         },
       ]),
       ragDeleteCorpus: vi.fn(async () => undefined),
+      agentWorkspaceStatus: vi.fn(async () => ({
+        workspace_root: "/tmp/work",
+      })),
     },
   };
 });
@@ -57,7 +63,7 @@ describe("RagPanel", () => {
     });
     await flush();
 
-    expect(container.textContent).toContain("Project knowledge");
+    expect(container.textContent).toContain("Ingest folder");
     // Ingest button is present
     const ingestBtn = container.querySelector(
       '[data-testid="rag-ingest"]',
@@ -67,6 +73,37 @@ describe("RagPanel", () => {
 
     // After listing, mocked corpus appears
     expect(container.textContent).toContain("demo-proj");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("fills in the folder picked in the system window", async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RagPanel />);
+    });
+    await flush();
+    const at = <T extends Element>(id: string) =>
+      container.querySelector(`[data-testid="${id}"]`) as unknown as T;
+
+    await act(async () => {
+      at<HTMLButtonElement>("rag-choose-folder").click();
+      await vi.waitFor(() => expect(open).toHaveBeenCalled());
+    });
+    await flush();
+
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ directory: true, defaultPath: "/tmp/work" }),
+    );
+    expect(at<HTMLInputElement>("rag-root").value).toBe("/tmp/work/frogs");
+    expect(at<HTMLInputElement>("rag-name").value).toBe("frogs");
+    expect(at<HTMLButtonElement>("rag-ingest").disabled).toBe(false);
 
     await act(async () => {
       root.unmount();

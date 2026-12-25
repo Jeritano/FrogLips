@@ -12,6 +12,9 @@ The agent can build and try out a whole project: a new `.env` file, web apps on
 your Mac, programs that use your Ollama models, and opening the result for you.
 Each of these asks you every time, whatever else you approved.
 
+Every page, button and tool was also tried by hand, and what did not work was
+fixed.
+
 ### Added
 
 - **Open what it built.** The agent can show you a finished file, page or local
@@ -33,6 +36,20 @@ Each of these asks you every time, whatever else you approved.
 
 - The **Coder** preset can start web apps in the background, look at them in the
   hidden browser and offer to open the result for you.
+- **Flows ask before they start.** When you run a Flow whose cards may use tools
+  they are not set to use without asking, one window lists those tools and
+  allows them for that run only. Before, the run stopped with an error.
+  "Test this card" asks the same way. Scheduled runs still refuse such tools.
+- A Flow written for "your question" has a box for that question in the same
+  window.
+- The app starts with the model you used last. The quick prompt (⇧⌘L) uses it
+  too when no model is running.
+- Copy, Regenerate, Edit, Fork and Pin are in a row under each message, so the
+  text has the full width. Pin says where the text is remembered in words.
+- The MCP browser searches the whole official registry, shows more on request,
+  and names the values a server needs before you connect. PulseMCP is gone: it
+  shut down the service the app used.
+- Replies, agent runs and Flows keep going while the window is hidden.
 
 ### Fixed
 
@@ -40,6 +57,44 @@ Each of these asks you every time, whatever else you approved.
   you or the agent stop them, or the app quits, for up to 12 hours, so a
   development server the agent starts stays up.
 - Commands the agent started no longer keep running after you quit the app.
+
+Chat:
+
+- Files dragged from Finder onto the message box were ignored. They are attached
+  now, and a file dropped beside the box no longer does anything.
+- Large photos were refused; they are now made smaller. iPhone photos (HEIC) can
+  be attached. A PDF or program file was pasted as unreadable text; the app now
+  says it can't be attached.
+- **Open in new window** showed an error instead of the chat.
+- A message sent while the model was stopped was lost.
+- Changing from one of your own servers to another model kept the old one.
+- **Stop** threw away what the agent had already written.
+- In a low window the welcome page pushed the message box out of view, and long
+  model names pushed the buttons beside them out of the window.
+
+Agent:
+
+- Agents, Flows and subagents on cloud models and your own servers kept only
+  about 8,000 tokens of a conversation. They now use what the model reports, up
+  to 131,072, and 32,768 when it reports nothing.
+- Screenshots went to models that cannot see pictures, which made them fail.
+- Clicks in the hidden browser wait for the page they open.
+
+Other pages:
+
+- The MCP window hid its tabs and **+ Add manually**, so no server could be
+  added by hand.
+- Knowledge, Memories, forks, diagnostics, setup, routes and other windows had
+  buttons and fields without any styling, and some text was cut off.
+- The Table warned about losing changes when there were none.
+- The setup wizard gave an install command for MLX that Homebrew's Python
+  refuses.
+- The guided tour started on top of the setup wizard.
+- Cloud models were listed with a size of a few hundred bytes.
+- Dropping a folder on the Knowledge page did nothing. It has a **Choose
+  folder…** button instead.
+- When the Knowledge page can't index a folder because it is outside the
+  agent's workspace, it says what to do.
 
 ## [0.14.39] — 2026-12-25
 

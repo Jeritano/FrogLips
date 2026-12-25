@@ -100,6 +100,8 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  /* Its long names give way before the buttons beside it leave the window. */
+  min-width: 0;
 }
 
 .model-picker select,
@@ -115,6 +117,10 @@
 }
 
 .model-picker select {
+  width: 248px;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
   padding-right: 28px;
   appearance: none;
   background-image: var(--caret-svg);
@@ -277,7 +283,8 @@
 /* User bubble */
 .message.user {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
   padding: 4px 24px;
 }
 
@@ -299,10 +306,13 @@
 
 /* Assistant row */
 .message.assistant {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 8px 24px;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  column-gap: 12px;
+  padding: 8px 24px 0;
+}
+.message.assistant > .message-tools {
+  grid-column: 2;
 }
 
 .message.assistant::before {
@@ -337,6 +347,7 @@
      keeps pre-wrap via the more-specific .streaming-plain rule below. */
   white-space: normal;
   word-wrap: break-word;
+  min-width: 0;
   /* Tighter measure (~68ch) keeps prose lines in the comfortable reading band
      instead of stretching wide on a maximized window. */
   max-width: 68ch;
@@ -398,58 +409,45 @@
   font-size: var(--fs-xs);
 }
 
-/* Pin-to-memory button */
-.message {
-  position: relative;
+/* What can be done with a message: a row below its text, so the text keeps the
+   full width. Shown for the message under the pointer or with the focus. */
+.message-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 26px;
+}
+.message-tools > * {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+.message:hover .message-tools > *,
+.message:focus-within .message-tools > *,
+.message-tools > .reply-stat,
+.message-tools > :has(.pinned) {
+  opacity: 1;
 }
 .pin-btn {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 28px;
-  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  transition:
-    color 0.15s,
-    background 0.15s;
-}
-.message:hover .pin-btn {
-  display: flex;
 }
 .pin-btn:hover {
   color: var(--text);
   background: var(--surface-2);
 }
 .pin-btn.pinned {
-  display: flex;
-  color: var(--warn-fg);
-}
-.pin-btn.pinned:hover {
   color: var(--warn-fg);
   background: transparent;
   cursor: default;
-}
-.pin-btn:disabled {
-  cursor: default;
-}
-
-.message.user .pin-btn {
-  color: rgba(255, 255, 255, 0.6);
-  right: 8px;
-}
-.message.user .pin-btn:hover {
-  color: #fff;
-  background: var(--overlay-strong);
-}
-.message.user .pin-btn.pinned {
-  color: var(--warn-fg);
 }
 
 .cursor {
@@ -873,6 +871,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  margin-bottom: var(--space-2);
 }
 .routes-panel-title {
   font-weight: 600;
@@ -1025,7 +1024,6 @@
 .reply-stat {
   display: flex;
   gap: 10px;
-  margin-top: 6px;
   font-size: var(--fs-2xs, 10px);
   color: var(--text-muted);
   opacity: 0.8;

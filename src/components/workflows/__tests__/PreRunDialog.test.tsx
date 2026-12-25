@@ -30,7 +30,16 @@ function card(id: string, over: Partial<WorkflowCard> = {}): WorkflowCard {
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
-async function render(check: Omit<PreRunCheck, "approve">) {
+async function render(given: Partial<PreRunCheck>) {
+  const check = {
+    arm: [],
+    request: false,
+    folder: [],
+    web: [],
+    direct: [],
+    root: "/proj",
+    ...given,
+  };
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -78,7 +87,7 @@ describe("PreRunDialog", () => {
     await click(q("wf-prerun-direct"));
     expect(approve.disabled).toBe(false);
     await click(approve);
-    expect(onApprove).toHaveBeenCalledWith(false);
+    expect(onApprove).toHaveBeenCalledWith(false, "");
   });
 
   it("approves a run that only needs the folder and the web choice", async () => {
@@ -91,6 +100,25 @@ describe("PreRunDialog", () => {
     expect(q("wf-prerun-direct")).toBeNull();
     await click(q("wf-prerun-any-site"));
     await click(q("wf-prerun-approve"));
-    expect(onApprove).toHaveBeenCalledWith(true);
+    expect(onApprove).toHaveBeenCalledWith(true, "");
+  });
+
+  it("names the tools a card gets for this run and passes on the request", async () => {
+    const onApprove = await render({
+      arm: [
+        {
+          card: card("Brief", { nodeType: "critic", nodeConfig: { verifyCmd: "npm test" } }),
+          tools: ["write_file", "edit_file"],
+        },
+      ],
+      request: true,
+      lastRequest: "Which frogs climb?",
+    });
+    expect(q("wf-prerun-arm").textContent).toContain("write_file, edit_file");
+    expect(q("wf-prerun-arm").textContent).toContain("in this run only");
+    expect(q("wf-prerun-arm").querySelector("pre")?.textContent).toBe("npm test");
+    expect(q("wf-prerun-request").value).toBe("Which frogs climb?");
+    await click(q("wf-prerun-approve"));
+    expect(onApprove).toHaveBeenCalledWith(false, "Which frogs climb?");
   });
 });

@@ -10,6 +10,9 @@
 
 import type { Message, ServerStatus } from "../../types";
 import { streamChat } from "../mlx-client";
+import { runContextTokens } from "../model-context-lookup";
+import { isOllamaCloudModel } from "../model-locality";
+import { streamOllamaPlain } from "../ollama-plain-client";
 import { streamCustomChat } from "../custom-client";
 import type { Seat } from "./types";
 
@@ -63,6 +66,19 @@ export async function streamSeatTurn(
       });
       break;
     case "ollama":
+      if (!isOllamaCloudModel(seat.model)) {
+        // The same window as in a chat, so the model is not loaded again and
+        // the daemon does not cut the start of a long discussion.
+        stream = streamOllamaPlain("127.0.0.1", 11434, seat.model, messages, {
+          temperature,
+          maxTokens,
+          signal,
+          numCtx: await runContextTokens(seat.model, "ollama"),
+          keepAlive: "30m",
+          askPerson: true,
+        });
+        break;
+      }
       stream = streamChat(ollamaStatus(seat.model), messages, {
         temperature,
         maxTokens,

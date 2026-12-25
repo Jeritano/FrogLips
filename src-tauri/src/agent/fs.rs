@@ -259,7 +259,11 @@ pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
     let canon =
         std::fs::canonicalize(root).map_err(|e| format!("ingest root not accessible: {e}"))?;
     if !within_workspace(&canon) {
-        return Err(format!("ingest root: {}", outside_workspace(&canon)));
+        return Err(format!(
+            "ingest root: {}. Only folders inside the agent's workspace can be indexed: choose \
+             a workspace that holds this folder, then try again.",
+            outside_workspace(&canon)
+        ));
     }
     if is_protected_for_read(&canon) {
         return Err("ingest root is a protected directory".into());
