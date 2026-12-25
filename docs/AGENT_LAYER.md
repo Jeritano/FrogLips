@@ -349,12 +349,12 @@ Move the cursor (hover, no click) / press-drag-release with interpolated interme
 Line-unit scroll at `(x, y)` (cursor is moved there first). `dy > 0` scrolls up.
 
 #### `cu_type(text)` / `cu_key(keys)`
-Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`.
+Type Unicode text (chunked through `CGEventKeyboardSetUnicodeString`) / press a key or shortcut, e.g. `cmd+c`, `cmd+shift+t`, `Return`, `Escape`, arrows, `f1`–`f12`. A shortcut's modifiers are pressed and released as keys of their own, so none stays held for the next action. Refused while Froglips itself is in front with no other app to go to.
 
 #### `cu_cursor_position()`
 Read-only cursor location in display points and (when a screenshot exists) image pixels. Not dangerous; no approval.
 
-The input actions (`cu_move`, `cu_click`, `cu_drag`, `cu_scroll`, `cu_type`, `cu_key`) check macOS Accessibility (`AXIsProcessTrusted`) and **fail closed** with guidance if it isn't granted, rather than silently posting an event the OS drops. `cu_screenshot` needs Screen Recording instead, and `cu_cursor_position` needs neither.
+The input actions (`cu_move`, `cu_click`, `cu_drag`, `cu_scroll`, `cu_type`, `cu_key`) check macOS Accessibility (`AXIsProcessTrusted`) and **fail closed** with guidance if it isn't granted, rather than silently posting an event the OS drops. `cu_screenshot` needs Screen Recording instead (`CGPreflightScreenCaptureAccess`), and `cu_cursor_position` needs neither. Before a screenshot or an input action, an active Froglips activates the app whose window is right behind its own (`give_way`), because approving the step put Froglips in front.
 
 ### Code intelligence (v0.9+)
 

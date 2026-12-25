@@ -479,14 +479,14 @@ function GgufRow({
             title={
               downloading
                 ? "Stop this download"
-                : "Download the file for FrogLips' built-in engine"
+                : "Save the file on this Mac for another program. To use the model in Froglips, choose Get in Ollama"
             }
             onClick={() =>
               downloading ? view.onStop(key) : ctx.onDownloadFile(repo, file.path)
             }
             data-testid={`gguf-download-${repo}-${file.path}`}
           >
-            {downloading ? `Stop${pct !== null ? ` · ${pct}%` : ""}` : "Download"}
+            {downloading ? `Stop${pct !== null ? ` · ${pct}%` : ""}` : "Save file"}
           </button>
         )}
       </div>

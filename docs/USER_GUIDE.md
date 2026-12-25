@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.40 · macOS (Apple Silicon)
+Version 0.14.41 · macOS (Apple Silicon)
 
 ## 1. Install
 
@@ -37,7 +37,7 @@ On first launch the setup wizard offers a starter model for this backend (`Qwen/
 
 1. Pick a starter model in the setup wizard (☰ → **Re-run setup wizard** opens it again). To add other models, use the model dropdown → **⬇ Browse & download models…** (see §4).
 2. Click **+ New chat** in the sidebar.
-3. If no model is running yet, pick one in the model dropdown and click **Start**.
+3. If no model is running yet, pick one in the model dropdown and click **Start**. Models under **Built-in engine** run inside Froglips; the ones under **MLX / HuggingFace** need `mlx-lm`, and the Ollama ones need Ollama.
 4. The first load downloads the weights (a few GB for 1–2B-class models) and warms the model — a progress indicator tracks the download and load, and it can take a minute. After that, type and hit Enter; later loads skip the download.
 
 ## 4. The Model Library
@@ -48,7 +48,7 @@ selector at the top switches between views:
 | Source | What you'll find |
 |---|---|
 | **Installed** | Everything currently downloaded, with sizes and a **Remove** button each. Default view. |
-| **HuggingFace** | Live `huggingface.co/models` search. Search by name or publisher, sort, and filter by format, size, task, app, version type, license, language, access and inference provider, or by any other Hugging Face tag. The filters and the count come from Hugging Face itself, and **Load more** goes on through the results. MLX models have **Download**. GGUF models have **View files**, which lists every `.gguf` file, those in folders too: **Get in Ollama** has Ollama download that version, for chats and the agent, and **Download** saves the file for the built-in engine. Files split into parts have no **Get in Ollama** button, because Ollama does not take them. Other models have **Find versions**, which searches for quantized versions of that model. |
+| **HuggingFace** | Live `huggingface.co/models` search. Search by name or publisher, sort, and filter by format, size, task, app, version type, license, language, access and inference provider, or by any other Hugging Face tag. The filters and the count come from Hugging Face itself, and **Load more** goes on through the results. MLX models have **Download**. GGUF models have **View files**, which lists every `.gguf` file, those in folders too: **Get in Ollama** has Ollama download that version, for chats and the agent, and **Save file** keeps the file on this Mac for another program (Froglips cannot open it by itself). Files split into parts have no **Get in Ollama** button, because Ollama does not take them. Other models have **Find versions**, which searches for quantized versions of that model. |
 | **Catalog** | Curated list of popular Ollama models, Ollama Cloud ones included, with sizes, a fit badge for this Mac's memory, and one-click pull. |
 | **Ollama** | Live search of ollama.com, models shared by its users included, with the site's own ability filters, by popularity or newest first. **Pull** gets the default version; **Choose version** lists every version with its size and context window, cloud versions too. Shows a built-in list when ollama.com can't be reached. |
 | **OpenRouter** | Cloud models served via OpenRouter — select to activate, no local download. |
@@ -308,7 +308,7 @@ The dropdown also lists the Critic, Editor, Skeptic and Summarizer roles, made f
 ### Safety
 
 - Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call asks for your approval unless an advance approval you chose covers it (**Approve all this session**, **Allow remaining routine actions for this task**, a policy entry, or a Flow card's auto-approve box). An `http_request` carrying a request body asks every time in chat too, even when you've approved a session. No advance approval covers `delete_path`, `kill_process`, `agent_undo` or `clipboard_set`: they ask every time, and an auto-approved Flow card refuses the first three.
-- The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`).
+- The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`), and `outside tool` for a tool of an MCP server, which Froglips cannot check.
 - The confirm dialog lists everything the call runs with, in full: the whole command, code or script with its line breaks and working folder, a request's method, headers and body, every argument of an MCP tool, every file a multi-file write or patch touches, for a multi-part edit each edit's replace-every-match setting when it is given, and the whole text a write, edit or patch puts in place, however long (a very long one is shown without colors, never cut short). Hidden, text-direction and control characters appear as labels such as ⟦ZWSP⟧ or ⟦RLO⟧, with a warning. The dialog says which chat, Flow card or subagent asked, and how many more requests are waiting; requests are shown one at a time and each answer goes to the request on screen. **Allow** stays inactive for a moment after a request appears, and on a long request until it has been scrolled to its end with the trackpad, mouse or keyboard (Tab reaches the request so the arrow and Page keys can scroll it). The dialog opens at the top of the request with **Deny** focused, above any panel that is open. Nothing inside the dialog scrolls on its own (a long diff or address makes the dialog itself longer), so the end of the dialog is the end of the request. Pressing Stop answers every waiting request with a refusal.
 - **Questions from the agent** (`ask_user`) open in their own dialog, marked as written by the AI model, in the window whose chat or Flow asked. Do not type passwords, API keys or codes there: an answer that looks like one needs a second click. Choose **Don't answer** to refuse; the agent is told you declined. After you answer a question, every request to a website in that run asks first, even to a site you named or allowed for the run earlier.
 - **"Trust this task" (per-run)** — on a normal-risk confirmation dialog you can tick **Allow remaining routine actions for this task** before clicking **Allow**. For the rest of *that single agent run* routine normal-risk calls (ordinary file writes, reading shell commands such as `git status`) auto-approve so you aren't clicking through each step of a multi-step task. It is scoped to the one run (it resets when the run ends), and it deliberately does NOT cover destructive or privileged calls, irreversible tools, code (`run_code`, background tasks, AppleScript, launching an app, commands that run project scripts such as `npm test`), the `remember`, `clipboard_set`, `open_result`, `workflow_save_skill` and `workflow_delete_skill` tools, a new `.env` file, a web app on this Mac, a program that uses Ollama, MCP tools, or requests to sites you did not name — those always re-confirm. Once files in a project have been changed without asking you (under this option, **Approve all this session → writes/edits** or your policy, in any chat, subagent or Flow card), commands that run project code (`npm test`, `cargo build`, `make …`) ask again in that project, even if you approved them for the session, chose approve-all for commands, or listed them in your policy, because the change may have rewritten what they run. Each such command asks once; after you allow it, it is covered again until the next unasked change. This is remembered across restarts (for the 64 projects most recently changed this way) and in every window, including detached chat windows. The checkbox is hidden on non-normal-risk dialogs so it can never silently waive a dangerous action.
@@ -339,12 +339,12 @@ The cog button next to the Agent toggle opens a panel:
 
 ### Computer Use (macOS desktop control)
 
-Lets the agent **see your screen and drive the mouse + keyboard** to do things no API covers — click through a native app, drag a file. Typed text and key presses go to whichever window has keyboard focus. It's a perceive→act loop: the agent takes a screenshot, looks at it, performs one action, screenshots again. **Off by default**, and wrapped in four independent safety gates.
+Lets the agent **see your screen and drive the mouse + keyboard** to do things no API covers — click through a native app, drag a file. When you allow a step, Froglips gives the screen back to the app that was in front before it, so clicks, typed text and key presses go there. Text and keys are never sent to Froglips itself. When the next step needs your answer, the Froglips icon in the Dock bounces. It's a perceive→act loop: the agent takes a screenshot, looks at it, performs one action, screenshots again. **Off by default**, and wrapped in four independent safety gates.
 
 **Turn it on:**
 
 1. Agent mode → settings (⚙) → check **Computer Use**.
-2. Click **Grant Accessibility…** and add **Froglips** under System Settings → Privacy & Security → **Accessibility**. (The first screenshot also triggers the **Screen Recording** prompt — allow it.) Without these grants every action fails closed with a clear message rather than silently doing nothing. macOS keeps these permissions until you remove them in System Settings → Privacy & Security; remove them when you stop using Computer Use.
+2. Click **Grant Accessibility…** and add **Froglips** under System Settings → Privacy & Security → **Accessibility**. (The first screenshot also triggers the **Screen Recording** prompt — allow it, then quit and reopen Froglips.) Without these grants every action fails closed with a clear message rather than silently doing nothing. macOS keeps these permissions until you remove them in System Settings → Privacy & Security; remove them when you stop using Computer Use.
 
 **Using it:** just ask in plain language ("open System Settings and turn on Night Shift"). The agent calls `cu_screenshot` to see, then `cu_click` / `cu_type` / `cu_key` / `cu_scroll` / `cu_drag`. Coordinates come from what it sees, so it re-screenshots after each change instead of guessing.
 
@@ -769,7 +769,7 @@ as the composer; click outside it first.
 
 ## 13. Voice input
 
-Click the microphone icon next to the chat input. Speech is recognised by macOS (the first use asks for microphone and speech recognition access). Speak, then click again to stop. Manual edits while listening are preserved — the transcript rebases around them. Recognized speech segments are joined with proper spacing.
+Click the microphone icon next to the chat input. Speech is recognised by macOS (the first use asks for microphone and speech recognition access). Speak, then click again to stop. You can pause between sentences, and edits made while it listens are kept: only what you say afterwards is added. Recognized speech segments are joined with proper spacing.
 
 When this Mac can recognise speech by itself, the audio stays on the Mac. Otherwise it goes to Apple's speech service, as with system dictation. macOS makes that connection itself, so it does not go through the proxy set in the Privacy & safety panel: while a proxy is set, Froglips asks before the first such dictation (a yes lasts until Froglips quits or the proxy changes), and while outbound connections are paused waiting for your proxy choice, dictation that needs Apple's service does not start. If a proxy is turned on or changed, or connections pause, while you dictate this way, dictation stops and says why.
 

@@ -199,7 +199,7 @@ export function InstalledModelsTab({
         })}
       {ggufInstalled.length > 0 && (
         <div className="mb-section-title" data-testid="installed-gguf-title">
-          GGUF (native) ({ggufInstalled.length})
+          GGUF files for other programs ({ggufInstalled.length})
         </div>
       )}
       {ggufInstalledErr && (

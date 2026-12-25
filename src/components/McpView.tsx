@@ -642,7 +642,7 @@ export function McpView() {
               onClick={() => void submitForm()}
               disabled={busy !== null}
             >
-              {busy ? <Spinner label="Connecting" /> : "Connect"}
+              {busy ? "Connecting…" : "Connect"}
             </Button>
             {form.kind === "remote" && (
               <Button

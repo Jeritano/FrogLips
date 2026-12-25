@@ -25,6 +25,7 @@ static NATIVE_LOAD_GATE: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync
 
 #[derive(serde::Serialize)]
 pub struct AllModels {
+    native: Vec<ModelEntry>,
     mlx: Vec<ModelEntry>,
     ollama: Vec<ModelEntry>,
     mlx_error: Option<String>,
@@ -36,6 +37,7 @@ pub async fn list_all_models() -> Result<AllModels, String> {
     blocking(|| {
         let lists = models::list_all_models()?;
         Ok(AllModels {
+            native: lists.native,
             mlx: lists.mlx,
             ollama: lists.ollama,
             mlx_error: lists.mlx_error,

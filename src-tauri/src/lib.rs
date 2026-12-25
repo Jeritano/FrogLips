@@ -719,6 +719,7 @@ pub fn run() {
             commands::models::delete_ollama_model,
             commands::models::delete_mlx_model,
             commands::misc::open_external,
+            commands::misc::request_attention,
             commands::history::list_conversations,
             commands::history::create_conversation,
             commands::history::delete_conversation,

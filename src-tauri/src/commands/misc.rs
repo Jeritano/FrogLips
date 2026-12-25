@@ -1105,6 +1105,15 @@ pub fn web_proxy_resume() -> Result<(), String> {
     resumed
 }
 
+/// Bounce the Dock icon once: something in this window waits for an answer
+/// while another app is in front.
+#[tauri::command]
+pub fn request_attention(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .request_user_attention(Some(tauri::UserAttentionType::Informational))
+        .map_err(map_err)
+}
+
 /* ── Quick prompt (menu-bar ephemeral prompt) ──────────────────────────── */
 
 #[tauri::command]

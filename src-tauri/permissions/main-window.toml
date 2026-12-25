@@ -217,6 +217,7 @@ commands.allow = [
   "ram_pressure",
   "read_crash_log",
   "rename_conversation",
+  "request_attention",
   "reveal_log_dir",
   "roundtable_run_delete",
   "roundtable_run_get",

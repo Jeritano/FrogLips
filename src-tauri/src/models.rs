@@ -15,7 +15,7 @@ static DIR_SIZE_CACHE: Lazy<Mutex<HashMap<PathBuf, (SystemTime, u64)>>> =
 pub struct ModelEntry {
     pub id: String,
     pub size_bytes: u64,
-    pub backend: String, // "mlx" | "ollama"
+    pub backend: String, // "mlx" | "ollama" | "native"
     /// Whether the model runs on a remote host (Ollama cloud), whatever it is
     /// named locally: from the daemon's list, else the stored manifest. Left
     /// out when neither can tell.
@@ -48,6 +48,74 @@ pub fn list_mlx_models() -> Result<Vec<ModelEntry>> {
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// Model types the built-in engine can load, by the `architectures` name in
+/// `config.json` (`NormalLoaderType::from_causal_lm_name` in mistralrs).
+const NATIVE_ARCHITECTURES: &[&str] = &[
+    "MistralForCausalLM",
+    "MixtralForCausalLM",
+    "GemmaForCausalLM",
+    "Gemma2ForCausalLM",
+    "PhiForCausalLM",
+    "Phi3ForCausalLM",
+    "LlamaForCausalLM",
+    "Qwen2ForCausalLM",
+    "Starcoder2ForCausalLM",
+    "PhiMoEForCausalLM",
+    "DeepseekV2ForCausalLM",
+    "DeepseekV3ForCausalLM",
+    "Qwen3ForCausalLM",
+    "Glm4ForCausalLM",
+    "Glm4MoeLiteForCausalLM",
+    "Glm4MoeForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "SmolLM3ForCausalLM",
+    "GraniteMoeHybridForCausalLM",
+    "GptOssForCausalLM",
+    "Qwen3NextForCausalLM",
+];
+
+/// Downloaded Hugging Face models the built-in engine can load, out of the
+/// `cached` ones. Empty in a build without that engine.
+fn native_models(cached: &[ModelEntry]) -> Vec<ModelEntry> {
+    if !crate::native_inference::native_enabled() {
+        return vec![];
+    }
+    let hub = hf_hub_dir();
+    cached
+        .iter()
+        .filter(|m| native_loadable(&hub, &m.id))
+        .map(|m| ModelEntry {
+            backend: "native".into(),
+            ..m.clone()
+        })
+        .collect()
+}
+
+/// Is this download complete, of a type the built-in engine knows, and not
+/// quantized? MLX models are quantized in their own way, which it cannot read.
+fn native_loadable(hub: &Path, repo_id: &str) -> bool {
+    let Some(dir) = hf_snapshot_dir(hub, repo_id) else {
+        return false;
+    };
+    if !dir.join("tokenizer.json").exists() || !crate::mlx_server::looks_complete(hub, repo_id) {
+        return false;
+    }
+    let Ok(bytes) = crate::util::read_capped(&dir.join("config.json"), crate::util::MODEL_JSON_CAP)
+    else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let quantized = ["quantization", "quantization_config"]
+        .iter()
+        .any(|k| config.get(k).is_some_and(|v| !v.is_null()));
+    let known = config["architectures"][0]
+        .as_str()
+        .is_some_and(|a| NATIVE_ARCHITECTURES.contains(&a));
+    known && !quantized
 }
 
 /// Ollama daemon address for the local HTTP API. Mirrors the constants in
@@ -315,6 +383,8 @@ fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
 }
 
 pub struct ModelLists {
+    /// Models the built-in engine can load; they are in `mlx` too.
+    pub native: Vec<ModelEntry>,
     pub mlx: Vec<ModelEntry>,
     pub ollama: Vec<ModelEntry>,
     pub mlx_error: Option<String>,
@@ -636,6 +706,7 @@ pub fn list_all_models() -> Result<ModelLists> {
         Err(e) => (vec![], Some(e.to_string())),
     };
     Ok(ModelLists {
+        native: native_models(&mlx),
         mlx,
         ollama,
         mlx_error,
@@ -810,6 +881,56 @@ mod tests {
         let empty = metadata_from_hf_config(&obj(serde_json::json!({})));
         assert_eq!(empty.context_length, None);
         assert_eq!(empty.vision, Some(false));
+    }
+
+    /// A downloaded model `org/<name>` in `hub` with this config.
+    fn cached_model(hub: &Path, name: &str, config: serde_json::Value, files: &[&str]) {
+        let repo = hub.join(format!("models--org--{name}"));
+        let snap = repo.join("snapshots/abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "abc123").unwrap();
+        std::fs::write(snap.join("config.json"), config.to_string()).unwrap();
+        for f in files {
+            std::fs::write(snap.join(f), b"{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn the_built_in_engine_lists_only_models_it_can_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+        let qwen = || serde_json::json!({ "architectures": ["Qwen2ForCausalLM"] });
+        let whole = ["tokenizer.json", "model.safetensors"];
+        cached_model(hub, "good", qwen(), &whole);
+        assert!(native_loadable(hub, "org/good"));
+
+        // Still downloading, or without the tokenizer file the engine reads.
+        cached_model(hub, "partial", qwen(), &["tokenizer.json"]);
+        assert!(!native_loadable(hub, "org/partial"));
+        cached_model(
+            hub,
+            "no-tokenizer",
+            qwen(),
+            &["vocab.json", "model.safetensors"],
+        );
+        assert!(!native_loadable(hub, "org/no-tokenizer"));
+
+        // An MLX model, and other quantized ones.
+        for key in ["quantization", "quantization_config"] {
+            let mut config = qwen();
+            config[key] = serde_json::json!({ "bits": 4, "group_size": 64 });
+            cached_model(hub, key, config, &whole);
+            assert!(!native_loadable(hub, &format!("org/{key}")), "{key}");
+        }
+
+        // A type the engine does not know, and a config without one.
+        let other = serde_json::json!({ "architectures": ["BertModel"] });
+        cached_model(hub, "other", other, &whole);
+        assert!(!native_loadable(hub, "org/other"));
+        cached_model(hub, "untyped", serde_json::json!({}), &whole);
+        assert!(!native_loadable(hub, "org/untyped"));
+        assert!(!native_loadable(hub, "org/missing"));
     }
 
     #[test]

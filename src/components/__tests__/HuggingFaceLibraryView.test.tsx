@@ -188,7 +188,7 @@ describe("HuggingFaceLibraryView", () => {
     expect(props.onStop).toHaveBeenCalledWith(MLX.id);
   });
 
-  it("downloads a file into Ollama or for the built-in engine", async () => {
+  it("downloads a file into Ollama or saves it on this Mac", async () => {
     setHfAnswers({ models: [GGUF] });
     const one = "Mistral-7B.Q4_K_M.gguf";
     const part = "Q8/Mistral-7B.Q8_0-00001-of-00002.gguf";

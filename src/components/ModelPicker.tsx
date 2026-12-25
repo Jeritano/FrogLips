@@ -85,7 +85,7 @@ const HEADROOM_SHORT: Record<HeadroomTier, string> = {
 const BACKEND_LABELS: Record<string, string> = {
   ollama: "Ollama",
   mlx: "MLX",
-  native: "Native",
+  native: "Built-in",
   custom: "Custom",
   openrouter: "OpenRouter",
 };
@@ -188,14 +188,19 @@ export function ModelPicker({
   const lastModel = useSettingsField((s) => s?.last_model);
   const lastBackend = useSettingsField((s) => s?.last_backend);
 
+  const builtIn = models.native ?? [];
+
   /** The installed model or own server with this id, if there is one. */
   function find(id: string, backend?: string | null): Pick | null {
     const custom = customBackends.find((b) => b.id === id);
     if (custom && (!backend || backend === "custom"))
       return { entry: null, custom };
-    const entry = [...models.mlx, ...models.ollama].find(
+    // A model for the built-in engine is in the MLX list too; without a named
+    // backend the one used last wins.
+    const found = [...models.mlx, ...models.ollama, ...builtIn].filter(
       (m) => m.id === id && (!backend || m.backend === backend),
     );
+    const entry = found.find((m) => m.backend === lastBackend) ?? found[0];
     return entry ? { entry, custom: null } : null;
   }
 
@@ -229,7 +234,9 @@ export function ModelPicker({
       await prefetchVisionSupport(model, about);
     };
     void Promise.all([
-      ...[...models.ollama, ...models.mlx].map((m) => ask(m.id, m.backend)),
+      ...[...models.ollama, ...models.mlx, ...(models.native ?? [])].map((m) =>
+        ask(m.id, m.backend),
+      ),
       ...(selectedCustom ? [ask(selectedCustom.id, "custom")] : []),
     ]).then(() => {
       if (!gone) setCapsRead((n) => n + 1);
@@ -246,7 +253,11 @@ export function ModelPicker({
   );
   useTauriEvent<string>(
     "native-loaded",
-    useCallback(() => setNativeLoading(null), []),
+    useCallback(() => {
+      setNativeLoading(null);
+      // It may have been downloaded for this load, so list it now.
+      void loadModels(true);
+    }, []),
   );
   // The backend emits `native-error` when an in-process load fails. Without a
   // listener the spinner sat on "loading · native" forever (only a later
@@ -624,6 +635,17 @@ export function ModelPicker({
               ))}
             </optgroup>
           )}
+          {builtIn.length > 0 && (
+            <optgroup label="Built-in engine">
+              {builtIn.map((m) => (
+                <option key={`native:${m.id}`} value={`native:${m.id}`}>
+                  {m.id}
+                  {formatSize(m.size_bytes)}
+                  {optionCapabilitySuffix(m.backend, m.id)}
+                </option>
+              ))}
+            </optgroup>
+          )}
           {models.mlx.length > 0 && (
             <optgroup label="MLX / HuggingFace">
               {models.mlx.map((m) => (
@@ -769,9 +791,7 @@ export function ModelPicker({
               className="start-btn"
               disabled={busy}
               onClick={() => {
-                const entry = [...models.mlx, ...models.ollama].find(
-                  (m) => m.id === gaveUp.model && m.backend === gaveUp.backend,
-                );
+                const entry = find(gaveUp.model, gaveUp.backend)?.entry;
                 if (entry) void startSuggested(entry);
                 else void start();
               }}

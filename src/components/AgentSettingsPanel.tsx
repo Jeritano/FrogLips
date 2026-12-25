@@ -310,8 +310,8 @@ export function AgentSettingsPanel({
         <span className="agent-settings-hint">
           {agent.allowlist.length === 0
             ? simpleMode && !advancedOpen
-              ? "(all enabled — showing reading and web tools)"
-              : "(all enabled)"
+              ? "(none switched off; showing reading and web tools)"
+              : "(none switched off; the preset decides which ones it offers)"
             : `${agent.allowlist.length} selected`}
         </span>
       </div>

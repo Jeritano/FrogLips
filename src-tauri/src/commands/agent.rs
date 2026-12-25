@@ -804,6 +804,17 @@ pub fn agent_cu_check_permission(prompt: bool) -> Result<bool, String> {
     }
 }
 
+/// Run a desktop action, which may first wait for another app to come to the
+/// front, off the async threads.
+#[cfg(target_os = "macos")]
+async fn cu_act(
+    act: impl FnOnce() -> serde_json::Value + Send + 'static,
+) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(act)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn agent_cu_screenshot(approval: String) -> Result<serde_json::Value, String> {
     verify_bound("agent_cu_screenshot", &approval, ApprovalPayload::default())?;
@@ -829,7 +840,7 @@ pub async fn agent_cu_move(x: i64, y: i64, approval: String) -> Result<serde_jso
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::move_to(x as f64, y as f64))
+        cu_act(move || agent::computer::move_to(x as f64, y as f64)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -855,7 +866,7 @@ pub async fn agent_cu_click(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::click(x as f64, y as f64, &button, count))
+        cu_act(move || agent::computer::click(x as f64, y as f64, &button, count)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -882,9 +893,7 @@ pub async fn agent_cu_drag(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::drag(
-            x1 as f64, y1 as f64, x2 as f64, y2 as f64,
-        ))
+        cu_act(move || agent::computer::drag(x1 as f64, y1 as f64, x2 as f64, y2 as f64)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -910,9 +919,7 @@ pub async fn agent_cu_scroll(
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::scroll(
-            x as f64, y as f64, dx as i32, dy as i32,
-        ))
+        cu_act(move || agent::computer::scroll(x as f64, y as f64, dx as i32, dy as i32)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -932,7 +939,7 @@ pub async fn agent_cu_type(text: String, approval: String) -> Result<serde_json:
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::type_text(&text))
+        cu_act(move || agent::computer::type_text(&text)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -952,7 +959,7 @@ pub async fn agent_cu_key(keys: String, approval: String) -> Result<serde_json::
     )?;
     #[cfg(target_os = "macos")]
     {
-        Ok(agent::computer::key(&keys))
+        cu_act(move || agent::computer::key(&keys)).await
     }
     #[cfg(not(target_os = "macos"))]
     {

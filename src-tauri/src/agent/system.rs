@@ -848,6 +848,8 @@ async fn gc_old_screenshots(dir: &std::path::Path) {
 
 pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, String> {
     let io = |e: std::io::Error| err_string(super::fs::classify_io(&e));
+    #[cfg(target_os = "macos")]
+    super::computer::check_screen_permission().map_err(|e| err_string(ToolError::io(e)))?;
     // `screencapture` opens its output path itself, following links. Let it
     // write into the private temp dir and copy the image to a chosen path.
     let dest = match out_path {

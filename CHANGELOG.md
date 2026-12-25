@@ -6,6 +6,43 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.41] — 2026-12-25
+
+The parts left out of the check for 0.14.40 were tried as well: dictation,
+screen control, connecting an MCP server, the built-in engine and a drag from
+Finder. The last two worked; the faults found in the others are fixed here. The
+built-in engine was tried with a very small test model, not with a full-size one.
+
+### Added
+
+- **Built-in engine in the model list.** Downloaded Hugging Face models that the
+  built-in engine can run have their own group in the model dropdown. Before,
+  such a model could only be started from the setup wizard, and not again after
+  a restart.
+- The Dock icon bounces once when the agent needs an answer while you are in
+  another app.
+
+### Fixed
+
+- **Dictation kept only the last sentence.** After each pause the words said
+  before it disappeared. All of them stay now. Editing the text while it listens
+  no longer adds the words heard so far a second time.
+- **Screen control sent clicks and keys to the wrong place.** Allowing a step put
+  Froglips in front, so typed text could go to Froglips. It now gives the screen
+  back to the app that was in front before, and never types into itself.
+- **A shortcut left its modifier key held.** After the agent pressed ⌘A, its next
+  click counted as a ⌘-click and typed text as shortcuts.
+- Screenshots without the Screen Recording permission say which permission is
+  missing and where to turn it on, instead of an error code.
+- The approval window calls a tool of an MCP server an outside tool that Froglips
+  cannot check. It said that every such tool "matches a known destructive
+  pattern". It still needs your explicit yes.
+- GGUF files: the button that saves one is called **Save file**, and the texts say
+  that the file is for other programs. They said it was for the built-in engine,
+  which cannot open GGUF files. **Get in Ollama** is the way to use one.
+- Smaller texts: dropping a picture with no model started, the tool list in the
+  agent settings, and the button while an MCP server connects.
+
 ## [0.14.40] — 2026-12-25
 
 The agent can build and try out a whole project: a new `.env` file, web apps on
@@ -14,7 +51,7 @@ Each of these asks you every time, whatever else you approved.
 
 The pages, buttons and tools were also gone through one by one, and the faults
 found are fixed below. Not part of that check: screen control, dictation,
-connecting an MCP server, the built-in GGUF engine, and a real drag from Finder.
+connecting an MCP server, the built-in engine, and a real drag from Finder.
 
 ### Added
 

@@ -568,6 +568,8 @@ export const api = {
   deleteMlxModel: (repoId: string) =>
     invoke<void>("delete_mlx_model", { repoId }),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
+  /** Bounce the Dock icon once, for a question while another app is in front. */
+  requestAttention: () => invoke<void>("request_attention"),
 
   // Local crash log — returns the last ~64 KB of `~/.local-llm-app/crash.log`,
   // or an empty string when no crashes have been recorded.

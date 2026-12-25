@@ -24,17 +24,22 @@
 #![cfg(target_os = "macos")]
 
 use base64::Engine;
-use core_foundation::base::TCFType;
+use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::CFString;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::number::CFNumber;
+use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
     ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use core_graphics::geometry::CGPoint;
+use core_graphics::geometry::{CGPoint, CGRect};
+use core_graphics::window;
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -44,6 +49,18 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef)
         -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> core_foundation::base::CFTypeRef;
+    fn AXUIElementSetAttributeValue(
+        element: core_foundation::base::CFTypeRef,
+        attribute: CFStringRef,
+        value: core_foundation::base::CFTypeRef,
+    ) -> i32;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 /// Mapping captured by the most recent `cu_screenshot`, used to translate the
@@ -67,6 +84,8 @@ static LAST_SHOT: Mutex<Option<ShotGeom>> = Mutex::new(None);
 const MAX_SHOT_EDGE: u32 = 1568;
 
 const PERM_MSG: &str = "Accessibility permission not granted — open System Settings → Privacy & Security → Accessibility and enable Froglips, then try again. (Check status / re-prompt from Agent settings → Computer Use, in the Advanced view.)";
+const SCREEN_PERM_MSG: &str = "Screen Recording permission not granted — open System Settings → Privacy & Security → Screen & System Audio Recording and enable Froglips, then quit and reopen Froglips. macOS allows no screenshot before that.";
+const OWN_WINDOW_MSG: &str = "Froglips itself is in front and no other app has a window on this screen, so the keys would go to Froglips. Open the app first (open_app), then take a new cu_screenshot.";
 const NO_SHOT_MSG: &str =
     "No screenshot taken yet — call cu_screenshot first so the coordinate space is known.";
 
@@ -83,6 +102,138 @@ pub fn check_permission(prompt: bool) -> bool {
         let dict = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
         AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef())
     }
+}
+
+/// Err with what to do when macOS does not let this app take pictures of the
+/// screen. The first time, macOS also shows its own request.
+pub fn check_screen_permission() -> Result<(), String> {
+    // SAFETY: both take no arguments and may be called from any thread.
+    if unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
+        return Ok(());
+    }
+    Err(SCREEN_PERM_MSG.into())
+}
+
+/// A window on screen, as far as [`next_app`] needs it.
+#[derive(Debug, Clone, Copy)]
+struct ScreenWindow {
+    pid: i32,
+    layer: i64,
+    alpha: f64,
+    width: f64,
+    height: f64,
+}
+
+/// The windows on screen, front to back.
+fn screen_windows() -> Vec<ScreenWindow> {
+    let options =
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements;
+    let Some(list) = window::copy_window_info(options, window::kCGNullWindowID) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in list.iter() {
+        // SAFETY: the list holds one CFDictionary per window, kept alive by it.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(*item as CFDictionaryRef) };
+        let get = |key: CFStringRef| {
+            // SAFETY: the keys are constant strings of CoreGraphics.
+            info.find(unsafe { CFString::wrap_under_get_rule(key) })
+                .map(|v| v.clone())
+        };
+        // SAFETY: reading extern statics that never change.
+        let (pid, layer, alpha, bounds) = unsafe {
+            (
+                get(window::kCGWindowOwnerPID),
+                get(window::kCGWindowLayer),
+                get(window::kCGWindowAlpha),
+                get(window::kCGWindowBounds),
+            )
+        };
+        let int = |v: Option<CFType>| v?.downcast::<CFNumber>()?.to_i64();
+        let Some(pid) = int(pid) else { continue };
+        let rect = bounds
+            .and_then(|b| b.downcast::<CFDictionary>())
+            .and_then(|d| CGRect::from_dict_representation(&d));
+        let Some(rect) = rect else { continue };
+        out.push(ScreenWindow {
+            pid: pid as i32,
+            layer: int(layer).unwrap_or(0),
+            alpha: alpha
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+                .unwrap_or(1.0),
+            width: rect.size.width,
+            height: rect.size.height,
+        });
+    }
+    out
+}
+
+/// The app right behind this one: the owner of the frontmost ordinary window
+/// that is not ours. Menus, the Dock and invisible helper windows do not count.
+fn next_app(windows: &[ScreenWindow], me: i32, is_app: impl Fn(i32) -> bool) -> Option<i32> {
+    windows
+        .iter()
+        .filter(|w| w.pid != me && w.layer == 0 && w.alpha > 0.0)
+        .filter(|w| w.width >= 60.0 && w.height >= 40.0)
+        .map(|w| w.pid)
+        .find(|pid| is_app(*pid))
+}
+
+/// Allowing a step puts Froglips in front, over the app the step is for. Bring
+/// back the app that was in front before it, so pictures show it and clicks
+/// and keys reach it. Returns false when Froglips stays in front.
+fn give_way() -> bool {
+    let me = NSRunningApplication::currentApplication();
+    if !me.isActive() {
+        return true;
+    }
+    let ordinary = |pid| {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+    };
+    let Some(pid) = next_app(&screen_windows(), me.processIdentifier(), ordinary) else {
+        return false;
+    };
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return false;
+    };
+    app.activateWithOptions(NSApplicationActivationOptions::empty());
+    if !wait_until(|| !me.isActive()) && check_permission(false) {
+        // macOS may decline a request to activate another app; with the
+        // Accessibility permission it can be put in front directly.
+        // SAFETY: the element is created here and released below; the
+        // attribute and value are valid for the call.
+        unsafe {
+            let element = AXUIElementCreateApplication(pid);
+            if !element.is_null() {
+                AXUIElementSetAttributeValue(
+                    element,
+                    CFString::new("AXFrontmost").as_concrete_TypeRef(),
+                    CFBoolean::true_value().as_CFTypeRef(),
+                );
+                core_foundation::base::CFRelease(element);
+            }
+        }
+        if !wait_until(|| !me.isActive()) {
+            return false;
+        }
+    }
+    // Let the windows change places before the picture, click or key.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    true
+}
+
+/// Wait up to half a second for `done`.
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    for _ in 0..25 {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    done()
 }
 
 fn source() -> Result<CGEventSource, String> {
@@ -146,6 +297,9 @@ impl Drop for PrivateShotDir {
 /// Capture the main display, downscale, and return base64 PNG + the geometry
 /// needed to map click coordinates back to display points.
 pub async fn screenshot() -> Result<Value, String> {
+    check_screen_permission()?;
+    // With Froglips alone on screen, its own window is the picture.
+    let _ = tokio::task::spawn_blocking(give_way).await;
     // The capture lives in an owner-only (0700) directory that is removed on
     // every return path, so no copy of the screen is left on disk.
     let shot_dir = PrivateShotDir::create().map_err(|e| format!("screenshot dir failed: {e}"))?;
@@ -164,9 +318,7 @@ pub async fn screenshot() -> Result<Value, String> {
         .await
         .map_err(|e| format!("screencapture failed: {e}"))?;
     if !status.success() {
-        return Err(format!(
-            "screencapture exited {status} (Screen Recording permission may be required)"
-        ));
+        return Err(format!("screencapture exited {status}"));
     }
 
     // Downscale to cap vision-token cost. Best-effort: if sips is unavailable
@@ -247,10 +399,22 @@ fn soft_fail(action: &str, msg: &str) -> Value {
     json!({ "ok": false, "action": action, "kind": "computer_use", "message": msg })
 }
 
-/// Guard shared by every action tool: Accessibility must be granted.
+/// Guard shared by every action tool: Accessibility must be granted, and the
+/// app the action is for gets the screen back.
 fn guard(action: &str) -> Result<(), Value> {
     if !check_permission(false) {
         return Err(soft_fail(action, PERM_MSG));
+    }
+    give_way();
+    Ok(())
+}
+
+/// [`guard`] for typed text and keys, which go to the app in front: never to
+/// Froglips' own window.
+fn guard_keys(action: &str) -> Result<(), Value> {
+    guard(action)?;
+    if NSRunningApplication::currentApplication().isActive() {
+        return Err(soft_fail(action, OWN_WINDOW_MSG));
     }
     Ok(())
 }
@@ -307,11 +471,13 @@ pub fn click(x: f64, y: f64, button: &str, count: u32) -> Value {
             return soft_fail("cu_click", "failed to create mouse-down event");
         };
         // kCGMouseEventClickState — lets macOS recognise multi-clicks.
+        ev_down.set_flags(CGEventFlags::empty());
         ev_down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i as i64);
         ev_down.post(CGEventTapLocation::HID);
         let Ok(ev_up) = CGEvent::new_mouse_event(src.clone(), up, pt, cgbtn) else {
             return soft_fail("cu_click", "failed to create mouse-up event");
         };
+        ev_up.set_flags(CGEventFlags::empty());
         ev_up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i as i64);
         ev_up.post(CGEventTapLocation::HID);
     }
@@ -332,7 +498,10 @@ pub fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Value {
         return soft_fail("cu_drag", "failed to create event source");
     };
     let btn = CGMouseButton::Left;
-    let make = |t: CGEventType, p: CGPoint| CGEvent::new_mouse_event(src.clone(), t, p, btn);
+    let make = |t: CGEventType, p: CGPoint| {
+        CGEvent::new_mouse_event(src.clone(), t, p, btn)
+            .inspect(|ev| ev.set_flags(CGEventFlags::empty()))
+    };
     let Ok(down) = make(CGEventType::LeftMouseDown, start) else {
         return soft_fail("cu_drag", "failed to create drag-down event");
     };
@@ -384,6 +553,7 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
     // wheel1 = vertical (positive = up), wheel2 = horizontal.
     match CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, dy, dx, 0) {
         Ok(ev) => {
+            ev.set_flags(CGEventFlags::empty());
             ev.post(CGEventTapLocation::HID);
             ok_action("cu_scroll", format!("scrolled dx={dx} dy={dy}"))
         }
@@ -392,7 +562,7 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
 }
 
 pub fn type_text(text: &str) -> Value {
-    if let Err(v) = guard("cu_type") {
+    if let Err(v) = guard_keys("cu_type") {
         return v;
     }
     let Ok(src) = source() else {
@@ -406,10 +576,12 @@ pub fn type_text(text: &str) -> Value {
         let s: String = chunk.iter().collect();
         if let Ok(down) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
             down.set_string(&s);
+            down.set_flags(CGEventFlags::empty());
             down.post(CGEventTapLocation::HID);
         }
         if let Ok(up) = CGEvent::new_keyboard_event(src.clone(), 0, false) {
             up.set_string(&s);
+            up.set_flags(CGEventFlags::empty());
             up.post(CGEventTapLocation::HID);
         }
     }
@@ -498,21 +670,43 @@ fn keycode_for(name: &str) -> Option<u16> {
     Some(code)
 }
 
-fn modifier_flag(name: &str) -> Option<CGEventFlags> {
+/// A modifier's own keycode and the flag it sets while it is down.
+fn modifier_key(name: &str) -> Option<(u16, CGEventFlags)> {
     match name.to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" => Some(CGEventFlags::CGEventFlagCommand),
-        "shift" => Some(CGEventFlags::CGEventFlagShift),
-        "ctrl" | "control" => Some(CGEventFlags::CGEventFlagControl),
-        "opt" | "option" | "alt" => Some(CGEventFlags::CGEventFlagAlternate),
-        "fn" | "function" => Some(CGEventFlags::CGEventFlagSecondaryFn),
+        "cmd" | "command" | "meta" | "super" | "win" => {
+            Some((0x37, CGEventFlags::CGEventFlagCommand))
+        }
+        "shift" => Some((0x38, CGEventFlags::CGEventFlagShift)),
+        "opt" | "option" | "alt" => Some((0x3A, CGEventFlags::CGEventFlagAlternate)),
+        "ctrl" | "control" => Some((0x3B, CGEventFlags::CGEventFlagControl)),
+        "fn" | "function" => Some((0x3F, CGEventFlags::CGEventFlagSecondaryFn)),
         _ => None,
     }
+}
+
+/// The key events of a combination, as (keycode, down, modifiers held then).
+/// The modifiers are pressed and released like on a keyboard: a flag on the
+/// main key alone would leave them held for every later click and letter.
+fn key_strokes(mods: &[(u16, CGEventFlags)], code: u16) -> Vec<(u16, bool, CGEventFlags)> {
+    let mut held = CGEventFlags::empty();
+    let mut strokes = Vec::new();
+    for (key, flag) in mods {
+        held |= *flag;
+        strokes.push((*key, true, held));
+    }
+    strokes.push((code, true, held));
+    strokes.push((code, false, held));
+    for (key, flag) in mods.iter().rev() {
+        held.remove(*flag);
+        strokes.push((*key, false, held));
+    }
+    strokes
 }
 
 /// Press a key combo like "cmd+c", "cmd+shift+t", "Return", "Escape". The last
 /// `+`-separated token is the key; the rest are modifiers.
 pub fn key(combo: &str) -> Value {
-    if let Err(v) = guard("cu_key") {
+    if let Err(v) = guard_keys("cu_key") {
         return v;
     }
     let parts: Vec<&str> = combo
@@ -526,23 +720,32 @@ pub fn key(combo: &str) -> Value {
     let Some(code) = keycode_for(key_name) else {
         return soft_fail("cu_key", &format!("unknown key: {key_name}"));
     };
-    let mut flags = CGEventFlags::empty();
+    let mut held = Vec::new();
     for m in mods {
-        match modifier_flag(m) {
-            Some(f) => flags |= f,
+        match modifier_key(m) {
+            Some(k) if held.contains(&k) => {}
+            Some(k) => held.push(k),
             None => return soft_fail("cu_key", &format!("unknown modifier: {m}")),
         }
     }
     let Ok(src) = source() else {
         return soft_fail("cu_key", "failed to create event source");
     };
-    if let Ok(down) = CGEvent::new_keyboard_event(src.clone(), code, true) {
-        down.set_flags(flags);
-        down.post(CGEventTapLocation::HID);
-    }
-    if let Ok(up) = CGEvent::new_keyboard_event(src, code, false) {
-        up.set_flags(flags);
-        up.post(CGEventTapLocation::HID);
+    // All of them exist before the first is sent, so a failure cannot leave a
+    // modifier down.
+    let events: Result<Vec<CGEvent>, ()> = key_strokes(&held, code)
+        .into_iter()
+        .map(|(key, down, flags)| {
+            let ev = CGEvent::new_keyboard_event(src.clone(), key, down)?;
+            ev.set_flags(flags);
+            Ok(ev)
+        })
+        .collect();
+    let Ok(events) = events else {
+        return soft_fail("cu_key", "failed to create key events");
+    };
+    for ev in events {
+        ev.post(CGEventTapLocation::HID);
     }
     ok_action("cu_key", format!("pressed {combo}"))
 }
@@ -580,6 +783,30 @@ pub fn cursor_position() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_behind_froglips_gets_the_screen_back() {
+        const ME: i32 = 10;
+        let win = |pid, layer, alpha, width, height| ScreenWindow {
+            pid,
+            layer,
+            alpha,
+            width,
+            height,
+        };
+        let windows = [
+            win(1, 25, 1.0, 1728.0, 33.0),  // menu bar item
+            win(ME, 0, 1.0, 1200.0, 900.0), // Froglips
+            win(2, 0, 0.0, 800.0, 600.0),   // invisible window
+            win(3, 0, 1.0, 1.0, 1.0),       // helper window
+            win(4, 0, 1.0, 500.0, 300.0),   // window of a background helper
+            win(5, 0, 1.0, 800.0, 600.0),   // the app used before
+            win(6, 0, 1.0, 800.0, 600.0),
+        ];
+        assert_eq!(next_app(&windows, ME, |pid| pid != 4), Some(5));
+        assert_eq!(next_app(&windows[..5], ME, |pid| pid != 4), None);
+        assert_eq!(next_app(&[], ME, |_| true), None);
+    }
 
     #[test]
     fn shot_dir_is_owner_only_and_removed_on_drop() {
@@ -621,9 +848,33 @@ mod tests {
 
     #[test]
     fn modifier_aliases() {
-        assert!(modifier_flag("cmd").is_some());
-        assert!(modifier_flag("Command").is_some());
-        assert!(modifier_flag("option").is_some());
-        assert!(modifier_flag("bogus").is_none());
+        assert_eq!(modifier_key("cmd"), modifier_key("Command"));
+        assert!(modifier_key("option").is_some());
+        assert!(modifier_key("bogus").is_none());
+    }
+
+    #[test]
+    fn a_shortcut_releases_its_modifiers() {
+        let cmd = modifier_key("cmd").unwrap();
+        let shift = modifier_key("shift").unwrap();
+        let both = cmd.1 | shift.1;
+        assert_eq!(
+            key_strokes(&[cmd, shift], 0x11),
+            [
+                (0x37, true, cmd.1),
+                (0x38, true, both),
+                (0x11, true, both),
+                (0x11, false, both),
+                (0x38, false, cmd.1),
+                (0x37, false, CGEventFlags::empty()),
+            ]
+        );
+        assert_eq!(
+            key_strokes(&[], 0x24),
+            [
+                (0x24, true, CGEventFlags::empty()),
+                (0x24, false, CGEventFlags::empty()),
+            ]
+        );
     }
 }

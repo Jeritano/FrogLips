@@ -21,6 +21,7 @@ import {
   revealHidden,
 } from "../lib/agent-loop/approval-view";
 import type { ApprovalRequest } from "../hooks/useApprovalQueue";
+import { requestAttentionIfAway } from "../lib/attention";
 import { api } from "../lib/tauri-api";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -262,11 +263,17 @@ export function ToolApprovalDialog({
   const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
   const finding = app?.state === "finding";
   const personOnly = personOnlyReason(toolName, args);
+  // Every MCP call has the highest risk, because a server describes its own
+  // tools. The window says that nobody checked it, not that it destroys things.
+  const outside = isMcpToolName(toolName);
+  const look = outside ? "privileged" : risk;
 
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
     return () => clearTimeout(t);
   }, []);
+
+  useEffect(requestAttentionIfAway, []);
 
   // The window opens with focus on Deny, outside the body, and the body at its
   // top: opening it never scrolls the request or ticks a choice by keyboard.
@@ -306,7 +313,7 @@ export function ToolApprovalDialog({
     <ConfirmDialog
       ariaLabel={`Confirm tool ${toolName}`}
       data-testid="agent-confirm-modal"
-      boxClassName={`risk-${risk}`}
+      boxClassName={`risk-${look}`}
       onDismiss={() => decide(false)}
       outsideClickDismisses={false}
       autoFocus={false}
@@ -316,7 +323,9 @@ export function ToolApprovalDialog({
         <>
           Allow <code>{toolName}</code>?
           {risk !== "normal" && (
-            <span className={`agent-risk-badge risk-${risk}`}>{risk}</span>
+            <span className={`agent-risk-badge risk-${look}`}>
+              {outside ? "outside tool" : risk}
+            </span>
           )}
           <div className="agent-confirm-origin" data-testid="agent-confirm-origin">
             Asked by {describeOrigin(context?.origin)}
@@ -357,8 +366,9 @@ export function ToolApprovalDialog({
       {risk === "destructive" && (
         <>
           <div className="agent-risk-warning">
-            ⚠ This action matches a known destructive pattern. Read it carefully
-            before approving.
+            {outside
+              ? "This tool runs in an MCP server, outside Froglips. Froglips cannot check what it does with the request, so allow it only if you trust that server."
+              : "⚠ This action can delete something, or change protected files or settings. Read it carefully before approving."}
           </div>
           <label className="agent-confirm-remember agent-confirm-ack">
             <input

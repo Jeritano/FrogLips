@@ -149,6 +149,7 @@ commands.allow = [
   "pull_ollama_model",
   "rag_list_corpora",
   "rag_search",
+  "request_attention",
   "search_memories_keyword",
   "search_memories_vector",
   "server_status",

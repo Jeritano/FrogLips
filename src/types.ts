@@ -24,6 +24,8 @@ export interface HardwareProfile extends SystemInfo {
 }
 
 export interface AllModels {
+  /** Models the built-in engine can load; they are in `mlx` too. */
+  native?: ModelEntry[];
   mlx: ModelEntry[];
   ollama: ModelEntry[];
   mlx_error?: string | null;
@@ -34,8 +36,8 @@ export interface AllModels {
 
 /**
  * One locally-cached `.gguf` quant. Returned by `native_list_gguf_files` and
- * surfaced in the "Installed (GGUF)" section of ModelBrowser. `path` is an
- * absolute filesystem path the user can feed to `nativeLoadModel`.
+ * surfaced in the "GGUF files" section of ModelBrowser. The built-in engine
+ * cannot open them; `path` is for other programs.
  */
 export interface GgufFile {
   repo: string;

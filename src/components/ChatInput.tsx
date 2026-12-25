@@ -65,6 +65,15 @@ interface WindowWithSpeech extends Window {
   webkitSpeechRecognition?: SpeechRecognitionCtor;
 }
 
+function countWords(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+/** `text` without its first `n` words. */
+function dropWords(text: string, n: number): string {
+  return n > 0 ? text.split(/\s+/).filter(Boolean).slice(n).join(" ") : text;
+}
+
 /**
  * Detect a slash-command "trigger context" in the textarea.
  *
@@ -197,6 +206,10 @@ function ChatInputImpl({
   const recogRef = useRef<SpeechRecognitionLike | null>(null);
   const baseTextRef = useRef("");
   const lastVoiceTextRef = useRef("");
+  /** Words in the latest dictation transcript. */
+  const heardWordsRef = useRef(0);
+  /** Words of the transcript that came before the last edit by hand. */
+  const typedOverRef = useRef(0);
   const listeningRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -218,6 +231,9 @@ function ChatInputImpl({
   // itself isn't read (the cache inside resolveVisionSupport holds it).
   void visionTick;
   const visionOK = resolveVisionSupport(currentModel, status ?? null);
+  const noVisionHint = currentModel
+    ? "The selected model can't see pictures. Switch to one marked Vision."
+    : "Start a model marked Vision first, then add the picture.";
 
   const matches = useMemo(
     () => (slashCtx ? filterByTrigger(templates, slashCtx.prefix) : []),
@@ -409,7 +425,7 @@ function ChatInputImpl({
     if (imageFiles.length > 0) {
       if (!visionOK) {
         notes.push(
-          "The selected model can't see pictures. Switch to one marked Vision.",
+          noVisionHint,
         );
       } else {
         const slotsLeft = MAX_IMAGES_PER_MESSAGE - images.length;
@@ -519,6 +535,9 @@ function ChatInputImpl({
       // User edited the textarea while dictation is active — rebase voice on top
       // of the manual edit so the next recognition event doesn't clobber it.
       baseTextRef.current = v + (v.endsWith(" ") || v === "" ? "" : " ");
+      // The words heard so far are part of the edited text (or were deleted
+      // from it), so only what is said from here on is added.
+      typedOverRef.current = heardWordsRef.current;
     }
     setText(v);
     if (caret == null) {
@@ -577,6 +596,8 @@ function ChatInputImpl({
    *  through the fallback). */
   async function startNativeVoice(): Promise<boolean> {
     baseTextRef.current = text ? text + (text.endsWith(" ") ? "" : " ") : "";
+    heardWordsRef.current = 0;
+    typedOverRef.current = 0;
     const unsubs: (() => void)[] = [];
     try {
       unsubs.push(
@@ -584,7 +605,9 @@ function ChatInputImpl({
           // Same rebase contract as the webkit onresult handler: the event
           // carries the session-cumulative transcript, appended to base.
           if (!listeningRef.current) return;
-          const combined = (e.payload ?? "").trim();
+          const heard = (e.payload ?? "").trim();
+          heardWordsRef.current = countWords(heard);
+          const combined = dropWords(heard, typedOverRef.current);
           const base = baseTextRef.current;
           const next =
             base && combined && !base.endsWith(" ")
@@ -653,6 +676,8 @@ function ChatInputImpl({
       r.interimResults = true;
       r.lang = navigator.language || "en-US";
       baseTextRef.current = text ? text + (text.endsWith(" ") ? "" : " ") : "";
+      heardWordsRef.current = 0;
+      typedOverRef.current = 0;
 
       r.onresult = (e) => {
         // Ignore a final result flushed after stop() (e.g. send() tore
@@ -663,7 +688,9 @@ function ChatInputImpl({
           const seg = e.results[i][0].transcript.trim();
           if (seg) segments.push(seg);
         }
-        const combined = segments.join(" ");
+        const heard = segments.join(" ");
+        heardWordsRef.current = countWords(heard);
+        const combined = dropWords(heard, typedOverRef.current);
         const base = baseTextRef.current;
         const next =
           base && combined && !base.endsWith(" ")
@@ -787,7 +814,7 @@ function ChatInputImpl({
           setDropping(true);
           if (!visionOK && dragHasImage(e)) {
             setDropMsg(
-              "The selected model can't see pictures. Switch to one marked Vision.",
+              noVisionHint,
             );
           }
         }}
@@ -893,7 +920,7 @@ function ChatInputImpl({
           onClick={() => fileInputRef.current?.click()}
           className="attach-btn"
           title={
-            visionOK ? "Attach image" : "Selected model doesn't support images"
+            visionOK ? "Attach image" : noVisionHint
           }
           aria-label="Attach image"
           disabled={!visionOK || images.length >= MAX_IMAGES_PER_MESSAGE}

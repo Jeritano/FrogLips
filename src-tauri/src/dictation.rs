@@ -11,6 +11,8 @@
 //!
 //! Event contract with src/components/ChatInput.tsx:
 //!   dictation-partial : String — cumulative transcript for this session
+//!                       (the recognizer starts over after a pause; the
+//!                       finished parts are kept here, see [`Transcript`])
 //!   dictation-end     : ()     — session finished (stop or final result)
 //!   dictation-error   : String — error code/message; session is dead
 //!
@@ -62,6 +64,77 @@ struct ActiveSession {
 unsafe impl Send for ActiveSession {}
 
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
+
+/// Everything heard in one session. After a pause the recognizer finishes the
+/// utterance and reports the next one from an empty text, so the finished ones
+/// are kept here and the window always gets the whole transcript.
+#[derive(Default)]
+struct Transcript {
+    done: String,
+    current: String,
+    /// The recognizer marked `current` as a finished utterance.
+    finished: bool,
+}
+
+impl Transcript {
+    /// Take the recognizer's latest text and return the whole transcript.
+    /// `finished` is true when the recognizer closed the utterance with it.
+    fn update(&mut self, text: &str, finished: bool) -> String {
+        let text = text.trim();
+        // The last result of a session can be empty; what was heard stays.
+        if !text.is_empty() {
+            if self.starts_over(text) {
+                let whole = self.whole();
+                self.done = whole;
+            }
+            self.current = text.to_string();
+            self.finished = finished;
+        } else if finished {
+            self.finished = true;
+        }
+        self.whole()
+    }
+
+    /// Is `text` the start of a new utterance, rather than a longer or
+    /// corrected version of the current one?
+    fn starts_over(&self, text: &str) -> bool {
+        let old = words(&self.current);
+        let new = words(text);
+        if old.is_empty() {
+            return false;
+        }
+        let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        if self.finished {
+            // Some recognizers go on from the finished text, or send it once
+            // more with corrections: most of it is then still there.
+            return same * 2 < old.len() || new.len() + 1 < old.len();
+        }
+        // Not marked as finished: a correction changes a few words, it does
+        // not drop most of them and begin with another one.
+        same == 0 && old.len() >= 3 && new.len() * 2 <= old.len()
+    }
+
+    fn whole(&self) -> String {
+        match (self.done.is_empty(), self.current.is_empty()) {
+            (true, _) => self.current.clone(),
+            (_, true) => self.done.clone(),
+            _ => format!("{} {}", self.done, self.current),
+        }
+    }
+}
+
+/// The words of a text, without case and punctuation.
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
 
 fn emit_error(app: &AppHandle, msg: &str) {
     let _ = app.emit("dictation-error", msg.to_string());
@@ -348,13 +421,18 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
         let stopping = Arc::new(AtomicBool::new(false));
         let handler_app = app.clone();
         let handler_stopping = stopping.clone();
+        let transcript = Mutex::new(Transcript::default());
         let handler = RcBlock::new(
             move |result: *mut objc2_speech::SFSpeechRecognitionResult,
                   error: *mut objc2_foundation::NSError| {
                 if let Some(result) = result.as_ref() {
                     let text = result.bestTranscription().formattedString().to_string();
-                    let _ = handler_app.emit("dictation-partial", text);
-                    if result.isFinal() {
+                    let last = result.isFinal();
+                    // Only the result that closes an utterance has metadata.
+                    let finished = last || result.speechRecognitionMetadata().is_some();
+                    let whole = transcript.lock().update(&text, finished);
+                    let _ = handler_app.emit("dictation-partial", whole);
+                    if last {
                         let _ = handler_app.emit("dictation-end", ());
                         return;
                     }
@@ -413,6 +491,89 @@ fn stop_internal(graceful: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed results as (text, closes the utterance); return the last transcript.
+    fn heard(results: &[(&str, bool)]) -> String {
+        let mut t = Transcript::default();
+        let mut whole = String::new();
+        for (text, finished) in results {
+            whole = t.update(text, *finished);
+        }
+        whole
+    }
+
+    #[test]
+    fn words_before_a_pause_are_kept() {
+        assert_eq!(
+            heard(&[
+                ("The", false),
+                ("The weather is", false),
+                ("The weather is sunny today", true),
+                ("My", false),
+                ("My green frog", false),
+                ("My green frog likes swimming", true),
+                ("Yes", false),
+            ]),
+            "The weather is sunny today My green frog likes swimming Yes"
+        );
+        // Also when the recognizer starts over without closing the utterance.
+        assert_eq!(
+            heard(&[
+                ("The weather is sunny today", false),
+                ("My", false),
+                ("My green frog", false),
+            ]),
+            "The weather is sunny today My green frog"
+        );
+        // A next sentence that begins with the same word is still a new one.
+        assert_eq!(
+            heard(&[
+                ("The weather is sunny today", true),
+                ("The", false),
+                ("The frog swims", false),
+            ]),
+            "The weather is sunny today The frog swims"
+        );
+    }
+
+    #[test]
+    fn corrections_and_longer_texts_replace_the_current_one() {
+        assert_eq!(
+            heard(&[("Found", false), ("Phone the", false)]),
+            "Phone the"
+        );
+        assert_eq!(
+            heard(&[
+                ("I like two frogs", false),
+                ("I like to", false),
+                ("I like to swim", false),
+            ]),
+            "I like to swim"
+        );
+        // A recognizer that goes on from the finished text.
+        assert_eq!(
+            heard(&[
+                ("the weather is sunny", true),
+                ("The weather is sunny. My green frog", false),
+            ]),
+            "The weather is sunny. My green frog"
+        );
+    }
+
+    #[test]
+    fn the_last_result_repeats_or_empties_nothing() {
+        // Stopping sends the open utterance once more, closed.
+        assert_eq!(
+            heard(&[
+                ("The weather is sunny today", true),
+                ("My green frog", false),
+                ("My green frog.", true),
+            ]),
+            "The weather is sunny today My green frog."
+        );
+        assert_eq!(heard(&[("hello there", false), ("", true)]), "hello there");
+        assert_eq!(heard(&[("", true)]), "");
+    }
 
     #[test]
     fn apples_speech_service_asks_past_a_proxy_and_never_runs_while_held() {

@@ -9,6 +9,7 @@ import {
   type PendingQuestion,
 } from "../lib/agent-loop/ask-user";
 import { countHidden, describeOrigin } from "../lib/agent-loop/approval-view";
+import { requestAttentionIfAway } from "../lib/attention";
 import { logDiag } from "../lib/diagnostics";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Revealed } from "./ToolApprovalDialog";
@@ -70,6 +71,8 @@ function AskUserDialog({
     const t = setTimeout(() => setArmed(true), QUESTION_ARM_MS);
     return () => clearTimeout(t);
   }, []);
+
+  useEffect(requestAttentionIfAway, []);
 
   const tooLong = new TextEncoder().encode(answer).length > ANSWER_MAX_BYTES;
   const canSend = armed && !sending && !!answer.trim() && !tooLong;
