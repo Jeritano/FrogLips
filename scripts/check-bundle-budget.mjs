@@ -123,7 +123,11 @@ const CHUNK_BUDGETS = [
   // ~2.6 KB; the approval window ~2.8 KB (full-length text, undo and app
   // bundle lines); imported-content marking, workflow card text and the rest
   // of the chat path's safety checks the remaining ~9 KB.
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 470 * KB },
+  // 470→485 KB (v0.14.40): ~478 KB. Tool definitions, approval texts and
+  // per-call rules for the four new agent abilities ~6 KB; telling models of
+  // the same name apart ~1 KB; the rest is fixes in the picker, composer,
+  // export menu and message list.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 485 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

@@ -222,12 +222,6 @@
   overflow-y: auto;
   margin: 2px 0;
 }
-.tool-history-empty {
-  text-align: center;
-  color: var(--text-muted);
-  padding: 40px 20px;
-  font-size: var(--fs-md);
-}
 .tool-history-toggle {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -570,30 +564,8 @@ body {
 /* UX re-review U-C3 / H6: secondary actions sitting next to the model
    <select> (Native loader trigger + Browse models). Lower contrast than
    the select so the model list reads as the primary surface. */
-.topbar-action-secondary {
-  font-size: var(--fs-sm);
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--text);
-  cursor: pointer;
-}
-.topbar-action-secondary:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-.topbar-action-secondary:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
 
 /* ── Top-bar menu (now used inside .sidebar-actions) ── */
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
 .topbar-btn {
   background: transparent;
   border: 1px solid var(--border-subtle);
@@ -962,21 +934,6 @@ header {
 .appearance-modal {
   min-width: 360px;
   max-width: 460px;
-}
-.appearance-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3) 0;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.appearance-section:last-child {
-  border-bottom: 0;
-}
-.appearance-label {
-  font-size: var(--fs-sm);
-  color: var(--text-2);
-  font-weight: 600;
 }
 
 /* When a full-screen modal (Model Library) is open, hide the top-chrome

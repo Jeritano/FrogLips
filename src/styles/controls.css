@@ -23,7 +23,9 @@
   cursor: not-allowed;
 }
 :where(
-  input:not([class]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  input:not([class]):not([type="checkbox"]):not([type="radio"]):not(
+      [type="range"]
+    ):not([type="color"]):not([type="file"]),
   select:not([class]),
   textarea:not([class])
 ) {
@@ -39,7 +41,11 @@
 :where(input:not([class]), select:not([class]), textarea:not([class])):focus {
   border-color: var(--accent);
 }
-:where(input:not([class]), select:not([class]), textarea:not([class])):disabled {
+:where(
+  input:not([class]),
+  select:not([class]),
+  textarea:not([class])
+):disabled {
   opacity: 0.55;
 }
 

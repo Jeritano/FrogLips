@@ -257,25 +257,6 @@
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
-.dashboard-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: transparent;
-  color: var(--text-2);
-  border: 0;
-  padding: 8px 10px;
-  cursor: pointer;
-  font-size: 13px;
-  border-radius: 6px;
-  transition:
-    color 0.15s,
-    background 0.15s;
-}
-.dashboard-btn:hover {
-  color: var(--text);
-  background: var(--surface-hover);
-}
 
 @media (max-width: 720px) {
   .dashboard-grid {
@@ -830,14 +811,6 @@
   padding: 5px 10px;
   font-size: 12px;
   cursor: pointer;
-}
-
-.hfl-note {
-  padding: 8px 16px;
-  font-size: 11px;
-  color: var(--text-3);
-  background: var(--surface);
-  border-bottom: 1px solid var(--border-subtle);
 }
 .hfl-error {
   padding: 10px 16px;

@@ -138,7 +138,7 @@ export function McpView() {
   const [entries, setEntries] = useState<McpRegistryEntry[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
-  // Soft info banner (e.g. "fell back to PulseMCP") — distinct from the red err.
+  // Soft info banner, distinct from the red error.
   const [note, setNote] = useState<string | null>(null);
 
   // Add form (manual / prefilled)

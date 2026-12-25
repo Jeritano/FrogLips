@@ -663,7 +663,7 @@ export interface McpToolReview {
   tools: McpToolDescriptor[];
 }
 
-/** A normalized MCP registry listing (official registry or PulseMCP). */
+/** A normalized MCP registry listing from the official registry. */
 export interface McpRegistryEntry {
   id: string;
   title: string;

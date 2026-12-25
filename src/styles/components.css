@@ -28,10 +28,6 @@
 .rag-corpora {
   margin-bottom: 16px;
 }
-.rag-empty {
-  font-size: var(--fs-sm);
-  opacity: 0.6;
-}
 .rag-table {
   width: 100%;
   font-size: var(--fs-sm);
@@ -766,13 +762,6 @@
 .cs-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-}
-.cs-btn-danger {
-  color: var(--danger, #d62828);
-  border-color: color-mix(in srgb, var(--danger, #d62828) 35%, var(--border));
-}
-.cs-btn-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger, #d62828) 12%, transparent);
 }
 
 .cs-confirm-body {

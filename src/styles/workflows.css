@@ -10,12 +10,6 @@
  * is going. Click on the Workflows tab returns to that view.
  * (Stand-alone .workflows-entry sidebar button removed 2026-05-28 when
  * the VIEWS group was replaced by the segmented control in App.tsx.) */
-.workflows-running-badge {
-  color: var(--green, #10b981);
-  font-size: 10px;
-  line-height: 1;
-  animation: workflows-running-pulse 1.6s ease-in-out infinite;
-}
 @keyframes workflows-running-pulse {
   0%,
   100% {
@@ -23,11 +17,6 @@
   }
   50% {
     opacity: 0.35;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .workflows-running-badge {
-    animation: none;
   }
 }
 
@@ -45,15 +34,6 @@
   padding: var(--space-6);
   gap: var(--space-4);
   overflow-y: auto;
-}
-.wf-picker-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.wf-picker-head h2 {
-  margin: 0;
-  font-size: var(--fs-xl);
 }
 
 .wf-list {
@@ -1146,12 +1126,6 @@
 .wf-color-swatch:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-.wf-tool-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-1);
-  margin-top: var(--space-1);
 }
 /* Grouped tool picker (workflows ToolPicker). Sits inside .wf-field and
    replaces the legacy .wf-tool-grid. Each .wf-tool-cat has a clickable

@@ -249,28 +249,6 @@
 
 /* ── Pull UI ── */
 
-.pull-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-}
-
-.pull-label {
-  font-size: var(--fs-sm);
-  color: var(--text-2);
-  white-space: nowrap;
-}
-
-.pull-row input {
-  flex: 1;
-}
-
-.pull-ok {
-  font-size: var(--fs-sm);
-  color: var(--green);
-}
-
 .error {
   font-size: var(--fs-sm);
   color: var(--danger-fg);
@@ -448,21 +426,6 @@ button.cancel {
 .mb-tab.active {
   color: var(--accent);
   border-bottom-color: var(--accent);
-}
-
-.mb-tab-count {
-  font-size: var(--fs-2xs);
-  color: var(--text-3);
-  margin-left: 4px;
-  font-weight: 400;
-  background: var(--surface-2);
-  padding: 1px 6px;
-  border-radius: var(--radius);
-}
-
-.mb-tab.active .mb-tab-count {
-  color: var(--accent);
-  background: var(--accent-bg);
 }
 
 .mb-empty-err {
@@ -1310,128 +1273,16 @@ button.cancel {
 }
 
 /* Tool call block */
-.tool-calls-block {
-  margin: 4px 16px 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.tool-call-item {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--accent);
-  border-radius: 6px;
-  padding: 8px 10px;
-  font-size: 12px;
-}
-
-.tool-call-name {
-  display: block;
-  color: var(--accent);
-  font-weight: 600;
-  font-family: monospace;
-  margin-bottom: 4px;
-}
-
-.tool-call-args {
-  margin: 0;
-  color: var(--text-2);
-  white-space: pre-wrap;
-  word-break: break-all;
-  font-size: 11px;
-  max-height: 120px;
-  overflow-y: auto;
-}
 
 /* Tool result block */
-.tool-result-block {
-  margin: 4px 16px 4px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--green);
-  border-radius: 6px;
-  padding: 8px 10px;
-  font-size: 12px;
-}
-
-.tool-result-name {
-  display: block;
-  color: var(--green);
-  font-weight: 600;
-  font-family: monospace;
-  font-size: 11px;
-  margin-bottom: 4px;
-  text-transform: capitalize;
-}
-
-.tool-result-content {
-  margin: 0;
-  color: var(--text-2);
-  white-space: pre-wrap;
-  word-break: break-all;
-  font-size: 11px;
-  max-height: 200px;
-  overflow-y: auto;
-}
-
-.tool-result-toggle {
-  display: block;
-  margin-top: 6px;
-  background: none;
-  border: none;
-  color: var(--accent);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 0;
-}
-.tool-result-toggle:hover {
-  text-decoration: underline;
-}
 
 /* Collapsed-by-default disclosure for tool-call / tool-result blocks. Box
    styling comes from .tool-call-item / .tool-result-block above; these rules
    add the clickable summary header + a chevron. Agent runs stack many
    web_search / write_file steps and most readers only want the final answer,
    so they start collapsed. (2026-05-30) */
-.tool-disclosure > summary.tool-disclosure-summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  list-style: none; /* hide default triangle (Firefox) */
-  user-select: none;
-}
-.tool-disclosure > summary.tool-disclosure-summary::-webkit-details-marker {
-  display: none; /* hide default triangle (WebKit/Safari) */
-}
-.tool-disclosure > summary.tool-disclosure-summary::before {
-  content: "▸";
-  color: var(--text-3, var(--text-2));
-  font-size: var(--fs-2xs);
-  transition: transform var(--dur-fast) var(--ease-standard);
-}
-.tool-disclosure[open] > summary.tool-disclosure-summary::before {
-  transform: rotate(90deg);
-}
-.tool-disclosure-kind {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-3, var(--text-2));
-  opacity: 0.7;
-}
 /* Names sit inline inside the summary — drop the block/margin they get from
    their standalone rules above. */
-.tool-disclosure-summary .tool-call-name,
-.tool-disclosure-summary .tool-result-name {
-  display: inline;
-  margin: 0;
-}
-.tool-disclosure[open] > .tool-call-args,
-.tool-disclosure[open] > .tool-result-content {
-  margin-top: 8px;
-}
 
 /* Confirmation modal */
 .agent-confirm-overlay {
@@ -2078,15 +1929,6 @@ button.cancel {
 }
 
 /* ── OpenRouter model browser (2026-05-29) ───────────────────────────── */
-.openrouter-modal {
-  min-width: 520px;
-  max-width: 640px;
-}
-.openrouter-keygate {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-}
 .openrouter-key-row {
   display: flex;
   align-items: center;
@@ -2105,9 +1947,6 @@ button.cancel {
   color: var(--text-2);
   font-size: var(--fs-sm);
   border-radius: var(--radius-sm);
-}
-.openrouter-filter {
-  margin: var(--space-2) 0;
 }
 .openrouter-list {
   display: flex;
