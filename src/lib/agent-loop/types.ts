@@ -243,8 +243,11 @@ export interface AgentRunOptions {
    * array (or omitting the callback entirely — the default) leaves the loop
    * byte-identical to its prior behaviour. The caller owns the queue and is
    * responsible for clearing it as it drains.
+   *
+   * Also called when a reply would end the run, with that reply: if messages
+   * are waiting, the run goes on with them and the reply is not its last one.
    */
-  drainSteeringMessages?: () => SteeringMessage[];
+  drainSteeringMessages?: (reply?: string) => SteeringMessage[];
   requestConfirmation: (
     toolName: string,
     args: Record<string, unknown>,

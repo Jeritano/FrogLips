@@ -249,6 +249,8 @@ export interface ChatSendConfig {
    * this conversation. Resolves true to send. Absent = treated as "no".
    */
   confirmCloudSend?: (req: CloudSendRequest) => Promise<boolean>;
+  /** Messages sent to a running agent that it could no longer use. */
+  onSteeringUnused?: (text: string) => void;
   /** The reply holds a file the user asked for, but nothing was written; null
    *  clears the note when a new send starts. */
   onUnsavedCode?: (note: UnsavedCode | null) => void;
@@ -375,6 +377,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         onRouted,
         confirmCloudSend,
         onUnsavedCode,
+        onSteeringUnused,
       } = config;
 
       if (!status?.running || !status.model) {
@@ -811,11 +814,71 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       /* ── Agent mode ── */
       if (agentMode && agentAvailable) {
         if (isStreamConvActive()) setAgentStatus("thinking");
-        // Item 3: this run owns the steering queue. Clear any residue from a
-        // prior aborted run so stale guidance can't leak into the new one, then
-        // mark a run in flight so the composer's steering affordance lights up.
-        steeringQueueRef.current = [];
+        // Item 3: each run has its own steering queue, so guidance for one can't
+        // leak into another. Mark a run in flight so the composer's steering
+        // affordance lights up.
+        const steering: SteeringMessage[] = [];
+        steeringQueueRef.current = steering;
         agentRunActiveRef.current = true;
+        // Messages the run took in along the way, and the replies they
+        // followed. Saved one after the other, so the chat keeps their order.
+        const taken: {
+          role: "user" | "assistant";
+          text: string;
+          id: Promise<number | null>;
+        }[] = [];
+        const handedOver: SteeringMessage[] = [];
+        const savedSteering = new Set<SteeringMessage>();
+        const saveTaken = (
+          role: "user" | "assistant",
+          text: string,
+          provenance?: MessageProvenance,
+        ) => {
+          const before = taken[taken.length - 1]?.id ?? Promise.resolve(null);
+          const id = before.then(() =>
+            api
+              .addMessage(
+                conv.id,
+                role,
+                text,
+                role === "assistant" ? status.model : null,
+                undefined,
+                provenance,
+              )
+              .catch((err) => {
+                logDiag({
+                  level: "warn",
+                  source: "agent-loop",
+                  message: "a message sent to the running agent was not saved",
+                  detail: err,
+                });
+                return null;
+              }),
+          );
+          taken.push({ role, text, id });
+        };
+        // Wait for those saves and give the messages on screen their ids.
+        const settleTaken = async () => {
+          if (taken.length === 0) return;
+          const ids = await Promise.all(taken.map((t) => t.id));
+          if (!isStreamConvActive()) return;
+          setMessages((prev) => {
+            let next = 0;
+            return prev.map((m) => {
+              const t = taken[next];
+              if (
+                !t ||
+                m.id != null ||
+                m.role !== t.role ||
+                m.content !== t.text ||
+                m.tool_calls?.length
+              )
+                return m;
+              const id = ids[next++];
+              return id == null ? m : { ...m, id };
+            });
+          });
+        };
         // Perf review C1 (2026-06-09): in-flight agent text renders through
         // the same plain-text StreamingMessage path as regular chat. The old
         // design pushed a placeholder Message mutated in place through
@@ -1009,7 +1072,18 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             // Item 3: hand the runner any user messages queued mid-run. Drained
             // (splice to empty) so each is appended exactly once at the next
             // turn boundary. Returns [] when nothing is queued — a no-op turn.
-            drainSteeringMessages: () => steeringQueueRef.current.splice(0),
+            drainSteeringMessages: (reply) => {
+              const items = steering.splice(0);
+              if (items.length > 0 && reply?.trim()) saveTaken("assistant", reply);
+              for (const item of items) {
+                handedOver.push(item);
+                if (savedSteering.has(item)) continue;
+                savedSteering.add(item);
+                if (typeof item === "string") saveTaken("user", item);
+                else saveTaken("user", item.text, item.provenance);
+              }
+              return items;
+            },
             onStatusChange: (s) => {
               if (isStreamConvActive()) setAgentStatus(s);
             },
@@ -1041,8 +1115,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           // then. Bounded to a single auto-retry so a genuinely-dead backend
           // still surfaces the error rather than looping. A user Stop
           // (ctrl.signal.aborted) is never retried.
+          // Once the model has answered, a stall is not a cold start, and
+          // starting over would repeat steps the run already carried out.
           const isColdStartStall = (e: unknown): boolean => {
-            if (ctrl.signal.aborted) return false;
+            if (ctrl.signal.aborted || modelAnswered) return false;
             return (
               (e instanceof Error && e.name === "AbortError") ||
               /\baborted\b/i.test(String(e))
@@ -1050,8 +1126,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           };
           let finalText: string | null;
           let mayHaveWritten = false;
+          let modelAnswered = false;
           let replyCut = false;
           runOptions.onMetrics = (m) => {
+            modelAnswered = true;
             mayHaveWritten = m.mayHaveWritten === true;
             if (isStreamConvActive()) setAgentMetrics(m);
           };
@@ -1066,6 +1144,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             } catch (runErr) {
               if (coldRetryUsed || !isColdStartStall(runErr)) throw runErr;
               coldRetryUsed = true;
+              // The retry starts over, so it needs these messages again.
+              steering.unshift(...handedOver.splice(0));
               // Surface a transient "warming up" state instead of the error,
               // discard any half-streamed text from the stalled attempt, then
               // loop once more.
@@ -1117,6 +1197,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             cancelAnimationFrame(rafHandle);
             flush();
           }
+          await settleTaken();
 
           if (finalText != null && isStreamConvActive()) {
             if (replyCut)
@@ -1251,12 +1332,26 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         } finally {
           // Item 3 (steering): this run is no longer in flight. Only clear the
           // active flag when THIS send's controller is the live one — a second
-          // send that already installed its own controller (and re-armed the
-          // queue) must keep steering enabled. Drop any undrained queued
-          // messages so they don't leak into an unrelated later run.
-          if (abortRef.current === ctrl) {
-            agentRunActiveRef.current = false;
-            steeringQueueRef.current = [];
+          // send that already installed its own controller (and its own queue)
+          // must keep steering enabled.
+          if (abortRef.current === ctrl) agentRunActiveRef.current = false;
+          // The run ended before it could use these: the user gets them back.
+          const unused = steering.splice(0);
+          if (unused.length > 0) {
+            if (isStreamConvActive()) {
+              onSteeringUnused?.(
+                unused
+                  .map((s) => (typeof s === "string" ? s : s.text))
+                  .join("\n\n"),
+              );
+            } else {
+              // Another chat is open; keep them in the chat they belong to.
+              for (const s of unused) {
+                if (savedSteering.has(s)) continue;
+                if (typeof s === "string") saveTaken("user", s);
+                else saveTaken("user", s.text, s.provenance);
+              }
+            }
           }
           // Tear down the in-flight bubble on every exit path (done / error /
           // abort) — same gating as the plain-stream path's cleanup.

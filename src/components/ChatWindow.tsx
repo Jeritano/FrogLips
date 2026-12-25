@@ -785,6 +785,11 @@ export function ChatWindow({
   // selected model (via ModelPicker's exposed start) and then dispatches.
   // The composer is never disabled behind the Start ceremony.
   const [warming, setWarming] = useState(false);
+  const returnSteering = useCallback((text: string) => {
+    window.dispatchEvent(
+      new CustomEvent("chat-input:prefill", { detail: { text, append: true } }),
+    );
+  }, []);
   const { send, resend, resumeRun, abort, injectSteering } = useChatSend({
     status,
     agentMode,
@@ -807,6 +812,7 @@ export function ChatWindow({
     onRouted: setRoutedNotice,
     confirmCloudSend,
     onUnsavedCode: setUnsavedCode,
+    onSteeringUnused: returnSteering,
   });
 
   async function saveUnsavedCode() {

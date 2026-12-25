@@ -83,6 +83,7 @@ vi.mock("../../lib/chat-router", async (orig) => ({
   ...(await orig<typeof import("../../lib/chat-router")>()),
   loadRoutes: () => [],
 }));
+import { api } from "../../lib/tauri-api";
 import { useChatSend, type ChatSendConfig } from "../useChatSend";
 import type { AgentSettings } from "../useAgentSettings";
 
@@ -304,5 +305,90 @@ describe("useChatSend reference data", () => {
     ]);
     const append = setMessages.mock.calls.pop()![0] as (m: unknown[]) => { content: string }[];
     expect(append([]).map((m) => m.content)).toEqual([shown]);
+  });
+});
+
+describe("useChatSend: messages sent to a running agent", () => {
+  type Steerable = AgentOpts & {
+    drainSteeringMessages: (reply?: string) => { text: string }[];
+    onMetrics: (m: object) => void;
+  };
+  const saved = () =>
+    vi.mocked(api.addMessage).mock.calls.map((c) => [c[1], c[2]]);
+  const agentConfig = (over: Partial<ChatSendConfig> = {}) =>
+    makeConfig({ agentMode: true, ...over });
+  beforeEach(() => vi.mocked(api.addMessage).mockClear());
+
+  it("saves them with the chat, in order", async () => {
+    runAgentLoop.mockImplementation(async (o) => {
+      captured!.injectSteering("also the title");
+      expect((o as Steerable).drainSteeringMessages("first")).toHaveLength(1);
+      return "second";
+    });
+    const unused = vi.fn();
+    await render(agentConfig({ onSteeringUnused: unused }));
+    await act(async () => {
+      await captured!.send("go");
+    });
+    expect(saved()).toEqual([
+      ["user", "go"],
+      ["assistant", "first"],
+      ["user", "also the title"],
+      ["assistant", "second"],
+    ]);
+    expect(unused).not.toHaveBeenCalled();
+  });
+
+  it("gives one back that the run could no longer use", async () => {
+    runAgentLoop.mockImplementation(async () => {
+      captured!.injectSteering("too late");
+      return "done";
+    });
+    const unused = vi.fn();
+    await render(agentConfig({ onSteeringUnused: unused }));
+    await act(async () => {
+      await captured!.send("go");
+    });
+    expect(unused).toHaveBeenCalledWith("too late");
+    expect(saved()).toEqual([
+      ["user", "go"],
+      ["assistant", "done"],
+    ]);
+  });
+
+  const stall = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+
+  it("a cold-start retry gets them again and saves them once", async () => {
+    const got: string[][] = [];
+    runAgentLoop.mockImplementation(async (o) => {
+      if (got.length === 0) captured!.injectSteering("mind the tests");
+      got.push(
+        (o as Steerable).drainSteeringMessages().map((s) => s.text),
+      );
+      if (got.length === 1) throw stall();
+      return "done";
+    });
+    await render(agentConfig());
+    await act(async () => {
+      await captured!.send("go");
+    });
+    expect(got).toEqual([["mind the tests"], ["mind the tests"]]);
+    expect(saved().filter((m) => m[1] === "mind the tests")).toHaveLength(1);
+  });
+
+  it("does not start over when the model stalls after it has answered", async () => {
+    runAgentLoop.mockImplementation(async (o) => {
+      (o as Steerable).onMetrics({});
+      throw stall();
+    });
+    const setErr = vi.fn();
+    await render(agentConfig({ setErr }));
+    await act(async () => {
+      await captured!.send("go");
+    });
+    expect(runAgentLoop).toHaveBeenCalledTimes(1);
+    expect(setErr).toHaveBeenLastCalledWith(
+      expect.stringContaining("send again to retry"),
+    );
   });
 });

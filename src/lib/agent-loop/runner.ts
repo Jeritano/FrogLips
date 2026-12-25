@@ -1268,6 +1268,26 @@ async function runLeasedAgentLoop(
         )
       : DEFAULT_MAX_ITERATIONS;
 
+  // Adds what the user sent to the running agent. True when there was any.
+  const takeSteering = (reply?: string): boolean => {
+    let added = false;
+    for (const item of drainSteeringMessages?.(reply) ?? []) {
+      const { text, provenance } =
+        typeof item === "string" ? { text: item, provenance: undefined } : item;
+      if (!text.trim()) continue;
+      msgs.push({
+        _tmpKey: makeTmpKey(),
+        conversation_id: opts.conversationId,
+        role: "user",
+        content: text,
+        ...(provenance ? { provenance } : {}),
+      });
+      noteUserText(egressState, text, false, provenance);
+      added = true;
+    }
+    return added;
+  };
+
   try {
     for (let i = 0; i < MAX_ITERATIONS; i++) {
       if (signal.aborted) return null;
@@ -1280,27 +1300,7 @@ async function runLeasedAgentLoop(
       // turns, never mid-tool) so the OpenAI tool-call/result invariant holds.
       // ABSENT callback = no-op (default), keeping the loop byte-identical for
       // subagents / flows / tests.
-      if (drainSteeringMessages) {
-        const steer = drainSteeringMessages();
-        if (steer.length > 0) {
-          for (const item of steer) {
-            const text = typeof item === "string" ? item : item?.text;
-            const provenance =
-              typeof item === "string" ? undefined : item?.provenance;
-            if (typeof text === "string" && text.trim()) {
-              msgs.push({
-                _tmpKey: makeTmpKey(),
-                conversation_id: opts.conversationId,
-                role: "user",
-                content: text,
-                ...(provenance ? { provenance } : {}),
-              });
-              noteUserText(egressState, text, false, provenance);
-            }
-          }
-          onUpdate([...msgs]);
-        }
-      }
+      if (takeSteering()) onUpdate([...msgs]);
 
       const llmStart = performance.now();
 
@@ -1481,7 +1481,13 @@ async function runLeasedAgentLoop(
           role: "assistant",
           content: done,
         });
+        const goesOn = i + 1 < MAX_ITERATIONS && takeSteering(done);
         onUpdate([...msgs]);
+        if (goesOn) {
+          writingForModel = null;
+          onStatusChange("thinking");
+          continue;
+        }
         onStatusChange("done");
         return done;
       }
@@ -1646,7 +1652,6 @@ async function runLeasedAgentLoop(
           onStatusChange("thinking");
           continue;
         }
-        if (result.truncated) opts.onReplyCut?.();
         // Final text response
         const finalMsg: Message = {
           _tmpKey: makeTmpKey(),
@@ -1655,7 +1660,14 @@ async function runLeasedAgentLoop(
           content: preludeText,
         };
         msgs.push(finalMsg);
+        // A message sent while this reply was being written still gets its turn.
+        const goesOn = i + 1 < MAX_ITERATIONS && takeSteering(preludeText);
         onUpdate([...msgs]);
+        if (goesOn) {
+          onStatusChange("thinking");
+          continue;
+        }
+        if (result.truncated) opts.onReplyCut?.();
         onStatusChange("done");
         return preludeText;
       }

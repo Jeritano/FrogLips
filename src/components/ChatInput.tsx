@@ -318,19 +318,22 @@ function ChatInputImpl({
   // `chat-input:prefill` CustomEvent with `{ detail: { text: "..." } }` from
   // anywhere in the tree. We intentionally never auto-send — the user must
   // press Enter to confirm so the wizard's "try a prompt" cards remain
-  // editable starter points rather than surprise submissions.
+  // editable starter points rather than surprise submissions. With `append`,
+  // a draft that is already there is kept.
   useEffect(() => {
     function handler(e: Event) {
-      const ce = e as CustomEvent<{ text?: string }>;
+      const ce = e as CustomEvent<{ text?: string; append?: boolean }>;
       const value = ce.detail?.text;
       if (typeof value !== "string" || !value) return;
-      setText(value);
+      setText((cur) =>
+        ce.detail.append && cur.trim() ? `${cur}\n\n${value}` : value,
+      );
       // Focus + caret-at-end so the user can immediately edit/submit.
       setTimeout(() => {
         const ta = taRef.current;
         if (!ta) return;
         ta.focus();
-        ta.setSelectionRange(value.length, value.length);
+        ta.setSelectionRange(ta.value.length, ta.value.length);
       }, 0);
     }
     window.addEventListener("chat-input:prefill", handler);
