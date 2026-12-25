@@ -285,6 +285,29 @@ describe("ToolApprovalDialog", () => {
     expect(shown).not.toContain("kind");
   });
 
+  it.each([
+    ["write_file", { path: "/w/.env", content: "A=1" }, "env", "never replaced"],
+    ["web_fetch", { url: "http://localhost:3000/" }, "local-app", "program running on this Mac"],
+    ["task_create", { command: "npm start", use_ollama: true }, "ollama", "change or delete your"],
+    ["open_result", { path: "/w/index.html" }, "open-result", "normal browser"],
+  ])("says what a %s call that reaches further allows", (tool, args, note, says) => {
+    const { queue } = mount();
+    act(() => void queue().request(tool, args, "privileged"));
+    const shown = q(`[data-testid="agent-confirm-${note}"]`)?.textContent ?? "";
+    expect(shown.replace(/\s+/g, " ")).toContain(says);
+    // Each one is answered on its own: nothing here covers a later call.
+    expect(q('[data-testid="agent-confirm-trust-run"]')).toBeNull();
+    expect(q('[data-testid="agent-confirm-allow-host"]')).toBeNull();
+  });
+
+  it("shows no such note for the plain call", () => {
+    const { queue } = mount();
+    act(() => void queue().request("run_shell", { command: "ls" }, "normal"));
+    for (const note of ["env", "local-app", "ollama", "open-result"]) {
+      expect(q(`[data-testid="agent-confirm-${note}"]`)).toBeNull();
+    }
+  });
+
   it("looks up no app for other tools", async () => {
     const resolve = vi.fn();
     (api as Record<string, unknown>).agentResolveApp = resolve;

@@ -54,6 +54,7 @@ const ALL_TOOL_NAMES = [
   "clipboard_get",
   "clipboard_set",
   "open_app",
+  "open_result",
   "show_notification",
   "applescript_run",
   "http_request",

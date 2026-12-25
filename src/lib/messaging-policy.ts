@@ -11,7 +11,7 @@
  *      allowlist can never be approved without a human at the desk.
  *
  * Deliberately EXCLUDED: write_file/edit_file/multi_edit/write_files/apply_patch,
- * run_shell/run_code, all cu_* (Computer Use), applescript_run/open_app/
+ * run_shell/run_code, all cu_* (Computer Use), applescript_run/open_app/open_result/
  * clipboard_set/screenshot/show_notification, delete_path/move_path/copy_path/
  * make_dir, http_request/call_api (can mutate external state), format_code,
  * kill_process, remember (writes memory), the task and watch tool families,

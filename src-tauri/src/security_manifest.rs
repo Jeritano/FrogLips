@@ -2233,6 +2233,16 @@ impl ProtectedRows {
         self.read.iter().any(|r| path_under(p, r)) || manifest().is_credential_basename(p)
     }
 
+    /// [`Self::blocks_write`] for a new project settings file (`.env`), which
+    /// a person may allow the agent to create: every rule but the one about
+    /// credential file names.
+    pub fn blocks_new_env_file(&self, p: &Path) -> bool {
+        let p = &without_data_volume_prefix(p);
+        self.read.iter().any(|r| path_under(p, r))
+            || manifest().in_write_protected_dir(p)
+            || self.cage_blocks_write(p)
+    }
+
     /// Write gate: everything the read gate blocks, `.git` folders, and
     /// everything the shell cage denies ([`Self::cage_blocks_write`]).
     pub fn blocks_write(&self, p: &Path) -> bool {
@@ -3734,6 +3744,27 @@ mod tests {
             "projects/app/bin/run.sh",
         ] {
             assert!(!w(p), "{p}");
+        }
+    }
+
+    /// The check for a new `.env` file waives the file-name rule and no other.
+    #[test]
+    fn a_new_env_file_is_blocked_by_every_rule_but_its_name() {
+        let home = Path::new("/Users/u");
+        let rows = ProtectedRows::for_home(Some(home));
+        let at = |p: &str| rows.blocks_new_env_file(&home.join(p));
+        for p in ["app/.env", "Documents/site/.env.local"] {
+            assert!(!at(p), "{p}");
+            assert!(rows.blocks_write(&home.join(p)), "{p}");
+            assert!(rows.blocks_read(&home.join(p)), "{p}");
+        }
+        for p in [
+            ".ssh/.env",
+            ".aws/.env",
+            "Library/LaunchAgents/.env",
+            "app/.git/.env",
+        ] {
+            assert!(at(p), "{p}");
         }
     }
 

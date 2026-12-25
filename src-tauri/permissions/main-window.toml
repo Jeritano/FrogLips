@@ -66,6 +66,7 @@ commands.allow = [
   "agent_move_path",
   "agent_multi_edit",
   "agent_open_app",
+  "agent_open_result",
   "agent_open_path_in_editor",
   "agent_poll_watch",
   "agent_read_file",

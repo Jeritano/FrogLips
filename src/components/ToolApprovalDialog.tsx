@@ -13,6 +13,7 @@ import type { ConfirmDecision } from "../lib/agent-loop/types";
 import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
+import { personOnlyReason } from "../lib/agent-loop/person-only";
 import {
   approvalView,
   countHidden,
@@ -260,6 +261,7 @@ export function ToolApprovalDialog({
   const unread = useUnreadContent(bodyRef);
   const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
   const finding = app?.state === "finding";
+  const personOnly = personOnlyReason(toolName, args);
 
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
@@ -395,6 +397,33 @@ export function ToolApprovalDialog({
             : "agent_undo can bring back a file of up to 4 MiB or an empty folder."}{" "}
           The result says whether it can. If this is a link, only the link is
           removed, not what it points to, and undo cannot put it back.
+        </div>
+      )}
+      {personOnly === "env-file" && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-env">
+          Creates a new settings file (.env). One that is already there is never
+          replaced, and the agent cannot read this one back. Programs run in that
+          folder may load these values, so check each one.
+        </div>
+      )}
+      {personOnly === "local-app" && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-local-app">
+          Opens a page from a program running on this Mac, and the agent sees what
+          it shows. Allow it only if you know what runs at this address.
+        </div>
+      )}
+      {personOnly === "ollama" && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-ollama">
+          This program may use your Ollama models. Ollama cannot limit what a
+          program does with them: a bad one could also change or delete your
+          models.
+        </div>
+      )}
+      {toolName === "open_result" && (
+        <div className="agent-confirm-note" data-testid="agent-confirm-open-result">
+          Opens in your own apps, outside the agent's sandbox. A web page opens in
+          your normal browser, where its code runs and can use the internet.
+          Programs and unknown file types are only shown in Finder.
         </div>
       )}
       {app?.state === "found" && (

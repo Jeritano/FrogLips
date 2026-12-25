@@ -68,7 +68,7 @@ fn fence_output(s: &str) -> String {
 
 /* ── Run shell w/ cwd + env + duration + cancellation ────────────────────── */
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct ShellOpts {
     pub cwd: Option<String>,
     pub env: Option<Vec<(String, String)>>,
@@ -86,7 +86,18 @@ pub struct ShellOpts {
     /// names itself.
     #[serde(default)]
     pub asked: Option<bool>,
+    /// Set only when a person approved this exact call knowing it may use
+    /// Ollama's API: the sandbox then leaves Ollama's port open.
+    #[serde(default)]
+    pub use_ollama: Option<bool>,
+    /// A background task: it runs until it ends, is cancelled or the app
+    /// quits, up to [`BACKGROUND_TIMEOUT_SECS`]. Never read from a request.
+    #[serde(skip)]
+    pub background: bool,
 }
+
+/// Longest a background task runs.
+const BACKGROUND_TIMEOUT_SECS: u64 = 12 * 60 * 60;
 
 static SHELL_HANDLES: Lazy<Mutex<HashMap<String, AbortHandle>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -135,6 +146,7 @@ pub async fn run_code(
     timeout_secs: Option<u64>,
     op_id: Option<String>,
     allow_unsandboxed: bool,
+    use_ollama: bool,
 ) -> Result<ShellResult, String> {
     if code.is_empty() || code.len() > CODE_MAX_BYTES {
         return Err(err_string(ToolError::invalid("code length invalid")));
@@ -200,7 +212,7 @@ pub async fn run_code(
         let started = Instant::now();
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let rp = run_path.to_string_lossy().into_owned();
-        let mut cmd = base_command(&[interp, &rp]);
+        let mut cmd = base_command(&[interp, &rp], use_ollama);
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -238,8 +250,10 @@ pub async fn run_code(
                     exit_code,
                     proxy_confined,
                 ),
+                &code,
                 exit_code,
                 sandboxed,
+                use_ollama,
             ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -299,20 +313,19 @@ pub async fn run_shell(
              with write_file and run that"
         ))));
     }
-    let opts = opts.unwrap_or(ShellOpts {
-        cwd: None,
-        env: None,
-        timeout_secs: None,
-        allow_unsandboxed: None,
-        asked: None,
-    });
+    let opts = opts.unwrap_or_default();
+    let use_ollama = opts.use_ollama == Some(true);
+    let background = opts.background;
     let sandboxed = require_sandbox(opts.allow_unsandboxed == Some(true))?;
     // Resolve the timeout up front so the value baked into both the future and
     // the diagnostic message agree.
-    let timeout_secs = opts
-        .timeout_secs
-        .map(|t| t.clamp(1, SHELL_TIMEOUT_MAX_SECS))
-        .unwrap_or(SHELL_TIMEOUT_DEFAULT_SECS);
+    let timeout_secs = if background {
+        BACKGROUND_TIMEOUT_SECS
+    } else {
+        opts.timeout_secs
+            .map(|t| t.clamp(1, SHELL_TIMEOUT_MAX_SECS))
+            .unwrap_or(SHELL_TIMEOUT_DEFAULT_SECS)
+    };
 
     // NOTE: only the cwd is path-validated here — the command itself is NOT
     // contained to the workspace and can touch any path the user could.
@@ -406,7 +419,7 @@ pub async fn run_shell(
         let argv = ["/bin/sh", "-c", cmd_str.as_str()];
         let mut cmd = match &reader {
             Some(r) => reading_command(&argv, r, &here),
-            None => base_command(&argv),
+            None => base_command(&argv, use_ollama),
         };
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -432,23 +445,23 @@ pub async fn run_shell(
         // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
         // so a child spewing gigabytes can't OOM the app before truncation
         // (the old cmd.output() buffered the entire output first).
-        let (out, err, exit_code) =
-            match tokio::time::timeout(timeout, capped_output(cmd, MAX_SHELL_OUTPUT, true)).await {
-                Ok(Ok(triple)) => triple,
-                Ok(Err(e)) => {
-                    return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
-                }
-                Err(_) => {
-                    return Ok(ShellResult {
-                        stdout: String::new(),
-                        stderr: format!("timed out after {timeout_secs}s"),
-                        exit_code: -1,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: true,
-                        sandboxed,
-                    });
-                }
-            };
+        let run = capped_output_of(cmd, MAX_SHELL_OUTPUT, true, background);
+        let (out, err, exit_code) = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(e)) => {
+                return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
+            }
+            Err(_) => {
+                return Ok(ShellResult {
+                    stdout: String::new(),
+                    stderr: format!("timed out after {timeout_secs}s"),
+                    exit_code: -1,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    timed_out: true,
+                    sandboxed,
+                });
+            }
+        };
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: note_model_server_refusal(
@@ -461,8 +474,10 @@ pub async fn run_shell(
                     exit_code,
                     proxy_confined,
                 ),
+                &command,
                 exit_code,
                 sandboxed,
+                use_ollama,
             ),
             exit_code,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -692,6 +707,7 @@ fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut r: R,
     cap: usize,
+    keep_reading: bool,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
@@ -702,15 +718,13 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        if buf.len() >= cap {
-            truncated = true;
-            break;
-        }
-        let take = n.min(cap - buf.len());
+        let take = n.min(cap.saturating_sub(buf.len()));
         buf.extend_from_slice(&chunk[..take]);
         if take < n {
             truncated = true;
-            break;
+            if !keep_reading {
+                break;
+            }
         }
     }
     Ok((buf, truncated))
@@ -723,17 +737,22 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 /// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
 /// Returns None when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
-    shell_profile_with(cage_tmp_dir().as_deref())
+    shell_profile_with(cage_tmp_dir().as_deref(), false)
 }
 
-/// The shell profile for a child whose `TMPDIR` is `own`.
-fn shell_profile_with(own: Option<&Path>) -> Option<String> {
+/// The shell profile for a child whose `TMPDIR` is `own`. `use_ollama` leaves
+/// Ollama's port open.
+fn shell_profile_with(own: Option<&Path>, use_ollama: bool) -> Option<String> {
     let home = dirs::home_dir()?;
-    Some(child_profile(
-        &home,
+    let rows = ProtectedRows::for_home(Some(&home));
+    let proxy = crate::net::proxy_url();
+    Some(child_profile_reading(
+        &rows,
         true,
-        crate::net::proxy_url().as_deref(),
+        proxy.as_deref(),
         own,
+        "",
+        use_ollama,
     ))
 }
 
@@ -748,22 +767,23 @@ fn child_profile(
     own: Option<&Path>,
 ) -> String {
     let rows = ProtectedRows::for_home(Some(home));
-    child_profile_reading(&rows, block_escape, proxy, own, "")
+    child_profile_reading(&rows, block_escape, proxy, own, "", false)
 }
 
 /// [`child_profile`] for `rows` with `reads` (see [`reader_rules`]) before the
-/// cage rules, which still win.
+/// cage rules, which still win. With `use_ollama`, Ollama's port stays open.
 fn child_profile_reading(
     rows: &ProtectedRows,
     block_escape: bool,
     proxy: Option<&str>,
     own: Option<&Path>,
     reads: &str,
+    use_ollama: bool,
 ) -> String {
     let ipc = local_ipc_rules(own);
     let mut p = compose_profile(&format!("{ipc}{reads}"), &cage_rules(rows, block_escape));
     p.push_str(&proxy_network_rules(proxy));
-    p.push_str(&model_server_rules(&model_server_ports()));
+    p.push_str(&model_server_rules(&closed_model_ports(use_ollama)));
     p
 }
 
@@ -783,7 +803,7 @@ pub fn set_model_server_port(owner: &'static str, port: Option<u16>) {
 }
 
 /// Ollama's port, and the ports [`set_model_server_port`] recorded.
-fn model_server_ports() -> Vec<u16> {
+pub(crate) fn model_server_ports() -> Vec<u16> {
     let mut out = vec![crate::backend_process::OLLAMA_PORT];
     for p in MODEL_SERVER_PORTS.lock().values() {
         if !out.contains(p) {
@@ -791,6 +811,16 @@ fn model_server_ports() -> Vec<u16> {
         }
     }
     out
+}
+
+/// The model servers' ports a child may not reach: all of them, or all but
+/// Ollama's when a person approved that call to use Ollama.
+fn closed_model_ports(use_ollama: bool) -> Vec<u16> {
+    let mut ports = model_server_ports();
+    if use_ollama {
+        ports.retain(|p| *p != crate::backend_process::OLLAMA_PORT);
+    }
+    ports
 }
 
 /// Connections to the model servers' ports, on any address, are refused:
@@ -1581,28 +1611,40 @@ fn note_proxy_confinement(stderr: String, exit_code: i32, confined: bool) -> Str
     }
 }
 
-/// `stderr` of a failed sandboxed command that names a model server's port,
-/// with the reason the connection was refused.
-fn note_model_server_refusal(stderr: String, exit_code: i32, sandboxed: bool) -> String {
-    let names_port = || {
-        model_server_ports().iter().any(|p| {
+/// `stderr` of a failed sandboxed command, with the reason the connection was
+/// refused when it or the command `line` names a model server's port.
+fn note_model_server_refusal(
+    stderr: String,
+    line: &str,
+    exit_code: i32,
+    sandboxed: bool,
+    use_ollama: bool,
+) -> String {
+    let ports = closed_model_ports(use_ollama);
+    let names_port = |text: &str| {
+        ports.iter().any(|p| {
             let p = p.to_string();
-            stderr.match_indices(&p).any(|(i, _)| {
-                let before = stderr[..i].chars().next_back();
-                let after = stderr[i + p.len()..].chars().next();
+            text.match_indices(&p).any(|(i, _)| {
+                let before = text[..i].chars().next_back();
+                let after = text[i + p.len()..].chars().next();
                 !before.is_some_and(|c| c.is_ascii_digit())
                     && !after.is_some_and(|c| c.is_ascii_digit())
             })
         })
     };
-    if !sandboxed || exit_code == 0 || !names_port() {
+    if !sandboxed || exit_code == 0 || !(names_port(&stderr) || names_port(line)) {
         return stderr;
     }
     format!(
         "{stderr}\n[Froglips: the sandbox refuses connections to the app's model servers \
-         (Ollama on port {}), whose APIs change models outside it. Manage models in the \
-         app or in your own terminal.]",
-        crate::backend_process::OLLAMA_PORT
+         (Ollama on port {}), whose APIs change models outside it.{}]",
+        crate::backend_process::OLLAMA_PORT,
+        if use_ollama {
+            ""
+        } else {
+            " If this program needs the user's Ollama models, run it again with use_ollama: \
+             true; the user is asked each time."
+        }
     )
 }
 
@@ -1992,8 +2034,9 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
 /// Base Command for an inner argv, wrapped in sandbox-exec (the shell profile)
 /// when sandboxing is active, else the argv run directly. Callers that run
 /// arbitrary code check [`require_sandbox`] first.
-pub(super) fn base_command(argv: &[&str]) -> tokio::process::Command {
-    wrap(argv, true, shell_profile_with)
+/// `use_ollama` leaves Ollama's port open to it.
+pub(super) fn base_command(argv: &[&str], use_ollama: bool) -> tokio::process::Command {
+    wrap(argv, true, |own| shell_profile_with(own, use_ollama))
 }
 
 /// Like [`base_command`] for a reading command run in `cwd`: the shell
@@ -2010,6 +2053,7 @@ fn reading_command(argv: &[&str], reader: &Reader, cwd: &Path) -> tokio::process
             crate::net::proxy_url().as_deref(),
             own,
             &reads,
+            false,
         ))
     })
 }
@@ -2204,9 +2248,42 @@ struct KillGroupGuard {
     pgid: i32,
     armed: bool,
 }
+
+/// Process groups of the agent's children that are running now.
+static RUNNING_GROUPS: Mutex<std::collections::BTreeSet<i32>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// End every child the agent started that is still running, with everything it
+/// started in its group. For app exit, where the tasks holding them are not
+/// dropped in time: a background server would otherwise outlive the app.
+pub fn kill_running_children() {
+    kill_groups(std::mem::take(&mut *RUNNING_GROUPS.lock()));
+}
+
+fn kill_groups(groups: std::collections::BTreeSet<i32>) {
+    for pgid in groups {
+        // SAFETY: killpg on a process-group id; SIGKILL is always valid.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+impl KillGroupGuard {
+    fn new(pid: Option<u32>, armed: bool) -> Self {
+        let pgid = pid.map(|p| p as i32).unwrap_or(-1);
+        if armed && pgid > 1 {
+            RUNNING_GROUPS.lock().insert(pgid);
+        }
+        Self { pgid, armed }
+    }
+}
+
 impl Drop for KillGroupGuard {
     fn drop(&mut self) {
-        if self.armed && self.pgid > 1 {
+        // Absent when it was never recorded, or app exit already ended it.
+        let recorded = RUNNING_GROUPS.lock().remove(&self.pgid);
+        if self.armed && recorded {
             // SAFETY: killpg on a process-group id; SIGKILL is always valid.
             unsafe {
                 libc::killpg(self.pgid, libc::SIGKILL);
@@ -2223,9 +2300,21 @@ impl Drop for KillGroupGuard {
 /// the formatters pass it too; trusted internal subprocesses (ps, kill, pbpaste)
 /// pass `harden=false`.
 pub(super) async fn capped_output(
+    cmd: tokio::process::Command,
+    cap: usize,
+    harden: bool,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, i32)> {
+    capped_output_of(cmd, cap, harden, false).await
+}
+
+/// [`capped_output`]; with `keep_reading`, output past the cap is read and
+/// dropped, so a long-running child that logs a lot is not ended by a closed
+/// pipe.
+async fn capped_output_of(
     mut cmd: tokio::process::Command,
     cap: usize,
     harden: bool,
+    keep_reading: bool,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, i32)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if harden {
@@ -2251,10 +2340,7 @@ pub(super) async fn capped_output(
         }
     }
     let mut child = cmd.spawn()?;
-    let mut group_guard = KillGroupGuard {
-        pgid: child.id().map(|p| p as i32).unwrap_or(-1),
-        armed: harden,
-    };
+    let mut group_guard = KillGroupGuard::new(child.id(), harden);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     // Drain stdout and stderr CONCURRENTLY. Reading them sequentially
@@ -2265,7 +2351,7 @@ pub(super) async fn capped_output(
     let drain_out = async move {
         match stdout {
             Some(s) => {
-                let (mut b, t) = read_capped(s, cap).await?;
+                let (mut b, t) = read_capped(s, cap, keep_reading).await?;
                 if t {
                     b.extend_from_slice(b"\n[truncated]");
                 }
@@ -2277,7 +2363,7 @@ pub(super) async fn capped_output(
     let drain_err = async move {
         match stderr {
             Some(s) => {
-                let (mut b, t) = read_capped(s, cap).await?;
+                let (mut b, t) = read_capped(s, cap, keep_reading).await?;
                 if t {
                     b.extend_from_slice(b"\n[truncated]");
                 }
@@ -2776,6 +2862,7 @@ mod tests {
                 timeout_secs: Some(30),
                 allow_unsandboxed: None,
                 asked: asked.then_some(true),
+                ..Default::default()
             };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2838,6 +2925,7 @@ mod tests {
                     timeout_secs: Some(30),
                     allow_unsandboxed: None,
                     asked: asked.then_some(true),
+                    ..Default::default()
                 };
                 let out = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -4779,16 +4867,121 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         }
         let note = note_model_server_refusal(
             "curl: (7) Failed to connect to 127.0.0.1 port 11434".into(),
+            "",
             7,
             true,
+            false,
         );
         assert!(note.contains("model servers"), "{note}");
-        assert_eq!(
-            note_model_server_refusal("port 114340".into(), 7, true),
-            "port 114340"
-        );
-        assert_eq!(note_model_server_refusal("11434".into(), 0, true), "11434");
+        assert!(note.contains("use_ollama"), "{note}");
+        // A quiet command prints nothing; its own text names the port.
+        let line = "curl -s http://localhost:11434/api/tags";
+        let quiet = note_model_server_refusal(String::new(), line, 7, true, false);
+        assert!(quiet.contains("use_ollama"), "{quiet}");
+        for (text, code, ollama) in [
+            ("port 114340", 7, false),
+            ("11434", 0, false),
+            ("11434", 7, true),
+        ] {
+            assert_eq!(
+                note_model_server_refusal(text.into(), text, code, true, ollama),
+                text
+            );
+        }
         drop(d);
+    }
+
+    /// A call approved to use Ollama reaches Ollama's port and no other model
+    /// server's, and keeps every other rule of the cage.
+    #[test]
+    fn an_approved_call_opens_only_ollamas_port() {
+        let (d, home) = dummy_home();
+        let own = home.parent().unwrap().join("own-tmp");
+        std::fs::create_dir_all(&own).unwrap();
+        let ollama = format!(
+            "(deny network-outbound (remote ip \"*:{}\"))\n",
+            crate::backend_process::OLLAMA_PORT
+        );
+        set_model_server_port("test-other-server", Some(39_417));
+        let rows = ProtectedRows::for_home(Some(&home));
+        for proxy in [None, Some("socks5h://127.0.0.1:9050")] {
+            let closed = child_profile_reading(&rows, true, proxy, Some(&own), "", false);
+            let open = child_profile_reading(&rows, true, proxy, Some(&own), "", true);
+            assert!(closed.contains(&ollama));
+            assert!(!open.contains(&ollama));
+            assert!(open.contains("(deny network-outbound (remote ip \"*:39417\"))"));
+            assert_eq!(closed.replace(&ollama, ""), open);
+        }
+        set_model_server_port("test-other-server", None);
+        drop(d);
+    }
+
+    /// A background child that logs past the cap keeps running to its end; a
+    /// foreground one is stopped by the closed pipe.
+    #[tokio::test]
+    async fn a_background_child_may_log_past_the_cap() {
+        for (keep_reading, code) in [(true, 0), (false, -1)] {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(
+                "i=0; while [ $i -lt 3000 ]; do echo 0123456789 || kill -9 $$; i=$((i+1)); done",
+            );
+            let (out, _, got) = capped_output_of(cmd, 100, true, keep_reading)
+                .await
+                .unwrap();
+            assert_eq!(got, code);
+            assert!(out.ends_with(b"[truncated]"), "{}", out.len());
+            assert!(out.len() < 200);
+        }
+    }
+
+    /// The app ends the agent's running children on exit, with what they
+    /// started; `background` is never taken from a request.
+    #[test]
+    fn running_children_end_with_the_app() {
+        let opts: ShellOpts =
+            serde_json::from_str(r#"{"background": true, "timeout_secs": 5}"#).unwrap();
+        assert!(!opts.background);
+        assert!(opts.use_ollama.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("pid");
+        let line = format!("sleep 300 & echo $! > '{}'; wait", mark.display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let task = rt.spawn(async move {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(line);
+            capped_output(cmd, 1024, true).await
+        });
+        let pid = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::fs::read_to_string(&mark)
+                    .ok()?
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
+            .expect("the child started");
+        // Only this test's group: others may run at the same time.
+        let group = unsafe { libc::getpgid(pid) };
+        assert!(RUNNING_GROUPS.lock().contains(&group));
+        kill_groups([group].into());
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("the call ends")
+                .unwrap()
+                .unwrap();
+        });
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe { libc::kill(pid, 0) != 0 }
+        });
+        assert!(gone, "the grandchild outlived the app");
     }
 
     /// With a name-resolving proxy reached by address, the resolver's lookup
@@ -5005,7 +5198,7 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
         // The child's own temporary folder, given as run_shell gives it.
         let own_dir = tempfile::tempdir().unwrap();
         let own = std::fs::canonicalize(own_dir.path()).unwrap();
-        let profile = shell_profile_with(Some(&own)).unwrap();
+        let profile = shell_profile_with(Some(&own), false).unwrap();
         let tmpdir = tmpdir_value(&own);
         std::fs::write(w.join("README.md"), "project readme\n").unwrap();
         std::fs::write(

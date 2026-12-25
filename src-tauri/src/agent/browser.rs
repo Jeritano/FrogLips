@@ -25,8 +25,13 @@
 //! - Once a run holds content it did not write, the main frame is held to the
 //!   site it opened: a move to another site is stopped before it is sent and
 //!   comes back to the agent as `redirect_to`.
-//! - There is no escape hatch. No `skip_safety`, no `--no-sandbox` flag
-//!   plumbed in, no localhost override.
+//! - A web app on this Mac opens only at an address a person approved for that
+//!   call ([`navigate_local_app`]). The Chrome started for it reaches that one
+//!   port and public sites, stays on the app, and is replaced before any other
+//!   address is opened. Public content the app's own page embeds can reach that
+//!   port too, as in any browser.
+//! - There is no other escape hatch. No `skip_safety`, no `--no-sandbox` flag
+//!   plumbed in.
 
 use serde::Serialize;
 
@@ -104,6 +109,18 @@ pub async fn validate_navigate_url(url_str: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
+/// [`validate_navigate_url`] in a session whose approved web app on this Mac is
+/// at `app_port`, where that app's pages are allowed too.
+#[allow(dead_code)]
+async fn validate_page_url(url_str: &str, app_port: Option<u16>) -> Result<(), String> {
+    if let (Some(port), Ok(url)) = (app_port, url::Url::parse(url_str)) {
+        if super::web::local_app_port(&url).is_ok_and(|p| p == port) {
+            return Ok(());
+        }
+    }
+    validate_navigate_url(url_str).await.map(|_| ())
+}
+
 /// Chrome flags that send every connection through the relay on `relay_port`.
 #[allow(dead_code)]
 fn chrome_network_args(relay_port: u16) -> Vec<String> {
@@ -142,6 +159,8 @@ mod backend {
         _relay: crate::net::Relay,
         /// The proxy setting this Chrome was started under.
         proxy: Option<String>,
+        /// The port of the web app on this Mac this Chrome may reach.
+        app_port: Option<u16>,
     }
 
     static SESSION: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
@@ -250,11 +269,17 @@ mod backend {
     }
 
     /// Lock the session, starting Chrome again unless it already runs under
-    /// the current proxy setting.
-    async fn ensure_session() -> Result<tokio::sync::MutexGuard<'static, Option<Session>>, String> {
+    /// the current proxy setting and may reach exactly `app_port` of this Mac.
+    /// A new one also has none of the old one's open connections.
+    async fn ensure_session(
+        app_port: Option<u16>,
+    ) -> Result<tokio::sync::MutexGuard<'static, Option<Session>>, String> {
         let proxy = crate::net::proxy_url();
         let mut guard = SESSION.lock().await;
-        if guard.as_ref().is_some_and(|s| s.proxy == proxy) {
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.proxy == proxy && s.app_port == app_port)
+        {
             return Ok(guard);
         }
         if let Some(mut old) = guard.take() {
@@ -262,7 +287,7 @@ mod backend {
         }
         crate::net::check_tunnel_proxy()
             .map_err(|e| err_string(ToolError::invalid(format!("browser tool: {e}"))))?;
-        let relay = crate::net::Relay::start(super::super::web::web_port_allowed)
+        let relay = crate::net::Relay::start(super::super::web::web_port_allowed, app_port)
             .await
             .map_err(|e| err_string(ToolError::io(format!("browser relay: {e}"))))?;
         let mut builder = BrowserConfig::builder().request_timeout(Duration::from_secs(30));
@@ -306,6 +331,7 @@ mod backend {
             nav_guard,
             _relay: relay,
             proxy,
+            app_port,
         });
         Ok(guard)
     }
@@ -317,7 +343,7 @@ mod backend {
         let allowed = match current.as_str() {
             "" | "about:blank" => Ok(()),
             u if u.starts_with("data:") => Ok(()),
-            u => validate_navigate_url(u).await.map(|_| ()),
+            u => validate_page_url(u, session.app_port).await,
         };
         if let Err(e) = allowed {
             let _ = session.page.goto("about:blank").await;
@@ -361,7 +387,30 @@ mod backend {
     ) -> Result<BrowserNavigateResult, String> {
         crate::agent::web::agent_url(&url_str)?;
         let url = validate_navigate_url(&url_str).await?;
-        let mut guard = ensure_session().await?;
+        open(url, stay_on_host, None).await
+    }
+
+    /// Open a page of a web app on this Mac, at an address a person approved.
+    /// The page is held to this Mac, so no other site runs in this Chrome's
+    /// main frame.
+    pub async fn navigate_local_app(url_str: String) -> Result<BrowserNavigateResult, String> {
+        let url = crate::agent::web::agent_url(&url_str)?;
+        let port = crate::agent::web::local_app_port(&url)?;
+        let answers = crate::net::answers_on_this_mac(url.host_str().unwrap_or(""), port).await;
+        if !answers {
+            return Err(err_string(ToolError::io(format!(
+                "nothing answered at {url}: is the web app running?"
+            ))));
+        }
+        open(url, true, Some(port)).await
+    }
+
+    async fn open(
+        url: url::Url,
+        stay_on_host: bool,
+        app_port: Option<u16>,
+    ) -> Result<BrowserNavigateResult, String> {
+        let mut guard = ensure_session(app_port).await?;
         let session = guard.as_mut().expect("session present after ensure");
         // With `stay_on_host`, the page may not move itself to another site.
         hold_site(stay_on_host.then(|| url.host_str().unwrap_or("").to_string()));
@@ -400,7 +449,7 @@ mod backend {
         // The relay already refused anything outside the rules; this check
         // turns a blocked landing page into a clear error.
         if landed.starts_with("http") {
-            if let Err(e) = validate_navigate_url(&landed).await {
+            if let Err(e) = validate_page_url(&landed, app_port).await {
                 let _ = session.page.goto("about:blank").await;
                 return Err(err_string(ToolError::PermissionDenied {
                     message: format!("navigation redirected to a blocked address: {e}"),
@@ -563,6 +612,9 @@ mod backend {
     ) -> Result<BrowserNavigateResult, String> {
         disabled()
     }
+    pub async fn navigate_local_app(_url: String) -> Result<BrowserNavigateResult, String> {
+        disabled()
+    }
     pub async fn click(_selector: String, _stay_on_host: bool) -> Result<BrowserOkResult, String> {
         disabled()
     }
@@ -588,7 +640,9 @@ mod backend {
     pub async fn shutdown() {}
 }
 
-pub use backend::{click, close, fill, get_text, navigate, screenshot, shutdown};
+pub use backend::{
+    click, close, fill, get_text, navigate, navigate_local_app, screenshot, shutdown,
+};
 
 #[cfg(test)]
 mod tests {
@@ -763,6 +817,45 @@ mod tests {
     /// The browser session is shared by the whole process: one test at a time.
     #[cfg(feature = "browser-automation")]
     static BROWSER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// An approved local app opens, and reaches no other port of this Mac. A
+    /// page opened after it cannot reach the app.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn only_an_approved_local_app_opens() {
+        use crate::net::test_support::{response, FakeServer};
+        let _one = BROWSER_TESTS.lock().await;
+        if which_chrome().is_none() {
+            eprintln!("skipping: no chrome/chromium binary on PATH");
+            return;
+        }
+        let other = FakeServer::start(|_| response("200 OK", b"secret")).await;
+        let img = format!("http://127.0.0.1:{}/a.png", other.port);
+        let app = FakeServer::start(move |_| {
+            let page = format!("<title>my app</title><body>it works<img src=\"{img}\">");
+            response("200 OK\r\nContent-Type: text/html", page.as_bytes())
+        })
+        .await;
+        let url = format!("http://localhost:{}/", app.port);
+
+        let plain = navigate(url.clone(), false).await;
+        let before = app.requests().len();
+        let shown = navigate_local_app(url.clone()).await;
+        let text = get_text(None).await;
+        let own = app.requests().len();
+        let page = format!("data:text/html,<title>hi</title><img src=\"{url}b.png\">");
+        let later = navigate(page, false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = close().await;
+
+        assert!(plain.is_err());
+        assert_eq!(before, 0);
+        assert_eq!(shown.expect("the app opens").title, "my app");
+        assert!(format!("{:?}", text.unwrap()).contains("it works"));
+        assert_eq!(other.requests().len(), 0);
+        assert_eq!(later.expect("a data: page opens").title, "hi");
+        assert_eq!(app.requests().len(), own);
+    }
 
     /// A page that moves itself to another site while the session is held is
     /// stopped before that site is contacted, and the address is reported.

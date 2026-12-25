@@ -6,6 +6,41 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.40] — 2026-12-25
+
+The agent can build and try out a whole project: a new `.env` file, web apps on
+your Mac, programs that use your Ollama models, and opening the result for you.
+Each of these asks you every time, whatever else you approved.
+
+### Added
+
+- **Open what it built.** The agent can show you a finished file, page or local
+  web app: pages open in your browser, pictures and PDFs in Preview, sound and
+  video in QuickTime Player, text in your text editor. Folders, programs and
+  other types are only shown in Finder, never opened.
+- **New `.env` files.** The agent can create a project's `.env` settings file
+  where there is none. It still never reads, changes or replaces one that is
+  already there, and undo does not cover the new one.
+- **Web apps on your Mac.** `web_fetch` and the browser tool can open
+  `http://localhost:PORT`. The app's own model servers and the usual ports of
+  databases and remote logins stay closed, and so does the rest of your local
+  network.
+- **Programs that use Ollama.** A command, code or background task may use your
+  Ollama models when you allow it for that call. Ollama has no read-only mode,
+  so such a program could also change or delete models; the request says so.
+
+### Changed
+
+- The **Coder** preset can start web apps in the background, look at them in the
+  hidden browser and offer to open the result for you.
+
+### Fixed
+
+- Background tasks were stopped after 30 seconds. They now run until they end,
+  you or the agent stop them, or the app quits, for up to 12 hours, so a
+  development server the agent starts stays up.
+- Commands the agent started no longer keep running after you quit the app.
+
 ## [0.14.39] — 2026-12-25
 
 Pages keep working when you leave them, the agent saves files where you expect,

@@ -171,10 +171,17 @@ describe("dry-run mode: write-side tools short-circuit", () => {
     expect(parsed.would_navigate).toBe("https://example.com/page");
   });
 
-  it("browser_navigate: blocks loopback URL even in dry-run", async () => {
+  it("browser_navigate: a web app on this Mac is previewed, not opened", async () => {
+    const url = "http://127.0.0.1:3000/admin";
+    const out = await executeTool("browser_navigate", { url }, { dryRun: true });
+    expect(browserNavigateMock).not.toHaveBeenCalled();
+    expect(JSON.parse(out)).toEqual({ ok: true, dry_run: true, would_navigate: url });
+  });
+
+  it("browser_navigate: blocks other loopback addresses even in dry-run", async () => {
     const out = await executeTool(
       "browser_navigate",
-      { url: "http://127.0.0.1/admin" },
+      { url: "http://127.0.0.2/admin" },
       { dryRun: true },
     );
     expect(browserNavigateMock).not.toHaveBeenCalled();

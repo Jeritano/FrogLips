@@ -305,7 +305,8 @@ type Dial = Arc<dyn Fn(String, u16) -> BoxFuture<'static, Result<TcpStream, Stri
 
 /// A SOCKS5 server on 127.0.0.1 for one program. Each connection it is asked
 /// for is checked like a web-tool request (public addresses, allowed ports)
-/// and made the way that check allows. Dropping it closes every tunnel.
+/// and made the way that check allows. One port of this Mac may be open as
+/// well, for a web app a person allowed. Dropping it closes every tunnel.
 pub struct Relay {
     port: u16,
     task: tokio::task::JoinHandle<()>,
@@ -313,9 +314,17 @@ pub struct Relay {
 
 impl Relay {
     #[cfg_attr(not(feature = "browser-automation"), allow(dead_code))]
-    pub async fn start(port_allowed: fn(u16) -> bool) -> std::io::Result<Self> {
+    pub async fn start(
+        port_allowed: fn(u16) -> bool,
+        app_port: Option<u16>,
+    ) -> std::io::Result<Self> {
         Self::serve(Arc::new(move |host, port| {
             Box::pin(async move {
+                if app_port == Some(port) {
+                    if let Some(route) = super::route_this_mac(&host, port) {
+                        return connect_route(&host, port, &route).await;
+                    }
+                }
                 if !port_allowed(port) {
                     return Err(format!("destination port {port} is not allowed"));
                 }
@@ -536,7 +545,7 @@ mod tests {
     #[tokio::test]
     async fn the_relay_refuses_this_mac_and_the_local_network() {
         let (port, seen) = greeter(b"secret").await;
-        let relay = Relay::start(|_| true).await.unwrap();
+        let relay = Relay::start(|_| true, None).await.unwrap();
         for host in ["127.0.0.1", "localhost", "192.168.1.1", "printer.local"] {
             let (code, _) = ask(relay.port(), host, port).await;
             assert_eq!(code, SOCKS_NOT_ALLOWED, "{host}");
@@ -544,9 +553,30 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), 0);
     }
 
+    /// An app port opens that port of this Mac by its loopback names, and
+    /// nothing else that is not public.
+    #[tokio::test]
+    async fn the_relay_opens_one_port_of_this_mac() {
+        let (app, _) = greeter(b"app").await;
+        let (other, seen) = greeter(b"secret").await;
+        let relay = Relay::start(|_| true, Some(app)).await.unwrap();
+        for host in ["127.0.0.1", "localhost"] {
+            let (code, s) = ask(relay.port(), host, app).await;
+            assert_eq!(code, SOCKS_OK, "{host}");
+            assert_eq!(read_all(s).await, b"app");
+            let (code, _) = ask(relay.port(), host, other).await;
+            assert_eq!(code, SOCKS_NOT_ALLOWED, "{host}");
+        }
+        for host in ["192.168.1.1", "printer.local", "x.localhost", "127.0.0.2"] {
+            let (code, _) = ask(relay.port(), host, app).await;
+            assert_eq!(code, SOCKS_NOT_ALLOWED, "{host}");
+        }
+        assert_eq!(*seen.lock().unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn the_relay_refuses_ports_outside_the_policy() {
-        let relay = Relay::start(|p| p == 443).await.unwrap();
+        let relay = Relay::start(|p| p == 443, None).await.unwrap();
         let (code, _) = ask(relay.port(), "example.com", 22).await;
         assert_eq!(code, SOCKS_NOT_ALLOWED);
     }
@@ -583,7 +613,7 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), want);
 
         // This Mac and the local network stay out of reach.
-        let relay = Relay::start(|_| true).await.unwrap();
+        let relay = Relay::start(|_| true, None).await.unwrap();
         for name in ["::1", "[::1]", "::ffff:127.0.0.1", "fe80::1", "fd00::5"] {
             let (code, _) = ask(relay.port(), name, 443).await;
             assert_eq!(code, SOCKS_NOT_ALLOWED, "{name}");
@@ -595,7 +625,7 @@ mod tests {
     async fn a_public_ipv6_site_is_reached_through_the_proxy() {
         let (proxy, seen) = fake_upstream(b"v6").await;
         set_proxy(Some(proxy));
-        let relay = Relay::start(|_| true).await.unwrap();
+        let relay = Relay::start(|_| true, None).await.unwrap();
         let (code, s) = ask(relay.port(), "2606:4700::1111", 443).await;
         assert_eq!(code, SOCKS_OK);
         assert_eq!(read_all(s).await, b"v6");

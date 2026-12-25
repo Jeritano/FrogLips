@@ -102,6 +102,10 @@ export function buildSystemPrompt(
     builtIn.includes("open_app") || builtIn.includes("applescript_run")
       ? "you CAN launch and control macOS apps; "
       : ""
+  }${
+    builtIn.includes("open_result")
+      ? "you CAN show the user a finished file, page or local web app (open_result; offer it once when you finish something they can look at); "
+      : ""
   }${builtIn.includes("remember") || builtIn.includes("recall_memory") ? "you CAN persist and recall memory across sessions; " : ""}${
     builtIn.some((t) => t.startsWith("browser_"))
       ? "you CAN drive a real browser; "

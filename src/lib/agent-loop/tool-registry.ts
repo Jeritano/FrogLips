@@ -62,6 +62,7 @@ import type { RiskRule } from "./risk";
 import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
 import { requestMethod } from "./tool-args";
+import { isEnvFileName, localAppUrl, personOnlyReason } from "./person-only";
 
 /** Saved workflow skills were written by earlier agent runs. */
 const SAVED_SKILL_NOTE =
@@ -79,6 +80,10 @@ function withRedirectNote<T extends { redirect_to?: string }>(
     note: `The site redirected to another address, which was not opened. To open it, call ${tool} with the address in redirect_to.`,
   };
 }
+
+/** Said with the result of creating a .env file. */
+const NEW_ENV_NOTE =
+  "The .env file was created. You cannot read or change it from now on, and agent_undo does not cover it: tell the user about any later change it needs.";
 
 /** Per-tool function-call schema (OpenAI function format payload). */
 
@@ -215,6 +220,7 @@ const SKILL_RECURSION_TOOLS = new Set([
 function refuseSkillStep(
   tool: string,
   permissions: ToolPermissions = DEFAULT_PERMISSIONS,
+  args: Record<string, unknown> = {},
 ): { kind: string; message: string } | null {
   if (SKILL_RECURSION_TOOLS.has(tool)) {
     return {
@@ -222,7 +228,11 @@ function refuseSkillStep(
       message: `"${tool}" cannot be part of a saved skill`,
     };
   }
-  if (DANGEROUS_TOOLS.has(tool) || isMcpToolName(tool)) {
+  if (
+    DANGEROUS_TOOLS.has(tool) ||
+    isMcpToolName(tool) ||
+    personOnlyReason(tool, args) != null
+  ) {
     return {
       kind: "forbidden_step_tool",
       message: `"${tool}" requires explicit confirmation and cannot run inside a replayed skill`,
@@ -637,6 +647,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             minimum: 1,
             maximum: 600,
           },
+          use_ollama: {
+            type: "boolean",
+            description:
+              "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
+          },
         },
         required: ["command"],
       },
@@ -678,9 +693,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // A command a person approved in the dialog may read what it names;
         // others read only what the file tools may read.
         const asked = options.personApproved === true || undefined;
+        const useOllama = (asked && args.use_ollama === true) || undefined;
         const shellOpts =
           cwd || timeoutSecs !== undefined || asked
-            ? { cwd, timeout_secs: timeoutSecs, asked }
+            ? {
+                cwd,
+                timeout_secs: timeoutSecs,
+                asked,
+                ...(useOllama && { use_ollama: true }),
+              }
             : undefined;
         const opId = `shell-${crypto.randomUUID()}`;
         const key = options.shellTrackKey ?? null;
@@ -730,6 +751,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             minimum: 1,
             maximum: 600,
           },
+          use_ollama: {
+            type: "boolean",
+            description:
+              "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
+          },
         },
         required: ["language", "code"],
       },
@@ -768,7 +794,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const key = options.shellTrackKey ?? null;
         setActiveShell(key, opId);
         try {
-          const r = await api.agentRunCode(language, code, timeoutSecs, opId);
+          const useOllama =
+            options.personApproved === true && args.use_ollama === true;
+          const r = useOllama
+            ? await api.agentRunCode(language, code, timeoutSecs, opId, undefined, true)
+            : await api.agentRunCode(language, code, timeoutSecs, opId);
           return JSON.stringify(r);
         } finally {
           clearActiveShell(key, opId);
@@ -962,7 +992,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, scatters files OUTSIDE the workspace (shell isn't confined), and forces a separate approval per file. Write text content to a file, creating parents. Requires user approval. Prefer edit_file for changes to existing files.",
+        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, scatters files OUTSIDE the workspace (shell isn't confined), and forces a separate approval per file. Write text content to a file, creating parents. Requires user approval. Prefer edit_file for changes to existing files. A .env settings file can be created where there is none; an existing one is never read or changed.",
       parameters: {
         type: "object",
         properties: {
@@ -990,13 +1020,19 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
+        const target = String(args.path ?? "");
+        const content = String(args.content ?? "");
+        const newEnv = options.personApproved === true && isEnvFileName(target);
         // The full path tells the model and the user where a plain name went.
-        const path = await api.agentWriteFile(
-          String(args.path ?? ""),
-          String(args.content ?? ""),
-        );
-        return JSON.stringify({ ok: true, path: path ?? args.path });
+        const path = newEnv
+          ? await api.agentWriteFile(target, content, true)
+          : await api.agentWriteFile(target, content);
+        return JSON.stringify({
+          ok: true,
+          path: path ?? args.path,
+          ...(newEnv && { note: NEW_ENV_NOTE }),
+        });
       },
     },
   },
@@ -1005,7 +1041,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Create or overwrite MULTIPLE files in ONE call (one approval). Strongly preferred over many write_file calls when scaffolding several files — saves approvals and iterations.",
+        "Create or overwrite MULTIPLE files in ONE call (one approval). Strongly preferred over many write_file calls when scaffolding several files — saves approvals and iterations. A .env settings file can be among them where there is none yet; an existing one is never read or changed.",
       parameters: {
         type: "object",
         properties: {
@@ -1041,7 +1077,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
         // Coerce the model's `files` array into a clean {path, content}[] —
         // drop entries missing a path so a malformed item can't write to "".
         const rawFiles = Array.isArray(args.files) ? args.files : [];
@@ -1062,10 +1098,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
               "write_files requires a non-empty files array of {path, content}.",
           });
         }
-        const done = await api.agentWriteFiles(files);
+        const newEnv =
+          options.personApproved === true && files.some((f) => isEnvFileName(f.path));
+        const done = newEnv
+          ? await api.agentWriteFiles(files, true)
+          : await api.agentWriteFiles(files);
         return JSON.stringify({
           ok: true,
           paths: done?.paths ?? files.map((f) => f.path),
+          ...(newEnv && { note: NEW_ENV_NOTE }),
         });
       },
     },
@@ -1396,7 +1437,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Web",
     schema: {
       description:
-        "GET a URL and return its text content (HTML auto-stripped). Blocks loopback/private/link-local hosts (SSRF defense). 15s timeout, 1 MiB response cap.",
+        "GET a URL and return its text content (HTML auto-stripped). Private and link-local addresses are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time. 15s timeout, 1 MiB response cap.",
       parameters: {
         type: "object",
         properties: { url: { type: "string" } },
@@ -1421,10 +1462,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "api",
       run: async (args, options) => {
-        const r = await api.agentWebFetch(
-          String(args.url ?? ""),
-          options.egress?.staysOnHost() ?? false,
-        );
+        const url = String(args.url ?? "");
+        const stay = options.egress?.staysOnHost() ?? false;
+        const r =
+          options.personApproved === true && localAppUrl(url)
+            ? await api.agentWebFetch(url, stay, true)
+            : await api.agentWebFetch(url, stay);
         return JSON.stringify(withRedirectNote(r, "web_fetch"));
       },
     },
@@ -1652,6 +1695,55 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       run: async (args) => {
         const path = await api.agentOpenApp(String(args.name ?? ""));
         return JSON.stringify({ ok: true, app: args.name, path });
+      },
+    },
+  },
+  {
+    name: "open_result",
+    category: "macOS",
+    schema: {
+      description:
+        "Show the user something you finished: a file or folder (path), or a web app running on this Mac (url, e.g. http://localhost:3000/). Web pages open in their browser, pictures and PDFs in Preview, sound and video in QuickTime Player, text and source files in the text editor; folders, programs and other types are only shown in Finder, not opened. Give path or url, not both. For a url, start the app first (task_create keeps it running). Offer this once, when the thing is ready. The user approves each call.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File or folder to show." },
+          url: {
+            type: "string",
+            description: "Address of a web app running on this Mac.",
+          },
+        },
+      },
+    },
+    sideEffect: "write",
+    dangerous: true,
+    // It opens outside the sandbox, and a page runs its own code there.
+    risk: "privileged",
+    contentOrigin: "none",
+    dryRun: "suppress",
+    cacheableRead: false,
+    rustCommand: "agent_open_result",
+    approval: {
+      rustCommand: "agent_open_result",
+      payload: { path: "path", url: "url" },
+    },
+    writeTool: false,
+    irreversible: false,
+    outlivesRun: true,
+    flow: {
+      advancedForbidden: true,
+      pickerExposed: true,
+      presetCategory: "shell-system",
+    },
+    scope: "chat",
+    handler: {
+      kind: "api",
+      run: async (args) => {
+        const r = await api.agentOpenResult({
+          path: args.path ? String(args.path) : undefined,
+          url: args.url ? String(args.url) : undefined,
+        });
+        return JSON.stringify({ ok: true, ...r });
       },
     },
   },
@@ -2288,12 +2380,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background. Returns a task_id immediately. Use task_status to check progress and read output, task_list to see all tasks, and task_cancel to stop one.",
+        "Start a long-running shell command in the background, such as a development server or a long build. Returns a task_id immediately. It keeps running until it ends, you stop it with task_cancel, the user quits the app, or 12 hours pass. task_status says whether it is running and gives its output once it has ended; to read output while it runs (for example the address a server prints), send it to a file in the project (`npm run dev > dev.log 2>&1`) and read that file. task_list shows all tasks.",
       parameters: {
         type: "object",
         properties: {
           command: { type: "string" },
           cwd: { type: "string" },
+          use_ollama: {
+            type: "boolean",
+            description:
+              "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
+          },
         },
         required: ["command"],
       },
@@ -2322,7 +2419,9 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // read what it names.
         const r =
           options.personApproved === true
-            ? await api.taskCreate(command, cwd, true)
+            ? args.use_ollama === true
+              ? await api.taskCreate(command, cwd, true, true)
+              : await api.taskCreate(command, cwd, true)
             : await api.taskCreate(command, cwd);
         return JSON.stringify(r);
       },
@@ -2667,7 +2766,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL + a base64 PNG screenshot. SSRF-protected (no loopback/private/link-local hosts; no file://, chrome://). One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
+        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL + a base64 PNG screenshot. Private and link-local addresses, file:// and chrome:// are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time; there the page reaches only that port and public sites, so calls it makes to another port on this Mac fail. One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
       parameters: {
         type: "object",
         properties: {
@@ -2697,10 +2796,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "api",
       run: async (args, options) => {
-        const r = await api.agentBrowserNavigate(
-          String(args.url ?? ""),
-          options.egress?.staysOnHost() ?? false,
-        );
+        const url = String(args.url ?? "");
+        const stay = options.egress?.staysOnHost() ?? false;
+        const r =
+          options.personApproved === true && localAppUrl(url)
+            ? await api.agentBrowserNavigate(url, stay, true)
+            : await api.agentBrowserNavigate(url, stay);
         return JSON.stringify(withRedirectNote(r, "browser_navigate"));
       },
     },
@@ -4186,7 +4287,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const stepResults: Array<Record<string, unknown>> = [];
         // A Claude skill loaded by a step limits the steps after it, as a
         // direct load limits the run; the runner applies it to the run too.
-        let stepOptions: ExecuteToolOptions = options;
+        // An approval of the replay is not one of its steps.
+        let stepOptions: ExecuteToolOptions = { ...options, personApproved: false };
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i];
           if (
@@ -4203,7 +4305,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           }
           // Checked again at replay: the saved row may be older than the
           // rules, or come from a card that had more tools.
-          const refused = refuseSkillStep(step.tool, stepOptions.permissions);
+          const mergedArgs: Record<string, unknown> = {
+            ...step.args,
+            ...argsOverride,
+          };
+          const refused = refuseSkillStep(step.tool, stepOptions.permissions, mergedArgs);
           if (refused) {
             stepResults.push({
               step_index: i,
@@ -4224,10 +4330,6 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             });
             break;
           }
-          const mergedArgs: Record<string, unknown> = {
-            ...step.args,
-            ...argsOverride,
-          };
           let parsed: Record<string, unknown>;
           let resultBody = "";
           const stepStart = performance.now();

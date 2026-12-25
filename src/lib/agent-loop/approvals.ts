@@ -8,6 +8,7 @@ import {
   cwdStaysInProject,
   routineCommand,
 } from "./shell-approvals";
+import { personOnlyReason } from "./person-only";
 import { isFileTool, toolTargets } from "./tool-targets";
 import type { Risk } from "./types";
 
@@ -153,6 +154,16 @@ export function isRepoLocalPolicy(policy: ProjectPolicy): boolean {
   return sp.includes("/.froglips/") || sp.includes("\\.froglips\\");
 }
 
+/** Irreversible tools, tools whose effect outlasts the run, and calls that
+ *  reach further than their tool normally may: a person answers each one. */
+function asksEveryTime(fnName: string, args: Record<string, unknown>): boolean {
+  return (
+    IRREVERSIBLE_TOOLS.has(fnName) ||
+    OUTLIVES_RUN_TOOLS.has(fnName) ||
+    personOnlyReason(fnName, args) != null
+  );
+}
+
 /**
  * Consult the active project policy for a tool call.
  *
@@ -185,7 +196,7 @@ export function policyDecisionFor(
   }
 
   if (isRepoLocalPolicy(policy)) return "needs-confirm";
-  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName) || OUTLIVES_RUN_TOOLS.has(fnName)) {
+  if (risk !== "normal" || asksEveryTime(fnName, args)) {
     return "needs-confirm";
   }
   if (fnName === SHELL_TOOL) {
@@ -271,7 +282,7 @@ export function coveredByAdvanceApproval(
   given: AdvanceApprovals,
   workspaceRoot: string | null = null,
 ): boolean {
-  if (risk !== "normal" || IRREVERSIBLE_TOOLS.has(fnName) || OUTLIVES_RUN_TOOLS.has(fnName)) {
+  if (risk !== "normal" || asksEveryTime(fnName, args)) {
     return false;
   }
   if (fnName === SHELL_TOOL) {

@@ -810,6 +810,7 @@ pub fn run() {
             commands::agent::agent_clipboard_get,
             commands::agent::agent_clipboard_set,
             commands::agent::agent_open_app,
+            commands::agent::agent_open_result,
             commands::agent::agent_resolve_app,
             commands::agent::agent_show_notification,
             commands::agent::agent_resolve_open_target,
@@ -984,6 +985,7 @@ pub fn run() {
                 .await;
             });
             agent::fs_watcher::shutdown_all();
+            agent::kill_running_children();
         }
     });
 }

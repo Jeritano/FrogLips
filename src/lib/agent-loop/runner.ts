@@ -1,3 +1,4 @@
+import { personOnlyReason } from "./person-only";
 import { isOllamaCloudModel } from "../model-locality";
 import { resolveModelLocality } from "../model-locality-resolve";
 import {
@@ -453,8 +454,9 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
     "that need approval only when its \"Auto-approve\" box is ticked, and refuses " +
     "some even then, such as irreversible tools.",
   needs_person:
-    "Not run: a person must approve each call of this tool (remember, clipboard_set, " +
-    "workflow_save_skill or workflow_delete_skill), and nobody answered for this run. " +
+    "Not run: a person must approve each such call (saving a memory or skill, the " +
+    "clipboard, opening a result, a new .env file, a web app on this Mac, or a program " +
+    "that uses Ollama), and nobody answered for this run. " +
     "Do not retry it; report what it would have done instead.",
 };
 // How many prior turns the dedupe guard compares against. >1 so an A/B/A/B
@@ -1980,10 +1982,12 @@ async function runLeasedAgentLoop(
           );
 
         // Confirmation gate. MCP tools are out-of-process and not in the
-        // built-in DANGEROUS_TOOLS list, so they are named explicitly.
+        // built-in DANGEROUS_TOOLS list, so they are named explicitly. A call
+        // only a person may allow asks even when its tool usually does not.
+        const personOnly = personOnlyReason(fnName, args) != null;
         let risk: Risk = "normal";
         let needsConfirm = false;
-        if (DANGEROUS_TOOLS.has(fnName) || isMcp) {
+        if (DANGEROUS_TOOLS.has(fnName) || isMcp || personOnly) {
           risk = await classifyToolRisk(fnName, args, { workspaceRoot });
 
           // Policy wins over every approval: it can deny outright, or (a
@@ -2077,6 +2081,14 @@ async function runLeasedAgentLoop(
               refuse(sent.kind, sent.message);
               continue;
             }
+          }
+          if (personOnly && decision.reason !== "user_allow") {
+            refuse(
+              "permission_denied",
+              DENY_MESSAGE_BY_REASON.needs_person,
+              "needs_person",
+            );
+            continue;
           }
           auditApproval = "user_allowed";
           personApproved = decision.reason === "user_allow";

@@ -104,12 +104,13 @@ export const TOOL_CATEGORIES: readonly ToolCategory[] = [
     id: "shell-system",
     label: "Shell + system",
     description:
-      "Execute shell commands, AppleScript, launch apps, list processes, post notifications.",
+      "Execute shell commands, AppleScript, launch apps, show finished results, list processes, post notifications.",
     tools: [
       "run_shell",
       "run_code",
       "applescript_run",
       "open_app",
+      "open_result",
       "show_notification",
       "list_processes",
     ],

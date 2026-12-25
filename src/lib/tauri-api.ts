@@ -168,6 +168,14 @@ export interface ApprovalPayload {
   /** Shell: a person approved this exact command in the approval dialog.
    *  Bound into the token. */
   asked?: boolean;
+  /** Shell and code: the person approved that this call may use Ollama's API. */
+  use_ollama?: boolean;
+  /** Page loads: the person approved this address of a web app on this Mac. */
+  local_app?: boolean;
+  /** File writes: the person approved creating the `.env` files among them. */
+  new_env?: boolean;
+  /** Content of each file, bound when `new_env` is set. */
+  contents?: string[];
 }
 
 /**
@@ -855,6 +863,7 @@ export const api = {
         command,
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
         asked: opts?.asked === true || undefined,
+        use_ollama: opts?.use_ollama === true || undefined,
       }),
     }),
   agentCancelShell: (opId: string) =>
@@ -867,6 +876,7 @@ export const api = {
     timeoutSecs?: number,
     opId?: string,
     allowUnsandboxed?: boolean,
+    useOllama?: boolean,
   ) =>
     invoke<ShellResult>("agent_run_code", {
       language,
@@ -874,18 +884,25 @@ export const api = {
       timeoutSecs: timeoutSecs ?? null,
       opId: opId ?? null,
       allowUnsandboxed: allowUnsandboxed ?? null,
+      useOllama: useOllama === true || null,
       // Approval bound to language+code (same fields the Rust side hashes).
       approval: await mintApproval("agent_run_code", {
         command: code,
         text: language,
         unsandboxed: allowUnsandboxed === true || undefined,
+        use_ollama: useOllama === true || undefined,
       }),
     }),
-  agentWriteFile: async (path: string, content: string) =>
+  // `newEnv`: a person approved creating this `.env` file with this content.
+  agentWriteFile: async (path: string, content: string, newEnv = false) =>
     invoke<string>("agent_write_file", {
       path,
       content,
-      approval: await mintApproval("agent_write_file", { path }),
+      newEnv: newEnv || null,
+      approval: await mintApproval("agent_write_file", {
+        path,
+        ...(newEnv && { new_env: true, contents: [content] }),
+      }),
     }),
   // Multi-file write in a single call + single approval. The approval token is
   // bound to the sorted file paths joined by newline — the SAME string the
@@ -893,7 +910,10 @@ export const api = {
   // `path` field of the approval payload). Sorting client-side makes the
   // binding order-independent so {a.ts, b.ts} and {b.ts, a.ts} mint/consume
   // the same token.
-  agentWriteFiles: async (files: { path: string; content: string }[]) => {
+  agentWriteFiles: async (
+    files: { path: string; content: string }[],
+    newEnv = false,
+  ) => {
     const joinedPaths = files
       .map((f) => f.path)
       .slice()
@@ -901,7 +921,14 @@ export const api = {
       .join("\n");
     return invoke<{ written: number; paths: string[] }>("agent_write_files", {
       files,
-      approval: await mintApproval("agent_write_files", { path: joinedPaths }),
+      newEnv: newEnv || null,
+      approval: await mintApproval("agent_write_files", {
+        path: joinedPaths,
+        ...(newEnv && {
+          new_env: true,
+          contents: files.map((f) => `${f.path}\n${f.content}`),
+        }),
+      }),
     });
   },
   agentEditFile: async (
@@ -1063,11 +1090,16 @@ export const api = {
       path: path ?? null,
       approval: await mintApproval("agent_git_commit", { text: message, path }),
     }),
-  agentWebFetch: async (url: string, stayOnHost = false) =>
+  // `localApp`: a person approved this address of a web app on this Mac.
+  agentWebFetch: async (url: string, stayOnHost = false, localApp = false) =>
     invoke<WebFetchResult>("agent_web_fetch", {
       url,
       stayOnHost,
-      approval: await mintApproval("agent_web_fetch", { url }),
+      localApp: localApp || null,
+      approval: await mintApproval("agent_web_fetch", {
+        url,
+        local_app: localApp || undefined,
+      }),
     }),
   agentWebSearch: async (query: string, n?: number) =>
     invoke<WebSearchResult>("agent_web_search", {
@@ -1198,6 +1230,13 @@ export const api = {
       name,
       approval: await mintApproval("agent_open_app", { bundle_id: name }),
     }),
+  /** Show the user a finished file, or a web app running on this Mac. */
+  agentOpenResult: async (target: { path?: string; url?: string }) =>
+    invoke<{ opened: string; with: string }>("agent_open_result", {
+      path: target.path ?? null,
+      url: target.url ?? null,
+      approval: await mintApproval("agent_open_result", target),
+    }),
   /** Which bundle `agentOpenApp(name)` would start, and who signed it.
    *  Starts nothing. */
   agentResolveApp: (name: string) =>
@@ -1280,11 +1319,15 @@ export const api = {
     }),
 
   // Browser automation
-  agentBrowserNavigate: async (url: string, stayOnHost = false) =>
+  agentBrowserNavigate: async (url: string, stayOnHost = false, localApp = false) =>
     invoke<BrowserNavigateResult>("agent_browser_navigate", {
       url,
       stayOnHost,
-      approval: await mintApproval("agent_browser_navigate", { url }),
+      localApp: localApp || null,
+      approval: await mintApproval("agent_browser_navigate", {
+        url,
+        local_app: localApp || undefined,
+      }),
     }),
   // Sec re-review H-NEW-2: each interactive browser action is approval-
   // gated and bound to the target selector / value. Previously only
@@ -1345,15 +1388,22 @@ export const api = {
   // Task queue. task_create runs `sh -c` like agent_run_shell, so it goes
   // through the same command-bound approval gate (SEC-HIGH 2026-05-30).
   // `asked`: a person approved this exact command in the dialog (bound into
-  // the token, as for agent_run_shell).
-  taskCreate: async (command: string, cwd?: string, asked?: boolean) =>
+  // the token, as for agent_run_shell). `useOllama`: and that it may use Ollama.
+  taskCreate: async (
+    command: string,
+    cwd?: string,
+    asked?: boolean,
+    useOllama?: boolean,
+  ) =>
     invoke<TaskInfo>("task_create", {
       command,
       cwd: cwd ?? null,
       asked: asked === true || null,
+      useOllama: useOllama === true || null,
       approval: await mintApproval("task_create", {
         command,
         asked: asked === true || undefined,
+        use_ollama: useOllama === true || undefined,
       }),
     }),
   taskStatus: (id: string) => invoke<TaskInfo>("task_status", { id }),

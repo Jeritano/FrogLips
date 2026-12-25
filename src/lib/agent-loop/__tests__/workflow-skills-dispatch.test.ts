@@ -342,6 +342,24 @@ describe("workflow_invoke_skill", () => {
     expect(parsed.steps[0].tool).toBe("read_file");
   });
 
+  it("refuses a step that needs a person's own answer, even in an approved replay", async () => {
+    for (const [saved, override] of [
+      [{ url: "http://localhost:3000/" }, {}],
+      [{ url: "https://example.com/" }, { url: "http://localhost:3000/" }],
+    ]) {
+      mocks.workflowSkillGet.mockResolvedValue(
+        skillWith(JSON.stringify([{ tool: "web_fetch", args: saved }])),
+      );
+      const out = await executeTool(
+        "workflow_invoke_skill",
+        { name: "s", args_override: override },
+        { personApproved: true },
+      );
+      const parsed = JSON.parse(out);
+      expect(parsed.steps[0]).toMatchObject({ ok: false, kind: "forbidden_step_tool" });
+    }
+  });
+
   it("shallow-merges args_override into each step's args", async () => {
     mocks.workflowSkillGet.mockResolvedValue(
       skillWith(

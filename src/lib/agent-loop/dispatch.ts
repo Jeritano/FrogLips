@@ -208,6 +208,8 @@ export function summarizeToolCall(
       return `Set the clipboard to: ${clampSummary(str("text"))}`;
     case "open_app":
       return `Open app: ${str("name") || "(unnamed)"}`;
+    case "open_result":
+      return `Show you: ${clampSummary(str("path") || str("url")) || "(nothing named)"}`;
     case "show_notification":
       return `Show notification: ${clampSummary(str("title") || str("body"))}`;
     case "screenshot":
@@ -846,7 +848,7 @@ export async function executeTool(
     );
   } finally {
     // Failures count too: error text can quote what was read.
-    options.egress?.noteResult(name);
+    options.egress?.noteResult(name, args);
   }
 }
 

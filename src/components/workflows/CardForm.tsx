@@ -108,6 +108,7 @@ const ALL_TOOLS = [
   "run_code",
   "applescript_run",
   "open_app",
+  "open_result",
   "show_notification",
   // Git
   "git_status",

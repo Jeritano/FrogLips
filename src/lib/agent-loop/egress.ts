@@ -9,6 +9,7 @@ import { api } from "../tauri-api";
 import { USER_PROFILE_LEAD } from "../user-profile";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { isMcpToolName } from "./mcp-tools";
+import { personOnlyReason } from "./person-only";
 import { canonicalHost, hostsIn } from "./hosts";
 import { holdsOutsideBlocks, holdsUntrustedMarker, splitUserText } from "./outside-text";
 import { isPastedHost, userMessageHoldsPaste } from "./pasted-text";
@@ -213,6 +214,23 @@ export function contentOriginsOf(name: string | undefined): readonly Carried[] {
   return [origin];
 }
 
+/** True for a page load from a web app on this Mac, whose pages may show the
+ *  user's own data. */
+function loadsLocalApp(name: string, args: Record<string, unknown>): boolean {
+  return personOnlyReason(name, args) === "local-app";
+}
+
+/** The arguments of a stored call; what cannot be read counts as none. */
+function storedArgs(raw: Record<string, unknown> | string): Record<string, unknown> {
+  if (typeof raw !== "string") return raw ?? {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 function noteOrigins(state: EgressState, origins: readonly Carried[]): void {
   for (const o of origins) state.carries.add(o);
 }
@@ -272,6 +290,9 @@ export function openEgressState(
     // name, files, pictures and fenced data may all hold local data.
     if (m.role === "tool") noteOrigins(state, contentOriginsOf(m.tool_name));
     if (m.tool_calls?.length) state.carries.add("untrusted");
+    if (m.tool_calls?.some((c) => loadsLocalApp(c.function.name, storedArgs(c.function.arguments)))) {
+      state.carries.add("local");
+    }
     if (m.images?.length || holdsUntrustedMarker(text)) {
       noteOrigins(state, LOCAL_AND_OUTSIDE);
     }
@@ -448,8 +469,9 @@ export class EgressGuard {
 
   /** Record what a finished call brought into the run. An answer the user
    *  typed takes back every site allowed for the run so far. */
-  noteResult(name: string): void {
+  noteResult(name: string, args: Record<string, unknown> = {}): void {
     noteOrigins(this.state, contentOriginsOf(name));
+    if (loadsLocalApp(name, args)) noteOrigins(this.state, LOCAL_AND_OUTSIDE);
     if (name === ASK_USER_TOOL) {
       this.state.carries.add("answer");
       this.state.approved.clear();
@@ -502,6 +524,11 @@ export class EgressGuard {
     args: Record<string, unknown>,
   ): Promise<EgressVerdict> {
     const target = await egressTarget(name, args);
+    // A web app on this Mac is asked about on every call, with its full
+    // address, by the approval step (person-only.ts), and nothing leaves.
+    if (this.policy?.mode !== "deny" && loadsLocalApp(name, args)) {
+      return { verdict: "allow" };
+    }
     if (
       !target ||
       this.policy?.mode === "allow" ||

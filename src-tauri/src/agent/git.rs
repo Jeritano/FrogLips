@@ -2485,7 +2485,7 @@ mod tests {
             env: None,
             timeout_secs: Some(30),
             allow_unsandboxed: None,
-            asked: None,
+            ..Default::default()
         };
         lab.with_tools(super::super::shell::run_shell(
             command.into(),

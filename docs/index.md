@@ -3,7 +3,7 @@
 Froglips is a native macOS app for Apple Silicon that turns a language model
 on your own Mac, or a cloud model you choose, into a working environment:
 chat, an agent mode with file, shell, web and MCP tools, multi-agent Flows,
-and local memory and document search. These pages describe Froglips 0.14.39.
+and local memory and document search. These pages describe Froglips 0.14.40.
 
 - [User Guide](USER_GUIDE.md) — installing, getting started and every feature
 - [Security policy](https://github.com/Jeritano/FrogLips/blob/main/SECURITY.md) — how to report a vulnerability and how the app is hardened

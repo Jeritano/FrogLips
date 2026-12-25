@@ -66,6 +66,7 @@ vi.mock("../../tauri-api", () => ({
     agentWebSearch: vi.fn(async () => ({})),
     agentReadPdf: vi.fn(async () => ({})),
     agentOpenApp: vi.fn(async () => undefined),
+    agentOpenResult: vi.fn(async () => ({ opened: "", with: "" })),
     agentShowNotification: vi.fn(async () => undefined),
     agentApplescriptRun: vi.fn(async () => ({})),
     agentHttpRequest: vi.fn(async () => ({})),

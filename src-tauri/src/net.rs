@@ -464,6 +464,38 @@ pub async fn route_public(host: &str, port: u16) -> Result<Route, RouteError> {
     Ok(route)
 }
 
+/// The way to a server on this Mac: straight to loopback, never through a
+/// proxy. `None` unless `host` is exactly `localhost`, `127.0.0.1` or `::1`.
+/// For addresses a person approved; the caller checks the port.
+pub fn route_this_mac(host: &str, port: u16) -> Option<Route> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let addrs = match host {
+        // Development servers listen on either one.
+        "localhost" => vec![v4, v6],
+        "127.0.0.1" => vec![v4],
+        "::1" | "[::1]" => vec![v6],
+        _ => return None,
+    };
+    Some(Route { proxy: None, addrs })
+}
+
+/// True when a server answers at `host` (see [`route_this_mac`]) and `port`.
+pub async fn answers_on_this_mac(host: &str, port: u16) -> bool {
+    let Some(route) = route_this_mac(host, port) else {
+        return false;
+    };
+    let limit = Duration::from_secs(3);
+    for addr in route.addrs {
+        let connect = tokio::net::TcpStream::connect(addr);
+        if matches!(tokio::time::timeout(limit, connect).await, Ok(Ok(_))) {
+            return true;
+        }
+    }
+    false
+}
+
 type PinnedClients = HashMap<String, (Instant, reqwest::Client)>;
 static PINNED: Lazy<Mutex<PinnedClients>> = Lazy::new(Default::default);
 /// How long a pinned client and its connection pool are reused.

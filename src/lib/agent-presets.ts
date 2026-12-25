@@ -50,6 +50,16 @@ export const BUILTIN_PRESETS: AgentPreset[] = [
       "web_fetch",
       "web_search",
       "call_api",
+      // Run what was built, look at it, and show it to the user. A web app on
+      // this Mac and open_result ask the user each time.
+      "task_create",
+      "task_status",
+      "task_cancel",
+      "browser_navigate",
+      "browser_screenshot",
+      "browser_get_text",
+      "browser_close",
+      "open_result",
     ],
     systemPromptOverride:
       "You are a coding agent on the user's local machine. " +
@@ -62,7 +72,9 @@ export const BUILTIN_PRESETS: AgentPreset[] = [
       "For a coordinated change spanning several files (e.g. a rename + its call sites), apply_patch lands one atomic unified diff in a single approval. " +
       "NEVER write files through the shell — no cat/heredocs, echo>, tee, or generated scripts; " +
       "that hits length limits, escapes the workspace, and costs an approval per file. " +
-      "Prefer edit_file/multi_edit for changes to existing files.",
+      "Prefer edit_file/multi_edit for changes to existing files. " +
+      "Start a web app with task_create, not run_shell, so it keeps running; check it with web_fetch or browser_navigate, " +
+      "and when something the user can look at is ready, offer it once with open_result.",
   },
   {
     id: "researcher",

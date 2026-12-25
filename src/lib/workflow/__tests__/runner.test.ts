@@ -308,7 +308,7 @@ describe("runWorkflow — unattended opt-in", () => {
     });
     const keeps = [...OUTLIVES_RUN_TOOLS].sort();
     expect(keeps).toEqual(
-      ["clipboard_set", "remember", "workflow_delete_skill", "workflow_save_skill"],
+      ["clipboard_set", "open_result", "remember", "workflow_delete_skill", "workflow_save_skill"],
     );
     for (const scheduled of [true, false]) {
       await runWorkflow(
@@ -325,6 +325,48 @@ describe("runWorkflow — unattended opt-in", () => {
       // The card's other tools still run without asking.
       expect((await gate!("read_file", {}, "normal")).approve).toBe(true);
       expect((await gate!("cu_click", {}, "privileged")).approve).toBe(true);
+    }
+  });
+
+  it("never auto-approves a call that reaches further than its tool normally may", async () => {
+    const all: [string, Record<string, unknown>][] = [
+      ["web_fetch", { url: "http://localhost:3000/" }],
+      ["browser_navigate", { url: "http://127.0.0.1:5173/" }],
+      ["run_shell", { command: "python chat.py", use_ollama: true }],
+      ["run_code", { language: "python", code: "x", use_ollama: true }],
+      ["task_create", { command: "npm run dev", use_ollama: true }],
+      ["write_file", { path: "app/.env", content: "A=1" }],
+      ["write_files", { files: [{ path: "app/.env", content: "A=1" }] }],
+    ];
+    let gate: AgentRunOptions["requestConfirmation"] | undefined;
+    runAgentLoopMock.mockImplementation(async (o) => {
+      gate = o.requestConfirmation;
+      return "ok";
+    });
+    // A card that is not armed runs only with tools that need no arming.
+    for (const [unattended, calls] of [[true, all], [false, all.slice(0, 1)]] as const) {
+      const tools = calls.map(([t]) => t);
+      const card = { ...unattendedCard(), unattended, tools, egressAck: true };
+      await runWorkflow(single(card), {}, { model: "m" });
+      for (const [tool, args] of calls) {
+        for (const risk of ["normal", "privileged"] as const) {
+          expect(await gate!(tool, args, risk), tool).toEqual({
+            approve: false,
+            reason: "needs_person",
+          });
+        }
+      }
+      const askPerson = vi.fn(async () => ({ approve: true, reason: "user_allow" as const }));
+      await runWorkflow(single(card), {}, { model: "m", askPerson });
+      for (const [tool, args] of calls) {
+        expect((await gate!(tool, args, "privileged")).reason, tool).toBe("user_allow");
+      }
+      expect(askPerson).toHaveBeenCalledTimes(calls.length);
+      // The same tools without the wider reach keep the card's own gate.
+      askPerson.mockClear();
+      const plain = await gate!("run_shell", { command: "ls" }, "normal");
+      expect(plain.approve).toBe(unattended);
+      expect(askPerson).not.toHaveBeenCalled();
     }
   });
 

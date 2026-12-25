@@ -568,8 +568,31 @@ fn resolve_entry(p: &str) -> Result<(PathBuf, Option<std::fs::FileType>)> {
     Ok((entry, kind))
 }
 
+/// A project settings file by name: `.env`, or `.env.` and a plain ending
+/// (`.env.local`, `.env.example`) that is not itself a credential file's.
+/// Keep in step with `isEnvFileName` in src/lib/agent-loop/person-only.ts.
+pub(crate) fn is_env_file(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == ".env"
+        || name.strip_prefix(".env.").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                && !crate::security_manifest::manifest()
+                    .is_credential_basename(Path::new(&name[".env".len()..]))
+        })
+}
+
 /// The protected-location and workspace checks every change runs on a path.
 fn check_write_gates(resolved: &Path) -> Result<(), ToolError> {
+    check_place(resolved, is_protected_for_write(resolved))
+}
+
+/// [`check_write_gates`] with the protected-location answer given.
+fn check_place(resolved: &Path, restricted: bool) -> Result<(), ToolError> {
     if crate::security_manifest::manifest().in_write_protected_dir(resolved) {
         return Err(ToolError::Protected {
             message: "files inside .git can name programs that git runs, so the file tools do \
@@ -580,9 +603,16 @@ fn check_write_gates(resolved: &Path) -> Result<(), ToolError> {
     if touches_git_dir(resolved, &[]) {
         return Err(git_dir_refusal());
     }
-    if is_protected_for_write(resolved) {
+    if restricted {
+        let message = if is_env_file(resolved) {
+            "a .env settings file may hold secrets, so the file tools do not read or change \
+             one. write_file and write_files can create one where there is none, when the \
+             user approves it"
+        } else {
+            "path is restricted for writes"
+        };
         return Err(ToolError::Protected {
-            message: "path is restricted for writes".into(),
+            message: message.into(),
         });
     }
     if !within_workspace(resolved) {
@@ -685,7 +715,7 @@ fn link_on_route(raw: &Path, with_leaf: bool) -> Option<RouteLink> {
 /// Refuse a change whose path goes through a symlink inside the workspace:
 /// the change would land somewhere other than the path that was judged and
 /// shown, so the call has to name the real place.
-fn refuse_link_on_route(p: &str, with_leaf: bool) -> Result<(), ToolError> {
+pub(super) fn refuse_link_on_route(p: &str, with_leaf: bool) -> Result<(), ToolError> {
     let raw = expand_path(p).map_err(|e| ToolError::invalid(e.to_string()))?;
     let Some(link) = link_on_route(&raw, with_leaf) else {
         return Ok(());
@@ -729,6 +759,80 @@ pub(super) fn validate_for_write(p: &str) -> Result<PathBuf, ToolError> {
     }
     check_project_policy(p, &resolved, false)?;
     Ok(resolved)
+}
+
+/// The checks for creating the project settings file `p` (see
+/// [`is_env_file`]), which a person approved: those of any write except the
+/// credential-name rule, and nothing may be there yet.
+fn validate_new_env_file(p: &str) -> Result<PathBuf, ToolError> {
+    let (resolved, _) =
+        resolve_path_status(p, false).map_err(|e| ToolError::invalid(e.to_string()))?;
+    if !is_env_file(&resolved) {
+        return Err(ToolError::Protected {
+            message: "only a file named .env, or .env. and a plain ending, can be created \
+                      this way"
+                .into(),
+        });
+    }
+    // Programs look for one in every folder above their own, so one in the
+    // home folder would change every project.
+    if home_dirs().iter().any(|h| resolved.parent() == Some(h)) {
+        return Err(ToolError::Protected {
+            message: "a .env file in the home folder would apply to every project; put it in \
+                      the project's own folder"
+                .into(),
+        });
+    }
+    check_place(
+        &resolved,
+        crate::security_manifest::protected_rows().blocks_new_env_file(&resolved),
+    )?;
+    refuse_link_on_route(p, true)?;
+    refuse_lookalike_new_name(&resolved)?;
+    if std::fs::symlink_metadata(&resolved).is_ok() {
+        return Err(env_file_exists(&resolved));
+    }
+    check_project_policy(p, &resolved, false)?;
+    Ok(resolved)
+}
+
+fn env_file_exists(p: &Path) -> ToolError {
+    ToolError::Protected {
+        message: format!(
+            "{} is already there, and an existing settings file is never read or changed. \
+             Tell the user which lines to add to it",
+            p.display()
+        ),
+    }
+}
+
+/// Create the project settings file a person approved. The kernel refuses it
+/// when something is there by now, and only the user's account may read it.
+/// Undo does not cover it: the user may have put secrets in it since.
+async fn create_env_file(path: &str, content: String) -> Result<String, String> {
+    let resolved = validate_new_env_file(path).map_err(err_string)?;
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(err_string(ToolError::TooLarge {
+            message: format!("content exceeds {MAX_WRITE_BYTES} bytes"),
+        }));
+    }
+    let place = resolved.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let io = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => err_string(env_file_exists(&resolved)),
+            _ => err_string(classify_io(&e)),
+        };
+        if let Some(folder) = resolved.parent() {
+            super::safe_io::make_dirs(folder).map_err(io)?;
+        }
+        let mut f = super::safe_io::open_write(&resolved, true, 0o600).map_err(io)?;
+        f.write_all(content.as_bytes()).map_err(io)?;
+        f.sync_all().map_err(io)
+    })
+    .await
+    .map_err(|e| err_string(ToolError::io(e.to_string())))??;
+    Ok(place)
 }
 
 /// The checks for an operation on the entry `p` names itself (a delete, either
@@ -1374,6 +1478,11 @@ pub async fn write_file(path: String, content: String) -> Result<String, String>
     write_one_confined(&path, content, "write_file").await
 }
 
+/// [`write_file`] for a new `.env` file a person approved with its content.
+pub async fn write_new_env_file(path: String, content: String) -> Result<String, String> {
+    create_env_file(&path, content).await
+}
+
 /// One file in a `write_files` multi-write request.
 #[derive(Debug, serde::Deserialize)]
 pub struct WriteFileSpec {
@@ -1395,7 +1504,13 @@ pub(super) const MAX_WRITE_FILES: usize = 64;
 /// sequentially and any file written before a failure STAYS written. On the
 /// first error we stop and return a message naming the offending path; the
 /// per-file undo snapshots let the user roll back what landed.
-pub async fn write_files(files: Vec<WriteFileSpec>) -> Result<serde_json::Value, String> {
+///
+/// `new_env` is set only when a person approved the call: `.env` files among
+/// them are then created where there is none.
+pub async fn write_files(
+    files: Vec<WriteFileSpec>,
+    new_env: bool,
+) -> Result<serde_json::Value, String> {
     if files.is_empty() {
         return Err(err_string(ToolError::invalid(
             "write_files requires at least one file",
@@ -1407,13 +1522,21 @@ pub async fn write_files(files: Vec<WriteFileSpec>) -> Result<serde_json::Value,
             files.len()
         ))));
     }
+    let is_new_env = |path: &str| new_env && is_env_file(Path::new(path));
+    let failed = |path: &str, e: String| format!("write_files failed at {path}: {e}");
+    // Checked before anything is written: one that is already there would
+    // otherwise stop the call half way.
+    for spec in files.iter().filter(|s| is_new_env(&s.path)) {
+        validate_new_env_file(&spec.path).map_err(|e| failed(&spec.path, err_string(e)))?;
+    }
     let mut paths = Vec::with_capacity(files.len());
     for spec in files {
-        paths.push(
-            write_one_confined(&spec.path, spec.content, "write_files")
-                .await
-                .map_err(|e| format!("write_files failed at {}: {e}", spec.path))?,
-        );
+        let written = if is_new_env(&spec.path) {
+            create_env_file(&spec.path, spec.content).await
+        } else {
+            write_one_confined(&spec.path, spec.content, "write_files").await
+        };
+        paths.push(written.map_err(|e| failed(&spec.path, e))?);
     }
     Ok(serde_json::json!({ "written": paths.len(), "paths": paths }))
 }
@@ -3014,6 +3137,123 @@ mod tests {
             validate_for_write(&at("pkg/new.rs")).ok(),
             Some(root.join("pkg/new.rs"))
         );
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn env_file_names() {
+        for n in [
+            ".env",
+            ".env.local",
+            ".env.example",
+            ".env.production.local",
+        ] {
+            assert!(is_env_file(Path::new("/w").join(n).as_path()), "{n}");
+        }
+        for n in [
+            ".envrc",
+            "env",
+            "x.env",
+            ".env.",
+            ".env..",
+            ".env.p12",
+            ".env.p8",
+            ".env.a b",
+            ".env.\u{e9}",
+            ".ENV",
+            "notes.txt",
+        ] {
+            assert!(!is_env_file(Path::new("/w").join(n).as_path()), "{n}");
+        }
+    }
+
+    /// An approved call creates a settings file where there is none, for the
+    /// user's account only. It never replaces or reads one, and no other
+    /// protected place opens up.
+    #[test]
+    fn an_approved_env_file_is_created_but_never_replaced_or_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = WS_TEST_LOCK.lock();
+        let (t, root) = patch_workspace();
+        let at = |n: &str| root.join(n).to_string_lossy().into_owned();
+        let read = |n: &str| std::fs::read_to_string(root.join(n)).unwrap();
+        let create = |n: &str| run(write_new_env_file(at(n), "A=1\n".into()));
+
+        // The plain call is refused, and says what is possible.
+        let err = run(write_file(at(".env"), "A=1".into())).unwrap_err();
+        assert!(err.contains("create one where there is none"), "{err}");
+        assert!(!root.join(".env").exists());
+
+        create("app/.env").unwrap();
+        assert_eq!(read("app/.env"), "A=1\n");
+        let mode = std::fs::metadata(root.join("app/.env"))
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        assert!(validate_for_read(&at("app/.env")).is_err());
+        assert!(!super::super::snapshot::list_undo()
+            .iter()
+            .any(|e| e.path == at("app/.env")));
+
+        let err = run(write_new_env_file(at("app/.env"), "A=2".into())).unwrap_err();
+        assert!(err.contains("already there"), "{err}");
+        assert!(run(write_file(at("app/.env"), "A=2".into())).is_err());
+        assert!(run(edit_file(at("app/.env"), "A=1".into(), "A=2".into(), None)).is_err());
+        assert_eq!(read("app/.env"), "A=1\n");
+
+        // Links, other names and protected folders stay refused.
+        std::os::unix::fs::symlink(root.join("gone"), root.join(".env.link")).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("way")).unwrap();
+        for n in [
+            ".env.link",
+            "way/.env",
+            ".envrc",
+            "id_rsa",
+            "notes.txt",
+            ".git/.env",
+            ".froglips/.env",
+        ] {
+            assert!(create(n).is_err(), "{n}");
+            assert!(!root.join("gone").exists() && !root.join("real/.env").exists());
+        }
+        // Outside the workspace, and directly in the home folder.
+        let away = tempfile::tempdir().unwrap();
+        let out = away.path().join(".env").to_string_lossy().into_owned();
+        assert!(run(write_new_env_file(out, "A=1".into())).is_err());
+        set_root_for_tests(None).unwrap();
+        if let Some(home) = dirs::home_dir() {
+            let p = home.join(".env.froglips-test");
+            let r = run(write_new_env_file(p.to_string_lossy().into(), "A=1".into()));
+            assert!(r.is_err());
+            assert!(!p.exists());
+        }
+        drop(t);
+    }
+
+    /// Several files in one approved call: a settings file that is already
+    /// there stops the call before any of them is written.
+    #[test]
+    fn write_files_checks_env_files_before_writing() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        let spec = |n: &str| WriteFileSpec {
+            path: root.join(n).to_string_lossy().into_owned(),
+            content: "A=1\n".into(),
+        };
+        let both = || vec![spec("main.py"), spec(".env")];
+        assert!(run(write_files(vec![spec(".env")], false)).is_err());
+        assert!(!root.join(".env").exists());
+        std::fs::write(root.join(".env"), "MINE=1\n").unwrap();
+        assert!(run(write_files(both(), true)).is_err());
+        assert!(!root.join("main.py").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "MINE=1\n"
+        );
+        std::fs::remove_file(root.join(".env")).unwrap();
+        run(write_files(both(), true)).unwrap();
+        assert!(root.join("main.py").exists() && root.join(".env").exists());
         set_root_for_tests(None).unwrap();
     }
 

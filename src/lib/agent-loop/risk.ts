@@ -1,6 +1,7 @@
 /* Risk level of a tool call, from the rule each dangerous tool declares.
  * A missing rule, failed classifier or unknown file target never yields "normal". */
 
+import { personOnlyReason } from "./person-only";
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import { redactDiagDetail } from "./dispatch";
@@ -113,6 +114,15 @@ export async function classifyToolRisk(
   fnName: string,
   args: Record<string, unknown>,
   ctx: RiskContext = {},
+): Promise<Risk> {
+  const risk = await riskByRule(fnName, args, ctx);
+  return personOnlyReason(fnName, args) ? atLeast("privileged", risk) : risk;
+}
+
+async function riskByRule(
+  fnName: string,
+  args: Record<string, unknown>,
+  ctx: RiskContext,
 ): Promise<Risk> {
   // MCP tools run out of process and describe themselves.
   if (isMcpToolName(fnName)) return "destructive";

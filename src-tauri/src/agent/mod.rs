@@ -33,9 +33,9 @@ pub mod workspace;
 
 pub use fs::{
     apply_patch, confine_ingest_root, edit_file, file_exists, is_protected_read_path, list_dir,
-    multi_edit, read_file, read_files, search_files, write_file, write_files, ApplyPatchFileResult,
-    DirEntry, DirListing, EditOp, EditResult, ExistsResult, MultiEditResult, MultiReadEntry,
-    ReadResult, SearchHit, SearchResult, WriteFileSpec,
+    multi_edit, read_file, read_files, search_files, write_file, write_files, write_new_env_file,
+    ApplyPatchFileResult, DirEntry, DirListing, EditOp, EditResult, ExistsResult, MultiEditResult,
+    MultiReadEntry, ReadResult, SearchHit, SearchResult, WriteFileSpec,
 };
 
 pub use workspace::{
@@ -44,19 +44,22 @@ pub use workspace::{
     workspace_status, RunLease, WorkspaceStatus,
 };
 
-pub use shell::{cancel_shell, classify_shell_risk, run_code, run_shell, ShellOpts, ShellResult};
+pub use shell::{
+    cancel_shell, classify_shell_risk, kill_running_children, run_code, run_shell, ShellOpts,
+    ShellResult,
+};
 
 pub use web::{
-    call_api, classify_http_risk, http_request, web_fetch, web_search, CallApiInput, HttpReqInput,
-    HttpResp, WebFetchResult, WebSearchHit, WebSearchResult,
+    call_api, classify_http_risk, fetch_local_app, http_request, web_fetch, web_search,
+    CallApiInput, HttpReqInput, HttpResp, WebFetchResult, WebSearchHit, WebSearchResult,
 };
 
 pub use git::{git_branches, git_commit, git_diff, git_log, git_show, git_status, GitResult};
 
 pub use system::{
     applescript_run, classify_applescript_risk, clipboard_get, clipboard_set, open_app,
-    open_path_in_editor, resolve_app, resolve_open_target, screenshot, show_notification,
-    AppTarget, OpenTarget, ScreenshotResult,
+    open_path_in_editor, open_result, resolve_app, resolve_open_target, screenshot,
+    show_notification, AppTarget, OpenTarget, Opened, ScreenshotResult,
 };
 
 pub use code::{find_definition, find_references, read_pdf, PdfResult};

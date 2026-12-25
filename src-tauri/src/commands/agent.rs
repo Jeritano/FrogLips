@@ -52,6 +52,14 @@ pub struct ApprovalPayload {
     pub unsandboxed: Option<bool>,
     /// Shell: a person approved this exact command in the approval dialog.
     pub asked: Option<bool>,
+    /// Shell and code: the person approved that this call may use Ollama's API.
+    pub use_ollama: Option<bool>,
+    /// Page loads: the person approved this address of a web app on this Mac.
+    pub local_app: Option<bool>,
+    /// File writes: the person approved creating the `.env` files among them.
+    pub new_env: Option<bool>,
+    /// The content of each file, when it is part of what was approved.
+    pub contents: Option<Vec<String>>,
 }
 
 /// Mint a single-use approval token bound to `tool`. Wired from the frontend's
@@ -131,10 +139,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         | "agent_make_dir"
         | "agent_delete_path"
         | "agent_open_path_in_editor"
-        | "agent_format_code" => Some(sha256_hex(&kv(&[(
-            "path",
-            p.path.as_deref().unwrap_or(""),
-        )]))),
+        | "agent_format_code" => Some(write_binding("path", p)),
         // Multi-file write: bound to the EXACT set of paths the user confirmed.
         // The `paths` value is the file paths joined by '\n', sorted — so a
         // token approved for one scaffold can't be reused for a different set
@@ -142,10 +147,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // Reuses the existing `path` payload field to carry that joined string
         // (lowest-churn — no new ApprovalPayload field); the consume side in
         // `agent_write_files` rebuilds the same joined-sorted string.
-        "agent_write_files" => Some(sha256_hex(&kv(&[(
-            "paths",
-            p.path.as_deref().unwrap_or(""),
-        )]))),
+        "agent_write_files" => Some(write_binding("paths", p)),
         // apply_patch binds to the EXACT unified-diff text the user confirmed,
         // carried in the `text` payload field. A swapped patch (even one
         // touching the same files) recomputes a different hash and is rejected.
@@ -216,8 +218,17 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         | "agent_cu_scroll" => Some(sha256_hex(&kv(&[("cu", p.text.as_deref().unwrap_or(""))]))),
         // Page loads — URL-bound.
         "agent_web_fetch" | "agent_browser_navigate" => {
-            Some(sha256_hex(&kv(&[("url", p.url.as_deref().unwrap_or(""))])))
+            let mut pairs = vec![("url", p.url.as_deref().unwrap_or(""))];
+            if p.local_app == Some(true) {
+                pairs.push(("local_app", "1"));
+            }
+            Some(sha256_hex(&kv(&pairs)))
         }
+        // Showing a finished file or a web app: bound to which one.
+        "agent_open_result" => Some(sha256_hex(&kv(&[
+            ("path", p.path.as_deref().unwrap_or("")),
+            ("url", p.url.as_deref().unwrap_or("")),
+        ]))),
         // Web search — bound to the exact query, which is what leaves the Mac.
         "agent_web_search" => Some(sha256_hex(&kv(&[(
             "query",
@@ -344,6 +355,27 @@ fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
     if p.asked == Some(true) {
         pairs.push(("asked", "1"));
     }
+    if p.use_ollama == Some(true) {
+        pairs.push(("use_ollama", "1"));
+    }
+    sha256_hex(&kv(&pairs))
+}
+
+/// Binding for a file write: its path or paths under `key`, plus, when the
+/// approval covers a new `.env` file, that choice and every file's content.
+fn write_binding(key: &str, p: &ApprovalPayload) -> String {
+    let mut pairs = vec![(key, p.path.as_deref().unwrap_or(""))];
+    let contents: Vec<(String, &str)> = p
+        .contents
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, c)| (format!("content{i:04}"), c.as_str()))
+        .collect();
+    if p.new_env == Some(true) {
+        pairs.push(("new_env", "1"));
+        pairs.extend(contents.iter().map(|(k, c)| (k.as_str(), *c)));
+    }
     sha256_hex(&kv(&pairs))
 }
 
@@ -428,6 +460,7 @@ pub async fn agent_run_shell(
             command: Some(command.clone()),
             unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
             asked: opts.as_ref().and_then(|o| o.asked),
+            use_ollama: opts.as_ref().and_then(|o| o.use_ollama),
             ..Default::default()
         },
     )?;
@@ -453,6 +486,7 @@ pub async fn agent_run_code(
     op_id: Option<String>,
     approval: String,
     allow_unsandboxed: Option<bool>,
+    use_ollama: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
     // Bound to the exact language + code so a token approved for one snippet
     // can't be reused to run a different one within the TTL. Same containment
@@ -464,6 +498,7 @@ pub async fn agent_run_code(
             command: Some(code.clone()),
             text: Some(language.clone()),
             unsandboxed: allow_unsandboxed,
+            use_ollama,
             ..Default::default()
         },
     )?;
@@ -473,6 +508,7 @@ pub async fn agent_run_code(
         timeout_secs,
         op_id,
         allow_unsandboxed == Some(true),
+        use_ollama == Some(true),
     )
     .await
 }
@@ -482,17 +518,25 @@ pub async fn agent_write_file(
     path: String,
     content: String,
     approval: String,
+    new_env: Option<bool>,
 ) -> Result<String, String> {
     // Path-bound: a token approved for `notes.md` cannot be silently reused
-    // to clobber `~/.bashrc` within the 60s TTL.
+    // to clobber `~/.bashrc` within the 60s TTL. A new `.env` file is bound to
+    // its content too.
+    let new_env = new_env == Some(true);
     verify_bound(
         "agent_write_file",
         &approval,
         ApprovalPayload {
             path: Some(path.clone()),
+            new_env: Some(new_env),
+            contents: new_env.then(|| vec![content.clone()]),
             ..Default::default()
         },
     )?;
+    if new_env {
+        return agent::write_new_env_file(path, content).await;
+    }
     agent::write_file(path, content).await
 }
 
@@ -511,21 +555,30 @@ fn join_write_files_paths(files: &[agent::WriteFileSpec]) -> String {
 pub async fn agent_write_files(
     files: Vec<agent::WriteFileSpec>,
     approval: String,
+    new_env: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     // Bound to the EXACT set of paths (sorted, '\n'-joined): a token approved
     // for one scaffold cannot be silently reused to write a different set of
     // files within the 60s TTL. Fail closed — recomputed here from the files
     // we are about to write so the frontend can't approve one set and write
     // another. DANGEROUS: this creates many files in one approval.
+    let new_env = new_env == Some(true);
     verify_bound(
         "agent_write_files",
         &approval,
         ApprovalPayload {
             path: Some(join_write_files_paths(&files)),
+            new_env: Some(new_env),
+            contents: new_env.then(|| {
+                files
+                    .iter()
+                    .map(|f| format!("{}\n{}", f.path, f.content))
+                    .collect()
+            }),
             ..Default::default()
         },
     )?;
-    agent::write_files(files).await
+    agent::write_files(files, new_env).await
 }
 
 #[tauri::command]
@@ -667,15 +720,20 @@ pub async fn agent_web_fetch(
     url: String,
     approval: String,
     stay_on_host: Option<bool>,
+    local_app: Option<bool>,
 ) -> Result<agent::WebFetchResult, String> {
     verify_bound(
         "agent_web_fetch",
         &approval,
         ApprovalPayload {
             url: Some(url.clone()),
+            local_app,
             ..Default::default()
         },
     )?;
+    if local_app == Some(true) {
+        return agent::fetch_local_app(url).await;
+    }
     agent::web_fetch(url, stay_on_host.unwrap_or(false)).await
 }
 
@@ -965,6 +1023,26 @@ pub async fn agent_open_app(name: String, approval: String) -> Result<String, St
     agent::open_app(name).await
 }
 
+/// Show the user a finished file, or a web app running on this Mac, in their
+/// own apps.
+#[tauri::command]
+pub async fn agent_open_result(
+    path: Option<String>,
+    url: Option<String>,
+    approval: String,
+) -> Result<agent::Opened, String> {
+    verify_bound(
+        "agent_open_result",
+        &approval,
+        ApprovalPayload {
+            path: path.clone(),
+            url: url.clone(),
+            ..Default::default()
+        },
+    )?;
+    agent::open_result(path, url).await
+}
+
 #[tauri::command]
 pub async fn agent_show_notification(
     title: String,
@@ -1122,6 +1200,7 @@ pub async fn agent_browser_navigate(
     url: String,
     approval: String,
     stay_on_host: Option<bool>,
+    local_app: Option<bool>,
 ) -> Result<agent::BrowserNavigateResult, String> {
     // Approval gate + URL-bound (sec review H3). The web_fetch path enforces
     // a private-range / link-local / metadata-IP denylist; the headless
@@ -1132,6 +1211,9 @@ pub async fn agent_browser_navigate(
     //      scheme outright (file://, chrome://, javascript:, data: are dead).
     //   2. Bind the approval token to the exact URL so a token for a public
     //      docs page can't be silently reused on `http://localhost:11434`.
+    // A web app on this Mac opens only with `local_app`, which is part of what
+    // the approval is bound to, and only at an address `local_app_port` takes.
+    let local_app = local_app == Some(true);
     let parsed = url::Url::parse(&url).map_err(|e| format!("invalid url: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -1139,7 +1221,7 @@ pub async fn agent_browser_navigate(
     }
     if let Some(host) = parsed.host_str() {
         // Reuse the same SSRF host check the web tools use.
-        if !agent::web::is_safe_public_host(host) {
+        if !local_app && !agent::web::is_safe_public_host(host) {
             return Err(format!("host {host} is not permitted for browser_navigate"));
         }
     } else {
@@ -1150,9 +1232,13 @@ pub async fn agent_browser_navigate(
         &approval,
         ApprovalPayload {
             url: Some(url.clone()),
+            local_app: Some(local_app),
             ..Default::default()
         },
     )?;
+    if local_app {
+        return agent::browser::navigate_local_app(url).await;
+    }
     agent::browser::navigate(url, stay_on_host.unwrap_or(false)).await
 }
 
@@ -1294,6 +1380,7 @@ pub fn task_create(
     cwd: Option<String>,
     asked: Option<bool>,
     approval: String,
+    use_ollama: Option<bool>,
 ) -> Result<task_queue::TaskInfo, String> {
     // SEC-HIGH (2026-05-30): task_create runs the command through `sh -c`
     // exactly like agent_run_shell, so it MUST share the same command-bound
@@ -1307,10 +1394,11 @@ pub fn task_create(
         ApprovalPayload {
             command: Some(command.clone()),
             asked,
+            use_ollama,
             ..Default::default()
         },
     )?;
-    task_queue::create(command, cwd, asked == Some(true))
+    task_queue::create(command, cwd, asked == Some(true), use_ollama == Some(true))
 }
 
 #[tauri::command]
@@ -1808,8 +1896,7 @@ mod binding_tests {
             method: Some("GET".into()),
             headers: None,
             query: None,
-            unsandboxed: None,
-            asked: None,
+            ..Default::default()
         };
         for t in [
             "agent_run_shell",
@@ -1827,6 +1914,7 @@ mod binding_tests {
             "agent_kill_process",
             "agent_clipboard_set",
             "agent_open_app",
+            "agent_open_result",
             "agent_show_notification",
             "agent_applescript_run",
             "agent_screenshot",
@@ -1927,7 +2015,7 @@ mod binding_tests {
     #[tokio::test]
     async fn web_and_clipboard_reads_need_their_own_approval() {
         assert!(
-            agent_web_fetch("https://example.com/a".into(), String::new(), None)
+            agent_web_fetch("https://example.com/a".into(), String::new(), None, None)
                 .await
                 .is_err()
         );
@@ -1940,9 +2028,11 @@ mod binding_tests {
             }),
         )
         .unwrap();
-        assert!(agent_web_fetch("https://example.com/a".into(), other, None)
-            .await
-            .is_err());
+        assert!(
+            agent_web_fetch("https://example.com/a".into(), other, None, None)
+                .await
+                .is_err()
+        );
         assert!(agent_web_search("cats".into(), None, String::new())
             .await
             .is_err());
@@ -1995,6 +2085,71 @@ mod binding_tests {
             ),
             Some(sha256_hex(&kv(&[("command", "ls")])))
         );
+    }
+
+    /// What a person allowed beyond the usual rules is part of the approval:
+    /// a token for the plain call does not serve the wider one, nor the reverse.
+    #[test]
+    fn each_wider_permission_is_part_of_its_binding() {
+        let plain = || ApprovalPayload {
+            command: Some("x".into()),
+            path: Some("/w/.env".into()),
+            url: Some("http://localhost:3000/".into()),
+            text: Some("python".into()),
+            contents: Some(vec!["A=1".into()]),
+            ..Default::default()
+        };
+        let ollama = ApprovalPayload {
+            use_ollama: Some(true),
+            ..plain()
+        };
+        let local = ApprovalPayload {
+            local_app: Some(true),
+            ..plain()
+        };
+        let env = |content: &str| ApprovalPayload {
+            new_env: Some(true),
+            contents: Some(vec![content.into()]),
+            ..plain()
+        };
+        for (tool, wider) in [
+            ("agent_run_shell", &ollama),
+            ("agent_run_code", &ollama),
+            ("task_create", &ollama),
+            ("agent_web_fetch", &local),
+            ("agent_browser_navigate", &local),
+            ("agent_write_file", &env("A=1")),
+            ("agent_write_files", &env("A=1")),
+        ] {
+            let base = binding_for(tool, &plain());
+            assert!(base.is_some(), "{tool}");
+            assert_ne!(base, binding_for(tool, wider), "{tool}");
+        }
+        // The content of a new settings file is bound as well.
+        for tool in ["agent_write_file", "agent_write_files"] {
+            assert_ne!(
+                binding_for(tool, &env("A=1")),
+                binding_for(tool, &env("A=2")),
+                "{tool}"
+            );
+        }
+    }
+
+    /// Showing a result needs an approval for that very file or address.
+    #[tokio::test]
+    async fn showing_a_result_needs_its_own_approval() {
+        let open = |path: &str, token: String| agent_open_result(Some(path.into()), None, token);
+        assert!(open("/w/a.html", String::new()).await.is_err());
+        let token = mint_tool_approval(
+            "agent_open_result".into(),
+            None,
+            Some(ApprovalPayload {
+                path: Some("/w/b.html".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(open("/w/a.html", token).await.is_err());
     }
 
     /// A token for a command nobody was asked about can't be spent on a run

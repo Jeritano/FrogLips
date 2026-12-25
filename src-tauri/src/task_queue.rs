@@ -88,8 +88,13 @@ const AUTO_PRUNE_AFTER_SECS: u64 = 30 * 60;
 
 /// Start `command` in the background in `cwd`. `asked` is set only when a
 /// person approved this exact command in the approval dialog (see
-/// [`ShellOpts::asked`]).
-pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskInfo, String> {
+/// [`ShellOpts::asked`]), `use_ollama` only when they approved that too.
+pub fn create(
+    command: String,
+    cwd: Option<String>,
+    asked: bool,
+    use_ollama: bool,
+) -> Result<TaskInfo, String> {
     // Opportunistic auto-prune of long-completed tasks before we count
     // against the cap. Best-effort; no error path matters here.
     let _ = prune(AUTO_PRUNE_AFTER_SECS);
@@ -154,6 +159,8 @@ pub fn create(command: String, cwd: Option<String>, asked: bool) -> Result<TaskI
             timeout_secs: None,
             allow_unsandboxed: None,
             asked: asked.then_some(true),
+            use_ollama: use_ollama.then_some(true),
+            background: true,
         };
         let work = run_shell(cmd_for_task, Some(opts), Some(id_for_task.clone()));
         tokio::select! {

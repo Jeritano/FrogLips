@@ -326,6 +326,30 @@ fn text_editor_id() -> String {
     "com.apple.TextEdit".into()
 }
 
+/// The bundle id of the user's web browser, Safari when none is set.
+#[cfg(target_os = "macos")]
+fn browser_id() -> String {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::{CFString, CFStringRef};
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSCopyDefaultHandlerForURLScheme(scheme: CFStringRef) -> CFStringRef;
+    }
+    let http = CFString::from_static_string("http");
+    // SAFETY: a documented LaunchServices function; the result follows the
+    // Copy rule (owned, or NULL), so it is wrapped under the create rule.
+    let id = unsafe { LSCopyDefaultHandlerForURLScheme(http.as_concrete_TypeRef()) };
+    if id.is_null() {
+        return "com.apple.Safari".into();
+    }
+    unsafe { CFString::wrap_under_create_rule(id) }.to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn browser_id() -> String {
+    "com.apple.Safari".into()
+}
+
 /// Where the app bundle `bundle` really is, when that is a place the shell
 /// cage may not write (the system's folders, `/Applications`,
 /// `~/Applications`, Homebrew's prefix and the like): no command the agent
@@ -636,6 +660,128 @@ pub(crate) async fn show_document(path: &std::path::Path) -> Result<(), String> 
     launch(&app, &[path.as_os_str()]).await
 }
 
+/* ── Show the user a finished result ─────────────────────────────────────── */
+
+/// What shows a finished file to the user.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum ShownIn {
+    Browser,
+    Preview,
+    Player,
+    TextEditor,
+    /// Selected in a Finder window, not opened: folders, apps, scripts macOS
+    /// would run and every type not listed.
+    Finder,
+}
+
+fn shown_in(path: &std::path::Path, is_file: bool) -> ShownIn {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_file {
+        return ShownIn::Finder;
+    }
+    match ext.as_str() {
+        "html" | "htm" | "svg" => ShownIn::Browser,
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tif" | "tiff" | "bmp" => {
+            ShownIn::Preview
+        }
+        "mp3" | "m4a" | "wav" | "aif" | "aiff" | "mp4" | "m4v" | "mov" => ShownIn::Player,
+        "txt" | "csv" | "tsv" | "log" | "xml" => ShownIn::TextEditor,
+        e if CITATION_EXTS.contains(&e) => ShownIn::TextEditor,
+        _ => ShownIn::Finder,
+    }
+}
+
+/// What [`open_result`] opened, and with which app.
+#[derive(Serialize, Debug)]
+pub struct Opened {
+    pub opened: String,
+    pub with: String,
+}
+
+/// The checks before a finished file is shown: one the file tools may read,
+/// named by its real path (no link on the way inside the workspace).
+fn check_result_file(path: &str) -> Result<(std::path::PathBuf, ShownIn), String> {
+    let real = super::fs::validate_for_read(path).map_err(err_string)?;
+    super::fs::refuse_link_on_route(path, true).map_err(err_string)?;
+    let is_file = std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_file());
+    let how = shown_in(&real, is_file);
+    Ok((real, how))
+}
+
+/// Show the user a finished file, or a web app running on this Mac, in their
+/// own apps. The app is named by the file's type here, so macOS does not pick
+/// one by the file's permissions or attributes, and nothing the agent made is
+/// started as a program.
+pub async fn open_result(path: Option<String>, url: Option<String>) -> Result<Opened, String> {
+    match (path, url) {
+        (Some(path), None) => {
+            let (real, how) = check_result_file(&path)?;
+            let app = match how {
+                ShownIn::Browser => browser_id(),
+                ShownIn::Preview => "com.apple.Preview".into(),
+                ShownIn::Player => "com.apple.QuickTimePlayerX".into(),
+                ShownIn::TextEditor => text_editor_id(),
+                ShownIn::Finder => {
+                    reveal(&real).await?;
+                    return Ok(Opened {
+                        opened: real.to_string_lossy().into_owned(),
+                        with: "Finder (shown in its folder, not opened)".into(),
+                    });
+                }
+            };
+            show_in(app, real.as_os_str()).await
+        }
+        (None, Some(url)) => {
+            let url = super::web::agent_url(&url)?;
+            let port = super::web::local_app_port(&url)?;
+            if !crate::net::answers_on_this_mac(url.host_str().unwrap_or(""), port).await {
+                return Err(err_string(ToolError::io(format!(
+                    "nothing answered at {url}, so it was not opened. Start the web app first \
+                     (task_create keeps it running)"
+                ))));
+            }
+            show_in(browser_id(), std::ffi::OsStr::new(url.as_str())).await
+        }
+        _ => Err(err_string(ToolError::invalid(
+            "give either path (a file or folder) or url (a web app on this Mac)",
+        ))),
+    }
+}
+
+/// Open `what` with the app `bundle_id`.
+async fn show_in(bundle_id: String, what: &std::ffi::OsStr) -> Result<Opened, String> {
+    let app = find_launchable(AppQuery::BundleId(bundle_id)).await?;
+    launch(&app, &[what]).await?;
+    Ok(Opened {
+        opened: what.to_string_lossy().into_owned(),
+        with: app
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    })
+}
+
+/// Select `path` in a Finder window.
+async fn reveal(path: &std::path::Path) -> Result<(), String> {
+    let status = tokio::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    if !status.success() {
+        return Err(err_string(ToolError::io(format!(
+            "open -R exited {status}"
+        ))));
+    }
+    Ok(())
+}
+
 /// Whitelist of roots an editor-open is allowed to target. Anything outside
 /// these prefixes (e.g. `/etc`, `/System`) is rejected.
 fn is_open_target_allowed(canon: &std::path::Path) -> bool {
@@ -888,6 +1034,95 @@ mod tests {
             .prefix("froglips-open-")
             .tempdir_in("/private/tmp")
             .unwrap()
+    }
+
+    /// Nothing that macOS would run is opened: it is shown in Finder.
+    #[test]
+    fn each_type_of_result_has_its_app() {
+        let how = |n: &str| shown_in(std::path::Path::new(n), true);
+        for (n, app) in [
+            ("/w/index.html", ShownIn::Browser),
+            ("/w/logo.SVG", ShownIn::Browser),
+            ("/w/a.pdf", ShownIn::Preview),
+            ("/w/a.png", ShownIn::Preview),
+            ("/w/a.mp4", ShownIn::Player),
+            ("/w/a.py", ShownIn::TextEditor),
+            ("/w/README.md", ShownIn::TextEditor),
+            ("/w/data.csv", ShownIn::TextEditor),
+            ("/w/run.command", ShownIn::Finder),
+            ("/w/x.app", ShownIn::Finder),
+            ("/w/x.dmg", ShownIn::Finder),
+            ("/w/x.pkg", ShownIn::Finder),
+            ("/w/x.workflow", ShownIn::Finder),
+            ("/w/x.scpt", ShownIn::Finder),
+            ("/w/x.terminal", ShownIn::Finder),
+            ("/w/x.webloc", ShownIn::Finder),
+            ("/w/x.zip", ShownIn::Finder),
+            ("/w/program", ShownIn::Finder),
+        ] {
+            assert_eq!(how(n), app, "{n}");
+        }
+        assert_eq!(
+            shown_in(std::path::Path::new("/w/index.html"), false),
+            ShownIn::Finder
+        );
+    }
+
+    #[test]
+    fn a_result_is_checked_before_it_is_shown() {
+        let _g = super::super::workspace::WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        super::super::workspace::set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let away = std::fs::canonicalize(away.path()).unwrap();
+        std::fs::write(root.join("index.html"), "x").unwrap();
+        std::fs::write(root.join(".env"), "x").unwrap();
+        std::fs::write(away.join("other.html"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("index.html"), root.join("link.html")).unwrap();
+        std::os::unix::fs::symlink(away.join("other.html"), root.join("out.html")).unwrap();
+        let check = |p: std::path::PathBuf| check_result_file(&p.to_string_lossy());
+        assert_eq!(
+            check(root.join("index.html")).unwrap(),
+            (root.join("index.html"), ShownIn::Browser)
+        );
+        assert_eq!(check(root.clone()).unwrap().1, ShownIn::Finder);
+        for p in [
+            root.join("gone.html"),
+            root.join(".env"),
+            root.join("link.html"),
+            root.join("out.html"),
+            away.join("other.html"),
+        ] {
+            assert!(check(p.clone()).is_err(), "{}", p.display());
+        }
+        super::super::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    /// Only a web app that is running on this Mac opens by address.
+    #[tokio::test]
+    async fn an_address_is_shown_only_for_a_running_local_app() {
+        for url in [
+            "https://example.com/",
+            "http://localhost:11434/",
+            "http://192.168.1.1/",
+            "file:///etc/hosts",
+        ] {
+            assert!(open_result(None, Some(url.into())).await.is_err(), "{url}");
+        }
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let err = open_result(None, Some(format!("http://localhost:{port}/")))
+            .await
+            .unwrap_err();
+        assert!(err.contains("nothing answered"), "{err}");
+        assert!(open_result(None, None).await.is_err());
+        assert!(
+            open_result(Some("/w".into()), Some("http://localhost/".into()))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

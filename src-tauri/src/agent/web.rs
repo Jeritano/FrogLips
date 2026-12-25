@@ -69,6 +69,37 @@ pub(crate) fn agent_url(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
+/// The port of the web app on this Mac that `url` names: http(s) to exactly
+/// `localhost`, `127.0.0.1` or `[::1]`, on a port where a web app may be. The
+/// app's own model servers and the ports of databases and the like stay
+/// closed. Only for an address a person approved; everything else goes
+/// through [`route_public`]. Keep in step with `localAppUrl` in
+/// src/lib/agent-loop/person-only.ts.
+pub(crate) fn local_app_port(url: &url::Url) -> Result<u16, String> {
+    let port = url.port_or_known_default().unwrap_or(0);
+    let this_mac = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && net::route_this_mac(url.host_str().unwrap_or(""), port).is_some();
+    if !this_mac {
+        return Err(err_string(ToolError::invalid(
+            "a web app on this Mac is opened as http://localhost, http://127.0.0.1 or \
+             http://[::1] with its port",
+        )));
+    }
+    if super::shell::model_server_ports().contains(&port) {
+        return Err(err_string(ToolError::Protected {
+            message: format!("port {port} is one of the app's model servers, not a web app"),
+        }));
+    }
+    if port == 0 || !api_port_allowed(port) {
+        return Err(err_string(ToolError::Protected {
+            message: format!("destination port {port} is not allowed"),
+        }));
+    }
+    Ok(port)
+}
+
 /// Max redirect hops we follow manually. Matches the old `Policy::limited(5)`.
 const MAX_REDIRECT_HOPS: usize = 5;
 
@@ -310,6 +341,39 @@ pub async fn web_fetch(url_str: String, stay_on_host: bool) -> Result<WebFetchRe
         |client, u| client.get(u.clone()),
     )
     .await?;
+    fetched(url_str, resp).await
+}
+
+/// GET a page of a web app on this Mac, at an address a person approved. Only
+/// redirects within the same address are followed; another one is reported, so
+/// asking for it is approved anew.
+pub async fn fetch_local_app(url_str: String) -> Result<WebFetchResult, String> {
+    let mut url = agent_url(&url_str)?;
+    let port = local_app_port(&url)?;
+    let timeout = std::time::Duration::from_secs(WEB_FETCH_TIMEOUT_SECS);
+    let host = url.host_str().unwrap_or("").to_string();
+    let route = net::route_this_mac(&host, port)
+        .ok_or_else(|| err_string(ToolError::invalid("not an address on this Mac")))?;
+    let client = net::pinned_client(&host, &route, timeout)
+        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        let resp = client.get(url.clone()).send().await.map_err(|e| {
+            err_string(ToolError::io(if e.is_connect() {
+                format!("nothing answered at {url}: is the web app running?")
+            } else {
+                e.to_string()
+            }))
+        })?;
+        match stopped_redirect(&resp).and_then(|t| url::Url::parse(&t).ok()) {
+            Some(next) if net::same_origin(&url, &next) => url = next,
+            _ => return fetched(url_str, resp).await,
+        }
+    }
+    Err(err_string(ToolError::invalid("too many redirects")))
+}
+
+/// What a page load returns to the agent.
+async fn fetched(url_str: String, resp: reqwest::Response) -> Result<WebFetchResult, String> {
     let status = resp.status().as_u16();
     if let Some(target) = stopped_redirect(&resp) {
         return Ok(WebFetchResult {
@@ -1497,5 +1561,85 @@ mod tests {
         assert_eq!(got.status, 302);
         let e = "error sending request for url (https://api.example.com/v1?q=a%20b)".to_string();
         assert_eq!(r.apply(e.clone()), e);
+    }
+
+    /// Only the loopback names, on ports where a web app may be.
+    #[test]
+    fn local_app_addresses() {
+        let port = |u: &str| local_app_port(&url::Url::parse(u).unwrap());
+        assert_eq!(port("http://localhost:3000/a?b"), Ok(3000));
+        assert_eq!(port("http://127.0.0.1:5173/"), Ok(5173));
+        assert_eq!(port("https://[::1]:8443/"), Ok(8443));
+        assert_eq!(port("http://localhost/"), Ok(80));
+        for u in [
+            "http://localhost:11434/api/tags",
+            "http://127.0.0.1:11434/",
+            "http://localhost:22/",
+            "http://localhost:5432/",
+            "http://localhost:6379/",
+            "http://localhost:0/",
+            "http://user@localhost:3000/",
+            "http://user:pw@localhost:3000/",
+            "ftp://localhost:3000/",
+            "file:///etc/hosts",
+            "http://0.0.0.0:3000/",
+            "http://127.0.0.2:3000/",
+            "http://[::]:3000/",
+            "http://app.localhost:3000/",
+            "http://localhost.:3000/",
+            "http://localhost.example.com:3000/",
+            "http://192.168.1.1/",
+            "http://printer.local/",
+            "http://169.254.169.254/",
+            "https://example.com/",
+        ] {
+            assert!(port(u).is_err(), "{u}");
+        }
+    }
+
+    /// An approved page of a local app loads; without the approval it stays
+    /// refused. A redirect inside the app is followed, one out of it (even to
+    /// another port of this Mac) is only reported.
+    #[tokio::test]
+    async fn a_local_app_page_loads_only_when_approved() {
+        let other = FakeServer::start(|_| response("200 OK", b"secret")).await;
+        let elsewhere = format!("http://localhost:{}/x", other.port);
+        let away = elsewhere.clone();
+        let app = FakeServer::start(move |req| {
+            if req.starts_with("GET /old ") {
+                response("302 Found\r\nLocation: /new", b"")
+            } else if req.starts_with("GET /away ") {
+                response(&format!("302 Found\r\nLocation: {away}"), b"")
+            } else {
+                response("200 OK\r\nContent-Type: text/plain", b"hello from the app")
+            }
+        })
+        .await;
+        let at = |p: &str| format!("http://localhost:{}{p}", app.port);
+
+        assert!(web_fetch(at("/"), false).await.is_err());
+        assert_eq!(app.requests().len(), 0);
+
+        let page = fetch_local_app(at("/old")).await.unwrap();
+        assert_eq!(page.status, 200);
+        assert!(page.content.contains("hello from the app"));
+        assert_eq!(app.requests().len(), 2);
+
+        let page = fetch_local_app(at("/away")).await.unwrap();
+        assert_eq!(page.redirect_to.as_deref(), Some(elsewhere.as_str()));
+        assert_eq!(other.requests().len(), 0);
+
+        // Nothing there: a clear answer.
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let err = fetch_local_app(format!("http://127.0.0.1:{port}/"))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("is the web app running"), "{err}");
+        assert!(fetch_local_app("https://example.com/".into())
+            .await
+            .is_err());
     }
 }

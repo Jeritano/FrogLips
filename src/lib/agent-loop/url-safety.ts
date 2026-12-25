@@ -5,11 +5,12 @@
  * dry-run path reject obviously-unsafe URLs without a round trip.
  */
 
-/** Tools whose `url` argument is the address they send a request to. */
+/** Tools whose `url` argument is the address they send a request to or open. */
 export const URL_ARGUMENT_TOOLS: ReadonlySet<string> = new Set([
   "web_fetch",
   "http_request",
   "browser_navigate",
+  "open_result",
 ]);
 
 /**

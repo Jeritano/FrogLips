@@ -41,7 +41,7 @@ import { SENDS_REQUESTS } from "../egress";
 
 // ── Frozen literal snapshots (copied verbatim from the original files) ────────
 
-// tools.ts — TOOLS order (85 entries; +8 Computer Use after applescript_run).
+// tools.ts — TOOLS order (86 entries; +8 Computer Use after applescript_run).
 const FROZEN_TOOLS_ORDER = [
   "read_file",
   "read_files",
@@ -72,6 +72,7 @@ const FROZEN_TOOLS_ORDER = [
   "clipboard_get",
   "clipboard_set",
   "open_app",
+  "open_result",
   "show_notification",
   "applescript_run",
   "cu_screenshot",
@@ -144,6 +145,7 @@ const FROZEN_DANGEROUS_TOOLS = [
   "git_commit",
   "clipboard_set",
   "open_app",
+  "open_result",
   "applescript_run",
   "http_request",
   "call_api",
@@ -274,8 +276,8 @@ const FROZEN_DRY_RUN_READ_ONLY = [
 const sorted = (xs: Iterable<string>) => [...xs].slice().sort();
 
 describe("tool-registry: structural invariants", () => {
-  it("has 85 descriptors with unique names", () => {
-    expect(TOOL_REGISTRY.length).toBe(85);
+  it("has 86 descriptors with unique names", () => {
+    expect(TOOL_REGISTRY.length).toBe(86);
     const names = TOOL_REGISTRY.map((d) => d.name);
     expect(new Set(names).size).toBe(names.length);
   });

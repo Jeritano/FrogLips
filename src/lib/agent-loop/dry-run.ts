@@ -15,6 +15,7 @@
 import { api } from "../tauri-api";
 import { makeUnifiedDiff } from "./diff";
 import { readPatchHeaders, UNREADABLE_HEADER_MESSAGE } from "./patch-headers";
+import { localAppUrl } from "./person-only";
 import { dryRunValidateUrl } from "./url-safety";
 import { TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
@@ -217,7 +218,8 @@ export async function dryRunExecute(
     case "browser_navigate": {
       const urlStr = String(args.url ?? "");
       const v = dryRunValidateUrl(urlStr);
-      if (!v.ok) {
+      // A web app on this Mac opens when a person approves that call.
+      if (!v.ok && !localAppUrl(urlStr)) {
         return JSON.stringify({
           ok: false,
           dry_run: true,

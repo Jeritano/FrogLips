@@ -9,6 +9,7 @@ import type { AgentRunOptions } from "../agent-loop";
 import type { ConfirmDecision } from "../agent-loop/types";
 import { runAgentLoop } from "../agent-loop";
 import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS } from "../agent-loop/dispatch";
+import { personOnlyReason } from "../agent-loop/person-only";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 import { loadAllPresets } from "../agent-presets";
@@ -324,9 +325,15 @@ async function askToContinue(
   }
 }
 
+/** True for a call only a person may approve: a tool whose effect outlasts the
+ *  run, or a call that reaches further than its tool normally may. */
+function onlyPersonMayApprove(toolName: string, args: Record<string, unknown>): boolean {
+  return OUTLIVES_RUN_TOOLS.has(toolName) || personOnlyReason(toolName, args) != null;
+}
+
 /**
- * `gate` for every tool except those only a person may approve
- * (OUTLIVES_RUN_TOOLS). Those go to `askPerson`, with no run-wide choices, and
+ * `gate` for every call except those only a person may approve
+ * (onlyPersonMayApprove). Those go to `askPerson`, with no run-wide choices, and
  * run only on the person's explicit Allow; with no one to ask they are refused.
  * Neither a card's auto-approve nor any other gate answers for them.
  */
@@ -335,7 +342,7 @@ function withPersonOnlyTools(
   askPerson: RunWorkflowOptions["askPerson"],
 ): AgentRunOptions["requestConfirmation"] {
   return async (toolName, args, risk, context) => {
-    if (!OUTLIVES_RUN_TOOLS.has(toolName)) {
+    if (!onlyPersonMayApprove(toolName, args)) {
       return gate(toolName, args, risk, context);
     }
     if (!askPerson) return { approve: false, reason: "needs_person" };
@@ -370,14 +377,14 @@ function withPersonOnlyTools(
 /** Default confirmation gate for cards that have NOT opted into unattended:
  *  deny every dangerous call. A tool only a person may approve says so, since
  *  turning on unattended would not let it run either. */
-const denyAll: AgentRunOptions["requestConfirmation"] = async (toolName) => ({
+const denyAll: AgentRunOptions["requestConfirmation"] = async (toolName, args) => ({
   approve: false,
-  reason: OUTLIVES_RUN_TOOLS.has(toolName) ? "needs_person" : "unattended_denied",
+  reason: onlyPersonMayApprove(toolName, args) ? "needs_person" : "unattended_denied",
 });
 
 /**
- * Approve everything EXCEPT irreversible tools and tools whose effect outlasts
- * the run (OUTLIVES_RUN_TOOLS: only a person approves those, through
+ * Approve everything EXCEPT irreversible tools and calls only a person may
+ * approve (onlyPersonMayApprove: those go through
  * withPersonOnlyTools, so this gate refuses them). Used for cards with
  * `unattended === true`. Irreversible tools (`delete_path` / `kill_process` /
  * `agent_undo`) destroy state in ways no later agent call can recover, so a
@@ -392,13 +399,13 @@ const denyAll: AgentRunOptions["requestConfirmation"] = async (toolName) => ({
  */
 const approveAll: AgentRunOptions["requestConfirmation"] = async (
   toolName,
-  _args,
+  args,
   risk = "normal",
 ) => {
   if (IRREVERSIBLE_TOOLS.has(toolName)) {
     return { approve: false, reason: "unattended_denied" };
   }
-  if (OUTLIVES_RUN_TOOLS.has(toolName)) {
+  if (onlyPersonMayApprove(toolName, args)) {
     return { approve: false, reason: "needs_person" };
   }
   // A call the risk check marks destructive (protected, startup or settings

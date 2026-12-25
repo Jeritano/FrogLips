@@ -742,6 +742,8 @@ export interface ShellOpts {
    * dialog. Without it a plain reading command reads only what the file tools
    * may read. */
   asked?: boolean;
+  /** Set only when a person approved that this exact call may use Ollama's API. */
+  use_ollama?: boolean;
 }
 
 export type MemoryScope = "global" | "project" | "conversation";

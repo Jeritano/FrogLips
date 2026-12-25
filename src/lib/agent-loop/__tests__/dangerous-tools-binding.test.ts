@@ -37,6 +37,7 @@ const BACKEND_BOUND = new Set<string>([
   "git_commit",
   "clipboard_set",
   "open_app",
+  "open_result",
   "applescript_run",
   "http_request",
   "call_api",

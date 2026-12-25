@@ -170,6 +170,7 @@ export const ADVANCED_FORBIDDEN_TOOLS = new Set<string>([
   "clipboard_set",
   "applescript_run",
   "open_app",
+  "open_result",
 ]);
 
 export interface FlowStepInput {
