@@ -921,11 +921,11 @@ const MessageHistory = memo(function MessageHistory({
   const [pinned, setPinned] = useState<Set<string>>(new Set());
   const [pinning, setPinning] = useState<string | null>(null);
   // How many leading (oldest) rows are collapsed behind "Show earlier
-  // messages". Reset to the cap whenever the conversation changes.
-  const [hiddenCount, setHiddenCount] = useState(0);
+  // messages". Null until the user expands them: only the newest window shows.
+  const [hiddenCount, setHiddenCount] = useState<number | null>(null);
 
   useEffect(() => {
-    setHiddenCount(0);
+    setHiddenCount(null);
   }, [conversationId]);
 
   const rows = useMemo<Row[]>(() => {
@@ -957,7 +957,7 @@ const MessageHistory = memo(function MessageHistory({
   const maxHidden = Math.max(0, rows.length - WINDOW_SIZE);
   const effectiveHidden = forceExpand
     ? 0
-    : Math.min(hiddenCount === 0 ? maxHidden : hiddenCount, maxHidden);
+    : Math.min(hiddenCount ?? maxHidden, maxHidden);
   const visibleRows = useMemo(
     () => (effectiveHidden > 0 ? rows.slice(effectiveHidden) : rows),
     [rows, effectiveHidden],
@@ -970,10 +970,7 @@ const MessageHistory = memo(function MessageHistory({
     const el = scrollContainerRef.current;
     const before = el?.scrollHeight ?? 0;
     const prevTop = el?.scrollTop ?? 0;
-    setHiddenCount((h) => {
-      const cur = h === 0 ? maxHidden : h;
-      return Math.max(0, cur - WINDOW_SIZE);
-    });
+    setHiddenCount((h) => Math.max(0, (h ?? maxHidden) - WINDOW_SIZE));
     requestAnimationFrame(() => {
       const node = scrollContainerRef.current;
       if (node) node.scrollTop = prevTop + (node.scrollHeight - before);
@@ -1012,13 +1009,10 @@ const MessageHistory = memo(function MessageHistory({
   const canPinConversation = conversationId != null;
   const canForkBase = conversationId != null && !!onFork;
 
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") {
-      lastUserIdx = i;
-      break;
-    }
-  }
+  // An index into `rows`: tool messages have no row of their own.
+  let lastUserIdx = rows.length - 1;
+  while (lastUserIdx >= 0 && rows[lastUserIdx].msg.role !== "user")
+    lastUserIdx--;
 
   return (
     <>
