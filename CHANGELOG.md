@@ -12,8 +12,9 @@ The agent can build and try out a whole project: a new `.env` file, web apps on
 your Mac, programs that use your Ollama models, and opening the result for you.
 Each of these asks you every time, whatever else you approved.
 
-Every page, button and tool was also tried by hand, and what did not work was
-fixed.
+The pages, buttons and tools were also gone through one by one, and the faults
+found are fixed below. Not part of that check: screen control, dictation, and
+connecting an MCP server.
 
 ### Added
 
