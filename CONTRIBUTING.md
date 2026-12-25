@@ -25,9 +25,9 @@ npx tsc --noEmit
 
 CI runs these checks (the Rust ones with `--no-default-features`, plus
 `cargo fmt --check`) on every push and pull request to main. Another CI job
-runs `cargo check`, `cargo clippy` and the library tests with the native
-engine (`--features native-mistralrs`), and compile-checks the
-`browser-automation` feature and the `x86_64-apple-darwin` target.
+runs `cargo check`, `cargo clippy` and the library tests with the features of a
+release (`--features native-mistralrs,browser-automation`), and compile-checks
+the `x86_64-apple-darwin` target.
 
 Database schema changes go through the numbered `user_version` migration
 ladder in `src-tauri/src/history.rs`: add a new numbered step rather than an

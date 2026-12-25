@@ -96,7 +96,7 @@ jobs:
       # updater key, which this job never has). The DMG is made after signing.
       - name: Build unsigned app
         run: |
-          npm run tauri build -- --features native-mistralrs --target aarch64-apple-darwin \
+          npm run tauri build -- --features native-mistralrs,browser-automation --target aarch64-apple-darwin \
             --bundles app --no-sign \
             --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
 

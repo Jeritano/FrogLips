@@ -107,23 +107,32 @@ if ! npm audit --omit=dev --audit-level=high; then
 fi
 echo "✓ npm audit clean"
 
-# Kill any running instance so DMG bundling + app bundle replace work.
+# Quit a running Froglips. Only called once its replacement is built and checked,
+# so the app stays usable during the build.
 # NOTE: matches Contents/MacOS specifically — avoids killing bundle_dmg.sh,
 # which has "Froglips.app" in its argv and was getting clobbered before.
-pkill -f "Froglips.app/Contents/MacOS" 2>/dev/null || true
-# Wait for the instance AND its WebKit helpers to fully exit. Installing and
-# relaunching ~1s after a kill produced "unsealed contents" rejections and a
-# self-deleting bundle (2026-06-10) — teardown of the killed instance was
-# still touching the bundle path. Poll until gone, then settle.
-for _ in $(seq 1 20); do
-  pgrep -f "Froglips.app/Contents/MacOS" >/dev/null 2>&1 || break
-  sleep 1
-done
-sleep 3
+quit_running_app() {
+  pkill -f "Froglips.app/Contents/MacOS" 2>/dev/null || true
+  # Wait for the instance AND its WebKit helpers to fully exit. Installing and
+  # relaunching ~1s after a kill produced "unsealed contents" rejections and a
+  # self-deleting bundle (2026-06-10) — teardown of the killed instance was
+  # still touching the bundle path. Poll until gone, then settle.
+  for _ in $(seq 1 20); do
+    pgrep -f "Froglips.app/Contents/MacOS" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  sleep 3
+}
 
-# Detach any stale hdiutil mounts — they break DMG bundling.
-hdiutil info 2>/dev/null | awk '/^\/dev\/disk/{print $1}' | \
-  xargs -I{} hdiutil detach {} -force >/dev/null 2>&1 || true
+# Detach disk images an earlier build left mounted — they break DMG bundling.
+# Only images inside this checkout's build folder: any other is the user's.
+detach_build_images() {
+  hdiutil info 2>/dev/null | awk -v build="$PWD/src-tauri/target/" '
+    /^image-path/ { ours = index($0, build) > 0 }
+    ours && /^\/dev\/disk/ { print $1 }' | \
+    xargs -I{} hdiutil detach {} -force >/dev/null 2>&1 || true
+}
+detach_build_images
 
 # Updater signing key path (out-of-tree). Skip signing if absent.
 if [[ "$LOCAL_BUILD" -ne 1 && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" && -f "$HOME/.tauri/froglips.key" ]]; then
@@ -168,6 +177,7 @@ else
 fi
 
 # Try the build up to 2 times if DMG bundling flakes out
+# The browser tools are always included (they use the Chrome on the user's Mac).
 # Native inference enabled by default; set FROGLIPS_SKIP_NATIVE=1 to skip the
 # heavy mistralrs+candle+Metal compile (faster builds when you only need
 # Ollama / MLX paths).
@@ -177,11 +187,12 @@ fi
 # llama.cpp backend (`native-llamacpp`) lives behind its own feature.
 # Arguments after the second `--` go to cargo: --locked keeps Cargo.lock as committed.
 build_attempt() {
-  local tauri_args=()
-  [[ "${FROGLIPS_SKIP_NATIVE:-}" == "1" ]] || tauri_args+=(--features native-mistralrs)
+  local features=browser-automation
+  [[ "${FROGLIPS_SKIP_NATIVE:-}" == "1" ]] || features+=,native-mistralrs
+  local tauri_args=(--features "$features")
   # No signing key → no updater archive (otherwise tauri build fails at signing).
   [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || tauri_args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
-  npm run tauri build -- ${tauri_args[@]+"${tauri_args[@]}"} -- --locked
+  npm run tauri build -- "${tauri_args[@]}" -- --locked
 }
 
 # The updater only installs an archive whose signature names its version
@@ -212,8 +223,7 @@ BUILD_MARKER=$(mktemp -t froglips-build)
 
 if ! build_attempt; then
   echo "▶ First build attempt failed, cleaning state + retrying…"
-  hdiutil info 2>/dev/null | awk '/^\/dev\/disk/{print $1}' | \
-    xargs -I{} hdiutil detach {} -force >/dev/null 2>&1 || true
+  detach_build_images
   rm -f src-tauri/target/release/bundle/dmg/rw.*.dmg 2>/dev/null || true
   sleep 2
   if ! build_attempt; then
@@ -330,6 +340,7 @@ CRASH_LOG="$LOG_DIR/crash.log"
 # came up" signal — much stronger than just `kill -0`.
 READY_MARKER="Froglips backend starting"
 
+quit_running_app
 if [[ -d "$BUILT_APP" ]]; then
   echo "▶ Smoke testing built app…"
   crash_before=0

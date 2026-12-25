@@ -96,25 +96,17 @@ jobs:
           workspaces: src-tauri -> target
           key: native-mistralrs
 
-      - name: cargo check (native-mistralrs)
+      - name: cargo check (release features)
         working-directory: src-tauri
-        run: cargo check --features native-mistralrs
+        run: cargo check --features native-mistralrs,browser-automation
 
-      - name: cargo clippy (native-mistralrs)
+      - name: cargo clippy (release features)
         working-directory: src-tauri
-        run: cargo clippy --features native-mistralrs -- -D warnings
+        run: cargo clippy --features native-mistralrs,browser-automation -- -D warnings
 
-      - name: cargo test (native-mistralrs)
+      - name: cargo test (release features)
         working-directory: src-tauri
-        run: cargo test --features native-mistralrs --lib
-
-      # Smoke-check the browser-automation feature so chromiumoxide /
-      # related transitives stay buildable. `check` (not full clippy/test)
-      # because the dep graph is heavy and we don't want to double the
-      # job's compile budget — we just need to catch breakage early.
-      - name: cargo check (browser-automation)
-        working-directory: src-tauri
-        run: cargo check --features browser-automation
+        run: cargo test --features native-mistralrs,browser-automation --lib
 
       # Maturity review M15: locked to aarch64-apple-darwin in production,
       # but if a contributor on an Intel Mac (or future CI matrix) lands
@@ -124,7 +116,7 @@ jobs:
         run: rustup target add x86_64-apple-darwin
       - name: cargo check (x86_64-apple-darwin, native-mistralrs)
         working-directory: src-tauri
-        run: cargo check --target x86_64-apple-darwin --features native-mistralrs
+        run: cargo check --target x86_64-apple-darwin --features native-mistralrs,browser-automation
 
   # Supply-chain advisories — split out of the required jobs so:
   # (a) the truth surfaces. Maturity review C4: previously `cargo deny`
