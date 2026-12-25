@@ -80,7 +80,11 @@ pub async fn move_path(from: String, to: String, overwrite: bool) -> Result<File
     }
     let (src2, dst2) = (src.clone(), dst.clone());
     let undo_note = blocking_io(move || {
-        let (from, to) = (Entry::open(&src2)?, Entry::open(&dst2)?);
+        let from = Entry::open(&src2)?;
+        if let Some(folder) = dst2.parent() {
+            safe_io::make_dirs(folder)?;
+        }
+        let to = Entry::open(&dst2)?;
         let moved = from.meta()?.id;
         // What the move replaces is read before it is gone.
         let replaced = if overwrite {
@@ -136,6 +140,9 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
     }
     let (src2, dst2) = (src.clone(), dst.clone());
     let recorded = blocking_io(move || {
+        if let Some(folder) = dst2.parent() {
+            safe_io::make_dirs(folder)?;
+        }
         // The source is opened before the destination is touched, and its size
         // is bounded again while copying in case it grew.
         let mut reader = std::io::Read::take(safe_io::open_read(&src2)?, MAX_COPY_BYTES);
@@ -303,7 +310,7 @@ pub async fn make_dir(path: String) -> Result<MakeDirResult, String> {
     let resolved =
         validate_for_write(&path).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
     let target = resolved.clone();
-    let created = blocking_io(move || Entry::open(&target)?.make_dir()).await?;
+    let created = blocking_io(move || safe_io::make_dirs(&target)).await?;
     Ok(MakeDirResult {
         path: resolved.to_string_lossy().into_owned(),
         created,

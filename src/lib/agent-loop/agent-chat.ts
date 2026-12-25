@@ -14,7 +14,7 @@
 import { isOllamaCloudModel } from "../model-locality";
 import type { Message } from "../../types";
 import type { AgentBackend, AgentRunOptions } from "./types";
-import { resolveAgentChatConfig } from "./types";
+import { localAgentMaxTokens, resolveAgentChatConfig } from "./types";
 export type { ChatParams } from "./types";
 import {
   OLLAMA_BASE,
@@ -61,6 +61,12 @@ export async function streamAgentChat(
 ): Promise<StreamChatResult> {
   const backend: AgentBackend = opts.backend ?? "ollama";
   const params = opts.params ?? null;
+  // The user's own "Max tokens" wins; otherwise a local model gets room to
+  // write a whole file in one call.
+  const localParams = {
+    ...params,
+    max_tokens: params?.max_tokens ?? localAgentMaxTokens(opts.contextTokens),
+  };
 
   // Item 1: gate LOCAL inference through the global admission semaphore so a
   // fan-out (subagents / flows) doesn't thrash one GPU/CPU. Cloud routes
@@ -85,7 +91,7 @@ export async function streamAgentChat(
         tools,
         signal,
         onContentChunk,
-        params,
+        localParams,
       );
     }
     if (backend === "native") {
@@ -119,7 +125,7 @@ export async function streamAgentChat(
     // Default: Ollama. Base AgentChatConfig resolved once; per-conversation
     // params override individual fields (resolveAgentChatConfig handles the
     // null-fallthrough). Applied uniformly with the mlx/native paths.
-    const cfg = resolveAgentChatConfig(params);
+    const cfg = resolveAgentChatConfig(localParams);
     // Cloud-routing models (kimi-k2.6:cloud, deepseek-v4-pro:cloud, …) run
     // on the provider's own infra with server-side defaults. The cloud
     // passthrough re-validates each request strictly and has been observed

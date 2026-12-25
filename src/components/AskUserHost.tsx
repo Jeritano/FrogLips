@@ -108,6 +108,7 @@ function AskUserDialog({
       data-testid="ask-user-modal"
       boxClassName="ask-user-box agent-confirm-wide"
       onDismiss={decline}
+      outsideClickDismisses={false}
       autoFocus={false}
       title={
         <>

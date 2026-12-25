@@ -1,21 +1,7 @@
-/**
- * Unified HuggingFace search helper.
- *
- * Consolidates the previous `loadHf` / `loadHfAll` / `loadHfGguf` shapes
- * into a single entry point used by the new HuggingFaceLibraryView.
- *
- * HF API quirks worth noting:
- *  - `pipeline_tag` accepts ONE value. When the user multi-selects tasks,
- *    we fan out N parallel calls (capped at 10) and merge the results.
- *  - `filter` accepts a comma-joined list of library/tag slugs and is
- *    AND-semantics (a repo must carry every one of them).
- *  - `inference=warm` is HF's flag for "live on an inference provider",
- *    matching the lightning-bolt filter on the website.
- *  - Apps and providers are NOT first-class API params for most slugs,
- *    so we apply those as client-side post-filters over `tags`.
- */
-
+/** Turns the filters on screen into Hugging Face requests. Every filter is
+ *  applied by the site, so the count and the pages match what is shown. */
 import { api, type HfModelQuery } from "../../lib/tauri-api";
+import { PARAM_LAST, PARAM_STOPS } from "./constants";
 
 export interface HfModel {
   id: string;
@@ -26,206 +12,113 @@ export interface HfModel {
   library_name?: string;
   lastModified?: string;
   createdAt?: string;
+  /** `"auto"` or `"manual"` when the publisher's terms must be accepted. */
   gated?: boolean | string;
-  private?: boolean;
-  /** Some HF endpoints return a numeric param count when `full=true`; we
-   *  don't request full responses but the field is honored if present. */
   numParameters?: number;
+  contextLength?: number;
+  /** Services that run the model right now. */
+  providers?: string[];
 }
 
-export interface LoadOpts {
-  query: string;
-  tasks: string[];
-  libraries: string[];
-  inference: boolean;
-  sort: string;
-  offset: number;
-  /** AbortSignal so cancellation flows through to the fetch. */
-  signal: AbortSignal;
-  /** Items per page. Default 100 matches the HF API default. */
-  limit?: number;
-}
-
-export interface LoadResult {
-  models: HfModel[];
-  /** Total catalogue size as reported by HF — surfaced in the header
-   *  ("Models · 2,898,041"). HF returns this in the `x-total-count`
-   *  response header (lower-case in fetch). May be null. */
-  totalCount: number | null;
-}
-
-const MAX_CONCURRENT = 10;
-
-/** Build the arguments for ONE HF call. Tasks come in as a single value
- *  (the caller fans out if the user multi-selected). */
-function buildQuery(opts: {
-  query: string;
+export interface HfFilters {
+  search: string;
+  author: string;
   task: string | null;
   libraries: string[];
+  apps: string[];
+  providers: string[];
+  languages: string[];
+  licenses: string[];
+  other: string[];
+  relation: string | null;
+  gated: boolean | null;
+  /** Positions in `PARAM_STOPS`. */
+  paramMin: number;
+  paramMax: number;
   inference: boolean;
+  /** A `SORT_OPTIONS` value. */
   sort: string;
-  offset: number;
-  limit: number;
-}): HfModelQuery {
+}
+
+export const NO_FILTERS: HfFilters = {
+  search: "",
+  author: "",
+  task: null,
+  libraries: [],
+  apps: [],
+  providers: [],
+  languages: [],
+  licenses: [],
+  other: [],
+  relation: null,
+  gated: null,
+  paramMin: 0,
+  paramMax: PARAM_LAST,
+  inference: false,
+  sort: "",
+};
+
+export const PAGE_SIZE = 50;
+
+export function toQuery(f: HfFilters): HfModelQuery {
+  const [sort, order] = f.sort.split(":");
   return {
-    // The website's default sort is "trending"; the HF API takes an empty sort
-    // to mean trending.
-    sort: opts.sort && opts.sort !== "trending" ? opts.sort : "",
-    limit: opts.limit,
-    offset: opts.offset,
-    search: opts.query.trim(),
-    task: opts.task,
-    filter: opts.libraries,
-    inference: opts.inference,
+    search: f.search.trim(),
+    author: f.author.trim(),
+    sort,
+    ascending: order === "asc",
+    task: f.task,
+    filter: [...f.libraries, ...f.languages, ...f.licenses, ...f.other],
+    apps: f.apps,
+    providers: f.providers,
+    relation: f.relation,
+    gated: f.gated,
+    min_params: f.paramMin > 0 ? PARAM_STOPS[f.paramMin] : null,
+    max_params: f.paramMax < PARAM_LAST ? PARAM_STOPS[f.paramMax] : null,
+    inference: f.inference,
+    limit: PAGE_SIZE,
   };
 }
 
-async function fetchOne(
-  query: HfModelQuery,
+export async function loadPage(
+  f: HfFilters,
+  cursor: string | null,
   signal: AbortSignal,
-): Promise<{
-  models: HfModel[];
-  totalCount: number | null;
-}> {
-  const res = await api.hfListModels(query, signal);
-  const total = res.total_count;
+): Promise<{ models: HfModel[]; next: string | null }> {
+  const r = await api.hfListModels({ ...toQuery(f), cursor }, signal);
   return {
-    models: Array.isArray(res.models) ? (res.models as HfModel[]) : [],
-    totalCount: typeof total === "number" && Number.isFinite(total) ? total : null,
+    models: Array.isArray(r.models) ? (r.models as HfModel[]) : [],
+    next: r.next ?? null,
   };
 }
 
-/** Deduplicate models by id while preserving first-seen order. */
-function dedupe(models: HfModel[]): HfModel[] {
-  const seen = new Set<string>();
-  const out: HfModel[] = [];
-  for (const m of models) {
-    if (seen.has(m.id)) continue;
-    seen.add(m.id);
-    out.push(m);
-  }
-  return out;
-}
-
-export async function loadHuggingFace(opts: LoadOpts): Promise<LoadResult> {
-  const limit = opts.limit ?? 100;
-  // If 0 or 1 tasks, single fetch. Otherwise fan out — cap concurrency at
-  // MAX_CONCURRENT so a wide multi-select doesn't trigger 30 simultaneous
-  // network calls.
-  if (opts.tasks.length <= 1) {
-    const query = buildQuery({
-      query: opts.query,
-      task: opts.tasks[0] ?? null,
-      libraries: opts.libraries,
-      inference: opts.inference,
-      sort: opts.sort,
-      offset: opts.offset,
-      limit,
-    });
-    return fetchOne(query, opts.signal);
-  }
-
-  const tasks = opts.tasks.slice(0, MAX_CONCURRENT);
-  const results = await Promise.all(
-    tasks.map((t) =>
-      fetchOne(
-        buildQuery({
-          query: opts.query,
-          task: t,
-          libraries: opts.libraries,
-          inference: opts.inference,
-          sort: opts.sort,
-          offset: opts.offset,
-          limit,
-        }),
-        opts.signal,
-      ),
-    ),
-  );
-  // Merge: concat, dedupe, then sort by downloads desc as a tiebreaker
-  // (HF's per-task ordering is preserved per-bucket but cross-bucket the
-  // user expects a single coherent list).
-  const merged = dedupe(results.flatMap((r) => r.models));
-  if (opts.sort === "downloads" || opts.sort === "trending") {
-    merged.sort((a, b) => b.downloads - a.downloads);
-  } else if (opts.sort === "likes") {
-    merged.sort((a, b) => b.likes - a.likes);
-  }
-  // Sum-of-totals is misleading (overlap) so use the max across calls as a
-  // floor. HF doesn't expose a union total, so this is the best estimate.
-  const totalCount = results.reduce(
-    (acc, r) =>
-      r.totalCount !== null && (acc === null || r.totalCount > acc)
-        ? r.totalCount
-        : acc,
-    null as number | null,
-  );
-  return { models: merged, totalCount };
-}
-
-/* ── Client-side filters ─────────────────────────────────────────────────── */
-
-/** Match an app slug against a model's tags. Apps are scoped via tags like
- *  `library:vllm` or just `vllm` on the repo. We tolerate both. */
-export function matchesApps(model: HfModel, apps: string[]): boolean {
-  if (apps.length === 0) return true;
-  const tags = (model.tags ?? []).map((t) => t.toLowerCase());
-  return apps.some((a) => {
-    const slug = a.toLowerCase();
-    return (
-      tags.includes(slug) ||
-      tags.includes(`library:${slug}`) ||
-      tags.includes(`app:${slug}`)
-    );
-  });
-}
-
-/** Same approach for inference providers. HF surfaces these as
- *  `inference_provider:groq` (etc.) on repos that are warm there. */
-export function matchesProviders(model: HfModel, providers: string[]): boolean {
-  if (providers.length === 0) return true;
-  const tags = (model.tags ?? []).map((t) => t.toLowerCase());
-  return providers.some((p) => {
-    const slug = p.toLowerCase();
-    return (
-      tags.includes(slug) ||
-      tags.includes(`provider:${slug}`) ||
-      tags.includes(`inference_provider:${slug}`)
-    );
-  });
-}
-
-/** Heuristic: extract a parameter count (in number of params) from a model.
- *  Tries `numParameters` first, then parses the model id (`-7B`, `-70B`,
- *  `-1.5B`, `-405b`, `-3.8b`, `-32B`). Returns null when nothing matches. */
+/** Size in parameters: as reported, else read from the name (`-7B`). */
 export function extractParams(model: HfModel): number | null {
   if (typeof model.numParameters === "number" && model.numParameters > 0) {
     return model.numParameters;
   }
-  // Look for ` 7B ` / `-7B-` / `_7B_` / suffix etc. Decimal allowed.
-  const m = model.id.match(/[-_./ ](\d+(?:\.\d+)?)\s?b\b/i);
-  if (m) return Math.round(parseFloat(m[1]) * 1_000_000_000);
-  const m2 = model.id.match(/[-_./ ](\d+(?:\.\d+)?)\s?m\b/i);
-  if (m2) return Math.round(parseFloat(m2[1]) * 1_000_000);
-  return null;
+  const m = model.id.match(/[-_./ ](\d+(?:\.\d+)?)\s?([bm])\b/i);
+  if (!m) return null;
+  return Math.round(
+    parseFloat(m[1]) * (m[2].toLowerCase() === "b" ? 1e9 : 1e6),
+  );
 }
 
-/** Whether a model's inferred params fall inside [minBucket, maxBucket].
- *  Buckets come from PARAM_TICKS in constants.ts. We treat "no idea" as
- *  always-include when the user hasn't moved the slider off defaults
- *  (min=0, max=5) — otherwise unknowns are filtered out so the user
- *  actually sees the narrowing they asked for. */
-export function matchesParams(
-  model: HfModel,
-  minBucket: number,
-  maxBucket: number,
-  bucketMaxes: number[],
-): boolean {
-  // Default full-range → include everything (including unknowns).
-  if (minBucket === 0 && maxBucket >= bucketMaxes.length - 1) return true;
-  const n = extractParams(model);
-  if (n === null) return false;
-  const lo = minBucket > 0 ? bucketMaxes[minBucket - 1] : 0;
-  const hi = bucketMaxes[maxBucket] ?? Infinity;
-  return n >= lo && n <= hi;
+const SHARD = /-(\d{5})-of-(\d{5})\.gguf$/i;
+
+/** The name Ollama pulls a GGUF file from Hugging Face under, or null when it
+ *  can't: files split in parts, and helper files that are no model. */
+export function ollamaNameFor(
+  repo: string,
+  path: string,
+  quant: string | null,
+): string | null {
+  const file = path.split("/").pop() ?? path;
+  if (!quant || SHARD.test(file) || /mmproj|imatrix/i.test(file)) return null;
+  return `hf.co/${repo}:${quant}`;
+}
+
+/** Name a downloaded repo file has on this Mac (`gguf::local_name`). */
+export function localGgufName(path: string): string {
+  return path.replace(/\//g, "__");
 }

@@ -991,11 +991,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "api",
       run: async (args) => {
-        await api.agentWriteFile(
+        // The full path tells the model and the user where a plain name went.
+        const path = await api.agentWriteFile(
           String(args.path ?? ""),
           String(args.content ?? ""),
         );
-        return JSON.stringify({ ok: true, path: args.path });
+        return JSON.stringify({ ok: true, path: path ?? args.path });
       },
     },
   },
@@ -1061,8 +1062,11 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
               "write_files requires a non-empty files array of {path, content}.",
           });
         }
-        await api.agentWriteFiles(files);
-        return JSON.stringify({ ok: true, paths: files.map((f) => f.path) });
+        const done = await api.agentWriteFiles(files);
+        return JSON.stringify({
+          ok: true,
+          paths: done?.paths ?? files.map((f) => f.path),
+        });
       },
     },
   },
@@ -2669,8 +2673,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         properties: {
           url: {
             type: "string",
-            description:
-              "http(s) URL to open. data: URLs are also allowed for offline payloads.",
+            description: "http(s) URL to open.",
           },
         },
         required: ["url"],
@@ -3183,7 +3186,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Create a directory (its parent folder must already exist). Idempotent — returns created=false if it already existed. A path that is or goes through a symlink is refused; use the real path the error names. Requires user approval.",
+        "Create a directory, and any missing folders on the way to it. Idempotent — returns created=false if it already existed. A path that is or goes through a symlink is refused; use the real path the error names. Requires user approval.",
       parameters: {
         type: "object",
         properties: {

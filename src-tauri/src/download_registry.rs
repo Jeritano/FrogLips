@@ -11,10 +11,12 @@
 //! was cancelled via `kill_on_drop`). `is_active()` lets the server-start path
 //! refuse to start a model while its pull is in flight.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use once_cell::sync::Lazy;
+use tokio::sync::Notify;
 
 static ACTIVE: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
@@ -47,9 +49,60 @@ pub fn is_active(repo_id: &str) -> bool {
     ACTIVE.lock().map(|s| s.contains(repo_id)).unwrap_or(false)
 }
 
+static STOPS: Lazy<Mutex<HashMap<String, Arc<Notify>>>> = Lazy::new(Default::default);
+
+/// Run a download so [`stop`] can end it. Dropping `work` ends its program or
+/// connection; what has arrived stays on disk, and a new try picks it up.
+pub async fn stoppable<T>(
+    id: &str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    struct Forget<'a>(&'a str, Arc<Notify>);
+    impl Drop for Forget<'_> {
+        fn drop(&mut self) {
+            let mut all = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+            if all.get(self.0).is_some_and(|n| Arc::ptr_eq(n, &self.1)) {
+                all.remove(self.0);
+            }
+        }
+    }
+    let stop = Forget(id, Arc::new(Notify::new()));
+    STOPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string(), stop.1.clone());
+    tokio::select! {
+        r = work => r,
+        () = stop.1.notified() => Err(STOPPED.to_string()),
+    }
+}
+
+/// What a stopped download reports.
+pub const STOPPED: &str = "Download stopped. Start it again to continue where it left off.";
+
+/// End the download started under `id`. False when there is none.
+pub fn stop(id: &str) -> bool {
+    let all = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(id).map(|n| n.notify_one()).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_can_be_stopped() {
+        assert!(!stop("test-only/none"));
+        let id = "test-only/stop";
+        let (r, stopped) = tokio::join!(
+            stoppable(id, std::future::pending::<Result<(), String>>()),
+            async { stop(id) }
+        );
+        assert!(stopped);
+        assert_eq!(r.unwrap_err(), STOPPED);
+        assert_eq!(stoppable(id, async { Ok(1) }).await, Ok(1));
+        assert!(!stop(id));
+    }
 
     #[test]
     fn single_flights_and_releases_on_drop() {

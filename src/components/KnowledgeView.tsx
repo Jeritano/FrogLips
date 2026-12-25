@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { Activity, lazy, Suspense, useState } from "react";
 
 /**
  * Top-level view for the user's knowledge pillar. Peer to `WorkflowsPage`.
@@ -20,6 +20,7 @@ type Tab = "corpora" | "history";
 
 export function KnowledgeView() {
   const [tab, setTab] = useState<Tab>("corpora");
+  const [historyOpened, setHistoryOpened] = useState(false);
   return (
     <div className="knowledge-view" data-testid="knowledge-view">
       <header className="knowledge-view-header">
@@ -47,7 +48,10 @@ export function KnowledgeView() {
             aria-selected={tab === "history"}
             className={`knowledge-tab${tab === "history" ? " sel" : ""}`}
             data-testid="knowledge-tab-history"
-            onClick={() => setTab("history")}
+            onClick={() => {
+              setHistoryOpened(true);
+              setTab("history");
+            }}
           >
             History
           </button>
@@ -63,7 +67,15 @@ export function KnowledgeView() {
       </header>
       <div className="knowledge-view-body">
         <Suspense fallback={null}>
-          {tab === "corpora" ? <RagPanel /> : <HistorySearch />}
+          {/* Kept mounted: an indexing job shows its progress and result here. */}
+          <Activity mode={tab === "corpora" ? "visible" : "hidden"}>
+            <RagPanel />
+          </Activity>
+          {historyOpened && (
+            <Activity mode={tab === "history" ? "visible" : "hidden"}>
+              <HistorySearch />
+            </Activity>
+          )}
         </Suspense>
       </div>
     </div>

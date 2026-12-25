@@ -29,7 +29,7 @@ export function looksLikeActionPreamble(text: string): boolean {
   if (!t) return false;
   // Ends with a colon — "Here are the fixes:" / "Let me continue with the fixes:"
   if (/[:：]\s*$/.test(t)) return true;
-  return /\b(let me|i'?ll|i will|i'?m going to|i am going to|let'?s|now,? i'?ll|first,? i'?ll|next,? i'?ll|i'?m (now )?(working|fixing|going)|continue (fixing|working|with the))\b/i.test(
+  return /\b(let me(?! know)|i'?ll|i will|i'?m going to|i am going to|let'?s|now,? i'?ll|first,? i'?ll|next,? i'?ll|i'?m (now )?(working|fixing|going)|continue (fixing|working|with the))\b/i.test(
     t,
   );
 }

@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.38 · macOS (Apple Silicon)
+Version 0.14.39 · macOS (Apple Silicon)
 
 ## 1. Install
 
@@ -48,12 +48,16 @@ selector at the top switches between views:
 | Source | What you'll find |
 |---|---|
 | **Installed** | Everything currently downloaded, with sizes and a **Remove** button each. Default view. |
-| **HuggingFace** | Live `huggingface.co/models` view with a collapsible filter sidebar (tasks, parameter range, libraries, apps, inference providers), live total count, name filter, and sort. The action button auto-routes: MLX repos → **Pull**, GGUF repos → **View files**, others → **Open on HF ↗**. |
+| **HuggingFace** | Live `huggingface.co/models` search. Search by name or publisher, sort, and filter by format, size, task, app, version type, license, language, access and inference provider, or by any other Hugging Face tag. The filters and the count come from Hugging Face itself, and **Load more** goes on through the results. MLX models have **Download**. GGUF models have **View files**, which lists every `.gguf` file, those in folders too: **Get in Ollama** has Ollama download that version, for chats and the agent, and **Download** saves the file for the built-in engine. Files split into parts have no **Get in Ollama** button, because Ollama does not take them. Other models have **Find versions**, which searches for quantized versions of that model. |
 | **Catalog** | Curated list of popular Ollama models, Ollama Cloud ones included, with sizes, a fit badge for this Mac's memory, and one-click pull. |
-| **Ollama** | Live view of the `ollama.com/library` catalog (the curated list when ollama.com can't be reached) with one-click pull. |
+| **Ollama** | Live search of ollama.com, models shared by its users included, with the site's own ability filters, by popularity or newest first. **Pull** gets the default version; **Choose version** lists every version with its size and context window, cloud versions too. Shows a built-in list when ollama.com can't be reached. |
 | **OpenRouter** | Cloud models served via OpenRouter — select to activate, no local download. |
 | **ModelScope** | Live search of the ModelScope registry. |
 | **llmpm** | Locally-served models managed by the `llmpm` process manager. |
+
+A model or file that is downloading has a **Stop** button. A whole-model or
+Ollama download may take up to 24 hours; a single file has no overall limit and
+fails after two minutes without any data.
 
 ### Removing models
 

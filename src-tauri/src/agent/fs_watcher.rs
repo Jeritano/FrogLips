@@ -131,7 +131,7 @@ fn random_id() -> String {
     format!("w_{:x}_{:x}_{:x}", crate::util::now_nanos() as u64, n, r)
 }
 
-use crate::util::expand_home;
+use super::fs::expand_path;
 
 fn classify(kind: &EventKind) -> &'static str {
     match kind {
@@ -254,7 +254,7 @@ pub async fn watch_path(
 ) -> Result<WatchHandle, String> {
     ensure_gc_running();
 
-    let resolved = expand_home(&path).map_err(|e| e.to_string())?;
+    let resolved = expand_path(&path).map_err(|e| e.to_string())?;
     if !resolved.exists() {
         return Err(format!("path does not exist: {}", resolved.display()));
     }

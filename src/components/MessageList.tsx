@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,6 +23,7 @@ import {
   getGrammarVersion,
   setGrammarCacheInvalidator,
 } from "../lib/markdown";
+import { saveErrorText, saveTextFile } from "../lib/save-text-file";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 // Syntax-highlight colors live in styles/syntax.css as theme-aware CSS
 // vars (was a hardcoded github-dark.css import — its dark-only palette
@@ -37,6 +39,8 @@ interface Props {
   workspaceRoot?: string | null;
   currentModel?: string | null;
   agentStatus?: AgentStatus;
+  /** False while the chat is mounted but hidden behind another page. */
+  visible?: boolean;
   onRegenerate?: () => void;
   onEditUser?: (msg: Message) => void;
   /**
@@ -1223,6 +1227,44 @@ function FindBar({
   );
 }
 
+/** How long nothing may appear before the row says that this is normal. */
+const QUIET_HINT_MS = 30_000;
+
+/**
+ * "Thinking…" under a running agent. A model writing a file sends nothing until
+ * the whole file is done, so after a quiet spell the row says so instead of
+ * looking stuck. `progress` changes whenever something new arrives.
+ */
+function AgentWorkingRow({
+  status,
+  progress,
+}: {
+  status: "thinking" | "tool";
+  progress: string;
+}) {
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    setQuiet(false);
+    const t = setTimeout(() => setQuiet(true), QUIET_HINT_MS);
+    return () => clearTimeout(t);
+  }, [status, progress]);
+  return (
+    <div className="agent-thinking-row">
+      <span
+        className="mb-spinner"
+        style={{ width: 12, height: 12, borderWidth: 1.5 }}
+      />
+      <span>
+        {status === "tool"
+          ? "Running tools…"
+          : quiet
+            ? "Still working. A model shows nothing here while it writes a file. Stop ends the run."
+            : "Thinking…"}
+      </span>
+    </div>
+  );
+}
+
 export function MessageList({
   messages,
   streaming,
@@ -1230,11 +1272,14 @@ export function MessageList({
   workspaceRoot,
   currentModel,
   agentStatus,
+  visible = true,
   onRegenerate,
   onEditUser,
   onFork,
 }: Props) {
   const listRef = useRef<HTMLDivElement>(null);
+  const workspaceRootRef = useRef(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
   // Delegated handler for the post-sanitize code-block copy buttons (see
   // wrapCodeBlocks in lib/markdown.ts). The buttons live inside
   // dangerouslySetInnerHTML markup so they can't carry React handlers — one
@@ -1254,25 +1299,34 @@ export function MessageList({
         }
         return;
       }
-      // Download — build a blob from the block's text, filename inferred from
-      // the language label (set as data-filename by wrapCodeBlocks).
+      // Save — filename inferred from the language label (set as
+      // data-filename by wrapCodeBlocks).
       const dlBtn = target.closest?.(".code-download-btn");
       if (dlBtn instanceof HTMLElement) {
         const code = dlBtn.closest(".code-block")?.querySelector("pre code");
         if (!code) return;
+        // A blob download goes nowhere in the app's webview, so ask where to
+        // save and write the file natively.
         const name = dlBtn.getAttribute("data-filename") || "snippet.txt";
-        const blob = new Blob([code.textContent ?? ""], {
-          type: "text/plain;charset=utf-8",
-        });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = href;
-        a.download = name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        // Revoke after the click is dispatched so the download isn't cancelled.
-        setTimeout(() => URL.revokeObjectURL(href), 0);
+        const flash = (label: string, title: string) => {
+          const before = dlBtn.title;
+          dlBtn.textContent = label;
+          dlBtn.title = title;
+          setTimeout(() => {
+            dlBtn.textContent = "Save";
+            dlBtn.title = before;
+          }, 4000);
+        };
+        try {
+          const dest = await saveTextFile(
+            name,
+            code.textContent ?? "",
+            workspaceRootRef.current,
+          );
+          if (dest) flash("Saved", `Saved to ${dest}`);
+        } catch (err) {
+          flash("Not saved", saveErrorText(err));
+        }
         return;
       }
       // Copy — original behavior.
@@ -1345,6 +1399,13 @@ export function MessageList({
   useEffect(() => {
     stickRef.current = true;
   }, [conversationId]);
+
+  // A hidden list has no height, so autoscroll did nothing meanwhile. On
+  // return, go to the newest text unless the user had scrolled away from it.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (visible && el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [visible]);
 
   // Autoscroll on streaming/message/agent-status changes. Throttled to every
   // Nth frame while streaming so the scroll-thread has headroom; un-throttled
@@ -1453,6 +1514,7 @@ export function MessageList({
   // on it alone wouldn't fire reliably. Scoped to THIS conversation's list —
   // see note below for the ChatWindow-level alternative.
   useEffect(() => {
+    if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
         // Only hijack when a message list is present (chat view active).
@@ -1471,7 +1533,7 @@ export function MessageList({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [findOpen, closeFind]);
+  }, [findOpen, closeFind, visible]);
 
   // Move the "current" highlight to index i and scroll it into view.
   const focusMatch = useCallback((i: number) => {
@@ -1581,13 +1643,10 @@ export function MessageList({
       )}
 
       {(agentStatus === "thinking" || agentStatus === "tool") && (
-        <div className="agent-thinking-row">
-          <span
-            className="mb-spinner"
-            style={{ width: 12, height: 12, borderWidth: 1.5 }}
-          />
-          <span>{agentStatus === "tool" ? "Running tools…" : "Thinking…"}</span>
-        </div>
+        <AgentWorkingRow
+          status={agentStatus}
+          progress={`${messages.length}:${streaming?.length ?? 0}`}
+        />
       )}
 
       {showEndFooter && (

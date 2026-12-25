@@ -46,6 +46,9 @@ const STREAM_CONNECT_TIMEOUT_MS = 300_000;
 // otherwise wedge the agent loop until the user hits Stop. Generous enough that
 // a slow heavy model between tokens never trips it.
 const STREAM_IDLE_TIMEOUT_MS = 120_000;
+// The same cap when tools are offered. The server sends a tool call only once it
+// is complete, so a long file being written is minutes without a token.
+const TOOL_STREAM_IDLE_TIMEOUT_MS = 900_000;
 
 /** Settle with `p`, or reject as soon as `signal` aborts. */
 function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -264,7 +267,7 @@ export async function streamMlxAgentChat(
   // per-token idle cap so a stalled MLX server can't wedge the agent loop.
   const to = withInactivityTimeout(
     signal,
-    STREAM_IDLE_TIMEOUT_MS,
+    tools.length > 0 ? TOOL_STREAM_IDLE_TIMEOUT_MS : STREAM_IDLE_TIMEOUT_MS,
     "MLX stream stalled",
   );
   to.kick(STREAM_CONNECT_TIMEOUT_MS);
@@ -298,6 +301,7 @@ export async function streamMlxAgentChat(
     let promptTok: number | undefined;
     let evalTok: number | undefined;
     let sawDone = false;
+    let truncated = false;
 
     const processPayload = (payload: string) => {
       let obj: Record<string, unknown>;
@@ -307,6 +311,7 @@ export async function streamMlxAgentChat(
         return; // skip keepalives / malformed lines
       }
       const choices = obj.choices as Array<Record<string, unknown>> | undefined;
+      if (choices?.[0]?.finish_reason === "length") truncated = true;
       const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
       if (delta) {
         const c = delta.content;
@@ -351,6 +356,7 @@ export async function streamMlxAgentChat(
       tool_calls: finalizeToolCalls(toolAcc),
       prompt_eval_count: promptTok,
       eval_count: evalTok,
+      truncated,
     };
   } finally {
     to.clear();

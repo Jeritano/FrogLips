@@ -794,6 +794,16 @@
   font-size: 12px;
   outline: none;
 }
+.hfl-find {
+  flex: none;
+  width: 100%;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.hfl-author {
+  flex: 0 1 120px;
+  min-width: 80px;
+}
 .hfl-name-filter:focus {
   border-color: var(--accent);
 }
@@ -847,6 +857,9 @@
      instead of being pinned to a 2-col layout regardless of width. */
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   align-content: start;
+}
+.hfl-grid[aria-busy="true"] {
+  opacity: 0.5;
 }
 .hfl-grid::-webkit-scrollbar {
   width: 4px;
@@ -1017,6 +1030,9 @@
 .hfl-card-actions {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .hfl-btn {
   background: var(--accent-bg);
@@ -1125,7 +1141,21 @@
   font-variant-numeric: tabular-nums;
 }
 .hfl-gguf-file-actions {
+  display: flex;
+  gap: 6px;
   flex-shrink: 0;
+}
+.hfl-link {
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.hfl-link:hover {
+  text-decoration: underline;
 }
 /* ── Empty state (reusable) ───────────────────────────────────────────── */
 .empty-state {

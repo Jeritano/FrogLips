@@ -272,19 +272,32 @@ pub async fn run_code(
     }
 }
 
-/// Working directory when the caller names none. A configured but unavailable
-/// workspace refuses instead of running the command somewhere else.
+/// Working directory when the caller names none: the workspace folder, or home
+/// when none was chosen, which is where the file tools put a plain file name.
+/// A configured but unavailable workspace refuses instead of running the
+/// command somewhere else.
 fn shell_default_cwd() -> Result<Option<PathBuf>, String> {
-    chosen_root().map_err(|e| err_string(ToolError::invalid(e)))
+    chosen_root()
+        .map(|root| root.or_else(dirs::home_dir))
+        .map_err(|e| err_string(ToolError::invalid(e)))
 }
+
+/// Longest command `run_shell` takes, in bytes.
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
 pub async fn run_shell(
     command: String,
     opts: Option<ShellOpts>,
     op_id: Option<String>,
 ) -> Result<ShellResult, String> {
-    if command.is_empty() || command.len() > 4096 {
-        return Err(err_string(ToolError::invalid("command length invalid")));
+    if command.trim().is_empty() {
+        return Err(err_string(ToolError::invalid("the command is empty")));
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(err_string(ToolError::invalid(format!(
+            "the command is longer than {MAX_COMMAND_BYTES} bytes; put it in a script file \
+             with write_file and run that"
+        ))));
     }
     let opts = opts.unwrap_or(ShellOpts {
         cwd: None,

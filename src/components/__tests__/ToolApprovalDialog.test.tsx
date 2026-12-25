@@ -116,6 +116,24 @@ describe("ToolApprovalDialog", () => {
     expect(decision).toMatchObject({ approve: true, reason: "user_allow" });
   });
 
+  it("is not answered by a click next to it, only by a button or Escape", async () => {
+    const { queue } = mount();
+    let decision: ConfirmDecision | null = null;
+    act(() => {
+      void queue()
+        .request("write_file", { path: "a.txt", content: "a" }, "normal")
+        .then((d) => (decision = d));
+    });
+    await act(async () => q('[data-testid="agent-confirm-modal"]')!.click());
+    expect(decision).toBeNull();
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(decision).toMatchObject({ approve: false, reason: "user_deny" });
+  });
+
   it("answers requests in order, each with its own answer", async () => {
     const { queue } = mount();
     const got: string[] = [];

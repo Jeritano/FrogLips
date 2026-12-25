@@ -78,6 +78,7 @@ import {
 } from "../lib/run-settings";
 import type { AgentSettings } from "./useAgentSettings";
 import { useEvent } from "./useEvent";
+import { unsavedCodeNote, type UnsavedCode } from "../lib/unsaved-code";
 import type { AppSettings } from "../types";
 import { listen } from "@tauri-apps/api/event";
 import { allowlistFromSelection } from "../lib/agent-loop/allowlist";
@@ -246,6 +247,9 @@ export interface ChatSendConfig {
    * this conversation. Resolves true to send. Absent = treated as "no".
    */
   confirmCloudSend?: (req: CloudSendRequest) => Promise<boolean>;
+  /** The reply holds a file the user asked for, but nothing was written; null
+   *  clears the note when a new send starts. */
+  onUnsavedCode?: (note: UnsavedCode | null) => void;
 }
 
 /** What the cloud-send confirmation shows the user. */
@@ -368,6 +372,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         routingEnabled,
         onRouted,
         confirmCloudSend,
+        onUnsavedCode,
       } = config;
 
       if (!status?.running || !status.model) {
@@ -440,7 +445,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       }
       const streamConvId = conv.id;
       const isStreamConvActive = () => convRef.current?.id === streamConvId;
-      if (isStreamConvActive()) setMessages(baseHistory);
+      if (isStreamConvActive()) {
+        setMessages(baseHistory);
+        onUnsavedCode?.(null);
+      }
 
       // Abort any still-streaming send before starting a new one — otherwise the
       // older controller is orphaned and its stream keeps appending tokens.
@@ -934,6 +942,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           const runOptions: AgentRunOptions = {
             model: status.model,
             messages: historyForApi,
+            requestText: text,
             conversationId: conv.id,
             // Named on this run's approvals and questions.
             origin: { kind: "chat", label: conv.title },
@@ -1011,9 +1020,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             onStatusChange: (s) => {
               if (isStreamConvActive()) setAgentStatus(s);
             },
-            onMetrics: (m) => {
-              if (isStreamConvActive()) setAgentMetrics(m);
-            },
             onCheckpoint: (turns) => {
               // Durable shadow record (item 4A). Best-effort + fire-and-forget:
               // a checkpoint IPC failure must never interrupt the live run.
@@ -1050,6 +1056,15 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             );
           };
           let finalText: string | null;
+          let mayHaveWritten = false;
+          let replyCut = false;
+          runOptions.onMetrics = (m) => {
+            mayHaveWritten = m.mayHaveWritten === true;
+            if (isStreamConvActive()) setAgentMetrics(m);
+          };
+          runOptions.onReplyCut = () => {
+            replyCut = true;
+          };
           let coldRetryUsed = false;
           for (;;) {
             try {
@@ -1108,6 +1123,21 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           if (rafHandle) {
             cancelAnimationFrame(rafHandle);
             flush();
+          }
+
+          if (finalText != null && isStreamConvActive()) {
+            if (replyCut)
+              setErr(
+                "The reply was cut off at the length limit. Ask for a smaller piece, or raise Max tokens in this chat's parameters.",
+              );
+            if (!mayHaveWritten)
+              onUnsavedCode?.(
+                unsavedCodeNote({
+                  reply: finalText,
+                  userText: text,
+                  mode: "agent",
+                }),
+              );
           }
 
           if (finalText != null) {
@@ -1242,6 +1272,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       const pending: string[] = [];
       let accLen = 0;
       let aborted = false;
+      let replyEnded = false;
       let truncatedAtCap = false;
       const ACC_MAX = 262_144;
       // Coalesce streaming updates to one per animation frame. At 100+ tok/s
@@ -1421,6 +1452,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           }
           if (!scheduled) scheduled = requestAnimationFrame(flushStreaming);
         }
+        replyEnded = true;
       } catch (e) {
         if (e instanceof DOMException && e.name === "AbortError") {
           aborted = true;
@@ -1531,6 +1563,14 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             if (sameConv()) setErr(`Failed to save response: ${e}`);
           }
           if (sameConv()) setMessages((m) => [...m, asst]);
+          if (sameConv() && !aborted)
+            onUnsavedCode?.(
+              unsavedCodeNote({
+                reply: acc,
+                userText: text,
+                mode: agentAvailable ? "agent-off" : "agent-unavailable",
+              }),
+            );
         }
 
         if (mode === "queue" || mode === "direct") {
@@ -1591,6 +1631,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           }
           if (sameConv()) setMessages((m) => [...m, tombstone]);
         }
+      } else if (replyEnded && sameConv()) {
+        setErr(
+          "The model sent back an empty reply. Your message was kept — send again to retry.",
+        );
       }
     },
   );

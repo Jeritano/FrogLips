@@ -460,6 +460,10 @@ body {
   gap: 12px;
   min-width: 0;
 }
+/* Every page's slot is always there; only the page on screen shows its own. */
+.topbar-slot[hidden] {
+  display: none;
+}
 
 /* Tighten action buttons rendered in the top-bar (e.g. "+ New workflow")
    so they line up vertically with the title + the rest of the header

@@ -1,195 +1,224 @@
-//! Scraper for <https://ollama.com/library>.
+//! Model search on <https://ollama.com/search>.
 //!
-//! Ollama's REST API doesn't expose the public library catalogue (only your
-//! local `/api/tags`), so we scrape the HTML listing page. The page uses
-//! Alpine.js `x-test-*` attributes as stable test hooks, which we target as
-//! CSS selectors via the `scraper` crate.
+//! Ollama's REST API doesn't expose the public catalogue (only your local
+//! `/api/tags`), so the search page and each model's version page are read as
+//! HTML. The search page takes the same options as the site: words, abilities,
+//! order and page number.
 //!
 //! The request goes through the shared checks and clients in `net`, and the
 //! page is parsed in a child process (`parse_helper`).
 //!
-//! Caching: results are kept in-memory for 10 minutes. The library page
-//! changes a few times a week at most, so a short TTL is plenty and keeps us
-//! off Cloudflare's bad list if a user spam-opens the model browser.
+//! Pages are kept in memory for 10 minutes, which keeps us off Cloudflare's
+//! bad list if a user spam-opens the model browser.
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use scraper::{ElementRef, Html, Selector};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::net::{self, Reach};
 use crate::parse_helper::{self, Job};
 
-/// Single row in the scraped library catalogue.
-///
-/// Field order mirrors what the card UI consumes top-to-bottom: name, body
-/// text, capability/size chips, then the metadata footer.
+/// One model in the search results.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct OllamaLibraryEntry {
-    /// Model slug, e.g. `nemotron3`. This is what gets fed to `ollama pull`.
+    /// What `ollama pull` takes: `qwen3.6`, or `someone/model` for a model
+    /// another user published.
     pub name: String,
-    /// Long-form description paragraph. Capped at 500 chars to keep the IPC
-    /// payload bounded.
+    /// Capped at 500 chars to keep the IPC payload bounded.
     pub description: String,
-    /// Lower-case capability tags: `vision`, `tools`, `thinking`, `audio`,
-    /// `cloud`, `embedding`.
+    /// Lower-case abilities: `vision`, `tools`, `thinking`, `cloud`, …
     pub capabilities: Vec<String>,
-    /// Parameter-size variants offered, e.g. `7b`, `33b`, `670b`.
+    /// Parameter sizes offered, e.g. `7b`, `e4b`, `670b`.
     pub sizes: Vec<String>,
-    /// Total pulls. `"587.4K Pulls"` → `587_400`. `"1.2M Pulls"` → `1_200_000`.
+    /// Total downloads; 0 when the page gives none (cloud models).
     pub pulls: u64,
-    /// Tag count (different model versions/quants on the model page).
+    /// Number of versions; 0 when the page gives none.
     pub tag_count: u32,
-    /// Raw relative-time string from the page, e.g. `"3 weeks ago"`. We keep
-    /// it verbatim instead of parsing — the page already does the rendering
-    /// work and the frontend doesn't need a real timestamp.
+    /// Date of the last update as the page writes it: `October 30, 2026`.
     pub updated_relative: String,
 }
 
-const LIBRARY_URL: &str = "https://ollama.com/library";
-/// Cloud model catalogue. Ollama's newest cloud-hosted models live on a
-/// separate search page, not the main `/library` listing.
-const CLOUD_URL: &str = "https://ollama.com/search?c=cloud";
-/// Hard cap on entries returned to the frontend (a memory/DoS bound). Bumped
-/// 200→500: the `/library` listing alone now serves ~235 models and merges
-/// AFTER the ~20 cloud entries, so a 200 cap silently truncated the tail of the
-/// library — exactly where newer, less-popular models sort — making new models
-/// invisible in the app. 500 covers the full catalogue + headroom; the payload
-/// stays small.
-const MAX_ENTRIES: usize = 500;
-/// Max chars of description text to keep per entry.
-const DESC_CAP: usize = 500;
-/// In-memory cache TTL.
-const CACHE_TTL: Duration = Duration::from_secs(600);
-/// The listing is about 300 KiB.
-const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Cache entry: (fetched_at, parsed entries). Stored behind a Mutex so
-/// concurrent ModelBrowser opens don't race on the network fetch.
-type CacheCell = Option<(Instant, Vec<OllamaLibraryEntry>)>;
-
-static CACHE: Lazy<Mutex<CacheCell>> = Lazy::new(|| Mutex::new(None));
-
-/// Card-field selectors, compiled once per process (perf: low). These are
-/// static and identical across every card, so recompiling them per call to
-/// `parse_card` was wasted parser work — ~7 compiles for each of the 30-100
-/// cards on each of the two pages, per fetch. `expect` is safe: these are
-/// hard-coded literals that always compile.
-static NAME_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("h2").expect("h2 selector"));
-static DESC_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("p").expect("p selector"));
-static CAP_SEL: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("span[x-test-capability]").expect("capability selector"));
-static SIZE_SEL: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("span[x-test-size]").expect("size selector"));
-static PULL_SEL: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("span[x-test-pull-count]").expect("pull-count selector"));
-static TAGC_SEL: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("span[x-test-tag-count]").expect("tag-count selector"));
-static UPD_SEL: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("span[x-test-updated]").expect("updated selector"));
-
-/// Fetch + parse the public library and cloud catalogues. Cached for 10 min
-/// per-process.
-///
-/// Fetches both `/library` and the cloud search page, merging the results.
-/// If one page fails we still return the other; only when both fail (or yield
-/// zero entries) do we return `Err` so the frontend can fall back to its
-/// curated list. Never panics on malformed HTML — a parser miss just yields
-/// an empty Vec.
-pub async fn fetch() -> Result<Vec<OllamaLibraryEntry>, String> {
-    // Cache hit path — copy out and drop the lock before any awaits.
-    if let Some(cached) = {
-        let guard = CACHE.lock();
-        guard.as_ref().and_then(|(when, list)| {
-            if when.elapsed() < CACHE_TTL {
-                Some(list.clone())
-            } else {
-                None
-            }
-        })
-    } {
-        return Ok(cached);
-    }
-
-    // Either page may fail on its own; give up only if both yield nothing.
-    let library = fetch_models(LIBRARY_URL).await;
-    let cloud = fetch_models(CLOUD_URL).await;
-    let (cloud, library) = match (cloud, library) {
-        (Err(e), Err(_)) => return Err(e),
-        (cloud, library) => (cloud.unwrap_or_default(), library.unwrap_or_default()),
-    };
-
-    let merged = merge_catalogues(cloud, library);
-    if merged.is_empty() {
-        return Err("ollama.com returned no parseable entries".into());
-    }
-    let capped: Vec<OllamaLibraryEntry> = merged.into_iter().take(MAX_ENTRIES).collect();
-    *CACHE.lock() = Some((Instant::now(), capped.clone()));
-    Ok(capped)
+/// One page of search results.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OllamaPage {
+    pub models: Vec<OllamaLibraryEntry>,
+    /// Number of the next page, when there is one.
+    pub next: Option<u32>,
+    /// Ability filters the site offers. Only the first page lists them.
+    pub filters: Vec<String>,
 }
 
-/// Merge cloud-page and library-page entries into one de-duplicated list.
-///
-/// Cloud entries are force-tagged `cloud` (so the Cloud filter works even if
-/// the page markup omits the capability chip) and placed first. De-dup is by
-/// model `name`: a model on both pages keeps one entry with the union of its
-/// capability tags.
-fn merge_catalogues(
-    cloud: Vec<OllamaLibraryEntry>,
-    library: Vec<OllamaLibraryEntry>,
-) -> Vec<OllamaLibraryEntry> {
-    let mut out: Vec<OllamaLibraryEntry> = Vec::with_capacity(cloud.len() + library.len());
+/// One downloadable version of a model.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OllamaTag {
+    /// Full name for `ollama pull`, e.g. `qwen3.6:27b`.
+    pub name: String,
+    /// Download size as written, e.g. `23GB`; empty for cloud versions.
+    pub size: String,
+    /// Context window, e.g. `256K`.
+    pub context: String,
+    /// What it accepts, e.g. `Text, Image`.
+    pub input: String,
+    /// `2 months ago`.
+    pub updated: String,
+}
 
-    for mut entry in cloud {
-        if !entry.capabilities.iter().any(|c| c == "cloud") {
-            entry.capabilities.push("cloud".to_string());
-        }
-        out.push(entry);
-    }
+/// What to search for.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct OllamaQuery {
+    search: String,
+    /// A model must have all of them.
+    capabilities: Vec<String>,
+    newest: bool,
+    /// From 1; 0 counts as 1.
+    page: u32,
+}
 
-    for entry in library {
-        if let Some(existing) = out.iter_mut().find(|e| e.name == entry.name) {
-            for cap in entry.capabilities {
-                if !existing.capabilities.contains(&cap) {
-                    existing.capabilities.push(cap);
+impl OllamaQuery {
+    fn url(&self) -> Result<url::Url, String> {
+        let mut url = url::Url::parse("https://ollama.com/search").expect("valid URL");
+        {
+            let mut q = url.query_pairs_mut();
+            if self.page > 1 {
+                q.append_pair("page", &self.page.to_string());
+            }
+            let words: String = self.search.trim().chars().take(200).collect();
+            if !words.is_empty() {
+                q.append_pair("q", &words);
+            }
+            for c in &self.capabilities {
+                if c.is_empty() || c.len() > 30 || !c.bytes().all(|b| b.is_ascii_lowercase()) {
+                    return Err(format!("unknown ability: {c}"));
                 }
+                q.append_pair("c", c);
             }
-        } else {
-            out.push(entry);
+            if self.newest {
+                q.append_pair("o", "newest");
+            }
         }
+        Ok(url)
     }
-
-    out
 }
 
-/// Fetch one listing page and parse it in a parser child.
-async fn fetch_models(target: &str) -> Result<Vec<OllamaLibraryEntry>, String> {
-    let html = fetch_html(target).await?;
-    let parsed = parse_helper::parse(Job::OllamaLibrary, html)
+/// Bounds what one page can hand to the frontend.
+const MAX_MODELS: usize = 500;
+const MAX_TAGS: usize = 1000;
+const DESC_CAP: usize = 500;
+const CACHE_TTL: Duration = Duration::from_secs(600);
+const MAX_CACHED_PAGES: usize = 100;
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+type Cache<T> = Lazy<Mutex<HashMap<String, (Instant, T)>>>;
+static PAGES: Cache<OllamaPage> = Lazy::new(Default::default);
+static TAGS: Cache<Vec<OllamaTag>> = Lazy::new(Default::default);
+
+fn selector(css: &str) -> Selector {
+    Selector::parse(css).expect("valid selector")
+}
+
+static CARD_SEL: Lazy<Selector> = Lazy::new(|| selector("li"));
+static LINK_SEL: Lazy<Selector> = Lazy::new(|| selector("a[href]"));
+static NAME_SEL: Lazy<Selector> = Lazy::new(|| selector("h2"));
+static DESC_SEL: Lazy<Selector> = Lazy::new(|| selector("p"));
+/// Abilities and sizes are drawn as the same kind of chip.
+static CHIP_SEL: Lazy<Selector> = Lazy::new(|| selector("span.rounded-md"));
+static PULL_SEL: Lazy<Selector> = Lazy::new(|| selector(r#"span[title*="download"]"#));
+static UPD_SEL: Lazy<Selector> = Lazy::new(|| selector(r#"span[title^="Updated"]"#));
+static SPAN_SEL: Lazy<Selector> = Lazy::new(|| selector("span"));
+static FILTER_SEL: Lazy<Selector> = Lazy::new(|| selector(r#"input[name="c"]"#));
+static MORE_SEL: Lazy<Selector> = Lazy::new(|| selector("[hx-get]"));
+static ROW_SEL: Lazy<Selector> = Lazy::new(|| selector("div.group"));
+static COMMAND_SEL: Lazy<Selector> = Lazy::new(|| selector("input.command"));
+static CELL_SEL: Lazy<Selector> = Lazy::new(|| selector(".col-span-2"));
+static DATE_SEL: Lazy<Selector> = Lazy::new(|| selector("div.text-xs"));
+
+/// One page of ollama.com's search.
+pub async fn search(query: OllamaQuery) -> Result<OllamaPage, String> {
+    let url = query.url()?;
+    let page: OllamaPage = cached(&PAGES, url, Job::OllamaLibrary, query.page > 1).await?;
+    // A first page without any model and without the filter row is a page we
+    // no longer understand, not an empty result.
+    if page.models.is_empty() && page.filters.is_empty() && query.page <= 1 {
+        return Err("ollama.com changed its search page, so FrogLips can't read it".into());
+    }
+    Ok(page)
+}
+
+/// Every version of `model` that can be downloaded.
+pub async fn tags(model: &str) -> Result<Vec<OllamaTag>, String> {
+    let list: Vec<OllamaTag> = cached(&TAGS, tags_url(model)?, Job::OllamaTags, false).await?;
+    if list.is_empty() {
+        return Err(format!("ollama.com lists no versions of {model}"));
+    }
+    Ok(list)
+}
+
+fn tags_url(model: &str) -> Result<url::Url, String> {
+    let ok = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !s.contains("..")
+    };
+    let path = match model.split_once('/') {
+        Some((user, name)) if ok(user) && ok(name) => format!("{user}/{name}"),
+        None if ok(model) => format!("library/{model}"),
+        _ => return Err(format!("not an Ollama model name: {model}")),
+    };
+    url::Url::parse(&format!("https://ollama.com/{path}/tags")).map_err(|e| e.to_string())
+}
+
+async fn cached<T: Clone + DeserializeOwned>(
+    cache: &Cache<T>,
+    url: url::Url,
+    job: Job,
+    partial: bool,
+) -> Result<T, String> {
+    let key = url.to_string();
+    {
+        let mut c = cache.lock();
+        c.retain(|_, (when, _)| when.elapsed() < CACHE_TTL);
+        if let Some((_, hit)) = c.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let html = fetch_html(url, partial).await?;
+    let parsed = parse_helper::parse(job, html)
         .await
         .map_err(|e| format!("ollama.com page: {e}"))?;
-    let mut models: Vec<OllamaLibraryEntry> =
+    let value: T =
         serde_json::from_slice(&parsed.bytes).map_err(|e| format!("ollama.com page: {e}"))?;
-    models.truncate(4 * MAX_ENTRIES);
-    Ok(models)
+    let mut c = cache.lock();
+    if c.len() >= MAX_CACHED_PAGES {
+        c.clear();
+    }
+    c.insert(key, (Instant::now(), value.clone()));
+    Ok(value)
 }
 
-async fn fetch_html(target: &str) -> Result<Vec<u8>, String> {
-    let url = url::Url::parse(target).map_err(|e| format!("bad ollama url: {e}"))?;
+/// `partial` asks for the bare list the site loads when you scroll down; a
+/// plain request for page 2 gets page 1 again.
+async fn fetch_html(url: url::Url, partial: bool) -> Result<Vec<u8>, String> {
     let host = url.host_str().unwrap_or("").to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let route = net::route_to(&host, port, Reach::Public)
         .await
         .map_err(|e| e.to_string())?;
-    // Follows no redirects; neither page has any.
     let client =
         net::pinned_client(&host, &route, Duration::from_secs(15)).map_err(|e| e.to_string())?;
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if partial {
+        req = req.header("HX-Request", "true");
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| format!("ollama.com fetch failed: {e}"))?;
+        .map_err(|e| format!("couldn't reach ollama.com: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("ollama.com returned HTTP {}", status.as_u16()));
@@ -199,105 +228,116 @@ async fn fetch_html(target: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("ollama.com: {e}"))
 }
 
-/// Parse the library HTML. Returns an empty Vec on selector failure rather
-/// than panicking — the caller treats empty as "fallback to curated list".
-pub fn parse_library(html: &str) -> Vec<OllamaLibraryEntry> {
+/// Reads a search page. Runs in the parser child.
+pub fn parse_search(html: &str) -> OllamaPage {
     let doc = Html::parse_document(html);
-
-    // The page wraps each model in `<li x-test-model>`. If Ollama drops that
-    // hook we fall through to a broader `ul > li` scan via h2 presence — but
-    // the primary path is x-test-model because it's been stable for 18+ months.
-    let primary = Selector::parse("li[x-test-model]").ok();
-    let fallback = Selector::parse("ul li").ok();
-
-    let cards: Vec<ElementRef<'_>> = match primary {
-        Some(sel) => {
-            let v: Vec<_> = doc.select(&sel).collect();
-            if !v.is_empty() {
-                v
-            } else if let Some(fb) = fallback {
-                doc.select(&fb)
-                    .filter(|el| el.select(&NAME_SEL).next().is_some())
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        }
-        None => Vec::new(),
+    let attr = |sel: &Selector, name: &str| -> Vec<String> {
+        doc.select(sel)
+            .filter_map(|el| el.value().attr(name))
+            .map(str::to_string)
+            .collect()
     };
-
-    let mut out = Vec::with_capacity(cards.len());
-    for card in cards {
-        if let Some(e) = parse_card(card) {
-            out.push(e);
-        }
+    OllamaPage {
+        models: doc
+            .select(&CARD_SEL)
+            .filter_map(parse_card)
+            .take(MAX_MODELS)
+            .collect(),
+        next: attr(&MORE_SEL, "hx-get").iter().find_map(|u| {
+            let (_, rest) = u.split_once("page=")?;
+            rest.split('&').next()?.parse().ok()
+        }),
+        filters: attr(&FILTER_SEL, "value")
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .take(30)
+            .collect(),
     }
-    out
+}
+
+/// Reads a model's version page. Runs in the parser child.
+pub fn parse_tags(html: &str) -> Vec<OllamaTag> {
+    let doc = Html::parse_document(html);
+    doc.select(&ROW_SEL)
+        .filter_map(|row| {
+            let name = row.select(&COMMAND_SEL).next()?.value().attr("value")?;
+            if !is_model_name(name) {
+                return None;
+            }
+            let mut cells = row.select(&CELL_SEL).map(collect_text);
+            let mut cell = || cells.next().unwrap_or_default();
+            Some(OllamaTag {
+                name: name.to_string(),
+                size: cell(),
+                context: cell(),
+                input: cell(),
+                updated: row
+                    .select(&DATE_SEL)
+                    .last()
+                    .map(collect_text)
+                    .and_then(|t| Some(t.rsplit_once('·')?.1.trim().to_string()))
+                    .unwrap_or_default(),
+            })
+        })
+        .take(MAX_TAGS)
+        .collect()
+}
+
+fn is_model_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+        && !s.contains("..")
+}
+
+/// `7b`, `e4b`, `8x7b`, `137m` — not `tools`.
+fn is_size(chip: &str) -> bool {
+    chip.strip_prefix('e')
+        .unwrap_or(chip)
+        .starts_with(|c: char| c.is_ascii_digit())
 }
 
 fn parse_card(card: ElementRef<'_>) -> Option<OllamaLibraryEntry> {
-    // Selectors are compiled once at module scope (see *_SEL statics) rather
-    // than per card — they're static and identical for every card.
-    let name = card
-        .select(&NAME_SEL)
-        .next()
-        .map(|el| collect_text(el))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-
-    // First <p> in the card. Ollama's cards put the description first; any
-    // secondary <p> (e.g. release-note callouts on featured models) gets
-    // ignored.
-    let description = card
-        .select(&DESC_SEL)
-        .next()
-        .map(|el| collect_text(el))
-        .map(|s| trim_to(&s, DESC_CAP))
-        .unwrap_or_default();
-
-    let capabilities: Vec<String> = card
-        .select(&CAP_SEL)
+    card.select(&NAME_SEL).next()?;
+    let path = card.select(&LINK_SEL).next()?.value().attr("href")?;
+    let path = path.strip_prefix('/')?;
+    let name = path.strip_prefix("library/").unwrap_or(path);
+    if !is_model_name(name) {
+        return None;
+    }
+    let first = |sel: &Selector| card.select(sel).next();
+    let (sizes, capabilities) = card
+        .select(&CHIP_SEL)
         .map(|el| collect_text(el).to_ascii_lowercase())
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
-
-    let sizes: Vec<String> = card
-        .select(&SIZE_SEL)
-        .map(|el| collect_text(el).to_ascii_lowercase())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let pulls = card
-        .select(&PULL_SEL)
-        .next()
-        .map(|el| collect_text(el))
-        .map(|s| parse_pulls(&s))
-        .unwrap_or(0);
-
-    let tag_count = card
-        .select(&TAGC_SEL)
-        .next()
-        .map(|el| collect_text(el))
-        .map(|s| parse_first_u32(&s))
-        .unwrap_or(0);
-
-    let updated_relative = card
-        .select(&UPD_SEL)
-        .next()
-        .map(|el| collect_text(el))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
+        .partition(|s| is_size(s));
     Some(OllamaLibraryEntry {
-        name,
-        description,
+        name: name.to_string(),
+        description: first(&DESC_SEL)
+            .map(|el| trim_to(&collect_text(el), DESC_CAP))
+            .unwrap_or_default(),
         capabilities,
         sizes,
-        pulls,
-        tag_count,
-        updated_relative,
+        pulls: first(&PULL_SEL)
+            .and_then(|el| el.value().attr("title"))
+            .map(parse_count)
+            .unwrap_or(0),
+        tag_count: card
+            .select(&SPAN_SEL)
+            .map(collect_text)
+            .find_map(|t| {
+                Some(parse_count(
+                    t.strip_suffix("tags").or(t.strip_suffix("tag"))?,
+                ))
+            })
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+        updated_relative: first(&UPD_SEL)
+            .and_then(|el| el.value().attr("title"))
+            .and_then(|t| t.strip_prefix("Updated"))
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default(),
     })
 }
 
@@ -329,56 +369,14 @@ fn trim_to(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Parse strings like `"587.4K Pulls"`, `"1.2M Pulls"`, `"42K"`, `"832"`
-/// into a raw count.
-pub fn parse_pulls(s: &str) -> u64 {
-    let t = s.trim();
-    // Pull the first numeric token (digits + optional . + optional suffix).
-    let mut chars = t.chars().peekable();
-    let mut num = String::new();
-    let mut suffix = '\0';
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() || c == '.' || c == ',' {
-            num.push(c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    // Allow whitespace between number and suffix ("1.2 M").
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if let Some(&c) = chars.peek() {
-        if c.is_ascii_alphabetic() {
-            suffix = c.to_ascii_uppercase();
-        }
-    }
-    let num_clean: String = num.chars().filter(|&c| c != ',').collect();
-    let base: f64 = num_clean.parse().unwrap_or(0.0);
-    let multiplier: f64 = match suffix {
-        'K' => 1_000.0,
-        'M' => 1_000_000.0,
-        'B' => 1_000_000_000.0,
-        _ => 1.0,
-    };
-    (base * multiplier).round() as u64
-}
-
-/// Extract the first integer from a string like `"4 Tags"` → `4`.
-fn parse_first_u32(s: &str) -> u32 {
-    let mut digits = String::new();
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-        } else if !digits.is_empty() {
-            break;
-        }
-    }
+/// `8,498,290 downloads` → 8498290. 0 when there is no number.
+fn parse_count(s: &str) -> u64 {
+    let digits: String = s
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
     digits.parse().unwrap_or(0)
 }
 
@@ -386,251 +384,175 @@ fn parse_first_u32(s: &str) -> u32 {
 mod tests {
     use super::*;
 
-    /// Realistic two-card fixture mimicking the structure of ollama.com/library.
-    /// Field positions + x-test-* hooks match the live page; content is
-    /// abbreviated but representative.
-    const FIXTURE: &str = r##"
-<!doctype html><html><body>
-<ul role="list">
-  <li x-test-model>
-    <a href="/library/nemotron3">
-      <h2 x-test-search-response-title>nemotron3</h2>
-      <p>NVIDIA Nemotron 3 Nano Omni is a multimodal large language model
-      that unifies video, audio, image, and text understanding in a single
-      compact 9B-parameter architecture.</p>
-      <div>
-        <span x-test-capability>vision</span>
-        <span x-test-capability>tools</span>
-        <span x-test-capability>thinking</span>
-        <span x-test-size>9b</span>
-        <span x-test-size>33b</span>
-      </div>
-      <p class="meta">
-        <span x-test-pull-count>587.4K</span> Pulls
-        <span x-test-tag-count>4</span> Tags
-        <span x-test-updated>3 weeks ago</span>
-      </p>
-    </a>
-  </li>
-  <li x-test-model>
-    <a href="/library/llama4">
-      <h2 x-test-search-response-title>llama4</h2>
-      <p>Meta's flagship open model, frontier-class quality with multimodal
-      input and a tool-use head.</p>
-      <div>
-        <span x-test-capability>vision</span>
-        <span x-test-capability>tools</span>
-        <span x-test-size>70b</span>
-        <span x-test-size>405b</span>
-      </div>
-      <p class="meta">
-        <span x-test-pull-count>1.2M</span> Pulls
-        <span x-test-tag-count>12</span> Tags
-        <span x-test-updated>5 days ago</span>
-      </p>
-    </a>
-  </li>
-  <li x-test-model>
-    <a href="/library/nomic-embed-text">
-      <h2 x-test-search-response-title>nomic-embed-text</h2>
-      <p>High-quality open embedding model from Nomic AI.</p>
-      <div>
-        <span x-test-capability>embedding</span>
-        <span x-test-size>137m</span>
-      </div>
-      <p class="meta">
-        <span x-test-pull-count>4,820</span> Pulls
-        <span x-test-tag-count>3</span> Tags
-        <span x-test-updated>2 months ago</span>
-      </p>
-    </a>
-  </li>
-</ul>
-</body></html>
-"##;
+    /// Cut down from the live page of 2026-12-25; same tags and classes.
+    const SEARCH: &str = r##"<!doctype html><html><body>
+<label><input hx-get="/search" type="radio" name="c" value="" checked>Any</label>
+<label><input hx-get="/search" type="radio" name="c" value="local">Local</label>
+<label><input hx-get="/search" type="radio" name="c" value="tools">Tools</label>
+<ul>
+<li class="border-t"> <a href="/library/qwen3.6" class="group grid"> <div>
+<h2 class="truncate" title="qwen3.6"> <span >qwen3.6</span> </h2>
+<span class="flex-none tabular-nums" title="Updated October 30, 2026">1mo</span> </div>
+<div><span class="inline-flex items-center rounded-md bg-indigo-50">vision</span><span class="inline-flex rounded-md bg-indigo-50">tools</span></div>
+<p class="mt-1 line-clamp-2">Qwen3.6 delivers substantial upgrades &#34;in agentic coding&#34;.</p>
+<div> <span class="tabular-nums" title="8,498,290 downloads"><svg></svg><span >8.5M</span></span>
+<span class="tabular-nums"><svg></svg><span >35 tags</span></span>
+<span class="inline-flex rounded-md bg-[#ddf4ff]">27b</span> <span class="rounded-md">e4b</span> </div> </a> </li>
+<li> <a href="/someone/muse-glimmer-30b-tuned" class="group grid"> <div>
+<h2 title="muse"> <span >someone/muse-glimmer-30b-tuned</span> </h2></div>
+<p>Community model</p><div><span title="1 download"><span>1</span></span></div></a></li>
+<li> <a href="/library/deepseek-v4.1-flash" class="group grid"> <h2><span>deepseek-v4.1-flash</span></h2>
+<div><span class="rounded-md bg-cyan-50">cloud</span></div><p>Cloud</p>
+<span title="Context window"><span>1M</span></span><span title="Medium usage"><span>$</span></span></a></li>
+<li><a href="/pricing">Pricing</a></li>
+<li><a href="//evil.example/x"><h2>x</h2></a></li>
+</ul><div hx-get="/search?page=2&amp;q=qwen"></div></body></html>"##;
 
     #[test]
-    fn parses_three_cards_with_full_fields() {
-        let entries = parse_library(FIXTURE);
-        assert_eq!(entries.len(), 3, "expected 3 cards, got {:?}", entries);
-
-        let nem = &entries[0];
-        assert_eq!(nem.name, "nemotron3");
-        assert!(
-            nem.description.starts_with("NVIDIA Nemotron 3"),
-            "description should start with NVIDIA Nemotron 3, got: {:?}",
-            nem.description
+    fn reads_the_search_page() {
+        let page = parse_search(SEARCH);
+        assert_eq!(page.next, Some(2));
+        assert_eq!(page.filters, ["local", "tools"]);
+        let names: Vec<_> = page.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "qwen3.6",
+                "someone/muse-glimmer-30b-tuned",
+                "deepseek-v4.1-flash"
+            ]
         );
         assert_eq!(
-            nem.capabilities,
-            vec!["vision", "tools", "thinking"],
-            "capabilities should preserve order from HTML"
+            page.models[0],
+            OllamaLibraryEntry {
+                name: "qwen3.6".into(),
+                description: "Qwen3.6 delivers substantial upgrades \"in agentic coding\".".into(),
+                capabilities: vec!["vision".into(), "tools".into()],
+                sizes: vec!["27b".into(), "e4b".into()],
+                pulls: 8_498_290,
+                tag_count: 35,
+                updated_relative: "October 30, 2026".into(),
+            }
         );
-        assert_eq!(nem.sizes, vec!["9b", "33b"]);
-        assert_eq!(nem.pulls, 587_400, "587.4K → 587,400");
-        assert_eq!(nem.tag_count, 4);
-        assert_eq!(nem.updated_relative, "3 weeks ago");
-
-        let lla = &entries[1];
-        assert_eq!(lla.name, "llama4");
-        assert_eq!(lla.pulls, 1_200_000, "1.2M → 1,200,000");
-        assert_eq!(lla.capabilities, vec!["vision", "tools"]);
-        assert_eq!(lla.sizes, vec!["70b", "405b"]);
-
-        let nom = &entries[2];
-        assert_eq!(nom.name, "nomic-embed-text");
-        assert_eq!(nom.capabilities, vec!["embedding"]);
-        assert_eq!(nom.pulls, 4_820, "comma-separated raw count parses cleanly");
+        assert_eq!((page.models[1].pulls, page.models[1].tag_count), (1, 0));
+        assert_eq!(page.models[2].capabilities, ["cloud"]);
+        assert!(page.models[2].sizes.is_empty());
     }
 
     #[test]
-    fn pull_count_parser_handles_k_m_and_raw() {
-        assert_eq!(parse_pulls("587.4K Pulls"), 587_400);
-        assert_eq!(parse_pulls("1.2M Pulls"), 1_200_000);
-        assert_eq!(parse_pulls("832"), 832);
-        assert_eq!(parse_pulls("4,820 Pulls"), 4_820);
-        assert_eq!(parse_pulls("3B"), 3_000_000_000);
-        assert_eq!(parse_pulls("0"), 0);
-        // Whitespace between number and unit.
-        assert_eq!(parse_pulls("1.5 K"), 1_500);
-        // Garbage in → 0, not a panic.
-        assert_eq!(parse_pulls("not a number"), 0);
-        assert_eq!(parse_pulls(""), 0);
-    }
-
-    #[test]
-    fn malformed_html_returns_empty_vec_not_panic() {
-        // Pages that don't match any model-card selector produce an empty Vec.
-        assert!(parse_library("<html><body><p>no cards here</p></body></html>").is_empty());
-        assert!(parse_library("not html at all <<<>>>").is_empty());
-        assert!(parse_library("").is_empty());
-        // Cards that match the selector but lack a name (the only required
-        // field) should be dropped — never panic.
-        assert!(parse_library("<li x-test-model><p>no h2 here</p></li>").is_empty());
-        // A truncated card with just a name string is resilient: html5ever
-        // auto-closes it, the parser yields a single skeletal entry rather
-        // than panicking. Important guarantee: the call returns at all.
-        let _ = parse_library("<li x-test-model><h2>broken");
-    }
-
-    #[test]
-    fn description_is_truncated_at_cap() {
-        let long = "a".repeat(DESC_CAP + 50);
-        let html = format!(r#"<li x-test-model><h2>foo</h2><p>{}</p></li>"#, long);
-        let entries = parse_library(&html);
-        assert_eq!(entries.len(), 1);
-        let desc = &entries[0].description;
-        // +1 for the ellipsis char appended by trim_to.
-        assert_eq!(desc.chars().count(), DESC_CAP + 1);
-        assert!(desc.ends_with('…'));
-    }
-
-    #[test]
-    fn first_u32_parser_extracts_leading_integer() {
-        assert_eq!(parse_first_u32("4 Tags"), 4);
-        assert_eq!(parse_first_u32("  12  "), 12);
-        assert_eq!(parse_first_u32("v3 release"), 3);
-        assert_eq!(parse_first_u32("none"), 0);
-    }
-
-    /// Cloud search page fixture. Same `x-test-*` card markup as `/library`.
-    /// One model (`llama4`) overlaps with FIXTURE to exercise de-dup.
-    const CLOUD_FIXTURE: &str = r##"
-<!doctype html><html><head><title>Cloud models · Ollama</title></head><body>
-<ul role="list">
-  <li x-test-model>
-    <a href="/library/deepseek-v4-pro">
-      <h2 x-test-search-response-title>deepseek-v4-pro</h2>
-      <p>DeepSeek V4 Pro is a frontier reasoning model served from Ollama's
-      cloud with a 256K context window.</p>
-      <div>
-        <span x-test-capability>thinking</span>
-        <span x-test-capability>tools</span>
-        <span x-test-size>670b</span>
-      </div>
-      <p class="meta">
-        <span x-test-pull-count>92.1K</span> Pulls
-        <span x-test-tag-count>2</span> Tags
-        <span x-test-updated>4 days ago</span>
-      </p>
-    </a>
-  </li>
-  <li x-test-model>
-    <a href="/library/llama4">
-      <h2 x-test-search-response-title>llama4</h2>
-      <p>Meta's flagship open model, also available cloud-hosted.</p>
-      <div>
-        <span x-test-capability>cloud</span>
-        <span x-test-size>405b</span>
-      </div>
-      <p class="meta">
-        <span x-test-pull-count>1.2M</span> Pulls
-        <span x-test-tag-count>12</span> Tags
-        <span x-test-updated>5 days ago</span>
-      </p>
-    </a>
-  </li>
-</ul>
-</body></html>
-"##;
-
-    #[test]
-    fn parses_cloud_page_with_same_selectors() {
-        let entries = parse_library(CLOUD_FIXTURE);
+    fn reads_the_version_page() {
+        let html = r##"<div class="group px-4 py-3"><a href="/library/gpt-oss:20b" class="md:hidden group">
+<span class="group-hover:underline">gpt-oss:20b</span></a><div class="hidden md:flex"><div class="grid grid-cols-12">
+<span class="col-span-6 group"><a href="/library/gpt-oss:20b">gpt-oss:20b</a><input class="command hidden" value="gpt-oss:20b" /></span>
+<p class="col-span-2 text-neutral-500">14GB</p><p class="col-span-2">128K</p><div class="col-span-2"> Text </div></div>
+<div class="flex text-neutral-500 text-xs items-center"><span class="font-mono">f38a</span>&nbsp;·&nbsp;2 months ago </div></div></div>
+<div class="group px-4 py-3"><div><div><span class="col-span-6"><input class="command hidden" value="gpt-oss:20b-cloud" /></span>
+<p class="col-span-2 flex"><span class="block"></span></p><p class="col-span-2">128K</p><div class="col-span-2">Text, Image</div></div>
+<div class="text-xs"><span>87</span>&nbsp;·&nbsp;1 year ago</div></div></div>
+<div class="group"><input class="command" value="--bad name"></div>"##;
+        let tag = |name: &str, size: &str, input: &str, updated: &str| OllamaTag {
+            name: name.into(),
+            size: size.into(),
+            context: "128K".into(),
+            input: input.into(),
+            updated: updated.into(),
+        };
         assert_eq!(
-            entries.len(),
-            2,
-            "expected 2 cloud cards, got {:?}",
-            entries
+            parse_tags(html),
+            [
+                tag("gpt-oss:20b", "14GB", "Text", "2 months ago"),
+                tag("gpt-oss:20b-cloud", "", "Text, Image", "1 year ago"),
+            ]
         );
-        assert_eq!(entries[0].name, "deepseek-v4-pro");
-        assert_eq!(entries[0].capabilities, vec!["thinking", "tools"]);
     }
 
     #[test]
-    fn merge_force_tags_cloud_and_unions_overlap() {
-        let cloud = parse_library(CLOUD_FIXTURE);
-        let library = parse_library(FIXTURE);
-        let merged = merge_catalogues(cloud, library);
-
-        // 2 cloud + 3 library, with llama4 overlapping → 4 unique entries.
-        assert_eq!(merged.len(), 4, "llama4 should de-dup, got {:?}", merged);
-
-        // Cloud entries come first and every one is tagged `cloud`.
-        let deepseek = &merged[0];
-        assert_eq!(deepseek.name, "deepseek-v4-pro");
-        assert!(
-            deepseek.capabilities.contains(&"cloud".to_string()),
-            "cloud entry force-tagged cloud: {:?}",
-            deepseek.capabilities
-        );
-
-        // llama4 appears once, with the union of cloud + library tags.
-        let llama: Vec<_> = merged.iter().filter(|e| e.name == "llama4").collect();
-        assert_eq!(llama.len(), 1, "llama4 must be de-duplicated");
-        let caps = &llama[0].capabilities;
-        assert!(caps.contains(&"cloud".to_string()), "keeps cloud tag");
-        assert!(
-            caps.contains(&"vision".to_string()),
-            "unions library vision"
-        );
-        assert!(caps.contains(&"tools".to_string()), "unions library tools");
+    fn other_pages_give_nothing() {
+        for html in ["", "not html <<<>>>", "<li><h2>no link</h2></li>"] {
+            assert_eq!(parse_search(html), OllamaPage::default());
+            assert!(parse_tags(html).is_empty());
+        }
     }
 
     #[test]
-    fn merge_one_page_empty_still_returns_other() {
-        // Cloud fetch failed → empty; library still returns its entries.
-        let only_library = merge_catalogues(Vec::new(), parse_library(FIXTURE));
-        assert_eq!(only_library.len(), 3);
+    fn long_descriptions_are_cut() {
+        let html = format!(
+            r#"<li><a href="/library/x"><h2>x</h2><p>{}</p></a></li>"#,
+            "a".repeat(DESC_CAP + 50)
+        );
+        let d = &parse_search(&html).models[0].description;
+        assert!(d.chars().count() == DESC_CAP + 1 && d.ends_with('…'));
+    }
 
-        // Library fetch failed → empty; cloud still returns, force-tagged.
-        let only_cloud = merge_catalogues(parse_library(CLOUD_FIXTURE), Vec::new());
-        assert_eq!(only_cloud.len(), 2);
-        assert!(only_cloud
+    #[test]
+    fn a_query_becomes_the_sites_own_address() {
+        let q: OllamaQuery = serde_json::from_value(serde_json::json!({
+            "search": " qwen & co ", "capabilities": ["tools", "vision"], "newest": true, "page": 2,
+        }))
+        .unwrap();
+        assert_eq!(
+            q.url().unwrap().as_str(),
+            "https://ollama.com/search?page=2&q=qwen+%26+co&c=tools&c=vision&o=newest"
+        );
+        assert_eq!(OllamaQuery::default().url().unwrap().path(), "/search");
+        let bad = OllamaQuery {
+            capabilities: vec!["a&b".into()],
+            ..Default::default()
+        };
+        assert!(bad.url().is_err());
+    }
+
+    #[test]
+    fn only_model_names_reach_the_version_page() {
+        let url = |m| tags_url(m).map(|u| u.to_string());
+        assert_eq!(
+            url("qwen3.6").unwrap(),
+            "https://ollama.com/library/qwen3.6/tags"
+        );
+        assert_eq!(
+            url("someone/Qwen4-tuned").unwrap(),
+            "https://ollama.com/someone/Qwen4-tuned/tags"
+        );
+        for bad in ["", "../x", "a/b/c", "a?b", "x:1", "/x", "a/..", "-x"] {
+            assert!(tags_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `cargo test -- --ignored live_` tells whether the site still has the
+    /// layout the parser knows.
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn live_ollama_pages_can_be_read() {
+        let page = |q: OllamaQuery| async move {
+            let html = fetch_html(q.url().unwrap(), q.page > 1).await.unwrap();
+            parse_search(&String::from_utf8_lossy(&html))
+        };
+        let q = |page| OllamaQuery {
+            search: "qwen".into(),
+            capabilities: vec!["tools".into()],
+            page,
+            ..Default::default()
+        };
+        let one = page(q(1)).await;
+        assert!(one.models.len() >= 10 && one.next == Some(2) && one.filters.len() >= 5);
+        assert!(one
+            .models
             .iter()
-            .all(|e| e.capabilities.contains(&"cloud".to_string())));
-
-        // Both empty → empty (fetch() promotes this to Err).
-        assert!(merge_catalogues(Vec::new(), Vec::new()).is_empty());
+            .all(|m| m.capabilities.contains(&"tools".into())));
+        assert!(one
+            .models
+            .iter()
+            .any(|m| m.pulls > 1000 && m.tag_count > 1 && !m.sizes.is_empty()));
+        assert!(one.models.iter().all(|m| !m.updated_relative.is_empty()));
+        let two = page(q(2)).await;
+        assert!(!two.models.is_empty() && two.models[0] != one.models[0]);
+        let html = fetch_html(tags_url("gpt-oss").unwrap(), false)
+            .await
+            .unwrap();
+        let tags = parse_tags(&String::from_utf8_lossy(&html));
+        assert!(tags.iter().any(|t| t.name == "gpt-oss:20b"
+            && t.size.ends_with("GB")
+            && !t.context.is_empty()
+            && t.updated.ends_with("ago")));
     }
 }

@@ -23,6 +23,10 @@ const OLLAMA_CONNECT_TIMEOUT_MS = 300_000;
 // doing multi-minute agentic reasoning would trip. Now only a genuinely stalled
 // connection (no bytes for this long) aborts.
 const OLLAMA_IDLE_TIMEOUT_MS = 120_000;
+// Idle cap when tools are offered. The daemon holds a tool call back until it is
+// complete, so while a model writes a file no line arrives at all: a long file
+// from a slow local model is minutes of silence that is not a stall.
+const OLLAMA_TOOL_IDLE_TIMEOUT_MS = 900_000;
 
 export type { PartialToolCall, StreamChatResult } from "./stream-types";
 export { finalizeToolCalls, mergeToolCallChunk } from "./tool-call-merge";
@@ -159,11 +163,15 @@ export async function streamOllamaChat(
   // Inactivity watchdog: arm with the generous first-byte / cold-start window
   // and HOLD it until the first real token arrives, then drop to the per-token
   // idle cadence and re-arm on every line.
-  const to = withInactivityTimeout(
-    signal,
-    OLLAMA_IDLE_TIMEOUT_MS,
-    "Ollama stream stalled",
-  );
+  const offersTools =
+    Array.isArray((body as { tools?: unknown }).tools) &&
+    (body as { tools: unknown[] }).tools.length > 0;
+  const idleMs = offersTools
+    ? OLLAMA_TOOL_IDLE_TIMEOUT_MS
+    : OLLAMA_IDLE_TIMEOUT_MS;
+  const firstTokenMs = Math.max(OLLAMA_CONNECT_TIMEOUT_MS, idleMs);
+  const to = withInactivityTimeout(signal, idleMs, "Ollama stream stalled");
+  // Until the daemon answers at all, the cold-start window applies.
   to.kick(OLLAMA_CONNECT_TIMEOUT_MS);
   const res = await fetch(url, {
     method: "POST",
@@ -178,7 +186,7 @@ export async function streamOllamaChat(
   // here would abort that legitimate cold-start. Keep the generous window armed
   // until the first content/tool line; the switch to idle cadence happens in
   // processLine once the stream is actually producing tokens.
-  to.kick(OLLAMA_CONNECT_TIMEOUT_MS);
+  to.kick(firstTokenMs);
   if (!res.ok) {
     to.clear();
     const errText = await res.text().catch(() => "");
@@ -217,6 +225,7 @@ export async function streamOllamaChat(
   const toolAcc: PartialToolCall[] = [];
   let promptTok: number | undefined;
   let evalTok: number | undefined;
+  let truncated = false;
   // Stays armed at the generous cold-start window until the first real
   // content/tool delta lands; flips to the 120s idle cadence thereafter.
   let sawFirstToken = false;
@@ -235,7 +244,7 @@ export async function streamOllamaChat(
     // re-arm the watchdog before doing anything else. Before the first token we
     // re-arm at the generous cold-start window (a queued cloud MoE may emit
     // keep-alives while still spinning up); once tokens flow we use idle cadence.
-    to.kick(sawFirstToken ? undefined : OLLAMA_CONNECT_TIMEOUT_MS);
+    to.kick(sawFirstToken ? undefined : firstTokenMs);
     const trimmed = line.trim();
     if (!trimmed) return;
     let obj: Record<string, unknown>;
@@ -292,6 +301,7 @@ export async function streamOllamaChat(
     if (typeof obj.prompt_eval_count === "number")
       promptTok = obj.prompt_eval_count;
     if (typeof obj.eval_count === "number") evalTok = obj.eval_count;
+    if (obj.done_reason === "length") truncated = true;
   };
 
   try {
@@ -308,5 +318,6 @@ export async function streamOllamaChat(
     tool_calls: finalizeToolCalls(toolAcc),
     prompt_eval_count: promptTok,
     eval_count: evalTok,
+    truncated,
   };
 }

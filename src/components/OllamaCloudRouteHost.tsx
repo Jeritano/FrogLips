@@ -59,6 +59,7 @@ function CloudRouteDialog({ open }: { open: Open }) {
       ariaLabel="Ollama Cloud without the proxy"
       data-testid="ollama-cloud-route-confirm"
       onDismiss={() => answer(false)}
+      outsideClickDismisses={false}
       title={`Send to ${question.model} without the proxy?`}
       actions={
         <>

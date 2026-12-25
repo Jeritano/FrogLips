@@ -112,6 +112,9 @@ interface Props {
    *  backend's authoritative `capabilities` (Ollama /api/show) instead
    *  of the name-regex heuristic alone. */
   status?: ServerStatus | null;
+  /** False while the chat is hidden behind another view: the microphone must
+   *  not stay on with no sign of it on screen. */
+  active?: boolean;
 }
 
 const IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif|bmp)$/i;
@@ -158,6 +161,7 @@ function ChatInputImpl({
   streaming,
   currentModel,
   status,
+  active = true,
 }: Props) {
   const [text, setText] = useState("");
   const [dropping, setDropping] = useState(false);
@@ -267,6 +271,14 @@ function ChatInputImpl({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Leaving the chat ends dictation, like closing it did. The words already
+  // heard stay in the composer.
+  useEffect(() => {
+    if (active) return;
+    recogRef.current?.stop?.();
+    if (nativeActiveRef.current) void api.dictationStop().catch(() => {});
+  }, [active]);
 
   // Auto-clear transient drop messages after a few seconds so the UI doesn't
   // pile up rejection toasts.

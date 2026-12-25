@@ -10,6 +10,7 @@ import type { LanguageFn } from "highlight.js";
 import plaintext from "highlight.js/lib/languages/plaintext";
 import createDOMPurify from "dompurify";
 import { ownValue } from "./own-key";
+import { extensionForLang } from "./unsaved-code";
 // KaTeX (the ~260 KB typesetter + its ~270 KB of bundled fonts/CSS) is loaded
 // LAZILY — see the "Lazy KaTeX" section below. A static `import katex from
 // "katex"` here would drag the whole library + stylesheet into the synchronous
@@ -600,47 +601,11 @@ export function chipifyCitations(root: HTMLElement | DocumentFragment): void {
 //
 // Runs AFTER DOMPurify, same as chipifyCitations. Wraps each fenced
 // `<pre><code class="hljs language-x">` block in a `.code-block` div with a
-// header row: language label + Copy / Download / soft-wrap-toggle buttons. The
+// header row: language label + Copy / Save / soft-wrap-toggle buttons. The
 // <button>s are built here via document.createElement — PURIFY_CONFIG
 // deliberately FORBIDs <button>, so a model can never author one; ours are
 // injected post-sanitize and carry no inline handlers (clicks are handled by a
 // delegated listener in MessageList, keeping this output a pure string).
-
-// Map a language label (from the `language-<lang>` class) to a plausible file
-// extension for the Download button's inferred filename. Falls back to `txt`.
-const LANG_FILE_EXT: Record<string, string> = {
-  javascript: "js",
-  js: "js",
-  typescript: "ts",
-  ts: "ts",
-  tsx: "tsx",
-  jsx: "jsx",
-  python: "py",
-  py: "py",
-  rust: "rs",
-  rs: "rs",
-  bash: "sh",
-  sh: "sh",
-  zsh: "sh",
-  shell: "sh",
-  json: "json",
-  css: "css",
-  html: "html",
-  xml: "xml",
-  sql: "sql",
-  yaml: "yaml",
-  yml: "yml",
-  markdown: "md",
-  md: "md",
-  go: "go",
-  java: "java",
-  csharp: "cs",
-  cs: "cs",
-  cpp: "cpp",
-  c: "c",
-  dockerfile: "dockerfile",
-  diff: "diff",
-};
 
 /**
  * Wrap `<pre><code>` blocks in a `.code-block` header chrome.
@@ -668,7 +633,7 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     const label = doc.createElement("span");
     label.className = "code-lang";
     label.textContent = lang;
-    // Button group: soft-wrap toggle, Download, Copy. All handled by the
+    // Button group: soft-wrap toggle, Save, Copy. All handled by the
     // delegated listener in MessageList — no inline handlers.
     const actions = doc.createElement("span");
     actions.className = "code-block-actions";
@@ -680,12 +645,12 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     const dlBtn = doc.createElement("button");
     dlBtn.className = "code-download-btn";
     dlBtn.type = "button";
-    // Inferred filename — the delegated handler reads `data-filename` to build
-    // the download blob. e.g. python → snippet.py.
-    const ext = ownValue(LANG_FILE_EXT, lang) ?? "txt";
+    // Inferred filename — the delegated handler reads `data-filename` for
+    // the suggested name. e.g. python → snippet.py.
+    const ext = extensionForLang(lang);
     dlBtn.setAttribute("data-filename", `snippet.${ext}`);
-    dlBtn.title = `Download as snippet.${ext}`;
-    dlBtn.textContent = "Download";
+    dlBtn.title = "Save to a file…";
+    dlBtn.textContent = "Save";
     const btn = doc.createElement("button");
     btn.className = "code-copy-btn";
     btn.type = "button";

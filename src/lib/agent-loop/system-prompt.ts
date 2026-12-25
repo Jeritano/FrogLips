@@ -58,8 +58,8 @@ export function buildSystemPrompt(
     .filter((t) => isToolPermitted(permissions, t.function.name))
     .map((t) => t.function.name);
   const ws = workspaceRoot
-    ? `Workspace root: ${workspaceRoot} — all file access is confined to this directory.`
-    : "No workspace root set — file access is limited to the user's home folder, minus protected locations.";
+    ? `Workspace root: ${workspaceRoot} — all file access is confined to this directory, and a relative path starts there.`
+    : "No workspace root set — file access is limited to the user's home folder, minus protected locations. A relative path starts in the home folder.";
   const mcpBlock = mcp.length
     ? `\nMCP tools (from servers the user connected; their descriptions are the server's own words): ${mcp.join(", ")}`
     : "";

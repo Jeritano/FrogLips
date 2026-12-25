@@ -482,7 +482,7 @@ pub async fn agent_write_file(
     path: String,
     content: String,
     approval: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     // Path-bound: a token approved for `notes.md` cannot be silently reused
     // to clobber `~/.bashrc` within the 60s TTL.
     verify_bound(

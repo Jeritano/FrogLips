@@ -70,6 +70,8 @@ import type { RouteDecision } from "../lib/chat-router";
 import { RoutesSettings } from "./RoutesSettings";
 import { chatComposerProps } from "../lib/agent-loop/pasted-text";
 import { useEvent } from "../hooks/useEvent";
+import { saveErrorText, saveTextFile } from "../lib/save-text-file";
+import type { UnsavedCode } from "../lib/unsaved-code";
 
 // Side-by-side multi-model compare (W5B-COMPARE). Lazy-loaded so its selector +
 // concurrent-stream engine stay out of the first-paint chunk; it only downloads
@@ -94,6 +96,14 @@ interface Props {
    * the composer never has to sit disabled. Resolves true once running.
    */
   ensureModel?: () => Promise<boolean>;
+  /**
+   * False while another view is on screen. The window stays mounted so a reply
+   * or agent run keeps going; only its own content is hidden. Prompts a run is
+   * waiting on (tool approval, cloud send) still show over the other view.
+   */
+  active?: boolean;
+  /** Reports when a reply or agent run starts and ends. */
+  onRunningChange?: (running: boolean) => void;
 }
 
 /**
@@ -315,6 +325,8 @@ export function ChatWindow({
   onMemoriesChanged,
   onForked,
   ensureModel,
+  active = true,
+  onRunningChange,
 }: Props) {
   // Badges and cloud checks below follow where the active model runs.
   useModelLocality(status);
@@ -342,6 +354,8 @@ export function ChatWindow({
     setIsStreaming(v !== undefined);
   }, []);
   const [err, setErr] = useState<string | null>(null);
+  // A requested file the model left in the chat instead of writing it.
+  const [unsavedCode, setUnsavedCode] = useState<UnsavedCode | null>(null);
   const [recalled, setRecalled] = useState<Memory[]>([]);
   // Item 1: expand the recall pill to inspect + correct the memories pulled for
   // this turn. `recallBusy` disables a row's buttons while its mutation runs.
@@ -356,13 +370,10 @@ export function ChatWindow({
   // briefly confirms a queued message so the user sees it landed.
   const [steerText, setSteerText] = useState("");
   const [steerSent, setSteerSent] = useState(false);
-  // Persisted intent (survives leaving + returning to the Chat view, and app
-  // restart). ChatWindow unmounts when you navigate to Flows/Table/etc., so a
-  // plain useState reset agent mode to off every time — the toggle "disabled
-  // itself" on navigation. Reading from localStorage on mount keeps it on. The
-  // availability effect below may flip the in-memory value off when the model
-  // can't agent, but it deliberately does NOT rewrite storage, so the choice
-  // returns once an agent-capable model is active again.
+  // Persisted intent (survives app restart). The availability effect below may
+  // flip the in-memory value off when the model can't agent, but it
+  // deliberately does NOT rewrite storage, so the choice returns once an
+  // agent-capable model is active again.
   const [agentMode, setAgentMode] = useState<boolean>(
     () => localStorage.getItem("chat.agentMode") === "1",
   );
@@ -421,9 +432,11 @@ export function ChatWindow({
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
   const convRef = useRef<Conversation | null>(null);
 
-  // Refresh the active project policy whenever the workspace changes.
+  // Refresh the active project policy whenever the workspace changes, and on
+  // each return to the chat (the file may have been edited meanwhile).
   // Missing / malformed `.froglips/policy.json` → null (silent).
   useEffect(() => {
+    if (!active) return;
     if (!workspaceRoot) {
       setProjectPolicy(null);
       return;
@@ -451,7 +464,7 @@ export function ChatWindow({
     return () => {
       cancelled = true;
     };
-  }, [workspaceRoot]);
+  }, [workspaceRoot, active]);
 
   useEffect(() => {
     convRef.current = conversation;
@@ -499,6 +512,7 @@ export function ChatWindow({
     setRecalled([]);
     setRecallOpen(false); // collapse the recall pill on conversation switch
     setRoutedNotice(null); // clear the previous chat's route chip on switch
+    setUnsavedCode(null);
     setConvParams(parseConversationParams(conversation?.params));
     setShowParamsPanel(false);
     // Commands approved for the session apply to the chat they were given in.
@@ -659,6 +673,43 @@ export function ChatWindow({
 
   const isWorking =
     isStreaming || agentStatus === "thinking" || agentStatus === "tool";
+  useEffect(() => {
+    onRunningChange?.(isWorking);
+  }, [isWorking, onRunningChange]);
+
+  // Coming back to the chat: pick up what changed while it was hidden, i.e.
+  // agent presets and messages another window or a flow saved to this
+  // conversation. A run in progress owns the message list, so it is left alone.
+  const onReturn = useEvent(() => {
+    agent.reloadPresets();
+    const conv = convRef.current;
+    if (!conv || isWorking) return;
+    api
+      .listMessages(conv.id)
+      .then((rows) => {
+        if (convRef.current?.id !== conv.id) return;
+        setMessages((prev) => {
+          const known = new Set(prev.map((m) => m.id));
+          const unseen = rows.some((r) => !known.has(r.id));
+          // A send that started during the fetch has a row without an id yet.
+          const sending = prev.some((m) => m.role === "user" && m.id == null);
+          return unseen && !sending ? rows : prev;
+        });
+      })
+      .catch((e) =>
+        logDiag({
+          level: "warn",
+          source: "chat-window",
+          message: "listMessages on return to chat failed",
+          detail: e,
+        }),
+      );
+  });
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (active && !wasActiveRef.current) onReturn();
+    wasActiveRef.current = active;
+  }, [active, onReturn]);
   // For an active OpenRouter model, agent mode is gated on whether the catalogue
   // says the model supports tools. The catalogue is fetched lazily (below) and
   // cached per model id; until it resolves, agent mode is held off.
@@ -740,7 +791,23 @@ export function ChatWindow({
     routingEnabled: autoRoute,
     onRouted: setRoutedNotice,
     confirmCloudSend,
+    onUnsavedCode: setUnsavedCode,
   });
+
+  async function saveUnsavedCode() {
+    if (unsavedCode?.code == null) return;
+    try {
+      const dest = await saveTextFile(
+        unsavedCode.filename,
+        unsavedCode.code,
+        workspaceRoot,
+      );
+      if (dest)
+        setUnsavedCode({ ...unsavedCode, code: null, message: `Saved to ${dest}` });
+    } catch (e) {
+      setErr(saveErrorText(e));
+    }
+  }
 
   // Stable onSend for the (now memoized) ChatInput. Was an inline arrow that
   // recreated on every ChatWindow render (agentStatus transitions, the App-level
@@ -1057,7 +1124,13 @@ export function ChatWindow({
   })();
 
   return (
-    <div className="chat-window" onClick={citation.onCitationClick}>
+    <>
+    <div
+      className="chat-window"
+      onClick={citation.onCitationClick}
+      hidden={!active}
+      data-testid="chat-window"
+    >
       {agentMode && agent.dryRun && (
         <div
           className="dry-run-banner"
@@ -1111,6 +1184,7 @@ export function ChatWindow({
           workspaceRoot={workspaceRoot}
           currentModel={status?.running ? status.model : null}
           agentStatus={agentStatus}
+          visible={active}
           onRegenerate={onRegenerate}
           onEditUser={onEditUser}
           onFork={onForkMsg}
@@ -1198,6 +1272,34 @@ export function ChatWindow({
           }
           retryLabel="Retry"
         />
+        {unsavedCode && (
+          <div
+            className="unsaved-code-bar"
+            role="status"
+            data-testid="unsaved-code-bar"
+          >
+            <span className="unsaved-code-text">{unsavedCode.message}</span>
+            {unsavedCode.code != null && (
+              <button
+                type="button"
+                className="route-toggle"
+                data-testid="unsaved-code-save"
+                onClick={() => void saveUnsavedCode()}
+              >
+                Save as file…
+              </button>
+            )}
+            <button
+              type="button"
+              className="unsaved-code-close"
+              onClick={() => setUnsavedCode(null)}
+              aria-label="Dismiss"
+              title="Dismiss"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
 
         <div className="chat-routing-bar">
           <button
@@ -1273,7 +1375,7 @@ export function ChatWindow({
           </button>
         </div>
 
-        {showRoutes && (
+        {active && showRoutes && (
           <RoutesSettings
             status={status}
             onClose={() => setShowRoutes(false)}
@@ -1433,6 +1535,7 @@ export function ChatWindow({
             onSend={onSend}
             warming={warming}
             onAbort={abortWithConfirm}
+            active={active}
             streaming={isWorking}
             currentModel={status?.running ? status.model : null}
             status={status}
@@ -1446,13 +1549,76 @@ export function ChatWindow({
         )}
       </div>
 
-      {showToolHistory && (
+      {active && showToolHistory && (
         <ToolHistory
           messages={messages}
           onClose={() => setShowToolHistory(false)}
         />
       )}
 
+      {quickToast &&
+        (() => {
+          const activateToast = () => {
+            if (quickToast.error) {
+              dismissToast();
+              return;
+            }
+            // Activate → dump the reply into the clipboard as a starting point.
+            // Strict v1.3: no auto-resubmit, no conversation creation.
+            try {
+              navigator.clipboard.writeText(quickToast.reply).catch((err) =>
+                logDiag({
+                  level: "info",
+                  source: "chat-window",
+                  message: "quick-toast clipboard.writeText rejected",
+                  detail: err,
+                }),
+              );
+            } catch (err) {
+              logDiag({
+                level: "info",
+                source: "chat-window",
+                message: "quick-toast clipboard write threw synchronously",
+                detail: err,
+              });
+            }
+            dismissToast();
+          };
+          return (
+            <div
+              className="quick-toast"
+              data-testid="quick-prompt-toast"
+              role={quickToast.error ? "alert" : "button"}
+              aria-label={
+                quickToast.error ? undefined : "Copy quick reply to clipboard"
+              }
+              tabIndex={0}
+              onClick={activateToast}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  activateToast();
+                }
+              }}
+            >
+              {quickToast.error ? (
+                <span>Quick prompt failed: {quickToast.error}</span>
+              ) : (
+                <span>
+                  Quick reply ready ↗{" "}
+                  <em
+                    style={{ color: "var(--text-muted)", fontStyle: "normal" }}
+                  >
+                    (click to copy)
+                  </em>
+                </span>
+              )}
+            </div>
+          );
+        })()}
+    </div>
+    {/* Outside the hidden part: a run started here may be waiting on these
+        while another view is on screen. */}
       {cloudConfirm && (
         <ConfirmDialog
           ariaLabel="Confirm a send that may leave this Mac"
@@ -1497,7 +1663,7 @@ export function ChatWindow({
       )}
 
       {/* Edit-and-retry modal */}
-      {editState && (
+      {active && editState && (
         <ConfirmDialog
           ariaLabel="Edit message"
           data-testid="edit-message-modal"
@@ -1559,7 +1725,7 @@ export function ChatWindow({
 
       {/* Citation open confirmation — shows the real file (links followed) so
           the user sees exactly which file an untrusted model is asking to open. */}
-      {citation.citationConfirm && (
+      {active && citation.citationConfirm && (
         <ConfirmDialog
           ariaLabel="Open file in editor"
           data-testid="citation-confirm-modal"
@@ -1631,67 +1797,6 @@ export function ChatWindow({
           }
         />
       )}
-
-      {quickToast &&
-        (() => {
-          const activateToast = () => {
-            if (quickToast.error) {
-              dismissToast();
-              return;
-            }
-            // Activate → dump the reply into the clipboard as a starting point.
-            // Strict v1.3: no auto-resubmit, no conversation creation.
-            try {
-              navigator.clipboard.writeText(quickToast.reply).catch((err) =>
-                logDiag({
-                  level: "info",
-                  source: "chat-window",
-                  message: "quick-toast clipboard.writeText rejected",
-                  detail: err,
-                }),
-              );
-            } catch (err) {
-              logDiag({
-                level: "info",
-                source: "chat-window",
-                message: "quick-toast clipboard write threw synchronously",
-                detail: err,
-              });
-            }
-            dismissToast();
-          };
-          return (
-            <div
-              className="quick-toast"
-              data-testid="quick-prompt-toast"
-              role={quickToast.error ? "alert" : "button"}
-              aria-label={
-                quickToast.error ? undefined : "Copy quick reply to clipboard"
-              }
-              tabIndex={0}
-              onClick={activateToast}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  activateToast();
-                }
-              }}
-            >
-              {quickToast.error ? (
-                <span>Quick prompt failed: {quickToast.error}</span>
-              ) : (
-                <span>
-                  Quick reply ready ↗{" "}
-                  <em
-                    style={{ color: "var(--text-muted)", fontStyle: "normal" }}
-                  >
-                    (click to copy)
-                  </em>
-                </span>
-              )}
-            </div>
-          );
-        })()}
-    </div>
+    </>
   );
 }

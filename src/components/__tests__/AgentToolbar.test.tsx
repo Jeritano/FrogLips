@@ -45,6 +45,7 @@ const agentStub: AgentSettings = {
       builtIn: true,
     },
   ],
+  reloadPresets: () => {},
   activePresetId: "default",
   activePreset: undefined,
   selectPreset: () => {},

@@ -1,4 +1,5 @@
 import {
+  Activity,
   lazy,
   Suspense,
   useCallback,
@@ -131,9 +132,11 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: React.ReactNode }[] = [
 function ViewNav({
   view,
   setView,
+  chatRunning,
 }: {
   view: ViewId;
   setView: (v: ViewId) => void;
+  chatRunning: boolean;
 }) {
   const { runningWorkflowId } = useWorkflowRunControl();
   const workflowsRunning = runningWorkflowId !== null;
@@ -145,6 +148,7 @@ function ViewNav({
         const active = view === it.id;
         const busy =
           (it.id === "workflows" && workflowsRunning) ||
+          (it.id === "chat" && chatRunning && !active) ||
           (it.id === "roundtable" && roundtableRunning);
         return (
           <button
@@ -244,6 +248,23 @@ const MessagingView = lazy(() =>
     default: m.MessagingView,
   })),
 );
+
+/** Every page besides the chat, which App renders itself. */
+const KEPT_PAGES: {
+  id: Exclude<ViewId, "chat">;
+  label: string;
+  render: (status: ServerStatus | null) => React.ReactNode;
+}[] = [
+  {
+    id: "workflows",
+    label: "Workflows",
+    render: (status) => <WorkflowsPage status={status} />,
+  },
+  { id: "knowledge", label: "Knowledge", render: () => <KnowledgeView /> },
+  { id: "mcp", label: "Skills & Tools", render: () => <SkillsToolsView /> },
+  { id: "roundtable", label: "Roundtable", render: () => <RoundtableView /> },
+  { id: "messaging", label: "Messaging", render: () => <MessagingView /> },
+];
 
 /**
  * Keyboard-shortcuts cheatsheet — a small, discoverable modal listing the
@@ -428,6 +449,11 @@ function App() {
   );
   // Main-pane view: chat / workflow canvas / image-gen surface / knowledge library.
   const [view, setView] = useState<ViewId>("chat");
+  // A chat reply or agent run is in progress (dot on the Chat nav button).
+  const [chatRunning, setChatRunning] = useState(false);
+  // Pages opened so far this session; each stays mounted from then on.
+  const openedViews = useRef(new Set<ViewId>()).current;
+  openedViews.add(view);
   // First-run setup wizard. `undefined` = haven't checked the flag yet, so we
   // render nothing for the wizard region until the IPC call returns. This
   // avoids a flash of the wizard on returning users whose setup is already
@@ -1332,7 +1358,7 @@ function App() {
         )}
         {/* Stacked view-nav buttons (one per view). Knowledge stays in the
             hamburger menu (less-frequent editorial surface). */}
-        <ViewNav view={view} setView={setView} />
+        <ViewNav view={view} setView={setView} chatRunning={chatRunning} />
         <button
           className="new-chat"
           onClick={newChat}
@@ -1591,7 +1617,9 @@ function App() {
       )}
       <main className="main">
         <header>
-          {view === "chat" && (
+          {/* Kept like the pages: a model start that fails after the user has
+              left the chat still has its error on screen when they return. */}
+          <Activity mode={view === "chat" ? "visible" : "hidden"}>
             <ModelPicker
               status={status}
               onStatusChange={setStatus}
@@ -1600,7 +1628,7 @@ function App() {
                 ensureStartRef.current = fn;
               }}
             />
-          )}
+          </Activity>
           {/* UI review U-C2: previously the header collapsed to a single
               theme button on non-chat views (Flows / Tools). Users lost
               orientation when switching views. Render a view-title
@@ -1613,31 +1641,28 @@ function App() {
               ModelPicker. Without the slot, the workflows view used to
               show two stacked bars (global h1 + page-level wf-editor-bar)
               which read as visually heavier than chat's single-row header. */}
-          {view === "workflows" && (
-            <div
-              id="workflow-topbar-slot"
-              className="topbar-slot"
-              data-testid="workflow-topbar-slot"
-            />
-          )}
+          <div
+            id="workflow-topbar-slot"
+            className="topbar-slot"
+            data-testid="workflow-topbar-slot"
+            hidden={view !== "workflows"}
+          />
           {/* Tools view portals its tabs + "Add manually" here so they share
               this header row with the theme toggle (no second stacked bar). */}
-          {view === "mcp" && (
-            <div
-              id="mcp-topbar-slot"
-              className="topbar-slot"
-              data-testid="mcp-topbar-slot"
-            />
-          )}
+          <div
+            id="mcp-topbar-slot"
+            className="topbar-slot"
+            data-testid="mcp-topbar-slot"
+            hidden={view !== "mcp"}
+          />
           {/* Roundtable view portals its title + presets/Reset (or live
               meter/actions) here so they share the theme-toggle's row. */}
-          {view === "roundtable" && (
-            <div
-              id="roundtable-topbar-slot"
-              className="topbar-slot"
-              data-testid="roundtable-topbar-slot"
-            />
-          )}
+          <div
+            id="roundtable-topbar-slot"
+            className="topbar-slot"
+            data-testid="roundtable-topbar-slot"
+            hidden={view !== "roundtable"}
+          />
           {ramPressure >= 2 && (
             <span
               className={`ram-chip${ramPressure >= 4 ? " critical" : ""}`}
@@ -1669,48 +1694,42 @@ function App() {
             needs the sidebar to switch away from the crashed view. The
             root-level ErrorBoundary in main.tsx still catches anything
             that escapes these (e.g. crash inside the header itself). */}
-        {view === "workflows" ? (
-          <ErrorBoundary label="Workflows">
-            <Suspense fallback={null}>
-              <WorkflowsPage status={status} />
-            </Suspense>
-          </ErrorBoundary>
-        ) : view === "knowledge" ? (
-          <ErrorBoundary label="Knowledge">
-            <Suspense fallback={null}>
-              <KnowledgeView />
-            </Suspense>
-          </ErrorBoundary>
-        ) : view === "mcp" ? (
-          <ErrorBoundary label="Skills & Tools">
-            <Suspense fallback={null}>
-              <SkillsToolsView />
-            </Suspense>
-          </ErrorBoundary>
-        ) : view === "roundtable" ? (
-          <ErrorBoundary label="Roundtable">
-            <Suspense fallback={null}>
-              <RoundtableView />
-            </Suspense>
-          </ErrorBoundary>
-        ) : view === "messaging" ? (
-          <ErrorBoundary label="Messaging">
-            <Suspense fallback={null}>
-              <MessagingView />
-            </Suspense>
-          </ErrorBoundary>
-        ) : (
-          <ErrorBoundary label="Chat" resetKey={current?.id ?? null}>
-            <ChatWindow
-              status={status}
-              conversation={current}
-              onConversationCreated={onConvCreated}
-              onMemoriesChanged={onMemoriesChanged}
-              onForked={onForked}
-              ensureModel={ensureModel}
-            />
-          </ErrorBoundary>
+        {/* A page stays mounted once opened, so what it was doing (an indexing
+            job, a card test, a half-filled form) is still there on return.
+            While hidden, Activity switches its effects off: no polling and no
+            keyboard shortcuts from a page nobody can see. Flow, Table and
+            Messaging runs live in App-level providers and never depended on
+            their page. */}
+        {KEPT_PAGES.map(
+          (p) =>
+            openedViews.has(p.id) && (
+              <Activity key={p.id} mode={view === p.id ? "visible" : "hidden"}>
+                <ErrorBoundary label={p.label}>
+                  <Suspense fallback={null}>{p.render(status)}</Suspense>
+                </ErrorBoundary>
+              </Activity>
+            ),
         )}
+        {/* The chat stays mounted behind the other views: its reply or agent
+            run, Stop button and approval prompts all live in ChatWindow, and
+            unmounting it left the run going with nobody able to see, answer
+            or stop it. */}
+        <ErrorBoundary
+          label="Chat"
+          resetKey={current?.id ?? null}
+          hideCard={view !== "chat"}
+        >
+          <ChatWindow
+            active={view === "chat"}
+            status={status}
+            conversation={current}
+            onConversationCreated={onConvCreated}
+            onMemoriesChanged={onMemoriesChanged}
+            onForked={onForked}
+            ensureModel={ensureModel}
+            onRunningChange={setChatRunning}
+          />
+        </ErrorBoundary>
       </main>
       {/*
        * Mount lazy panels only while open so their chunks don't fetch on

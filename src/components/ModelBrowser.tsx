@@ -892,6 +892,10 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     refreshInstalled();
   }, []);
 
+  const installedOllamaIds = useMemo(
+    () => new Set(installedOllama.map((m) => m.id)),
+    [installedOllama],
+  );
   const installedMlxIds = useMemo(
     () => new Set(installedMlx.map((m) => m.id)),
     [installedMlx],
@@ -930,8 +934,8 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     }
   }
 
-  /* GGUF tab state. HuggingFaceLibraryView (with `ggufMode`) does the
-     server-side repo search itself; ModelBrowser only owns the long-lived
+  /* GGUF state. HuggingFaceLibraryView does the search itself; ModelBrowser
+     only owns the long-lived
      per-file state (file trees, install list, downloads, progress) so a
      download started here keeps progressing if the user switches tabs. */
   /** Expanded repo id → file tree (or `null` while loading, `string` error). */
@@ -952,10 +956,6 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
   const [ggufDownloading, setGgufDownloading] = useState<Set<string>>(
     new Set(),
   );
-  /** True once the user clicks "View files" on a GGUF repo in the HF tab —
-   *  flips the HF library view into GGUF mode (inline per-file expanders).
-   *  Reset when the source selector changes. */
-  const [hfGgufMode, setHfGgufMode] = useState(false);
 
   // Wire up the per-download progress event ONCE per browser open. Stays
   // mounted across tab switches so a download started on the GGUF tab keeps
@@ -1148,6 +1148,33 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     }
   }
 
+  // The result cards are memoized, so their handlers must not change; they
+  // call the newest version of each function.
+  const latest = useRef({ pull, requestRemove, loadGgufTree, ggufTrees });
+  latest.current = { pull, requestRemove, loadGgufTree, ggufTrees };
+  const [hf] = useState(() => ({
+    pull: (id: string) => void latest.current.pull(id, "hf"),
+    stop: (id: string) => void api.stopDownload(id).catch(() => undefined),
+    remove: (id: string) => latest.current.requestRemove(id, "mlx"),
+    open: (id: string) => {
+      const page = `https://huggingface.co/${id}`;
+      api
+        .openExternal(page)
+        .catch(() => window.open(page, "_blank", "noreferrer"));
+    },
+    toggleFiles: (id: string) => {
+      if (!latest.current.ggufTrees.has(id)) {
+        void latest.current.loadGgufTree(id);
+        return;
+      }
+      setGgufTrees((m) => {
+        const n = new Map(m);
+        n.delete(id);
+        return n;
+      });
+    },
+  }));
+
   return (
     <ModelBrowserOverlay onClose={onClose}>
       <div className="mb-panel">
@@ -1162,7 +1189,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               className="mb-search"
               placeholder={
                 tab === "ollama"
-                  ? "Filter Ollama models…"
+                  ? "Search ollama.com…"
                   : tab === "catalog"
                     ? "Filter curated catalog…"
                     : tab === "openrouter"
@@ -1197,7 +1224,6 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               const next = e.target.value as Backend;
               setTab(next);
               setQuery("");
-              setHfGgufMode(false);
               if (next === "installed") refreshInstalled();
             }}
           >
@@ -1209,7 +1235,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               )
             </option>
             <option value="catalog">Catalog ({OLLAMA.length})</option>
-            <option value="ollama">Ollama ({OLLAMA.length})</option>
+            <option value="ollama">Ollama (live)</option>
             <option value="hf">HuggingFace (live)</option>
             <option value="openrouter">OpenRouter (cloud)</option>
             <option value="llmpm">llmpm (local serve)</option>
@@ -1267,6 +1293,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               done={done}
               errors={errors}
               confirmDelete={confirmDelete}
+              onStop={hf.stop}
               fallback={OLLAMA_FALLBACK}
               query={query}
             />
@@ -1282,47 +1309,27 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               }
             >
               <HuggingFaceLibraryView
-                key={hfGgufMode ? "hfl-gguf" : "hfl"}
-                ggufMode={hfGgufMode}
                 installedMlxIds={installedMlxIds}
-                onPull={(id) => void pull(id, "hf")}
-                onRequestRemove={(id) => requestRemove(id, "mlx")}
-                onViewGguf={(id) => {
-                  setHfGgufMode(true);
-                  void loadGgufTree(id);
-                }}
-                onOpenHf={(id) => {
-                  api.openExternal(`https://huggingface.co/${id}`).catch(() => {
-                    window.open(
-                      `https://huggingface.co/${id}`,
-                      "_blank",
-                      "noreferrer",
-                    );
-                  });
-                }}
+                installedOllamaIds={installedOllamaIds}
+                onPull={hf.pull}
+                onPullOllama={(name) => void pull(name, "ollama")}
+                onStop={hf.stop}
+                onRequestRemove={hf.remove}
+                onOpenHf={hf.open}
                 pulling={pulling}
+                pullProgress={ollamaProgress}
                 done={done}
                 errors={errors}
                 confirmDelete={confirmDelete}
-                ggufContext={{
+                gguf={{
                   installed: ggufInstalled,
                   trees: ggufTrees,
                   downloads: ggufDownloading,
                   progress: ggufProgress,
-                  errors,
-                  confirmDelete,
                   deleting,
-                  onExpandRepo: (repoId) => void loadGgufTree(repoId),
-                  onCollapseRepo: (repoId) =>
-                    setGgufTrees((mp) => {
-                      const n = new Map(mp);
-                      n.delete(repoId);
-                      return n;
-                    }),
-                  onDownloadFile: (repo, filename) =>
-                    void downloadGguf(repo, filename),
-                  onDeleteFile: (repo, filename) =>
-                    requestRemoveGguf(repo, filename),
+                  onToggleRepo: hf.toggleFiles,
+                  onDownloadFile: (repo, path) => void downloadGguf(repo, path),
+                  onDeleteFile: requestRemoveGguf,
                 }}
               />
             </Suspense>

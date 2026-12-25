@@ -1645,19 +1645,36 @@ export function serializeWorkflowGraph(graph: WorkflowGraph): string {
   return JSON.stringify(graph);
 }
 
-/**
- * Single entry scraped from <https://ollama.com/library>. Returned by the
- * `ollama_library_fetch` Tauri command. Mirrors the Rust `OllamaLibraryEntry`
- * struct in `src-tauri/src/ollama_library.rs` — keep these in sync.
- */
+/** One model in ollama.com's search. The shapes below mirror
+ *  `src-tauri/src/ollama_library.rs`; keep them in sync. */
 export interface OllamaLibraryEntry {
+  /** What `ollama pull` takes: `qwen3.6` or `someone/model`. */
   name: string;
   description: string;
   capabilities: string[];
   sizes: string[];
+  /** 0 when the site gives no count (cloud models). */
   pulls: number;
   tag_count: number;
+  /** Date of the last update, e.g. `October 30, 2026`. */
   updated_relative: string;
+}
+
+export interface OllamaSearchPage {
+  models: OllamaLibraryEntry[];
+  next: number | null;
+  /** Ability filters the site offers; only on the first page. */
+  filters: string[];
+}
+
+/** One downloadable version of an Ollama model. */
+export interface OllamaTag {
+  name: string;
+  /** `23GB`; empty for versions that run on Ollama's servers. */
+  size: string;
+  context: string;
+  input: string;
+  updated: string;
 }
 
 /* ── Workflow skills (procedural memory) ─────────────────────────────── */

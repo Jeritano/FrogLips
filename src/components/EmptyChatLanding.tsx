@@ -69,6 +69,7 @@ export function EmptyChatLanding({
   // `listAllModels` shells out to `ollama list`, which is not free).
   const [noModels, setNoModels] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [pulled, setPulled] = useState(false);
   useEffect(() => {
     if (modelReady) {
       setNoModels(false);
@@ -141,13 +142,13 @@ export function EmptyChatLanding({
             }
           >
             <ModelBrowser
-              onClose={() => setBrowserOpen(false)}
-              onPulled={() => {
-                // A pull means a model now exists — swap straight back to the
-                // lane cards (the top-bar picker re-lists on focus).
-                setNoModels(false);
+              onClose={() => {
                 setBrowserOpen(false);
+                // A model now exists, so go back to the lane cards (the
+                // top-bar picker re-lists on focus).
+                if (pulled) setNoModels(false);
               }}
+              onPulled={() => setPulled(true)}
             />
           </Suspense>
         )}

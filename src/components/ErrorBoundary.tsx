@@ -21,6 +21,8 @@ interface Props {
   /** When this value changes while the error card shows, the boundary resets
    *  (e.g. the user switched to another conversation). */
   resetKey?: string | number | null;
+  /** Keep the error card off screen (the subtree is mounted but not shown). */
+  hideCard?: boolean;
 }
 
 interface State {
@@ -74,6 +76,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   render() {
     if (!this.state.err) return this.props.children;
+    if (this.props.hideCard) return null;
     if (this.props.fallback)
       return this.props.fallback(this.state.err, this.reset);
     return (

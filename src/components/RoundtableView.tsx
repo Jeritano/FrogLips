@@ -17,7 +17,10 @@ import { api } from "../lib/tauri-api";
 import { Button, Input, Spinner, Badge } from "./ui";
 import { usePersistedState } from "../hooks/usePersistedState";
 import { useSettingsGetter } from "../contexts/SettingsContext";
-import { useRoundtableRun } from "../lib/roundtable/run-context";
+import {
+  useRoundtableRun,
+  type FinishedRoundtable,
+} from "../lib/roundtable/run-context";
 import {
   parsePrice,
   formatUsd,
@@ -480,12 +483,6 @@ interface OutcomePayload {
   };
 }
 
-/** Module-level dedupe: a run's `completedAt` we've already persisted. Survives
- *  component remounts (navigating away + back) so an outcome is saved exactly
- *  once; a full app reload clears the run-context too, so resetting to 0 here
- *  on reload is correct. */
-let lastSavedOutcomeAt = 0;
-
 /** Render a completed roundtable as a Markdown document for file export. */
 function outcomeToMarkdown(
   topic: string,
@@ -688,6 +685,8 @@ export function RoundtableView() {
     isSavedTableArray,
   );
   const [loadedId, setLoadedId] = useState<string | null>(null);
+  const loadedIdRef = useRef(loadedId);
+  loadedIdRef.current = loadedId;
   const [saveName, setSaveName] = useState("");
   // false = list landing (saved roundtables); true = config editor.
   const [editing, setEditing] = useState(false);
@@ -945,67 +944,50 @@ export function RoundtableView() {
       );
   }, []);
 
-  // Auto-save the outcome when a run finishes. `run.completedAt` flips once per
-  // run (set in the provider's finally); the module-level guard makes it
-  // exactly-once even across navigate-away-and-back remounts.
-  useEffect(() => {
-    const at = run.completedAt;
-    if (!at || run.running || run.turns.length === 0) return;
-    if (lastSavedOutcomeAt === at) return;
-    lastSavedOutcomeAt = at;
-    const topicStr = run.config?.topic ?? topic;
-    const when = new Date(at).toLocaleString();
-    const name = `${(topicStr || "Roundtable").slice(0, 60)} · ${when}`;
-    const payload: OutcomePayload = {
-      v: 1,
-      editor: { seats, topic, memoryMode, maxRounds, maxUsd },
-      run: {
-        config: run.config,
-        turns: run.turns,
-        totals: run.totals,
-        endReason: run.endReason,
-        completedAt: at,
-      },
-    };
-    api
-      .roundtableRunSave(
-        loadedId,
-        name,
-        topicStr,
-        run.turns.length,
-        JSON.stringify(payload),
-      )
-      .then(() => {
-        if (loadedId) refreshOutcomes(loadedId);
-      })
-      .catch((e) => {
-        // Do NOT reset the dedupe guard here: the IPC may have committed the
-        // row before reporting failure (e.g. a post-write timeout), so a retry
-        // on the next dep change / remount could duplicate the outcome. Stay
-        // at-most-once; the run is still in-memory + can be saved to file or
-        // re-run if this auto-save genuinely failed.
-        logDiag({
-          level: "error",
-          source: "roundtable",
-          message: "save outcome failed",
-          detail: e,
+  // Save a finished run's outcome under the table and settings it was started
+  // with. Called by the run provider, so it also happens while another page is
+  // on screen.
+  const saveOutcome = useCallback(
+    (
+      tableId: string | null,
+      editor: OutcomePayload["editor"],
+      done: FinishedRoundtable,
+    ) => {
+      const topicStr = done.config.topic;
+      const when = new Date(done.completedAt).toLocaleString();
+      const name = `${(topicStr || "Roundtable").slice(0, 60)} · ${when}`;
+      const { config, turns, totals, endReason, completedAt } = done;
+      const payload: OutcomePayload = {
+        v: 1,
+        editor,
+        run: { config, turns, totals, endReason, completedAt },
+      };
+      api
+        .roundtableRunSave(
+          tableId,
+          name,
+          topicStr,
+          turns.length,
+          JSON.stringify(payload),
+        )
+        .then(() => {
+          if (tableId && loadedIdRef.current === tableId)
+            refreshOutcomes(tableId);
+        })
+        .catch((e) => {
+          // No retry: the row may have been committed before the failure was
+          // reported, and a second save would duplicate it. The run stays in
+          // memory and can still be saved to a file.
+          logDiag({
+            level: "error",
+            source: "roundtable",
+            message: "save outcome failed",
+            detail: e,
+          });
         });
-      });
-  }, [
-    run.completedAt,
-    run.running,
-    run.turns,
-    run.config,
-    run.totals,
-    run.endReason,
-    loadedId,
-    topic,
-    seats,
-    memoryMode,
-    maxRounds,
-    maxUsd,
-    refreshOutcomes,
-  ]);
+    },
+    [refreshOutcomes],
+  );
 
   // Load a table's saved outcomes when its editor opens.
   useEffect(() => {
@@ -1305,7 +1287,11 @@ export function RoundtableView() {
         maxUsd: maxUsd > 0 ? maxUsd : null,
       },
     };
-    if (!run.start(config, prices)) {
+    const editor = { seats, topic, memoryMode, maxRounds, maxUsd };
+    const started = run.start(config, prices, (done) =>
+      saveOutcome(loadedId, editor, done),
+    );
+    if (!started) {
       setSetupErr("A roundtable is already running.");
     } else {
       setConfirmLocal(false); // run launched — disarm the local-models confirm
@@ -1320,6 +1306,8 @@ export function RoundtableView() {
     maxUsd,
     confirmLocal,
     run,
+    loadedId,
+    saveOutcome,
   ]);
 
   // Full "start over": clear any finished run AND restore the default config

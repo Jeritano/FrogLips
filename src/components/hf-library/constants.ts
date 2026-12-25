@@ -1,174 +1,92 @@
 /**
- * Static configuration for the HuggingFace library view.
- *
- * Lists below mirror the top-of-list entries on https://huggingface.co/models.
- * The "+ N" counts at the end of each section are advisory — the popover
- * expander just shows the same list as `_more` (HF doesn't expose a public
- * "all known libraries" endpoint, so we approximate it here).
- *
- * All slugs are lowercase to match HF's filter slugs (e.g. `pipeline_tag`
- * uses `text-generation`, `library` uses `mlx` / `gguf`).
+ * Fixed parts of the Hugging Face model search. The long filter lists come
+ * from the site (`api.hfFilterOptions`); `FALLBACK_OPTIONS` stands in when it
+ * can't be read.
  */
+import type { HfFilterOptions, HfOption } from "../../lib/tauri-api";
 
-export interface FilterEntry {
-  /** Slug passed to HF as a filter value. */
-  slug: string;
-  /** Human-readable label shown in the sidebar. */
-  label: string;
-}
+const named = (o: Record<string, string>): HfOption[] =>
+  Object.entries(o).map(([id, label]) => ({ id, label }));
 
-/* ── Tasks ───────────────────────────────────────────────────────────────── */
-// Top 8 visible by default, the next chunk under "+ N more".
-export const TASKS_TOP: FilterEntry[] = [
-  { slug: "text-generation", label: "Text Generation" },
-  { slug: "any-to-any", label: "Any-to-Any" },
-  { slug: "image-text-to-text", label: "Image-Text-to-Text" },
-  { slug: "image-to-text", label: "Image-to-Text" },
-  { slug: "image-to-image", label: "Image-to-Image" },
-  { slug: "text-to-image", label: "Text-to-Image" },
-  { slug: "text-to-video", label: "Text-to-Video" },
-  { slug: "text-to-speech", label: "Text-to-Speech" },
-];
-export const TASKS_MORE: FilterEntry[] = [
-  { slug: "automatic-speech-recognition", label: "Speech Recognition" },
-  { slug: "audio-to-audio", label: "Audio-to-Audio" },
-  { slug: "audio-classification", label: "Audio Classification" },
-  { slug: "voice-activity-detection", label: "Voice Activity Detection" },
-  { slug: "depth-estimation", label: "Depth Estimation" },
-  { slug: "image-classification", label: "Image Classification" },
-  { slug: "object-detection", label: "Object Detection" },
-  { slug: "image-segmentation", label: "Image Segmentation" },
-  { slug: "video-classification", label: "Video Classification" },
-  { slug: "zero-shot-image-classification", label: "Zero-Shot Image Class." },
-  { slug: "mask-generation", label: "Mask Generation" },
-  { slug: "visual-question-answering", label: "Visual Q&A" },
-  { slug: "document-question-answering", label: "Document Q&A" },
-  { slug: "image-to-3d", label: "Image-to-3D" },
-  { slug: "text-to-3d", label: "Text-to-3D" },
-  { slug: "text-classification", label: "Text Classification" },
-  { slug: "token-classification", label: "Token Classification" },
-  { slug: "table-question-answering", label: "Table Q&A" },
-  { slug: "question-answering", label: "Question Answering" },
-  { slug: "zero-shot-classification", label: "Zero-Shot Classification" },
-  { slug: "translation", label: "Translation" },
-  { slug: "summarization", label: "Summarization" },
-  { slug: "feature-extraction", label: "Feature Extraction" },
-  { slug: "text-to-audio", label: "Text-to-Audio" },
-  { slug: "sentence-similarity", label: "Sentence Similarity" },
-  { slug: "fill-mask", label: "Fill-Mask" },
-  { slug: "robotics", label: "Robotics" },
-  { slug: "reinforcement-learning", label: "Reinforcement Learning" },
-  { slug: "text-to-video", label: "Text-to-Video" },
-  { slug: "video-text-to-text", label: "Video-Text-to-Text" },
-  { slug: "image-feature-extraction", label: "Image Feature Extraction" },
-  { slug: "keypoint-detection", label: "Keypoint Detection" },
-  { slug: "graph-ml", label: "Graph ML" },
-  { slug: "tabular-classification", label: "Tabular Classification" },
-  { slug: "tabular-regression", label: "Tabular Regression" },
-  { slug: "time-series-forecasting", label: "Time-Series Forecasting" },
-  { slug: "any-to-any", label: "Any-to-Any (duplicate)" },
-];
+export const FALLBACK_OPTIONS: HfFilterOptions = {
+  tasks: named({
+    "text-generation": "Text Generation",
+    "any-to-any": "Any-to-Any",
+    "image-text-to-text": "Image-Text-to-Text",
+    "text-to-image": "Text-to-Image",
+    "text-to-speech": "Text-to-Speech",
+    "automatic-speech-recognition": "Automatic Speech Recognition",
+    "feature-extraction": "Feature Extraction",
+  }),
+  libraries: named({
+    gguf: "GGUF",
+    mlx: "MLX",
+    safetensors: "Safetensors",
+    transformers: "Transformers",
+    diffusers: "Diffusers",
+    onnx: "ONNX",
+  }),
+  apps: named({
+    ollama: "Ollama",
+    "llama.cpp": "llama.cpp",
+    "mlx-lm": "MLX LM",
+    lmstudio: "LM Studio",
+    vllm: "vLLM",
+  }),
+  providers: [],
+  languages: named({ en: "English" }),
+  licenses: named({
+    "license:apache-2.0": "apache-2.0",
+    "license:mit": "mit",
+  }),
+  other: named({
+    moe: "Mixture of Experts",
+    "4-bit": "4-bit precision",
+    "8-bit": "8-bit precision",
+  }),
+};
 
-/* ── Libraries ───────────────────────────────────────────────────────────── */
-export const LIBRARIES_TOP: FilterEntry[] = [
-  { slug: "pytorch", label: "PyTorch" },
-  { slug: "tensorflow", label: "TensorFlow" },
-  { slug: "jax", label: "JAX" },
-  { slug: "transformers", label: "Transformers" },
-  { slug: "diffusers", label: "Diffusers" },
-  { slug: "gguf", label: "GGUF" },
-  { slug: "mlx", label: "MLX" },
-  { slug: "transformers.js", label: "Transformers.js" },
-  { slug: "safetensors", label: "Safetensors" },
-  { slug: "sentence-transformers", label: "sentence-transformers" },
-  { slug: "onnx", label: "ONNX" },
-];
-export const LIBRARIES_MORE: FilterEntry[] = [
-  { slug: "peft", label: "PEFT" },
-  { slug: "openvino", label: "OpenVINO" },
-  { slug: "tensorboard", label: "TensorBoard" },
-  { slug: "candle", label: "Candle" },
-  { slug: "keras", label: "Keras" },
-  { slug: "espnet", label: "ESPnet" },
-  { slug: "stable-baselines3", label: "Stable-Baselines3" },
-  { slug: "asteroid", label: "Asteroid" },
-  { slug: "fastai", label: "fastai" },
-  { slug: "speechbrain", label: "speechbrain" },
-  { slug: "spacy", label: "spaCy" },
-  { slug: "fasttext", label: "fastText" },
-  { slug: "rust", label: "Rust" },
-  { slug: "litgpt", label: "LitGPT" },
-  { slug: "ml-agents", label: "ML-Agents" },
-  { slug: "flair", label: "Flair" },
-  { slug: "txtai", label: "txtai" },
-  { slug: "nemo", label: "NeMo" },
-  { slug: "joblib", label: "joblib" },
-  { slug: "scikit-learn", label: "scikit-learn" },
-  { slug: "tflite", label: "TFLite" },
-  { slug: "coreml", label: "Core ML" },
-  { slug: "mlx-lm", label: "MLX-LM" },
-  { slug: "exllamav2", label: "ExLlamaV2" },
-  { slug: "exllama", label: "ExLlama" },
-  { slug: "vllm", label: "vLLM (library)" },
-];
+/** Shown first in their list: what this Mac can run, then what most people
+ *  look for. The rest keeps the site's order. */
+export const FIRST: Partial<Record<keyof HfFilterOptions, string[]>> = {
+  tasks: [
+    "text-generation",
+    "image-text-to-text",
+    "any-to-any",
+    "text-to-image",
+    "text-to-speech",
+    "automatic-speech-recognition",
+    "feature-extraction",
+  ],
+  libraries: ["gguf", "mlx", "safetensors", "transformers"],
+  apps: ["ollama", "mlx-lm", "llama.cpp", "lmstudio"],
+};
 
-/* ── Apps (HF-side: these are inference apps, mostly client-side filter) ─── */
-export const APPS_TOP: FilterEntry[] = [
-  { slug: "vllm", label: "vLLM" },
-  { slug: "llama.cpp", label: "llama.cpp" },
-  { slug: "mlx-lm", label: "MLX LM" },
-  { slug: "lm-studio", label: "LM Studio" },
-  { slug: "ollama", label: "Ollama" },
-  { slug: "jan", label: "Jan" },
-  { slug: "draw-things", label: "Draw Things" },
-];
-export const APPS_MORE: FilterEntry[] = [
-  { slug: "text-generation-inference", label: "TGI" },
-  { slug: "candle", label: "Candle (App)" },
-  { slug: "exllamav2", label: "ExLlamaV2" },
-  { slug: "koboldcpp", label: "KoboldCpp" },
-  { slug: "tabby", label: "Tabby" },
-  { slug: "open-webui", label: "OpenWebUI" },
-  { slug: "msty", label: "Msty" },
-  { slug: "anything-llm", label: "AnythingLLM" },
-];
+export const RELATIONS: HfOption[] = named({
+  base: "Original",
+  finetune: "Fine-tuned",
+  quantized: "Quantized (smaller)",
+  merge: "Merged",
+  adapter: "Adapter",
+});
 
-/* ── Inference Providers ─────────────────────────────────────────────────── */
-export const PROVIDERS_TOP: FilterEntry[] = [
-  { slug: "groq", label: "Groq" },
-  { slug: "novita", label: "Novita" },
-  { slug: "cerebras", label: "Cerebras" },
-  { slug: "sambanova", label: "SambaNova" },
-  { slug: "nscale", label: "Nscale" },
-  { slug: "fal", label: "fal" },
-  { slug: "hyperbolic", label: "Hyperbolic" },
-  { slug: "together", label: "Together AI" },
-];
-export const PROVIDERS_MORE: FilterEntry[] = [
-  { slug: "replicate", label: "Replicate" },
-  { slug: "fireworks-ai", label: "Fireworks AI" },
-  { slug: "deepinfra", label: "DeepInfra" },
-  { slug: "anyscale", label: "Anyscale" },
-  { slug: "perplexity", label: "Perplexity" },
-  { slug: "mistral", label: "Mistral" },
-  { slug: "openrouter", label: "OpenRouter" },
-  { slug: "huggingface", label: "Hugging Face" },
-  { slug: "modal", label: "Modal" },
-  { slug: "runpod", label: "RunPod" },
-  { slug: "azure", label: "Azure" },
-];
-
-/* ── Parameter slider tick marks ─────────────────────────────────────────── */
-// The slider lets the user pick min/max parameter buckets. The tick array
-// drives both the rendered marks and the value→bucket mapping.
-export const PARAM_TICKS = [
-  { label: "<1B", value: 0, max: 1_000_000_000 },
-  { label: "6B", value: 1, max: 6_000_000_000 },
-  { label: "12B", value: 2, max: 12_000_000_000 },
-  { label: "32B", value: 3, max: 32_000_000_000 },
-  { label: "128B", value: 4, max: 128_000_000_000 },
-  { label: ">500B", value: 5, max: Infinity },
+/** Stops of the size slider. The first and last mean "no limit". */
+export const PARAM_STOPS = [
+  "0",
+  "1B",
+  "3B",
+  "6B",
+  "9B",
+  "12B",
+  "24B",
+  "32B",
+  "64B",
+  "128B",
+  "256B",
+  "500B",
+  "max",
 ] as const;
+export const PARAM_LAST = PARAM_STOPS.length - 1;
 
 /* ── Pipeline tag → chip colour ──────────────────────────────────────────── */
 // Loose palette inspired by HF's pipeline badges. Anything not listed falls
@@ -198,9 +116,11 @@ export const PIPELINE_COLOR: Record<string, string> = {
 };
 
 export const SORT_OPTIONS: { value: string; label: string }[] = [
-  { value: "trending", label: "Trending" },
-  { value: "createdAt", label: "Recently Created" },
-  { value: "lastModified", label: "Recently Updated" },
-  { value: "downloads", label: "Most Downloads" },
-  { value: "likes", label: "Most Likes" },
+  { value: "", label: "Trending" },
+  { value: "downloads", label: "Most downloads" },
+  { value: "likes", label: "Most likes" },
+  { value: "createdAt", label: "Recently created" },
+  { value: "lastModified", label: "Recently updated" },
+  { value: "num_parameters", label: "Largest" },
+  { value: "num_parameters:asc", label: "Smallest" },
 ];

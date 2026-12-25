@@ -37,6 +37,15 @@ const EMPTY_TOTALS: RoundtableTotals = {
   usdPartial: false,
 };
 
+/** A finished run, as handed to `start`'s `onFinished`. */
+export interface FinishedRoundtable {
+  config: RoundtableConfig;
+  turns: Turn[];
+  totals: RoundtableTotals;
+  endReason: RoundtableEndReason | null;
+  completedAt: number;
+}
+
 interface RoundtableRunCtx {
   running: boolean;
   /** Config of the active/last run (for the live view to render seats). */
@@ -46,7 +55,15 @@ interface RoundtableRunCtx {
   statusLabel: string;
   endReason: RoundtableEndReason | null;
   completedAt: number;
-  start(config: RoundtableConfig, prices: PriceTable): boolean;
+  /**
+   * `onFinished` is called once when the run ends, from this provider, so a
+   * result is saved at that moment even if the Table page is not on screen.
+   */
+  start(
+    config: RoundtableConfig,
+    prices: PriceTable,
+    onFinished?: (run: FinishedRoundtable) => void,
+  ): boolean;
   inject(text: string): void;
   stop(): void;
   clear(): void;
@@ -87,9 +104,22 @@ export function RoundtableRunProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const start = useCallback((cfg: RoundtableConfig, prices: PriceTable) => {
+  const onFinishedRef = useRef<((run: FinishedRoundtable) => void) | null>(
+    null,
+  );
+  useEffect(() => {
+    const done = onFinishedRef.current;
+    if (!completedAt || running || !config || !done) return;
+    onFinishedRef.current = null;
+    if (turns.length > 0)
+      done({ config, turns, totals, endReason, completedAt });
+  }, [completedAt, running, config, turns, totals, endReason]);
+
+  const start = useCallback<RoundtableRunCtx["start"]>((cfg, prices, onFinished) => {
     if (runningRef.current) return false;
     runningRef.current = true;
+    onFinishedRef.current = onFinished ?? null;
+    setCompletedAt(0);
     // Reset the inject buffer so a moderator turn stranded at the tail of a
     // PRIOR run (injected after its last round drained) can't bleed into this
     // run's round-0 transcript.

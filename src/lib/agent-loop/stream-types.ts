@@ -13,6 +13,9 @@ export interface StreamChatResult {
   tool_calls: ToolCall[];
   prompt_eval_count?: number;
   eval_count?: number;
+  /** The reply stopped at the length limit. A tool call cut off this way is
+   *  missing from `tool_calls`, and usually from `content` too. */
+  truncated?: boolean;
 }
 
 /** An in-flight tool call being assembled from streamed chunks. */

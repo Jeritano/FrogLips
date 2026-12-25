@@ -306,6 +306,7 @@ export function ToolApprovalDialog({
       data-testid="agent-confirm-modal"
       boxClassName={`risk-${risk}`}
       onDismiss={() => decide(false)}
+      outsideClickDismisses={false}
       autoFocus={false}
       bodyRef={bodyRef}
       bodyLabel="Request details"

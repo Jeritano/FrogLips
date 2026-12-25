@@ -1,8 +1,8 @@
 //! Browser automation tools (CDP via `chromiumoxide`).
 //!
-//! Gated behind the `browser-automation` Cargo feature. When the feature is
-//! off, every entry point returns a polite error so the rest of the build is
-//! unaffected.
+//! Behind the `browser-automation` Cargo feature, which release builds turn on.
+//! When the feature is off, every entry point returns a polite error so the
+//! rest of the build is unaffected.
 //!
 //! ## Safety model
 //!

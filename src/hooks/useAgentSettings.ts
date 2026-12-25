@@ -59,6 +59,8 @@ export interface AgentSettings {
   activePresetId: string;
   activePreset: AgentPreset | undefined;
   selectPreset: (id: string) => void;
+  /** Re-read the saved presets (they can be edited outside the chat). */
+  reloadPresets: () => void;
 }
 
 /**
@@ -117,6 +119,8 @@ export function useAgentSettings(): AgentSettings {
     setPresets(loadAllPresets());
   };
 
+  const reloadPresets = useCallback(() => setPresets(loadAllPresets()), []);
+
   return {
     allowlist,
     resetAllowlist,
@@ -133,5 +137,6 @@ export function useAgentSettings(): AgentSettings {
     activePresetId,
     activePreset,
     selectPreset,
+    reloadPresets,
   };
 }

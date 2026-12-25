@@ -1,50 +1,25 @@
-/**
- * Left-rail filter sidebar for the HF library view.
- *
- * Each section is a collapsible panel with a top-N pill list and a "+ N more"
- * popover that surfaces the rest. Multi-select is the only mode (clicking
- * the same pill twice toggles it off).
- */
-import { useState } from "react";
-import {
-  TASKS_TOP,
-  TASKS_MORE,
-  LIBRARIES_TOP,
-  LIBRARIES_MORE,
-  APPS_TOP,
-  APPS_MORE,
-  PROVIDERS_TOP,
-  PROVIDERS_MORE,
-  PARAM_TICKS,
-  type FilterEntry,
-} from "./constants";
+/** Filters of the Hugging Face search, with the choices the site offers. */
+import { useMemo, useState } from "react";
+import type { HfFilterOptions, HfOption } from "../../lib/tauri-api";
+import { FIRST, PARAM_LAST, PARAM_STOPS, RELATIONS } from "./constants";
+import type { HfFilters } from "./loader";
 
 interface Props {
-  tasks: string[];
-  libraries: string[];
-  apps: string[];
-  providers: string[];
-  paramMin: number;
-  paramMax: number;
-  onChange: (
-    next: Partial<{
-      tasks: string[];
-      libraries: string[];
-      apps: string[];
-      providers: string[];
-      paramMin: number;
-      paramMax: number;
-    }>,
-  ) => void;
+  options: HfFilterOptions;
+  filters: HfFilters;
+  onChange: (next: Partial<HfFilters>) => void;
 }
 
-/** A single pill — used inside both the top-N row and the "more" popover. */
+const TOP = 7;
+/** Longest list drawn at once; there are thousands of languages. */
+const MOST = 80;
+
 function Pill({
   entry,
   selected,
   onToggle,
 }: {
-  entry: FilterEntry;
+  entry: HfOption;
   selected: boolean;
   onToggle: () => void;
 }) {
@@ -53,7 +28,7 @@ function Pill({
       type="button"
       className={`hfl-pill ${selected ? "selected" : ""}`}
       onClick={onToggle}
-      data-testid={`hfl-pill-${entry.slug}`}
+      data-testid={`hfl-pill-${entry.id}`}
       aria-pressed={selected}
     >
       {entry.label}
@@ -61,63 +36,101 @@ function Pill({
   );
 }
 
-/** Generic section with collapse + "+ N more" expander. */
 function Section({
   title,
-  top,
-  more,
+  entries,
+  first,
   selected,
   onToggle,
+  open = false,
 }: {
   title: string;
-  top: FilterEntry[];
-  more: FilterEntry[];
+  entries: HfOption[];
+  first?: string[];
   selected: string[];
-  onToggle: (slug: string) => void;
+  onToggle: (id: string) => void;
+  open?: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
-  const [showMore, setShowMore] = useState(false);
+  const [shown, setShown] = useState(open || selected.length > 0);
+  const [all, setAll] = useState(false);
+  const [find, setFind] = useState("");
+  const { top, rest } = useMemo(() => {
+    const rank = (o: HfOption) => {
+      const i = first?.indexOf(o.id) ?? -1;
+      return i < 0 ? Number.MAX_SAFE_INTEGER : i;
+    };
+    const list = first
+      ? [...entries].sort((a, b) => rank(a) - rank(b))
+      : entries;
+    // A choice stays visible while it is on, even one the list doesn't have.
+    const on = selected
+      .filter((id) => !list.slice(0, TOP).some((o) => o.id === id))
+      .map((id) => list.find((o) => o.id === id) ?? { id, label: id });
+    return { top: [...list.slice(0, TOP), ...on], rest: list.slice(TOP) };
+  }, [entries, first, selected]);
+  const words = find.trim().toLowerCase();
+  const hits = rest.filter(
+    (o) =>
+      !words ||
+      o.label.toLowerCase().includes(words) ||
+      o.id.toLowerCase().includes(words),
+  );
+  const pill = (o: HfOption) => (
+    <Pill
+      key={o.id}
+      entry={o}
+      selected={selected.includes(o.id)}
+      onToggle={() => onToggle(o.id)}
+    />
+  );
+  if (entries.length === 0 && selected.length === 0) return null;
   return (
     <div className="hfl-section">
       <button
         type="button"
         className="hfl-section-header"
-        onClick={() => setCollapsed((v) => !v)}
-        aria-expanded={!collapsed}
+        onClick={() => setShown((v) => !v)}
+        aria-expanded={shown}
+        data-testid={`hfl-section-${title.toLowerCase().replace(/\s+/g, "-")}`}
       >
-        <span className="hfl-section-title">{title}</span>
-        <span className="hfl-caret">{collapsed ? "▸" : "▾"}</span>
+        <span className="hfl-section-title">
+          {title}
+          {selected.length > 0 && ` · ${selected.length}`}
+        </span>
+        <span className="hfl-caret">{shown ? "▾" : "▸"}</span>
       </button>
-      {!collapsed && (
+      {shown && (
         <div className="hfl-pill-list">
-          {top.map((e) => (
-            <Pill
-              key={e.slug}
-              entry={e}
-              selected={selected.includes(e.slug)}
-              onToggle={() => onToggle(e.slug)}
-            />
-          ))}
-          {more.length > 0 && (
+          {top.map(pill)}
+          {rest.length > 0 && (
             <button
               type="button"
               className="hfl-pill hfl-more"
-              onClick={() => setShowMore((v) => !v)}
+              onClick={() => setAll((v) => !v)}
               data-testid={`hfl-more-${title.toLowerCase().replace(/\s+/g, "-")}`}
             >
-              {showMore ? "− Show fewer" : `+ ${more.length}`}
+              {all ? "− Show fewer" : `+ ${rest.length.toLocaleString()}`}
             </button>
           )}
-          {showMore && (
+          {all && (
             <div className="hfl-more-popover">
-              {more.map((e) => (
-                <Pill
-                  key={`${e.slug}-${e.label}`}
-                  entry={e}
-                  selected={selected.includes(e.slug)}
-                  onToggle={() => onToggle(e.slug)}
+              {rest.length > 20 && (
+                <input
+                  type="text"
+                  className="hfl-name-filter hfl-find"
+                  placeholder={`Find in ${title.toLowerCase()}`}
+                  aria-label={`Find in ${title.toLowerCase()}`}
+                  value={find}
+                  onChange={(e) => setFind(e.target.value)}
                 />
-              ))}
+              )}
+              {hits.slice(0, MOST).map(pill)}
+              {hits.length > MOST && (
+                <span className="hfl-updated">
+                  {(hits.length - MOST).toLocaleString()} more — type to find
+                  one
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -127,8 +140,7 @@ function Section({
 }
 
 /** Two-thumb HTML range slider. The thumbs are stacked on top of each other
- *  with z-index gymnastics so the user can drag either end. We render the
- *  tick labels along the bottom. */
+ *  with z-index gymnastics so the user can drag either end. */
 function ParamSlider({
   min,
   max,
@@ -138,9 +150,20 @@ function ParamSlider({
   max: number;
   onChange: (lo: number, hi: number) => void;
 }) {
-  const last = PARAM_TICKS.length - 1;
+  const last = PARAM_LAST;
+  const range =
+    min === 0 && max === last
+      ? "Any size"
+      : min === 0
+        ? `Up to ${PARAM_STOPS[max]}`
+        : max === last
+          ? `${PARAM_STOPS[min]} or more`
+          : `${PARAM_STOPS[min]} to ${PARAM_STOPS[max]}`;
   return (
     <div className="hfl-param-slider">
+      <div className="hfl-updated" data-testid="hfl-param-range">
+        {range}
+      </div>
       <div className="hfl-param-track">
         <div
           className="hfl-param-range"
@@ -157,7 +180,7 @@ function ParamSlider({
           value={min}
           onChange={(e) => {
             const v = Number(e.target.value);
-            onChange(Math.min(v, max), max);
+            onChange(Math.min(v, max - 1), max);
           }}
           aria-label="Minimum parameters"
           data-testid="hfl-param-min"
@@ -171,7 +194,7 @@ function ParamSlider({
           value={max}
           onChange={(e) => {
             const v = Number(e.target.value);
-            onChange(min, Math.max(v, min));
+            onChange(min, Math.max(v, min + 1));
           }}
           aria-label="Maximum parameters"
           data-testid="hfl-param-max"
@@ -179,9 +202,9 @@ function ParamSlider({
         />
       </div>
       <div className="hfl-param-marks">
-        {PARAM_TICKS.map((t) => (
-          <span key={t.label} className="hfl-param-mark">
-            {t.label}
+        {[0, 3, 6, 9, last].map((i) => (
+          <span key={i} className="hfl-param-mark">
+            {PARAM_STOPS[i]}
           </span>
         ))}
       </div>
@@ -189,57 +212,92 @@ function ParamSlider({
   );
 }
 
-export function Sidebar(props: Props) {
-  const toggle = (
-    key: "tasks" | "libraries" | "apps" | "providers",
-    slug: string,
-  ) => {
-    const cur = props[key];
-    const next = cur.includes(slug)
-      ? cur.filter((s) => s !== slug)
-      : [...cur, slug];
-    props.onChange({ [key]: next });
-  };
+type ListKey =
+  "libraries" | "apps" | "providers" | "languages" | "licenses" | "other";
+
+const ACCESS: HfOption[] = [
+  { id: "open", label: "Open" },
+  { id: "gated", label: "Must accept terms" },
+];
+
+export function Sidebar({ options, filters: f, onChange }: Props) {
+  const [tag, setTag] = useState("");
+  const toggle = (key: ListKey) => (id: string) =>
+    onChange({
+      [key]: f[key].includes(id)
+        ? f[key].filter((x) => x !== id)
+        : [...f[key], id],
+    });
+  const list = (title: string, key: ListKey, open = false) => (
+    <Section
+      title={title}
+      entries={options[key]}
+      first={FIRST[key]}
+      selected={f[key]}
+      onToggle={toggle(key)}
+      open={open}
+    />
+  );
   return (
     <aside className="hfl-sidebar" data-testid="hfl-sidebar">
-      <Section
-        title="Tasks"
-        top={TASKS_TOP}
-        more={TASKS_MORE}
-        selected={props.tasks}
-        onToggle={(s) => toggle("tasks", s)}
-      />
+      {list("Format", "libraries", true)}
       <div className="hfl-section">
         <div className="hfl-section-header" aria-disabled="true">
-          <span className="hfl-section-title">Parameters</span>
+          <span className="hfl-section-title">Size (parameters)</span>
         </div>
         <ParamSlider
-          min={props.paramMin}
-          max={props.paramMax}
-          onChange={(lo, hi) => props.onChange({ paramMin: lo, paramMax: hi })}
+          min={f.paramMin}
+          max={f.paramMax}
+          onChange={(paramMin, paramMax) => onChange({ paramMin, paramMax })}
         />
       </div>
       <Section
-        title="Libraries"
-        top={LIBRARIES_TOP}
-        more={LIBRARIES_MORE}
-        selected={props.libraries}
-        onToggle={(s) => toggle("libraries", s)}
+        title="Tasks"
+        entries={options.tasks}
+        first={FIRST.tasks}
+        selected={f.task ? [f.task] : []}
+        onToggle={(id) => onChange({ task: f.task === id ? null : id })}
+        open
       />
+      {list("Apps", "apps", true)}
       <Section
-        title="Apps"
-        top={APPS_TOP}
-        more={APPS_MORE}
-        selected={props.apps}
-        onToggle={(s) => toggle("apps", s)}
+        title="Version type"
+        entries={RELATIONS}
+        selected={f.relation ? [f.relation] : []}
+        onToggle={(id) => onChange({ relation: f.relation === id ? null : id })}
       />
+      {list("Licenses", "licenses")}
+      {list("Languages", "languages")}
       <Section
-        title="Inference Providers"
-        top={PROVIDERS_TOP}
-        more={PROVIDERS_MORE}
-        selected={props.providers}
-        onToggle={(s) => toggle("providers", s)}
+        title="Access"
+        entries={ACCESS}
+        selected={f.gated === null ? [] : [f.gated ? "gated" : "open"]}
+        onToggle={(id) => {
+          const gated = id === "gated";
+          onChange({ gated: f.gated === gated ? null : gated });
+        }}
       />
+      {list("Inference providers", "providers")}
+      {list("Other", "other")}
+      <form
+        className="hfl-section"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const t = tag.trim();
+          if (t && !f.other.includes(t)) onChange({ other: [...f.other, t] });
+          setTag("");
+        }}
+      >
+        <input
+          type="text"
+          className="hfl-name-filter hfl-find"
+          placeholder="Add any tag, e.g. code"
+          aria-label="Add any tag"
+          value={tag}
+          onChange={(e) => setTag(e.target.value)}
+          data-testid="hfl-tag"
+        />
+      </form>
     </aside>
   );
 }

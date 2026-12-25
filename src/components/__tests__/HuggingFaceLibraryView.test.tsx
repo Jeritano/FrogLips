@@ -1,344 +1,217 @@
-/**
- * Tests for the new HuggingFaceLibraryView.
- *
- * We mount the view directly (NOT through ModelBrowser) so we can drive
- * the props in isolation. The Hugging Face command is stubbed to return
- * predictable repos and record the requests we can assert on. The webview
- * itself never fetches the catalog.
- */
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+/** The Hugging Face search on its own; the commands are stubbed. */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-
-import { HuggingFaceLibraryView } from "../HuggingFaceLibraryView";
-import { hfCalls, setHfAnswers } from "./hf-command-stub";
+import { createRoot, type Root } from "react-dom/client";
+import {
+  HuggingFaceLibraryView,
+  type HuggingFaceLibraryViewProps,
+} from "../HuggingFaceLibraryView";
+import { hfQueries, setHfAnswers } from "./hf-command-stub";
 
 vi.mock("../../lib/tauri-api", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../lib/tauri-api")>();
-  const hf = await import("./hf-command-stub");
-  return {
-    ...real,
-    api: { ...real.api, hfListModels: hf.hfListModels, hfRepoFiles: hf.hfRepoFiles },
-  };
+  const { hfCommands } = await import("./hf-command-stub");
+  return { ...real, api: { ...real.api, ...hfCommands } };
 });
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-const SAMPLE_MODELS = [
-  {
-    id: "mlx-community/Llama-3.2-3B-Instruct",
-    downloads: 12000,
-    likes: 45,
-    tags: ["mlx"],
-    pipeline_tag: "text-generation",
-    lastModified: "2025-04-01T00:00:00Z",
-  },
-  {
-    id: "bartowski/Mistral-7B-Instruct-GGUF",
-    downloads: 80000,
-    likes: 320,
-    tags: ["gguf"],
-    pipeline_tag: "text-generation",
-    lastModified: "2025-03-01T00:00:00Z",
-  },
-  {
-    id: "meta-llama/Llama-3.1-70B-Instruct",
-    downloads: 50000,
-    likes: 800,
-    tags: ["transformers", "safetensors"],
-    pipeline_tag: "text-generation",
-    lastModified: "2025-02-01T00:00:00Z",
-  },
-  {
-    id: "stabilityai/stable-diffusion-xl",
-    downloads: 9000,
-    likes: 150,
-    tags: ["diffusers"],
-    pipeline_tag: "text-to-image",
-    lastModified: "2025-01-01T00:00:00Z",
-  },
-  {
-    id: "test/tts-model-1B",
-    downloads: 700,
-    likes: 12,
-    tags: ["transformers"],
-    pipeline_tag: "text-to-speech",
-    lastModified: "2024-12-01T00:00:00Z",
-  },
-];
-
-/** Answers the app's HF catalog command; `calls` holds the full URLs. */
-function mockFetch() {
-  setHfAnswers({ models: SAMPLE_MODELS, total: 2898041 });
-  globalThis.fetch = vi.fn(async () => {
-    throw new Error("the webview must not fetch HF directly");
-  }) as unknown as typeof fetch;
-  return { calls: hfCalls };
-}
-
-async function flush() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-}
-
-function mountView(
-  extra: Partial<React.ComponentProps<typeof HuggingFaceLibraryView>> = {},
-) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  const props: React.ComponentProps<typeof HuggingFaceLibraryView> = {
-    installedMlxIds: new Set<string>(),
-    onPull: vi.fn(),
-    onRequestRemove: vi.fn(),
-    onViewGguf: vi.fn(),
-    onOpenHf: vi.fn(),
-    pulling: null,
-    done: new Set<string>(),
-    errors: new Map<string, string>(),
-    confirmDelete: null,
-    ...extra,
-  };
-  return { container, root, props };
-}
+const model = (id: string, tags: string[]) => ({
+  id,
+  tags,
+  downloads: 1200,
+  likes: 4,
+});
+const MLX = model("mlx-community/Llama-3B", ["mlx"]);
+const GGUF = model("bartowski/Mistral-7B-GGUF", ["gguf", "license:mit"]);
+const PLAIN = { ...model("meta/Big-70B", ["transformers"]), gated: "manual" };
 
 describe("HuggingFaceLibraryView", () => {
+  let box: HTMLDivElement;
+  let root: Root;
+  let props: HuggingFaceLibraryViewProps;
+
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    box = document.createElement("div");
+    document.body.appendChild(box);
+    root = createRoot(box);
+    props = {
+      installedMlxIds: new Set(),
+      installedOllamaIds: new Set(),
+      onPull: vi.fn(),
+      onPullOllama: vi.fn(),
+      onStop: vi.fn(),
+      onRequestRemove: vi.fn(),
+      onOpenHf: vi.fn(),
+      pulling: null,
+      pullProgress: null,
+      done: new Set(),
+      errors: new Map(),
+      confirmDelete: null,
+      gguf: {
+        installed: [],
+        trees: new Map(),
+        downloads: new Set(),
+        progress: new Map(),
+        deleting: null,
+        onToggleRepo: vi.fn(),
+        onDownloadFile: vi.fn(),
+        onDeleteFile: vi.fn(),
+      },
+    };
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    box.remove();
     vi.useRealTimers();
   });
 
-  it("renders sidebar + toolbar skeleton on first mount, then cards once fetch resolves", async () => {
-    const { calls } = mockFetch();
-    const { container, root, props } = mountView();
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    // Toolbar + sidebar are present immediately.
-    expect(
-      container.querySelector('[data-testid="hfl-sidebar"]'),
-    ).not.toBeNull();
-    expect(
-      container.querySelector('[data-testid="model-search"]'),
-    ).not.toBeNull();
-    expect(container.querySelector('[data-testid="hfl-sort"]')).not.toBeNull();
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    await flush();
-    // After settle, the five cards render and skeletons disappear.
-    const cards = container.querySelectorAll('[data-testid="hf-model-card"]');
-    expect(cards.length).toBe(SAMPLE_MODELS.length);
-    expect(container.querySelector('[data-testid="hfl-skeleton"]')).toBeNull();
-    // Initial fetch URL is to the HF /api/models endpoint.
-    expect(calls.some((u) => u.includes("/api/models?"))).toBe(true);
-    expect(globalThis.fetch).not.toHaveBeenCalled();
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("library filter pill flows into the HF `filter=…` URL param", async () => {
-    const { calls } = mockFetch();
-    const { container, root, props } = mountView();
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    const initialLen = calls.length;
-    // Click the MLX pill in the Libraries section.
-    const mlxPill = container.querySelector(
-      '[data-testid="hfl-pill-mlx"]',
-    ) as HTMLButtonElement;
-    expect(mlxPill).not.toBeNull();
-    await act(async () => {
-      mlxPill.click();
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    expect(calls.length).toBeGreaterThan(initialLen);
-    const last = calls[calls.length - 1];
-    expect(last).toContain("filter=mlx");
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("sort dropdown change re-fetches with the right sort param", async () => {
-    const { calls } = mockFetch();
-    const { container, root, props } = mountView();
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    const before = calls.length;
-    const sortSel = container.querySelector(
-      '[data-testid="hfl-sort"]',
-    ) as HTMLSelectElement;
-    await act(async () => {
-      sortSel.value = "downloads";
-      sortSel.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    expect(calls.length).toBeGreaterThan(before);
-    const last = calls[calls.length - 1];
-    expect(last).toContain("sort=downloads");
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("inference toggle adds inference=warm to the URL", async () => {
-    const { calls } = mockFetch();
-    const { container, root, props } = mountView();
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    const before = calls.length;
-    const toggle = container.querySelector(
-      '[data-testid="hfl-inference-toggle"]',
-    ) as HTMLInputElement;
-    await act(async () => {
-      toggle.click();
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    expect(calls.length).toBeGreaterThan(before);
-    expect(calls[calls.length - 1]).toContain("inference=warm");
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
-  it("clicking a GGUF repo card hits onViewGguf, MLX card hits onPull", async () => {
-    mockFetch();
-    const onPull = vi.fn();
-    const onViewGguf = vi.fn();
-    const { container, root, props } = mountView({ onPull, onViewGguf });
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-
-    const mlxBtn = container.querySelector(
-      '[data-testid="hfl-action-mlx-community/Llama-3.2-3B-Instruct"]',
-    ) as HTMLButtonElement;
-    const ggufBtn = container.querySelector(
-      '[data-testid="hfl-action-bartowski/Mistral-7B-Instruct-GGUF"]',
-    ) as HTMLButtonElement;
-    expect(mlxBtn?.textContent).toContain("Pull");
-    expect(ggufBtn?.textContent).toContain("View files");
-    await act(async () => {
-      mlxBtn.click();
-    });
-    await act(async () => {
-      ggufBtn.click();
-    });
-    expect(onPull).toHaveBeenCalledWith("mlx-community/Llama-3.2-3B-Instruct");
-    expect(onViewGguf).toHaveBeenCalledWith(
-      "bartowski/Mistral-7B-Instruct-GGUF",
+  const at = <T extends HTMLElement = HTMLElement>(id: string) =>
+    box.querySelector<T>(`[data-testid="${id}"]`);
+  const cards = () => [
+    ...box.querySelectorAll<HTMLElement>('[data-testid="hf-model-card"]'),
+  ];
+  const button = (el: Element | null, text: string) =>
+    [...(el?.querySelectorAll("button") ?? [])].find((b) =>
+      b.textContent?.includes(text),
     );
+  async function settle() {
     await act(async () => {
-      root.unmount();
+      await vi.advanceTimersByTimeAsync(400);
     });
-    container.remove();
+  }
+  async function show(extra: Partial<HuggingFaceLibraryViewProps> = {}) {
+    props = { ...props, ...extra };
+    await act(async () => root.render(<HuggingFaceLibraryView {...props} />));
+    await settle();
+  }
+  async function click(el: Element | null | undefined) {
+    expect(el).toBeTruthy();
+    await act(async () => (el as HTMLElement).click());
+    await settle();
+  }
+  async function type(el: HTMLInputElement | null, value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(el, value);
+      el!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await settle();
+  }
+
+  it("shows the models and the site's own count", async () => {
+    setHfAnswers({ models: [MLX, GGUF, PLAIN], total: 36987 });
+    await show();
+    expect(cards()).toHaveLength(3);
+    expect(at("hfl-total")?.textContent).toBe((36987).toLocaleString());
+    expect(at("hfl-skeleton")).toBeNull();
+    expect(hfQueries).toHaveLength(1);
+    expect(cards()[1].textContent).toContain("mit");
+    expect(cards()[2].textContent).toContain("must accept terms");
   });
 
-  it("ggufMode renders the View files expander instead of Pull and locks the GGUF library chip on", async () => {
-    const { calls } = mockFetch();
-    const onExpandRepo = vi.fn();
-    const ggufContext: React.ComponentProps<
-      typeof HuggingFaceLibraryView
-    >["ggufContext"] = {
-      installed: [],
-      trees: new Map(),
-      downloads: new Set<string>(),
-      progress: new Map(),
-      errors: new Map<string, string>(),
-      confirmDelete: null,
-      deleting: null,
-      onExpandRepo,
-      onCollapseRepo: vi.fn(),
-      onDownloadFile: vi.fn(),
-      onDeleteFile: vi.fn(),
+  it("has the site apply each filter, and clears them all", async () => {
+    setHfAnswers({ models: [GGUF] });
+    await show();
+    await click(at("hfl-pill-gguf"));
+    await click(at("hfl-pill-ollama"));
+    await click(at("hfl-pill-text-generation"));
+    await click(at("hfl-inference-toggle"));
+    await type(at<HTMLInputElement>("model-search"), "coder");
+    await type(at<HTMLInputElement>("hfl-author"), "Qwen");
+    await type(at<HTMLInputElement>("hfl-tag"), "custom-tag");
+    await act(async () => at("hfl-tag")!.closest("form")!.requestSubmit());
+    await act(async () => {
+      const sort = at<HTMLSelectElement>("hfl-sort")!;
+      sort.value = "downloads";
+      sort.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+    expect(hfQueries[hfQueries.length - 1]).toMatchObject({
+      search: "coder",
+      author: "Qwen",
+      filter: ["gguf", "custom-tag"],
+      apps: ["ollama"],
+      task: "text-generation",
+      inference: true,
+      sort: "downloads",
+    });
+    await click(at("hfl-clear"));
+    expect(hfQueries[hfQueries.length - 1]).toMatchObject({
+      search: "",
+      author: "",
+      filter: [],
+      apps: [],
+      task: null,
+      inference: false,
+      sort: "downloads",
+    });
+  });
+
+  it("goes on where the last page ended", async () => {
+    setHfAnswers({ models: [MLX], more: [MLX, GGUF] });
+    await show();
+    await click(at("hfl-load-more"));
+    expect(hfQueries[hfQueries.length - 1]?.cursor).toBe("page-2");
+    expect(cards()).toHaveLength(2);
+    expect(at("hfl-load-more")).toBeNull();
+  });
+
+  it("says why a search failed and tries again", async () => {
+    setHfAnswers({ error: "Hugging Face returned HTTP 503" });
+    await show();
+    expect(box.querySelector(".hfl-error")?.textContent).toContain("503");
+    setHfAnswers({ models: [MLX] });
+    await click(button(box.querySelector(".hfl-error"), "Retry"));
+    expect(cards()).toHaveLength(1);
+    expect(box.querySelector(".hfl-error")).toBeNull();
+  });
+
+  it("offers what each format allows", async () => {
+    setHfAnswers({ models: [MLX, GGUF, PLAIN] });
+    await show();
+    await click(button(cards()[0], "Download"));
+    expect(props.onPull).toHaveBeenCalledWith(MLX.id);
+    await click(button(cards()[1], "View files"));
+    expect(props.gguf.onToggleRepo).toHaveBeenCalledWith(GGUF.id);
+    await click(button(cards()[2], "Find versions"));
+    expect(hfQueries[hfQueries.length - 1]?.filter).toEqual([
+      `base_model:quantized:${PLAIN.id}`,
+    ]);
+    await show({ pulling: MLX.id });
+    await click(button(cards()[0], "Stop"));
+    expect(props.onStop).toHaveBeenCalledWith(MLX.id);
+  });
+
+  it("downloads a file into Ollama or for the built-in engine", async () => {
+    setHfAnswers({ models: [GGUF] });
+    const one = "Mistral-7B.Q4_K_M.gguf";
+    const part = "Q8/Mistral-7B.Q8_0-00001-of-00002.gguf";
+    const file = (path: string) => ({ type: "file" as const, path, size: 2e9 });
+    const gguf = {
+      ...props.gguf,
+      trees: new Map([[GGUF.id, [file(one), file(part)]]]),
     };
-    const { container, root, props } = mountView({
-      ggufMode: true,
-      ggufContext,
-    });
-    await act(async () => {
-      root.render(<HuggingFaceLibraryView {...props} />);
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    await flush();
-    await flush();
+    await show({ gguf });
+    await click(at(`gguf-ollama-${GGUF.id}-${one}`));
+    expect(props.onPullOllama).toHaveBeenCalledWith(`hf.co/${GGUF.id}:Q4_K_M`);
+    expect(at(`gguf-ollama-${GGUF.id}-${part}`)).toBeNull();
+    await click(at(`gguf-download-${GGUF.id}-${part}`));
+    expect(gguf.onDownloadFile).toHaveBeenCalledWith(GGUF.id, part);
 
-    // The initial fetch should have filter=gguf locked on by the ggufMode
-    // path (initialLibraries defaults to ["gguf"]).
-    expect(calls.some((u) => u.includes("filter=gguf"))).toBe(true);
-
-    // The GGUF pill in the Libraries section should be marked selected.
-    const ggufPill = container.querySelector(
-      '[data-testid="hfl-pill-gguf"]',
-    ) as HTMLButtonElement;
-    expect(ggufPill).not.toBeNull();
-    expect(ggufPill.getAttribute("aria-pressed")).toBe("true");
-
-    // For a repo carrying the gguf tag (bartowski/...-GGUF), the action
-    // button label is "View files ▾" instead of "Pull".
-    const ggufBtn = container.querySelector(
-      '[data-testid="hfl-action-bartowski/Mistral-7B-Instruct-GGUF"]',
-    ) as HTMLButtonElement;
-    expect(ggufBtn).not.toBeNull();
-    expect(ggufBtn.textContent).toContain("View files");
-    expect(ggufBtn.textContent).not.toContain("Pull");
-
-    // Clicking the View files button asks the parent to expand the repo;
-    // the parent owns the tree map so the call routes through ggufContext.
-    await act(async () => {
-      ggufBtn.click();
+    await show({
+      installedOllamaIds: new Set([`hf.co/${GGUF.id}:q4_k_m`]),
+      gguf: { ...gguf, downloads: new Set([`${GGUF.id}/${part}`]) },
     });
-    expect(onExpandRepo).toHaveBeenCalledWith(
-      "bartowski/Mistral-7B-Instruct-GGUF",
+    expect(at(`gguf-file-${GGUF.id}-${one}`)?.textContent).toContain(
+      "in Ollama",
     );
-
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
+    await click(at(`gguf-download-${GGUF.id}-${part}`));
+    expect(props.onStop).toHaveBeenCalledWith(`${GGUF.id}/${part}`);
   });
 });

@@ -6,6 +6,76 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.39] — 2026-12-25
+
+Pages keep working when you leave them, the agent saves files where you expect,
+and the model search shows what Hugging Face and Ollama really offer.
+
+### Added
+
+- **Hugging Face search with the site's own filters**: format, size, task, app,
+  version type, license, language, access, inference provider, publisher, or any
+  other tag. Hugging Face applies them, so the count is right and **Load more**
+  goes on through all the results.
+- **Get in Ollama** on the files of a GGUF model: Ollama downloads that version
+  straight from Hugging Face, and you can chat with it or use it in agent mode.
+  Files split into parts have no such button, because Ollama does not take them.
+- **Find versions** on a model this Mac can't run as it is searches for its
+  quantized versions.
+- **Ollama search is live**: it searches ollama.com, models shared by its users
+  included, with the site's ability filters and newest-first order.
+  **Choose version** lists every version of a model with its size and context
+  window, so a model that also runs in the cloud can now be downloaded too.
+- A **Stop** button on model downloads.
+- **Browser tools for the agent** (open a page, read it, click, fill in, take a
+  screenshot) are now part of the released app. They were listed before but
+  always answered that they were not in this build. They need Chrome or Chromium
+  on your Mac, and reach public websites only.
+
+### Fixed
+
+- Every page keeps working when you leave it. A chat reply or agent run used to
+  stop when you opened another page; now it carries on, a dot on Chat shows it
+  is running, and a question it needs answered appears on whichever page you are
+  on. An open flow, a card test, a half-filled form and an indexing result are
+  still there when you return.
+- A finished Table run is saved when it ends, not when you next open Table.
+- A file the agent names without a folder is saved in the workspace, or in your
+  home folder when none is chosen. Froglips opened from Finder used to look for
+  it at the top of the disk, where nothing can be saved. The chat shows the full
+  path of the file.
+- Writing, moving or copying a file makes the folders that are missing on the way
+  to it, and `make_dir` can make several levels at once.
+- Shell commands start in your home folder when no workspace is chosen, and may
+  be up to 16 KiB long (4 KiB before).
+- In agent mode an empty reply no longer ends the run silently. The model is
+  asked again up to twice, and then the chat says what happened.
+- Small local models often get the format of a file-writing request wrong, or
+  paste the file into the chat. In agent mode, when you name one new file and the
+  reply holds its whole contents, Froglips now asks to write that file itself.
+  You approve it as usual, and a file that already exists is never replaced this
+  way.
+- In other cases a model that pastes or only describes a file you asked for gets
+  up to two reminders to write it. If none was written, the chat says so, and
+  offers to save pasted code.
+- An agent on a local model can write longer files in one go: the default reply
+  limit went from 4,096 to up to 8,192 tokens, at most half the context window.
+  Your own **Max tokens** setting still wins.
+- A long file being written is no longer cut off after two minutes of silence,
+  and after 30 seconds with nothing new the chat says the model is still working.
+- The save button on code blocks opens a save dialog. It is labelled **Save**.
+- Large model downloads no longer fail after 30 minutes, and the model library
+  stays open when a download ends or a model is removed.
+- A click outside an approval or a question from the model no longer answers it
+  with "no"; use its buttons or Escape.
+- After you refuse a request, the app no longer tells the model to try again.
+- macOS no longer changes names you type in search and other one-line boxes
+  (`bartowski` became `Bartowski`, which finds nothing).
+- GGUF files kept in folders of a Hugging Face model are listed and can be
+  downloaded.
+- The Ollama list shows sizes, abilities and download counts again after a change
+  to ollama.com.
+
 ## [0.14.38] — 2026-12-22
 
 Security hardening release. The shell sandbox now refuses commands' writes to

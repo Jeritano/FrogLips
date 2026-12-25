@@ -22,6 +22,7 @@ import type {
   ToolResult,
 } from "./types";
 import { TOOLS } from "./tools";
+import { REGISTRY_BY_NAME } from "./tool-registry";
 import {
   DANGEROUS_TOOLS,
   CU_SCREENSHOT_TOOL,
@@ -59,6 +60,12 @@ import {
 } from "./permissions";
 import { buildSystemPrompt } from "./system-prompt";
 import { classifyToolFitness } from "../model-capabilities";
+import {
+  fileSizedBlocks,
+  leavesFileUnwritten,
+  pastedNewFile,
+  requestedNewFile,
+} from "../unsaved-code";
 import { applyContextBudget } from "./context-manager";
 import { streamAgentChat } from "./agent-chat";
 import {
@@ -457,6 +464,13 @@ const DEDUPE_HISTORY = 3;
 // preamble with ZERO tool calls (and zero tools all run) before accepting the
 // text as final. Bounded so a model that genuinely can't act still exits.
 const MAX_NARRATION_NUDGES = 2;
+
+// How many times in a row a run asks again after an empty reply, or one cut off
+// at the length limit before it said or did anything. Both usually mean a tool
+// call the backend dropped: malformed JSON, or cut off halfway.
+const MAX_EMPTY_REPLY_RETRIES = 2;
+// A reply cut off at the limit has already taken a minute or more; one more try.
+const MAX_CUT_REPLY_RETRIES = 1;
 
 // Max read-only tool calls executed concurrently in one turn's prefetch
 // (opt #1). Bounded so a turn that issues many reads doesn't slam the IPC
@@ -1203,6 +1217,18 @@ async function runLeasedAgentLoop(
   // Bounded counter for the narrate-without-acting guard (see the
   // toolCalls.length === 0 branch).
   let narrationNudges = 0;
+  let emptyReplies = 0;
+  // The model has called a tool that is not known to be read-only. If that was
+  // denied or failed, a reminder to write the file would argue with the user.
+  let triedToAct = false;
+  // The person said no to the last request they were shown. The model is then
+  // not told to act.
+  let refusedByPerson = false;
+  // The next reply is asked for as a plain code block, with no tools offered.
+  let codeBlockOnly = false;
+  // The file written from a pasted reply, once that has been started.
+  let writingForModel: string | null = null;
+  const isChatRun = opts.origin?.kind === "chat";
   // Item 5: per-run "trust this task" approval. Flipped on when a confirmation
   // decision returns `trustRun: true` (the user ticked "Allow all remaining
   // actions for this task" at a modal). Once set, this run auto-approves its
@@ -1340,6 +1366,7 @@ async function runLeasedAgentLoop(
         tool_calls: ToolCall[];
         prompt_eval_count?: number;
         eval_count?: number;
+        truncated?: boolean;
       };
       // Streaming contract (perf review 2026-06-09, finding C1): in-flight text
       // travels ONLY through `onAssistantDelta`; `onUpdate` fires on structural
@@ -1354,7 +1381,7 @@ async function runLeasedAgentLoop(
         result = await streamAgentChat(
           opts,
           sentMessages,
-          tools,
+          codeBlockOnly ? [] : tools,
           signal,
           (delta) => {
             onAssistantDelta?.(delta);
@@ -1400,8 +1427,163 @@ async function runLeasedAgentLoop(
         toolCalls = [toolCalls[0]];
       }
       const preludeText = result.content;
+      codeBlockOnly = false;
+
+      // The user named a new file and the reply holds its whole contents, but
+      // the model did not (or could not) call write_file: make the call for it.
+      // It goes through the same permission, approval and undo steps as the
+      // model's own, and never replaces a file that already exists.
+      const mayWriteForModel =
+        isChatRun && !triedToAct && isToolPermitted(permissions, "write_file");
+      let fileInTheWay = false;
+      if (mayWriteForModel && toolCalls.length === 0 && !result.truncated) {
+        const file = pastedNewFile(preludeText, opts.requestText ?? "");
+        const isNew =
+          file !== null &&
+          (await api.agentFileExists(file.path).then(
+            (r) => !r.exists,
+            () => false,
+          ));
+        if (signal.aborted) return null;
+        fileInTheWay = file !== null && !isNew;
+        if (file && isNew) {
+          writingForModel = file.path;
+          toolCalls = [
+            {
+              id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`,
+              type: "function",
+              function: { name: "write_file", arguments: { ...file } },
+            },
+          ];
+        }
+      }
+
+      // The pasted file is written and the model has nothing to add.
+      if (
+        writingForModel !== null &&
+        metrics.mayHaveWritten &&
+        toolCalls.length === 0 &&
+        !preludeText.trim()
+      ) {
+        const done = `Wrote ${writingForModel}.`;
+        msgs.push({
+          _tmpKey: makeTmpKey(),
+          conversation_id: opts.conversationId,
+          role: "assistant",
+          content: done,
+        });
+        onUpdate([...msgs]);
+        onStatusChange("done");
+        return done;
+      }
+
+      if (toolCalls.length === 0 && !preludeText.trim()) {
+        emptyReplies++;
+        const retries = result.truncated
+          ? MAX_CUT_REPLY_RETRIES
+          : MAX_EMPTY_REPLY_RETRIES;
+        if (emptyReplies <= retries) {
+          metrics.retries++;
+          // A small model that got the call's format wrong tends to do so
+          // again, so the last try asks for the file as plain text.
+          const newFile =
+            mayWriteForModel && emptyReplies === retries
+              ? requestedNewFile(opts.requestText ?? "")
+              : null;
+          codeBlockOnly = newFile !== null;
+          msgs.push({
+            _tmpKey: makeTmpKey(),
+            conversation_id: opts.conversationId,
+            role: "system",
+            content: newFile
+              ? "[agent-loop] Your reply was empty, so nothing happened. Do not call a tool this time. " +
+                `Reply with the complete contents of ${newFile} in ONE code block and nothing else.`
+              : result.truncated
+              ? "[agent-loop] Your reply hit the length limit before it was complete, so nothing happened. " +
+                "Keep it shorter: call the tool straight away, and write a long file in parts " +
+                "(write_file for the first part, then edit_file to add the rest)."
+              : "[agent-loop] Your reply was empty, so nothing happened. " +
+                "If you meant to call a tool, call it again now with valid JSON arguments. " +
+                "Otherwise answer in plain text.",
+          });
+          onUpdate([...msgs]);
+          onStatusChange("thinking");
+          continue;
+        }
+        // Still nothing. A chat says so; other callers get the empty result
+        // they already handle.
+        if (isChatRun) {
+          const notice =
+            (result.truncated
+              ? "[The model ran to its length limit without finishing a reply, so the run stopped. "
+              : `[The model sent ${emptyReplies} empty replies in a row, so the run stopped. `) +
+            (metrics.mayHaveWritten
+              ? "What its earlier steps did is kept. "
+              : "No file was written. ") +
+            (result.truncated
+              ? "Send your message again, ask for a smaller piece, or raise Max tokens in this chat's parameters.]"
+              : "Send your message again, or try a model that is better at using tools.]");
+          msgs.push({
+            _tmpKey: makeTmpKey(),
+            conversation_id: opts.conversationId,
+            role: "assistant",
+            content: notice,
+          });
+          onUpdate([...msgs]);
+          onStatusChange("done");
+          return notice;
+        }
+      } else {
+        emptyReplies = 0;
+        triedToAct ||= toolCalls.some(
+          (tc) =>
+            REGISTRY_BY_NAME.get(tc.function?.name ?? "")?.sideEffect !==
+            "read",
+        );
+      }
 
       if (toolCalls.length === 0) {
+        // Pasted or described instead of written: the user asked for a file,
+        // but nothing was called. Chat runs only; a Flow card's code is often
+        // its answer.
+        if (
+          isChatRun &&
+          canWriteFile &&
+          !triedToAct &&
+          narrationNudges < MAX_NARRATION_NUDGES &&
+          leavesFileUnwritten(preludeText, opts.requestText ?? "")
+        ) {
+          narrationNudges++;
+          // Models that cannot make the call write it out in some form of
+          // their own. For one new file, the plain contents are enough.
+          const newFile =
+            mayWriteForModel && !fileInTheWay
+              ? requestedNewFile(opts.requestText ?? "")
+              : null;
+          codeBlockOnly = newFile !== null;
+          msgs.push({
+            _tmpKey: makeTmpKey(),
+            conversation_id: opts.conversationId,
+            role: "assistant",
+            content: preludeText,
+          });
+          msgs.push({
+            _tmpKey: makeTmpKey(),
+            conversation_id: opts.conversationId,
+            role: "system",
+            content: newFile
+              ? "[agent-loop] NO file was written. Do not call a tool this time. " +
+                `Reply with the complete contents of ${newFile} in ONE code block and nothing else.`
+              : (fileSizedBlocks(preludeText).length > 0
+                ? "[agent-loop] You pasted the code into your reply, so NO file was written. "
+                : "[agent-loop] You only talked about the file, so NO file was written. ") +
+              "Call write_file now with `path` and the full file text in `content`. " +
+              "Do not put the code in your reply.",
+          });
+          onUpdate([...msgs]);
+          onStatusChange("thinking");
+          continue;
+        }
         // Narrate-without-acting guard: a coding agent that returns ONLY a
         // "let me fix X:" / "I'll work on Y:" preamble with NO tool call — and
         // has made ZERO tool calls the whole run — is not finished, it's stuck
@@ -1429,6 +1611,7 @@ async function runLeasedAgentLoop(
           : metrics.toolCalls === 0;
         if (
           canWriteFile &&
+          !refusedByPerson &&
           narrationRecoveryEligible &&
           narrationNudges < MAX_NARRATION_NUDGES &&
           looksLikeActionPreamble(preludeText)
@@ -1454,6 +1637,7 @@ async function runLeasedAgentLoop(
           onStatusChange("thinking");
           continue;
         }
+        if (result.truncated) opts.onReplyCut?.();
         // Final text response
         const finalMsg: Message = {
           _tmpKey: makeTmpKey(),
@@ -1876,6 +2060,7 @@ async function runLeasedAgentLoop(
             const auditReason = VALID_DENY_REASONS.has(rawReason)
               ? rawReason
               : "user_deny";
+            refusedByPerson = auditReason === "user_deny";
             // The model sees one learnable error class; the detailed reason
             // lives in the audit row.
             refuse(
@@ -1895,6 +2080,7 @@ async function runLeasedAgentLoop(
           }
           auditApproval = "user_allowed";
           personApproved = decision.reason === "user_allow";
+          refusedByPerson = false;
           // Run-scoped; never persisted.
           if (decision.trustRun && risk === "normal") trustRun = true;
           const routine = decision.remember
@@ -2225,6 +2411,8 @@ async function runLeasedAgentLoop(
           ) {
             writeCallCount++;
           }
+          if (REGISTRY_BY_NAME.get(fnName)?.sideEffect !== "read")
+            metrics.mayHaveWritten = true;
         }
 
         // Consecutive-error budget: a real failure (error outcome) bumps the

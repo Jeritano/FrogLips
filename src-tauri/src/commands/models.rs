@@ -7,6 +7,10 @@ use super::{blocking, map_err, validate_hf_repo, validate_ollama_name, NativeHan
 use crate::models::ModelEntry;
 use crate::{gguf, models, native_inference, ollama_library};
 
+/// Large models take hours on a slow connection. This only ends a download
+/// that is stuck for good; the user can stop one at any time.
+const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// Serializes `native_load_model` calls. The heavy `NativeRuntime::load`
 /// (a ~10 s `load_model_from_hf`) runs OUTSIDE the `NativeHandle` state
 /// lock so reads of the current model stay responsive during a load.
@@ -252,12 +256,33 @@ mod strip_tests {
         assert!(!clean.contains("50%"), "{clean:?}");
         assert!(clean.contains("success"), "{clean:?}");
     }
+
+    #[test]
+    fn pull_progress_reads_as_plain_text() {
+        for (frame, shown) in [
+            (
+                "pulling 542b86d51bcb:  42% ▕███████   ▏ 284 MB/674 MB   97 MB/s      3spulling manifest",
+                "42% · 284 MB/674 MB · 97 MB/s · 3s left",
+            ),
+            (
+                "pulling 6a0746a1ec1a:   0% ▕   ▏ 1.2 MB/ 4.7 GB",
+                "0% · 1.2 MB",
+            ),
+            (
+                "pulling abc: 7% ▕█ ▏ 1.2 GB/14 GB  110 MB/s   1m56s",
+                "7% · 1.2 GB/14 GB · 110 MB/s · 1m56s left",
+            ),
+            ("pulling manifest \u{280B}", "pulling manifest"),
+            ("verifying sha256 digest", "verifying sha256 digest"),
+        ] {
+            assert_eq!(super::pull_status(frame), shown);
+        }
+    }
 }
 
 /// Live progress for an `ollama pull`, emitted on `app` as
 /// `ollama-pull-progress`. `percent` is parsed from the CLI's `NN%` frame
-/// when present; `status` is the ANSI-stripped frame text (carries the
-/// human-readable `5.7 GB / 23 GB · 126 MB/s · 2m24s` tail).
+/// when present; `status` is what [`pull_status`] makes of the frame.
 #[derive(Debug, serde::Serialize, Clone)]
 pub struct OllamaPullProgress {
     pub name: String,
@@ -292,6 +317,30 @@ fn parse_pull_percent(line: &str) -> Option<u8> {
         .map(|p| p.min(100) as u8)
 }
 
+static PULL_FRAME_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r"^pulling \w+:\s*(\d{1,3}%)\s*▕[^▏]*▏\s*([\d.]+ [KMGT]?B(?:/[\d.]+ [KMGT]?B)?)(?:\s+([\d.]+ [KMGT]?B/s))?(?:\s+((?:\d+[hms])+))?",
+    )
+    .expect("pull frame regex compiles")
+});
+
+/// The text shown for one cleaned frame of `ollama pull`: a line with a drawn
+/// bar becomes `42% · 284 MB/674 MB · 97 MB/s · 3s left`, without the start of
+/// the next redraw that can be stuck to its end.
+fn pull_status(line: &str) -> String {
+    let Some(c) = PULL_FRAME_RE.captures(line) else {
+        return line
+            .trim_end_matches(|c: char| ('\u{2800}'..='\u{28FF}').contains(&c) || c == ' ')
+            .to_string();
+    };
+    let part = |i: usize| c.get(i).map(|m| m.as_str().to_string());
+    [part(1), part(2), part(3), part(4).map(|t| t + " left")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Clean one raw frame and emit it as `ollama-pull-progress`. Emits on any
 /// percent change, else throttles to ~10 Hz so the speed/ETA tail can still
 /// update without flooding the IPC channel.
@@ -308,6 +357,10 @@ fn emit_pull_frame(
         return;
     }
     let percent = parse_pull_percent(line);
+    // Every redraw repeats the parts that are done; they would make the bar jump.
+    if percent == Some(100) {
+        return;
+    }
     let percent_changed = percent != *last_percent;
     if !percent_changed && last_emit.elapsed() < std::time::Duration::from_millis(100) {
         return;
@@ -318,7 +371,7 @@ fn emit_pull_frame(
         "ollama-pull-progress",
         OllamaPullProgress {
             name: name.to_string(),
-            status: line.to_string(),
+            status: pull_status(line),
             percent,
         },
     );
@@ -357,20 +410,23 @@ pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<St
     }
 }
 
-/// One `ollama pull <name>` attempt with the standard 30-minute cap, streaming
+/// One `ollama pull <name>` attempt with the standard time limit, streaming
 /// live progress to the frontend as `ollama-pull-progress` events.
 async fn run_ollama_pull_once(
     app: &tauri::AppHandle,
     name: &str,
 ) -> Result<(bool, String), String> {
-    const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
     let mut cmd = tokio::process::Command::new(
         crate::backend_process::ollama_program().map_err(|e| e.to_string())?,
     );
     cmd.arg("pull").arg("--").arg(name);
-    match tokio::time::timeout(PULL_TIMEOUT, run_streaming_pull(app, name, cmd)).await {
+    let pull = crate::download_registry::stoppable(name, run_streaming_pull(app, name, cmd));
+    match tokio::time::timeout(PULL_TIMEOUT, pull).await {
         Ok(r) => r,
-        Err(_) => Err(format!("pull timed out after {}s", PULL_TIMEOUT.as_secs())),
+        Err(_) => Err(format!(
+            "pull timed out after {} hours",
+            PULL_TIMEOUT.as_secs() / 3600
+        )),
     }
 }
 
@@ -545,10 +601,6 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     let _dl = crate::download_registry::begin(&repo_id)
         .ok_or_else(|| format!("{repo_id} is already downloading"))?;
     let home = dirs::home_dir().unwrap_or_default();
-    // Upper bound on a single attempt — 30 minutes is enough for any sane model
-    // on a fast connection, and prevents the IPC command from hanging forever
-    // if the CLI stalls on auth or network.
-    const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
     // Absolute paths only, each checked like every program the app starts.
     let candidates: Vec<(std::path::PathBuf, &str)> = [
         crate::programs::find("hf"),
@@ -574,7 +626,8 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.arg(sub).arg("--").arg(&repo_id);
         hf_download_env(&mut cmd);
-        match tokio::time::timeout(PULL_TIMEOUT, run_capped_pull(cmd)).await {
+        let pull = crate::download_registry::stoppable(&repo_id, run_capped_pull(cmd));
+        match tokio::time::timeout(PULL_TIMEOUT, pull).await {
             Ok(Ok((success, stderr))) => {
                 if success && !stderr.contains("deprecated and no longer works") {
                     return Ok(format!("Downloaded {repo_id}"));
@@ -586,11 +639,15 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
                         .into();
                 }
             }
+            Ok(Err(e)) if e == crate::download_registry::STOPPED => return Err(e),
             Ok(Err(e)) => {
                 last_err = e;
             }
             Err(_) => {
-                return Err(format!("pull timed out after {}s", PULL_TIMEOUT.as_secs()));
+                return Err(format!(
+                    "pull timed out after {} hours",
+                    PULL_TIMEOUT.as_secs() / 3600
+                ));
             }
         }
     }
@@ -606,11 +663,25 @@ pub fn model_download_active(repo_id: String) -> bool {
     crate::download_registry::is_active(&repo_id)
 }
 
+/// Stop a running model download: the Ollama name, the Hugging Face repo, or
+/// `repo/file` for a single GGUF file.
 #[tauri::command]
-pub async fn ollama_library_fetch() -> Result<Vec<ollama_library::OllamaLibraryEntry>, String> {
-    // Returns the cached/scraped contents of ollama.com/library. On failure
-    // the frontend falls back to its curated `OLLAMA` array — never panics.
-    ollama_library::fetch().await
+pub fn stop_download(id: String) -> bool {
+    crate::download_registry::stop(&id)
+}
+
+/// One page of ollama.com's model search.
+#[tauri::command]
+pub async fn ollama_search(
+    query: ollama_library::OllamaQuery,
+) -> Result<ollama_library::OllamaPage, String> {
+    ollama_library::search(query).await
+}
+
+/// Every downloadable version of an Ollama model.
+#[tauri::command]
+pub async fn ollama_tags(model: String) -> Result<Vec<ollama_library::OllamaTag>, String> {
+    ollama_library::tags(&model).await
 }
 
 /* ── Native inference (alpha; behind `--features native-inference`) ───── */
@@ -903,11 +974,15 @@ pub async fn native_download_gguf(
     // can show a snappy inline error instead of waiting on a network round
     // trip just to fail.
     gguf::validate_repo(&repo).map_err(map_err)?;
-    gguf::validate_filename(&filename).map_err(map_err)?;
+    gguf::local_name(&filename).map_err(map_err)?;
     let app_data = app_data_dir_for(&app)?;
-    let path = gguf::download(app.clone(), app_data, repo, filename)
-        .await
-        .map_err(map_err)?;
+    let id = format!("{repo}/{filename}");
+    let path = crate::download_registry::stoppable(&id, async {
+        gguf::download(app.clone(), app_data, repo, filename)
+            .await
+            .map_err(map_err)
+    })
+    .await?;
     Ok(path.to_string_lossy().into_owned())
 }
 

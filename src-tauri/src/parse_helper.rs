@@ -22,25 +22,33 @@ pub enum Job {
     HtmlText,
     /// PDF file to its text.
     PdfText,
-    /// ollama.com listing page to a JSON list of models.
+    /// ollama.com search page to JSON.
     OllamaLibrary,
+    /// ollama.com version page of one model to JSON.
+    OllamaTags,
 }
 
 impl Job {
-    const ALL: [Job; 3] = [Job::HtmlText, Job::PdfText, Job::OllamaLibrary];
+    const ALL: [Job; 4] = [
+        Job::HtmlText,
+        Job::PdfText,
+        Job::OllamaLibrary,
+        Job::OllamaTags,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Job::HtmlText => "html-text",
             Job::PdfText => "pdf-text",
             Job::OllamaLibrary => "ollama-library",
+            Job::OllamaTags => "ollama-tags",
         }
     }
 
     fn limits(self) -> Limits {
         const MIB: u64 = 1024 * 1024;
         match self {
-            Job::HtmlText | Job::OllamaLibrary => Limits {
+            Job::HtmlText | Job::OllamaLibrary | Job::OllamaTags => Limits {
                 wall: Duration::from_secs(10),
                 memory: 512 * MIB,
                 output: 8 * MIB as usize,
@@ -64,7 +72,12 @@ impl Job {
                 .map_err(|e| e.to_string()),
             Job::OllamaLibrary => {
                 let html = String::from_utf8_lossy(input);
-                serde_json::to_vec(&crate::ollama_library::parse_library(&html))
+                serde_json::to_vec(&crate::ollama_library::parse_search(&html))
+                    .map_err(|e| e.to_string())
+            }
+            Job::OllamaTags => {
+                let html = String::from_utf8_lossy(input);
+                serde_json::to_vec(&crate::ollama_library::parse_tags(&html))
                     .map_err(|e| e.to_string())
             }
         }

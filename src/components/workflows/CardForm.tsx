@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUnmountOnly } from "../../hooks/useUnmountOnly";
 import { X } from "lucide-react";
 import type {
   ModelEntry,
@@ -1357,11 +1358,10 @@ function TestCardSection({
   const [done, setDone] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Abort any in-flight test if the form unmounts (Save/Cancel/close).
-  useEffect(
-    () => () => abortRef.current?.abort(),
-    [],
-  );
+  // Closing the form (Save/Cancel) stops a test in progress; going to another
+  // page does not.
+  const rootRef = useRef<HTMLDetailsElement>(null);
+  useUnmountOnly(rootRef, () => abortRef.current?.abort());
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
@@ -1398,7 +1398,11 @@ function TestCardSection({
   }, [draft, onTest, sample]);
 
   return (
-    <details className="wf-field wf-collapse" data-testid="wf-test-card">
+    <details
+      ref={rootRef}
+      className="wf-field wf-collapse"
+      data-testid="wf-test-card"
+    >
       <summary className="wf-collapse-summary">
         <span>Test this card</span>
       </summary>

@@ -12,6 +12,9 @@ interface Props {
   actions: ReactNode;
   /** Invoked on overlay backdrop click or Escape. */
   onDismiss: () => void;
+  /** Pass `false` for a window that can appear by itself on any page: a click
+   *  meant for the page underneath must not answer it. Escape still does. */
+  outsideClickDismisses?: boolean;
   /** Extra class on the inner box (e.g. risk-destructive). */
   boxClassName?: string;
   /** Test id on the overlay. */
@@ -39,6 +42,7 @@ export function ConfirmDialog({
   children,
   actions,
   onDismiss,
+  outsideClickDismisses = true,
   boxClassName,
   autoFocus,
   bodyRef,
@@ -65,7 +69,9 @@ export function ConfirmDialog({
     <div
       className="agent-confirm-overlay"
       data-testid={rest["data-testid"]}
-      onClick={(e) => e.target === e.currentTarget && onDismiss()}
+      onClick={(e) =>
+        outsideClickDismisses && e.target === e.currentTarget && onDismiss()
+      }
     >
       <div
         ref={boxRef}

@@ -30,6 +30,8 @@ const MAIN_ONLY = new Set([
   "llmpm_stop",
   "app_update_check",
   "app_update_install",
+  // Writes to any path the save dialog returns, with no tool approval.
+  "roundtable_save_file",
 ]);
 
 function resolveImport(from: string, spec: string): string | null {

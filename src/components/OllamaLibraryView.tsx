@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { Download, Tag, Clock, Cloud, Trash2, Check } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Download, Tag, Clock, Trash2, Check } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { resolveCloudPullId } from "../lib/cloud-tags";
 import type {
   ModelEntry,
   OllamaLibraryEntry,
   OllamaPullProgress,
+  OllamaTag,
 } from "../types";
 
 /* ── color palette ──────────────────────────────────────────────────────
@@ -28,14 +29,8 @@ export const CAP_COLORS: Record<string, string> = {
 };
 const SIZE_COLOR = "#475569";
 
-type SortKey = "popular" | "newest" | "updated";
-const ALL_FILTERS: readonly string[] = [
-  "Cloud",
-  "Embedding",
-  "Vision",
-  "Tools",
-  "Thinking",
-] as const;
+/** Shown until the site's own list of filters has loaded. */
+const FILTERS = ["local", "cloud", "vision", "tools", "thinking", "embedding"];
 
 interface OllamaLibraryViewProps {
   /** Locally-installed Ollama models — drives the Installed/Remove badge. */
@@ -56,7 +51,9 @@ interface OllamaLibraryViewProps {
   errors: Map<string, string>;
   /** id currently armed for two-click delete confirm. */
   confirmDelete: string | null;
-  /** Fallback dataset shown when ollama.com/library can't be reached. */
+  /** Stop the running pull. */
+  onStop: (name: string) => void;
+  /** Shown when ollama.com can't be reached. */
   fallback: {
     id: string;
     label: string;
@@ -64,7 +61,7 @@ interface OllamaLibraryViewProps {
     tags: string[];
     size: string;
   }[];
-  /** Filter text from the parent search box (existing styling). */
+  /** Text of the search box in the header. */
   query: string;
 }
 
@@ -76,35 +73,6 @@ function fmtPulls(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
-}
-
-/**
- * Heuristic ordering for the "Newest" sort. ollama.com renders relative
- * strings ("3 weeks ago"); we map each to an approximate day count so a
- * lexicographic sort is wrong but a numeric sort is right.
- *
- * Returns "days ago" — smaller = more recent.
- */
-function daysAgoEstimate(rel: string): number {
-  const t = rel.toLowerCase();
-  // Order most specific suffix first so "1 month ago" beats "1 m ago".
-  const tokens: [RegExp, number][] = [
-    [/(\d+(?:\.\d+)?)\s*year/, 365],
-    [/(\d+(?:\.\d+)?)\s*month/, 30],
-    [/(\d+(?:\.\d+)?)\s*week/, 7],
-    [/(\d+(?:\.\d+)?)\s*day/, 1],
-    [/(\d+(?:\.\d+)?)\s*hour/, 1 / 24],
-    [/(\d+(?:\.\d+)?)\s*minute/, 1 / 1440],
-    [/(\d+(?:\.\d+)?)\s*second/, 1 / 86400],
-  ];
-  for (const [re, mult] of tokens) {
-    const m = t.match(re);
-    if (m) return parseFloat(m[1]) * mult;
-  }
-  // "yesterday" / "today" / unknown → put after explicit dates.
-  if (/yesterday/.test(t)) return 1;
-  if (/today|now/.test(t)) return 0;
-  return Number.POSITIVE_INFINITY;
 }
 
 /** Build a chip with the colored-pill look from the screenshot. */
@@ -158,125 +126,118 @@ function SkeletonCard() {
   );
 }
 
-/**
- * Full-pane clone of <https://ollama.com/library>. Pulls live data via the
- * Tauri command, falls back to a curated list on failure.
- *
- * The parent component owns the install/pull side effects so this view stays
- * presentational — easy to test, easy to drop into other tabs later.
- */
-export function OllamaLibraryView({
-  installedOllama,
-  pull,
-  requestRemove,
-  pulling,
-  pullProgress,
-  deleting,
-  done,
-  errors,
-  confirmDelete,
-  fallback,
-  query,
-}: OllamaLibraryViewProps) {
-  const [entries, setEntries] = useState<OllamaLibraryEntry[] | null>(null);
+/** Model search on ollama.com, with the site's own filters, order and pages,
+ *  and every version of each model. Pulls and removals belong to the parent. */
+export function OllamaLibraryView(props: OllamaLibraryViewProps) {
+  const { fallback, query } = props;
+  const [models, setModels] = useState<OllamaLibraryEntry[]>([]);
+  const [next, setNext] = useState<number | null>(null);
+  const [offered, setOffered] = useState(FILTERS);
+  const [abilities, setAbilities] = useState<string[]>([]);
+  const [newest, setNewest] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [fellBack, setFellBack] = useState(false);
-  const [filters, setFilters] = useState<Set<string>>(new Set());
-  const [sort, setSort] = useState<SortKey>("popular");
+  const [loadingMore, setLoadingMore] = useState(false);
+  /** Why the list is the built-in one, or why more didn't load. */
+  const [err, setErr] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [retry, setRetry] = useState(0);
+  /** Counts searches, so an answer to an earlier one is dropped. */
+  const search = useRef(0);
+
+  // Wait for a pause in typing; the first list loads at once.
+  const [words, setWords] = useState(query);
+  useEffect(() => {
+    const t = window.setTimeout(() => setWords(query), 300);
+    return () => window.clearTimeout(t);
+  }, [query]);
 
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      setLoading(true);
-      try {
-        const list = await api.ollamaLibraryFetch();
-        if (cancelled) return;
-        if (!Array.isArray(list) || list.length === 0) {
-          setEntries(synthesizeFromFallback(fallback));
-          setFellBack(true);
-        } else {
-          setEntries(list);
-          setFellBack(false);
-        }
-      } catch {
-        if (cancelled) return;
-        setEntries(synthesizeFromFallback(fallback));
-        setFellBack(true);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // `fallback` is a stable prop reference from the parent (the `OLLAMA`
-    // const). Re-running on every render would thrash the request.
+    const mine = ++search.current;
+    setLoading(true);
+    setLoadingMore(false);
+    setErr(null);
+    void api
+      .ollamaSearch({ search: words, capabilities: abilities, newest })
+      .then((page) => {
+        if (search.current !== mine) return;
+        setModels(page.models);
+        setNext(page.next);
+        setOffline(false);
+        if (page.filters.length > 0) setOffered(page.filters);
+      })
+      .catch((e: unknown) => {
+        if (search.current !== mine) return;
+        const w = words.trim().toLowerCase();
+        setModels(
+          synthesizeFromFallback(fallback).filter(
+            (m) =>
+              abilities.every((a) => m.capabilities.includes(a)) &&
+              `${m.name} ${m.description}`.toLowerCase().includes(w),
+          ),
+        );
+        setNext(null);
+        setOffline(true);
+        setErr(String(e));
+      })
+      .finally(() => {
+        if (search.current === mine) setLoading(false);
+      });
+    // `fallback` is a constant of the parent.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [words, abilities, newest, retry]);
+  useEffect(
+    () => () => {
+      search.current++;
+    },
+    [],
+  );
 
-  const toggleFilter = (f: string) => {
-    setFilters((prev) => {
-      const next = new Set(prev);
-      const key = f.toLowerCase();
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const filteredSorted = useMemo(() => {
-    if (!entries) return [];
-    const q = query.trim().toLowerCase();
-    let out = entries.filter((e) => {
-      // ALL selected filters must match the entry's capabilities.
-      for (const f of filters) {
-        if (!e.capabilities.includes(f)) return false;
-      }
-      if (!q) return true;
-      return (
-        e.name.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q) ||
-        e.capabilities.some((c) => c.includes(q)) ||
-        e.sizes.some((s) => s.toLowerCase().includes(q))
-      );
-    });
-    if (sort === "popular") {
-      out = [...out].sort((a, b) => b.pulls - a.pulls);
-    } else if (sort === "newest") {
-      out = [...out].sort(
-        (a, b) =>
-          daysAgoEstimate(a.updated_relative) -
-          daysAgoEstimate(b.updated_relative),
-      );
-    } else {
-      // "updated" = alpha by updated_relative; matches the screenshot's
-      // ordering for rarely-touched models.
-      out = [...out].sort((a, b) =>
-        a.updated_relative.localeCompare(b.updated_relative),
-      );
+  async function loadMore() {
+    if (next === null || loadingMore) return;
+    const mine = search.current;
+    setLoadingMore(true);
+    setErr(null);
+    try {
+      const page = await api.ollamaSearch({
+        search: words,
+        capabilities: abilities,
+        newest,
+        page: next,
+      });
+      if (search.current !== mine) return;
+      setModels((prev) => {
+        const seen = new Set(prev.map((m) => m.name));
+        return [...prev, ...page.models.filter((m) => !seen.has(m.name))];
+      });
+      setNext(page.next);
+    } catch (e) {
+      if (search.current === mine) setErr(String(e));
+    } finally {
+      if (search.current === mine) setLoadingMore(false);
     }
-    return out;
-  }, [entries, filters, sort, query]);
+  }
 
   return (
     <div className="mb-ollama-view" data-testid="ollama-library-view">
-      {/* Filter chips + sort dropdown — top toolbar (matches ollama.com). */}
       <div className="mb-ollama-toolbar">
         <div
           className="mb-ollama-chips"
           role="group"
-          aria-label="Filter by capability"
+          aria-label="Filter by ability"
         >
-          {ALL_FILTERS.map((label) => {
-            const key = label.toLowerCase();
-            const active = filters.has(key);
+          {offered.map((key) => {
+            const active = abilities.includes(key);
             const color = CAP_COLORS[key] ?? "#6b7280";
             return (
               <button
-                key={label}
+                key={key}
                 type="button"
                 className={`mb-ollama-chip ${active ? "active" : ""}`}
-                onClick={() => toggleFilter(label)}
+                onClick={() =>
+                  setAbilities((a) =>
+                    active ? a.filter((x) => x !== key) : [...a, key],
+                  )
+                }
                 style={
                   active
                     ? {
@@ -289,188 +250,300 @@ export function OllamaLibraryView({
                 aria-pressed={active}
                 data-testid={`filter-chip-${key}`}
               >
-                {label}
+                {key.charAt(0).toUpperCase() + key.slice(1)}
               </button>
             );
           })}
         </div>
         <select
           className="mb-ollama-sort"
-          value={sort}
-          onChange={(e) => setSort(e.target.value as SortKey)}
+          value={newest ? "newest" : "popular"}
+          onChange={(e) => setNewest(e.target.value === "newest")}
+          aria-label="Sort"
           data-testid="ollama-sort"
         >
           <option value="popular">Popular</option>
           <option value="newest">Newest</option>
-          <option value="updated">Updated</option>
         </select>
       </div>
 
-      {fellBack && (
+      {err && (
         <div className="mb-ollama-banner" role="status">
-          Couldn't reach ollama.com — showing curated list.
+          {offline
+            ? `Couldn't search ollama.com, so this is the built-in list. ${err}`
+            : err}{" "}
+          {offline && (
+            <button
+              type="button"
+              className="hfl-link"
+              onClick={() => setRetry((n) => n + 1)}
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
 
-      {/* Loading skeletons keep the layout from collapsing on the slow path. */}
-      {loading && (
-        <>
-          {Array.from({ length: 8 }, (_, i) => (
-            <SkeletonCard key={`skel-${i}`} />
-          ))}
-        </>
+      {loading &&
+        models.length === 0 &&
+        Array.from({ length: 8 }, (_, i) => <SkeletonCard key={`skel-${i}`} />)}
+      {!loading && models.length === 0 && (
+        <div className="mb-empty">No models match your search.</div>
       )}
-
-      {!loading && filteredSorted.length === 0 && (
-        <div className="mb-empty">No models match your filters.</div>
+      {models.map((entry) => (
+        <ModelRow key={entry.name} entry={entry} offline={offline} view={props} />
+      ))}
+      {models.length > 0 && next !== null && (
+        <div className="hfl-load-more">
+          <button
+            type="button"
+            className="hfl-btn"
+            onClick={() => void loadMore()}
+            disabled={loadingMore || loading}
+            data-testid="ollama-load-more"
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </button>
+        </div>
       )}
-
-      {!loading &&
-        filteredSorted.map((entry) => {
-          // Cloud-capability models aren't a local download — Ollama serves
-          // them under a model-SPECIFIC cloud tag (and they require
-          // `ollama signin`). It is NOT uniformly `<name>:cloud`: the big
-          // size-tagged ones are `<name>:<size>-cloud` (gpt-oss:120b-cloud,
-          // qwen3-coder:480b-cloud). A bare `<name>:cloud` 404s the manifest
-          // ("file does not exist"), so resolve the real tag (known map →
-          // largest-size heuristic → bare `:cloud`). See lib/cloud-tags.ts.
-          const isCloud = entry.capabilities.includes("cloud");
-          const pullId = isCloud
-            ? resolveCloudPullId(entry.name, entry.sizes)
-            : entry.name;
-          // Installed-match: a catalog row names a model FAMILY ("gemma4"), but
-          // a local install carries a tag ("gemma4:latest"). Match the exact
-          // pull id, the bare name, OR any installed variant whose base name
-          // (before the first ':') equals this family — so a locally-pulled
-          // `gemma4:latest` correctly marks the cloud-capable "gemma4" row as
-          // installed instead of showing "Get cloud". Use the REAL installed id
-          // for Remove so it targets the right tag.
-          const installedMatch =
-            installedOllama.find((m) => m.id === pullId) ??
-            installedOllama.find((m) => m.id === entry.name) ??
-            (entry.name.includes(":")
-              ? undefined
-              : installedOllama.find((m) => m.id.split(":")[0] === entry.name));
-          const isInstalled = installedMatch != null;
-          const removeId = installedMatch ? installedMatch.id : entry.name;
-          const isPulling = pulling === pullId;
-          const isDeleting = deleting === removeId;
-          const isDone = done.has(pullId);
-          const err = errors.get(pullId) ?? errors.get(entry.name);
-          return (
-            <article
-              key={entry.name}
-              className={`mb-card mb-ollama-card ${isInstalled ? "installed" : ""}`}
-              data-testid="ollama-library-card"
-            >
-              <div className="mb-card-info">
-                <h2 className="mb-ollama-name">{entry.name}</h2>
-                {entry.description && (
-                  <p className="mb-ollama-desc">{entry.description}</p>
-                )}
-                <div className="mb-ollama-chiprow">
-                  {entry.capabilities.map((c) => (
-                    <CapChip key={`cap-${c}`} label={c} />
-                  ))}
-                  {entry.sizes.map((s) => (
-                    <SizeChip key={`size-${s}`} label={s} />
-                  ))}
-                </div>
-                <div className="mb-ollama-meta">
-                  <span>
-                    <Download size={12} /> {fmtPulls(entry.pulls)} Pulls
-                  </span>
-                  <span>
-                    · <Tag size={12} /> {entry.tag_count} Tag
-                    {entry.tag_count === 1 ? "" : "s"}
-                  </span>
-                  {entry.updated_relative && (
-                    <span>
-                      · <Clock size={12} /> Updated {entry.updated_relative}
-                    </span>
-                  )}
-                </div>
-                {isCloud && !isInstalled && (
-                  <div className="mb-ollama-cloudhint">
-                    <Cloud size={16} /> Cloud model — runs on Ollama's servers,
-                    no local download. First pull opens Ollama sign-in in your
-                    browser automatically.
-                  </div>
-                )}
-                {err && <div className="mb-card-err">{err}</div>}
-                {isPulling && pullProgress && pullProgress.name === pullId && (
-                  <div className="mb-pull-progress">
-                    <div className="mb-pull-track">
-                      <div
-                        className={`mb-pull-fill${pullProgress.percent == null ? " indeterminate" : ""}`}
-                        style={
-                          pullProgress.percent != null
-                            ? { width: `${pullProgress.percent}%` }
-                            : undefined
-                        }
-                      />
-                    </div>
-                    <div className="mb-pull-status">{pullProgress.status}</div>
-                  </div>
-                )}
-              </div>
-              <div className="mb-card-actions">
-                {isInstalled ? (
-                  <button
-                    className="mb-delete-btn"
-                    onClick={() => requestRemove(removeId)}
-                    disabled={isDeleting || !!deleting}
-                  >
-                    {isDeleting ? (
-                      <span className="mb-spinner" />
-                    ) : confirmDelete === removeId ? (
-                      "Click again to confirm"
-                    ) : (
-                      <>
-                        <Trash2 size={14} /> Remove
-                      </>
-                    )}
-                  </button>
-                ) : (
-                  <button
-                    className={`mb-pull-btn ${isDone ? "done" : ""}`}
-                    onClick={() => pull(pullId)}
-                    disabled={isPulling || !!pulling}
-                    data-testid="ollama-pull-btn"
-                  >
-                    {isPulling ? (
-                      <span className="mb-spinner" />
-                    ) : isDone ? (
-                      <>
-                        <Check size={14} /> Done
-                      </>
-                    ) : isInstalled ? (
-                      <>
-                        <Check size={14} /> Installed
-                      </>
-                    ) : isCloud ? (
-                      "Get cloud"
-                    ) : (
-                      "Pull"
-                    )}
-                  </button>
-                )}
-                {isInstalled && (
-                  <span className="mb-tag mb-installed-tag">
-                    <Check size={12} /> installed
-                  </span>
-                )}
-              </div>
-            </article>
-          );
-        })}
     </div>
   );
 }
 
-/* Build OllamaLibraryEntry shapes from the curated CatalogEntry fallback so
- * the same renderer handles both the live and fallback paths. We can't infer
- * pulls/tag_count/updated_relative offline — display "—" and 0 for those. */
+/** Ollama lists `gemma4` as `gemma4:latest` once it is on this Mac. */
+const withTag = (name: string) => (name.includes(":") ? name : `${name}:latest`);
+
+function ModelRow({
+  entry,
+  offline,
+  view,
+}: {
+  entry: OllamaLibraryEntry;
+  offline: boolean;
+  view: OllamaLibraryViewProps;
+}) {
+  const [tags, setTags] = useState<OllamaTag[] | "loading" | string | null>(
+    null,
+  );
+  const { installedOllama, pulling, errors } = view;
+  // No size and no count of versions means Ollama only runs it on its servers.
+  const cloudOnly =
+    entry.capabilities.includes("cloud") &&
+    entry.sizes.length === 0 &&
+    entry.tag_count === 0;
+  const pullId =
+    offline && entry.capabilities.includes("cloud")
+      ? resolveCloudPullId(entry.name, entry.sizes)
+      : entry.name;
+  const installed = installedOllama.filter(
+    (m) => m.id === entry.name || m.id.split(":")[0] === entry.name.split(":")[0],
+  );
+  const mine = pulling !== null && pulling.split(":")[0] === entry.name.split(":")[0];
+  const progress =
+    mine && view.pullProgress?.name === pulling ? view.pullProgress : null;
+  const err = [...errors].find(
+    ([id]) => id.split(":")[0] === entry.name.split(":")[0],
+  )?.[1];
+
+  function toggleVersions() {
+    if (tags !== null) {
+      setTags(null);
+      return;
+    }
+    setTags("loading");
+    api.ollamaTags(entry.name).then(setTags, (e: unknown) => setTags(String(e)));
+  }
+
+  return (
+    <article
+      className={`mb-card mb-ollama-card ${installed.length > 0 ? "installed" : ""}`}
+      data-testid="ollama-library-card"
+    >
+      <div className="mb-card-info">
+        <h2 className="mb-ollama-name">{entry.name}</h2>
+        {entry.description && (
+          <p className="mb-ollama-desc">{entry.description}</p>
+        )}
+        <div className="mb-ollama-chiprow">
+          {entry.capabilities.map((c) => (
+            <CapChip key={`cap-${c}`} label={c} />
+          ))}
+          {entry.sizes.map((s) => (
+            <SizeChip key={`size-${s}`} label={s} />
+          ))}
+        </div>
+        <div className="mb-ollama-meta">
+          {entry.pulls > 0 && (
+            <span>
+              <Download size={12} /> {fmtPulls(entry.pulls)} downloads
+            </span>
+          )}
+          {entry.tag_count > 0 && (
+            <span>
+              <Tag size={12} /> {entry.tag_count} version
+              {entry.tag_count === 1 ? "" : "s"}
+            </span>
+          )}
+          {entry.updated_relative && (
+            <span>
+              <Clock size={12} /> Updated {entry.updated_relative}
+            </span>
+          )}
+        </div>
+        {err && <div className="mb-card-err">{err}</div>}
+        {mine && (
+          <div className="mb-pull-progress">
+            <div className="mb-pull-track">
+              <div
+                className={`mb-pull-fill${progress?.percent == null ? " indeterminate" : ""}`}
+                style={
+                  progress?.percent != null
+                    ? { width: `${progress.percent}%` }
+                    : undefined
+                }
+              />
+            </div>
+            <div className="mb-pull-status">
+              {progress?.status ?? `Starting ${pulling}…`}
+            </div>
+          </div>
+        )}
+        {tags !== null && (
+          <div className="hfl-card-gguf-files" data-testid="ollama-versions">
+            {tags === "loading" ? (
+              <div className="hfl-gguf-empty">
+                <span className="mb-spinner" /> Loading versions…
+              </div>
+            ) : typeof tags === "string" ? (
+              <div className="hfl-gguf-err">{tags}</div>
+            ) : (
+              tags.map((t) => <VersionRow key={t.name} tag={t} view={view} />)
+            )}
+          </div>
+        )}
+      </div>
+      <div className="mb-card-actions">
+        {mine ? (
+          <button
+            className="mb-delete-btn"
+            onClick={() => view.onStop(pulling)}
+            data-testid="ollama-stop-btn"
+          >
+            <span className="mb-spinner" /> Stop
+          </button>
+        ) : installed.length === 1 ? (
+          <RemoveButton id={installed[0].id} view={view} />
+        ) : (
+          installed.length === 0 &&
+          (!cloudOnly || offline) && (
+            <button
+              className={`mb-pull-btn ${view.done.has(pullId) ? "done" : ""}`}
+              onClick={() => view.pull(pullId)}
+              disabled={pulling !== null}
+              data-testid="ollama-pull-btn"
+            >
+              {view.done.has(pullId) ? (
+                <>
+                  <Check size={14} /> Done
+                </>
+              ) : (
+                "Pull"
+              )}
+            </button>
+          )
+        )}
+        {!offline && (
+          <button
+            className={cloudOnly && !mine ? "mb-pull-btn" : "hfl-link"}
+            onClick={toggleVersions}
+            aria-expanded={tags !== null}
+            data-testid="ollama-versions-btn"
+          >
+            {tags !== null ? "Hide versions" : "Choose version"}
+          </button>
+        )}
+        {installed.length > 0 && (
+          <span className="mb-tag mb-installed-tag">
+            <Check size={12} />{" "}
+            {installed.length > 1 ? `${installed.length} installed` : "installed"}
+          </span>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function VersionRow({
+  tag,
+  view,
+}: {
+  tag: OllamaTag;
+  view: OllamaLibraryViewProps;
+}) {
+  const installed = view.installedOllama.some(
+    (m) => withTag(m.id) === withTag(tag.name),
+  );
+  const details = [
+    tag.size || "runs on Ollama's servers (needs an Ollama sign-in)",
+    tag.context && `${tag.context} context`,
+    tag.input,
+    tag.updated,
+  ].filter(Boolean);
+  return (
+    <div className="hfl-gguf-file" data-testid={`ollama-version-${tag.name}`}>
+      <div className="hfl-gguf-file-info">
+        <div className="hfl-gguf-file-name">{tag.name}</div>
+        <div className="hfl-gguf-file-meta">{details.join(" · ")}</div>
+      </div>
+      <div className="hfl-gguf-file-actions">
+        {installed ? (
+          <RemoveButton id={tag.name} view={view} />
+        ) : (
+          <button
+            type="button"
+            className="hfl-btn"
+            onClick={() =>
+              view.pulling === tag.name
+                ? view.onStop(tag.name)
+                : view.pull(tag.name)
+            }
+            disabled={view.pulling !== null && view.pulling !== tag.name}
+          >
+            {view.pulling === tag.name ? "Stop" : tag.size ? "Pull" : "Get"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function RemoveButton({
+  id,
+  view,
+}: {
+  id: string;
+  view: OllamaLibraryViewProps;
+}) {
+  return (
+    <button
+      className="mb-delete-btn"
+      onClick={() => view.requestRemove(id)}
+      disabled={view.deleting !== null}
+    >
+      {view.deleting === id ? (
+        <span className="mb-spinner" />
+      ) : view.confirmDelete === id ? (
+        "Click again to confirm"
+      ) : (
+        <>
+          <Trash2 size={14} /> Remove
+        </>
+      )}
+    </button>
+  );
+}
+
+/** The built-in catalog in the shape of a search result. */
 function synthesizeFromFallback(
   fb: OllamaLibraryViewProps["fallback"],
 ): OllamaLibraryEntry[] {

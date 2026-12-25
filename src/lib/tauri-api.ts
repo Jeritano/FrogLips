@@ -66,17 +66,44 @@ export interface OllamaServiceStatus {
   cloud_bypass: string | null;
 }
 
-/** Arguments of one Hugging Face model-list request. */
+/** What to look for on Hugging Face. Mirrors `HfModelQuery` in
+ *  `src-tauri/src/commands/huggingface.rs`. */
 export interface HfModelQuery {
   search?: string;
+  author?: string;
   /** Empty means the site's own order (trending). */
   sort?: string;
+  ascending?: boolean;
   task?: string | null;
+  /** Library, language, license and other tags; a model must carry all. */
   filter?: string[];
+  apps?: string[];
+  providers?: string[];
+  relation?: string | null;
+  gated?: boolean | null;
+  /** Size range, e.g. `6B` and `32B`. */
+  min_params?: string | null;
+  max_params?: string | null;
   inference?: boolean;
   full?: boolean;
-  offset?: number;
+  cursor?: string | null;
   limit?: number;
+}
+
+export interface HfOption {
+  id: string;
+  label: string;
+}
+
+/** Every choice huggingface.co/models offers now, by filter. */
+export interface HfFilterOptions {
+  tasks: HfOption[];
+  libraries: HfOption[];
+  apps: HfOption[];
+  providers: HfOption[];
+  languages: HfOption[];
+  licenses: HfOption[];
+  other: HfOption[];
 }
 
 /** Settle with `p`, or reject as soon as `signal` aborts. The command itself
@@ -237,7 +264,8 @@ import type {
   AgentSessionMetricsRow,
   AllModels,
   DashboardSummary,
-  OllamaLibraryEntry,
+  OllamaSearchPage,
+  OllamaTag,
   AppSettings,
   BranchInfo,
   ClaudeSkillPreview,
@@ -464,13 +492,16 @@ export const api = {
   /** One page of the Hugging Face model list. */
   hfListModels: (query: HfModelQuery, signal?: AbortSignal) =>
     abortable(
-      invoke<{ models: unknown[]; total_count: number | null }>(
-        "hf_list_models",
-        { query },
-      ),
+      invoke<{ models: unknown[]; next: string | null }>("hf_list_models", {
+        query,
+      }),
       signal,
     ),
-  /** Top-level files of a Hugging Face model repo. */
+  /** How many models match; null when the site doesn't say. */
+  hfCountModels: (query: HfModelQuery, signal?: AbortSignal) =>
+    abortable(invoke<number | null>("hf_count_models", { query }), signal),
+  hfFilterOptions: () => invoke<HfFilterOptions>("hf_filter_options"),
+  /** All files of a Hugging Face model repo, folders included. */
   hfRepoFiles: (repo: string, signal?: AbortSignal) =>
     abortable(invoke<unknown[]>("hf_repo_files", { repo }), signal),
   /** A ModelScope card image as a `data:` URL. */
@@ -512,11 +543,18 @@ export const api = {
   // racing downloader and corrupt the pull).
   modelDownloadActive: (repoId: string) =>
     invoke<boolean>("model_download_active", { repoId }),
-  // Scrape + parse <https://ollama.com/library>. Cached server-side for 10
-  // minutes. Throws on network/parse failure so the caller can fall back to
-  // the curated `OLLAMA` array.
-  ollamaLibraryFetch: () =>
-    invoke<OllamaLibraryEntry[]>("ollama_library_fetch"),
+  /** End a running download: the Ollama name, the Hugging Face repo, or
+   *  `repo/file` for one GGUF file. */
+  stopDownload: (id: string) => invoke<boolean>("stop_download", { id }),
+  /** One page of ollama.com's model search. */
+  ollamaSearch: (query: {
+    search?: string;
+    capabilities?: string[];
+    newest?: boolean;
+    page?: number;
+  }) => invoke<OllamaSearchPage>("ollama_search", { query }),
+  /** Every downloadable version of an Ollama model. */
+  ollamaTags: (model: string) => invoke<OllamaTag[]>("ollama_tags", { model }),
   deleteOllamaModel: (name: string) =>
     invoke<void>("delete_ollama_model", { name }),
   deleteMlxModel: (repoId: string) =>
@@ -844,7 +882,7 @@ export const api = {
       }),
     }),
   agentWriteFile: async (path: string, content: string) =>
-    invoke<void>("agent_write_file", {
+    invoke<string>("agent_write_file", {
       path,
       content,
       approval: await mintApproval("agent_write_file", { path }),
@@ -861,7 +899,7 @@ export const api = {
       .slice()
       .sort()
       .join("\n");
-    return invoke<void>("agent_write_files", {
+    return invoke<{ written: number; paths: string[] }>("agent_write_files", {
       files,
       approval: await mintApproval("agent_write_files", { path: joinedPaths }),
     });

@@ -6,7 +6,7 @@ import { test, expect } from "./fixtures/tauri-mock";
 test.use({
   tauriHandlers: {
     hf_list_models: () => ({
-      total_count: 2,
+      next: null,
       models: [
         {
           id: "mlx-community/llama-3-8b",

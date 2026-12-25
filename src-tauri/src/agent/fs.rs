@@ -16,20 +16,33 @@ pub(super) const MAX_GREP_LINE_BYTES: usize = 1024;
 
 /* ── Path validation w/ canonicalization + sandbox ─────────────────────────── */
 
-pub(super) use crate::util::expand_home;
+use crate::util::expand_home;
+
+/// A path a tool was given: `~` expanded, and a path that starts at no root
+/// taken from the workspace folder (home when none was chosen). Never from the
+/// app's own working directory, which is `/` when macOS starts the app.
+pub(super) fn expand_path(p: &str) -> Result<PathBuf> {
+    let raw = expand_home(p)?;
+    if raw.is_absolute() {
+        return Ok(raw);
+    }
+    boundary_root()
+        .map(|root| root.join(raw))
+        .ok_or_else(|| anyhow!("the workspace folder is not available"))
+}
 
 /// Resolves a user-supplied path. For existing paths, canonicalizes (follows
 /// symlinks). For not-yet-existing paths (write targets), canonicalizes the
-/// parent and joins the final component, then explicitly rejects `..` segments.
+/// deepest folder that exists and joins the rest, after rejecting `..` segments.
 pub(super) fn resolve_path(p: &str, must_exist: bool) -> Result<PathBuf> {
     resolve_path_status(p, must_exist).map(|(path, _)| path)
 }
 
 /// Like [`resolve_path`] but also reports whether the returned path is FULLY
 /// canonical — i.e. `canonicalize(&raw)` succeeded so every component (including
-/// the leaf) followed symlinks to its real target. `false` means only the parent
-/// was canonicalized and the leaf was joined verbatim (the not-yet-existing
-/// write-target case).
+/// the leaf) followed symlinks to its real target. `false` means only the folders
+/// that exist were canonicalized and the rest was joined verbatim (the
+/// not-yet-existing write-target case).
 ///
 /// `validate_for_write` uses this to skip a redundant second `canonicalize` on
 /// the common existing-file overwrite (opt): when the leaf is already canonical
@@ -49,7 +62,7 @@ fn resolve_path_status(p: &str, must_exist: bool) -> Result<(PathBuf, bool /* fu
 }
 
 fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
-    let raw = expand_home(p)?;
+    let raw = expand_path(p)?;
     // Reject explicit `..` traversal in the source string outright — prevents
     // write-side path tricks even if the parent canonicalizes elsewhere.
     if raw
@@ -64,16 +77,41 @@ fn resolve_path_spelled(p: &str, must_exist: bool) -> Result<(PathBuf, bool)> {
             .map_err(|e| anyhow!("path not accessible: {e}"))
     } else if let Ok(c) = std::fs::canonicalize(&raw) {
         Ok((c, true))
-    } else if let Some(parent) = raw.parent() {
-        let cparent =
-            std::fs::canonicalize(parent).map_err(|e| anyhow!("parent not accessible: {e}"))?;
-        let name = raw
-            .file_name()
-            .ok_or_else(|| anyhow!("path has no file name"))?;
-        Ok((cparent.join(name), false))
     } else {
-        Err(anyhow!("path resolution failed"))
+        resolve_new(&raw).map(|path| (path, false))
     }
+}
+
+/// Where the new entry `raw` will be: the deepest folder on the way to it that
+/// exists, canonicalized, with the missing names joined as given. Something on
+/// the way that is there but cannot be entered (a broken link, a file) is an
+/// error, not a missing folder.
+fn resolve_new(raw: &Path) -> Result<PathBuf> {
+    let mut missing = vec![raw
+        .file_name()
+        .ok_or_else(|| anyhow!("path has no file name"))?];
+    for dir in raw.ancestors().skip(1) {
+        match std::fs::canonicalize(dir) {
+            Ok(mut real) => {
+                if !real.is_dir() {
+                    return Err(anyhow!("{} is not a folder", dir.display()));
+                }
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(dir).is_err() =>
+            {
+                missing.push(
+                    dir.file_name()
+                        .ok_or_else(|| anyhow!("path resolution failed"))?,
+                );
+            }
+            Err(e) => return Err(anyhow!("{} is not accessible: {e}", dir.display())),
+        }
+    }
+    Err(anyhow!("path resolution failed"))
 }
 
 /// Component-wise `Path::starts_with` that ignores ASCII case, for ALLOW
@@ -516,23 +554,14 @@ pub(super) fn validate_for_read(p: &str) -> Result<PathBuf, ToolError> {
 /// canonicalized and the leaf joined as given, plus what is there now (`None`
 /// when nothing is).
 fn resolve_entry(p: &str) -> Result<(PathBuf, Option<std::fs::FileType>)> {
-    let raw = expand_home(p)?;
+    let raw = expand_path(p)?;
     if raw
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(anyhow!("path may not contain '..'"));
     }
-    let name = raw
-        .file_name()
-        .ok_or_else(|| anyhow!("path has no file name"))?;
-    let parent = match raw.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let cparent =
-        std::fs::canonicalize(parent).map_err(|e| anyhow!("parent not accessible: {e}"))?;
-    let entry = crate::security_manifest::without_data_volume_prefix(&cparent.join(name));
+    let entry = crate::security_manifest::without_data_volume_prefix(&resolve_new(&raw)?);
     let kind = std::fs::symlink_metadata(&entry)
         .ok()
         .map(|m| m.file_type());
@@ -562,13 +591,15 @@ fn check_write_gates(resolved: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// A new hidden file spelled with characters that fold to an ASCII name would
-/// be read by shells and tools as that name.
+/// A new hidden file or folder spelled with characters that fold to an ASCII
+/// name would be read by shells and tools as that name. Covers the entry and
+/// every missing folder that is made on the way to it.
 fn refuse_lookalike_new_name(resolved: &Path) -> Result<(), ToolError> {
     if resolved
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(crate::security_manifest::is_lookalike_hidden_name)
+        .ancestors()
+        .take_while(|p| std::fs::symlink_metadata(p).is_err())
+        .filter_map(|p| p.file_name()?.to_str())
+        .any(crate::security_manifest::is_lookalike_hidden_name)
     {
         return Err(ToolError::Protected {
             message: "this hidden file name uses characters that read as a different, \
@@ -655,7 +686,7 @@ fn link_on_route(raw: &Path, with_leaf: bool) -> Option<RouteLink> {
 /// the change would land somewhere other than the path that was judged and
 /// shown, so the call has to name the real place.
 fn refuse_link_on_route(p: &str, with_leaf: bool) -> Result<(), ToolError> {
-    let raw = expand_home(p).map_err(|e| ToolError::invalid(e.to_string()))?;
+    let raw = expand_path(p).map_err(|e| ToolError::invalid(e.to_string()))?;
     let Some(link) = link_on_route(&raw, with_leaf) else {
         return Ok(());
     };
@@ -753,7 +784,7 @@ fn policy_forms(p: &str, resolved: &Path, root: &Path) -> Vec<String> {
     }
     let homes = home_dirs();
     let mut forms = vec![p.to_string()];
-    if let Ok(expanded) = expand_home(p) {
+    if let Ok(expanded) = expand_path(p) {
         forms.push(expanded.to_string_lossy().into_owned());
     }
     for path in &paths {
@@ -1243,10 +1274,12 @@ async fn write_one_confined(
     path: &str,
     content: String,
     snapshot_label: &'static str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let resolved = validate_for_write(path).map_err(err_string)?;
+    let place = resolved.to_string_lossy().into_owned();
     // No prior bytes in hand — the snapshot reads the current file itself.
-    write_one_validated(resolved, content, None, snapshot_label).await
+    write_one_validated(resolved, content, None, snapshot_label).await?;
+    Ok(place)
 }
 
 /// Write to a PathBuf that has ALREADY passed `validate_for_write`. Skips the
@@ -1289,6 +1322,9 @@ async fn write_validated(
         }));
     }
     tokio::task::spawn_blocking(move || {
+        if let Some(folder) = resolved.parent() {
+            super::safe_io::make_dirs(folder)?;
+        }
         if must_be_new {
             use std::io::Write;
             let mut f = create_new_for_undo(&resolved, snapshot_label)?;
@@ -1332,7 +1368,9 @@ pub(super) async fn read_for_edit(resolved: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub async fn write_file(path: String, content: String) -> Result<(), String> {
+/// Write one file. Returns its full path, so the model and the user can see
+/// where a file given by name alone went.
+pub async fn write_file(path: String, content: String) -> Result<String, String> {
     write_one_confined(&path, content, "write_file").await
 }
 
@@ -1350,7 +1388,7 @@ pub(super) const MAX_WRITE_FILES: usize = 64;
 
 /// Multi-file write: create up to `MAX_WRITE_FILES` files in one
 /// approval-gated call. Each file goes through the SAME confined path as
-/// `write_file` (workspace confinement, no-follow write, parent dir creation,
+/// `write_file` (workspace confinement, no-follow write, missing folders made,
 /// per-file undo snapshot, per-file `MAX_WRITE_BYTES` cap).
 ///
 /// Best-effort, like a shell heredoc loop would be: files are written
@@ -1369,14 +1407,15 @@ pub async fn write_files(files: Vec<WriteFileSpec>) -> Result<serde_json::Value,
             files.len()
         ))));
     }
-    let mut written = 0usize;
+    let mut paths = Vec::with_capacity(files.len());
     for spec in files {
-        write_one_confined(&spec.path, spec.content, "write_files")
-            .await
-            .map_err(|e| format!("write_files failed at {}: {e}", spec.path))?;
-        written += 1;
+        paths.push(
+            write_one_confined(&spec.path, spec.content, "write_files")
+                .await
+                .map_err(|e| format!("write_files failed at {}: {e}", spec.path))?,
+        );
     }
-    Ok(serde_json::json!({ "written": written }))
+    Ok(serde_json::json!({ "written": paths.len(), "paths": paths }))
 }
 
 /* ── Edit file (patch-style replace) ──────────────────────────────────────── */
@@ -2877,6 +2916,68 @@ mod tests {
             std::fs::read_to_string(root.join("README.md")).unwrap(),
             "a\n"
         );
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn a_plain_name_goes_in_the_workspace_and_missing_folders_are_made() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        let w = |p: &str| run(write_file(p.into(), "x\n".into()));
+        assert_eq!(
+            w("hello.txt").ok(),
+            Some(root.join("hello.txt").to_string_lossy().into_owned())
+        );
+        w("a/b/c.txt").unwrap();
+        w(&root.join("d/e.txt").to_string_lossy()).unwrap();
+        for p in ["hello.txt", "a/b/c.txt", "d/e.txt"] {
+            assert_eq!(std::fs::read_to_string(root.join(p)).unwrap(), "x\n");
+        }
+        assert_eq!(
+            validate_for_read("./hello.txt").ok(),
+            Some(root.join("hello.txt"))
+        );
+        assert!(run(list_dir(".".into())).is_ok());
+        let made = run(super::super::extras::make_dir("m/n/o".into())).unwrap();
+        assert!(made.created && root.join("m/n/o").is_dir());
+        run(super::super::extras::move_path(
+            "hello.txt".into(),
+            "moved/to/hello.txt".into(),
+            false,
+        ))
+        .unwrap();
+        assert!(root.join("moved/to/hello.txt").is_file());
+        set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn missing_folders_are_not_made_outside_or_through_something_else() {
+        let _g = WS_TEST_LOCK.lock();
+        let (_t, root) = patch_workspace();
+        let other = tempfile::tempdir().unwrap();
+        let away = std::fs::canonicalize(other.path()).unwrap();
+        std::os::unix::fs::symlink(&away, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("broken")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        let w = |p: &str| run(write_file(p.into(), "x".into()));
+        for p in [
+            "link/new/x.txt",
+            "broken/x.txt",
+            "broken/new/x.txt",
+            "file/x.txt",
+            "../x/y.txt",
+            ".git/hooks/new/x",
+            ".zl\u{17F}gin/new/x",
+        ] {
+            assert!(w(p).is_err(), "{p}");
+        }
+        let out = away.join("new/x.txt").to_string_lossy().into_owned();
+        assert!(w(&out).is_err());
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+        assert!(!root.join("gone").exists() && !root.join(".git").exists());
+        // Refused by the folder maker too, if a link appears after the check.
+        assert!(super::super::safe_io::make_dirs(&root.join("link/new")).is_err());
+        assert!(super::super::safe_io::make_dirs(&root.join("file")).is_err());
         set_root_for_tests(None).unwrap();
     }
 

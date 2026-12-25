@@ -46,6 +46,9 @@ import { recordBootTiming } from "./lib/diagnostics";
 // this window never uses. quick.css @imports tokens.css for the design tokens
 // the rules reference. (2026-06-16, B2-lean-css.)
 import "./styles/quick.css";
+import { installExactInputs } from "./lib/exact-inputs";
+
+installExactInputs();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

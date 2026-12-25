@@ -774,10 +774,7 @@ export function ModelPicker({
               setBrowserOpen(false);
               void loadModels(true);
             }}
-            onPulled={() => {
-              void loadModels(true);
-              setBrowserOpen(false);
-            }}
+            onPulled={() => void loadModels(true)}
             onSelectOpenRouter={(modelId) => {
               // Cloud model — no local process. Activate immediately and
               // close the library; chat routes through the OpenRouter

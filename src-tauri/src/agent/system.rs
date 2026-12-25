@@ -545,7 +545,7 @@ pub fn resolve_open_target(path: &str) -> Result<OpenTarget, String> {
             ),
         }));
     }
-    let asked = super::fs::expand_home(path).ok();
+    let asked = super::fs::expand_path(path).ok();
     Ok(OpenTarget {
         redirected: asked.as_deref() != Some(resolved.as_path()),
         path: resolved.to_string_lossy().into_owned(),

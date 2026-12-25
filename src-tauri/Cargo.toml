@@ -1,6 +1,6 @@
 [package]
 name = "local-llm-app"
-version = "0.14.38"
+version = "0.14.39"
 description = "Froglips — local LLM chat, MLX backend"
 authors = ["Joseph D Eritano"]
 edition = "2021"
@@ -150,8 +150,8 @@ serde_yaml = "0.9"
 unicode-normalization = "0.1"
 
 # Browser automation (alpha) — agent-controlled headless Chrome via CDP.
-# Enabled via the "browser-automation" feature; requires a Chrome/Chromium
-# binary on the user's machine (chromiumoxide does NOT bundle one).
+# Behind the "browser-automation" feature, which release builds turn on;
+# requires a Chrome/Chromium binary on the user's machine (chromiumoxide does NOT bundle one).
 chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"], optional = true }
 futures-util = { version = "0.3", optional = true }
 

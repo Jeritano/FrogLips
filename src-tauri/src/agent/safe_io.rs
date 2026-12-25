@@ -260,6 +260,31 @@ impl Dir {
     }
 }
 
+/// Make the folder `path` and every missing folder on the way to it, each one
+/// inside its open parent, so none is made through a link that appears on the
+/// way. `Ok(false)` when the folder was already there.
+pub(crate) fn make_dirs(path: &Path) -> Result<bool> {
+    let mut missing = Vec::new();
+    for dir in path.ancestors() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => break,
+            Ok(m) if m.is_symlink() => return Err(explain(Error::from_raw_os_error(libc::ELOOP))),
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a folder", dir.display()),
+                ))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => missing.push(dir),
+            Err(e) => return Err(e),
+        }
+    }
+    for dir in missing.iter().rev() {
+        Entry::open(dir)?.make_dir()?;
+    }
+    Ok(!missing.is_empty())
+}
+
 /// One directory entry, addressed through its open parent directory.
 pub(crate) struct Entry {
     parent: Dir,

@@ -156,6 +156,20 @@ pub fn validate_filename(filename: &str) -> Result<()> {
     Ok(())
 }
 
+/// Name a repo file gets on this Mac. Files in folders keep the folder in the
+/// name (`Q4/m.gguf` → `Q4__m.gguf`), so equal names in two folders don't clash.
+pub fn local_name(path_in_repo: &str) -> Result<String> {
+    if path_in_repo
+        .split('/')
+        .any(|p| p.is_empty() || p.starts_with('.'))
+    {
+        return Err(anyhow!("not a file path inside a model repo"));
+    }
+    let name = path_in_repo.replace('/', "__");
+    validate_filename(&name)?;
+    Ok(name)
+}
+
 /// Sanitize a repo id for use as a filesystem directory name. Replaces
 /// `/` with `_` — every other character is already restricted by
 /// `validate_repo`, so the result is guaranteed to be a single safe
@@ -358,7 +372,13 @@ pub fn delete_file(app_data_dir: &Path, repo: &str, filename: &str) -> Result<()
 /// Using `/resolve/main/` (NOT `/raw/main/`) follows LFS redirects, which
 /// is what we need for >100 MB GGUF blobs.
 fn hf_download_url(repo: &str, filename: &str) -> String {
-    format!("https://huggingface.co/{repo}/resolve/main/{filename}")
+    let mut url = url::Url::parse("https://huggingface.co").expect("valid URL");
+    if let Ok(mut path) = url.path_segments_mut() {
+        path.extend(repo.split('/'))
+            .extend(["resolve", "main"])
+            .extend(filename.split('/'));
+    }
+    url.into()
 }
 
 /// Progress event payload emitted as `gguf-download-progress` while a
@@ -381,7 +401,7 @@ pub async fn download<R: tauri::Runtime>(
     repo: String,
     filename: String,
 ) -> Result<PathBuf> {
-    let target = resolve_target(&app_data_dir, &repo, &filename)?;
+    let target = resolve_target(&app_data_dir, &repo, &local_name(&filename)?)?;
     // MED (2026-05-30): stream into a `.part` sidecar and only rename to the
     // final `.gguf` once the full body has landed and its length verified.
     // Writing straight to the final name left a TRUNCATED `.gguf` on any
@@ -403,9 +423,10 @@ pub async fn download<R: tauri::Runtime>(
     let existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let url = hf_download_url(&repo, &filename);
     let client = crate::net::client_builder()
-        // 30-min absolute cap. Within that window, reqwest will stream
-        // bytes as they arrive — there's no per-chunk timeout.
-        .timeout(std::time::Duration::from_secs(1800))
+        // No limit on the whole download, since large models take hours.
+        // It fails when nothing arrives for two minutes; a retry resumes.
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()
         .context("reqwest client build failed")?;
     let mut req = client.get(&url);
@@ -610,6 +631,28 @@ mod tests {
         // Happy paths
         validate_filename("Llama-3.2-3B-Instruct.Q4_K_M.gguf").unwrap();
         validate_filename("model.GGUF").unwrap(); // case-insensitive ext
+    }
+
+    #[test]
+    fn files_in_folders_get_a_flat_local_name() {
+        assert_eq!(local_name("m.Q4.gguf").unwrap(), "m.Q4.gguf");
+        assert_eq!(local_name("Q4/m.gguf").unwrap(), "Q4__m.gguf");
+        for bad in [
+            "",
+            "/m.gguf",
+            "a//m.gguf",
+            "../m.gguf",
+            ".git/m.gguf",
+            "a/../m.gguf",
+            "a/m.bin",
+            "a\\m.gguf",
+        ] {
+            assert!(local_name(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            hf_download_url("a/b", "Q4 #1/m?.gguf"),
+            "https://huggingface.co/a/b/resolve/main/Q4%20%231/m%3F.gguf"
+        );
     }
 
     #[test]

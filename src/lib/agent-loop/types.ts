@@ -82,6 +82,8 @@ export interface AgentMetrics {
   completionTokens: number;
   /** Per-tool breakdown. Tool name → stats. */
   toolStats?: Record<string, ToolStat>;
+  /** A tool other than a read-only one succeeded, so files may have changed. */
+  mayHaveWritten?: boolean;
 }
 
 export interface ConfirmDecision {
@@ -149,6 +151,12 @@ export interface ConfirmContext {
 export interface AgentRunOptions {
   model: string;
   messages: Message[];
+  /**
+   * The user's own words for this run, without attached memories or document
+   * excerpts. Set by interactive chat, where a requested file that was only
+   * pasted into the reply gets another try.
+   */
+  requestText?: string;
   conversationId: number;
   workspaceRoot: string | null;
   /**
@@ -219,6 +227,8 @@ export interface AgentRunOptions {
    * delivers the canonical message that absorbed it.
    */
   onAssistantDelta?: (text: string) => void;
+  /** Optional: the final answer was cut off at the length limit. */
+  onReplyCut?: () => void;
   /**
    * Optional: the transport retried the in-flight stream (transient 5xx /
    * connection fault). Any text accumulated from `onAssistantDelta` for the
@@ -387,6 +397,26 @@ export const DEFAULT_AGENT_CHAT_CONFIG: AgentChatConfig = {
   max_tokens: 4096,
   context_size: 8192,
 };
+
+/**
+ * Reply length for an agent turn on a model running on this Mac. The shared
+ * 4096 is about 300 lines of code, and a reasoning model spends part of it
+ * thinking, so whole files were cut off before the write_file call was
+ * complete. Not higher: a small model that falls into a loop runs to the limit
+ * with nothing on screen, about 90 seconds at this size. Paid backends keep the
+ * shared default.
+ */
+const LOCAL_AGENT_MAX_TOKENS = 8_192;
+
+/** The local reply length that fits a context window: at most half of it. */
+export function localAgentMaxTokens(contextTokens?: number): number {
+  const base = DEFAULT_AGENT_CHAT_CONFIG.max_tokens;
+  if (contextTokens == null) return LOCAL_AGENT_MAX_TOKENS;
+  return Math.min(
+    LOCAL_AGENT_MAX_TOKENS,
+    Math.max(base, Math.floor(contextTokens / 2)),
+  );
+}
 
 /**
  * Merge per-conversation `ChatParams` over the base `AgentChatConfig`. Null /
