@@ -15,7 +15,7 @@ pub async fn db_maintenance_stats() -> Result<MaintenanceStats, String> {
 #[tauri::command]
 pub async fn db_maintenance_run() -> Result<MaintenanceReport, String> {
     blocking(|| {
-        let cfg = settings::load().maintenance.unwrap_or_default();
+        let cfg = settings::load_plain().maintenance.unwrap_or_default();
         Ok(maintenance::run_maintenance(&cfg, Trigger::Manual))
     })
     .await
@@ -26,15 +26,8 @@ pub async fn db_maintenance_run() -> Result<MaintenanceReport, String> {
 #[tauri::command]
 pub async fn db_maintenance_vacuum() -> Result<MaintenanceReport, String> {
     blocking(|| {
-        let cfg = settings::load().maintenance.unwrap_or_default();
+        let cfg = settings::load_plain().maintenance.unwrap_or_default();
         Ok(maintenance::run_maintenance(&cfg, Trigger::Vacuum))
     })
     .await
-}
-
-/// Recovery: restore every archived message for a conversation back into the
-/// live DB. Returns the number of messages restored.
-#[tauri::command]
-pub async fn db_maintenance_restore_archived(conversation_id: i64) -> Result<usize, String> {
-    blocking(move || maintenance::restore_archived(conversation_id)).await
 }

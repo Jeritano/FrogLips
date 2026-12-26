@@ -127,7 +127,9 @@ const CHUNK_BUDGETS = [
   // per-call rules for the four new agent abilities ~6 KB; telling models of
   // the same name apart ~1 KB; the rest is fixes in the picker, composer,
   // export menu and message list.
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 485 * KB },
+  // 485→495 KB (v0.14.42): ~486 KB. Drawing a long reply in finished parts
+  // instead of from the start each time, and fixes on the chat path.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 495 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

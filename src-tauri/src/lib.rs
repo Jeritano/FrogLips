@@ -933,7 +933,6 @@ pub fn run() {
             commands::maintenance::db_maintenance_stats,
             commands::maintenance::db_maintenance_run,
             commands::maintenance::db_maintenance_vacuum,
-            commands::maintenance::db_maintenance_restore_archived,
         ])
         .build(app_context())
         .expect("error while building tauri application");

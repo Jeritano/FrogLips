@@ -239,14 +239,13 @@ struct ConvRow {
     parent_message_id: Option<i64>,
 }
 
-/// Collect the full export document from a connection. Factored out so tests
-/// can run it against an in-memory DB.
-pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
+#[cfg(test)]
+fn collect_export(conn: &Connection) -> Result<ExportDoc> {
     collect_from(conn, false)
 }
 
-/// [`collect_export`]; with `archived`, also the messages in the archive
-/// attached as `arch`.
+/// Collect the full export document from a connection; with `archived`, also
+/// the messages in the archive attached as `arch`.
 fn collect_from(conn: &Connection, archived: bool) -> Result<ExportDoc> {
     let mut conversations = Vec::new();
     {

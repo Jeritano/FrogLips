@@ -271,7 +271,7 @@ async fn resolve_default(app: &AppHandle) -> Result<(String, String)> {
     if let (true, Some(model), Some(backend)) = (running.running, running.model, running.backend) {
         return Ok((model, backend));
     }
-    let s = settings::load();
+    let s = settings::load_plain();
     let (Some(backend), Some(model)) = (s.last_backend, s.last_model) else {
         return Err(anyhow!("Start a model in Froglips first."));
     };

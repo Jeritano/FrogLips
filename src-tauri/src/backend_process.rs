@@ -763,7 +763,7 @@ impl ServerState {
     /// still loading and no liveness probe is currently failing.
     pub async fn crash_budget_renews(&self) -> bool {
         let status = self.status().await;
-        !(status.running && !status.ready) && self.unresponsive_streak.load(Ordering::Acquire) == 0
+        (status.ready || !status.running) && self.unresponsive_streak.load(Ordering::Acquire) == 0
     }
 
     /// Emit a transient "restarting" status so the UI can show progress while
@@ -941,7 +941,7 @@ async fn spawn_ollama_daemon() -> Result<()> {
         // Recorded, so a later proxy setting or launch can restart it.
         Some(service) => ollama_service::start_if_closed(&service).await,
         None => {
-            let _child = ollama_daemon_command(crate::settings::load().ollama_keep_alive)?
+            let _child = ollama_daemon_command(crate::settings::load_plain().ollama_keep_alive)?
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1130,16 +1130,9 @@ pub fn ollama_check_at_launch() {
 /// Whether the backend liveness probe is enabled (item 5). Reads the
 /// `backend_liveness_probe` setting; absent/None => enabled (default on).
 ///
-/// Perf (review 2026-06-14): the watcher calls this on EVERY ~2s poll tick
-/// while a backend is ready. `settings::load()` is uncached and — when the user
-/// has any `custom_backends`/`saved_apis` — resolves their secrets, which under
-/// the Keychain-default backend means N+M `get_generic_password` round-trips +
-/// secrets-file reads PER CALL. Hammering the Keychain every 2s for the entire
-/// time a model is loaded is a regression introduced with the probe. Cache the
-/// single boolean for a short TTL so the hot loop reads `settings::load()` (and
-/// thus the Keychain) at most once per `LIVENESS_FLAG_TTL` instead of per tick.
-/// The flag rarely changes; a stale-for-≤30s value is harmless and the next
-/// re-read picks up any toggle.
+/// The watcher calls this on every ~2s poll tick while a backend is ready, so
+/// the value is kept for `LIVENESS_FLAG_TTL` instead of reading the settings
+/// file each time.
 fn liveness_probe_enabled() -> bool {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -1156,7 +1149,7 @@ fn liveness_probe_enabled() -> bool {
             return val;
         }
     }
-    let val = crate::settings::load()
+    let val = crate::settings::load_plain()
         .backend_liveness_probe
         .unwrap_or(true);
     *guard = Some((Instant::now(), val));
@@ -1445,6 +1438,20 @@ mod tests {
         assert!(!endpoint.is_ours().await);
     }
 
+    /// The first outcome that is not Idle: a child that has given its answer
+    /// can take a moment longer to exit.
+    async fn next_outcome(state: &ServerState) -> WatchOutcome {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match state.poll().await {
+                WatchOutcome::Idle if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_model_reports_its_reason_and_is_not_a_crash() {
         let Some(fixture) = mlx_server::test_support::Fixture::new() else {
@@ -1452,7 +1459,7 @@ mod tests {
         };
         let state = with_mlx(fixture.launch("test/own-code", None)).await;
         assert!(state.mlx_endpoint("test/own-code").await.is_err());
-        match state.poll().await {
+        match next_outcome(&state).await {
             WatchOutcome::StartFailed { model, reason, .. } => {
                 assert_eq!(model, "test/own-code");
                 assert!(reason.contains("its own Python code"), "{reason}");
@@ -1475,7 +1482,10 @@ mod tests {
         }
         // status() reports the death but leaves it for the watcher.
         assert!(!state.status().await.running);
-        assert!(matches!(state.poll().await, WatchOutcome::Crashed { .. }));
+        assert!(matches!(
+            next_outcome(&state).await,
+            WatchOutcome::Crashed { .. }
+        ));
         assert!(matches!(state.poll().await, WatchOutcome::Idle));
     }
 

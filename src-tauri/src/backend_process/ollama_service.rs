@@ -141,7 +141,7 @@ impl Service {
             port: super::OLLAMA_PORT,
             program: "ollama".to_string(),
             command: Box::new(|| {
-                super::ollama_daemon_command(crate::settings::load().ollama_keep_alive)
+                super::ollama_daemon_command(crate::settings::load_plain().ollama_keep_alive)
             }),
         })
     }

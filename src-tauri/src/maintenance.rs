@@ -1001,13 +1001,9 @@ fn bound_transaction(
 
 /* ── Recovery: restore archived messages ── */
 
-/// Copy the archived messages (of `only`, or of every conversation that still
-/// exists) into `main.messages` under their original ids.
-fn copy_from_archive(
-    conn: &rusqlite::Connection,
-    only: Option<i64>,
-    provenance: bool,
-) -> Result<usize> {
+/// Copy the archived messages of every conversation that still exists into
+/// `main.messages` under their original ids.
+fn copy_from_archive(conn: &rusqlite::Connection, provenance: bool) -> Result<usize> {
     let column = if provenance { "provenance" } else { "NULL" };
     // The FTS insert-trigger reindexes each restored row.
     conn.execute(
@@ -1016,10 +1012,9 @@ fn copy_from_archive(
                 (id, conversation_id, role, content, created_at, model, images, provenance)
              SELECT id, conversation_id, role, content, created_at, model, images, {column}
              FROM arch.messages_archive
-             WHERE (?1 IS NULL OR conversation_id = ?1)
-               AND conversation_id IN (SELECT id FROM main.conversations)"
+             WHERE conversation_id IN (SELECT id FROM main.conversations)"
         ),
-        params![only],
+        [],
     )
     .map_err(Into::into)
 }
@@ -1027,53 +1022,34 @@ fn copy_from_archive(
 /// Move archived messages back: copy them and commit, then delete from the
 /// archive only the rows now present in the database, so an interruption can
 /// leave a message in both places but never in neither.
-fn restore(only: Option<i64>) -> Result<usize> {
+fn restore() -> Result<usize> {
     with_archive_attached(|conn| {
         // The copy must be on disk before the archive forgets the rows.
         let sync: i64 = conn.query_row("PRAGMA main.synchronous", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA main.synchronous = FULL")?;
         let copied = bound_transaction(conn, |conn| {
             ensure_archive_schema(conn)?;
-            if let Some(id) = only {
-                // Archives written by older builds can still hold messages of
-                // a conversation deleted later (the archive snapshots the
-                // title for this case). Recreate a stub from that title, or
-                // there is nowhere to put them (review M5). A no-op when the
-                // conversation exists or nothing is archived.
-                conn.execute(
-                    "INSERT OR IGNORE INTO conversations (id, title, created_at)
-                     SELECT ?1,
-                            COALESCE(MIN(conversation_title), 'Restored conversation'),
-                            COALESCE(MIN(created_at), strftime('%s','now'))
-                     FROM arch.messages_archive
-                     WHERE conversation_id = ?1
-                     HAVING COUNT(*) > 0",
-                    params![id],
-                )?;
-            }
-            copy_from_archive(conn, only, true)
+            copy_from_archive(conn, true)
         });
         let _ = conn.execute_batch(&format!("PRAGMA main.synchronous = {sync}"));
         let copied = copied?;
         bound_transaction(conn, |conn| {
             conn.execute(
                 "DELETE FROM arch.messages_archive
-                 WHERE (?1 IS NULL OR conversation_id = ?1)
-                   AND EXISTS (
+                 WHERE EXISTS (
                      SELECT 1 FROM main.messages m
                      WHERE m.id = messages_archive.id
                        AND m.conversation_id = messages_archive.conversation_id
                        AND m.content = messages_archive.content)",
-                params![only],
+                [],
             )?;
             // Archived messages of conversations the user deleted are not
             // brought back; they go.
             conn.execute(
                 "DELETE FROM arch.messages_archive
-                 WHERE ?1 IS NULL
-                   AND conversation_id NOT IN (SELECT id FROM main.conversations)
+                 WHERE conversation_id NOT IN (SELECT id FROM main.conversations)
                    AND EXISTS (SELECT 1 FROM main.conversations)",
-                params![only],
+                [],
             )?;
             Ok(0)
         })?;
@@ -1081,16 +1057,9 @@ fn restore(only: Option<i64>) -> Result<usize> {
     })
 }
 
-/// Restore every archived message for `conversation_id` back into the live
-/// `messages` table, then delete them from the archive. Returns the number of
-/// messages restored.
-pub fn restore_archived(conversation_id: i64) -> Result<usize> {
-    restore(Some(conversation_id))
-}
-
 /// Put every message that was moved out back into its chat.
 fn restore_all_archived() {
-    match restore(None) {
+    match restore() {
         Ok(0) => {}
         Ok(n) => crate::diagnostics::info(
             "maintenance",
@@ -1148,7 +1117,7 @@ pub(crate) fn merge_archived_into(conn: &rusqlite::Connection) -> Result<usize> 
         if !holds {
             return Ok(0);
         }
-        copy_from_archive(conn, None, archive_has_provenance(conn)?).context(ARCHIVE_UNREADABLE)
+        copy_from_archive(conn, archive_has_provenance(conn)?).context(ARCHIVE_UNREADABLE)
     })
 }
 
@@ -1260,7 +1229,7 @@ mod tests {
 
     /// archive-not-delete + restore round-trip against the real pool: an old
     /// message in a quiet conversation is archived (gone from `messages`,
-    /// present in the archive), and `restore_archived` brings it back with its
+    /// present in the archive), and `restore` brings it back with its
     /// original id. A FRESH (recently-active) conversation is never touched.
     #[test]
     fn archive_then_restore_round_trip_and_active_window_exclusion() {
@@ -1337,7 +1306,7 @@ mod tests {
         assert_eq!(present(fresh_msg), 1, "active conversation untouched");
 
         // Restore brings the archived message back with its original id.
-        let restored = restore_archived(quiet).unwrap();
+        let restored = restore().unwrap();
         assert!(restored >= 1, "at least one message restored");
         assert_eq!(present(old_msg), 1, "restored message is back in live DB");
 
@@ -1413,7 +1382,7 @@ mod tests {
         );
         assert_eq!(archived_rows(conv), 0);
 
-        assert_eq!(restore(None).unwrap(), 0, "a second pass has nothing to do");
+        assert_eq!(restore().unwrap(), 0, "a second pass has nothing to do");
         run_archive_phase(&archiving(false));
         let count: i64 = get_db()
             .unwrap()
@@ -1433,7 +1402,7 @@ mod tests {
         let (conv, msg) = aged_chat("both");
         assert!(run_archive_phase(&archiving(true)).ran);
         // As after an interruption between the copy and the delete.
-        with_archive(|c| copy_from_archive(c, Some(conv), true)).unwrap();
+        with_archive(|c| copy_from_archive(c, true)).unwrap();
         assert_eq!(archived_rows(conv), 1);
         run_archive_phase(&archiving(false));
         assert_eq!(archived_rows(conv), 0);
@@ -1583,7 +1552,7 @@ mod tests {
         assert_eq!(exists(scoped), 0, "conversation-scoped memory deleted");
         assert_eq!(exists(global), 1, "global memory kept");
         let _ = crate::memory::delete_memory(global);
-        let _ = restore_archived(keep);
+        let _ = restore();
         history::delete_conversation(keep).unwrap();
     }
 

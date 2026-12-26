@@ -145,7 +145,7 @@ fn ollama_embed_batch(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
     }
     // keep_alive: without it the daemon unloads nomic-embed-text after its
     // 5m default, putting a cold-load in front of the next recall/ingest.
-    let keep_alive = crate::settings::load()
+    let keep_alive = crate::settings::load_plain()
         .ollama_keep_alive
         .unwrap_or_else(|| "30m".to_string());
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());

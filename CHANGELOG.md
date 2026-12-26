@@ -6,7 +6,94 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
-## [0.14.41] — 2026-12-25
+## [0.14.42] — 2026-12-25
+
+Every source file was read from start to end, and nearly all of the faults found
+are fixed here. The list below holds the ones you can notice. This release also
+contains everything listed under 0.14.41, which was not published on its own.
+
+Covered by automated tests only, not tried by hand: the messaging channels
+against live accounts, closing and reopening the main window, and the size of
+the Quick Prompt window.
+
+### Fixed
+
+- **Updating from inside the app.** The update files of 0.14.37 to 0.14.40 held
+  hidden extra files that made the updater stop while unpacking. The files of
+  this release hold none.
+- **Long replies slowed the window down.** A finished part of a reply is now
+  drawn once instead of again with every new word. In a test with a 200 KB reply
+  the window was busy for 3 seconds instead of 36.
+- **Export wrote no file** although it said it had. It now asks where to save
+  and shows the path, or the error.
+- **The microphone could stay open** after dictation ended by itself.
+- **Scheduled Flow cards got lost** when they were due while the main window was
+  closed; they now stay due until it is open. A new or edited daily or weekly
+  card no longer runs at once for a time that has already passed.
+- **Messages older than a year disappeared** from chats without a new message in
+  the last day. They stay now, and those moved out earlier are put back.
+- **Unticking one tool** in the agent settings left only that tool on.
+- **A message sent to a running agent** could be lost, and a run that stalled
+  halfway could start again from the beginning.
+- **Switching chats** no longer leaves the wrong chat busy, sends a message to
+  the chat that is open instead of the one it was written in, or drops
+  conversation settings made before the first message.
+- **Stop** works while a custom server has not answered yet and during the
+  Ollama cloud sign-in, and a Stop pressed before a reply starts is kept.
+- **Errors inside a reply** from Ollama or a custom server are shown. They were
+  saved as if the answer were complete.
+- Regenerate, Edit and Retry keep attached pictures.
+- Two quick clicks no longer delete a roundtable, a saved outcome or a route by
+  accident: they ask for a second click.
+
+**Agent**
+
+- Output of long commands keeps its start and its end, a command is no longer
+  stopped for printing more than 32 KB, and one that runs out of time returns
+  what it had printed.
+- Text files over 512 KB can be read, files with Windows line endings can be
+  patched, and file search accepts patterns such as `**/*.ts`.
+- The warning about dangerous commands no longer appears when a word such as
+  "shutdown" is only being searched for, and ordinary text with emoji, colour
+  codes or number columns is no longer flagged as hidden text.
+- Undo says so when a change was too large to keep a copy of.
+- Copying a file onto itself no longer empties it.
+- Clipboard and notification texts keep accents and other alphabets.
+- Deny rules of a project's `.froglips/policy.json` also hold in subfolders with
+  a policy of their own.
+
+**Models and servers**
+
+- Custom servers may stay silent for up to 180 seconds and take up to an hour in
+  all; before, a reply was cut after 180 seconds. An address that ends in `/v1`
+  works.
+- MCP servers: a large reply no longer hangs the call, an expired remote session
+  is opened again, and a slow first start is no longer cut off after 15 seconds.
+- Unfinished GGUF downloads can be continued after a restart, for 14 days.
+- Knowledge: a file pattern relative to the folder matches, and a folder that
+  can't be read no longer empties its collection.
+- Messaging: channels keep trying after a failed start, a Discord channel says
+  why the bot was refused, and long Discord replies wait out the rate limit.
+- Many smaller faults in the model library, comparison, roundtable, routing and
+  settings pages.
+
+**Data**
+
+- A database that is only locked or can't be read at the moment is no longer set
+  aside as damaged.
+- Backups and exports include messages that had been moved out of their chats,
+  and an export keeps pins, tags and forks.
+- A chat deleted shortly before quitting stays deleted.
+
+### Changed
+
+- Closing the main window while another Froglips window exists hides it; the menu
+  bar icon or the Dock brings it back.
+- Titles and searches may be 200 characters long in every alphabet.
+- **Copy and close** is the new name of the Quick Prompt button that said "Open
+  in main app". It never opened the main window.
+
+## [0.14.41] — not published
 
 The parts left out of the check for 0.14.40 were tried as well: dictation,
 screen control, connecting an MCP server, the built-in engine and a drag from

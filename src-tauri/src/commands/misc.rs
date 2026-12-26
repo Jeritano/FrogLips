@@ -1057,7 +1057,7 @@ pub fn settings_set(
 /// wizard once, then it self-marks complete).
 #[tauri::command(async)]
 pub fn setup_complete_get() -> bool {
-    settings::load().setup_complete.unwrap_or(false)
+    settings::load_plain().setup_complete.unwrap_or(false)
 }
 
 /// Persists the wizard's completion flag. Two callers:

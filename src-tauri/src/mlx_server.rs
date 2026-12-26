@@ -483,7 +483,7 @@ pub struct LaunchOptions {
 
 impl LaunchOptions {
     pub fn from_settings() -> Self {
-        let s = crate::settings::load();
+        let s = crate::settings::load_plain();
         Self {
             draft_model: s
                 .mlx_draft_model

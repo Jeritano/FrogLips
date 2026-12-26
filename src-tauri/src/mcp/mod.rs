@@ -142,10 +142,9 @@ type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 /// a single JSON object or an SSE stream, with the session carried in the
 /// `Mcp-Session-Id` header.
 enum Transport {
-    // Boxed: StdioTransport (~312 B, tokio Child + pipes) dwarfs RemoteTransport;
-    // keeps the enum small (clippy::large_enum_variant).
+    // Boxed: both hold several hundred bytes.
     Stdio(Box<StdioTransport>),
-    Remote(RemoteTransport),
+    Remote(Box<RemoteTransport>),
 }
 
 struct StdioTransport {
@@ -2412,7 +2411,7 @@ pub async fn start_remote_server(
         args: Vec::new(),
         launch,
         next_id: Mutex::new(1),
-        transport: Transport::Remote(RemoteTransport {
+        transport: Transport::Remote(Box::new(RemoteTransport {
             client: RwLock::new(client),
             client_proxy: RwLock::new(client_proxy),
             url,
@@ -2420,7 +2419,7 @@ pub async fn start_remote_server(
             auth: RwLock::new(token.filter(|t| !t.is_empty())),
             refreshing: Mutex::new(()),
             renewing: Mutex::new(()),
-        }),
+        })),
         tools: RwLock::new(Vec::new()),
         tools_hash: RwLock::new(String::new()),
         tools_state: RwLock::new(trust::ToolsState::Accepted),
@@ -4219,7 +4218,7 @@ done
             args: Vec::new(),
             launch: String::new(),
             next_id: Mutex::new(1),
-            transport: Transport::Remote(t),
+            transport: Transport::Remote(Box::new(t)),
             tools: RwLock::new(Vec::new()),
             tools_hash: RwLock::new(String::new()),
             tools_state: RwLock::new(trust::ToolsState::Accepted),

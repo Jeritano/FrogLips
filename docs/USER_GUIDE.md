@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.41 · macOS (Apple Silicon)
+Version 0.14.42 · macOS (Apple Silicon)
 
 ## 1. Install
 
@@ -731,7 +731,7 @@ MLX or Native backend, a banner appears above the composer:
 
 ## 11. Conversation export + per-message actions
 
-- **Export**: the **Export ▾** button in the agent toolbar saves the current conversation as Markdown: **Plain Markdown** (your messages and the replies, with timestamps and model tags) or **Detailed Markdown** (also each tool call with its arguments and the first 500 characters of its result).
+- **Export**: the **Export ▾** button in the agent toolbar saves the current conversation as Markdown, in the file you choose: **Plain Markdown** (your messages and the replies, with timestamps and model tags) or **Detailed Markdown** (also each tool call with its arguments and the first 500 characters of its result).
 - **Per-message actions**: hover any message — Copy (clipboard), Regenerate (on the last reply only: deletes your last message and that reply, then asks again), Edit (on your last message only: opens it in an editor; **Resend** deletes that message and everything after it, then sends the edited text).
 - **Reasoning disclosure**: reasoning models (DeepSeek-R1, Qwen3, gpt-oss, …) emit a chain-of-thought before their answer. Froglips splits that out of the prose: while the model is still thinking it streams into an expanded **Thinking…** disclosure; once the answer arrives the disclosure collapses to **Thought for a moment**, which you can re-open to read the reasoning.
 

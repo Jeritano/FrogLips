@@ -867,7 +867,7 @@ fn local_wall_to_unix(wall: i64) -> i64 {
         tm.tm_isdst = -1;
         match libc::mktime(&mut tm) {
             -1 => wall - local_utc_offset_secs(wall),
-            unix => unix as i64,
+            unix => unix,
         }
     }
 }
@@ -1019,9 +1019,9 @@ struct CardStep {
     fire: bool,
 }
 
-/// `fresh` is a card first seen, or one whose schedule was just edited;
-/// `saved_at` is when its workflow was last saved. `listening` is false while
-/// there is no window to start runs: a due card then stays due.
+/// `fresh` is set for a card first seen, or one whose schedule was just edited,
+/// to when its workflow was last saved. `listening` is false while there is no
+/// window to start runs: a due card then stays due.
 ///
 /// A fresh interval card waits one full window. A fresh daily or weekly card
 /// counts from the save, so a time that had already passed then waits for the
@@ -1030,17 +1030,16 @@ fn card_step(
     sched: Schedule,
     now: i64,
     last_fired: Option<i64>,
-    fresh: bool,
-    saved_at: i64,
+    fresh: Option<i64>,
     listening: bool,
     offset_secs: i64,
     to_unix: impl Fn(i64) -> i64,
 ) -> CardStep {
-    let seed = match sched {
-        Schedule::Every(_) if fresh => Some(now),
-        Schedule::Daily(_) | Schedule::Weekly { .. } if fresh => Some(saved_at.min(now)),
-        _ => None,
-    };
+    let seed = fresh.and_then(|saved_at| match sched {
+        Schedule::Every(_) => Some(now),
+        Schedule::Daily(_) | Schedule::Weekly { .. } => Some(saved_at.min(now)),
+        Schedule::At(_) => None,
+    });
     let last = seed.or(last_fired);
     let fire = listening && schedule_is_due_with(sched, now, last, offset_secs, to_unix);
     CardStep { seed, fire }
@@ -1215,12 +1214,12 @@ fn scheduler_scan(
             seen.insert(key.clone());
 
             let last = last_fired.get(&key).copied();
+            let fresh = last.is_none() || edited.contains(card_id);
             let step = card_step(
                 sched,
                 now,
                 last,
-                last.is_none() || edited.contains(card_id),
-                row.updated_at,
+                fresh.then_some(row.updated_at),
                 listening,
                 tz_offset,
                 local_wall_to_unix,
@@ -1996,8 +1995,7 @@ mod tests {
             parse_schedule(sched).unwrap(),
             now,
             last,
-            last.is_none(),
-            saved,
+            last.is_none().then_some(saved),
             listening,
             0,
             |wall| wall,

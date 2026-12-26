@@ -111,7 +111,6 @@ commands.allow = [
   "custom_cancel",
   "custom_chat_stream",
   "custom_chat_stream_tools",
-  "db_maintenance_restore_archived",
   "db_maintenance_run",
   "db_maintenance_stats",
   "db_maintenance_vacuum",

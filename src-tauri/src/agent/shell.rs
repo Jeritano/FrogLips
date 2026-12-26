@@ -2671,7 +2671,11 @@ fn only_reads(line: &str) -> bool {
             Some("rg") => w.starts_with("--pre") || w.starts_with("--hostname-bin"),
             _ => false,
         };
-        if program == Some("git") && !words.get(1).is_some_and(|s| GIT_READS.contains(&s.as_str())) {
+        if program == Some("git")
+            && !words
+                .get(1)
+                .is_some_and(|s| GIT_READS.contains(&s.as_str()))
+        {
             return false;
         }
         program.is_some_and(|p| READERS.contains(&p))
