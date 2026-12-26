@@ -32,7 +32,10 @@ import {
 } from "../../../types";
 import { runWithConcurrency } from "../../agent-loop/runner-helpers";
 import { NODE_META } from "./metadata";
-import { errMsg, fanoutCount, runSub, sampleTemperature } from "./shared";
+import {
+  assertNotAllFailed,
+  failedRun, fanoutCount, runSub, sampleTemperature,
+} from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
 
 /** Compile-time structural view of the config fields this handler reads. No
@@ -80,6 +83,7 @@ export async function runParallel(ctx: NodeRunContext): Promise<string> {
   // bounded runner does NOT preserve completion order, but we want the OUTPUT
   // ordered by branch index for a stable, labeled block.
   const results: string[] = new Array(n).fill("");
+  const errors: string[] = [];
   const tasks = branches.map((b, i) => async () => {
     // Hidden sub-runs (stream:false): the live card output is the collected
     // block below, not the interleaved deltas of N concurrent branches (which
@@ -96,24 +100,32 @@ export async function runParallel(ctx: NodeRunContext): Promise<string> {
         temperature,
       });
     } catch (e) {
-      results[i] = `[branch ${i + 1} failed: ${errMsg(e)}]`;
+      results[i] = failedRun(errors, `branch ${i + 1}`, e);
     }
   });
   await runWithConcurrency(tasks, MAX_IN_FLIGHT);
 
-  if (ctx.signal.aborted) return results.find(Boolean) ?? "";
-  ctx.emit(`\nCollected ${n} branches.\n\n`);
+  // Stopped, or out of time: hand on the branches that did finish.
+  const stopped = ctx.signal.aborted;
+  if (!stopped) assertNotAllFailed(errors, n);
+  const finished = stopped ? results.filter(Boolean).length : n;
+  if (finished === 0) return "";
+  ctx.emit(`\nCollected ${finished} of ${n} branches.\n\n`);
   // Concatenate verbatim under per-branch headings — NO synthesis pass. Label
   // with the explicit prompt's first line when present so the block is readable
   // ("### Branch 1 — summarize the doc"); fall back to a bare index otherwise.
-  return branches
+  const block = branches
     .map((b, i) => {
+      if (stopped && !results[i]) return "";
       const label = b.prompt
         ? `### Branch ${i + 1} — ${b.prompt.split(/\r?\n/)[0].slice(0, 80)}`
         : `### Branch ${i + 1}`;
       return `${label}\n${results[i]}`;
     })
+    .filter(Boolean)
     .join("\n\n");
+  ctx.emit(block);
+  return block;
 }
 
 export const parallelHandler: NodeHandler = {

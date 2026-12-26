@@ -41,7 +41,7 @@ import {
   WorkflowGraphError,
 } from "../graph";
 import { runWorkflow } from "../runner";
-import { handleWorkflowTrigger, parseWorkflowTrigger } from "../schedule";
+import { parseWorkflowTrigger } from "../schedule";
 
 /* ─────────────────────────────────────────────────────────────────────────
  * Helpers.
@@ -899,29 +899,6 @@ describe("runner — buildCardOptions paths", () => {
     expect(seen).toBe("ollama");
   });
 
-  it("userProfile is NOT injected into workflow agent messages", async () => {
-    // Workflows are task-focused; injecting the "About You" profile pollutes
-    // the prompt and was observed making models (kimi-k2.6:cloud) use the
-    // user's first name as a literal filename. The workflow runner now
-    // intentionally drops `opts.userProfile`. Only handoff + the card's
-    // own prompt land in `messages`.
-    const seen: AgentRunOptions["messages"][] = [];
-    runAgentLoopMock.mockImplementation(async (opts) => {
-      seen.push(opts.messages);
-      return "x";
-    });
-    await runWorkflow(
-      { cards: [card("a")], edges: [] },
-      {},
-      { model: "m", userProfile: "ABOUT YOU: you like dogs" },
-    );
-    const contents = seen[0].map((m) => m.content);
-    expect(contents.join("\n")).not.toContain("ABOUT YOU");
-    expect(contents.join("\n")).not.toContain("you like dogs");
-    // The card's own prompt is still the user message.
-    expect(seen[0][0].role).toBe("user");
-  });
-
   it("default deny-all gate denies tools when no requestConfirmation is provided", async () => {
     let gate: AgentRunOptions["requestConfirmation"] | undefined;
     runAgentLoopMock.mockImplementation(async (opts) => {
@@ -1052,103 +1029,5 @@ describe("parseWorkflowTrigger", () => {
 
   it("rejects empty-string card_id", () => {
     expect(parseWorkflowTrigger({ workflow_id: 1, card_id: "" })).toBeNull();
-  });
-});
-
-describe("handleWorkflowTrigger", () => {
-  it("workflowGet returning null throws a clear error", async () => {
-    workflowGetMock.mockResolvedValueOnce(null);
-    await expect(
-      handleWorkflowTrigger(
-        { workflow_id: 99, card_id: "a" },
-        {},
-        { model: "m" },
-      ),
-    ).rejects.toThrow(/not found/i);
-  });
-
-  it("malformed payload throws", async () => {
-    await expect(
-      handleWorkflowTrigger(null, {}, { model: "m" }),
-    ).rejects.toThrow(/malformed/i);
-  });
-
-  it("parseWorkflow being unable to find the start card throws downstream", async () => {
-    // Valid raw workflow but card_id won't exist in the parsed graph.
-    workflowGetMock.mockResolvedValueOnce({
-      id: 5,
-      name: "wf",
-      graph_json: JSON.stringify({
-        cards: [
-          {
-            id: "real",
-            name: "R",
-            preset: "general",
-            prompt: "p",
-            tools: [],
-            schedule: null,
-            backend: null,
-            x: 0,
-            y: 0,
-          },
-        ],
-        edges: [],
-      }),
-      created_at: 0,
-      updated_at: 0,
-    });
-    await expect(
-      handleWorkflowTrigger(
-        { workflow_id: 5, card_id: "ghost" },
-        {},
-        { model: "m" },
-      ),
-    ).rejects.toThrow(/not in the workflow graph/i);
-  });
-
-  it("happy path: loads workflow, runs from the given card id", async () => {
-    runAgentLoopMock.mockResolvedValue("ok");
-    workflowGetMock.mockResolvedValueOnce({
-      id: 11,
-      name: "wf",
-      graph_json: JSON.stringify({
-        cards: [
-          {
-            id: "a",
-            name: "A",
-            preset: "general",
-            prompt: "p",
-            tools: [],
-            schedule: null,
-            backend: null,
-            armedWorkspace: "",
-            x: 0,
-            y: 0,
-          },
-          {
-            id: "b",
-            name: "B",
-            preset: "general",
-            prompt: "p",
-            tools: [],
-            schedule: null,
-            backend: null,
-            armedWorkspace: "",
-            x: 0,
-            y: 0,
-          },
-        ],
-        edges: [{ from: "a", to: "b" }],
-      }),
-      created_at: 0,
-      updated_at: 0,
-    });
-    const result = await handleWorkflowTrigger(
-      { workflow_id: 11, card_id: "b" },
-      {},
-      { model: "m" },
-    );
-    expect(result.status).toBe("ok");
-    expect(result.cards.map((c) => c.cardId)).toEqual(["b"]);
   });
 });

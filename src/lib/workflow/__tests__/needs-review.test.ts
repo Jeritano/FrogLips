@@ -1,21 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RawWorkflow, WorkflowCard, WorkflowGraph } from "../../../types";
+import type { WorkflowCard, WorkflowGraph } from "../../../types";
 import type { AgentRunOptions } from "../../agent-loop";
 
 // Mocks mirror runner.test.ts so the runner drives its real code path with a
-// stubbed agent loop. `workflowGet` is added because the scheduler glue
-// (handleWorkflowTrigger) loads the workflow row through it.
+// stubbed agent loop.
 const {
   runAgentLoopMock,
   workflowRunRecordMock,
-  workflowGetMock,
   logDiagMock,
 } = vi.hoisted(() => ({
   runAgentLoopMock: vi.fn<(opts: AgentRunOptions) => Promise<string | null>>(),
   workflowRunRecordMock: vi.fn<
     (id: number, status: string, json: string) => Promise<number>
   >(async () => 1),
-  workflowGetMock: vi.fn<(id: number) => Promise<RawWorkflow | null>>(),
   logDiagMock: vi.fn(),
 }));
 
@@ -27,7 +24,6 @@ vi.mock("../../tauri-api", async () => ({
   api: {
     ...(await import("./run-env-mock")).RUN_ENV_API,
     workflowRunRecord: workflowRunRecordMock,
-    workflowGet: workflowGetMock,
   },
 }));
 
@@ -45,7 +41,6 @@ vi.mock("../../diagnostics", () => ({
 }));
 
 import { runWorkflow } from "../runner";
-import { handleWorkflowTrigger } from "../schedule";
 
 function card(id: string, needsReview = false): WorkflowCard {
   return {
@@ -64,22 +59,10 @@ function card(id: string, needsReview = false): WorkflowCard {
   };
 }
 
-/** Wrap a graph in the persisted-row shape `parseWorkflow` consumes. */
-function row(id: number, graph: WorkflowGraph): RawWorkflow {
-  return {
-    id,
-    name: `wf-${id}`,
-    graph_json: JSON.stringify(graph),
-    created_at: 0,
-    updated_at: 0,
-  };
-}
-
 beforeEach(() => {
   runAgentLoopMock.mockReset();
   workflowRunRecordMock.mockClear();
   workflowRunRecordMock.mockResolvedValue(1);
-  workflowGetMock.mockReset();
   logDiagMock.mockClear();
 });
 
@@ -127,84 +110,34 @@ describe("needsReview gate — manual run", () => {
   });
 });
 
-describe("needsReview gate — scheduled trigger", () => {
-  const payload = (workflowId: number, cardId: string) => ({
-    workflow_id: workflowId,
-    card_id: cardId,
+describe("needsReview gate — scheduled run", () => {
+  const scheduled = (startCardId: string) => ({
+    model: "m",
+    scheduled: true,
+    startCardId,
   });
 
-  it("does not execute an unreviewed flow — silent no-op with a diagnostic", async () => {
+  it("does not run an unreviewed flow", async () => {
     const graph: WorkflowGraph = {
       cards: [card("a", true), card("b")],
       edges: [{ from: "a", to: "b" }],
     };
-    workflowGetMock.mockResolvedValue(row(5, graph));
-    runAgentLoopMock.mockResolvedValue("out");
-
-    const result = await handleWorkflowTrigger(
-      payload(5, "a"),
-      {},
-      {
-        model: "m",
-      },
+    await expect(runWorkflow(graph, {}, scheduled("a"))).rejects.toThrow(
+      /needs review/,
     );
-
-    // Clean no-op result: nothing ran, nothing failed.
-    expect(result.status).toBe("ok");
-    expect(result.cards).toEqual([]);
     expect(runAgentLoopMock).not.toHaveBeenCalled();
-    // The refusal surfaces only through the diagnostic ring buffer.
-    expect(logDiagMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        level: "warn",
-        source: "workflow-schedule",
-        message: expect.stringContaining("needs review"),
-      }),
-    );
   });
 
-  it("ignores an unreviewed card UPSTREAM of the triggered start card", async () => {
-    // Card a is unreviewed but the trigger starts at b — only cards the run
-    // would execute (b onward) gate the trigger, so this one proceeds.
+  it("ignores an unreviewed card UPSTREAM of the start card", async () => {
+    // Only cards the run would execute (b onward) gate it.
     const graph: WorkflowGraph = {
       cards: [card("a", true), card("b")],
       edges: [{ from: "a", to: "b" }],
     };
-    workflowGetMock.mockResolvedValue(row(6, graph));
     runAgentLoopMock.mockResolvedValue("out");
-
-    const result = await handleWorkflowTrigger(
-      payload(6, "b"),
-      {},
-      {
-        model: "m",
-      },
-    );
-
+    const result = await runWorkflow(graph, {}, scheduled("b"));
     expect(result.status).toBe("ok");
     expect(result.cards.map((c) => c.status)).toEqual(["ok"]);
     expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
-    expect(logDiagMock).not.toHaveBeenCalled();
-  });
-
-  it("runs a fully-armed scheduled flow normally", async () => {
-    const graph: WorkflowGraph = {
-      cards: [card("a"), card("b")],
-      edges: [{ from: "a", to: "b" }],
-    };
-    workflowGetMock.mockResolvedValue(row(7, graph));
-    runAgentLoopMock.mockResolvedValue("out");
-
-    const result = await handleWorkflowTrigger(
-      payload(7, "a"),
-      {},
-      {
-        model: "m",
-      },
-    );
-
-    expect(result.status).toBe("ok");
-    expect(result.cards.map((c) => c.status)).toEqual(["ok", "ok"]);
-    expect(runAgentLoopMock).toHaveBeenCalledTimes(2);
   });
 });

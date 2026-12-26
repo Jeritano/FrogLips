@@ -1949,12 +1949,10 @@ function App() {
  * Root export wraps `<App>` with the workflow-run provider so workflow
  * runs survive page navigation. The provider owns the AbortController
  * and per-card live state; `<WorkflowsPage>` consumes via
- * `useWorkflowRun()`. Unmounting WorkflowsPage no longer cancels a
+ * its two hooks. Unmounting WorkflowsPage no longer cancels a
  * running workflow — only an App-level remount (full reload) does.
  *
- * `<App>` itself can call `useWorkflowRun()` because it renders below
- * the provider; the small sidebar "● running" badge that points users
- * back to a live workflow run is the planned consumer.
+ * `<App>` itself can use them too, because it renders below the provider.
  */
 function AppWithProviders() {
   return (

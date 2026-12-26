@@ -1,14 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { useTauriEvent } from "../../hooks/useTauriEvent";
-import { useSettingsGetter } from "../../contexts/SettingsContext";
+import { useEvent } from "../../hooks/useEvent";
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
-import { formatUserProfile } from "../user-profile";
 import { parseWorkflow, type ServerStatus, type WorkflowCard } from "../../types";
 import { preloadCardModels } from "./model-preload";
 import { assertMayStart, cardsForRun } from "./review";
-import { parseWorkflowTrigger } from "./schedule";
+import { parseWorkflowTrigger, type WorkflowTriggerPayload } from "./schedule";
 import { reportScheduledRefusal } from "./schedule-notify";
 import { useWorkflowRunControl } from "./run-context";
 import type { RunWorkflowOptions } from "./runner";
@@ -34,124 +33,123 @@ import type { RunWorkflowOptions } from "./runner";
  *
  * Runs go through the app-level `WorkflowRunProvider` (`run.start`), so the
  * canvas/RunSurface still paint live when the triggered flow happens to be open,
- * and the existing concurrent-run guard + completion notification apply.
+ * and the completion notification applies. One run goes at a time: a flow that
+ * comes due during another run starts when that one has ended.
  */
 export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
   const run = useWorkflowRunControl();
-  const getSettings = useSettingsGetter();
-  const [userProfile, setUserProfile] = useState<string | null>(null);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  // Flows that came due while another run was going; each starts after it.
+  const waiting = useRef<WorkflowTriggerPayload[]>([]);
+  const starting = useRef(false);
 
-  // Load the user profile once so scheduled agents know who the user is, the
-  // same way WorkflowsPage seeds it for manual runs. Optional — a failure just
-  // means the run goes without it.
-  useEffect(() => {
-    let alive = true;
-    getSettings()
-      .then((s) => {
-        if (alive) setUserProfile(formatUserProfile(s.user_profile));
-      })
-      .catch((e) =>
-        logDiag({
-          level: "warn",
-          source: "workflow-schedule",
-          message: "settingsGet failed (scheduled-run user profile)",
-          detail: e,
-        }),
-      );
-    return () => {
-      alive = false;
-    };
-  }, [getSettings]);
+  const startNext = useEvent(async (): Promise<void> => {
+    if (starting.current || run.runningWorkflowId !== null) return;
+    const trigger = waiting.current.shift();
+    if (!trigger) return;
+    starting.current = true;
+    let started = false;
+    try {
+      started = await startTriggered(trigger);
+    } catch (err) {
+      logDiag({
+        level: "warn",
+        source: "workflow-schedule",
+        message: "workflow-trigger handling failed",
+        detail: err,
+      });
+    } finally {
+      starting.current = false;
+    }
+    if (!started) void startNext();
+  });
+
+  /** False when this flow cannot run and the next one may go. */
+  const startTriggered = useEvent(
+    async (trigger: WorkflowTriggerPayload): Promise<boolean> => {
+      // Always derive from the persisted graph, never from any open editor
+      // buffer (the triggered flow may not be the one on screen).
+      const raw = await api.workflowGet(trigger.workflow_id);
+      if (!raw) return false;
+      const wf = parseWorkflow(raw);
+      // The runner and the run context check all of this again. Doing it here
+      // keeps a flow that cannot run from replacing the last run on screen.
+      let reachable: WorkflowCard[];
+      try {
+        reachable = cardsForRun(wf.graph, { startCardId: trigger.card_id });
+        await assertMayStart(reachable, { scheduled: true });
+      } catch (err) {
+        reportScheduledRefusal(
+          wf.id,
+          wf.name,
+          err instanceof Error ? err.message : String(err),
+        );
+        return false;
+      }
+
+      // Model-coverage gate: a card without its own model needs a loaded
+      // default to fall back on. No default + missing model → skip rather
+      // than start a run that will immediately fail.
+      const now = statusRef.current;
+      const missing = reachable.filter((c) => !c.model);
+      const fallbackModel = now?.model ?? "";
+      if (missing.length > 0 && !fallbackModel) {
+        reportScheduledRefusal(
+          wf.id,
+          wf.name,
+          `${missing.length} card(s) have no model and none is loaded.`,
+        );
+        return false;
+      }
+
+      const opts: Omit<RunWorkflowOptions, "signal" | "workflowId"> = {
+        model: fallbackModel,
+        defaultBackend:
+          (now?.backend as RunWorkflowOptions["defaultBackend"]) ?? undefined,
+        serverStatus: now,
+        scheduled: true,
+        startCardId: trigger.card_id,
+      };
+
+      const accepted = run.start({
+        workflowId: wf.id,
+        graph: wf.graph,
+        workflowName: wf.name,
+        opts,
+        preflight: (signal) =>
+          preloadCardModels(reachable, {
+            getStatus: () => statusRef.current,
+            signal,
+          }),
+      });
+      // Another run got in first; this one waits for it to end.
+      if (!accepted) waiting.current.unshift(trigger);
+      return true;
+    },
+  );
 
   useTauriEvent<unknown>(
     "workflow-trigger",
     useCallback(
       (e) => {
-        // Single-flight: never stack a scheduled run on top of a live one.
-        if (run.runningWorkflowId !== null) {
-          logDiag({
-            level: "warn",
-            source: "workflow-schedule",
-            message: "workflow-trigger ignored — a run is already in progress",
-          });
-          return;
-        }
         const trigger = parseWorkflowTrigger(e.payload);
         if (!trigger) return;
-        // Always derive from the persisted graph, never from any open editor
-        // buffer (the triggered flow may not be the one on screen).
-        void (async () => {
-          try {
-            const raw = await api.workflowGet(trigger.workflow_id);
-            if (!raw) return;
-            const wf = parseWorkflow(raw);
-            // The runner and the run context check all of this again. Doing it
-            // here keeps a flow that cannot run from replacing the last run on
-            // screen.
-            let reachable: WorkflowCard[];
-            try {
-              reachable = cardsForRun(wf.graph, {
-                startCardId: trigger.card_id,
-              });
-              await assertMayStart(reachable, { scheduled: true });
-            } catch (err) {
-              reportScheduledRefusal(
-                wf.id,
-                wf.name,
-                err instanceof Error ? err.message : String(err),
-              );
-              return;
-            }
-
-            // Model-coverage gate: a card without its own model needs a loaded
-            // default to fall back on. No default + missing model → skip rather
-            // than start a run that will immediately fail.
-            const missing = reachable.filter((c) => !c.model);
-            const fallbackModel = status?.model ?? "";
-            if (missing.length > 0 && !fallbackModel) {
-              reportScheduledRefusal(
-                wf.id,
-                wf.name,
-                `${missing.length} card(s) have no model and none is loaded.`,
-              );
-              return;
-            }
-
-            const opts: Omit<RunWorkflowOptions, "signal" | "workflowId"> = {
-              model: fallbackModel,
-              defaultBackend:
-                (status?.backend as RunWorkflowOptions["defaultBackend"]) ??
-                undefined,
-              serverStatus: status,
-              userProfile: userProfile ?? undefined,
-              scheduled: true,
-              startCardId: trigger.card_id,
-            };
-
-            run.start({
-              workflowId: wf.id,
-              graph: wf.graph,
-              workflowName: wf.name,
-              opts,
-              preflight: (signal) =>
-                preloadCardModels(reachable, {
-                  getStatus: () => status,
-                  signal,
-                }),
-            });
-          } catch (err) {
-            logDiag({
-              level: "warn",
-              source: "workflow-schedule",
-              message: "workflow-trigger handling failed",
-              detail: err,
-            });
-          }
-        })();
+        const known = waiting.current.some(
+          (t) =>
+            t.workflow_id === trigger.workflow_id &&
+            t.card_id === trigger.card_id,
+        );
+        if (!known) waiting.current.push(trigger);
+        void startNext();
       },
-      [run, status, userProfile],
+      [startNext],
     ),
   );
+
+  useEffect(() => {
+    if (run.runningWorkflowId === null) void startNext();
+  }, [run.runningWorkflowId, startNext]);
 }
 
 /**

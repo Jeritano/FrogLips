@@ -27,6 +27,7 @@ import {
   getBubbleColor,
   setBubbleColor,
 } from "../lib/bubble-color";
+import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
   open: boolean;
@@ -118,7 +119,7 @@ export function AppearanceModal({
     <div
       className="memories-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
       role="dialog"
       aria-modal="true"

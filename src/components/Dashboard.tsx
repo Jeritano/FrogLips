@@ -10,6 +10,7 @@ import type {
   DashboardSummary,
   ToolLatencyRow,
 } from "../types";
+import { isBackdropClick } from "../lib/backdrop";
 
 /** Human-readable byte size. */
 function fmtBytes(n: number): string {
@@ -672,7 +673,7 @@ function DashboardOverlay({
       data-testid="dashboard"
       ref={ref}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       {children}

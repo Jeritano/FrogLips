@@ -46,6 +46,7 @@ import type {
 } from "../types";
 import { VisibleText } from "./VisibleText";
 import "../styles/skills-tools.css";
+import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Skills & Tools hub ───────────────────────────────────────────────────
  *
@@ -535,7 +536,7 @@ function SkillBodyViewer({
       className="cs-body-overlay"
       data-testid="st-skill-body-viewer"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div
@@ -1089,7 +1090,7 @@ function McpBrowseOverlay({ onClose }: { onClose: () => void }) {
       className="cs-body-overlay"
       data-testid="st-mcp-browse-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
       role="dialog"
       aria-modal="true"

@@ -197,12 +197,6 @@ export interface RunWorkflowOptions extends RunScope {
    */
   askPerson?: AgentRunOptions["requestConfirmation"];
   /**
-   * Pre-formatted "About You" profile block. When set, it is prepended as a
-   * system message to every card's agent run so workflow agents share the
-   * same user context as normal chat. Built by `formatUserProfile`.
-   */
-  userProfile?: string;
-  /**
    * `workflow_runs.id` for the currently-executing run. Threaded into every
    * card's `AgentRunOptions.workflowRunId` so audit rows produced by the
    * card carry the correlation (schema v12). Null when the caller does not
@@ -212,16 +206,6 @@ export interface RunWorkflowOptions extends RunScope {
    * is still the correct value for "not associated with a run").
    */
   workflowRunId?: number | null;
-  /**
-   * Pre-resolved linear order for `graph`. The scheduler glue
-   * (`handleWorkflowTrigger`) already calls `resolveLinearOrder` to run its
-   * own needsReview pre-gate; passing the result here lets the runner skip a
-   * redundant second resolve of the SAME graph per scheduled trigger (perf).
-   * When omitted, the runner resolves the order itself. The caller MUST pass
-   * the order for THIS exact graph — a mismatched order would run the wrong
-   * cards; the runner trusts it without re-validating.
-   */
-  precomputedOrder?: WorkflowCard[];
   /**
    * Seed text fed to the FIRST executed card exactly as if it were the output
    * of a preceding step — used by the CardForm "Test this card" dry-run so the
@@ -487,7 +471,7 @@ function buildCardOptions(
   const toolAllowlist = toRunAllowlist(cardAllowlist(card, presets));
 
   const messages: Message[] = [];
-  // NOTE: `opts.userProfile` is intentionally NOT injected here. The "About
+  // NOTE: the user's profile is intentionally NOT injected here. The "About
   // You" block helps chat agents personalize replies, but in a workflow it
   // pollutes the task context — models (kimi-k2.6:cloud in particular)
   // were observed picking the user's first name as a literal filename
@@ -664,11 +648,8 @@ export async function runWorkflow(
   hooks: WorkflowHooks,
   opts: RunWorkflowOptions,
 ): Promise<WorkflowRunResult> {
-  // Reuse a caller-supplied order when present (the scheduler already resolved
-  // it for its needsReview pre-gate). Same graph either way — see
-  // RunWorkflowOptions.precomputedOrder.
   // A model reads only card text the editor shows.
-  const cards = cardsForRun(graph, opts, opts.precomputedOrder)
+  const cards = cardsForRun(graph, opts)
     .map(replaceRetiredCard)
     .map(withVisibleText);
   // Only cards this run would execute gate it.
@@ -911,7 +892,7 @@ async function runCards(
             }
           }
         }
-        if (lastErr) {
+        if (lastErr && !signal.aborted) {
           // Exhausted retries; rethrow into the existing catch arm
           // so error reporting + onCardError stays in one place.
           throw lastErr;

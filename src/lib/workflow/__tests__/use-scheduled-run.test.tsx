@@ -53,9 +53,6 @@ vi.mock("../run-context", () => ({
     clearSummary: vi.fn(),
   }),
 }));
-vi.mock("../../../contexts/SettingsContext", () => ({
-  useSettingsGetter: () => async () => ({ user_profile: null }),
-}));
 vi.mock("../graph", () => ({ resolveLinearOrder: h.resolveLinearOrder }));
 vi.mock("../../../types", async (orig) => ({
   ...(await orig<typeof import("../../../types")>()),
@@ -113,8 +110,14 @@ async function fireTrigger() {
     h.handlers["workflow-trigger"]?.({
       payload: { workflow_id: 1, card_id: "c1" },
     });
-    // let the handler's async IIFE settle: workflowGet → checks → start. The
-    // start check loads the tool catalogue on demand.
+  });
+  await settle();
+}
+
+/** Lets the handler finish: workflowGet → checks → start. The start check loads
+ *  the tool catalogue on demand. */
+async function settle() {
+  await act(async () => {
     for (let round = 0; round < 3; round++) {
       for (let i = 0; i < 10; i++) await Promise.resolve();
       await vi.dynamicImportSettled();
@@ -166,12 +169,19 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
     expect(h.start).not.toHaveBeenCalled();
   });
 
-  it("ignores a trigger while another run is already in progress", async () => {
+  it("starts a flow that came due during another run once that run ends", async () => {
     h.runningWorkflowId = 7;
     seed([card()]);
     await mount();
     await fireTrigger();
+    await fireTrigger();
     expect(h.start).not.toHaveBeenCalled();
+    h.runningWorkflowId = null;
+    await act(async () => {
+      root.render(<ScheduledWorkflowRunner status={STATUS} />);
+    });
+    await settle();
+    expect(h.start).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a card approved for another folder, and says so once", async () => {

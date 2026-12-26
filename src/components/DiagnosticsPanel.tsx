@@ -11,6 +11,7 @@ import { useModalA11y } from "../lib/use-modal-a11y";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 import { api, type ImportSummary } from "../lib/tauri-api";
 import { EmptyState } from "./EmptyState";
+import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Diagnostics modal ────────────────────────────────────────────────────
  *
@@ -692,7 +693,7 @@ function DiagnosticsOverlay({
       data-testid="diagnostics-panel"
       ref={ref}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       {children}

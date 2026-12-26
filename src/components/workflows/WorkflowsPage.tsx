@@ -18,7 +18,8 @@ import {
 } from "../../lib/workflow/run-context";
 import { logDiag } from "../../lib/diagnostics";
 import { announce } from "../../lib/announce";
-import { useSettingsGetter } from "../../contexts/SettingsContext";
+import { useEvent } from "../../hooks/useEvent";
+import { useTwoClickConfirm } from "../../lib/use-two-click-confirm";
 import { BUILTIN_PRESETS, loadAllPresets } from "../../lib/agent-presets";
 import { EmptyState } from "../EmptyState";
 import { CollapsibleSidebar } from "../CollapsibleSidebar";
@@ -59,8 +60,8 @@ import { CardForm, type FormOrigin } from "./CardForm";
 import { RunPanel, type CardRunInfo } from "./RunPanel";
 import { SkillsPanel } from "./SkillsPanel";
 import { generateAgentName } from "../../lib/agent-name";
-import { formatUserProfile } from "../../lib/user-profile";
 import type { CardRunState } from "./AgentCardNode";
+import { isBackdropClick } from "../../lib/backdrop";
 
 interface Props {
   /** Current backend status — supplies the model the runner needs. */
@@ -138,10 +139,6 @@ export function WorkflowsPage({ status }: Props) {
   // hot subscription so the page shell stays put during a run. `running`
   // comes from the stable control surface (flips once per run boundary).
   const running = run.runningWorkflowId !== null;
-  // Pre-formatted "About You" block, shared by every card's agent run so
-  // workflow agents know who the user is. Refreshed on mount.
-  const [userProfile, setUserProfile] = useState<string | null>(null);
-  const getSettings = useSettingsGetter();
   // Active agent write-workspace, surfaced in the RunPanel so the user always
   // knows where a flow's file-writing cards land. `undefined` = not yet loaded
   // (render nothing).
@@ -246,20 +243,6 @@ export function WorkflowsPage({ status }: Props) {
     })();
   }, [refreshList]);
 
-  // Load the "About You" profile once; a failed read just omits it.
-  useEffect(() => {
-    getSettings()
-      .then((s) => setUserProfile(formatUserProfile(s.user_profile)))
-      .catch((e) =>
-        logDiag({
-          level: "warn",
-          source: "workflows",
-          message: "settingsGet failed",
-          detail: e,
-        }),
-      );
-  }, [getSettings]);
-
   // Non-throwing graph validation drives both the inline warning and the
   // run-button gate. Only the *topology* (which cards exist + how they're
   // wired) affects the result, so key the memo on a cheap connectivity
@@ -295,7 +278,10 @@ export function WorkflowsPage({ status }: Props) {
     id: number;
     name: string;
     graph: WorkflowGraph;
+    snapshot: string;
   } | null>(null);
+  // The open flow as it is stored, or as the save on its way will store it.
+  const savedSnapshotRef = useRef<string>("");
 
   const flushSave = useCallback(() => {
     if (saveTimer.current) {
@@ -305,6 +291,7 @@ export function WorkflowsPage({ status }: Props) {
     const p = pendingSave.current;
     if (!p) return;
     pendingSave.current = null;
+    savedSnapshotRef.current = p.snapshot;
     api
       .workflowSave(p.id, p.name, serializeWorkflowGraph(p.graph))
       .then(() => {
@@ -323,14 +310,18 @@ export function WorkflowsPage({ status }: Props) {
           ),
         );
       })
-      .catch((e) =>
+      .catch((e) => {
+        // Not stored after all: the next change saves it again.
+        if (savedSnapshotRef.current === p.snapshot)
+          savedSnapshotRef.current = "";
+        setErr(`This flow could not be saved: ${e}`);
         logDiag({
           level: "warn",
           source: "workflows",
           message: "workflowSave failed",
           detail: e,
-        }),
-      );
+        });
+      });
   }, []);
 
   // Debounced persistence of card positions, edges and name into the workflow.
@@ -338,17 +329,13 @@ export function WorkflowsPage({ status }: Props) {
   // refreshList() — previously, setSelected({...selected, name}) was overwritten
   // when refreshList() rehydrated `selected` from the DB.
   //
-  // The dirty-gate matters: this effect re-runs on EVERY render, including
-  // renders triggered by unrelated state (status changes, userProfile loads,
-  // confirm-modal lifecycle). Without the gate, the auto-save would clobber
-  // any concurrent DB edit (an external migration, another window) with the
-  // in-memory state — which may itself be stale from the original load.
-  // Only schedule a flush when something genuinely changed since open.
-  const loadedSnapshotRef = useRef<string>("");
+  // Only what differs from the stored flow is saved, so a render without an
+  // edit never writes over a change made elsewhere, and undoing an edit that
+  // was already saved is saved too.
   const loadedWorkflowIdRef = useRef<number | null>(null);
   useEffect(() => {
     if (!selected) {
-      loadedSnapshotRef.current = "";
+      savedSnapshotRef.current = "";
       loadedWorkflowIdRef.current = null;
       return;
     }
@@ -357,7 +344,7 @@ export function WorkflowsPage({ status }: Props) {
     // would carry A's snapshot into B's lifecycle and immediately fire a
     // spurious "B is dirty" save.
     if (loadedWorkflowIdRef.current !== selected.id) {
-      loadedSnapshotRef.current = JSON.stringify({ name, cards, edges });
+      savedSnapshotRef.current = JSON.stringify({ name, cards, edges });
       loadedWorkflowIdRef.current = selected.id;
       // Reset any stale pending entry queued under the previous workflow.
       pendingSave.current = null;
@@ -368,12 +355,8 @@ export function WorkflowsPage({ status }: Props) {
       return;
     }
     const currentSnapshot = JSON.stringify({ name, cards, edges });
-    if (loadedSnapshotRef.current === currentSnapshot) {
-      // No user edit since open — skip the save so unrelated renders don't
-      // overwrite externally-applied DB changes. ALSO clear any stale
-      // pendingSave from a prior dirty cycle that the user has since
-      // reverted: without this, a `flushSave` from the unmount path would
-      // re-apply the abandoned edit and lose the user's revert.
+    if (savedSnapshotRef.current === currentSnapshot) {
+      // Also drops a save that was still waiting when its edit was undone.
       pendingSave.current = null;
       if (saveTimer.current) {
         clearTimeout(saveTimer.current);
@@ -381,7 +364,13 @@ export function WorkflowsPage({ status }: Props) {
       }
       return;
     }
-    pendingSave.current = { id: selected.id, name, graph: { cards, edges } };
+    pendingSave.current = {
+      id: selected.id,
+      // A flow cannot be stored without a name; an emptied field keeps the old.
+      name: name.trim() ? name : selected.name,
+      graph: { cards, edges },
+      snapshot: currentSnapshot,
+    };
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(flushSave, 600);
     return () => {
@@ -530,6 +519,9 @@ export function WorkflowsPage({ status }: Props) {
     }
   }
 
+  // Deleting cannot be undone, so the first click only arms the button.
+  const deleteConfirm = useTwoClickConfirm();
+
   async function deleteWorkflow(id: number) {
     try {
       await api.workflowDelete(id);
@@ -587,19 +579,16 @@ export function WorkflowsPage({ status }: Props) {
     [],
   );
 
-  // Clicking a placed node: open the centered form to edit it. Keyed on
-  // `cards` only — that's stable across a run's per-token streaming, so the
-  // canvas node memo holds and only the live status surface repaints.
-  const editCard = useCallback(
-    (id: string, origin: DOMRect) => {
-      const card = cards.find((c) => c.id === id);
-      if (!card) return;
-      setFormCard(card);
-      setFormIsNew(false);
-      setFormOrigin(rectOrigin(origin));
-    },
-    [cards],
-  );
+  // Clicking a placed node: open the centered form to edit it. The canvas
+  // nodes and run rows skip renders when only a handler changed, so these
+  // handlers keep one identity and read the latest cards when called.
+  const editCard = useEvent((id: string, origin: DOMRect) => {
+    const card = cards.find((c) => c.id === id);
+    if (!card) return;
+    setFormCard(card);
+    setFormIsNew(false);
+    setFormOrigin(rectOrigin(origin));
+  });
 
   function closeForm() {
     setFormCard(null);
@@ -659,7 +648,6 @@ export function WorkflowsPage({ status }: Props) {
           (status?.backend as RunWorkflowOptions["defaultBackend"]) ??
           undefined,
         serverStatus: status,
-        userProfile: userProfile ?? undefined,
         // No `requestConfirmation` is passed: approval is owned by the
         // per-card `unattended` checkbox. Cards with the box checked
         // approve their own tool calls; cards without it fall through to
@@ -669,7 +657,7 @@ export function WorkflowsPage({ status }: Props) {
         // provider in runs started here.
       };
     },
-    [status, userProfile, cards],
+    [status, cards],
   );
 
   // The latest backend status, for code that outlives the render it started in.
@@ -766,9 +754,8 @@ export function WorkflowsPage({ status }: Props) {
 
   // Stable identity so the canvas's per-node `onRun` wiring (and thus its
   // `nodes` memo) doesn't churn on every streamed token.
-  const runSingleCard = useCallback(
+  const runSingleCard = useEvent(
     (id: string) => void startRun({ startCardId: id, onlyStartCard: true }),
-    [startRun],
   );
 
   // Re-run the whole graph but resume from a specific card (review UX #6):
@@ -777,16 +764,13 @@ export function WorkflowsPage({ status }: Props) {
   // without re-doing the upstream work. The full graph is passed so the
   // runner can resolve the start card's position and run it + everything
   // downstream. Stable identity so `<RunSurface>` doesn't re-render per token.
-  const runFromCard = useCallback(
-    (id: string) => {
-      if (!validation.ok) {
-        setErr("Fix the chain warning before running.");
-        return;
-      }
-      void startRun({ startCardId: id });
-    },
-    [validation, startRun],
-  );
+  const runFromCard = useEvent((id: string) => {
+    if (!validation.ok) {
+      setErr("Fix the chain warning before running.");
+      return;
+    }
+    void startRun({ startCardId: id });
+  });
 
   // "Test this card" dry-run (CardForm). Runs ONE card in isolation against a
   // user-typed sample input — no chain, no history record (workflowId null) —
@@ -996,10 +980,26 @@ export function WorkflowsPage({ status }: Props) {
                   <button
                     type="button"
                     className="wf-list-del"
-                    onClick={() => deleteWorkflow(w.id)}
-                    aria-label={`Delete ${w.name}`}
+                    data-armed={
+                      deleteConfirm.armed === String(w.id) || undefined
+                    }
+                    onClick={() =>
+                      deleteConfirm.request(
+                        String(w.id),
+                        () => void deleteWorkflow(w.id),
+                      )
+                    }
+                    aria-label={
+                      deleteConfirm.armed === String(w.id)
+                        ? `Delete ${w.name} for good`
+                        : `Delete ${w.name}`
+                    }
                   >
-                    <X size={16} />
+                    {deleteConfirm.armed === String(w.id) ? (
+                      "Delete?"
+                    ) : (
+                      <X size={16} />
+                    )}
                   </button>
                 </li>
               ))}
@@ -1046,7 +1046,7 @@ export function WorkflowsPage({ status }: Props) {
             aria-modal="true"
             aria-label="Import a Flow"
             onClick={(e) => {
-              if (e.target === e.currentTarget) setImportOpen(false);
+              if (isBackdropClick(e)) setImportOpen(false);
             }}
           >
             <div className="dashboard-modal wf-import-modal">
@@ -1359,6 +1359,7 @@ function RunSurface({
           name: c.name,
           state: cardStates[c.id] ?? "idle",
           output: snapshot[c.id]?.output ?? "",
+          result: snapshot[c.id]?.result,
           error: snapshot[c.id]?.error,
           // Thread the node type so the RunPanel can surface composite-node
           // sub-steps (critic/cascade/router/consistency/moa/budget).
@@ -1480,7 +1481,7 @@ function RunHistoryPanel({
       aria-modal="true"
       aria-label={`Run history for ${workflowName}`}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div className="skills-panel-box">

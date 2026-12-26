@@ -16,6 +16,7 @@ vi.mock("../../tauri-api", async (importOriginal) => {
     api: {
       ...real.api,
       ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
+      mlxEndpoint: vi.fn(async () => ({ base_url: "http://127.0.0.1:9", token: "t" })),
     },
   };
 });
@@ -24,6 +25,15 @@ vi.mock("../../custom-client", () => ({
   streamCustomAgentChat: vi.fn(),
 }));
 const customMock = vi.mocked(streamCustomAgentChat);
+
+const OLLAMA_STATUS = {
+  running: true,
+  ready: true,
+  model: "llama3:8b",
+  backend: "ollama",
+  host: "127.0.0.1",
+  port: 11434,
+};
 
 /** NDJSON Response carrying a single Ollama final-message line. */
 function ndjsonResponse(text: string): Response {
@@ -281,23 +291,26 @@ describe("streamAgentChat — retry / backoff predicate", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("rejects the mlx backend when no serverStatus is provided", async () => {
-    const fetchMock = vi.fn(async () => ndjsonResponse("unused"));
+  it.each([
+    ["nothing is loaded", null],
+    ["the chat is on Ollama", OLLAMA_STATUS],
+  ])("sends an MLX run to the MLX server when %s", async (_when, serverStatus) => {
+    const fetchMock = vi.fn(async (..._a: unknown[]) => new Response("no", { status: 400 }));
     vi.stubGlobal("fetch", fetchMock);
-
-    const opts = { ...baseOpts(), backend: "mlx" as const, serverStatus: null };
-    await expect(
-      runWithTimers(
-        streamAgentChat(
-          opts,
-          MSGS,
-          [],
-          new AbortController().signal,
-          () => {},
-          () => {},
-        ),
+    const opts = { ...baseOpts(), backend: "mlx" as const, serverStatus };
+    await runWithTimers(
+      streamAgentChat(
+        opts,
+        MSGS,
+        [],
+        new AbortController().signal,
+        () => {},
+        () => {},
       ),
-    ).rejects.toThrow(/MLX backend/i);
+    ).catch(() => {});
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://127.0.0.1:9/v1/chat/completions",
+    );
   });
 });
 

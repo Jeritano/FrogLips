@@ -9,5 +9,5 @@ export type {
   WorkflowHooks,
   WorkflowRunResult,
 } from "./runner";
-export { handleWorkflowTrigger, parseWorkflowTrigger } from "./schedule";
+export { parseWorkflowTrigger } from "./schedule";
 export type { WorkflowTriggerPayload } from "./schedule";

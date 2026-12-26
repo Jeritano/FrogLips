@@ -7,8 +7,9 @@
 import type { WorkflowNodeConfig } from "../../../types";
 import { NODE_META } from "./metadata";
 import {
+  assertNotAllFailed,
   coerceBackend,
-  errMsg,
+  failedRun,
   fanoutCount,
   fencedSubRun,
   runSub,
@@ -39,14 +40,16 @@ export async function runMoa(ctx: NodeRunContext): Promise<string> {
   // the N drafts genuinely diverge — otherwise they collapse to near-identical
   // text and the synthesis pass has nothing independent to reconcile. Same fix
   // and helper as runConsistency so the two nodes can't drift.
+  const errors: string[] = [];
   const proposals = await Promise.all(
     Array.from({ length: n }, (_, i) =>
       runSub(ctx, { stream: false, temperature: sampleTemperature(i, n) }).catch(
-        (e) => `[proposer ${i + 1} failed: ${errMsg(e)}]`,
+        (e) => failedRun(errors, `proposer ${i + 1}`, e),
       ),
     ),
   );
   if (ctx.signal.aborted) return proposals.find(Boolean) ?? "";
+  assertNotAllFailed(errors, n);
   ctx.emit(`\nSynthesizing ${n} proposals…\n\n`);
   const block = proposals
     .map((p, i) => `### Proposal ${i + 1}\n${fencedSubRun(p, "proposal")}`)

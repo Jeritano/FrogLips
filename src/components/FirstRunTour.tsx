@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { Button } from "./ui";
+import { isBackdropClick } from "../lib/backdrop";
 
 /*
  * First-run guided tour (W5B). A short, skippable overlay that introduces the
@@ -143,7 +144,7 @@ export function FirstRunTour() {
       onClick={(e) => {
         // Click on the dimmed backdrop (not the card) dismisses — it's a tour,
         // not a gate.
-        if (e.target === e.currentTarget) close();
+        if (isBackdropClick(e)) close();
       }}
     >
       <div ref={ref} className="tour-card">

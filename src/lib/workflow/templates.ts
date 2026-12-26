@@ -95,8 +95,8 @@ const CLOUD_ESCALATION_MODEL = "glm-4.6:cloud";
  * in a detected runner still surfaces — only a MISSING runner is the no-op.
  */
 const SAFE_VERIFY_CMD =
-  "[ -f package.json ] && npm test || { [ -f Cargo.toml ] && cargo test; } || " +
-  'echo "no test runner detected — edit this card’s verify command to your project’s real test command"';
+  "if [ -f package.json ]; then npm test; elif [ -f Cargo.toml ]; then cargo test; else " +
+  'echo "no test runner detected — edit this card’s verify command to your project’s real test command"; fi';
 
 const PAD_TOOLS = ["workflow_set", "workflow_get", "workflow_keys"];
 /** Read-only repo navigation shared by the dev-workforce cards. */
@@ -567,7 +567,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
             // refutation in a second engine; if absent the command no-ops and
             // the critic falls back to pure code reasoning. Edit per project.
             verifyCmd:
-              "command -v semgrep >/dev/null && semgrep --config auto --quiet . || echo 'semgrep not installed — reasoning only'",
+              "if command -v semgrep >/dev/null; then semgrep --config auto --quiet .; else echo 'semgrep not installed — reasoning only'; fi",
             criticSystemPrompt:
               "You are a security verification critic who has seen a thousand scanner false positives. You owe the auditor's findings no loyalty; a finding survives only with a concrete, reachable, attacker-controlled source→sink path. Reward refutations as much as confirmations.",
             criticPrompt:
@@ -631,7 +631,7 @@ export const FLOW_TEMPLATES: FlowTemplate[] = [
             maxIters: 4,
             passThreshold: 88,
             verifyCmd:
-              "command -v semgrep >/dev/null && semgrep --config auto --quiet . || echo 'semgrep not installed — reasoning only'",
+              "if command -v semgrep >/dev/null; then semgrep --config auto --quiet .; else echo 'semgrep not installed — reasoning only'; fi",
             criticSystemPrompt:
               "You are a skeptical exploit-development critic. Judge only whether each claimed vulnerability has a real, reachable, attacker-controlled trigger path proven from the code and scanner output — not the hunter's confidence. Theoretical or unreachable findings score low.",
             criticPrompt:

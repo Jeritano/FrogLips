@@ -33,7 +33,8 @@ export async function preloadCardModels(
     if (!target) continue;
     const backend = target.backend;
     try {
-      await api.startServer(model, backend);
+      if (backend === "native") await api.nativeLoadModel(model);
+      else await api.startServer(model, backend);
       await opts.onLoaded?.(model);
     } catch (e) {
       logDiag({

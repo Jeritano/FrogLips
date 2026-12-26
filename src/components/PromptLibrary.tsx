@@ -12,6 +12,7 @@ import {
   setBuiltInHidden,
   type PromptTemplate,
 } from "../lib/prompt-templates";
+import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Prompt library manager ─────────────────────────────────────────────
  *
@@ -119,7 +120,7 @@ export function PromptLibrary({ open, onClose, onChange }: Props) {
     <div
       className="prompt-library-overlay"
       data-testid="prompt-library-overlay"
-      onClick={(e) => e.target === e.currentTarget && onClose()}
+      onClick={(e) => isBackdropClick(e) && onClose()}
     >
       <div
         ref={boxRef}

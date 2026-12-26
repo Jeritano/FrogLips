@@ -91,6 +91,7 @@ function unsafeToJoin(line: string, last: boolean): boolean {
   const count = (q: string) => line.split(q).length - 1;
   return (
     line.includes("<<") ||
+    (!last && /(?:^|[\s;])(?:then|do|else)$|[({]$/.test(line)) ||
     count("'") % 2 === 1 ||
     count('"') % 2 === 1 ||
     (!last && /(?:^|\s)#/.test(line))
@@ -113,7 +114,8 @@ export function oneLineVerifyCommand(cmd: string | null | undefined): string | n
   for (const line of lines) {
     if (!joined) joined = line;
     else if (joined.endsWith("\\")) joined = `${joined.slice(0, -1).trimEnd()} ${line}`;
-    else if (CONTINUES.test(joined)) joined = `${joined} ${line}`;
+    else if (CONTINUES.test(joined) || /^(?:&&|\|)/.test(line))
+      joined = `${joined} ${line}`;
     else joined = `${joined} && ${line}`;
   }
   return joined && !verifyCommandProblem(joined) ? joined : null;

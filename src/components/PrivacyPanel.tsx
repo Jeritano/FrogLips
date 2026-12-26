@@ -17,6 +17,7 @@ import {
   setCloudShare,
   type CloudShareKind,
 } from "../lib/cloud-sharing";
+import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Privacy & safety panel ─────────────────────────────────────────────────
  *
@@ -231,7 +232,7 @@ export function PrivacyPanel({
       data-testid="privacy-panel"
       ref={ref}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div className="dashboard-modal privacy-modal">

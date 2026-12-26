@@ -40,7 +40,7 @@ export interface VerifyOutcome {
 async function refusal(
   ctx: NodeRunContext,
   cmd: string,
-  asked: { value: boolean },
+  asked: { value: boolean; byPolicy: boolean },
 ): Promise<{ kind: string; message: string } | null> {
   const { base } = ctx;
   // Only text the user could read in full when approving it may run.
@@ -74,7 +74,10 @@ async function refusal(
   if (verdict === "denied") {
     return { kind: "policy_denied", message: "denied by the project policy" };
   }
-  if (verdict === "auto") return null;
+  if (verdict === "auto") {
+    asked.byPolicy = true;
+    return null;
+  }
   const decision = await base.requestConfirmation(SHELL_TOOL, args, risk);
   if (decision.approve && decision.reason === "user_allow") {
     noteCommandApproved(workspaceRoot, cmd);
@@ -117,7 +120,7 @@ export async function runVerifyCommand(
     });
 
   let refused: { kind: string; message: string } | null;
-  const asked = { value: false };
+  const asked = { value: false, byPolicy: false };
   try {
     refused = await refusal(ctx, cmd, asked);
   } catch (e) {
@@ -138,6 +141,7 @@ export async function runVerifyCommand(
     };
   }
 
+  const approval: AuditApproval = asked.byPolicy ? "auto" : "user_allowed";
   ctx.emit(`Running verification: ${cmd}\n`);
   // Cancel the exact operation when the run is stopped or a time budget fires;
   // otherwise the command outlives the run by up to VERIFY_TIMEOUT_SECS.
@@ -157,7 +161,7 @@ export async function runVerifyCommand(
       },
       opId,
     );
-    audit("user_allowed", "ok", JSON.stringify(r));
+    audit(approval, "ok", JSON.stringify(r));
     const combined = [r.stdout, r.stderr].filter(Boolean).join("\n");
     const tail =
       combined.length > VERIFY_OUTPUT_TAIL
@@ -171,7 +175,7 @@ export async function runVerifyCommand(
       tail: r.timed_out ? `${tail}\n[verification timed out]` : tail,
     };
   } catch (e) {
-    audit("user_allowed", "error", errMsg(e), "verify_failed");
+    audit(approval, "error", errMsg(e), "verify_failed");
     ctx.emit(`Verification failed to run: ${errMsg(e)}\n`);
     throw new Error(`The verify command could not run: ${errMsg(e)}`);
   } finally {

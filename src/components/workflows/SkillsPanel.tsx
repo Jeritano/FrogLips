@@ -7,6 +7,7 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { EmptyState } from "../EmptyState";
 import { ErrorBar } from "../ErrorBar";
 import { useModalA11y } from "../../lib/use-modal-a11y";
+import { isBackdropClick } from "../../lib/backdrop";
 
 interface Props {
   workflowId: number;
@@ -142,7 +143,7 @@ export function SkillsPanel({
       aria-modal="true"
       aria-label={`Skills for ${workflowName}`}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div className="skills-panel-box">
@@ -325,7 +326,7 @@ function StepsViewer({
       className="skills-steps-overlay"
       data-testid="skills-steps-viewer"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div

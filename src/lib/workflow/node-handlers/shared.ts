@@ -117,18 +117,40 @@ export function normalizeAnswer(s: string): string {
     .replace(/[.!?]+$/, "");
 }
 
+/** Notes a sub-run's failure in `errors`; returns the text that stands in for
+ *  its answer. */
+export function failedRun(errors: string[], label: string, e: unknown): string {
+  const why = errMsg(e);
+  errors.push(why);
+  return `[${label} failed: ${why}]`;
+}
+
+/** A card in which every sub-run failed has no answer to hand on. */
+export function assertNotAllFailed(errors: string[], n: number): void {
+  if (n > 0 && errors.length === n) {
+    throw new Error(`All ${n} parallel runs failed: ${errors[0]}`);
+  }
+}
+
 /** A structured final-verdict line like `FAULT: race condition` or
  *  `VERDICT: GUILTY` — an uppercase tag, a colon, then a value. When samples
  *  carry one, voting on the TAG VALUE (not the whole prose) finds agreement that
- *  exact-string equality of free text almost never would. Scans bottom-up so the
- *  card's terminal verdict wins over any earlier mention. */
+ *  exact-string equality of free text almost never would. The tag of the last
+ *  such line counts, with every line that carries it, in any order. The free
+ *  sentence after the value (` — why`, or a third `|` field) is left out. */
 export function structuredKey(s: string): string | null {
-  const lines = s.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = lines[i].match(/^\s*([A-Z][A-Z_]+)\s*:\s*(.+\S)\s*$/);
-    if (m) return `${m[1].toUpperCase()}:${normalizeAnswer(m[2])}`;
-  }
-  return null;
+  const found = [...s.matchAll(/^[ \t]*([A-Z][A-Z_]+)[ \t]*:[ \t]*(\S.*)$/gm)];
+  const tag = found[found.length - 1]?.[1];
+  if (!tag) return null;
+  const values = found
+    .filter((m) => m[1] === tag)
+    .map((m) => {
+      const fields = m[2].split("|");
+      const value =
+        fields.length > 2 ? fields.slice(0, -1).join("|") : m[2].split(/\s[-–—]\s/)[0];
+      return normalizeAnswer(value);
+    });
+  return `${tag}:${[...new Set(values)].sort().join("\n")}`;
 }
 
 /** Comparison key for the vote: prefer a structured final line (FAULT:/VERDICT:

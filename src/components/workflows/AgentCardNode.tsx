@@ -162,9 +162,8 @@ function AgentCardNodeImpl({ data }: NodeProps) {
  *
  * Custom comparator: only re-render when the user-visible fields of THIS
  * card's data actually changed. Callback identities (onConfigure / onRun /
- * onDelete) are intentionally skipped — they close over c.id which is
- * stable; the parent wires them via stable refs in WorkflowsPage so the
- * closure identity is irrelevant to render output.
+ * onDelete) are skipped: WorkflowsPage passes handlers that keep one identity
+ * and read the latest cards when called.
  */
 function dataEqual(prev: NodeProps, next: NodeProps): boolean {
   const a = prev.data as AgentCardNodeData;
@@ -172,6 +171,7 @@ function dataEqual(prev: NodeProps, next: NodeProps): boolean {
   return (
     a.name === b.name &&
     a.preset === b.preset &&
+    a.nodeType === b.nodeType &&
     a.schedule === b.schedule &&
     a.state === b.state &&
     a.midChain === b.midChain &&

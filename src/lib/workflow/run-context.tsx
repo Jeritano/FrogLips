@@ -42,7 +42,10 @@ const QUESTION_TIMEOUT_MS = 600_000;
  */
 export interface CardRunSnapshot {
   state: CardRunState;
+  /** What the card has shown so far; only the end of it when it is long. */
   output: string;
+  /** The finished answer in full, when `output` holds only its end. */
+  result?: string;
   error?: string;
 }
 
@@ -129,17 +132,13 @@ interface WorkflowRunCardCtx {
   cardStates: Record<string, CardRunSnapshot>;
 }
 
-/** Back-compat aggregate — subscribers using `useWorkflowRun()` still
- *  get the combined surface. New subscribers should prefer
- *  `useWorkflowRunControl()` or `useWorkflowRunCards()`. */
-interface WorkflowRunCtx extends WorkflowRunControlCtx, WorkflowRunCardCtx {}
-
 const ControlCtx = createContext<WorkflowRunControlCtx | null>(null);
 const CardCtx = createContext<WorkflowRunCardCtx | null>(null);
 
 /**
  * App-level provider that owns workflow run state. Mount once at the
- * App.tsx root. WorkflowsPage subscribes via `useWorkflowRun()`.
+ * App.tsx root. WorkflowsPage subscribes via `useWorkflowRunControl()` and
+ * `useWorkflowRunCards()`.
  *
  * Why a context instead of a hook called in WorkflowsPage:
  * the page unmounts on navigation (e.g. user clicks Chat). With state
@@ -261,7 +260,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
     [requestApproval],
   );
 
-  const start = useCallback<WorkflowRunCtx["start"]>(
+  const start = useCallback<WorkflowRunControlCtx["start"]>(
     ({ workflowId, graph, opts, preflight, workflowName }) => {
       if (runningIdRef.current !== null) {
         return false;
@@ -289,6 +288,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
       // alive past the failed run. The flush callback assigned inside the try
       // resets this to null on its own.
       let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+      let flushPending = () => {};
       const clearCoalesce = () => {
         if (coalesceTimer != null) {
           clearTimeout(coalesceTimer);
@@ -348,6 +348,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
               return next;
             });
           };
+          flushPending = flushDeltas;
           const scheduleFlush = () => {
             if (coalesceTimer != null) return;
             coalesceTimer = setTimeout(flushDeltas, 16);
@@ -373,7 +374,13 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
               // string, not a half-flushed buffer.
               clearCoalesce();
               flushDeltas();
-              if (result.status === "ok") updateCard(id, { state: "done" });
+              if (result.status === "ok")
+                updateCard(id, {
+                  state: "done",
+                  ...(result.output.length > OUTPUT_TAIL_MAX
+                    ? { result: result.output }
+                    : {}),
+                });
               else if (result.status === "skipped")
                 updateCard(id, { state: "idle" });
               else if (
@@ -387,6 +394,10 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
               updateCard(id, { state: "failed", error: message });
             },
             onWorkflowDone: (results: WorkflowRunResult) => {
+              // Lines written after the last card finished, such as why the
+              // run stopped there.
+              clearCoalesce();
+              flushDeltas();
               // Compose user-visible banner same shape as the prior
               // in-WorkflowsPage logic so the UX is unchanged.
               let errorBanner: string | null = null;
@@ -498,6 +509,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
           // that handler (e.g. the needsReview gate, or a preflight reject)
           // would otherwise leak the timer + retain the delta buffer.
           clearCoalesce();
+          flushPending();
           // Release the run on every exit path onWorkflowDone did not reach: a
           // refused or thrown run, or a Stop before the first card. Another run
           // may have started since, so only clear what is still ours.
@@ -609,17 +621,3 @@ export function useWorkflowRunCards(): WorkflowRunCardCtx {
   return ctx;
 }
 
-/**
- * Back-compat aggregate. Existing call sites keep working; they pay the
- * old re-render cost (subscribed to both contexts). Migrate to the
- * narrower hooks above to drop the streaming-token re-render cost.
- *
- * Throws if used outside `<WorkflowRunProvider>`. That's deliberate —
- * a silent fallback would let a consumer silently lose run continuity
- * when the provider is accidentally removed during a refactor.
- */
-export function useWorkflowRun(): WorkflowRunCtx {
-  const control = useWorkflowRunControl();
-  const cards = useWorkflowRunCards();
-  return { ...control, ...cards };
-}

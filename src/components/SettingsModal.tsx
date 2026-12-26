@@ -13,6 +13,7 @@ import {
 import pkg from "../../package.json";
 import type { ThemePref } from "../lib/appearance";
 import type { ModelEntry, ServerStatus } from "../types";
+import { isBackdropClick } from "../lib/backdrop";
 
 /*
  * App settings window (Cmd+, — product review 2026-06-10, IA #2). App-level
@@ -261,7 +262,7 @@ export function SettingsModal({
       className="memories-overlay"
       data-testid="settings-modal-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div

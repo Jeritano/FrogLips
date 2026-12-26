@@ -1,5 +1,6 @@
 import { useRef, type ReactNode, type RefObject } from "react";
 import { useModalA11y } from "../lib/use-modal-a11y";
+import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
   /** Accessible dialog label. */
@@ -70,7 +71,7 @@ export function ConfirmDialog({
       className="agent-confirm-overlay"
       data-testid={rest["data-testid"]}
       onClick={(e) =>
-        outsideClickDismisses && e.target === e.currentTarget && onDismiss()
+        outsideClickDismisses && isBackdropClick(e) && onDismiss()
       }
     >
       <div

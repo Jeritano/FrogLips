@@ -922,3 +922,48 @@ describe("Blackboard node", () => {
     expect(JSON.stringify(calls[0].messages)).not.toContain("other run");
   });
 });
+
+describe("fan-out nodes", () => {
+  const down = () => {
+    throw new Error("model not found");
+  };
+  const emitted = (c: NodeRunContext) => {
+    const out: string[] = [];
+    c.emit = (t) => void out.push(t);
+    return out;
+  };
+
+  it.each(["moa", "consistency", "parallel"] as const)(
+    "%s fails when none of its runs got an answer",
+    async (nodeType) => {
+      responder = down;
+      const c = ctx({ nodeType, nodeConfig: { members: 3 } });
+      await expect(runWorkflowNode(c)).rejects.toThrow(/model not found/);
+    },
+  );
+
+  it("shows the collected parallel answers in the run panel", async () => {
+    responder = (o) => (lastUser(o).includes("two") ? "answer two" : "answer one");
+    const c = ctx({
+      nodeType: "parallel",
+      nodeConfig: { branchPrompts: ["one", "two"] },
+    });
+    const out = emitted(c);
+    const result = await runWorkflowNode(c);
+    expect(result).toContain("answer two");
+    expect(out.join("")).toContain(result);
+  });
+
+  it("agrees on a finding whatever each member says about it", async () => {
+    let n = 0;
+    responder = () => `FAULT: src/a.ts:12 — reason ${++n}`;
+    const c = ctx({
+      nodeType: "consistency",
+      nodeConfig: { members: 3, voteMode: "vote" },
+    });
+    const out = emitted(c);
+    expect(await runWorkflowNode(c)).toBe("FAULT: src/a.ts:12 — reason 1");
+    expect(calls).toHaveLength(3);
+    expect(out.join("")).toContain("3/3 agree");
+  });
+});

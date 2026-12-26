@@ -19,6 +19,8 @@ export interface CardRunInfo {
   name: string;
   state: CardRunState;
   output: string;
+  /** See `CardRunSnapshot.result`. */
+  result?: string;
   error?: string;
   /**
    * The card's orchestration node type. Composite types (critic / cascade /
@@ -171,7 +173,7 @@ const RunPanelRow = memo(
       [],
     );
     const copyOutput = () => {
-      const text = c.output || c.error || "";
+      const text = c.result || c.output || c.error || "";
       if (!text) return;
       void navigator.clipboard?.writeText(text).then(
         () => {
@@ -279,7 +281,7 @@ const RunPanelRow = memo(
             className={`wf-run-output${expanded ? " wf-run-output-expanded" : ""}`}
             data-testid={`wf-run-output-${c.id}`}
           >
-            {c.output}
+            {expanded && c.result ? c.result : c.output}
           </pre>
         )}
         {c.error && <pre className="wf-run-output wf-run-error">{c.error}</pre>}
@@ -316,8 +318,8 @@ const RunPanelRow = memo(
     );
   },
   // `card` is a fresh object every flush, so compare its VISIBLE fields, not its
-  // ref — otherwise every row re-renders on every streamed token. Handlers are
-  // useCallback-stable so they're intentionally not compared.
+  // ref — otherwise every row re-renders on every streamed token. Handlers keep
+  // one identity (useEvent), so they are not compared.
   (a, b) =>
     a.isRunning === b.isRunning &&
     a.rowRef === b.rowRef &&

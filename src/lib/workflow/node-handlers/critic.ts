@@ -94,10 +94,13 @@ export async function runCritic(ctx: NodeRunContext): Promise<string> {
     if (score != null && score >= threshold) break;
     if (isLastIter) break; // out of iterations — keep the best draft
     ctx.emit(`Revising…\n`);
-    draft = await runSub(ctx, {
+    const revised = await runSub(ctx, {
       userContent: `Revise your answer to fix the critique below. Output ONLY the improved answer.\n\n## Task\n${task}\n\n## Previous answer\n${fencedSubRun(draft, "draft")}\n\n## Critique\n${fencedSubRun(critique, "critique")}`,
       stream: true,
     });
+    // Cut short by the time budget: the finished draft beats half a revision.
+    if (ctx.signal.aborted) break;
+    draft = revised;
   }
   return draft;
 }

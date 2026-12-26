@@ -8,8 +8,8 @@
  *      version (any flow; see legacy-cards.ts).
  *   2. An authorization card gets the yes/no question that now guards the rest
  *      of the flow (any flow).
- *   3. The old verify command `"npm test"` becomes the template's
- *      auto-detecting one. Only in a copy of a template, recognized by its set
+ *   3. An earlier verify command of the template (`STALE_VERIFY_CMDS`)
+ *      becomes its current one. Only in a copy of a template, recognized by its set
  *      of card ids; prompts may differ, because users edit them.
  *
  * It never grants anything: auto-approve, tools, schedule and review state are
@@ -29,7 +29,14 @@ export interface HealResult {
   changed: boolean;
 }
 
-const STALE_VERIFY_CMD = "npm test";
+/** Earlier template commands. The last two reported a pass when the tests or
+ *  the scanner failed. */
+const STALE_VERIFY_CMDS: readonly string[] = [
+  "npm test",
+  "[ -f package.json ] && npm test || { [ -f Cargo.toml ] && cargo test; } || " +
+    'echo "no test runner detected — edit this card’s verify command to your project’s real test command"',
+  "command -v semgrep >/dev/null && semgrep --config auto --quiet . || echo 'semgrep not installed — reasoning only'",
+];
 
 /** The template `wf` was copied from: same card count, same set of card ids. */
 function sourceTemplate(wf: Workflow): Map<string, WorkflowCard> | null {
@@ -65,7 +72,7 @@ function healCard(saved: WorkflowCard, tpl?: WorkflowCard): WorkflowCard {
   if (
     verifyCmd &&
     !next.needsReview &&
-    next.nodeConfig?.verifyCmd === STALE_VERIFY_CMD
+    STALE_VERIFY_CMDS.includes(next.nodeConfig?.verifyCmd ?? "")
   ) {
     next = { ...next, nodeConfig: { ...next.nodeConfig, verifyCmd } };
   }

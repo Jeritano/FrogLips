@@ -99,7 +99,13 @@
   cursor: pointer;
   font-size: var(--fs-lg);
 }
-.wf-list-del:hover {
+.wf-list-del[data-armed] {
+  width: auto;
+  padding: 0 10px;
+  font-size: var(--fs-sm);
+}
+.wf-list-del:hover,
+.wf-list-del[data-armed] {
   background: var(--danger-bg);
   color: var(--danger-fg);
 }

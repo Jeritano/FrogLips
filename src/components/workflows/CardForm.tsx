@@ -32,6 +32,7 @@ import {
   saveCollapseState,
   type CollapseMap,
 } from "./tool-categories";
+import { isBackdropClick } from "../../lib/backdrop";
 
 /** Origin rect the card flies in from / back to (the deck or a placed node). */
 export interface FormOrigin {
@@ -505,6 +506,8 @@ export function CardForm({
   // origin transform to the resting (centered) state.
   const [entered, setEntered] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  // A second click while the card animates out must not save it twice.
+  const leavingRef = useRef(false);
   // A new card fades out in place on save (it lands on the canvas, not the
   // deck); cancel and edit-mode still fly back to the origin rect.
   const [fadeOut, setFadeOut] = useState(false);
@@ -645,6 +648,8 @@ export function CardForm({
       then();
       return;
     }
+    if (leavingRef.current) return;
+    leavingRef.current = true;
     let done = false;
     const finish = () => {
       if (done) return;
@@ -689,7 +694,7 @@ export function CardForm({
     <div
       className="wf-form-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) handleCancel();
+        if (isBackdropClick(e)) handleCancel();
       }}
       role="dialog"
       aria-modal="true"
@@ -2075,7 +2080,8 @@ function NodeConfigEditor({
             style={{ color: "var(--danger, #d33)" }}
           >
             Runs as a REAL shell command on your machine before every critique
-            pass — exit code + output ground the critic's score. Needs
+            that can still lead to a revision (all but the last) — exit code +
+            output ground the critic's score. Needs
             auto-approve, like the run_shell tool; if the command cannot run,
             the card fails. Only set commands you would run yourself in a
             terminal.
@@ -2223,8 +2229,8 @@ function NodeConfigEditor({
             />
           </label>
           <label>
-            <span>Branch prompts (optional, one per line)</span>
-            <textarea
+            <span>Branch prompts (optional, one per line, up to 8)</span>
+            <BranchPromptsInput
               rows={3}
               placeholder={
                 "Leave blank to run the card task N identical times.\n" +
@@ -2233,17 +2239,10 @@ function NodeConfigEditor({
               }
               // Persist as a string[] (one non-blank line per branch). Blank
               // textarea → clear the field so the card falls back to `members`.
-              value={(config.branchPrompts ?? []).join("\n")}
-              onChange={(e) => {
-                const lines = e.target.value
-                  .split("\n")
-                  .map((l) => l.trim())
-                  .filter((l) => l.length > 0)
-                  // Clamp to the same 8-branch ceiling normalizeNodeConfig
-                  // enforces so the form can't author an over-long list.
-                  .slice(0, 8);
-                patch({ branchPrompts: lines.length > 0 ? lines : null });
-              }}
+              value={config.branchPrompts ?? []}
+              onChange={(lines) =>
+                patch({ branchPrompts: lines.length > 0 ? lines : null })
+              }
             />
           </label>
           <small className="wf-field-hint">
@@ -2426,6 +2425,40 @@ function RouteEditor({
  * so a contributor adding a new tool without categorizing it produces a
  * visible signal instead of silent omission.
  */
+/** The non-blank lines of `text`, as many as a card may have branches. */
+const branchLines = (text: string) =>
+  text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+    .slice(0, 8);
+
+/** Keeps what is typed as typed (spaces, a new empty line) and hands on only
+ *  the finished lines. */
+function BranchPromptsInput({
+  value,
+  onChange,
+  ...rest
+}: {
+  value: string[];
+  onChange: (lines: string[]) => void;
+  rows: number;
+  placeholder: string;
+}) {
+  const stored = value.join("\n");
+  const [text, setText] = useState(stored);
+  return (
+    <textarea
+      {...rest}
+      value={branchLines(text).join("\n") === stored ? text : stored}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(branchLines(e.target.value));
+      }}
+    />
+  );
+}
+
 /** How a Flow handles a tool whose effect outlasts the run. */
 const NEEDS_PERSON_HINT =
   "Keeps something after the run (a memory, the clipboard or a saved skill), " +
@@ -2445,7 +2478,26 @@ const ToolPicker = memo(function ToolPicker({
   // module-constant; the result only changes if a contributor edits the
   // source. Recomputing per-render is fine but the memo also keeps the
   // dev-console warning from firing on every render of a card.
-  const groups = useMemo(() => resolveToolGroups(ALL_TOOLS), []);
+  // Tools a template or an import gave the card that the list does not offer.
+  const [unlisted] = useState(() =>
+    selected.filter((t) => !ALL_TOOLS.includes(t)),
+  );
+  const groups = useMemo(
+    () => [
+      ...resolveToolGroups(ALL_TOOLS),
+      ...(unlisted.length > 0
+        ? [
+            {
+              id: "card-only",
+              label: "Set by this card",
+              description: "Tools this card came with",
+              tools: unlisted,
+            },
+          ]
+        : []),
+    ],
+    [unlisted],
+  );
 
   const [collapse, setCollapse] = useState<CollapseMap>(() =>
     loadCollapseState(),

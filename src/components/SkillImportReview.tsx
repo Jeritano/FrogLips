@@ -6,6 +6,7 @@ import { diffLines } from "../lib/text-diff";
 import { countHiddenChars } from "../lib/hidden-text";
 import { VisibleText } from "./VisibleText";
 import type { ClaudeSkillPreview, ClaudeSkillRow } from "../types";
+import { isBackdropClick } from "../lib/backdrop";
 
 /**
  * Review step for importing or re-importing a Claude Skill. Shows the parsed
@@ -99,7 +100,7 @@ export function SkillImportReview({
       className="cs-body-overlay"
       data-testid="claude-skills-import-review"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onCancel();
+        if (isBackdropClick(e) && !busy) onCancel();
       }}
     >
       <div

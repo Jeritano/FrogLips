@@ -725,3 +725,72 @@ describe("CardForm — needsReview Arm control", () => {
     await h2.cleanup();
   });
 });
+
+describe("CardForm: typing and leaving", () => {
+  const byLabel = (box: HTMLElement, text: string) =>
+    [...box.querySelectorAll("label")]
+      .find((l) => l.textContent?.startsWith(text))!
+      .querySelector("textarea")!;
+  async function type(el: HTMLTextAreaElement, value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  const saveBtn = (box: HTMLElement) =>
+    [...box.querySelectorAll("button")].find((b) =>
+      /^save/i.test(b.textContent?.trim() ?? ""),
+    )!;
+
+  it("keeps spaces and new lines while branch prompts are typed", async () => {
+    const h = await mount(baseCard({ nodeType: "parallel" }));
+    const el = byLabel(h.container, "Branch prompts");
+    await type(el, "Summarize ");
+    expect(el.value).toBe("Summarize ");
+    await type(el, "Summarize it\n");
+    expect(el.value).toBe("Summarize it\n");
+    await type(el, "Summarize it\n List risks ");
+    await act(async () => saveBtn(h.container).click());
+    await act(async () => new Promise((r) => setTimeout(r, 450)));
+    expect(h.onSave.mock.calls[0][0].nodeConfig.branchPrompts).toEqual([
+      "Summarize it",
+      "List risks",
+    ]);
+    await h.cleanup();
+  });
+
+  it("saves once when Save is clicked twice", async () => {
+    const h = await mount(baseCard(), { isNew: true });
+    await act(async () => {
+      saveBtn(h.container).click();
+      saveBtn(h.container).click();
+    });
+    await act(async () => new Promise((r) => setTimeout(r, 450)));
+    expect(h.onSave).toHaveBeenCalledTimes(1);
+    await h.cleanup();
+  });
+
+  it("stays open when a text selection ends outside it", async () => {
+    const onClose = vi.fn();
+    const h = await mount(baseCard(), { onClose });
+    const overlay = h.container.querySelector<HTMLElement>(".wf-form-overlay")!;
+    const press = (el: Element) =>
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await act(async () => {
+      press(h.container.querySelector("textarea")!);
+      overlay.click();
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      press(overlay);
+      overlay.click();
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await h.cleanup();
+  });
+});

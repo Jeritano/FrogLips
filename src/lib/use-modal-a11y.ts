@@ -32,6 +32,9 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+/** The open modals, the topmost last. Only that one reacts to the keyboard. */
+const openModals: symbol[] = [];
+
 export function useModalA11y(opts: {
   open: boolean;
   onClose: () => void;
@@ -56,6 +59,8 @@ export function useModalA11y(opts: {
 
   useEffect(() => {
     if (!open) return;
+    const self = Symbol("modal");
+    openModals.push(self);
     openerRef.current = (document.activeElement as HTMLElement | null) ?? null;
 
     // Autofocus first focusable. rAF so React has flushed the children.
@@ -70,7 +75,10 @@ export function useModalA11y(opts: {
     }
 
     const onKey = (e: KeyboardEvent) => {
+      if (openModals[openModals.length - 1] !== self) return;
       if (e.key === "Escape") {
+        // Already closed the modal that was above this one.
+        if (e.defaultPrevented) return;
         e.preventDefault();
         onCloseRef.current();
         return;
@@ -102,6 +110,7 @@ export function useModalA11y(opts: {
     document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("keydown", onKey, true);
+      openModals.splice(openModals.indexOf(self), 1);
       // Restore focus to whoever opened the modal. Skipped if the opener was
       // removed from the DOM in the meantime.
       const opener = openerRef.current;

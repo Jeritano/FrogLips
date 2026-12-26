@@ -21,6 +21,7 @@ import { X } from "lucide-react";
 /** Type-only re-import for the GGUF tree shape — HuggingFaceLibraryView owns
  *  it now; this stays a type-level import so the lazy() chunk boundary holds. */
 import type { HfTreeEntry } from "./HuggingFaceLibraryView";
+import { isBackdropClick } from "../lib/backdrop";
 
 // Lazy-loaded HF library view. Pulls in ~600 LOC + its constants/sidebar/card
 // chunks; we keep it out of the initial bundle so first-paint of the rest
@@ -1384,7 +1385,7 @@ function ModelBrowserOverlay({
       aria-label="Model library"
       ref={ref}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       {children}

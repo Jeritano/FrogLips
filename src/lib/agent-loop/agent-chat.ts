@@ -24,6 +24,7 @@ import {
   toOllamaMessages,
 } from "./ollama-client";
 import type { StreamChatResult } from "./stream-types";
+import { api } from "../tauri-api";
 import { streamMlxAgentChat } from "../mlx-client";
 import { streamNativeAgentChat } from "../native-client";
 import { streamCustomAgentChat } from "../custom-client";
@@ -79,14 +80,17 @@ export async function streamAgentChat(
   // active backend. Wrapped in a thunk so it can run gated or un-gated.
   const dispatch = async (): Promise<StreamChatResult> => {
     if (backend === "mlx") {
-      if (!opts.serverStatus) {
-        throw new Error(
-          "MLX backend selected but no server status was provided",
-        );
-      }
-      // The run's own model, which may differ from the one last loaded.
+      // The run's own model on MLX, whatever the chat has loaded right now.
       return await streamMlxAgentChat(
-        { ...opts.serverStatus, model: opts.model || opts.serverStatus.model },
+        {
+          host: "",
+          port: 0,
+          running: true,
+          ready: true,
+          ...opts.serverStatus,
+          backend: "mlx",
+          model: opts.model || opts.serverStatus?.model || null,
+        },
         msgs,
         tools,
         signal,
@@ -95,12 +99,17 @@ export async function streamAgentChat(
       );
     }
     if (backend === "native") {
+      // The built-in engine holds one model, perhaps not the one this run
+      // (a Flow card, a subagent) was given.
+      if (opts.model && (await api.nativeCurrentModel()) !== opts.model) {
+        await api.nativeLoadModel(opts.model);
+      }
       return await streamNativeAgentChat(
         msgs,
         tools,
         signal,
         onContentChunk,
-        params,
+        localParams,
       );
     }
     if (backend === "custom" || backend === "openrouter") {

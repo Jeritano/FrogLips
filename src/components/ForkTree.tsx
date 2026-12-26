@@ -4,6 +4,7 @@ import { api } from "../lib/tauri-api";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { ErrorBar } from "./ErrorBar";
 import type { ForkTree } from "../types";
+import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
   open: boolean;
@@ -95,7 +96,7 @@ function ForkTreeOverlay({
       aria-modal="true"
       aria-label="Branches"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
       ref={ref}
     >

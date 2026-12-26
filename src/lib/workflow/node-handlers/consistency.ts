@@ -7,8 +7,9 @@
 import type { WorkflowNodeConfig } from "../../../types";
 import { NODE_META } from "./metadata";
 import {
+  assertNotAllFailed,
   coerceBackend,
-  errMsg,
+  failedRun,
   fanoutCount,
   fencedSubRun,
   majorityVote,
@@ -35,22 +36,24 @@ export async function runConsistency(ctx: NodeRunContext): Promise<string> {
   // Vary the sampling temperature per member (index-derived, deterministic) so
   // the N samples are genuinely independent draws — otherwise they collapse to
   // near-identical text and the consistency vote has nothing to weigh.
+  const errors: string[] = [];
   const samples = await Promise.all(
     Array.from({ length: n }, (_, i) =>
       runSub(ctx, {
         stream: false,
         temperature: sampleTemperature(i, n),
-      }).catch((e) => `[sample ${i + 1} failed: ${errMsg(e)}]`),
+      }).catch((e) => failedRun(errors, `sample ${i + 1}`, e)),
     ),
   );
   if (ctx.signal.aborted) return samples.find(Boolean) ?? "";
+  assertNotAllFailed(errors, n);
   // "vote" → a real tally: if ≥2 samples produce the same answer, return the
   // modal one verbatim (cheap, no extra LLM call). Only fall back to a synthesis
   // pass when there's no agreement.
   if (mode === "vote") {
     const winner = majorityVote(samples);
     if (winner) {
-      ctx.emit(`Majority vote: ${winner.agree}/${n} agree.\n\n`);
+      ctx.emit(`Majority vote: ${winner.agree}/${n} agree.\n\n${winner.answer}`);
       return winner.answer;
     }
     ctx.emit(`No majority — synthesizing instead.\n\n`);

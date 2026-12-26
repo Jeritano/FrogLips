@@ -9,6 +9,7 @@ import { EmptyState } from "./EmptyState";
 import { ErrorBar } from "./ErrorBar";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { VisibleText } from "./VisibleText";
+import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
   open: boolean;
@@ -186,7 +187,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
       aria-modal="true"
       aria-label="Skills"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div className="cs-panel-box">
@@ -413,7 +414,7 @@ function BodyViewer({
       className="cs-body-overlay"
       data-testid="claude-skills-body-viewer"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
     >
       <div

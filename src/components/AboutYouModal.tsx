@@ -8,6 +8,7 @@ import { logDiag } from "../lib/diagnostics";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { ErrorBar } from "./ErrorBar";
 import type { UserProfile } from "../types";
+import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
   /** Close the modal — the parent unmounts on this. */
@@ -119,7 +120,7 @@ export function AboutYouModal({ onClose }: Props) {
     <div
       className="memories-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (isBackdropClick(e)) onClose();
       }}
       role="dialog"
       aria-modal="true"

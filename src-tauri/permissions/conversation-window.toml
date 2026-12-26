@@ -134,6 +134,7 @@ commands.allow = [
   "modelscope_search",
   "native_cancel",
   "native_chat_stream",
+  "native_current_model",
   "native_download_gguf",
   "native_list_gguf_files",
   "native_load_model",
