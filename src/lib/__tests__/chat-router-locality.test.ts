@@ -21,7 +21,9 @@ vi.mock("../native-client", () => ({
   },
 }));
 // No embedder: the semantic stage is skipped.
+const embedder = vi.hoisted(() => ({ name: "nomic-embed-text" }));
 vi.mock("../memory-client", () => ({
+  embedModelName: () => embedder.name,
   embed: vi.fn(async () => {
     throw new Error("no embedder");
   }),
@@ -41,7 +43,8 @@ Object.defineProperty(globalThis, "localStorage", {
   },
 });
 
-import { routeChatMessage, type ChatRoute } from "../chat-router";
+import { routeChatMessage, targetStatus, type ChatRoute } from "../chat-router";
+import { embed } from "../memory-client";
 import {
   __resetOllamaLocalityForTests,
   registerRemoteOllamaModels,
@@ -118,5 +121,38 @@ describe("routeChatMessage keeps a message on this Mac when a route may run here
     expect(sent.cloud).toEqual([]);
     expect(sent.local).toHaveLength(1);
     expect(d?.routeId).toBe("llama3:8b");
+  });
+});
+
+describe("semantic route prototypes", () => {
+  it("are rebuilt for another embedding model, and a partial one is not kept", async () => {
+    const r = { ...route("m"), id: "proto", utterances: ["one", "two"] };
+    const asked: string[] = [];
+    let failing = "";
+    vi.mocked(embed).mockImplementation(async (t: string) => {
+      asked.push(t);
+      return t === failing ? null : [1, 0];
+    });
+    const run = async () => {
+      asked.length = 0;
+      await routeChatMessage("hello", [r], { status: OPENROUTER });
+      return asked.filter((t) => t !== "hello");
+    };
+    failing = "two";
+    expect(await run()).toEqual(["one", "two"]);
+    failing = "";
+    expect(await run()).toEqual(["one", "two"]); // the partial mean was not cached
+    expect(await run()).toEqual([]);
+    embedder.name = "other-embedder";
+    expect(await run()).toEqual(["one", "two"]);
+    embedder.name = "nomic-embed-text";
+  });
+});
+
+describe("targetStatus", () => {
+  it("gives an Ollama target its own address only when another backend is active", () => {
+    expect(targetStatus(OPENROUTER, "ollama", "a:1b")).toMatchObject({ host: "127.0.0.1", port: 11434 });
+    const own = { ...OPENROUTER, backend: "ollama", host: "h", port: 1 };
+    expect(targetStatus(own, "ollama", "a:1b")).toMatchObject({ host: "h", port: 1 });
   });
 });

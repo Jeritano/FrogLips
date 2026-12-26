@@ -1436,7 +1436,7 @@ function RunHistoryPanel({
     setLoading(true);
     setErr(null);
     try {
-      setRows(await api.workflowRunsListTyped(workflowId));
+      setRows(await api.workflowRunsList(workflowId));
     } catch (e) {
       setErr(`Load failed: ${e}`);
       logDiag({

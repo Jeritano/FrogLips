@@ -433,6 +433,11 @@ export function ChatWindow({
   const citation = useCitationOpener(workspaceRoot, setErr, onCitationOpened);
 
   const creatingConvRef = useRef<Promise<Conversation> | null>(null);
+  /** The chat this window's own send just created. */
+  const createdConvIdRef = useRef<number | null>(null);
+  const shownConvIdRef = useRef<number | null>(conversation?.id ?? null);
+  /** Params saved from this window; a `conversation` object may predate them. */
+  const savedParamsRef = useRef(new Map<number, string | null>());
   const convRef = useRef<Conversation | null>(null);
 
   // Refresh the active project policy whenever the workspace changes, and on
@@ -476,6 +481,19 @@ export function ChatWindow({
     // closure-captured `ignore` is flipped to true by the cleanup; any
     // resolution after that is dropped.
     let ignore = false;
+    // The reply bubble and error bar belong to the chat being left. Not when
+    // the "switch" is the chat a send just created for itself.
+    const ownNewChat =
+      shownConvIdRef.current === null &&
+      conversation != null &&
+      conversation.id === createdConvIdRef.current;
+    if (shownConvIdRef.current !== (conversation?.id ?? null) && !ownNewChat) {
+      // Coming back to a chat whose reply is still streaming shows it again.
+      setStreaming(liveReply(conversation?.id));
+      setErr(null);
+    }
+    shownConvIdRef.current = conversation?.id ?? null;
+    createdConvIdRef.current = null;
     if (conversation) {
       api
         .listMessages(conversation.id)
@@ -528,7 +546,14 @@ export function ChatWindow({
     setRecallOpen(false); // collapse the recall pill on conversation switch
     setRoutedNotice(null); // clear the previous chat's route chip on switch
     setUnsavedCode(null);
-    setConvParams(parseConversationParams(conversation?.params));
+    const saved = conversation
+      ? savedParamsRef.current.get(conversation.id)
+      : undefined;
+    setConvParams(
+      parseConversationParams(
+        saved !== undefined ? saved : conversation?.params,
+      ),
+    );
     setShowParamsPanel(false);
     // Commands approved for the session apply to the chat they were given in.
     agent.setApprovedShellPrefixes([]);
@@ -549,6 +574,17 @@ export function ChatWindow({
         model: status?.model ?? null,
         created_at: Math.floor(Date.now() / 1000),
       };
+      // Params set before the chat existed move onto its row.
+      const params = serializeConversationParams(convParams);
+      if (params != null) {
+        c.params = params;
+        try {
+          await api.updateConversationParams(id, params);
+        } catch (e) {
+          setErr(`Failed to save conversation parameters: ${e}`);
+        }
+      }
+      createdConvIdRef.current = id;
       convRef.current = c;
       onConversationCreated(c);
       return c;
@@ -692,6 +728,24 @@ export function ChatWindow({
     onRunningChange?.(isWorking);
   }, [isWorking, onRunningChange]);
 
+  // A run that just ended may be the one the resume banner offers (the chat
+  // was left and reopened while it ran): ask again.
+  const recheckResume = useEvent(() => {
+    const conv = convRef.current;
+    if (!conv || !pendingResume) return;
+    api
+      .agentRunLatestCheckpoint(conv.id)
+      .then((ckpt) => {
+        if (convRef.current?.id === conv.id) setPendingResume(ckpt ?? null);
+      })
+      .catch(() => setPendingResume(null));
+  });
+  const wasWorkingRef = useRef(isWorking);
+  useEffect(() => {
+    if (wasWorkingRef.current && !isWorking) recheckResume();
+    wasWorkingRef.current = isWorking;
+  }, [isWorking, recheckResume]);
+
   // Coming back to the chat: pick up what changed while it was hidden, i.e.
   // agent presets and messages another window or a flow saved to this
   // conversation. A run in progress owns the message list, so it is left alone.
@@ -790,7 +844,15 @@ export function ChatWindow({
       new CustomEvent("chat-input:prefill", { detail: { text, append: true } }),
     );
   }, []);
-  const { send, resend, resumeRun, abort, injectSteering } = useChatSend({
+  const {
+    send,
+    resend,
+    canSend,
+    liveReply,
+    resumeRun,
+    abort,
+    injectSteering,
+  } = useChatSend({
     status,
     agentMode,
     agentAvailable,
@@ -832,39 +894,45 @@ export function ChatWindow({
 
   // Whether the status `send` will read already names a running model.
   const modelReady = useEvent(() => !!status?.running && !!status.model);
-  // Stable onSend for the (now memoized) ChatInput. Was an inline arrow that
-  // recreated on every ChatWindow render (agentStatus transitions, the App-level
-  // 5s RAM/health polls cascading down via `status`), busting ChatInput's
-  // React.memo and re-rendering the whole composer per tick. `send`,
-  // `setWarming`, and `ensureModel` are all referentially stable, so the only
-  // churning dep is `status?.running` — which genuinely changes the branch taken.
-  const onSend = useCallback(
-    (text: string, images?: ChatImage[]) => {
-      if (status?.running || !ensureModel) {
-        send(text, images);
-        return;
+  // Ask before a send, and before deleting messages that are sent again.
+  // Starts the selected model if none is running; a failed start shows its own
+  // error in the ModelPicker.
+  const readyToSend = useEvent(async (): Promise<boolean> => {
+    if (warming || !canSend()) return false;
+    if (status?.running) return true;
+    if (!ensureModel) {
+      setErr("Start a model first");
+      return false;
+    }
+    const askedFrom = convRef.current?.id ?? null;
+    setWarming(true);
+    try {
+      if (!(await ensureModel())) return false;
+      // The start resolves before the new status has rendered, and `send`
+      // refuses until it has.
+      for (let i = 0; i < 500 && !modelReady(); i++) {
+        await new Promise((r) => setTimeout(r, 20));
       }
-      // Warm the selected model, then dispatch. On failure the ModelPicker
-      // surfaces its own error; the message is not lost because ChatInput
-      // restores it when we report false.
-      setWarming(true);
-      return ensureModel()
-        .then(async (ok) => {
-          if (!ok) return false;
-          // The start resolves before the new status has rendered, and `send`
-          // refuses until it has.
-          for (let i = 0; i < 500 && !modelReady(); i++) {
-            await new Promise((r) => setTimeout(r, 20));
-          }
-          if (!modelReady()) return false;
-          send(text, images);
-          return true;
-        })
-        .catch(() => false)
-        .finally(() => setWarming(false));
-    },
-    [status?.running, ensureModel, modelReady, send],
-  );
+      if (!modelReady()) return false;
+      if ((convRef.current?.id ?? null) !== askedFrom) {
+        setErr("Not sent: you switched chats while the model was loading.");
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setWarming(false);
+    }
+  });
+  // Stable, so a status poll does not redraw the memoized composer. `false`
+  // tells the composer to put the message back.
+  const onSend = useEvent(async (text: string, images?: ChatImage[]) => {
+    if (!(await readyToSend())) return false;
+    // A new run replaces whatever an older banner offered to resume.
+    setPendingResume(null);
+    return send(text, images);
+  });
 
   // Persist the auto-route toggle; clear the live notice when turned off.
   const toggleAutoRoute = useCallback(() => {
@@ -1030,10 +1098,9 @@ export function ChatWindow({
     const conv = convRef.current;
     if (!conv) return; // no conversation yet — keep the draft in state only.
     try {
-      await api.updateConversationParams(
-        conv.id,
-        serializeConversationParams(next),
-      );
+      const params = serializeConversationParams(next);
+      await api.updateConversationParams(conv.id, params);
+      savedParamsRef.current.set(conv.id, params);
     } catch (e) {
       setErr(`Failed to save conversation parameters: ${e}`);
     }
@@ -1127,8 +1194,9 @@ export function ChatWindow({
   } = useMessageActions({
     messages,
     conversation,
-    isWorking,
+    isWorking: isWorking || warming,
     resend,
+    readyToSend,
     setMessages,
     setErr,
     onForked,

@@ -223,3 +223,9 @@ export function hasHiddenFraming(text: string): boolean {
     hasHiddenChars(text)
   );
 }
+
+/** The first `n` characters of `s`, without splitting a surrogate pair. */
+export function headOf(s: string, n: number): string {
+  const cut = s.slice(0, n);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
+}

@@ -230,11 +230,6 @@
   border: 1px solid var(--border-subtle);
   color: var(--text-2);
 }
-.rt-warn {
-  font-size: 11.5px;
-  color: #f59e0b;
-}
-
 .rt-transcript {
   display: flex;
   flex-direction: column;

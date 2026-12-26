@@ -23,8 +23,9 @@ interface Props {
  * leaves behaviour identical to today. Reachable from the chat header.
  */
 export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
-  // Local draft so typing doesn't fire a DB write per keystroke; committed
-  // on blur / explicit Apply.
+  // Local draft so typing doesn't fire a DB write per keystroke; saved when a
+  // field loses focus, on close, and on Apply. Nothing is saved on unmount: by
+  // then the panel may already belong to another chat.
   const [draft, setDraft] = useState<ConversationParams>(params);
   const idBase = useId();
 
@@ -35,6 +36,17 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
 
   function commit(next: ConversationParams) {
     setDraft(next);
+  }
+
+  /** A button's choice: saved at once. */
+  function apply(next: ConversationParams) {
+    setDraft(next);
+    onSave(next);
+  }
+
+  function saveEdits() {
+    if (disabled) return;
+    if (JSON.stringify(draft) !== JSON.stringify(params)) onSave(draft);
   }
 
   function setTemp(raw: string) {
@@ -69,6 +81,7 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
       data-testid="params-panel"
       role="group"
       aria-label="Conversation parameters"
+      onBlur={saveEdits}
     >
       <div className="params-panel-header">
         <span className="params-panel-title">Conversation parameters</span>
@@ -76,7 +89,10 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
           type="button"
           className="agent-toggle"
           data-testid="params-panel-close"
-          onClick={onClose}
+          onClick={() => {
+            saveEdits();
+            onClose();
+          }}
           aria-label="Close parameters"
         >
           <X size={16} />
@@ -160,7 +176,7 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
                 // Only what the review showed, with no hidden characters or
                 // chat-template framing, becomes the system prompt.
                 const accepted = acceptedImportText(held);
-                commit({
+                apply({
                   ...draft,
                   system_prompt: accepted.trim() === "" ? null : accepted,
                   imported_system_prompt: null,
@@ -174,7 +190,7 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
               className="agent-toggle"
               data-testid="param-imported-discard"
               disabled={disabled}
-              onClick={() => commit({ ...draft, imported_system_prompt: null })}
+              onClick={() => apply({ ...draft, imported_system_prompt: null })}
             >
               Discard
             </button>
@@ -198,11 +214,7 @@ export function ParamsPanel({ params, onSave, onClose, disabled }: Props) {
           className="agent-toggle"
           data-testid="params-reset"
           disabled={disabled || paramsAreEmpty(draft)}
-          onClick={() => {
-            const e = emptyParams();
-            setDraft(e);
-            onSave(e);
-          }}
+          onClick={() => apply(emptyParams())}
         >
           Reset to defaults
         </button>

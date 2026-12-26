@@ -12,6 +12,16 @@ import { api } from "./tauri-api";
 
 /** Cache: `${backend}:${modelId}` -> reported tokens. */
 const cache = new Map<string, number>();
+/** Models whose backend gave no size -> when to ask again. */
+const unknownUntil = new Map<string, number>();
+const UNKNOWN_TTL_MS = 5 * 60_000;
+
+/** Custom entries are keyed by the backend's id, whose model can be edited. */
+export function forgetCustomContextLengths(): void {
+  for (const m of [cache, unknownUntil]) {
+    for (const k of m.keys()) if (k.startsWith("custom:")) m.delete(k);
+  }
+}
 
 function key(model: string, backend: string): string {
   return `${backend}:${model}`;
@@ -37,7 +47,8 @@ export function reportedContextTokens(
   return cache.get(key(model, backend));
 }
 
-/** Ask the backend; null when it does not say. Successful answers are kept. */
+/** Ask the backend; null when it does not say. An answer is kept; "no size"
+ *  only for a while, and a failed call not at all. */
 export async function prefetchContextLength(
   model: string | null | undefined,
   status: Pick<ServerStatus, "backend"> | null,
@@ -46,9 +57,13 @@ export async function prefetchContextLength(
   const k = key(model, status.backend);
   const known = cache.get(k);
   if (known) return known;
+  if (Date.now() < (unknownUntil.get(k) ?? 0)) return null;
   try {
     const n = (await api.modelMetadata(model, status.backend))?.context_length;
-    if (typeof n !== "number" || n <= 0) return null;
+    if (typeof n !== "number" || n <= 0) {
+      unknownUntil.set(k, Date.now() + UNKNOWN_TTL_MS);
+      return null;
+    }
     cache.set(k, n);
     return n;
   } catch {

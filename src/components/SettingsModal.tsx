@@ -133,19 +133,20 @@ function MlxTuningCard() {
       <div className="settings-tuning-row">
         <span>Draft model</span>
         <select
-          // Keyed on the loaded value so the persisted selection becomes the
-          // default once the async settings + model-list reads resolve (a bare
-          // defaultValue is captured on first render, before either lands).
-          key={`draft-${draftInit}`}
           data-testid="settings-mlx-draft-model"
-          defaultValue={draftInit}
+          value={draftInit}
           onChange={(e) => {
+            setDraftInit(e.target.value);
             void updateSettings({
               mlx_draft_model: e.target.value || null,
             }).catch(() => {});
           }}
         >
           <option value="">None (no speculative decoding)</option>
+          {/* The saved model stays listed before (or without) the scan. */}
+          {draftInit && !mlxModels.some((m) => m.id === draftInit) && (
+            <option value={draftInit}>{draftInit}</option>
+          )}
           {mlxModels.map((m) => (
             <option key={m.id} value={m.id}>
               {m.id}
@@ -161,17 +162,15 @@ function MlxTuningCard() {
       <div className="settings-tuning-row">
         <span>Max response tokens</span>
         <input
-          // Keyed like the draft select so a persisted value applies once the
-          // async settings read resolves (defaultValue is mount-only).
-          key={`maxtok-${maxTokInit}`}
           data-testid="settings-mlx-max-tokens"
           type="number"
           min={1}
           max={131072}
           placeholder="512 (server default)"
-          defaultValue={maxTokInit}
+          value={maxTokInit}
           style={{ width: 120 }}
           onChange={(e) => {
+            setMaxTokInit(e.target.value);
             const raw = e.target.value.trim();
             if (raw === "") {
               void updateSettings({ mlx_max_tokens: null }).catch(() => {});
@@ -366,13 +365,9 @@ export function SettingsModal({
                   <span>Model idle</span>
                   <select
                     data-testid="settings-keep-alive"
-                    // M3: value-derived key remounts the control once the
-                    // persisted value loads async, so it reflects the saved
-                    // setting instead of the hardcoded default (matches the
-                    // sibling fields that already use this pattern).
-                    key={keepAliveInit}
-                    defaultValue={keepAliveInit}
+                    value={keepAliveInit}
                     onChange={(e) => {
+                      setKeepAliveInit(e.target.value);
                       void updateSettings({
                         ollama_keep_alive: e.target.value,
                       }).catch(() => {});
@@ -393,11 +388,10 @@ export function SettingsModal({
                     type="number"
                     min={5}
                     max={400}
-                    // M3: remount on async-loaded value (see keep-alive above).
-                    key={maxIterInit}
-                    defaultValue={maxIterInit}
+                    value={maxIterInit}
                     style={{ width: 80 }}
                     onChange={(e) => {
+                      setMaxIterInit(e.target.value);
                       const n = Math.min(
                         400,
                         Math.max(5, Math.floor(Number(e.target.value) || 80)),
@@ -429,16 +423,14 @@ export function SettingsModal({
                   <div className="settings-tuning-row">
                     <span>Concurrent local inference</span>
                     <input
-                      // Keyed on the loaded value so the persisted count becomes
-                      // the default once the async settings read resolves.
-                      key={`permits-${permitsInit}`}
                       data-testid="settings-inference-permits"
                       type="number"
                       min={1}
                       max={8}
-                      defaultValue={permitsInit}
+                      value={permitsInit}
                       style={{ width: 80 }}
                       onChange={(e) => {
+                        setPermitsInit(e.target.value);
                         const n = Math.min(
                           8,
                           Math.max(1, Math.floor(Number(e.target.value) || 1)),

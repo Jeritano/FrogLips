@@ -4,6 +4,7 @@
 import type { McpServerConfig } from "../../types";
 import { api } from "../tauri-api";
 import { COMPUTER_USE_TOOLS, OUTLIVES_RUN_TOOLS } from "./dispatch";
+import { listAllows } from "./allowlist";
 import { isMcpToolName, parseMcpToolName } from "./mcp-tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import type { RunOrigin } from "./types";
@@ -154,7 +155,7 @@ export function checkToolPermission(
       message: `Tool '${name}' works only inside a running Flow card.`,
     };
   }
-  if (perms.allow && !perms.allow.has(name)) {
+  if (perms.allow && !listAllows(perms.allow, name)) {
     return {
       ok: false,
       kind: "tool_not_allowed",
@@ -220,7 +221,9 @@ export function narrowPermissions(
   const current = perms.allow;
   return {
     ...perms,
-    allow: new Set(current ? requested.filter((t) => current.has(t)) : requested),
+    allow: new Set(
+      current ? requested.filter((t) => listAllows(current, t)) : requested,
+    ),
   };
 }
 

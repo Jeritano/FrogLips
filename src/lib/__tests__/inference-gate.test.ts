@@ -242,3 +242,23 @@ describe("shouldBypassInferenceGate", () => {
     expect(shouldBypassInferenceGate("m", "custom", "not a url")).toBe(false);
   });
 });
+
+describe("InferenceGate after a shrink", () => {
+  it("frees no slot until in-flight calls fall below the new count", async () => {
+    const gate = new InferenceGate(3);
+    await gate.acquire();
+    await gate.acquire();
+    await gate.acquire();
+    gate.setPermits(1);
+    gate.release(); // two still running
+    expect(gate.available()).toBe(0);
+    let granted = false;
+    void gate.acquire().then(() => (granted = true));
+    gate.setPermits(2); // still two running
+    await tick();
+    expect(granted).toBe(false);
+    gate.release();
+    await tick();
+    expect(granted).toBe(true);
+  });
+});

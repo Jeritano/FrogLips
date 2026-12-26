@@ -85,6 +85,9 @@ export function CompareView({ status, history, params, onClose }: Props) {
   // Only the typed prompt is sent unless the user opts in to the conversation.
   const [includeChat, setIncludeChat] = useState(false);
   const { columns, running, run, abort } = useCompare();
+  // Leaving compare stops its streams: nothing else can, and a local one holds
+  // the inference gate.
+  useEffect(() => abort, [abort]);
 
   useEffect(() => {
     api
@@ -146,8 +149,12 @@ export function CompareView({ status, history, params, onClose }: Props) {
     return map;
   }, [options]);
 
+  // A picked model that has left the list has no chip, so it does not count.
+  const pickedCount = picked.filter((v) => optionByValue.has(v)).length;
+
   const togglePick = (value: string) => {
-    setPicked((prev) => {
+    setPicked((before) => {
+      const prev = before.filter((v) => optionByValue.has(v));
       if (prev.includes(value)) return prev.filter((v) => v !== value);
       if (prev.length >= MAX_TARGETS) return prev; // ceiling reached
       return [...prev, value];
@@ -226,7 +233,7 @@ export function CompareView({ status, history, params, onClose }: Props) {
         ) : (
           options.map((o) => {
             const on = picked.includes(o.value);
-            const full = !on && picked.length >= MAX_TARGETS;
+            const full = !on && pickedCount >= MAX_TARGETS;
             return (
               <button
                 key={o.value}

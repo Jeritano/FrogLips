@@ -24,7 +24,7 @@ import type { Message, ServerStatus } from "../types";
 import { streamCustomChat } from "./custom-client";
 import { streamChat } from "./mlx-client";
 import { streamNativeChat } from "./native-client";
-import { embed } from "./memory-client";
+import { embed, embedModelName } from "./memory-client";
 import { logDiag } from "./diagnostics";
 import { isCloudModel, mayRunOnThisMac } from "./model-locality";
 import { admitOllamaCloudChat } from "./inference-gate";
@@ -372,14 +372,16 @@ function hashStr(s: string): string {
   return (h >>> 0).toString(36);
 }
 
-// Prototype cache: routeId+utteranceHash → vector. Backed by localStorage so it
-// survives reloads; a utterance edit changes the hash → recompute on next use.
+// Prototype cache: routeId+hash of embedding model and utterances → vector.
+// Backed by localStorage so it survives reloads; changing either changes the
+// hash → recompute on next use.
 const PROTO_LS = "chat.routePrototypes";
 const protoMem = new Map<string, number[]>();
 let protoDiskLoaded = false;
 
 function protoKey(route: ChatRoute): string {
-  return `${route.id}:${hashStr((route.utterances ?? []).join(""))}`;
+  const parts = [embedModelName(), ...(route.utterances ?? [])];
+  return `${route.id}:${hashStr(JSON.stringify(parts))}`;
 }
 
 function loadProtoDisk(): void {
@@ -461,9 +463,11 @@ async function buildPrototypes(
     });
     pending.forEach((p, pi) => {
       const proto = meanVec(byRoute[pi]);
-      if (proto) {
+      if (!proto) return;
+      map.set(p.route.id, proto);
+      // A partial mean serves this message only.
+      if (byRoute[pi].length === p.utterances.length) {
         protoMem.set(p.key, proto);
-        map.set(p.route.id, proto);
         dirty = true;
       }
     });
@@ -634,6 +638,22 @@ function defaultDecision(routes: ChatRoute[]): RouteDecision | null {
  * stripped by `stripThinking` before the number is parsed.
  */
 const OLLAMA_BASE = "http://127.0.0.1:11434";
+
+/** `status` pointed at another model. The live host and port belong to the
+ *  active backend, so an Ollama target under a different one gets the Ollama
+ *  service's own address. */
+export function targetStatus(
+  status: ServerStatus,
+  backend: string,
+  model: string,
+): ServerStatus {
+  const next = { ...status, model, backend };
+  if (backend === "ollama" && (status.backend ?? "ollama") !== "ollama") {
+    next.host = "127.0.0.1";
+    next.port = 11434;
+  }
+  return next;
+}
 
 export function makeClassifier(
   status: ServerStatus,

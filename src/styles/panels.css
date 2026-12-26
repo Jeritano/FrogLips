@@ -215,7 +215,7 @@
   margin-bottom: var(--space-2);
 }
 
-.diag-crash-log {
+.diag-detail.diag-crash-log {
   max-height: 280px;
 }
 
@@ -404,31 +404,7 @@ button.cancel {
   outline-offset: -1px;
 }
 
-.mb-tab {
-  background: transparent;
-  color: var(--text-2);
-  border: 0;
-  border-bottom: 2px solid transparent;
-  padding: 6px 14px;
-  cursor: pointer;
-  font-size: var(--fs-md);
-  font-weight: 500;
-  transition:
-    color var(--dur-fast) var(--ease-standard),
-    border-color var(--dur-fast) var(--ease-standard);
-  margin-bottom: -1px;
-}
-
-.mb-tab:hover {
-  color: var(--text);
-}
-
-.mb-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-}
-
-.mb-empty-err {
+.mb-empty.mb-empty-err {
   color: var(--danger-fg);
   display: flex;
   flex-direction: column;
@@ -450,7 +426,7 @@ button.cancel {
   background: var(--surface-hover);
 }
 
-.mb-spinner-lg {
+.mb-spinner.mb-spinner-lg {
   width: 16px;
   height: 16px;
   border-width: 2px;
@@ -654,7 +630,7 @@ button.cancel {
 
 .mb-pull-btn.done {
   background: var(--green-bg);
-  color: var(--green);
+  color: var(--green-fg);
   cursor: default;
 }
 
@@ -718,7 +694,7 @@ button.cancel {
   border: 2px solid rgba(99, 102, 241, 0.25);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: spin 0.7s linear infinite;
+  animation: spin var(--spin-period) linear infinite;
   display: inline-block;
 }
 
@@ -1161,7 +1137,6 @@ button.cancel {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.agent-status-pill.agent-preset-chip,
 .agent-status-pill.agent-workspace-chip {
   background: var(--accent-bg);
   color: var(--accent);
@@ -1271,18 +1246,6 @@ button.cancel {
   font-size: 13px;
   animation: fadeIn 0.2s;
 }
-
-/* Tool call block */
-
-/* Tool result block */
-
-/* Collapsed-by-default disclosure for tool-call / tool-result blocks. Box
-   styling comes from .tool-call-item / .tool-result-block above; these rules
-   add the clickable summary header + a chevron. Agent runs stack many
-   web_search / write_file steps and most readers only want the final answer,
-   so they start collapsed. (2026-05-30) */
-/* Names sit inline inside the summary — drop the block/margin they get from
-   their standalone rules above. */
 
 /* Confirmation modal */
 .agent-confirm-overlay {
@@ -1417,10 +1380,6 @@ button.cancel {
   align-self: center;
   font-size: var(--fs-xs);
   color: var(--text-muted);
-}
-
-.agent-confirm-ack {
-  color: var(--danger-fg);
 }
 
 .agent-confirm-allow:disabled {
@@ -1559,7 +1518,7 @@ button.cancel {
   cursor: pointer;
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
-.agent-confirm-allow:hover {
+.agent-confirm-allow:hover:not(:disabled) {
   opacity: 0.85;
 }
 
@@ -1710,6 +1669,10 @@ button.cancel {
   margin: 8px 0;
   font-size: 12px;
   color: var(--text-muted);
+}
+/* The "I understand" box on a destructive call: red over the shared row style. */
+.agent-confirm-remember.agent-confirm-ack {
+  color: var(--danger-fg);
 }
 .agent-confirm-remember code {
   background: var(--surface);
@@ -2046,7 +2009,7 @@ button.cancel {
 
 /* ── Privacy & safety panel (Phase 2a) — tokens only ─────────────────────── */
 /* ── Privacy & safety — premium panel ─────────────────────────────────── */
-.privacy-modal {
+.dashboard-modal.privacy-modal {
   max-width: 600px;
   padding: 0; /* header is a band; body owns its own padding */
   border-radius: var(--radius-xl);

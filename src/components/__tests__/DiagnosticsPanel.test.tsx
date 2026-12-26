@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -26,6 +26,14 @@ const fakeStorage: Storage = {
 Object.defineProperty(globalThis, "localStorage", {
   configurable: true,
   value: fakeStorage,
+});
+
+const { openExternal } = vi.hoisted(() => ({
+  openExternal: vi.fn(async (_url: string) => undefined),
+}));
+vi.mock("../../lib/tauri-api", async (orig) => {
+  const real = await orig<typeof import("../../lib/tauri-api")>();
+  return { ...real, api: { ...real.api, openExternal } };
 });
 
 import { DiagnosticsPanel } from "../DiagnosticsPanel";
@@ -208,5 +216,51 @@ describe("describeImport", () => {
     expect(text).toContain("1 conversation(s) came with a system prompt");
     expect(text).toContain("4 hidden agent-run row(s)");
     expect(text).not.toContain("tied to a conversation");
+  });
+
+  it("opens the issue page through the app, and keeps a chosen source listed after Clear", async () => {
+    logDiag({ level: "warn", source: "mcp", message: "one" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<DiagnosticsPanel open={true} onClose={() => {}} />);
+    });
+    await flush();
+
+    const link = container.querySelector(
+      ".diag-report-link",
+    ) as HTMLAnchorElement;
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => {
+      link.dispatchEvent(click);
+    });
+    expect(click.defaultPrevented).toBe(true);
+    expect(openExternal).toHaveBeenCalledWith(link.href);
+
+    const source = container.querySelector(
+      '[data-testid="diag-source"]',
+    ) as HTMLSelectElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      )!.set!.call(source, "mcp");
+      source.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const clear = container.querySelector(
+      '[data-testid="diag-clear"]',
+    ) as HTMLButtonElement;
+    await act(async () => clear.click());
+    await act(async () => clear.click());
+    expect(
+      container.querySelectorAll('[data-testid="diag-row"]').length,
+    ).toBe(0);
+    expect(source.value).toBe("mcp");
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
   });
 });

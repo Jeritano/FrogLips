@@ -140,12 +140,12 @@
   gap: 6px;
 }
 .msg-pill.on {
-  background: rgba(34, 197, 94, 0.16);
-  color: #16a34a;
+  background: var(--green-bg);
+  color: var(--green-fg);
 }
 .msg-pill.warn {
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
 }
 .msg-section {
   font-size: var(--fs-xs, 0.75rem);

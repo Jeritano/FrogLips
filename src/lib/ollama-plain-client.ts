@@ -1,3 +1,4 @@
+import { iterLines } from "./stream-lines";
 import type { Message } from "../types";
 import type { ChatChunk, ReplyUsage } from "./mlx-client";
 import { toOllamaMessages } from "./agent-loop/ollama-client";
@@ -82,54 +83,60 @@ export async function* streamOllamaPlain(
       throw new Error(`ollama ${res.status}: ${txt}`);
     }
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    const MAX_BUF = 1 << 20;
+    // A reasoning model's thinking is shown inside one <think> span.
+    let thinkingOpen = false;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
+    for await (const raw of iterLines(res.body.getReader())) {
       to.kick();
-      buf += decoder.decode(value, { stream: true });
-      if (buf.length > MAX_BUF) {
-        const lastNl = buf.lastIndexOf("\n", buf.length - MAX_BUF);
-        buf = lastNl >= 0 ? buf.slice(lastNl + 1) : "";
+      const line = raw.trim();
+      if (!line) continue;
+      let json: Record<string, unknown>;
+      try {
+        json = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue; // partial/garbled frame — NDJSON resyncs on next line
       }
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let json: Record<string, unknown>;
-        try {
-          json = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue; // partial/garbled frame — NDJSON resyncs on next line
+      if (json.error) {
+        throw new Error(`ollama: ${String(json.error)}`);
+      }
+      const msg = json.message as
+        | { content?: string; thinking?: string }
+        | undefined;
+      if (msg?.thinking && !msg.content) {
+        if (!thinkingOpen) {
+          yield { delta: "<think>", done: false };
+          thinkingOpen = true;
         }
-        const msg = json.message as { content?: string } | undefined;
-        if (msg?.content) {
-          yield { delta: msg.content, done: false };
+        yield { delta: msg.thinking, done: false };
+      }
+      if (msg?.content) {
+        if (thinkingOpen) {
+          yield { delta: "</think>\n\n", done: false };
+          thinkingOpen = false;
         }
-        if (json.done === true) {
-          const nsToMs = (v: unknown) =>
-            typeof v === "number" && v > 0 ? Math.round(v / 1e6) : undefined;
-          const usage: ReplyUsage = {
-            prompt_tokens:
-              typeof json.prompt_eval_count === "number"
-                ? json.prompt_eval_count
-                : undefined,
-            completion_tokens:
-              typeof json.eval_count === "number" ? json.eval_count : undefined,
-            eval_duration_ms: nsToMs(json.eval_duration),
-            prompt_eval_duration_ms: nsToMs(json.prompt_eval_duration),
-            load_duration_ms: nsToMs(json.load_duration),
-          };
-          yield { delta: "", done: true, usage };
-          return;
-        }
+        yield { delta: msg.content, done: false };
+      }
+      if (json.done === true) {
+        if (thinkingOpen) yield { delta: "</think>", done: false };
+        thinkingOpen = false;
+        const nsToMs = (v: unknown) =>
+          typeof v === "number" && v > 0 ? Math.round(v / 1e6) : undefined;
+        const usage: ReplyUsage = {
+          prompt_tokens:
+            typeof json.prompt_eval_count === "number"
+              ? json.prompt_eval_count
+              : undefined,
+          completion_tokens:
+            typeof json.eval_count === "number" ? json.eval_count : undefined,
+          eval_duration_ms: nsToMs(json.eval_duration),
+          prompt_eval_duration_ms: nsToMs(json.prompt_eval_duration),
+          load_duration_ms: nsToMs(json.load_duration),
+        };
+        yield { delta: "", done: true, usage };
+        return;
       }
     }
+    if (thinkingOpen) yield { delta: "</think>", done: false };
     yield { delta: "", done: true };
   } finally {
     to.clear();

@@ -4,9 +4,8 @@ import type { UserProfile } from "../types";
  * "About You" — the explicit, user-authored identity profile.
  *
  * `formatUserProfile` turns a {@link UserProfile} into a single system-prompt
- * block injected into every chat and workflow-agent run, so the model knows
- * who it is talking to. It is the only consumer-facing entry point: both the
- * chat path (`useChatSend`) and the workflow runner call it.
+ * block injected into every chat send, so the model knows who it is talking to.
+ * Only the chat path (`useChatSend`) calls it; Flow cards do not get it.
  */
 
 /** First words of the profile block; marks the block as the user's own data. */

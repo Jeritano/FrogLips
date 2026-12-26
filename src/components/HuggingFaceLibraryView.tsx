@@ -316,6 +316,7 @@ export function HuggingFaceLibraryView(props: HuggingFaceLibraryViewProps) {
                 model={m}
                 installed={props.installedMlxIds.has(m.id)}
                 pulling={props.pulling === m.id}
+                blocked={props.pulling !== null && props.pulling !== m.id}
                 done={props.done.has(m.id)}
                 err={props.errors.get(m.id)}
                 onPull={props.onPull}

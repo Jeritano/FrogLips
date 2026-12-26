@@ -104,6 +104,25 @@ describe("allowlist values", () => {
     expect(intersectAllowlists(null, undefined)).toBeUndefined();
   });
 
+  it("a list that names all MCP tools covers each of them, and only them", () => {
+    const list = ["read_file", "mcp__*"];
+    const p = resolvePermissions({ toolAllowlist: list });
+    expect(checkToolPermission(p, "mcp__notes__list").ok).toBe(true);
+    expect(checkToolPermission(p, "run_shell").ok).toBe(false);
+    const both = ["mcp__notes__list", "read_file", "run_shell"];
+    expect(intersectAllowlists(list, both)).toEqual([
+      "mcp__notes__list",
+      "read_file",
+    ]);
+    expect(intersectAllowlists(both, list)?.sort()).toEqual([
+      "mcp__notes__list",
+      "read_file",
+    ]);
+    expect(narrowPermissions(p, ["mcp__notes__list", "run_shell"]).allow).toEqual(
+      new Set(["mcp__notes__list"]),
+    );
+  });
+
   it("an empty picker selection means all tools", () => {
     expect(allowlistFromSelection([])).toBeUndefined();
     expect(allowlistFromSelection(["read_file"])).toEqual(["read_file"]);

@@ -93,15 +93,21 @@ function bucketSessions(
     buckets[idx].sumTok += r.completion_tokens;
     buckets[idx].sumMs += r.total_llm_ms;
   }
-  return buckets.map((b) => ({
-    label: new Date(b.ts).toLocaleString(),
-    tokps: b.sumMs > 0 ? b.sumTok / (b.sumMs / 1000) : 0,
-  }));
+  // A stretch with no model time has no speed to plot.
+  return buckets
+    .filter((b) => b.sumMs > 0)
+    .map((b) => ({
+      label: new Date(b.ts).toLocaleString(),
+      tokps: b.sumTok / (b.sumMs / 1000),
+    }));
 }
+
+/** Runs with this many iterations or more share the last histogram bar. */
+const ITER_CAP = 40;
 
 function histogramIterations(
   rows: AgentSessionMetricsRow[],
-  maxBucket = 40,
+  maxBucket = ITER_CAP,
 ): number[] {
   const buckets = new Array(maxBucket + 1).fill(0);
   for (const r of rows) {
@@ -151,7 +157,7 @@ export function Dashboard({ open, onClose }: Props) {
     void api
       .dbMaintenanceStats()
       .then(setStorage)
-      .catch(() => {});
+      .catch((e) => setErr(`Could not read storage stats: ${e}`));
   }, []);
 
   const runMaintenance = useCallback(
@@ -163,8 +169,8 @@ export function Dashboard({ open, onClose }: Props) {
           : await api.dbMaintenanceRun();
         setLastReport(report);
         refreshStorage();
-      } catch {
-        // Fail-open: the agent already logs to diagnostics; keep the UI quiet.
+      } catch (e) {
+        setErr(`${vacuum ? "VACUUM" : "Optimize"} failed: ${e}`);
       } finally {
         setStorageBusy(false);
         setConfirmVacuum(false);
@@ -715,7 +721,7 @@ function IterationHistogram({
             fill="var(--accent)"
             opacity={c > 0 ? 0.85 : 0.15}
           >
-            <title>{`${i}+ iter: ${c}`}</title>
+            <title>{`${i}${i === ITER_CAP ? "+" : ""} iter: ${c}`}</title>
           </rect>
         );
       })}
@@ -732,7 +738,8 @@ function IterationHistogram({
         {Math.floor((buckets.length - 1) / 2)}
       </text>
       <text x={W - 4} y={H - 4} className="dashboard-svg-tick" textAnchor="end">
-        {buckets.length - 1}+
+        {buckets.length - 1}
+        {buckets.length - 1 === ITER_CAP ? "+" : ""}
       </text>
       {/* y-axis max */}
       <text x={4} y={12} className="dashboard-svg-tick">

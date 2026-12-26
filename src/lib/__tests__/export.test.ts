@@ -181,3 +181,16 @@ describe("safeFilename", () => {
     );
   });
 });
+
+describe("export header and filename", () => {
+  it("keeps the blank lines around the header rule", () => {
+    const md = conversationToMarkdown({ ...conv, model: null }, fixtureMessages());
+    expect(md).toContain("# test chat\n\n- Conversation ID: 42");
+    expect(md).toContain("- Mode: plain\n\n---\n### User");
+  });
+
+  it("keeps letters of other scripts and never exports as a bare underscore", () => {
+    expect(safeFilename("日本語メモ", "md")).toBe("日本語メモ.md");
+    expect(safeFilename("???", "md")).toBe("conversation.md");
+  });
+});

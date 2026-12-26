@@ -20,6 +20,7 @@ import {
   flattenHistory,
   formatSummaryForStorage,
   summarizeConversation,
+  usageFraction,
 } from "../auto-continue";
 
 const msg = (role: Message["role"], content: string): Message =>
@@ -95,8 +96,30 @@ describe("auto-continue", () => {
       ctrl.signal,
     );
     expect(bodies[0].options).toMatchObject({ num_predict: 700 });
+    expect(bodies[0].think).toBe(false);
+    expect(bodies[1].think).toBeUndefined();
     expect((bodies[0].options as { num_ctx: number }).num_ctx).toBeGreaterThan(0);
     expect(bodies[1].options).toBeUndefined();
     vi.unstubAllGlobals();
+  });
+
+  it("carries an earlier summary into the next one", () => {
+    const out = flattenHistory([
+      msg("system", formatSummaryForStorage("the user is building a pond")),
+      msg("system", "some other notice"),
+      msg("user", "hi"),
+    ]);
+    expect(out).toContain("earlier-summary");
+    expect(out).toContain("building a pond");
+    expect(out).not.toContain("some other notice");
+  });
+
+  it("measures a local model against the capped window, a hosted one against its own", () => {
+    // 60k tokens or so: most of 65,536, little of 128k.
+    const long = [msg("user", "word ".repeat(48_000))];
+    const status = (backend: string) => ({ backend }) as ServerStatus;
+    const local = usageFraction(long, "llama3.1:8b", status("ollama"));
+    const hosted = usageFraction(long, "llama3.1:8b", status("openrouter"));
+    expect(local).toBeGreaterThan(hosted * 1.5);
   });
 });

@@ -13,15 +13,8 @@ import type { RagCorpusInfo, RagHit, RagIngestReport } from "../types";
  * Indexing runs synchronously on the backend (no streaming progress yet — a
  * 10k-file repo takes 5–20s); the UI shows a spinner + final report.
  *
- * The picker is a plain text input for v1.2 — Tauri's dialog plugin isn't
- * yet in this app's dependency tree. Drag-drop support is exposed via
- * Tauri's webview file-drop event (handled below).
+ * The folder is typed as a path or picked in the system folder window.
  */
-
-interface Props {
-  /** Called whenever a corpus is added/removed so the parent can refresh. */
-  onCorporaChanged?: () => void;
-}
 
 function fmtAge(unix: number): string {
   if (!unix) return "—";
@@ -33,7 +26,15 @@ function fmtAge(unix: number): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-export function RagPanel({ onCorporaChanged }: Props) {
+/** `set` with `name` added or removed. */
+function withName(set: ReadonlySet<string>, name: string, on: boolean) {
+  const next = new Set(set);
+  if (on) next.add(name);
+  else next.delete(name);
+  return next;
+}
+
+export function RagPanel() {
   const [corpora, setCorpora] = useState<RagCorpusInfo[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -48,9 +49,11 @@ export function RagPanel({ onCorporaChanged }: Props) {
   const [draftRoot, setDraftRoot] = useState("");
   const [draftGlob, setDraftGlob] = useState("");
   const [ingesting, setIngesting] = useState(false);
-  // Name of the corpus currently being re-ingested via its row button (so only
-  // that row shows a spinner, not the whole form).
-  const [reingesting, setReingesting] = useState<string | null>(null);
+  // Corpora being re-ingested via their row buttons (so only those rows are
+  // disabled, not the whole form).
+  const [reingesting, setReingesting] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
   // Corpus whose filter was never recorded: ask which filter to use before
   // re-ingesting, so a re-ingest never silently widens it to the whole folder.
   const [filterAsk, setFilterAsk] = useState<{
@@ -58,10 +61,9 @@ export function RagPanel({ onCorporaChanged }: Props) {
     root: string;
     glob: string;
   } | null>(null);
-  // Name of the corpus currently rebuilding its hybrid (keyword) index via the
-  // row button — a separate state from re-ingest so the two row buttons spin
-  // independently.
-  const [reindexing, setReindexing] = useState<string | null>(null);
+  // Corpora rebuilding their hybrid (keyword) index via the row button — a
+  // separate state from re-ingest so the two row buttons work independently.
+  const [reindexing, setReindexing] = useState<ReadonlySet<string>>(new Set());
 
   // Debug search
   const [searchCorpus, setSearchCorpus] = useState("");
@@ -166,26 +168,27 @@ export function RagPanel({ onCorporaChanged }: Props) {
       setDraftName("");
       setDraftRoot("");
       setDraftGlob("");
+      // An existing name was just indexed again; the stale check only runs
+      // when the list of names changes.
+      setStale((s) => ({ ...s, [name]: false }));
       await refresh();
-      onCorporaChanged?.();
     } catch (e) {
       setErr(`Ingest failed: ${e}`);
     } finally {
       setIngesting(false);
     }
-  }, [draftName, draftRoot, draftGlob, refresh, onCorporaChanged]);
+  }, [draftName, draftRoot, draftGlob, refresh]);
 
   const handleDelete = useCallback(
     async (name: string) => {
       try {
         await api.ragDeleteCorpus(name);
         await refresh();
-        onCorporaChanged?.();
       } catch (e) {
         setErr(`Delete failed: ${e}`);
       }
     },
-    [refresh, onCorporaChanged],
+    [refresh],
   );
 
   // Manual re-ingest of an existing corpus from its stored root path and the
@@ -196,7 +199,7 @@ export function RagPanel({ onCorporaChanged }: Props) {
   // this button is the on-demand path.)
   const handleReingest = useCallback(
     async (name: string, root: string, glob?: string | null) => {
-      setReingesting(name);
+      setReingesting((s) => withName(s, name, true));
       setErr(null);
       setInfo(null);
       try {
@@ -213,14 +216,13 @@ export function RagPanel({ onCorporaChanged }: Props) {
         // corpus-names key is unchanged so the lazy effect won't re-fire.
         setStale((s) => ({ ...s, [name]: false }));
         await refresh();
-        onCorporaChanged?.();
       } catch (e) {
         setErr(`Re-ingest failed: ${e}`);
       } finally {
-        setReingesting(null);
+        setReingesting((s) => withName(s, name, false));
       }
     },
-    [refresh, onCorporaChanged],
+    [refresh],
   );
 
   // Rebuild ONLY the hybrid (BM25 keyword) index for a corpus from its already-
@@ -229,7 +231,7 @@ export function RagPanel({ onCorporaChanged }: Props) {
   // the fused dense+sparse search, without paying for a full re-ingest. A full
   // re-embed (e.g. after starting Ollama) is the separate "Re-ingest" button.
   const handleReindex = useCallback(async (name: string) => {
-    setReindexing(name);
+    setReindexing((s) => withName(s, name, true));
     setErr(null);
     setInfo(null);
     try {
@@ -238,7 +240,7 @@ export function RagPanel({ onCorporaChanged }: Props) {
     } catch (e) {
       setErr(`Re-index failed: ${e}`);
     } finally {
-      setReindexing(null);
+      setReindexing((s) => withName(s, name, false));
     }
   }, []);
 
@@ -402,7 +404,7 @@ export function RagPanel({ onCorporaChanged }: Props) {
                             })
                           : void handleReingest(c.name, c.root_path, c.glob)
                       }
-                      disabled={reingesting === c.name}
+                      disabled={reingesting.has(c.name)}
                       title={
                         stale[c.name]
                           ? `${c.name} is stale — re-ingest from ${c.root_path} to pick up source changes`
@@ -419,7 +421,7 @@ export function RagPanel({ onCorporaChanged }: Props) {
                     </button>
                     <button
                       onClick={() => void handleReindex(c.name)}
-                      disabled={reindexing === c.name}
+                      disabled={reindexing.has(c.name)}
                       title={`Rebuild ${c.name}'s keyword (hybrid) index from its stored chunks — no re-embed. Gives older corpora exact-identifier/error-code search.`}
                       aria-label={`Rebuild hybrid index for ${c.name}`}
                       data-testid={`rag-reindex-${c.name}`}

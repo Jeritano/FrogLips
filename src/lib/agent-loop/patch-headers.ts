@@ -92,10 +92,51 @@ export function headerOfLine(line: string): PatchHeader | "unreadable" | null {
   return { side, path };
 }
 
+/** Old and new line counts of a `@@ -a,b +c,d @@` line; an absent count is 1,
+ *  and a hunk line without ranges has none. */
+function hunkCounts(line: string): [number, number] {
+  const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+  return m ? [Number(m[1] ?? 1), Number(m[2] ?? 1)] : [0, 0];
+}
+
 export function readPatchHeaders(patch: string): PatchHeaders {
   const headers: PatchHeader[] = [];
   let unreadable = false;
-  for (const line of patchLines(patch)) {
+  const lines = patchLines(patch);
+  // Lines the open hunk still has to hold, by its `@@` counts. While one side
+  // has lines left, "--- x" removes "-- x" and "+++ x" adds "++ x". A `---`,
+  // `+++`, `@@` run is read as the next file even then, in case the counts
+  // were written too high.
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (oldLeft > 0 || newLeft > 0) {
+      const nextFile =
+        line.startsWith("--- ") &&
+        lines[i + 1]?.startsWith("+++ ") === true &&
+        lines[i + 2]?.startsWith("@@") === true;
+      if (line.startsWith("-") && oldLeft > 0 && !nextFile) {
+        oldLeft--;
+        continue;
+      }
+      if (line.startsWith("+") && newLeft > 0) {
+        newLeft--;
+        continue;
+      }
+      if (line === "" || line.startsWith(" ")) {
+        oldLeft--;
+        newLeft--;
+        continue;
+      }
+      if (line.startsWith("\\")) continue;
+      oldLeft = 0;
+      newLeft = 0;
+    }
+    if (line.startsWith("@@")) {
+      [oldLeft, newLeft] = hunkCounts(line);
+      continue;
+    }
     const h = headerOfLine(line);
     if (h === "unreadable") unreadable = true;
     else if (h) headers.push(h);

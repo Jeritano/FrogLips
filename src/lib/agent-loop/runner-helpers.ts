@@ -13,6 +13,8 @@ import type { ToolResult } from "./types";
 // Stall detection: if agent reads the same path > this many times in
 // monotonically-advancing tiny chunks, abort the loop with an explanatory msg.
 const STALL_SAME_PATH_LIMIT = 6;
+/** A read limited to fewer bytes than this counts against the whole file. */
+const STALL_PAGE_BYTES = 16_384;
 
 /**
  * True when an assistant text reply READS like a preamble that announces an
@@ -29,8 +31,16 @@ export function looksLikeActionPreamble(text: string): boolean {
   if (!t) return false;
   // Ends with a colon — "Here are the fixes:" / "Let me continue with the fixes:"
   if (/[:：]\s*$/.test(t)) return true;
+  // Only the closing sentence: a complete answer may say "let's" early on, and
+  // an offer ("if you want, I'll ...") announces nothing.
+  const last =
+    t
+      .split(/(?<=[.!?])\s+|\n+/)
+      .filter((part) => part.trim())
+      .pop() ?? t;
+  if (/\bif you\b/i.test(last)) return false;
   return /\b(let me(?! know)|i'?ll|i will|i'?m going to|i am going to|let'?s|now,? i'?ll|first,? i'?ll|next,? i'?ll|i'?m (now )?(working|fixing|going)|continue (fixing|working|with the))\b/i.test(
-    t,
+    last,
   );
 }
 
@@ -118,8 +128,12 @@ export function isToolStalling(
   readCounts: Map<string, number>,
 ): { stalling: boolean; key: string; count: number; tool: string } {
   let key: string | null = null;
+  // Paging through a large file in big pieces is progress; many small pieces
+  // of one file are not.
+  const small = typeof args.limit === "number" && args.limit < STALL_PAGE_BYTES;
+  const from = small ? "" : `@${String(args.offset ?? 0)}`;
   if (fnName === "read_file") {
-    key = `read_file:${String(args.path ?? "")}`;
+    key = `read_file:${String(args.path ?? "")}${from}`;
   } else if (fnName === "search_files") {
     key = `search_files:${String(args.path ?? "")}${String(args.pattern ?? "")}`;
   } else if (fnName === "read_files") {

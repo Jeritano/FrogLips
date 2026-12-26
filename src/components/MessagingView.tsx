@@ -7,7 +7,7 @@
  * soon". Secrets go straight to the Keychain via messagingSetToken.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { useSettings, useUpdateSettings } from "../contexts/SettingsContext";
@@ -186,13 +186,26 @@ export function MessagingView() {
   const [allowedDraft, setAllowedDraft] = useState("");
   const [fieldDraft, setFieldDraft] = useState<Record<string, string>>({});
   const [groupsDraft, setGroupsDraft] = useState(false);
-  const [validateMsg, setValidateMsg] = useState<string | null>(null);
+  // Tagged with its channel: a check can finish after another one is selected.
+  const [validate, setValidate] = useState<{
+    channel: string;
+    text: string;
+  } | null>(null);
+  const validateMsg = validate?.channel === selected ? validate.text : null;
   const [busy, setBusy] = useState(false);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
 
-  // Load drafts when the selected channel (or its settings) changes.
   useEffect(() => {
     setSecret("");
-    setValidateMsg(null);
+    setValidate(null);
+  }, [selected]);
+
+  // Load drafts when the selected channel, or its own saved config, changes.
+  // Any other settings write refetches the whole blob and must not undo typing;
+  // the enable switch is left out because it has no draft.
+  const savedCfg = JSON.stringify({ ...cfg, enabled: undefined });
+  useEffect(() => {
     setAllowedDraft((cfg.allowed_user_ids ?? []).join(", "));
     const fd: Record<string, string> = {};
     for (const f of chanFields) {
@@ -201,19 +214,36 @@ export function MessagingView() {
     }
     setFieldDraft(fd);
     setGroupsDraft(cfg.allow_groups === true);
-    void api.messagingHasToken(selected).then(setHasToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, savedCfg]);
+
+  useEffect(() => {
+    let alive = true;
+    void api.messagingHasToken(selected).then((has) => {
+      if (alive) setHasToken(has);
+    });
+    return () => {
+      alive = false;
+    };
   }, [selected, settings?.messaging]);
 
   // Poll status for all channels.
   useEffect(() => {
     let alive = true;
-    const tick = () =>
-      api.messagingStatus().then(
-        (s) => alive && setStatuses(s),
+    const tick = () => {
+      if (document.hidden) return;
+      void api.messagingStatus().then(
+        (s) => {
+          if (!alive) return;
+          // Keep the old array when nothing changed, to skip the redraw.
+          setStatuses((prev) =>
+            JSON.stringify(prev) === JSON.stringify(s) ? prev : s,
+          );
+        },
         () => undefined,
       );
-    void tick();
+    };
+    tick();
     const id = setInterval(tick, 3000);
     return () => {
       alive = false;
@@ -265,22 +295,29 @@ export function MessagingView() {
 
   const saveChanges = useCallback(async () => {
     setBusy(true);
-    setValidateMsg(null);
+    setValidate(null);
+    const report = (text: string) => setValidate({ channel: selected, text });
     try {
-      if (secret.trim()) {
-        await api.messagingSetToken(selected, secret.trim());
-        setHasToken(true);
-        setSecret("");
+      const newSecret = secret.trim();
+      if (newSecret) {
+        await api.messagingSetToken(selected, newSecret);
+        if (selectedRef.current === selected) {
+          setHasToken(true);
+          setSecret("");
+        }
       }
-      await writeCfg(buildCfg());
+      const next = buildCfg();
+      await writeCfg(next);
       try {
         const label = await api.messagingValidate(selected);
-        setValidateMsg(`✓ ${label}`);
+        // Unchanged settings do not restart the channel, a new secret must.
+        if (newSecret && next.enabled) await api.messagingStart(selected);
+        report(`✓ ${label}`);
       } catch (e) {
-        setValidateMsg(`✗ ${e}`);
+        report(`✗ ${e}`);
       }
     } catch (e) {
-      setValidateMsg(`✗ ${e}`);
+      report(`✗ ${e}`);
     } finally {
       setBusy(false);
     }
@@ -288,16 +325,16 @@ export function MessagingView() {
 
   const toggleEnabled = useCallback(
     async (on: boolean) => {
-      setValidateMsg(null);
+      setValidate(null);
       try {
         await writeCfg({ ...buildCfg(), enabled: on });
       } catch (e) {
         // Surface a rejected enable (e.g. validator refuses an incomplete
         // config) instead of silently reverting with no explanation.
-        setValidateMsg(`✗ ${e}`);
+        setValidate({ channel: selected, text: `✗ ${e}` });
       }
     },
-    [writeCfg, buildCfg],
+    [selected, writeCfg, buildCfg],
   );
 
   const filtered = useMemo(
@@ -508,7 +545,10 @@ export function MessagingView() {
                     type="checkbox"
                     checked={enabled}
                     onChange={(e) => void toggleEnabled(e.target.checked)}
-                    disabled={!hasToken || parsedAllowed().length === 0}
+                    // Switching off is always possible.
+                    disabled={
+                      !enabled && (!hasToken || parsedAllowed().length === 0)
+                    }
                     data-testid="messaging-enable"
                   />
                   Enable {chan.name} gateway

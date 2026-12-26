@@ -249,7 +249,7 @@ export function approvalFields(
     out.push({
       key: "cwd",
       label: "Working folder",
-      value: workspaceRoot ?? "(no workspace set: the app's own folder)",
+      value: workspaceRoot ?? "(no workspace set: your home folder)",
       block: false,
     });
   }

@@ -52,12 +52,6 @@ async function ensureProfile(): Promise<HardwareProfile | null> {
   }
 }
 
-/** Force a fresh sysctl probe, bypassing the cache (used by "Re-detect"). */
-async function redetect(): Promise<HardwareProfile | null> {
-  _cache = null;
-  return ensureProfile();
-}
-
 export function useHardwareProfile() {
   const [profile, setProfile] = useState<HardwareProfile | null>(_cache);
   const ran = useRef(false);
@@ -80,11 +74,5 @@ export function useHardwareProfile() {
     [profile],
   );
 
-  const refresh = useCallback(async () => {
-    const p = await redetect();
-    setProfile(p);
-    return p;
-  }, []);
-
-  return { profile, headroomFor, refresh };
+  return { profile, headroomFor };
 }

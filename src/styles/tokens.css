@@ -105,7 +105,6 @@ html {
   --fs-lg: 1rem; /* 16px */
   --fs-xl: 1.25rem; /* 20px */
   --fs-2xl: 1.5rem; /* 24px */
-  --fs-3xl: 1.875rem; /* 30px */
 
   /* z-index ladder */
   --z-popover: 50;
@@ -138,13 +137,11 @@ html {
        --leading-snug    1.35 → compact multi-line labels
        --leading-body    1.45 → default running text (absorbs the dominant
                                 1.4/1.45 one-offs; sits between snug + normal)
-       --leading-normal  1.5  → roomier body / form copy
-       --leading-relaxed 1.7  → long-form prose */
+       --leading-normal  1.5  → roomier body / form copy */
   --leading-tight: 1.2;
   --leading-snug: 1.35;
   --leading-body: 1.45;
   --leading-normal: 1.5;
-  --leading-relaxed: 1.7;
 
   /* Elevation ladder — a graduated set so surfaces read consistently. The
      two legacy shadows (--shadow-modal/--shadow-toast) alias into it. */
@@ -162,7 +159,6 @@ html {
   --dur-slow: 280ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 
   /* Spinner rotation period. Deliberately a SEPARATE token from the --dur-*
      scale: the reduced-motion guard below zeroes those durations, but a
@@ -223,7 +219,7 @@ html {
   --warn-border: rgba(180, 83, 9, 0.3);
   --green: #16a34a;
   --green-bg: rgba(22, 163, 74, 0.1);
-  --green-fg: #15803d;
+  --green-fg: #166534;
   --green-border: rgba(22, 163, 74, 0.3);
   --overlay-soft: rgba(0, 0, 0, 0.04);
   --overlay-softer: rgba(0, 0, 0, 0.02);
@@ -273,6 +269,14 @@ html {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+  /* Loading spinners keep turning: a frozen one reads as a hang. */
+  .ui-spinner,
+  .mb-spinner,
+  .backend-restart-spinner,
+  .boot-spinner {
+    animation-duration: var(--spin-period) !important;
+    animation-iteration-count: infinite !important;
+  }
 }
 
 /* ── Premium global polish (2026-06-04) ───────────────────────────────────── */
@@ -298,7 +302,6 @@ html {
 .params-panel-title,
 .cs-panel-title,
 .skills-panel-title,
-.wf-picker-head h2,
 .setup-wizard-step h2,
 .memories-modal-header h2,
 .tool-history-title,

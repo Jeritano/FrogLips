@@ -100,15 +100,23 @@ export async function* streamCustomChat(
   }
 
   // Kick off without awaiting — resolves only when generation completes.
-  const reqPromise = api.customChatStream({
-    op_id: opId,
-    backend_id: backendId,
-    messages: messages.map((m) => ({ role: m.role, content: m.content })),
-    model: opts.model,
-    temperature: opts.temperature,
-    top_p: opts.top_p,
-    max_tokens: opts.maxTokens,
-  });
+  // Not at all if already stopped: that cancel found no request to end.
+  const reqPromise = opts.signal?.aborted
+    ? Promise.resolve()
+    : api.customChatStream({
+        op_id: opId,
+        backend_id: backendId,
+        // Image parts and tool linkage included. The binding types `messages`
+        // as content-only; Rust takes the extra OpenAI fields, hence the cast.
+        messages: toOpenAiMessages(messages) as unknown as {
+          role: string;
+          content: string;
+        }[],
+        model: opts.model,
+        temperature: opts.temperature,
+        top_p: opts.top_p,
+        max_tokens: opts.maxTokens,
+      });
 
   try {
     while (!done || queue.length > 0) {
@@ -233,7 +241,9 @@ export async function streamCustomAgentChat(
   // Serialize once via the shared OpenAI serializer (vision / tool_calls /
   // tool-results all handled). Tool-less route uses the content-only command.
   const serialized = toOpenAiMessages(messages);
-  const reqPromise = withTools
+  const reqPromise = signal.aborted
+    ? Promise.resolve()
+    : withTools
     ? api.customChatStreamTools({
         op_id: opId,
         backend_id: backendId,

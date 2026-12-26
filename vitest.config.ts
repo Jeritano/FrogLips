@@ -1,11 +1,7 @@
 import { defineConfig } from "vitest/config";
 
-// Maturity review P1 #22: vitest was running single-threaded despite the
-// 444+ test suite — `fullyParallel: true` only governs intra-file
-// ordering, not worker count. Bumped to `threads` pool with 4 workers
-// for a ~3x local wall-clock improvement on a 2024-era Mac. `isolate:
-// true` so a module-level Lazy/Mutex from one suite can't leak into
-// the next (some agent-loop tests stash global registries).
+// Four worker threads. Test files stay isolated (the default), so module-level
+// state from one suite cannot leak into the next.
 export default defineConfig({
   test: {
     // jsdom, not happy-dom (2026-12, v0.14.36): DOMPurify >= 3.4.11 does
@@ -23,13 +19,7 @@ export default defineConfig({
       "src/**/*.test.tsx",
     ],
     pool: "threads",
-    poolOptions: {
-      threads: {
-        minThreads: 1,
-        maxThreads: 4,
-        isolate: true,
-      },
-    },
+    maxWorkers: 4,
     // Audit LOW (2026-05-27): report slow tests so the dev loop has a
     // visible signal when a single test starts dominating wall-clock.
     // Threshold = 250ms slow / 500ms heavy. Local 461-test suite

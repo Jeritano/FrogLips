@@ -214,4 +214,10 @@ describe("HuggingFaceLibraryView", () => {
     await click(at(`gguf-download-${GGUF.id}-${part}`));
     expect(props.onStop).toHaveBeenCalledWith(`${GGUF.id}/${part}`);
   });
+
+  it("offers no second download while one is running", async () => {
+    setHfAnswers({ models: [MLX] });
+    await show({ pulling: "org/something-else" });
+    expect(button(cards()[0], "Download")?.disabled).toBe(true);
+  });
 });

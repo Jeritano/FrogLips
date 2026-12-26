@@ -192,3 +192,40 @@ describe("MemoryPanel scope UI", () => {
     container.remove();
   });
 });
+
+describe("MemoryPanel quick save", () => {
+  it("leaves an Enter that ends an input-method composition alone", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<MemoryPanel workspaceRoot="/tmp/proj" conversationId={42} />);
+    });
+    await flush();
+    await openPanel(container);
+    const input = container.querySelector(
+      'input[placeholder^="Save a memory"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    const set = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      set.call(input, "half");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const event = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      input.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+});

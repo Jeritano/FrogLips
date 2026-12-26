@@ -55,3 +55,12 @@ describe("user-message code rendering", () => {
     expect(renderUserContent("")).toBe("");
   });
 });
+
+describe("a fence that holds other fences", () => {
+  it("stays one block", () => {
+    const el = document.createElement("div");
+    el.innerHTML = renderUserContent("~~~md\n```js\nx\n```\n~~~");
+    expect(el.querySelectorAll("pre")).toHaveLength(1);
+    expect(el.querySelector("pre code")?.textContent).toContain("```js");
+  });
+});

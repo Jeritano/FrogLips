@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // The daemon reports the extractor model as running on this Mac.
 vi.mock("../tauri-api", () => ({
   api: {
+    memoryInvalidateEmbeddingCache: async () => {},
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
   },
 }));
@@ -49,5 +50,42 @@ describe("what the memory extractor reads", () => {
     const sent = JSON.parse(bodies[0]) as { messages: { content: string }[] };
     expect(sent.messages[1].content).toContain('"text": "I like tea"');
     expect(JSON.stringify(sent)).not.toContain(START);
+  });
+});
+
+describe("which models memory uses", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const ollama = (names: string[], content: string, bodies: { url: string; model: string }[]) =>
+    vi.fn(async (url: string, init?: { body?: string }) => {
+      if (String(url).includes("/api/tags")) {
+        return new Response(JSON.stringify({ models: names.map((name) => ({ name })) }), { status: 200 });
+      }
+      bodies.push({ url: String(url), model: JSON.parse(init!.body!).model });
+      return new Response(
+        JSON.stringify({ message: { content }, embedding: [1, 0] }),
+        { status: 200 },
+      );
+    });
+
+  it("asks the installed size of a family, and reads a fact holding brackets", async () => {
+    // A fresh module: the tag list and the pick are cached for a minute.
+    vi.resetModules();
+    const fresh = await import("../memory-client");
+    const bodies: { url: string; model: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      ollama(["qwen3:8b"], 'Here: [{"fact":"User writes arr[0] style","confidence":0.9}] [end]', bodies),
+    );
+    const facts = await fresh.extractFacts("a", "b", 7102);
+    expect(bodies[0].model).toBe("qwen3:8b");
+    expect(facts.map((f) => f.fact)).toEqual(["User writes arr[0] style"]);
+  });
+
+  it("uses a configured embedding model without nomic installed", async () => {
+    vi.resetModules();
+    const fresh = await import("../memory-client");
+    fresh.configureMemory({ embeddingModel: "mxbai-embed-large" });
+    vi.stubGlobal("fetch", ollama(["mxbai-embed-large:latest"], "", []));
+    expect(await fresh.embed("hello")).toEqual([1, 0]);
   });
 });

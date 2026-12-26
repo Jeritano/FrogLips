@@ -133,10 +133,12 @@ setGrammarCacheInvalidator(() => {
 // in the same `<think>` sentinels. We split that span out of the answer here so
 // it renders in a collapsed "Thought for a moment" disclosure ABOVE the prose
 // instead of dumping the whole chain-of-thought inline.
-const THINK_BLOCK_RE = /<think>([\s\S]*?)<\/think>/i;
+// Only a `<think>` that leads the reply is reasoning: one mentioned further in
+// is part of the answer.
+const THINK_BLOCK_RE = /^\s*<think>([\s\S]*?)<\/think>/i;
 // An unterminated `<think>…` (model still mid-reasoning, or a stream that ended
 // without closing the tag) — capture through end-of-string.
-const THINK_OPEN_RE = /<think>([\s\S]*)$/i;
+const THINK_OPEN_RE = /^\s*<think>([\s\S]*)$/i;
 
 interface SplitThought {
   /** Reasoning text (sans tags), or "" when none present. */
@@ -148,7 +150,7 @@ interface SplitThought {
 }
 
 function splitThought(content: string): SplitThought {
-  if (!content || content.indexOf("<think>") < 0) {
+  if (!content) {
     return { thought: "", answer: content, open: false };
   }
   const closed = THINK_BLOCK_RE.exec(content);
@@ -168,6 +170,11 @@ function splitThought(content: string): SplitThought {
     return { thought: open[1].trim(), answer, open: true };
   }
   return { thought: "", answer: content, open: false };
+}
+
+/** What Copy and Pin take: the reply without its hidden reasoning. */
+function answerText(m: Message): string {
+  return m.role === "assistant" ? splitThought(m.content).answer : m.content;
 }
 
 function ThinkingDisclosure({
@@ -383,7 +390,7 @@ function MessageActions({
         className="msg-action"
         title="Copy message text"
         onClick={async () => {
-          const ok = await copyText(msg.content);
+          const ok = await copyText(answerText(msg));
           if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
@@ -979,11 +986,12 @@ const MessageHistory = memo(function MessageHistory({
 
   const pin = useCallback(
     async (m: Message, key: string, scope: MemoryScope) => {
-      if (!m.content.trim()) return;
+      const content = answerText(m);
+      if (!content.trim()) return;
       setPinning(key);
       try {
         await saveMemory({
-          content: m.content,
+          content,
           conversationId: conversationId ?? null,
           sourceMsgId: m.id ?? null,
           tags: m.role,
@@ -1066,7 +1074,9 @@ const MessageHistory = memo(function MessageHistory({
 // Highlighting is DOM-based (a TreeWalker over text nodes) rather than text-
 // offset-based so it works regardless of how each message rendered (plain
 // user prose, markdown HTML, syntax-highlighted code) — we highlight what the
-// user actually SEES.
+// user actually SEES. Only message text is searched, not the controls around
+// it. The live reply is left alone: React holds its text nodes, and replacing
+// one would stop the reply updating or crash the list.
 
 const FIND_HIT_CLASS = "find-hit";
 const FIND_CURRENT_CLASS = "find-current";
@@ -1108,15 +1118,23 @@ function applyFindMarks(root: HTMLElement, query: string): HTMLElement[] {
       if (!text || !text.toLowerCase().includes(needle)) {
         return NodeFilter.FILTER_REJECT;
       }
-      // Skip text inside the find bar, scripts/styles, and existing marks.
-      let p = node.parentElement;
+      if (!node.parentElement?.closest(".message .content")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      // Skip controls, closed "Thought" boxes, the live reply, scripts/styles
+      // and existing marks.
+      let p: HTMLElement | null = node.parentElement;
       while (p && p !== root) {
         const tag = p.tagName;
         if (
           tag === "SCRIPT" ||
           tag === "STYLE" ||
           tag === "MARK" ||
-          p.classList.contains("find-bar")
+          tag === "BUTTON" ||
+          tag === "SUMMARY" ||
+          (tag === "DETAILS" && !(p as HTMLDetailsElement).open) ||
+          p.classList.contains("code-block-header") ||
+          p.classList.contains("streaming-plain")
         ) {
           return NodeFilter.FILTER_REJECT;
         }
@@ -1514,6 +1532,9 @@ export function MessageList({
   const findInputRef = useRef<HTMLInputElement>(null);
   // Marks in document order — refreshed by the highlight effect, read by nav.
   const findMarksRef = useRef<HTMLElement[]>([]);
+  // The query the view was last scrolled for: new messages re-highlight
+  // without scrolling back to the current match.
+  const scrolledQueryRef = useRef("");
   // Re-highlight when a lazily-loaded grammar swaps a code block's DOM out from
   // under us (the marks were in the old nodes).
   const grammarVersion = useGrammarVersion();
@@ -1591,6 +1612,7 @@ export function MessageList({
     if (!el) return;
     clearFindMarks(el);
     if (!findOpen || !findQuery) {
+      scrolledQueryRef.current = "";
       findMarksRef.current = [];
       setFindCount(0);
       return;
@@ -1599,14 +1621,17 @@ export function MessageList({
     findMarksRef.current = marks;
     setFindCount(marks.length);
     if (marks.length > 0) {
-      // Reading a match → pause stick-to-bottom so the jump survives.
-      stickRef.current = false;
       const start = Math.min(findActive, marks.length - 1);
       const clamped = start < 0 ? 0 : start;
       marks.forEach((m, j) =>
         m.classList.toggle(FIND_CURRENT_CLASS, j === clamped),
       );
-      marks[clamped]?.scrollIntoView({ block: "center", behavior: "auto" });
+      if (scrolledQueryRef.current !== findQuery) {
+        scrolledQueryRef.current = findQuery;
+        // Reading a match → pause stick-to-bottom so the jump survives.
+        stickRef.current = false;
+        marks[clamped]?.scrollIntoView({ block: "center", behavior: "auto" });
+      }
       setFindActive(clamped);
     } else {
       setFindActive(0);

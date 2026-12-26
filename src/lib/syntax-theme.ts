@@ -24,9 +24,23 @@ function isValid(v: string | null): v is SyntaxThemeId {
   return v != null && SYNTAX_THEMES.some((t) => t.id === v);
 }
 
-/** Current palette id from storage (or the default). */
+/** The per-theme choices made in Appearance (see `appearance.ts`), which win
+ *  over the single value. */
+const MODE_KEYS = {
+  light: "froglips.codeTheme.light",
+  dark: "froglips.codeTheme.dark",
+} as const;
+
+/** Palette in use for the current app theme (or the default). */
 export function getSyntaxTheme(): SyntaxThemeId {
   try {
+    const mode =
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "light"
+        ? "light"
+        : "dark";
+    const own = localStorage.getItem(MODE_KEYS[mode]);
+    if (isValid(own)) return own;
     const v = localStorage.getItem(STORAGE_KEY);
     return isValid(v) ? v : DEFAULT;
   } catch {
@@ -34,11 +48,13 @@ export function getSyntaxTheme(): SyntaxThemeId {
   }
 }
 
-/** Persist + apply a palette. `auto` clears the dataset attribute so the
+/** Persist + apply a palette for both app themes. `auto` clears the dataset attribute so the
  *  CSS falls back to the theme-aware default block. */
 export function setSyntaxTheme(id: SyntaxThemeId): void {
   try {
     localStorage.setItem(STORAGE_KEY, id);
+    localStorage.removeItem(MODE_KEYS.light);
+    localStorage.removeItem(MODE_KEYS.dark);
   } catch {
     /* private-mode / quota — apply in-memory anyway */
   }

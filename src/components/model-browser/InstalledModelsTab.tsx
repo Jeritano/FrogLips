@@ -28,6 +28,8 @@ interface Props {
   requestRemoveGguf: (repo: string, filename: string) => void;
   /** Re-runs the installed-model + GGUF scans. */
   onRetry: () => void;
+  /** True while a scan is running and there is nothing to show yet. */
+  scanning?: boolean;
 }
 
 export function InstalledModelsTab({
@@ -43,6 +45,7 @@ export function InstalledModelsTab({
   requestRemove,
   requestRemoveGguf,
   onRetry,
+  scanning = false,
 }: Props) {
   const total =
     installedOllama.length + installedMlx.length + ggufInstalled.length;
@@ -57,7 +60,7 @@ export function InstalledModelsTab({
           </button>
         </div>
       )}
-      {total === 0 && (
+      {total === 0 && !scanning && !installedErr && !ggufInstalledErr && (
         <EmptyState
           icon={<Package size={16} />}
           heading="No models installed"

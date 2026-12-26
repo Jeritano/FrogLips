@@ -113,4 +113,23 @@ describe("ModelBrowser — GGUF files", () => {
     );
     expect(box.querySelector('[data-testid^="gguf-file-"]')).toBeNull();
   });
+
+  it("keeps a list closed that was still loading, and drops old progress", async () => {
+    const toggle = () =>
+      [...at(`hfl-action-${REPO}`)!.querySelectorAll("button")].find(
+        (b) => b.getAttribute("aria-expanded") !== null,
+      );
+    await click(toggle()); // close
+    let answer: (v: unknown) => void = () => {};
+    const files = vi
+      .spyOn(api, "hfRepoFiles")
+      .mockReturnValueOnce(new Promise((r) => (answer = r)) as never);
+    await click(toggle()); // open, still loading
+    await click(toggle()); // close again
+    await act(async () =>
+      answer([{ type: "file", path: Q4, size: 2_100_000_000 }]),
+    );
+    expect(box.querySelector('[data-testid^="gguf-file-"]')).toBeNull();
+    files.mockRestore();
+  });
 });

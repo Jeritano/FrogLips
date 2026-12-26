@@ -669,6 +669,9 @@
 .send-btn.stop {
   background: var(--danger);
 }
+.send-btn.stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, white);
+}
 
 .mic-btn {
   width: 32px;

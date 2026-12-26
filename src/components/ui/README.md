@@ -11,7 +11,7 @@ incrementally in place of hand-rolled markup so styling + a11y stay centralized.
    guard. **Resolve component values to tokens — avoid raw colors/spacing.**
 2. **Primitives** — `src/components/ui/*`. Import from `components/ui`:
    ```tsx
-   import { Button, Input, Textarea, Badge, Spinner, Kbd } from "../ui";
+   import { Button, Input, Badge, Spinner, Kbd } from "../ui";
    ```
 3. **Accessible components (Radix-backed)** — the `Dialog`, `Tooltip`,
    `DropdownMenu`, `Tabs` and `Switch` wrappers (and `Card` and `IconButton`)

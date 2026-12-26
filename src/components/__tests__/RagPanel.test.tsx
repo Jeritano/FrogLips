@@ -249,4 +249,48 @@ describe("RagPanel", () => {
     container.remove();
     if (previous) list.mockImplementation(previous);
   });
+
+  it("keeps each row busy until its own re-ingest ends", async () => {
+    const { api } = await import("../../lib/tauri-api");
+    const list = api.ragListCorpora as unknown as ReturnType<typeof vi.fn>;
+    const ingest = api.ragIngestFolder as unknown as ReturnType<typeof vi.fn>;
+    const previous = list.getMockImplementation();
+    list.mockResolvedValue(
+      ["a", "b"].map((name, id) => ({
+        id,
+        name,
+        root_path: `/tmp/${name}`,
+        chunk_count: 1,
+        created_at: 1,
+        updated_at: 1,
+      })),
+    );
+    const done: (() => void)[] = [];
+    const pending = () =>
+      new Promise((resolve) =>
+        done.push(() => resolve({ files_indexed: 1, files_seen: 1 })),
+      );
+    ingest.mockImplementationOnce(pending).mockImplementationOnce(pending);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<RagPanel />);
+    });
+    await flush();
+    const row = (name: string) =>
+      container.querySelector(
+        `[data-testid="rag-reingest-${name}"]`,
+      ) as HTMLButtonElement;
+    await act(async () => row("a").click());
+    await act(async () => row("b").click());
+    expect(row("a").disabled).toBe(true);
+    await act(async () => done[0]());
+    await flush();
+    expect(row("a").disabled).toBe(false);
+    expect(row("b").disabled).toBe(true);
+    await act(async () => root.unmount());
+    container.remove();
+    if (previous) list.mockImplementation(previous);
+  });
 });

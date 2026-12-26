@@ -28,11 +28,16 @@ interface MsModel {
  *  avatar. Bounded so a long browsing session does not keep every picture. */
 const imageCache = new Map<string, Promise<string | null>>();
 const IMAGE_CACHE_MAX = 300;
+const SEARCH_DELAY_MS = 300;
 
 function loadImage(url: string): Promise<string | null> {
   let p = imageCache.get(url);
   if (!p) {
-    p = api.modelscopeImage(url).catch(() => null);
+    p = api.modelscopeImage(url).catch(() => {
+      // Forget a failure, so the picture is tried again next time.
+      imageCache.delete(url);
+      return null;
+    });
     if (imageCache.size >= IMAGE_CACHE_MAX) {
       const oldest = imageCache.keys().next().value;
       if (oldest !== undefined) imageCache.delete(oldest);
@@ -95,13 +100,7 @@ function MsCover({ src }: { src: string }) {
  * modelscope.cn → Access Tokens), kept in session only (the Rust side stores
  * it in the Keychain once a backend is registered).
  */
-export function ModelScopeBrowserTab({
-  query,
-  onConnected,
-}: {
-  query: string;
-  onConnected?: () => void;
-}) {
+export function ModelScopeBrowserTab({ query }: { query: string }) {
   const [models, setModels] = useState<MsModel[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -111,24 +110,31 @@ export function ModelScopeBrowserTab({
   const getSettings = useSettingsGetter();
   const updateSettings = useUpdateSettings();
 
+  // Reload when the shared Model Browser query changes, once typing pauses.
+  // An answer for a query that is no longer current is dropped.
   // Through Rust: the proxy applies, and ModelScope's API sends no CORS headers.
-  const load = useCallback(async (q: string) => {
-    setLoading(true);
-    setErr(null);
-    try {
-      setModels(await api.modelscopeSearch(q));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "couldn't reach ModelScope");
-      setModels([]);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  // Reload when the shared Model Browser query changes (debounced by the parent).
   useEffect(() => {
-    void load(query);
-  }, [load, query]);
+    let live = true;
+    setLoading(true);
+    const load = async () => {
+      setErr(null);
+      try {
+        const found = await api.modelscopeSearch(query);
+        if (live) setModels(found);
+      } catch (e) {
+        if (!live) return;
+        setErr(e instanceof Error ? e.message : "couldn't reach ModelScope");
+        setModels([]);
+      } finally {
+        if (live) setLoading(false);
+      }
+    };
+    const timer = setTimeout(() => void load(), query ? SEARCH_DELAY_MS : 0);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
 
   const connect = useCallback(
     async (m: MsModel) => {
@@ -156,14 +162,13 @@ export function ModelScopeBrowserTab({
           custom_backends: [...existing.filter((b) => b.id !== cb.id), cb],
         });
         setConnected(repo);
-        onConnected?.();
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
       } finally {
         setBusy(null);
       }
     },
-    [token, onConnected, getSettings, updateSettings],
+    [token, getSettings, updateSettings],
   );
 
   return (

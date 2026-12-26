@@ -12,7 +12,7 @@ export default defineConfig({
   testIgnore: ["**/fixtures/**", "**/utils/**"],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 2 : 0,
+  retries: 0,
   workers: process.env.CI ? 1 : undefined,
   reporter: process.env.CI ? "github" : "list",
   timeout: 15_000,
@@ -21,12 +21,8 @@ export default defineConfig({
     baseURL: "http://localhost:1420",
     actionTimeout: 5_000,
     navigationTimeout: 10_000,
-    // Maturity review P2 #49: `retain-on-failure` stored full traces
-    // for every failing spec — at 12 specs and 2 retries that can
-    // produce GB-scale artifacts. `on-first-retry` keeps the trace
-    // only when a retry is needed, which is exactly when you want it
-    // for diagnosing flake.
-    trace: "on-first-retry",
+    // Nothing retries, so a trace is kept from the failing run itself.
+    trace: "retain-on-failure",
   },
   webServer: {
     command: "npm run dev",

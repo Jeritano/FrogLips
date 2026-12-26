@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildSystemPrompt } from "../system-prompt";
 import { DANGEROUS_TOOLS } from "../dispatch";
 
@@ -172,5 +172,44 @@ describe("buildSystemPrompt with nobody to answer approvals", () => {
     expect(asked).toContain("clipboard_set");
     expect(nobody).not.toContain("clipboard_set");
     expect(nobody).toContain("read_file");
+  });
+});
+
+describe("the date in the prompt", () => {
+  it("is the same for two runs a moment apart", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 5, 9, 0, 0, 1));
+    const first = buildSystemPrompt(null, ["read_file"]);
+    vi.setSystemTime(new Date(2026, 0, 5, 9, 7, 30, 500));
+    const second = buildSystemPrompt(null, ["read_file"]);
+    vi.useRealTimers();
+    expect(second).toBe(first);
+    expect(first).toContain("Current date: 2026-01-05 (Monday");
+  });
+
+  it("holds the clock time when the request is about time", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 5, 9, 7));
+    const forRequest = (text: string) =>
+      buildSystemPrompt(
+        null,
+        ["read_file"],
+        undefined,
+        [],
+        undefined,
+        [],
+        [],
+        [],
+        [],
+        false,
+        null,
+        false,
+        text,
+      );
+    const asked = forRequest("What time is it?");
+    const other = forRequest("Fix the typo in main.ts");
+    vi.useRealTimers();
+    expect(asked).toContain("Current date: 2026-01-05 09:07 (Monday");
+    expect(other).toContain("Current date: 2026-01-05 (Monday");
   });
 });

@@ -483,6 +483,8 @@ const CITATION_EXTS = "rs|ts|tsx|js|jsx|py|md|json|toml|yml|yaml|sh|html|css";
 const CITATION_RE = new RegExp(
   String.raw`(?<![A-Za-z0-9_./~-])` +
     String.raw`[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+)+\.(?:${CITATION_EXTS})` +
+    // The whole extension: without this `ts` would match the start of `tsx`.
+    String.raw`(?![A-Za-z0-9_])` +
     String.raw`(?::(\d+))?`,
   "g",
 );
@@ -689,6 +691,8 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
 interface MathSegment {
   tex: string;
   display: boolean;
+  /** The source text the placeholder replaced, delimiters included. */
+  raw?: string;
 }
 
 const MATH_OPEN = "\uE000";
@@ -1078,7 +1082,11 @@ function extractMath(md: string): { text: string; segments: MathSegment[] } {
   for (const h of hits) {
     out += src.slice(last, h.start);
     out += `${MATH_OPEN}${segments.length}${MATH_CLOSE}`;
-    segments.push({ tex: h.tex, display: h.display });
+    segments.push({
+      tex: h.tex,
+      display: h.display,
+      raw: src.slice(h.start, h.end),
+    });
     last = h.end;
   }
   out += src.slice(last);
@@ -1101,6 +1109,25 @@ function collectTextNodes(node: Node, out: Text[]): void {
   }
 }
 
+// Indented code blocks are only known to the parser, so math can be taken out
+// of one. Put the source text back; such a block loses its highlighting, whose
+// spans may have split the placeholder.
+function restoreMathInCode(
+  root: HTMLElement | DocumentFragment,
+  segments: MathSegment[],
+): void {
+  for (const selector of ["code", "pre"]) {
+    for (const el of Array.from(root.querySelectorAll(selector))) {
+      const text = el.textContent ?? "";
+      if (!text.includes(MATH_OPEN)) continue;
+      el.textContent = text.replace(
+        MATH_TOKEN_RE,
+        (token, i) => segments[Number(i)]?.raw ?? token,
+      );
+    }
+  }
+}
+
 /**
  * Swap math placeholders (see `extractMath`) for rendered KaTeX markup.
  *
@@ -1112,6 +1139,7 @@ export function renderMathPlaceholders(
   segments: MathSegment[],
 ): void {
   if (segments.length === 0) return;
+  restoreMathInCode(root, segments);
   const textNodes: Text[] = [];
   collectTextNodes(root, textNodes);
   for (const node of textNodes) {
@@ -1392,12 +1420,13 @@ export function containsUserCode(text: string): boolean {
 // Render a single fenced block to a highlighted `<pre><code>` string via the
 // SAME marked-highlight pipeline (so lazy grammar loading + theming apply),
 // then wrap it in the standard code-block chrome.
-function renderUserFence(info: string, body: string): string {
+function renderUserFence(marker: string, info: string, body: string): string {
   const lang = info.trim().split(/\s+/)[0] ?? "";
   // Build the minimal markdown for just this fence and reuse renderMarkdown so
   // we inherit highlight + DOMPurify + wrapCodeBlocks. Strip a single trailing
   // newline the splitter may have captured.
-  const fenceMd = "```" + lang + "\n" + body.replace(/\n$/, "") + "\n```";
+  // The user's own marker is kept: the body may hold ``` lines of its own.
+  const fenceMd = marker + lang + "\n" + body.replace(/\n$/, "") + "\n" + marker;
   return renderMarkdown(fenceMd);
 }
 
@@ -1445,7 +1474,7 @@ export function renderUserContent(md: string): string {
     const lead = m[1] ?? "";
     const proseEnd = m.index + lead.length;
     if (proseEnd > last) out += renderUserProse(md.slice(last, proseEnd));
-    out += renderUserFence(m[4] ?? "", m[5] ?? "");
+    out += renderUserFence(m[3], m[4] ?? "", m[5] ?? "");
     last = m.index + m[0].length;
   }
   if (last < md.length) out += renderUserProse(md.slice(last));

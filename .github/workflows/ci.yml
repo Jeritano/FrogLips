@@ -176,7 +176,7 @@ jobs:
 
       - name: cargo deny check (bans + licenses + sources)
         working-directory: src-tauri
-        run: cargo deny check
+        run: cargo deny --features native-mistralrs,browser-automation check
 
       # Production deps only — bare `--omit=dev` masks devtime supply chain
       # risk (vite plugins, vitest). This step covers prod; the next covers
@@ -257,6 +257,9 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Bundle budget
+        run: node scripts/check-bundle-budget.mjs
 
       # Playwright e2e — previously not run in CI despite 12 specs sitting
       # in e2e/. Now invoked here so regressions in the agent-confirm,

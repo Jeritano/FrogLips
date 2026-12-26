@@ -40,7 +40,8 @@ export function relTime(iso?: string): string | null {
   if (day < 1) return "today";
   if (day < 30) return `${day} day${day === 1 ? "" : "s"} ago`;
   const mo = Math.floor(day / 30);
-  if (mo < 12) return `${mo} month${mo === 1 ? "" : "s"} ago`;
+  // Days 360-364 count as 12 months: they are not yet a year.
+  if (day < 365) return `${mo} month${mo === 1 ? "" : "s"} ago`;
   const yr = Math.floor(day / 365);
   return `${yr} year${yr === 1 ? "" : "s"} ago`;
 }
@@ -52,7 +53,8 @@ export function relTimeEpoch(epochSec?: number): string | null {
   if (day < 1) return "today";
   if (day < 30) return `${day} day${day === 1 ? "" : "s"} ago`;
   const mo = Math.floor(day / 30);
-  if (mo < 12) return `${mo} month${mo === 1 ? "" : "s"} ago`;
+  // Days 360-364 count as 12 months: they are not yet a year.
+  if (day < 365) return `${mo} month${mo === 1 ? "" : "s"} ago`;
   return `${Math.floor(day / 365)} year${Math.floor(day / 365) === 1 ? "" : "s"} ago`;
 }
 

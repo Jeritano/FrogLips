@@ -273,6 +273,12 @@ interface Props {
   onDone: (result: SetupWizardResult) => void;
 }
 
+/** The Ollama row's text while it is not "installed but stopped". */
+const OLLAMA_ROW: Pick<BackendProbe, "hint" | "installAction"> = {
+  hint: "Daemon at localhost:11434. Standalone install.",
+  installAction: { kind: "url", url: "https://ollama.com/download" },
+};
+
 export function SetupWizard({ onDone }: Props) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [probes, setProbes] = useState<BackendProbe[]>([
@@ -298,8 +304,7 @@ export function SetupWizard({ onDone }: Props) {
       key: "ollama",
       label: "Ollama",
       available: undefined,
-      hint: "Daemon at localhost:11434. Standalone install.",
-      installAction: { kind: "url", url: "https://ollama.com/download" },
+      ...OLLAMA_ROW,
     },
   ]);
 
@@ -461,6 +466,8 @@ export function SetupWizard({ onDone }: Props) {
         off = await listen<OllamaPullProgress>("ollama-pull-progress", (e) => {
           if (!stop) setPullProgress(e.payload);
         });
+        // Closed while subscribing: the cleanup had nothing to call yet.
+        if (stop) off();
       } catch {
         // non-Tauri test env — label just stays static
       }
@@ -473,7 +480,11 @@ export function SetupWizard({ onDone }: Props) {
 
   function updateProbe(key: BackendKey, available: boolean) {
     setProbes((prev) =>
-      prev.map((p) => (p.key === key ? { ...p, available } : p)),
+      prev.map((p) =>
+        p.key === key
+          ? { ...p, ...(key === "ollama" ? OLLAMA_ROW : null), available }
+          : p,
+      ),
     );
   }
 
@@ -509,6 +520,16 @@ export function SetupWizard({ onDone }: Props) {
     // already visible to the user. No-op intentional.
   }
 
+  // A download outlives the wizard. Once it is closed, its end must not
+  // change the last-used model or start a server.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   async function downloadModel(m: StarterModel) {
     setDownloading(m);
     setDownloadErr(null);
@@ -529,6 +550,7 @@ export function SetupWizard({ onDone }: Props) {
       } else {
         await api.pullHfModel(m.id);
       }
+      if (!mountedRef.current) return;
       // Persist as last-selected so the model picker picks it up after
       // wizard closes.
       await api
@@ -549,7 +571,7 @@ export function SetupWizard({ onDone }: Props) {
       // Fire-and-forget — the server-status event stream updates the
       // picker/header as it comes up, and a failure here just lands the user
       // on the old manual Start path.
-      if (m.backend !== "native") {
+      if (m.backend !== "native" && mountedRef.current) {
         void Promise.resolve(api.startServer(m.id, m.backend)).catch((err) => {
           logDiag({
             level: "warn",
@@ -1005,25 +1027,14 @@ export function SetupWizard({ onDone }: Props) {
  * close, so new users hitting Esc out of habit got no response. We now
  * use Esc as a soft hint — it doesn't dismiss outright (we still don't
  * want a stray key to dump first-run) but it focuses the "Skip setup"
- * button so the user discovers the escape hatch. Optionally accepts an
- * `onEscapeHint` callback to surface the same behaviour from elsewhere.
+ * button so the user discovers the escape hatch.
  */
-function WizardOverlay({
-  children,
-  onEscapeHint,
-}: {
-  children: React.ReactNode;
-  onEscapeHint?: () => void;
-}) {
+function WizardOverlay({ children }: { children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useModalA11y({
     open: true,
     onClose: () => {
-      if (onEscapeHint) {
-        onEscapeHint();
-        return;
-      }
-      // Fallback: focus the wizard's "Skip setup" exit button. UX
+      // Focus the wizard's "Skip setup" exit button. UX
       // re-review caught the first `.setup-wizard-skip` selector
       // grabbing the "Back" button (which shares the class) on Steps
       // 2 + 3. Now we query a stable data-attribute that ONLY the

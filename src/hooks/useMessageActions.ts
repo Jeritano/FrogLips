@@ -51,7 +51,11 @@ export function useMessageActions(deps: {
     text: string,
     base: Message[],
     provenance?: Message["provenance"],
+    images?: Message["images"],
   ) => Promise<void>;
+  /** Whether a resend can go out now; starts the model if it has to, and shows
+   *  the reason when it says no. Asked before any message is deleted. */
+  readyToSend: () => Promise<boolean>;
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setErr: Dispatch<SetStateAction<string | null>>;
   onForked?: (newConvId: number) => void;
@@ -64,6 +68,7 @@ export function useMessageActions(deps: {
     setMessages,
     setErr,
     onForked,
+    readyToSend,
   } = deps;
 
   // Edit-and-retry: holds the user message being edited plus its draft text.
@@ -89,8 +94,12 @@ export function useMessageActions(deps: {
       }
     }
     if (lastUserIdx === -1 || lastAsstIdx === -1) return;
-    const userText = messages[lastUserIdx].content;
-    const userRecord = messages[lastUserIdx].provenance;
+    if (!(await readyToSend())) return;
+    const {
+      content: userText,
+      provenance: userRecord,
+      images: userImages,
+    } = messages[lastUserIdx];
     for (let i = lastUserIdx; i <= lastAsstIdx; i++) {
       const id = messages[i]?.id;
       if (id != null) {
@@ -110,7 +119,7 @@ export function useMessageActions(deps: {
       .slice(0, lastUserIdx)
       .concat(messages.slice(lastAsstIdx + 1));
     setMessages(truncated);
-    await resend(userText, truncated, userRecord);
+    await resend(userText, truncated, userRecord, userImages);
   });
 
   // Edit-and-retry. Opens a small editor seeded with the user message's
@@ -125,6 +134,8 @@ export function useMessageActions(deps: {
     if (!editState || isWorking || !conversation) return;
     const { msg, text } = editState;
     const newText = text.trim();
+    // The editor stays open when it can't go out, so the typed edit is kept.
+    if (newText && !(await readyToSend())) return;
     setEditState(null);
     if (!newText) return;
     const editIdx = messages.findIndex(
@@ -151,8 +162,14 @@ export function useMessageActions(deps: {
     }
     const truncated = messages.slice(0, editIdx);
     setMessages(truncated);
-    // The edited text keeps the original's record of pasted and attached text.
-    await resend(newText, truncated, messages[editIdx].provenance);
+    // The edited text keeps the original's images and its record of pasted and
+    // attached text.
+    await resend(
+      newText,
+      truncated,
+      messages[editIdx].provenance,
+      messages[editIdx].images,
+    );
   });
 
   // One-click retry after a send failure (item 3). Re-runs the LAST user turn:
@@ -170,8 +187,12 @@ export function useMessageActions(deps: {
       }
     }
     if (lastUserIdx === -1) return false;
-    const userText = messages[lastUserIdx].content;
-    const userRecord = messages[lastUserIdx].provenance;
+    if (!(await readyToSend())) return false;
+    const {
+      content: userText,
+      provenance: userRecord,
+      images: userImages,
+    } = messages[lastUserIdx];
     // Delete the user turn and everything after it from the DB (the resend
     // re-persists the user turn). Mirrors submitEdit's deletion loop.
     for (let i = lastUserIdx; i < messages.length; i++) {
@@ -191,7 +212,7 @@ export function useMessageActions(deps: {
     }
     const truncated = messages.slice(0, lastUserIdx);
     setMessages(truncated);
-    await resend(userText, truncated, userRecord);
+    await resend(userText, truncated, userRecord, userImages);
     return true;
   });
 

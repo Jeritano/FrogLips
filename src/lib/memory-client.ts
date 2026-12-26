@@ -3,6 +3,7 @@ import { stripHiddenChars } from "./hidden-text";
 import { fenceUntrustedData } from "./agent-loop/untrusted-fence";
 import { api } from "./tauri-api";
 import { admitOllamaCloudChat } from "./inference-gate";
+import { isOllamaCloudTag } from "./model-locality";
 import { logDiag } from "./diagnostics";
 import { withTimeout as withTimeoutBase } from "./signal-utils";
 import type { Memory, MemoryMode, MemoryScope, RagHit } from "../types";
@@ -75,6 +76,7 @@ export function configureMemory(opts: {
     // identity changes so the next call refills with consistent vectors.
     if (opts.embeddingModel !== _embedModel) {
       embedLru.clear();
+      embeddingAvailable = null; // whether the new one is installed
       // Also drop the Rust-side embedding cache — clearing only the TS LRU left
       // the backend comparing new-model query vectors against stale old-model
       // cached vectors (broken dedup/recall). Fire-and-forget; no-op on an
@@ -95,6 +97,11 @@ export function configureMemory(opts: {
 }
 
 function EMBED_MODEL(): string {
+  return _embedModel;
+}
+
+/** The embedding model in use; vectors of different models do not compare. */
+export function embedModelName(): string {
   return _embedModel;
 }
 
@@ -257,7 +264,11 @@ export async function embeddingsReady(signal?: AbortSignal): Promise<boolean> {
     }
     return false;
   }
-  const hasEmbedder = tags.names.some((n) => n.startsWith("nomic-embed-text"));
+  // A name without a tag matches any installed tag of that model.
+  const wanted = EMBED_MODEL();
+  const hasEmbedder = tags.names.some(
+    (n) => n === wanted || (!wanted.includes(":") && n.startsWith(`${wanted}:`)),
+  );
   embeddingAvailable = hasEmbedder;
   embeddingCheckedAt = now;
   if (!hasEmbedder && !embeddingUnavailableWarned) {
@@ -266,7 +277,7 @@ export async function embeddingsReady(signal?: AbortSignal): Promise<boolean> {
       level: "warn",
       source: "memory-client",
       message:
-        `embeddingsReady: no embedding model installed (looked for '${DEFAULT_EMBED_MODEL}'). ` +
+        `embeddingsReady: no embedding model installed (looked for '${wanted}'). ` +
         `Recall will fall back to keyword search. ` +
         `(this message is shown once per process)`,
     });
@@ -490,12 +501,14 @@ async function pickExtractorModel(
   }
   const installed = tags.names;
   for (const candidate of [EXTRACTOR_MODEL, ...EXTRACTOR_FALLBACKS]) {
-    if (
-      installed.some(
-        (n) => n === candidate || n.startsWith(candidate.split(":")[0] + ":"),
-      )
-    ) {
-      extractorModel = candidate;
+    // The installed name, not the candidate: another size of the family
+    // may be all there is. Cloud tags are passed over.
+    const family = `${candidate.split(":")[0]}:`;
+    const match = installed.includes(candidate)
+      ? candidate
+      : installed.find((n) => n.startsWith(family) && !isOllamaCloudTag(n));
+    if (match) {
+      extractorModel = match;
       extractorPickedAt = now;
       return extractorModel;
     }
@@ -573,6 +586,24 @@ const MAX_FACT_LEN = 280;
 const EXTRACT_COOLDOWN_MS = 5000;
 const lastExtractAtPerConv: Map<number | "global", number> = new Map();
 
+/** The array a reply holds: from the first "[" to the last "]", else to an
+ *  earlier "]" when prose after the array has one. */
+function firstJsonArray(text: string): any[] | null {
+  const start = text.indexOf("[");
+  if (start < 0) return null;
+  let end = text.lastIndexOf("]");
+  // Bounded: each try parses the whole slice.
+  for (let tries = 0; end > start && tries < 32; tries++) {
+    try {
+      const v = JSON.parse(text.slice(start, end + 1));
+      return Array.isArray(v) ? v : null;
+    } catch {
+      end = text.lastIndexOf("]", end - 1);
+    }
+  }
+  return null;
+}
+
 export async function extractFacts(
   userMsg: string,
   assistantMsg: string,
@@ -618,11 +649,8 @@ export async function extractFacts(
     if (!res.ok) return [];
     const data = await res.json();
     const text: string = data?.message?.content ?? "";
-    // Non-greedy so a trailing `]` in model prose can't swallow extra text.
-    const match = text.match(/\[[\s\S]*?\]/);
-    if (!match) return [];
-    const parsed = JSON.parse(match[0]);
-    if (!Array.isArray(parsed)) return [];
+    const parsed = firstJsonArray(text);
+    if (!parsed) return [];
     return parsed
       .filter((x) => x && typeof x.fact === "string" && x.fact.trim())
       .map((x) => ({

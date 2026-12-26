@@ -45,7 +45,6 @@ import type {
   McpToolReview,
 } from "../types";
 import { VisibleText } from "./VisibleText";
-import "../styles/skills-tools.css";
 import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Skills & Tools hub ───────────────────────────────────────────────────
@@ -256,7 +255,6 @@ function SkillsTab({
   setActiveCat: (c: string) => void;
   onError: (e: string | null) => void;
 }) {
-  const supported = "claudeSkillList" in api;
   const [list, setList] = useState<ClaudeSkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [reviewFolder, setReviewFolder] = useState<string | null>(null);
@@ -266,7 +264,6 @@ function SkillsTab({
   const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
 
   const refresh = useCallback(async () => {
-    if (!supported) return;
     setLoading(true);
     try {
       const rows = await api.claudeSkillList(false);
@@ -283,7 +280,7 @@ function SkillsTab({
     } finally {
       setLoading(false);
     }
-  }, [supported, onError]);
+  }, [onError]);
 
   useEffect(() => {
     void refresh();
@@ -347,7 +344,7 @@ function SkillsTab({
 
   // Import — reuse the directory picker + claude_skill_import flow.
   const onImport = useCallback(async () => {
-    if (!supported || importing) return;
+    if (importing) return;
     let folder: string | null = null;
     try {
       const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
@@ -367,7 +364,7 @@ function SkillsTab({
     onError(null);
     // Every import is reviewed (and a replace diffed) before it is written.
     setReviewFolder(folder);
-  }, [supported, importing, onError]);
+  }, [importing, onError]);
 
   // Category counts over the FULL list (chips show totals, not the filtered
   // subset — matching the Hermes "All 24 / Apple 5 …" pattern).
@@ -402,18 +399,6 @@ function SkillsTab({
       }))
       .sort((a, b) => a.cat.localeCompare(b.cat));
   }, [list, activeCat, search]);
-
-  if (!supported) {
-    return (
-      <div className="st-body">
-        <EmptyState
-          icon={<Puzzle size={24} />}
-          heading="Skills not yet available"
-          sub="(claude skills feature not yet available)"
-        />
-      </div>
-    );
-  }
 
   return (
     <>
@@ -531,6 +516,8 @@ function SkillBodyViewer({
   skill: ClaudeSkillRow;
   onClose: () => void;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalA11y({ open: true, onClose, containerRef: ref });
   return (
     <div
       className="cs-body-overlay"
@@ -544,6 +531,7 @@ function SkillBodyViewer({
         role="dialog"
         aria-modal="true"
         aria-label={`Body for ${skill.name}`}
+        ref={ref}
       >
         <header className="cs-body-header">
           <h3 className="cs-body-title">

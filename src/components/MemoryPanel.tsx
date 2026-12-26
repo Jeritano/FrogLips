@@ -359,7 +359,11 @@ export function MemoryPanel({
               value={newMemoryText}
               onChange={(e) => setNewMemoryText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !savingNew) {
+                if (
+                  e.key === "Enter" &&
+                  !e.nativeEvent.isComposing &&
+                  !savingNew
+                ) {
                   e.preventDefault();
                   saveNew();
                 }

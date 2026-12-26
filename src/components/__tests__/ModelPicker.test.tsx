@@ -119,3 +119,43 @@ describe("ModelPicker and the built-in engine", () => {
     expect(select().querySelector('optgroup[label="Built-in engine"]')).toBeNull();
   });
 });
+
+describe("ModelPicker keeps the pick honest", () => {
+  const choose = (value: string) =>
+    act(async () => {
+      select().value = value;
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+  it("goes back to the running model when the new one is still downloading", async () => {
+    m.lists = {
+      native: [],
+      mlx: [entry("mlx"), { ...entry("mlx"), id: "org/other" }],
+      ollama: [],
+    };
+    m.api.modelDownloadActive.mockResolvedValueOnce(true);
+    await show({
+      status: {
+        running: true,
+        ready: true,
+        model: QWEN,
+        backend: "mlx",
+        host: "",
+        port: 0,
+        last_error: null,
+      },
+    });
+    await choose("mlx:org/other");
+    expect(select().value).toBe(`mlx:${QWEN}`);
+    expect(m.api.startServer).not.toHaveBeenCalled();
+  });
+
+  it("drops a pick that is no longer installed", async () => {
+    await show();
+    await choose(`native:${QWEN}`);
+    expect(start().disabled).toBe(false);
+    m.lists = { native: [], mlx: [], ollama: [] };
+    await act(async () => m.handlers.get("native-loaded")!({ payload: QWEN }));
+    expect(start().disabled).toBe(true);
+  });
+});

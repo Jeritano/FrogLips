@@ -31,7 +31,7 @@ test.fixme("pinning a message saves it via add_memory with the expected args", a
   // accessed via the top-bar Menu dropdown. Open menu → Memories →
   // verify panel toggles → close modal so it doesn't intercept later
   // clicks on the chat composer.
-  await page.locator(".sidebar-actions .topbar-menu-wrap .topbar-btn").click();
+  await page.locator(".topbar-btn.topbar-hamburger").click();
   await page.getByTestId("menu-memories").click();
   await page.getByTestId("memories-toggle").click();
   await expect(page.getByTestId("memory-body")).toBeVisible();

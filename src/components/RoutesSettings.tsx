@@ -20,6 +20,73 @@ import {
   type ChatRoute,
   type RouteDecision,
 } from "../lib/chat-router";
+import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
+
+/** The router keeps no more than this many; further ones are not saved. */
+const MAX_ROUTES = 24;
+const MAX_CONFIGS = 24;
+
+/** A box whose text is stored as a list. Keeps what is typed as typed (a comma,
+ *  a space, a new empty line) and hands on only the finished items. */
+function ListInput({
+  as: Box,
+  items,
+  split,
+  join,
+  onChange,
+  ...rest
+}: {
+  as: "input" | "textarea";
+  items: string[];
+  split: string;
+  join: string;
+  onChange: (items: string[]) => void;
+  className: string;
+  placeholder: string;
+  rows?: number;
+}) {
+  const parse = (text: string) =>
+    text
+      .split(split)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const stored = items.join(join);
+  const [text, setText] = useState(stored);
+  return (
+    <Box
+      {...rest}
+      value={parse(text).join(join) === stored ? text : stored}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(parse(e.target.value));
+      }}
+      onBlur={() => setText(stored)}
+    />
+  );
+}
+
+/** Open to begin with when there are notes; after that only the user opens or
+ *  closes it, so emptying the text does not shut the box being typed in. */
+function Notes({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [startOpen] = useState(!!value);
+  return (
+    <details className="routes-notes" open={startOpen}>
+      <summary>Notes</summary>
+      <textarea
+        rows={2}
+        placeholder="Why / when to use this configuration…"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </details>
+  );
+}
 
 /**
  * Editor for the multi-model router's CONFIGURATIONS + routes.
@@ -45,6 +112,8 @@ export function RoutesSettings({
   );
   const [models, setModels] = useState<ModelEntry[]>([]);
   const presets = loadAllPresets();
+  const confirmer = useTwoClickConfirm();
+  const configsFull = configs.length >= MAX_CONFIGS;
 
   const active = useMemo(
     () => configs.find((c) => c.id === activeId) ?? configs[0] ?? null,
@@ -159,7 +228,12 @@ export function RoutesSettings({
           type="button"
           className="routes-config-action"
           onClick={newConfig}
-          title="New configuration"
+          disabled={configsFull}
+          title={
+            configsFull
+              ? `At most ${MAX_CONFIGS} configurations`
+              : "New configuration"
+          }
         >
           <Plus size={14} /> New
         </button>
@@ -172,7 +246,7 @@ export function RoutesSettings({
               refresh();
             }
           }}
-          disabled={!active}
+          disabled={!active || configsFull}
           title="Duplicate this configuration"
         >
           <Copy size={14} /> Duplicate
@@ -181,15 +255,17 @@ export function RoutesSettings({
           type="button"
           className="routes-config-action danger"
           onClick={() => {
-            if (active) {
-              deleteConfig(active.id);
-              refresh();
-            }
+            if (active)
+              confirmer.request(`config:${active.id}`, () => {
+                deleteConfig(active.id);
+                refresh();
+              });
           }}
           disabled={!active}
           title="Delete this configuration"
         >
-          <Trash2 size={14} /> Delete
+          <Trash2 size={14} />{" "}
+          {confirmer.armed === `config:${active?.id}` ? "Delete?" : "Delete"}
         </button>
       </div>
 
@@ -206,15 +282,11 @@ export function RoutesSettings({
             placeholder="Configuration name"
             onChange={(e) => patchActive({ label: e.target.value })}
           />
-          <details className="routes-notes" open={!!active.notes}>
-            <summary>Notes</summary>
-            <textarea
-              rows={2}
-              placeholder="Why / when to use this configuration…"
-              value={active.notes ?? ""}
-              onChange={(e) => patchActive({ notes: e.target.value })}
-            />
-          </details>
+          <Notes
+            key={active.id}
+            value={active.notes ?? ""}
+            onChange={(notes) => patchActive({ notes })}
+          />
 
           <p className="routes-panel-hint">
             Auto-route picks the best-fit route per message: keyword fast-path →
@@ -253,10 +325,18 @@ export function RoutesSettings({
                   <button
                     type="button"
                     className="wf-btn"
-                    onClick={() => removeRoute(r.id)}
+                    onClick={() =>
+                      confirmer.request(`route:${r.id}`, () =>
+                        removeRoute(r.id),
+                      )
+                    }
                     title="Remove route"
                   >
-                    <X size={14} />
+                    {confirmer.armed === `route:${r.id}` ? (
+                      "Remove?"
+                    ) : (
+                      <X size={14} />
+                    )}
                   </button>
                 </div>
                 <textarea
@@ -268,32 +348,24 @@ export function RoutesSettings({
                     updateRoute(r.id, { whenToUse: e.target.value })
                   }
                 />
-                <input
+                <ListInput
+                  as="input"
                   className="route-kw-input"
-                  value={(r.keywords ?? []).join(", ")}
+                  items={r.keywords ?? []}
+                  split=","
+                  join=", "
                   placeholder="Keywords for instant routing (comma-separated, optional)"
-                  onChange={(e) =>
-                    updateRoute(r.id, {
-                      keywords: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
+                  onChange={(keywords) => updateRoute(r.id, { keywords })}
                 />
-                <textarea
+                <ListInput
+                  as="textarea"
                   className="route-utt-input"
                   rows={2}
-                  value={(r.utterances ?? []).join("\n")}
+                  items={r.utterances ?? []}
+                  split={"\n"}
+                  join={"\n"}
                   placeholder="Example messages for semantic routing — one per line (e.g. 'fix this stack trace')"
-                  onChange={(e) =>
-                    updateRoute(r.id, {
-                      utterances: e.target.value
-                        .split("\n")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
+                  onChange={(utterances) => updateRoute(r.id, { utterances })}
                 />
                 <div className="route-card-row">
                   <select
@@ -352,6 +424,12 @@ export function RoutesSettings({
             type="button"
             className="wf-btn wf-btn-primary"
             onClick={addRoute}
+            disabled={active.routes.length >= MAX_ROUTES}
+            title={
+              active.routes.length >= MAX_ROUTES
+                ? `At most ${MAX_ROUTES} routes`
+                : undefined
+            }
             style={{ marginTop: 8 }}
           >
             + Add route
@@ -423,7 +501,7 @@ function RouteTester({
           placeholder="Type a message to see which route it takes…"
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") void run();
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) void run();
           }}
         />
         <button

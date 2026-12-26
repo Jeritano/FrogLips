@@ -1390,8 +1390,8 @@
      (Raycast/Arc feel). Neutralized under prefers-reduced-transparency below. */
   backdrop-filter: var(--blur-glass);
   -webkit-backdrop-filter: var(--blur-glass);
-  /* Above the modal ladder — Cmd+K must layer over any open modal. */
-  z-index: calc(var(--z-modal) + 10);
+  /* Cmd+K layers over every panel and modal, under the confirmations. */
+  z-index: calc(var(--z-approval) - 10);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -1670,9 +1670,4 @@
   display: flex;
   gap: 8px;
   margin-top: 4px;
-}
-.api-add {
-  margin-top: 8px;
-  align-self: flex-start;
-  padding: 6px 12px;
 }

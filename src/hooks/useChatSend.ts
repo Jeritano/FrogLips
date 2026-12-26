@@ -68,6 +68,7 @@ import { attachReferenceData } from "../lib/reference-data";
 import {
   loadRoutes,
   routeChatMessage,
+  targetStatus,
   type RouteDecision,
 } from "../lib/chat-router";
 import { loadAllPresets } from "../lib/agent-presets";
@@ -81,8 +82,7 @@ import {
 import type { AgentSettings } from "./useAgentSettings";
 import { useEvent } from "./useEvent";
 import { unsavedCodeNote, type UnsavedCode } from "../lib/unsaved-code";
-import type { AppSettings } from "../types";
-import { listen } from "@tauri-apps/api/event";
+import { useSettingsReader } from "../contexts/SettingsContext";
 import { allowlistFromSelection } from "../lib/agent-loop/allowlist";
 
 /** What a send to a cloud model carries, for the confirmation copy. */
@@ -111,62 +111,21 @@ function resolveAgentBackend(backend: string | null): AgentBackend {
     : "ollama";
 }
 
-// ── Settings cache for per-send reads ────────────────────────────────────
-//
-// Code review M5: streaming a send used to round-trip the entire settings
-// blob just to read user_profile. Cache it lazily + invalidate when the
-// settings IPC fires a `settings-changed` event after a successful save.
-// Cache miss on first send is fine — the IPC is local + cheap, just not
-// cheap enough to repeat every keystroke-driven message.
-
-let cachedSettings: AppSettings | null = null;
-let cacheInFlight: Promise<AppSettings> | null = null;
-let invalidatorBound = false;
-
-async function getCachedSettings(): Promise<AppSettings> {
-  if (cachedSettings) return cachedSettings;
-  if (cacheInFlight) return cacheInFlight;
-  // 2026-05-25 SE review: register the invalidator listener BEFORE
-  // kicking off the fetch. The previous fire-and-forget pattern had a
-  // race window during boot: a `settings_set` emitted between the
-  // settingsGet() resolving and the listen() promise settling would be
-  // lost, leaving the cache forever stale until the user reloaded.
-  // Now the listener is awaited synchronously on first call so any
-  // subsequent settings-changed event is guaranteed to reach us.
-  //
-  // Code review (low/bug): assign `cacheInFlight` SYNCHRONOUSLY before any
-  // await so the in-flight guard atomically covers BOTH the listener bind
-  // and the fetch. The previous version awaited listen() while cacheInFlight
-  // was still null, so two concurrent first-sends (double-Enter, programmatic
-  // resend, StrictMode double-invoke) each passed the unguarded checks above,
-  // registering a duplicate (permanent, never-unlistened) listener plus a
-  // redundant settings IPC. One shared promise now serializes both entrants.
-  cacheInFlight = (async () => {
-    if (!invalidatorBound) {
-      try {
-        await listen("settings-changed", () => {
-          cachedSettings = null;
-        });
-        invalidatorBound = true;
-      } catch {
-        // Registration failed — leave invalidatorBound=false so the next
-        // getCachedSettings() call retries it. The cache will not
-        // auto-invalidate this round; the user must navigate away or
-        // reload before stale settings flush.
-      }
-    }
-    try {
-      const s = await api.settingsGet();
-      cachedSettings = s;
-      cacheInFlight = null;
-      return s;
-    } catch (err) {
-      cacheInFlight = null;
-      throw err;
-    }
-  })();
-  return cacheInFlight;
+/** A stream that gave up by itself: a user Stop aborts the send's own signal,
+ *  an idle watchdog does not (WKWebView reports it as a plain AbortError). */
+function isStallError(e: unknown): boolean {
+  return (
+    (e instanceof Error &&
+      (e.name === "AbortError" || e.name === "TimeoutError")) ||
+    /\baborted\b/i.test(String(e))
+  );
 }
+
+const BUSY_ELSEWHERE =
+  "Another chat is still being answered. Wait for it to finish or stop it there, then send again.";
+
+const STALL_MESSAGE =
+  "The model stream stalled and was stopped (no response for a while). Your message was kept — send again to retry. Cloud models can take a bit to start; a retry usually works.";
 
 /**
  * Extract memory facts from a completed user/assistant turn and persist them.
@@ -273,15 +232,26 @@ export interface CloudSendRequest {
 }
 
 export interface ChatSend {
-  /** Normal send from the composer — optional pasted/attached images. */
-  send: (text: string, images?: ChatImage[]) => Promise<void>;
+  /** Normal send from the composer — optional pasted/attached images. False
+   *  when it stopped before the message was saved, so the composer can
+   *  restore it. */
+  send: (text: string, images?: ChatImage[]) => Promise<boolean | void>;
   /** Regenerate / edit-and-retry resend with an explicit truncated history.
-   *  `base` is the stored record of the message being re-sent or edited. */
+   *  `base` is the stored record of the message being re-sent or edited, and
+   *  `images` are the ones it carried. */
   resend: (
     text: string,
     priorHistory: Message[],
     base?: MessageProvenance,
+    images?: ChatImage[],
   ) => Promise<void>;
+  /** False, with the reason shown, while another chat is being answered: a
+   *  send stops the run in progress, which must not happen from a chat that
+   *  does not show it. */
+  canSend: () => boolean;
+  /** The reply streamed so far for this chat, for a window that comes back to
+   *  it; undefined when none is streaming. */
+  liveReply: (conversationId: number | undefined) => string | undefined;
   /**
    * RESUME: continue an interrupted agent run from its durable checkpoint. The
    * caller (ChatWindow) has already reviewed the checkpoint with the user and
@@ -317,6 +287,7 @@ export interface ChatSend {
  * the disabled exhaustive-deps lint on the old `send` useCallback.
  */
 export function useChatSend(config: ChatSendConfig): ChatSend {
+  const readSettings = useSettingsReader();
   const abortRef = useRef<AbortController | null>(null);
   // Per-conversation sticky route id (anti-thrash: bias the classifier toward
   // the route already in use so it doesn't flip models turn-to-turn).
@@ -329,6 +300,24 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
   // run (plain streaming has no turn boundary to inject at).
   const steeringQueueRef = useRef<SteeringMessage[]>([]);
   const agentRunActiveRef = useRef<boolean>(false);
+  /** The chat the send in flight belongs to, and its plain reply so far. */
+  const runConvRef = useRef<number | null>(null);
+  const liveReplyRef = useRef<string | undefined>(undefined);
+  const inFlight = () =>
+    abortRef.current !== null && !abortRef.current.signal.aborted;
+  const canSend = useEvent(() => {
+    if (!inFlight()) return true;
+    if (runConvRef.current === (config.convRef.current?.id ?? null)) return true;
+    config.setErr(BUSY_ELSEWHERE);
+    return false;
+  });
+  const liveReply = useCallback(
+    (conversationId: number | undefined) =>
+      inFlight() && runConvRef.current === conversationId
+        ? liveReplyRef.current
+        : undefined,
+    [],
+  );
 
   /**
    * Core send: persist the user turn, recall memories, stream the response
@@ -354,7 +343,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       resume?: { runId: string; turns: CheckpointTurn[] },
       // Stored record of the message this send re-sends or edits.
       base?: MessageProvenance,
-    ): Promise<void> => {
+    ): Promise<boolean | void> => {
       const {
         status,
         agentMode,
@@ -382,7 +371,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
 
       if (!status?.running || !status.model) {
         setErr("Start a model first");
-        return;
+        return false;
       }
       // RESUME: a continued run only makes sense in agent mode against an
       // agent-capable backend. The caller gates this too (and to local backends
@@ -392,8 +381,9 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         setErr(
           "Can't resume this run: turn on Agent mode with an agent-capable backend, then resume.",
         );
-        return;
+        return false;
       }
+      if (!canSend()) return false;
       setErr(null);
 
       let conv: Conversation;
@@ -401,7 +391,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         conv = await ensureConversation();
       } catch (e) {
         setErr(`Failed to create conversation: ${e}`);
-        return;
+        return false;
       }
       const mode = getMemoryMode();
 
@@ -443,7 +433,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           );
         } catch (e) {
           setErr(`Failed to save message: ${e}`);
-          return;
+          return false;
         }
         userMsg.id = userId;
         baseHistory = [...(priorHistory ?? messages), userMsg];
@@ -469,6 +459,24 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         void loadAgentLoop().then((m) => m.cancelActiveShell(prevSignal));
       const ctrl = new AbortController();
       abortRef.current = ctrl;
+      runConvRef.current = streamConvId;
+
+      // Busy (with Stop) from here on: recall, routing and retrieval can take
+      // a while before the first token.
+      const asAgent = agentMode && agentAvailable;
+      liveReplyRef.current = asAgent ? undefined : "";
+      if (isStreamConvActive()) {
+        if (asAgent) setAgentStatus("thinking");
+        else setStreaming("");
+      }
+      // Ends a send that leaves before reaching a model. Does nothing to the
+      // busy state once a newer send owns it.
+      const leaveEarly = () => {
+        if (abortRef.current !== ctrl) return;
+        abortRef.current = null;
+        if (asAgent) setAgentStatus("idle");
+        else setStreaming(undefined);
+      };
 
       // ── Concurrent pre-stream work ──
       // Memory recall and route classification are independent network/compute
@@ -600,7 +608,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                   place: modelPlacePhrase(decision.backend, decision.model),
                   includes: cloudIncludes(),
                 }).catch(() => false)) ?? false;
-              if (ctrl.signal.aborted) return;
+              if (ctrl.signal.aborted) return leaveEarly();
               if (ok) cloudApprovedRef.current.add(key);
               else honor = false;
             }
@@ -616,7 +624,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                 place: modelPlacePhrase(status.backend, status.model),
                 includes: cloudIncludes(),
               }).catch(() => false)) ?? false;
-            if (ctrl.signal.aborted) return;
+            if (ctrl.signal.aborted) return leaveEarly();
             if (!ok) {
               if (isStreamConvActive()) {
                 onRouted?.(null);
@@ -624,8 +632,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
                   `Not sent: this message matched the local route "${decision.label}" (${decision.model}), but that model isn't loaded and the active model ${modelPlacePhrase(status.backend, status.model)}. Load ${decision.model}, then resend.`,
                 );
               }
-              if (abortRef.current === ctrl) abortRef.current = null;
-              return;
+              return leaveEarly();
             }
           }
           if (honor) {
@@ -681,12 +688,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // it reaches both plain chat and agent mode (both consume `historyForApi`).
       // A failed settings read just omits the block; chat proceeds normally.
       //
-      // Code review M5: previously called api.settingsGet() on every send,
-      // round-tripping the entire settings blob just to read user_profile.
-      // Cached for the lifetime of the module + invalidated by a global
-      // `settings-changed` event the settings IPC fires after settings_set.
       try {
-        const settings = allowCtx.profile ? await getCachedSettings() : null;
+        const settings = allowCtx.profile ? await readSettings() : null;
         const profileBlock = settings
           ? formatUserProfile(settings.user_profile)
           : null;
@@ -796,7 +799,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         effBackend === "ollama" && !isOllamaCloudModel(effModel);
       const sendCtx = await runContextTokens(effModel, effBackend);
       const keepAlive =
-        (await getCachedSettings().catch(() => null))?.ollama_keep_alive ??
+        (await readSettings().catch(() => null))?.ollama_keep_alive ??
         "30m";
 
       // Item 1: apply the configured local-inference permit count before either
@@ -804,7 +807,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       // module default (1) in place. Module singleton, so one set per send is
       // enough for both agent + plain-chat paths.
       {
-        const permits = (await getCachedSettings().catch(() => null))
+        const permits = (await readSettings().catch(() => null))
           ?.inference_permits;
         if (typeof permits === "number" && Number.isFinite(permits)) {
           inferenceGate.setPermits(permits);
@@ -982,10 +985,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           let toolOutputSeen = !!resume;
           const agentLoop = await loadAgentLoop();
           const { runAgentLoop } = agentLoop;
-          // Single settings snapshot reused below (cached IPC) for the
+          // Single settings snapshot reused below (cached) for the
           // concurrency budget, the turn cap, and the Skills & Tools hub gating
           // (disabled_tools + per-server MCP enable state).
-          const cfg = await getCachedSettings().catch(() => null);
+          const cfg = await readSettings().catch(() => null);
           // Item 2: apply the configured global subagent concurrency budget
           // before the run starts. Best-effort — a missing/invalid setting
           // leaves the module default in place.
@@ -1117,13 +1120,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           // (ctrl.signal.aborted) is never retried.
           // Once the model has answered, a stall is not a cold start, and
           // starting over would repeat steps the run already carried out.
-          const isColdStartStall = (e: unknown): boolean => {
-            if (ctrl.signal.aborted || modelAnswered) return false;
-            return (
-              (e instanceof Error && e.name === "AbortError") ||
-              /\baborted\b/i.test(String(e))
-            );
-          };
+          const isColdStartStall = (e: unknown): boolean =>
+            !ctrl.signal.aborted && !modelAnswered && isStallError(e);
           let finalText: string | null;
           let mayHaveWritten = false;
           let modelAnswered = false;
@@ -1320,12 +1318,9 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             // the connect window. WKWebView masks our timeout reason as the
             // generic "AbortError: Fetch is aborted", so detect it by name and
             // show an actionable message instead of the cryptic abort.
-            const isStall =
-              (e instanceof Error && e.name === "AbortError") ||
-              /\baborted\b/i.test(String(e));
             setErr(
-              isStall
-                ? "The model stream stalled and was stopped (no response for a while). Your message was kept — send again to retry. Cloud models can take a bit to start; a retry usually works."
+              isStallError(e)
+                ? STALL_MESSAGE
                 : `Agent run failed: ${e}. Your message was kept — send again to retry.`,
             );
           }
@@ -1359,7 +1354,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             cancelAnimationFrame(accRaf);
             accRaf = 0;
           }
-          if (isStreamConvActive()) setStreaming(undefined);
           // Audit re-review HIGH (2026-05-28): only null out if this send's
           // controller is still the active one. Otherwise a second send
           // that already installed its own controller would lose its Stop
@@ -1367,6 +1361,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           // abortRef and the next Stop click would be a no-op.
           if (abortRef.current === ctrl) {
             abortRef.current = null;
+            setStreaming(undefined);
             // `agentStatus` is ChatWindow-global, not per-conversation. Gating
             // this reset on isStreamConvActive() would strand it on
             // "thinking"/"tool" forever if the user switched conversations mid
@@ -1379,7 +1374,6 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       }
 
       /* ── Regular streaming mode ── */
-      if (isStreamConvActive()) setStreaming("");
       // Accumulate tokens in a buffer (O(1) push) and only materialize the full
       // string once per animation frame on flush — avoids growing/flattening a
       // string on every token at 100+ tok/s. `acc` holds the flushed-so-far text.
@@ -1402,6 +1396,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           acc += pending.join("");
           pending.length = 0;
         }
+        if (abortRef.current !== ctrl) return;
+        liveReplyRef.current = acc;
         if (isStreamConvActive()) setStreaming(acc);
       };
       // Perf review C3 (2026-06-09): the plain path used to ship the ENTIRE
@@ -1474,6 +1470,10 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         plainHistory = (await import("../lib/agent-loop/wire-messages")).wireHistory(
           plainHistory,
         );
+        // Stopped or replaced while getting here: send nothing. A custom
+        // backend cannot cancel a request it has not registered yet.
+        if (ctrl.signal.aborted)
+          throw new DOMException("aborted", "AbortError");
         // Backend dispatch. `custom` routes to a user-configured
         // OpenAI-compatible cloud endpoint; `status.model` carries the
         // CustomBackend id (the picker encodes it there for custom
@@ -1482,11 +1482,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         // Effective target for this turn — equals the active model unless the
         // router swapped it above. For ollama/mlx we pass a cloned status with
         // the effective model (ollama loads it on demand).
-        const effStatus: ServerStatus = {
-          ...status,
-          model: effModel,
-          backend: effBackend,
-        };
+        const effStatus = targetStatus(status, effBackend, effModel);
         const stream =
           effBackend === "openrouter"
             ? // OpenRouter built-in: one backend id, effModel is the
@@ -1572,7 +1568,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         }
         replyEnded = true;
       } catch (e) {
-        if (e instanceof DOMException && e.name === "AbortError") {
+        if (ctrl.signal.aborted) {
           aborted = true;
         } else if (isStreamConvActive()) {
           logDiag({
@@ -1581,7 +1577,11 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             message: "streaming chat failed",
             detail: e,
           });
-          setErr(`The model stopped responding: ${e}. Send again to retry.`);
+          setErr(
+            isStallError(e)
+              ? STALL_MESSAGE
+              : `The model stopped responding: ${e}. Send again to retry.`,
+          );
         }
       } finally {
         // Item 1: release the inference permit once the stream is fully
@@ -1603,12 +1603,17 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         // re-review HIGH (2026-05-28) — same race as the agent-path
         // finally above; second send's controller must survive the first's
         // teardown.
-        if (abortRef.current === ctrl) abortRef.current = null;
+        // Some clients end a stopped stream normally instead of throwing.
+        if (ctrl.signal.aborted) aborted = true;
         // No need to flush the final acc here — the assistant message gets
         // appended to `messages` below from `acc`, which renders the final
         // text via the normal MessageRow path. Clearing streaming hides the
-        // cursor bubble.
-        if (isStreamConvActive()) setStreaming(undefined);
+        // cursor bubble, also when another chat is open by now; a send that
+        // replaced this one keeps its own.
+        if (abortRef.current === ctrl) {
+          abortRef.current = null;
+          setStreaming(undefined);
+        }
       }
 
       const sameConv = isStreamConvActive;
@@ -1762,21 +1767,34 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
     [runSend],
   );
   const resend = useCallback(
-    (text: string, priorHistory: Message[], base?: MessageProvenance) =>
-      runSend(text, undefined, priorHistory, undefined, base ?? UNKNOWN_PROVENANCE),
+    async (
+      text: string,
+      priorHistory: Message[],
+      base?: MessageProvenance,
+      images?: ChatImage[],
+    ) => {
+      await runSend(
+        text,
+        images,
+        priorHistory,
+        undefined,
+        base ?? UNKNOWN_PROVENANCE,
+      );
+    },
     [runSend],
   );
   const resumeRun = useCallback(
-    (args: {
+    async (args: {
       prompt: string;
       priorHistory: Message[];
       runId: string;
       turns: CheckpointTurn[];
-    }) =>
-      runSend(args.prompt, undefined, args.priorHistory, {
+    }) => {
+      await runSend(args.prompt, undefined, args.priorHistory, {
         runId: args.runId,
         turns: args.turns,
-      }),
+      });
+    },
     [runSend],
   );
   const abort = useCallback(() => {
@@ -1789,8 +1807,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
   }, []);
   // Item 3: queue a steering message for the in-flight agent run. Refuses (false)
   // when no agent run is active so the caller can fall back to a normal send.
-  const injectSteering = useCallback((text: string): boolean => {
-    if (!agentRunActiveRef.current) return false;
+  const injectSteering = useEvent((text: string): boolean => {
+    if (!agentRunActiveRef.current || !canSend()) return false;
     const trimmed = text.trim();
     if (!trimmed) return false;
     steeringQueueRef.current.push({
@@ -1798,7 +1816,15 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       provenance: captureProvenance(trimmed),
     });
     return true;
-  }, []);
+  });
 
-  return { send, resend, resumeRun, abort, injectSteering };
+  return {
+    send,
+    resend,
+    canSend,
+    liveReply,
+    resumeRun,
+    abort,
+    injectSteering,
+  };
 }

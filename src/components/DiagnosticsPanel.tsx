@@ -5,6 +5,7 @@ import {
   subscribeDiag,
   type DiagEntry,
   type DiagLevel,
+  logDiag,
 } from "../lib/diagnostics";
 import { X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
@@ -36,7 +37,7 @@ const LEVEL_FILTERS: readonly ("all" | DiagLevel)[] = [
 
 const LEVEL_COLORS: Record<DiagLevel, string> = {
   info: "var(--text-muted, #888)",
-  warn: "var(--warning, #d9a86c)",
+  warn: "var(--warn-fg)",
   error: "var(--accent, #c66)",
 };
 
@@ -217,8 +218,11 @@ export function DiagnosticsPanel({ open, onClose }: Props) {
   const sourceOptions = useMemo(() => {
     const set = new Set<string>();
     for (const e of entries) set.add(e.source);
+    // Keep the chosen filter listed, so the dropdown never reads "any" while
+    // rows are still filtered.
+    if (source) set.add(source);
     return Array.from(set).sort();
-  }, [entries]);
+  }, [entries, source]);
 
   const filtered = useMemo(() => {
     const src = source.trim();
@@ -594,8 +598,18 @@ export function DiagnosticsPanel({ open, onClose }: Props) {
             <a
               className="diag-report-link"
               href="https://github.com/Jeritano/FrogLips/issues/new"
-              target="_blank"
-              rel="noreferrer"
+              onClick={(e) => {
+                // The webview does not follow links itself.
+                e.preventDefault();
+                void api.openExternal(e.currentTarget.href).catch((err) =>
+                  logDiag({
+                    level: "warn",
+                    source: "diagnostics",
+                    message: "couldn't open the issue page",
+                    detail: err,
+                  }),
+                );
+              }}
               title="Open a new issue on GitHub. The diagnostics bundle masks keys and personal fields; review it before attaching."
             >
               Report an issue ↗

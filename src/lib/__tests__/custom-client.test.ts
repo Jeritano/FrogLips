@@ -164,3 +164,34 @@ describe("streamCustomAgentChat tool-less route", () => {
     expect(toolMsg?.tool_call_id).toBe("call_1");
   });
 });
+
+describe("streamCustomChat request", () => {
+  it("carries attached images", async () => {
+    const gen = streamCustomChat("backend-1", [
+      { conversation_id: 1, role: "user", content: "what is this", images: [{ mime: "image/png", base64: "AA==", size_bytes: 1 }] },
+    ]);
+    const first = gen.next();
+    for (let i = 0; i < 50 && !resolveReq; i++) await tick();
+    const args = vi.mocked(api.customChatStream).mock.calls[0][0] as unknown as {
+      messages: { content: unknown }[];
+    };
+    expect(args.messages[0].content).toEqual([
+      { type: "text", text: "what is this" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+    ]);
+    fire("custom-done", "custom-", null);
+    resolveReq!();
+    await first;
+    await gen.return(undefined);
+  });
+
+  it("sends nothing when already stopped", async () => {
+    Object.assign(api, { customCancel: vi.fn(async () => {}) });
+    const ctrl = new AbortController();
+    ctrl.abort();
+    for await (const c of streamCustomChat("backend-1", MSGS, { signal: ctrl.signal })) {
+      if (c.done) break;
+    }
+    expect(api.customChatStream).not.toHaveBeenCalled();
+  });
+});

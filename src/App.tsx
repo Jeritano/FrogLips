@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import {
   Activity,
   lazy,
@@ -51,7 +52,6 @@ import { applyAllAppearance } from "./lib/appearance";
 import { applyBubbleColor } from "./lib/bubble-color";
 import { configureMemory } from "./lib/memory-client";
 import { logDiag } from "./lib/diagnostics";
-import pkg from "../package.json";
 import { useModalA11y } from "./lib/use-modal-a11y";
 import { useTauriEvent } from "./hooks/useTauriEvent";
 import { useUpdateCheck } from "./hooks/useUpdateCheck";
@@ -84,6 +84,9 @@ import {
   useRoundtableRun,
 } from "./lib/roundtable/run-context";
 import { SettingsProvider } from "./contexts/SettingsContext";
+import { announce } from "./lib/announce";
+import { parseTags } from "./lib/conversation-tags";
+import "./App.css";
 
 type ViewId =
   | "chat"
@@ -93,17 +96,6 @@ type ViewId =
   | "roundtable"
   | "messaging";
 
-/**
- * Top-of-sidebar nav for the primary surfaces: Chat, Table
- * (Roundtable), Flows (Workflows), Tools (MCP). Per-tab activity dots
- * ride on the tab (workflow running, roundtable running) without
- * disturbing layout.
- *
- * Subscribes to `useWorkflowRunControl()` so the workflow-running dot
- * updates on run start/stop without re-rendering on every streamed
- * token (the per-card delta surface lives in a different context).
- * Audit H7 (2026-05-27).
- */
 /** Top-level views, in sidebar nav order. */
 const NAV_ITEMS: { id: ViewId; label: string; icon: React.ReactNode }[] = [
   // Flows leads the nav — orchestrating small local models is the headline.
@@ -124,6 +116,16 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: React.ReactNode }[] = [
 ];
 
 /**
+ * Top-of-sidebar nav for the primary surfaces: Chat, Table
+ * (Roundtable), Flows (Workflows), Tools (MCP). Per-tab activity dots
+ * ride on the tab (workflow running, roundtable running) without
+ * disturbing layout.
+ *
+ * Subscribes to `useWorkflowRunControl()` so the workflow-running dot
+ * updates on run start/stop without re-rendering on every streamed
+ * token (the per-card delta surface lives in a different context).
+ * Audit H7 (2026-05-27).
+ *
  * Stacked view-nav buttons at the top of the conversation sidebar — one
  * full-width button per view (icon + label). Replaced the horizontal
  * segmented control, which clipped once there were several views in the
@@ -172,9 +174,6 @@ function ViewNav({
     </div>
   );
 }
-import { announce } from "./lib/announce";
-import { parseTags } from "./lib/conversation-tags";
-import "./App.css";
 
 // Heavy panels that aren't needed for first paint: lazy-load so they ship in
 // their own chunks. Each is gated behind a user action (sidebar button / fork
@@ -409,6 +408,8 @@ function App() {
   const availableUpdate = useUpdateCheck();
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
+  // The toast dismisses itself right after its action; that one is ignored.
+  const keepUpdateToast = useRef(false);
   const [forkTreeOpen, setForkTreeOpen] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [aboutYouOpen, setAboutYouOpen] = useState(false);
@@ -519,10 +520,6 @@ function App() {
     // and on a fresh install both could race setWizardOpen. Guard each
     // async branch so stale results from a prior mount drop silently.
     let ignored = false;
-    // Window uses macOS Overlay title-bar style + hiddenTitle, so the OS
-    // chrome only renders the traffic lights. `pkg` stays imported so the
-    // version is available for the in-app footer.
-    void pkg;
     refreshStatus();
     refreshConversations();
     // First-run gate: ask Rust whether the wizard has been completed before.
@@ -636,6 +633,8 @@ function App() {
     "conversation-updated",
     useCallback(() => {
       refreshConversations().catch(() => {});
+      // An import sends this too and may have added memories: recount.
+      setMemoryTick((t) => t + 1);
     }, []),
   );
 
@@ -766,11 +765,7 @@ function App() {
       }
       if (key === "l") {
         e.preventDefault();
-        // Click the Browse & download models option in picker
-        const lib = document.querySelector<HTMLButtonElement>(
-          "[data-shortcut='open-library']",
-        );
-        lib?.click();
+        openModelLibrary();
         return;
       }
       if (key === "k") {
@@ -843,6 +838,20 @@ function App() {
         detail: err,
       });
     }
+  }
+
+  // The model picker is hidden outside Chat, where clicking or focusing it
+  // would show nothing: go there first.
+  function inModelPicker(shortcut: string, use: (el: HTMLElement) => void) {
+    flushSync(() => setView("chat"));
+    const el = document.querySelector<HTMLElement>(
+      `[data-shortcut='${shortcut}']`,
+    );
+    if (el) use(el);
+  }
+
+  function openModelLibrary() {
+    inModelPicker("open-library", (el) => el.click());
   }
 
   function newChat() {
@@ -935,19 +944,13 @@ function App() {
       {
         id: "focus-model",
         label: "Focus model picker",
-        run: () =>
-          document
-            .querySelector<HTMLElement>("[data-shortcut='focus-model']")
-            ?.focus(),
+        run: () => inModelPicker("focus-model", (el) => el.focus()),
       },
       {
         id: "open-library",
         label: "Browse & download models",
         hint: "⌘L",
-        run: () =>
-          document
-            .querySelector<HTMLButtonElement>("[data-shortcut='open-library']")
-            ?.click(),
+        run: openModelLibrary,
       },
       {
         id: "open-settings",
@@ -1080,8 +1083,8 @@ function App() {
             alignItems: "flex-start",
             gap: 8,
             padding: "8px 12px",
-            background: "var(--warning-bg, rgba(217,168,108,0.14))",
-            borderBottom: "1px solid var(--warning, #d9a86c)",
+            background: "var(--warn-bg)",
+            borderBottom: "1px solid var(--warn-border)",
             backdropFilter: "blur(8px)",
             color: "var(--text, inherit)",
             fontSize: 13,
@@ -1091,7 +1094,7 @@ function App() {
           <AlertTriangle
             size={15}
             aria-hidden="true"
-            style={{ flexShrink: 0, marginTop: 1, color: "var(--warning, #d9a86c)" }}
+            style={{ flexShrink: 0, marginTop: 1, color: "var(--warn-fg)" }}
           />
           <div style={{ flex: 1, minWidth: 0 }}>
             {dbNotice.kind === "unavailable" ? (
@@ -1816,7 +1819,12 @@ function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         actions={paletteActions}
-        conversations={conversations}
+        // A chat in its undo window is already deleted to the user.
+        conversations={
+          pendingDelete
+            ? conversations.filter((c) => c.id !== pendingDelete.conv.id)
+            : conversations
+        }
         onOpenConversation={onPaletteOpenConversation}
       />
       {/* First-run guided tour (W5B). Self-gating: auto-opens once for a fresh
@@ -1874,6 +1882,8 @@ function App() {
               }
               setWizardOpen(false);
               if (samplePrompt) {
+                // The composer is on the Chat page.
+                setView("chat");
                 // Defer until the wizard has fully unmounted so ChatInput is
                 // mounted and listening. The composer focuses + selects on
                 // prefill internally.
@@ -1902,8 +1912,11 @@ function App() {
           />
         </Suspense>
       )}
+      <div className="toast-stack">
       {pendingDelete && (
         <Toast
+          // A new one per delete, so each gets the full undo window.
+          key={pendingDelete.conv.id}
           message={`Conversation "${pendingDelete.conv.title}" deleted`}
           actionLabel="Undo"
           onAction={undoDelete}
@@ -1931,15 +1944,28 @@ function App() {
           }
           actionLabel={updateInstalling ? undefined : "Update & restart"}
           onAction={() => {
+            keepUpdateToast.current = true;
             setUpdateInstalling(true);
-            void availableUpdate
-              .install()
-              .catch(() => setUpdateInstalling(false));
+            void availableUpdate.install().catch((e) => {
+              setUpdateInstalling(false);
+              setUpdateDismissed(false);
+              logDiag({
+                level: "warn",
+                source: "updater",
+                message: "update install failed",
+                detail: e,
+              });
+              setErr(`Update failed: ${e}`);
+            });
           }}
-          onDismiss={() => setUpdateDismissed(true)}
+          onDismiss={() => {
+            if (keepUpdateToast.current) keepUpdateToast.current = false;
+            else setUpdateDismissed(true);
+          }}
           durationMs={3_600_000}
         />
       )}
+      </div>
       <LiveRegion />
     </div>
   );

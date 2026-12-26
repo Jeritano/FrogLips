@@ -19,6 +19,8 @@ import {
   getBubbleColor,
   setBubbleColor,
 } from "../lib/bubble-color";
+import { ALL_MCP_TOOLS } from "../lib/agent-loop/allowlist";
+import { TOOL_REGISTRY } from "../lib/agent-loop/tool-registry";
 
 // AuditLog only renders inside the agent-settings disclosure (gear icon
 // while agent mode is on). Lazy-loaded so first paint of the chat
@@ -74,7 +76,7 @@ const ALL_TOOL_NAMES = [
 /**
  * Curated, low-risk tool subset surfaced in Simple mode (W5B). These are the
  * read-only / inspect-only tools a beginner reaches for first; the full
- * 47-tool grid (writes, shell, subagents, AppleScript, …) stays one click away
+ * tool grid (writes, shell, subagents, AppleScript, …) stays one click away
  * behind the "Advanced" expander, so nothing is removed — only de-emphasized.
  */
 const SIMPLE_TOOL_NAMES: readonly string[] = [
@@ -156,6 +158,20 @@ export function AgentSettingsPanel({
   const gridTools: readonly string[] = showAdvanced
     ? ALL_TOOL_NAMES
     : SIMPLE_TOOL_NAMES;
+  // An empty allowlist means every tool. Unticking one then has to list all
+  // the others, including MCP tools and those the grid does not show.
+  const toggleTool = (name: string) => {
+    if (agent.allowlist.length === 0) {
+      for (const d of TOOL_REGISTRY) {
+        if (d.name !== name) agent.toggleAllowed(d.name);
+      }
+      agent.toggleAllowed(ALL_MCP_TOOLS);
+      return;
+    }
+    // Removing the last one would leave the empty list, which allows all.
+    if (agent.allowlist.length === 1 && agent.allowlist[0] === name) return;
+    agent.toggleAllowed(name);
+  };
   return (
     <div className="agent-settings" data-testid="agent-settings-panel">
       <div className="agent-settings-row">
@@ -327,7 +343,7 @@ export function AgentSettingsPanel({
               <input
                 type="checkbox"
                 checked={enabled}
-                onChange={() => agent.toggleAllowed(n)}
+                onChange={() => toggleTool(n)}
               />
               {n}
             </label>
@@ -339,7 +355,7 @@ export function AgentSettingsPanel({
           Reset to all enabled
         </button>
       )}
-      {/* Simple mode: a single expander reveals the full 47-tool grid and the
+      {/* Simple mode: a single expander reveals the full tool grid and the
           advanced rows. Nothing is removed — only one click away. */}
       {simpleMode && (
         <button

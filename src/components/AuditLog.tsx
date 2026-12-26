@@ -96,8 +96,9 @@ export function AuditLog() {
     setErr(null);
     try {
       const n = await api.agentAuditPurge(purgeDays);
-      setErr(`Purged ${n} rows older than ${purgeDays}d.`);
+      // After the refresh, which clears the message line; its error wins.
       await refresh();
+      setErr((e) => e ?? `Purged ${n} rows older than ${purgeDays}d.`);
     } catch (e) {
       setErr(`Purge failed: ${e}`);
     } finally {

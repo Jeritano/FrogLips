@@ -137,4 +137,16 @@ describe("AuditLog", () => {
       "No audit rows.",
     );
   });
+
+  it("says how many rows a purge removed", async () => {
+    apiMocks.agentAuditPurge.mockResolvedValueOnce(4);
+    await mountOpen();
+    const purgeBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Purge",
+    ) as HTMLButtonElement;
+    await act(async () => purgeBtn.click());
+    expect(container.querySelector(".audit-log-err")?.textContent).toContain(
+      "Purged 4 rows",
+    );
+  });
 });

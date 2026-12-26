@@ -66,3 +66,34 @@ describe("a system prompt held from an imported backup", () => {
     done();
   });
 });
+
+describe("edits to the parameters", () => {
+  it("are saved by the imported prompt buttons and by closing", async () => {
+    const { el, q, done } = await mount("Be brief.");
+    const onSave = vi.fn<(p: ConversationParams) => void>();
+    const onClose = vi.fn();
+    done();
+    const root = createRoot(el);
+    const params: ConversationParams = {
+      temperature: null,
+      top_p: null,
+      max_tokens: null,
+      system_prompt: null,
+      imported_system_prompt: "Be brief.",
+    };
+    await act(async () =>
+      root.render(
+        <ParamsPanel params={params} onSave={onSave} onClose={onClose} />,
+      ),
+    );
+    await act(async () => q("param-imported-accept")!.click());
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({ system_prompt: "Be brief." }),
+    );
+    onSave.mockClear();
+    await act(async () => q("params-panel-close")!.click());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+});

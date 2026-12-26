@@ -28,19 +28,55 @@ const EMPTY: UserProfile = {
   response_style: "",
 };
 
+const utf8 = new TextEncoder();
+const byteLength = (s: string) => utf8.encode(s).length;
+
+/** `next` cut down to `max` UTF-8 bytes (what Rust measures) by shortening the
+ *  text just inserted, so what was already in the field stays. */
+function fitBytes(prev: string, next: string, max: number): string {
+  if (byteLength(next) <= max) return next;
+  const a = Array.from(prev);
+  const b = Array.from(next);
+  const shorter = Math.min(a.length, b.length);
+  let head = 0;
+  while (head < shorter && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < shorter - head && a[a.length - 1 - tail] === b[b.length - 1 - tail])
+    tail++;
+  const start = b.slice(0, head).join("");
+  const end = b.slice(b.length - tail).join("");
+  let room = max - byteLength(start) - byteLength(end);
+  let added = "";
+  for (const ch of b.slice(head, b.length - tail)) {
+    room -= byteLength(ch);
+    if (room < 0) break;
+    added += ch;
+  }
+  return room < 0 || added ? start + added + end : prev;
+}
+
+type TextKey = Exclude<keyof UserProfile, "enabled">;
+
 /**
  * "About You" — the explicit, user-authored profile (the Custom Instructions
  * pattern). What the user enters here is formatted into a system-prompt block
- * injected into every chat and workflow agent run, so the model knows who it
- * is talking to. Stored locally in settings.json; never auto-populated.
+ * injected into chats (not into flow cards), so the model knows who it is
+ * talking to. Stored locally in settings.json; never auto-populated.
  */
 export function AboutYouModal({ onClose }: Props) {
   const modalRef = useRef<HTMLDivElement>(null);
-  useModalA11y({ open: true, onClose, containerRef: modalRef });
+  const [saving, setSaving] = useState(false);
+  // Escape, the X and the backdrop wait for a save in progress.
+  const close = () => {
+    if (!saving) onClose();
+  };
+  useModalA11y({ open: true, onClose: close, containerRef: modalRef });
+  // The box was ticked or unticked by hand, or a saved profile has text: in
+  // both cases Save keeps the box as shown.
+  const keepEnabledRef = useRef(false);
 
   const [profile, setProfile] = useState<UserProfile>(EMPTY);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const getSettings = useSettingsGetter();
   const updateSettings = useUpdateSettings();
@@ -50,8 +86,16 @@ export function AboutYouModal({ onClose }: Props) {
     let cancelled = false;
     getSettings()
       .then((s) => {
-        if (!cancelled && s.user_profile)
-          setProfile({ ...EMPTY, ...s.user_profile });
+        if (!cancelled && s.user_profile) {
+          const p = { ...EMPTY, ...s.user_profile };
+          if (
+            [p.name, p.occupation, p.location, p.about, p.response_style].some(
+              (v) => v?.trim(),
+            )
+          )
+            keepEnabledRef.current = true;
+          setProfile(p);
+        }
       })
       .catch((e) =>
         logDiag({
@@ -71,6 +115,10 @@ export function AboutYouModal({ onClose }: Props) {
 
   function set<K extends keyof UserProfile>(key: K, value: UserProfile[K]) {
     setProfile((p) => ({ ...p, [key]: value }));
+  }
+
+  function setText(key: TextKey, value: string, max: number) {
+    setProfile((p) => ({ ...p, [key]: fitBytes(p[key] ?? "", value, max) }));
   }
 
   async function handleSave() {
@@ -94,11 +142,10 @@ export function AboutYouModal({ onClose }: Props) {
         about ||
         responseStyle
       );
-      // Foot-gun fix: if the user typed anything at all, treat saving as an
-      // intent to use the profile. They can still uncheck the box later.
-      // An entirely blank save leaves enabled at whatever it was so an
-      // explicit disable still sticks.
-      const effectiveEnabled = profile.enabled || hasAnyContent;
+      // Filling in an empty profile turns it on, unless the box was touched.
+      const effectiveEnabled = keepEnabledRef.current
+        ? profile.enabled
+        : profile.enabled || hasAnyContent;
       await updateSettings({
         user_profile: {
           enabled: effectiveEnabled,
@@ -120,7 +167,7 @@ export function AboutYouModal({ onClose }: Props) {
     <div
       className="memories-overlay"
       onClick={(e) => {
-        if (isBackdropClick(e)) onClose();
+        if (isBackdropClick(e)) close();
       }}
       role="dialog"
       aria-modal="true"
@@ -130,9 +177,10 @@ export function AboutYouModal({ onClose }: Props) {
         <div className="memories-modal-header">
           <span>About You</span>
           <button
-            onClick={onClose}
+            onClick={close}
             aria-label="Close"
             className="memories-close"
+            disabled={saving}
           >
             <X size={16} />
           </button>
@@ -153,7 +201,10 @@ export function AboutYouModal({ onClose }: Props) {
               <input
                 type="checkbox"
                 checked={profile.enabled}
-                onChange={(e) => set("enabled", e.target.checked)}
+                onChange={(e) => {
+                  keepEnabledRef.current = true;
+                  set("enabled", e.target.checked);
+                }}
               />
               Use my profile in chats
             </label>
@@ -164,7 +215,7 @@ export function AboutYouModal({ onClose }: Props) {
                 type="text"
                 maxLength={SHORT_MAX}
                 value={profile.name ?? ""}
-                onChange={(e) => set("name", e.target.value)}
+                onChange={(e) => setText("name", e.target.value, SHORT_MAX)}
                 placeholder="e.g. Alex"
               />
             </label>
@@ -175,7 +226,7 @@ export function AboutYouModal({ onClose }: Props) {
                 type="text"
                 maxLength={SHORT_MAX}
                 value={profile.occupation ?? ""}
-                onChange={(e) => set("occupation", e.target.value)}
+                onChange={(e) => setText("occupation", e.target.value, SHORT_MAX)}
                 placeholder="e.g. Cybersecurity engineer"
               />
             </label>
@@ -186,7 +237,7 @@ export function AboutYouModal({ onClose }: Props) {
                 type="text"
                 maxLength={SHORT_MAX}
                 value={profile.location ?? ""}
-                onChange={(e) => set("location", e.target.value)}
+                onChange={(e) => setText("location", e.target.value, SHORT_MAX)}
                 placeholder="e.g. Ohio, United States"
               />
             </label>
@@ -197,7 +248,7 @@ export function AboutYouModal({ onClose }: Props) {
                 rows={4}
                 maxLength={LONG_MAX}
                 value={profile.about ?? ""}
-                onChange={(e) => set("about", e.target.value)}
+                onChange={(e) => setText("about", e.target.value, LONG_MAX)}
                 placeholder="Projects, expertise, preferences, goals…"
               />
             </label>
@@ -208,7 +259,7 @@ export function AboutYouModal({ onClose }: Props) {
                 rows={3}
                 maxLength={LONG_MAX}
                 value={profile.response_style ?? ""}
-                onChange={(e) => set("response_style", e.target.value)}
+                onChange={(e) => setText("response_style", e.target.value, LONG_MAX)}
                 placeholder="e.g. Be concise and direct. Skip preamble. Show code first."
               />
             </label>

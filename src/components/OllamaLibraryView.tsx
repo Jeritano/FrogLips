@@ -335,15 +335,17 @@ function ModelRow({
     offline && entry.capabilities.includes("cloud")
       ? resolveCloudPullId(entry.name, entry.sizes)
       : entry.name;
-  const installed = installedOllama.filter(
-    (m) => m.id === entry.name || m.id.split(":")[0] === entry.name.split(":")[0],
-  );
-  const mine = pulling !== null && pulling.split(":")[0] === entry.name.split(":")[0];
+  // A built-in list entry names one size (`qwen3:8b`), so only that tag is
+  // this card's; a search result names the whole family.
+  const isMine = (id: string) =>
+    entry.name.includes(":")
+      ? id === pullId || withTag(id) === entry.name
+      : id.split(":")[0] === entry.name;
+  const installed = installedOllama.filter((m) => isMine(m.id));
+  const mine = pulling !== null && isMine(pulling);
   const progress =
     mine && view.pullProgress?.name === pulling ? view.pullProgress : null;
-  const err = [...errors].find(
-    ([id]) => id.split(":")[0] === entry.name.split(":")[0],
-  )?.[1];
+  const err = [...errors].find(([id]) => isMine(id))?.[1];
 
   function toggleVersions() {
     if (tags !== null) {
@@ -551,7 +553,13 @@ function synthesizeFromFallback(
     // Map the curated tags onto the live capability vocabulary so filtering
     // still works. Unknown tags get dropped (they'd never match a filter).
     const knownCaps = new Set(Object.keys(CAP_COLORS));
-    const caps = c.tags.filter((t) => knownCaps.has(t));
+    const renamed: Record<string, string> = {
+      embed: "embedding",
+      reasoning: "thinking",
+    };
+    const caps = [...new Set(c.tags.map((t) => renamed[t] ?? t))].filter((t) =>
+      knownCaps.has(t),
+    );
     return {
       name: c.id,
       description: c.desc,

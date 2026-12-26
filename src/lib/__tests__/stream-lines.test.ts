@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { readLines } from "../stream-lines";
+import { describe, expect, it, vi } from "vitest";
+import { iterLines, readLines } from "../stream-lines";
 
 /** A reader over a ReadableStream that emits each chunk as a Uint8Array. */
 function readerFor(chunks: string[]): ReadableStreamDefaultReader<Uint8Array> {
@@ -102,5 +102,17 @@ describe("readLines", () => {
     await readLines(reader, () => {});
     // Lock released — a fresh getReader() must succeed.
     expect(() => stream.getReader()).not.toThrow();
+  });
+});
+
+describe("iterLines", () => {
+  it("releases the reader when the consumer stops early", async () => {
+    const reader = readerFor(["a\nb\n"]);
+    const release = vi.spyOn(reader, "releaseLock");
+    for await (const line of iterLines(reader)) {
+      expect(line).toBe("a");
+      break;
+    }
+    expect(release).toHaveBeenCalled();
   });
 });

@@ -210,10 +210,10 @@ export interface AgentRunOptions {
   onStatusChange: (status: AgentStatus) => void;
   onMetrics?: (m: AgentMetrics) => void;
   /**
-   * Optional durable per-iteration checkpoint hook (item 4A). Fires ONCE per
-   * agent iteration, after that turn's tool-results have settled and before the
-   * next "thinking" status, with the run's agent turns so far (system/user
-   * turns excluded). Interactive sends wire this to `api.agentRunCheckpoint`
+   * Optional durable checkpoint hook (item 4A). Fires after a turn's
+   * tool-results have settled, at most once per 4 new turns or 4 seconds, and
+   * once more when the run exits, with this run's agent turns so far (system,
+   * user and earlier-history turns excluded). Interactive sends wire this to `api.agentRunCheckpoint`
    * so an interrupted long run leaves a durable shadow record.
    *
    * ABSENT (the default — subagents, flows, and tests set nothing) makes the

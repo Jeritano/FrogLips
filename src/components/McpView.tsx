@@ -11,6 +11,8 @@ import {
   normalizeServerName,
   isRemoteConfig,
   errorText,
+  quoteArg,
+  splitArgs,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -76,6 +78,19 @@ function packageLaunch(
   }
 }
 
+/** True when `c` is the server this registry entry would add. The name alone
+ *  does not say: different entries often end in the same word. */
+function isEntryConfig(c: McpServerConfig, e: McpRegistryEntry): boolean {
+  if (e.transport === "remote") return !!e.remote_url && c.url === e.remote_url;
+  const launch = packageLaunch(e);
+  return (
+    !!launch &&
+    !c.url &&
+    c.command === launch.command &&
+    (c.args ?? []).includes(e.package_name!)
+  );
+}
+
 /** What the user has to fill in before a package can start, if anything. */
 function stillNeeded(e: McpRegistryEntry): string | null {
   const values = e.package_args.filter((a) => a.startsWith("<"));
@@ -105,7 +120,33 @@ export function McpView() {
   const [servers, setServers] = useState<McpServerInfo[]>([]);
   const [tools, setTools] = useState<Record<string, string[]>>({});
   const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // Names of the servers with a start, stop or add in progress.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const markBusy = useCallback((name: string, on: boolean) => {
+    setBusy((had) => {
+      const next = new Set(had);
+      if (on) next.add(name);
+      else next.delete(name);
+      return next;
+    });
+  }, []);
+  // Saves run one at a time, each from the list as it is by then: an add can
+  // take minutes, and a server removed meanwhile must stay removed.
+  const configsRef = useRef(configs);
+  configsRef.current = configs;
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const changeConfigs = useCallback(
+    (change: (list: McpServerConfig[]) => Promise<McpServerConfig[]>) => {
+      const run = saveQueue.current.then(async () => {
+        const next = await change(configsRef.current);
+        configsRef.current = next;
+        setConfigs(next);
+      });
+      saveQueue.current = run.catch(() => undefined);
+      return run;
+    },
+    [],
+  );
   const removeConfirm = useTwoClickConfirm();
   const getSettings = useSettingsGetter();
   const updateSettings = useUpdateSettings();
@@ -266,7 +307,7 @@ export function McpView() {
 
   const startConfig = useCallback(
     async (cfg: McpServerConfig) => {
-      setBusy(cfg.name);
+      markBusy(cfg.name, true);
       setErr(null);
       try {
         // Remote restart: Rust attaches a token only if it was saved for
@@ -278,25 +319,25 @@ export function McpView() {
           `Start '${cfg.name}': ${e instanceof Error ? e.message : String(e)}`,
         );
       } finally {
-        setBusy(null);
+        markBusy(cfg.name, false);
       }
     },
-    [refresh],
+    [markBusy, refresh],
   );
 
   const stopServer = useCallback(
     async (name: string) => {
-      setBusy(name);
+      markBusy(name, true);
       try {
         await api.mcpStopServer(name);
         await refresh();
       } catch (e) {
         setErr(String(e));
       } finally {
-        setBusy(null);
+        markBusy(name, false);
       }
     },
-    [refresh],
+    [markBusy, refresh],
   );
 
   // Saves first, then stops the server and deletes its stored credentials.
@@ -304,13 +345,15 @@ export function McpView() {
     async (cfg: McpServerConfig) => {
       setErr(null);
       try {
-        setConfigs(await removeMcpConfig(configs, cfg.name, updateSettings));
+        await changeConfigs((list) =>
+          removeMcpConfig(list, cfg.name, updateSettings),
+        );
       } catch (e) {
         setErr(`Couldn't remove '${cfg.name}': ${errorText(e)}`);
       }
       await refresh();
     },
-    [configs, refresh, updateSettings],
+    [changeConfigs, refresh, updateSettings],
   );
 
   // Add a server from the manual/prefilled form.
@@ -321,14 +364,13 @@ export function McpView() {
       setErr(`A server named '${name}' already exists.`);
       return;
     }
-    setBusy(name);
+    markBusy(name, true);
     setErr(null);
     try {
       let cfg: McpServerConfig;
       if (form.kind === "remote") {
         if (!form.url.trim()) {
           setErr("Remote URL required.");
-          setBusy(null);
           return;
         }
         await api.mcpStartRemoteServer(
@@ -338,7 +380,7 @@ export function McpView() {
         );
         cfg = { name, command: "", url: form.url.trim(), enabled: true };
       } else {
-        const args = form.args.trim() ? form.args.trim().split(/\s+/) : [];
+        const args = splitArgs(form.args);
         let env: Record<string, string> | undefined;
         if (form.env.trim()) {
           try {
@@ -352,13 +394,11 @@ export function McpView() {
               Array.isArray(parsed)
             ) {
               setErr("Env must be a JSON object.");
-              setBusy(null);
               return;
             }
             env = parsed as Record<string, string>;
           } catch {
             setErr("Env must be a JSON object.");
-            setBusy(null);
             return;
           }
         }
@@ -366,7 +406,9 @@ export function McpView() {
         cfg = { name, command: form.command.trim(), args, env, enabled: true };
       }
       try {
-        setConfigs(await saveStartedConfig(configs, cfg, updateSettings));
+        await changeConfigs((list) =>
+          saveStartedConfig(list, cfg, updateSettings),
+        );
       } catch (e) {
         setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
         await refresh();
@@ -377,9 +419,9 @@ export function McpView() {
     } catch (e) {
       setErr(errorText(e));
     } finally {
-      setBusy(null);
+      markBusy(name, false);
     }
-  }, [form, configs, refresh, updateSettings]);
+  }, [form, configs, changeConfigs, markBusy, refresh, updateSettings]);
 
   // One-click OAuth: authorize a remote server in the browser — no API key.
   const submitOauth = useCallback(async () => {
@@ -393,14 +435,14 @@ export function McpView() {
       setErr("Remote URL required.");
       return;
     }
-    setBusy(name);
+    markBusy(name, true);
     setErr(null);
     try {
       await api.mcpOauthConnect(name, form.url.trim());
       try {
-        setConfigs(
-          await saveStartedConfig(
-            configs,
+        await changeConfigs((list) =>
+          saveStartedConfig(
+            list,
             { name, command: "", url: form.url.trim(), enabled: true },
             updateSettings,
           ),
@@ -415,13 +457,16 @@ export function McpView() {
     } catch (e) {
       setErr(errorText(e));
     } finally {
-      setBusy(null);
+      markBusy(name, false);
     }
-  }, [form, configs, refresh, updateSettings]);
+  }, [form, configs, changeConfigs, markBusy, refresh, updateSettings]);
 
   // One-click add from a registry card.
   const addFromEntry = useCallback((e: McpRegistryEntry) => {
-    const name = deriveName(e.id);
+    const base = deriveName(e.id);
+    let name = base;
+    for (let n = 2; configsRef.current.some((c) => c.name === name); n++)
+      name = normalizeServerName(`${base.slice(0, 60)}-${n}`);
     if (e.transport === "remote" && e.remote_url) {
       // Open the form so the user can paste a token if needed.
       setForm({
@@ -460,7 +505,7 @@ export function McpView() {
       kind: "stdio",
       name,
       command: launch.command,
-      args: launch.args.join(" "),
+      args: launch.args.map(quoteArg).join(" "),
       env: e.env_required.length
         ? JSON.stringify(Object.fromEntries(e.env_required.map((v) => [v, ""])))
         : "",
@@ -618,7 +663,7 @@ export function McpView() {
                 onChange={(e) => setForm({ ...form, command: e.target.value })}
               />
               <Input
-                placeholder="args (space-separated, e.g. -y @modelcontextprotocol/server-filesystem ~/dir)"
+                placeholder="args (space-separated; quote one with spaces, e.g. -y @modelcontextprotocol/server-filesystem ~/dir)"
                 value={form.args}
                 onChange={(e) => setForm({ ...form, args: e.target.value })}
               />
@@ -640,19 +685,19 @@ export function McpView() {
               size="sm"
               variant="primary"
               onClick={() => void submitForm()}
-              disabled={busy !== null}
+              disabled={busy.size > 0}
             >
-              {busy ? "Connecting…" : "Connect"}
+              {busy.size > 0 ? "Connecting…" : "Connect"}
             </Button>
             {form.kind === "remote" && (
               <Button
                 size="sm"
                 variant="secondary"
                 onClick={() => void submitOauth()}
-                disabled={busy !== null}
+                disabled={busy.size > 0}
                 title="Authorize in your browser — no API key needed (if the server supports OAuth)"
               >
-                {busy ? (
+                {busy.size > 0 ? (
                   <Spinner label="Authorizing" />
                 ) : (
                   <>
@@ -705,7 +750,7 @@ export function McpView() {
                       size="sm"
                       variant="ghost"
                       onClick={() => void stopServer(cfg.name)}
-                      disabled={busy === cfg.name}
+                      disabled={busy.has(cfg.name)}
                     >
                       Stop
                     </Button>
@@ -714,10 +759,10 @@ export function McpView() {
                       size="sm"
                       variant="secondary"
                       onClick={() => void startConfig(cfg)}
-                      disabled={busy === cfg.name}
-                      aria-busy={busy === cfg.name}
+                      disabled={busy.has(cfg.name)}
+                      aria-busy={busy.has(cfg.name)}
                     >
-                      {busy === cfg.name ? (
+                      {busy.has(cfg.name) ? (
                         <Spinner label="Starting" />
                       ) : (
                         "Start"
@@ -729,7 +774,7 @@ export function McpView() {
                     variant={
                       removeConfirm.armed === cfg.name ? "danger" : "ghost"
                     }
-                    disabled={busy === cfg.name}
+                    disabled={busy.has(cfg.name)}
                     onClick={() =>
                       removeConfirm.request(
                         cfg.name,
@@ -792,9 +837,7 @@ export function McpView() {
           ) : (
             <div className="mcp-cards">
               {entries.map((e) => {
-                const installed = configs.some(
-                  (c) => c.name === deriveName(e.id),
-                );
+                const installed = configs.some((c) => isEntryConfig(c, e));
                 const launch =
                   e.transport === "package" ? packageLaunch(e) : null;
                 const canAdd = e.transport === "remote" || launch !== null;

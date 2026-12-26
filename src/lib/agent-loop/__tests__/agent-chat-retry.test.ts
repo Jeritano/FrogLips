@@ -430,3 +430,31 @@ describe("streamAgentChat — custom/OpenRouter 5xx retry (Rust StatusCode Displ
     expect(customMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Ollama failures", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("throws an error line that arrives in the stream", async () => {
+    const lines =
+      JSON.stringify({ message: { content: "part" } }) +
+      "\n" +
+      JSON.stringify({ error: "runner crashed" }) +
+      "\n";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(lines, { status: 200 })));
+    await expect(
+      streamAgentChat(baseOpts(), MSGS, [], new AbortController().signal, () => {}, () => {}),
+    ).rejects.toThrow("runner crashed");
+  });
+
+  it("keeps chat text out of the log for a rejected request", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("bad", { status: 400 })));
+    const msgs: Message[] = [{ conversation_id: 1, role: "user", content: "private words" }];
+    await expect(
+      streamAgentChat(baseOpts(), msgs, [], new AbortController().signal, () => {}, () => {}),
+    ).rejects.toThrow("Ollama 400");
+    expect(log).toHaveBeenCalled();
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private words");
+    log.mockRestore();
+  });
+});

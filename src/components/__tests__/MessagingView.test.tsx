@@ -19,6 +19,9 @@ vi.mock("../../lib/tauri-api", () => ({
   api: {
     messagingHasToken: vi.fn(async () => true),
     messagingStatus: vi.fn(async () => []),
+    messagingSetToken: vi.fn(async () => undefined),
+    messagingValidate: vi.fn(async () => "bot"),
+    messagingStart: vi.fn(async () => undefined),
     openExternal: vi.fn(async () => undefined),
   },
 }));
@@ -70,5 +73,49 @@ describe("MessagingView field headings", () => {
     const at = await headingsOfFields("matrix");
     expect(at["Homeserver URL"]).toBe("Required");
     expect(Object.values(at)).not.toContain("Optional");
+  });
+});
+
+describe("MessagingView settings refresh", () => {
+  it("keeps the typed secret and drafts, and lets an enabled channel be switched off", async () => {
+    const before = stored.settings;
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => root.render(<MessagingView />));
+    const type = async (testid: string, value: string) => {
+      const el = container.querySelector<HTMLInputElement>(
+        `[data-testid="${testid}"]`,
+      )!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        )!.set!.call(el, value);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return el;
+    };
+    await type("messaging-token-input", "test-secret");
+    await type("messaging-allowed-input", "123");
+    // Another settings write hands back a new blob.
+    stored.settings = { messaging: { email: { auth_serv_id: "mx.example.net" } } };
+    await act(async () => root.render(<MessagingView />));
+    const value = (testid: string) =>
+      container.querySelector<HTMLInputElement>(`[data-testid="${testid}"]`)!.value;
+    expect(value("messaging-token-input")).toBe("test-secret");
+    expect(value("messaging-allowed-input")).toBe("123");
+
+    stored.settings = {
+      messaging: { telegram: { enabled: true } },
+    } as unknown as typeof before;
+    await act(async () => root.render(<MessagingView />));
+    expect(
+      container.querySelector<HTMLInputElement>('[data-testid="messaging-enable"]')!
+        .disabled,
+    ).toBe(false);
+    act(() => root.unmount());
+    container.remove();
+    stored.settings = before;
   });
 });

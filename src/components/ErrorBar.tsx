@@ -23,7 +23,7 @@ import { X } from "lucide-react";
 interface Props {
   /** The error message to render. Null / empty hides the component. */
   message: string | null | undefined;
-  /** Called when the user clicks the × button or presses Escape on it.
+  /** Called when the user clicks the × button.
    *  Required when `dismissable !== false`. */
   onDismiss?: () => void;
   /**

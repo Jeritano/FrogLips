@@ -41,7 +41,7 @@ export const DEFAULT_INFERENCE_PERMITS = 1;
 
 /** Module-init slot count. Settings are async (IPC), so this is the static
  *  default; `inferenceGate.setPermits(...)` reconfigures it once settings load
- *  (wired from `inference_permits` in useChatSend, like the subagent budget). */
+ *  (from `inference_permits`, applied by SettingsProvider and before each send). */
 export function resolveSlots(): number {
   return DEFAULT_INFERENCE_PERMITS;
 }
@@ -53,13 +53,10 @@ export function resolveSlots(): number {
  * the queue or later squats a permit.
  */
 export class InferenceGate {
-  private permits: number;
   private capacity: number;
-  /** Live count of granted-but-not-released permits. Tracked explicitly because
-   *  a shrink (`setPermits` down) floors `permits` at 0 without preempting
-   *  in-flight holders, so `capacity - permits` can UNDER-count true in-flight
-   *  while the gate is transiently over-subscribed. `release()` consults this to
-   *  avoid handing a permit to a waiter while still over capacity. */
+  /** Live count of granted-but-not-released permits. Exceeds `capacity` for a
+   *  while after a shrink, which never preempts a holder; a slot is free only
+   *  while this is below `capacity`. */
   private inFlight = 0;
   /** Pending waiters in arrival order. Each entry can be `settle`d (granted) or
    *  removed (aborted). */
@@ -72,13 +69,12 @@ export class InferenceGate {
 
   constructor(permits: number = DEFAULT_INFERENCE_PERMITS) {
     const p = Number.isFinite(permits) ? Math.max(1, Math.floor(permits)) : 1;
-    this.permits = p;
     this.capacity = p;
   }
 
   /** Current free permits — exposed for tests / diagnostics. */
   available(): number {
-    return this.permits;
+    return Math.max(0, this.capacity - this.inFlight);
   }
 
   /** Number of queued waiters — exposed for tests / diagnostics. */
@@ -90,14 +86,11 @@ export class InferenceGate {
    * Reconfigure the permit count (from settings). Grows/shrinks capacity; when
    * growing, any newly-available permits immediately wake queued waiters in FIFO
    * order. Shrinking never preempts an in-flight holder — it just lowers future
-   * capacity (free permits floor at 0). No-op for non-finite values.
+   * capacity. No-op for non-finite values.
    */
   setPermits(next: number): void {
     if (!Number.isFinite(next)) return;
-    const target = Math.max(1, Math.floor(next));
-    const delta = target - this.capacity;
-    this.capacity = target;
-    this.permits = Math.max(0, this.permits + delta);
+    this.capacity = Math.max(1, Math.floor(next));
     // Wake as many FIFO waiters as we now have permits for.
     this.drain();
   }
@@ -115,8 +108,7 @@ export class InferenceGate {
     if (signal?.aborted) {
       return Promise.reject(abortReason(signal));
     }
-    if (this.permits > 0) {
-      this.permits -= 1;
+    if (this.inFlight < this.capacity) {
       this.inFlight += 1;
       return Promise.resolve();
     }
@@ -143,58 +135,23 @@ export class InferenceGate {
   }
 
   /**
-   * Release one permit. If a waiter is queued AND we're at/below capacity, the
-   * permit is handed directly to the next FIFO waiter (no transient permit bump
-   * that a barging caller could steal). Otherwise the free count increments
-   * (capped at capacity).
-   *
-   * The over-capacity guard matters after a shrink: `setPermits` down never
-   * preempts an in-flight holder, so the gate can be transiently over-subscribed
-   * (more in-flight than capacity) with a waiter queued. Handing the freed slot
-   * to that waiter would run it ALONGSIDE the still-in-flight over-capacity
-   * holder, momentarily exceeding capacity and violating the serialize-local-
-   * inference guarantee. Instead we drop the freed slot here (the over-capacity
-   * drains) and leave the waiter queued; once in-flight falls below capacity a
-   * later release hands off normally.
+   * Release one permit, handing it to the next FIFO waiter if the gate is below
+   * capacity. After a shrink the excess drains first and the waiter stays
+   * queued.
    */
   release(): void {
     if (this.inFlight > 0) this.inFlight -= 1;
-    // Only hand off while NOT over-subscribed; otherwise let the excess drain.
-    if (this.inFlight < this.capacity) {
-      const next = this.queue.shift();
-      if (next) {
-        if (next.onAbort && next.signal) {
-          next.signal.removeEventListener("abort", next.onAbort);
-        }
-        // Hand the permit straight over — do NOT bump `permits` first, so an
-        // un-queued `acquire()` racing this release can't jump the FIFO line.
-        this.inFlight += 1;
-        next.resolve();
-        return;
-      }
-    }
-    if (this.permits < this.capacity) this.permits += 1;
+    this.drain();
   }
 
-  /** Wake queued waiters up to the number of free permits (used after a grow).
-   *  Mirrors `release()`'s over-capacity guard: never grant past `capacity`.
-   *  A shrink floors `permits` at 0 without preempting in-flight holders, so a
-   *  later grow can set `permits > 0` while `inFlight` is still >= `capacity`
-   *  (transiently over-subscribed). Draining unconditionally on `permits` alone
-   *  would then wake a waiter alongside the over-capacity holders, pushing
-   *  `inFlight` past `capacity` and breaking the serialize-local-inference
-   *  guarantee. Gating on `inFlight < capacity` too keeps the counter bounded. */
+  /** Grant queued waiters, in arrival order, while a slot is free. A new
+   *  `acquire()` cannot jump the line: this runs as soon as one frees up. */
   private drain(): void {
-    while (
-      this.permits > 0 &&
-      this.inFlight < this.capacity &&
-      this.queue.length > 0
-    ) {
+    while (this.inFlight < this.capacity && this.queue.length > 0) {
       const next = this.queue.shift()!;
       if (next.onAbort && next.signal) {
         next.signal.removeEventListener("abort", next.onAbort);
       }
-      this.permits -= 1;
       this.inFlight += 1;
       next.resolve();
     }

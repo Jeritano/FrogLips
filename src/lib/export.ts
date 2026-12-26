@@ -156,14 +156,14 @@ export function conversationToMarkdown(
     "",
     `- Conversation ID: ${conv.id}`,
     `- Created: ${ts(conv.created_at)}`,
-    conv.model ? `- Model: \`${conv.model}\`` : "",
+    conv.model ? `- Model: \`${conv.model}\`` : null,
     `- Exported: ${new Date().toISOString().replace("T", " ").slice(0, 19)} UTC`,
     `- Mode: ${mode}`,
     "",
     "---",
     "",
   ]
-    .filter(Boolean)
+    .filter((line) => line !== null)
     .join("\n");
 
   const body =
@@ -189,11 +189,11 @@ export function downloadText(
 }
 
 export function safeFilename(s: string, ext: string, suffix?: string): string {
-  const base =
-    s
-      .trim()
-      .replace(/[^a-z0-9._-]+/gi, "_")
-      .slice(0, 60) || "conversation";
+  const cleaned = s
+    .trim()
+    .replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "_")
+    .slice(0, 60);
+  const base = /^_*$/.test(cleaned) ? "conversation" : cleaned;
   const tail = suffix ? `-${suffix}` : "";
   return `${base}${tail}.${ext}`;
 }

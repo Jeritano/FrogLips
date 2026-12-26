@@ -15,6 +15,8 @@ interface Props {
   installed: boolean;
   pulling: boolean;
   done: boolean;
+  /** Another model is downloading; one runs at a time. */
+  blocked?: boolean;
   err?: string;
   onPull: (id: string) => void;
   onStop: (id: string) => void;
@@ -32,7 +34,7 @@ interface Props {
 }
 
 // Memoized: the grid draws hundreds of these, and the parent's handlers are
-// stable, so a pull starting only redraws the card it belongs to.
+// stable.
 export const ModelCard = memo(function ModelCard(props: Props) {
   const { model: m } = props;
   const tags = (m.tags ?? []).map((t) => t.toLowerCase());
@@ -160,7 +162,7 @@ export const ModelCard = memo(function ModelCard(props: Props) {
               type="button"
               className="hfl-btn"
               onClick={() => props.onPull(m.id)}
-              disabled={props.done}
+              disabled={props.done || props.blocked}
             >
               {props.done ? (
                 <>

@@ -3,8 +3,8 @@ import { ANNOUNCE_EVENT, type AnnounceDetail } from "../lib/announce";
 
 // Single shared polite aria-live region. Mounted once near the app root.
 // Listens for `froglips:announce` window events and renders the latest
-// message off-screen for assistive tech. Re-asserting the same string is
-// debounced via a counter suffix so a repeated message still re-announces.
+// message off-screen for assistive tech. The region is cleared and
+// set again shortly after, so a repeated message still re-announces.
 export function LiveRegion() {
   const [message, setMessage] = useState("");
 

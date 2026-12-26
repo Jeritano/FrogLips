@@ -382,6 +382,26 @@ export function ModelPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [desiredModel, models, customBackends, pick, status?.running]);
 
+  // Drop a pick whose model or server has been removed, so Start cannot launch
+  // it. The running one stays on screen, and a list that failed to load says
+  // nothing about what is installed.
+  useEffect(() => {
+    const current = selected ?? selectedCustom;
+    if (!current) return;
+    if (status?.running && status.model === current.id) return;
+    if (selected) {
+      const listError =
+        selected.backend === "ollama"
+          ? models.ollama_error
+          : models.mlx_error;
+      if (listError) return;
+    }
+    if (!find(current.id, selected ? selected.backend : "custom")) {
+      setPick({ entry: null, custom: null });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models, customBackends, status?.running]);
+
   function onChange(e: React.ChangeEvent<HTMLSelectElement>) {
     const v = e.target.value;
     if (v === "__browse__") {
@@ -414,6 +434,11 @@ export function ModelPicker({
           setErr(
             `"${entry.id}" is still downloading — it'll be ready to Start once the pull finishes.`,
           );
+          // The old model keeps running, so show it again. `pick` is still the
+          // one from before this choice.
+          const running =
+            status?.model && find(status.model, status.backend);
+          setPick(running || pick);
           return;
         }
       } catch {

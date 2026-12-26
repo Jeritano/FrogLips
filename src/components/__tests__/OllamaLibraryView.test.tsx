@@ -192,4 +192,35 @@ describe("OllamaLibraryView", () => {
     await click(box.querySelector(".mb-ollama-banner button"));
     expect(names()).toEqual(["back"]);
   });
+
+  it("keeps the sizes apart in the built-in list, and maps its filter tags", async () => {
+    ollamaSearch.mockRejectedValue("offline");
+    const item = (id: string, tags: string[]) => ({
+      id,
+      label: id,
+      desc: "Built in.",
+      tags,
+      size: id.split(":")[1],
+    });
+    await show({
+      fallback: [
+        item("qwen3:8b", ["reasoning"]),
+        item("qwen3:32b", ["embed"]),
+      ],
+      installedOllama: [{ id: "qwen3:8b", size_bytes: 1, backend: "ollama" }],
+    });
+    const cards = [
+      ...box.querySelectorAll('[data-testid="ollama-library-card"]'),
+    ];
+    expect(cards[0].textContent).toContain("Remove");
+    expect(cards[1].textContent).not.toContain("Remove");
+    expect(
+      cards[1].querySelector('[data-testid="ollama-pull-btn"]'),
+    ).not.toBeNull();
+    await click(at("filter-chip-thinking"));
+    expect(names()).toEqual(["qwen3:8b"]);
+    await click(at("filter-chip-thinking"));
+    await click(at("filter-chip-embedding"));
+    expect(names()).toEqual(["qwen3:32b"]);
+  });
 });

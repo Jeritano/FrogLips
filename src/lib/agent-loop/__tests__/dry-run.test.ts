@@ -274,3 +274,20 @@ describe("dryRunValidateUrl: SSRF preflight", () => {
     expect(dryRunValidateUrl("data:text/html,<h1>hi</h1>").ok).toBe(false);
   });
 });
+
+describe("dry-run edit preview", () => {
+  it("shows $$ and $& in the new text as written", async () => {
+    const out = await executeTool(
+      "edit_file",
+      { path: "/tmp/m", old_string: "line two", new_string: "echo $$ $&" },
+      { dryRun: true },
+    );
+    expect(out).toContain("echo $$ $&");
+    const multi = await executeTool(
+      "multi_edit",
+      { path: "/tmp/m", edits: [{ old_string: "line two", new_string: "pid=$$" }] },
+      { dryRun: true },
+    );
+    expect(multi).toContain("pid=$$");
+  });
+});

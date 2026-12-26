@@ -90,6 +90,12 @@ export function EmptyChatLanding({
   const [noModels, setNoModels] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [pulled, setPulled] = useState(false);
+  // A model now exists, so go back to the lane cards (the top-bar picker
+  // re-lists on focus). The download may land after the library was closed, so
+  // this waits for both; leaving while it is open would take it down.
+  useEffect(() => {
+    if (pulled && !browserOpen) setNoModels(false);
+  }, [pulled, browserOpen]);
   useEffect(() => {
     if (modelReady) {
       setNoModels(false);
@@ -151,12 +157,7 @@ export function EmptyChatLanding({
             }
           >
             <ModelBrowser
-              onClose={() => {
-                setBrowserOpen(false);
-                // A model now exists, so go back to the lane cards (the
-                // top-bar picker re-lists on focus).
-                if (pulled) setNoModels(false);
-              }}
+              onClose={() => setBrowserOpen(false)}
               onPulled={() => setPulled(true)}
             />
           </Suspense>

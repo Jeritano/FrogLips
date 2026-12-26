@@ -1,10 +1,12 @@
 import { isOllamaCloudModel } from "../lib/model-locality";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { streamChat } from "../lib/mlx-client";
 import { runContextTokens } from "../lib/model-context-lookup";
 import { streamOllamaPlain } from "../lib/ollama-plain-client";
 import { streamNativeChat } from "../lib/native-client";
 import { streamCustomChat } from "../lib/custom-client";
+import { targetStatus } from "../lib/chat-router";
+import { api } from "../lib/tauri-api";
 import {
   inferenceGate,
   shouldBypassInferenceGate,
@@ -145,6 +147,7 @@ function openStream(
   const top_p = params.top_p ?? undefined;
   const maxTokens = params.max_tokens ?? undefined;
   const isLocalOllama = backend === "ollama" && !isOllamaCloudModel(model);
+  const effStatus = targetStatus(status, backend, model);
 
   if (backend === "openrouter") {
     return streamCustomChat("openrouter", history, {
@@ -169,7 +172,7 @@ function openStream(
   if (isLocalOllama) {
     // Native /api/chat — the only Ollama endpoint that honors num_ctx (matches
     // the plain-chat path; /v1 silently head-truncates long prompts).
-    return streamOllamaPlain(status.host, status.port, model, history, {
+    return streamOllamaPlain(effStatus.host, effStatus.port, model, history, {
       signal,
       temperature,
       topP: top_p,
@@ -180,7 +183,6 @@ function openStream(
     });
   }
   // MLX loopback / `:cloud` ollama (the OpenAI-compat /v1 path).
-  const effStatus: ServerStatus = { ...status, model, backend };
   return streamChat(effStatus, history, {
     signal,
     temperature,
@@ -264,7 +266,8 @@ async function runColumn(
     setState({ state: signal.aborted ? "aborted" : "done", stat });
   } catch (e) {
     flusher.drain();
-    if (e instanceof DOMException && e.name === "AbortError") {
+    // Only our own signal means Stop; a stalled stream is an error.
+    if (signal.aborted) {
       setState({ state: "aborted" });
     } else {
       logDiag({
@@ -292,6 +295,8 @@ export function useCompare(): UseCompare {
   const abort = useCallback(() => {
     abortRef.current?.abort();
   }, []);
+  // Closing Compare stops its streams, which hold the inference gate.
+  useEffect(() => abort, [abort]);
 
   const run = useCallback<UseCompare["run"]>(
     async (prompt, targets, history, params, status) => {
@@ -336,7 +341,12 @@ export function useCompare(): UseCompare {
       // host/port come from the live running status (loopback backends need the
       // real mlx/ollama address). A history over the model's
       // window is not shortened here, unlike in a normal send.
-      const keepAlive = "30m";
+      let keepAlive = "30m";
+      try {
+        keepAlive = (await api.settingsGet()).ollama_keep_alive ?? keepAlive;
+      } catch {
+        /* unreadable settings: keep the default */
+      }
 
       try {
         await Promise.all(

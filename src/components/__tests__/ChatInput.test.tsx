@@ -182,4 +182,37 @@ describe("ChatInput slash autocomplete", () => {
 
     await teardown(h);
   });
+
+  it("does not send while a dropped file is still being read", async () => {
+    const h = await mount();
+    await typeInto(h, "see this");
+    let release!: (s: string) => void;
+    const file = {
+      name: "notes.txt",
+      type: "text/plain",
+      size: 5,
+      text: () => new Promise<string>((r) => (release = r)),
+    };
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", {
+      value: { files: [file] },
+    });
+    await act(async () => {
+      h.container.querySelector(".chat-input")!.dispatchEvent(drop);
+    });
+    const enter = () =>
+      act(async () => {
+        getTextarea(h).dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+        );
+      });
+    await enter();
+    expect(h.onSend).not.toHaveBeenCalled();
+    await act(async () => release("hello"));
+    await flush();
+    await enter();
+    expect(h.onSend).toHaveBeenCalledTimes(1);
+    expect(h.onSend.mock.calls[0][0]).toContain("notes.txt");
+    await teardown(h);
+  });
 });

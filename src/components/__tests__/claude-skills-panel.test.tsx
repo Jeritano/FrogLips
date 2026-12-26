@@ -6,12 +6,6 @@
  *  `__tests__/MemoryPanel.test.tsx`): `vi.mock("../../lib/tauri-api", …)`
  * returns a stub `api` object with the surface this panel touches.
  *
- * The "feature-detection" test sits in a SEPARATE describe block with
- * its own setup — the panel checks `"claudeSkillList" in api`, so we
- * need a module-scope mock that lacks those keys for that case. We use
- * vi.resetModules + vi.doMock + dynamic import to obtain a fresh copy
- * with a different api shape.
- *
  * The folder picker mock (`@tauri-apps/plugin-dialog`) is set up at
  * module scope and the call site dynamic-imports it — vitest's mock
  * registry honours dynamic imports too, so the stub takes effect even
@@ -95,7 +89,6 @@ vi.mock("../../lib/tauri-api", () => {
       claudeSkillPreview: vi.fn(async (_path: string) => newPreview),
       claudeSkillSetEnabled: vi.fn(async () => undefined),
       claudeSkillSetPinned: vi.fn(async () => undefined),
-      claudeSkillDelete: vi.fn(async () => undefined),
     },
   };
 });
@@ -168,7 +161,6 @@ describe("ClaudeSkillsPanel", () => {
     );
     (api.claudeSkillSetEnabled as ReturnType<typeof vi.fn>).mockClear();
     (api.claudeSkillSetPinned as ReturnType<typeof vi.fn>).mockClear();
-    (api.claudeSkillDelete as ReturnType<typeof vi.fn>).mockClear();
   });
 
   afterEach(() => {
@@ -501,56 +493,34 @@ describe("ClaudeSkillsPanel", () => {
   });
 });
 
-/* ── Feature-detection branch ────────────────────────────────────────── */
-describe("ClaudeSkillsPanel feature detection", () => {
-  it("renders the unavailable hint and does not call any api method when claudeSkillList is missing", async () => {
-    vi.resetModules();
-    const listSpy = vi.fn(async () => []);
-    vi.doMock("../../lib/tauri-api", () => ({
-      api: {
-        // Intentionally NO claudeSkill* methods. We expose `listSpy` under
-        // a different name to prove the panel never reaches for it.
-        unrelated: listSpy,
-      },
-    }));
-    vi.doMock("../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
-    vi.doMock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-
-    const { ClaudeSkillsPanel: FreshPanel } =
-      await import("../ClaudeSkillsPanel");
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(<FreshPanel open={true} onClose={() => undefined} />);
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    const hint = container.querySelector(
-      '[data-testid="claude-skills-unsupported"]',
+describe("ClaudeSkillsPanel Escape", () => {
+  it("closes only the skill viewer, not the panel under it", async () => {
+    const { ClaudeSkillsPanel } = await import("../ClaudeSkillsPanel");
+    const box = document.createElement("div");
+    document.body.appendChild(box);
+    const root = createRoot(box);
+    const onClose = vi.fn();
+    await act(async () =>
+      root.render(<ClaudeSkillsPanel open onClose={onClose} />),
     );
-    expect(hint).not.toBeNull();
-    expect(hint?.textContent).toContain("not yet available");
-    expect(listSpy).not.toHaveBeenCalled();
-
-    // The Import button is rendered but disabled — clicking it should
-    // not open the folder picker.
-    const importBtn = container.querySelector(
-      '[data-testid="claude-skills-import"]',
-    ) as HTMLButtonElement;
-    expect(importBtn.disabled).toBe(true);
-
     await act(async () => {
-      root.unmount();
+      (
+        box.querySelector(
+          '[data-testid="claude-skills-view-pdf-fill"]',
+        ) as HTMLButtonElement
+      ).click();
     });
-    container.remove();
-
-    vi.doUnmock("../../lib/tauri-api");
-    vi.doUnmock("../../lib/diagnostics");
-    vi.doUnmock("@tauri-apps/plugin-dialog");
-    vi.resetModules();
+    const viewer = () =>
+      box.querySelector('[data-testid="claude-skills-body-viewer"]');
+    expect(viewer()).not.toBeNull();
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
+      );
+    });
+    expect(viewer()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+    box.remove();
   });
 });

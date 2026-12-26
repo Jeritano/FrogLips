@@ -232,3 +232,30 @@ describe("SetupWizard", () => {
     });
   });
 });
+
+describe("SetupWizard closed during a download", () => {
+  it("does not change the last-used model or start a server", async () => {
+    let done: (v: string) => void = () => {};
+    apiMocks.pullOllamaModel.mockImplementationOnce(
+      () => new Promise<string>((r) => (done = r)),
+    );
+    apiMocks.nativeSupported.mockResolvedValue(false);
+    apiMocks.mlxProbe.mockResolvedValue(false);
+    apiMocks.ollamaStatus.mockResolvedValue("running");
+    apiMocks.settingsSet.mockClear();
+    const { container, root } = await mount();
+    const click = async (match: (b: HTMLButtonElement) => boolean) => {
+      const b = [...container.querySelectorAll("button")].find(match)!;
+      expect(b).toBeDefined();
+      await act(async () => b.click());
+      await flush();
+    };
+    await click((b) => b.dataset.testid === "setup-wizard-next-1");
+    await click((b) => !!b.dataset.testid?.startsWith("setup-wizard-card-"));
+    expect(apiMocks.pullOllamaModel).toHaveBeenCalled();
+    await act(async () => root.unmount());
+    await act(async () => done("Pulled"));
+    await flush();
+    expect(apiMocks.settingsSet).not.toHaveBeenCalled();
+  });
+});

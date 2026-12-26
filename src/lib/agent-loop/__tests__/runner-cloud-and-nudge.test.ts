@@ -25,8 +25,10 @@ import type { AgentMetrics } from "../types";
  * sequence — the same approach `runner-integration.test.ts` already uses.
  */
 
-const { auditMock, metricsMock, listDirMock, webSearchMock } = vi.hoisted(
+const { auditMock, metricsMock, listDirMock, webSearchMock, readMock, writeMock } = vi.hoisted(
   () => ({
+    readMock: vi.fn(async () => ({ content: "c", path: "/tmp/a", total_bytes: 1 })),
+    writeMock: vi.fn(async () => ({ ok: true })),
     auditMock: vi.fn<(entry: Record<string, unknown>) => Promise<void>>(
       async () => undefined,
     ),
@@ -46,6 +48,10 @@ vi.mock("../../tauri-api", () => {
   return {
     api: {
       agentListDir: listDirMock,
+      agentReadFile: readMock,
+      agentWriteFile: writeMock,
+      agentEditFile: writeMock,
+      ragListCorpora: vi.fn(async () => [{ name: "handbook" }]),
       agentWebSearch: webSearchMock,
       agentClassifyShell: vi.fn(async () => "normal"),
       agentClassifyApplescript: vi.fn(async () => "normal"),
@@ -59,7 +65,14 @@ vi.mock("../../tauri-api", () => {
   };
 });
 
+// The model here counts as one that may receive the user's documents.
+vi.mock("../../cloud-sharing", async (original) => ({
+  ...(await original<typeof import("../../cloud-sharing")>()),
+  privateContextAllowedFor: () => ({ memories: true, documents: true }),
+}));
+
 import { runAgentLoop } from "../runner";
+import { isToolStalling, looksLikeActionPreamble } from "../runner-helpers";
 import type { AgentRunOptions } from "../types";
 
 /** Ollama /api/chat reply carrying N parallel tool calls. */
@@ -306,5 +319,111 @@ describe("runAgentLoop — research-nudge (M-A4)", () => {
         m.content.includes("STOP RESEARCHING"),
     );
     expect(nudges.length).toBe(0);
+  });
+});
+
+describe("runAgentLoop — stuck and long runs", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    listDirMock.mockClear();
+    readMock.mockClear();
+    webSearchMock.mockClear();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const run = async (responses: object[], extra: Partial<AgentRunOptions> = {}) => {
+    const fetchMock = scriptedFetch(responses);
+    vi.stubGlobal("fetch", fetchMock);
+    const collected: Message[][] = [];
+    const metrics = { last: null as AgentMetrics | null };
+    const result = await runAgentLoop(baseOpts("local-llama", collected, metrics, extra));
+    return { result, fetchMock, last: collected[collected.length - 1] ?? [] };
+  };
+
+  it("stops a model that keeps repeating one read", async () => {
+    const same = Array.from({ length: 30 }, (_, i) =>
+      ollamaToolCall(`t${i}`, "list_dir", { path: "/tmp/x" }),
+    );
+    const { result, fetchMock } = await run(same);
+    expect(result).toContain("[Stopped: no progress");
+    expect(fetchMock.mock.calls.length).toBeLessThan(10);
+  });
+
+  it("gives a later, unrelated streak its own hint", async () => {
+    const fail = (i: number) => ollamaToolCall(`f${i}`, "nope_tool", { n: i });
+    const good = (i: number) => ollamaToolCall(`g${i}`, "list_dir", { path: `/tmp/${i}` });
+    listDirMock.mockImplementation(async () => ({ entries: [], truncated: false }));
+    const { result } = await run([
+      ...[0, 1, 2, 3].map(fail),
+      good(1),
+      ...[4, 5, 6, 7].map(fail),
+      ollamaFinal("report"),
+    ]);
+    expect(result).toBe("report");
+  });
+
+  it("reads a file again after changing it", async () => {
+    const turns: object[] = [];
+    for (let i = 0; i < 8; i++) {
+      turns.push(ollamaToolCall(`r${i}`, "read_file", { path: "/tmp/a" }));
+      turns.push(
+        ollamaToolCall(`w${i}`, "write_file", { path: "/tmp/a", content: `v${i}` }),
+      );
+    }
+    await run([...turns, ollamaFinal("done")]);
+    expect(readMock).toHaveBeenCalledTimes(8);
+  });
+
+  it("does not tell a chat question to write a file", async () => {
+    const searches = Array.from({ length: 10 }, (_, i) =>
+      ollamaToolCall(`s${i}`, "web_search", { query: `q${i}` }),
+    );
+    const { last } = await run([...searches, ollamaFinal("answer")], {
+      origin: { kind: "chat" },
+      requestText: "what changed in the law this year?",
+      toolAllowlist: ["web_search", "write_file"],
+    });
+    expect(last.some((m) => m.content.includes("STOP RESEARCHING"))).toBe(false);
+  });
+
+  it("names the knowledge corpora in the prompt", async () => {
+    const { fetchMock } = await run([ollamaFinal("ok")]);
+    const init = (fetchMock.mock.calls[0] as unknown[])[1] as { body: string };
+    expect(init.body).toContain("use one of these EXACT names as corpus_name): handbook");
+  });
+
+  it("leaves earlier chat answers out of the checkpoint", async () => {
+    const saved: string[][] = [];
+    await run([ollamaToolCall("t1", "list_dir", { path: "/tmp/x" }), ollamaFinal("new")], {
+      messages: [
+        { conversation_id: 1, role: "user", content: "one" },
+        { conversation_id: 1, role: "assistant", content: "OLD ANSWER" },
+        { conversation_id: 1, role: "user", content: "two" },
+      ],
+      onCheckpoint: (turns) => saved.push(turns.map((t) => t.content)),
+    });
+    expect(saved.length).toBeGreaterThan(0);
+    expect(saved[saved.length - 1]).toHaveLength(3);
+    expect(saved.flat()).not.toContain("OLD ANSWER");
+  });
+});
+
+describe("runner helpers", () => {
+  it("judges a reply by its closing sentence", () => {
+    expect(looksLikeActionPreamble("Let's look at how it works. The cache is keyed by path.")).toBe(false);
+    expect(looksLikeActionPreamble("It is done. If you want, I'll add tests.")).toBe(false);
+    expect(looksLikeActionPreamble("The bug is in foo.ts. I'll fix it now.")).toBe(true);
+  });
+
+  it("counts large pages of a file apart and small pieces together", () => {
+    const counts = new Map<string, number>();
+    for (let i = 0; i < 10; i++) {
+      expect(isToolStalling("read_file", { path: "/a", offset: i * 65536 }, counts).stalling).toBe(false);
+    }
+    let stalled = false;
+    for (let i = 0; i < 10; i++) {
+      stalled = isToolStalling("read_file", { path: "/b", offset: i * 100, limit: 100 }, counts).stalling;
+    }
+    expect(stalled).toBe(true);
   });
 });

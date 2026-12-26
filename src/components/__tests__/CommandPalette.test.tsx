@@ -135,4 +135,20 @@ describe("CommandPalette", () => {
       expect.objectContaining({ id: 2 }),
     );
   });
+
+  it("leaves the Enter that confirms an IME candidate alone", () => {
+    const props = mount();
+    const input = type("flows");
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          isComposing: true,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(props.actions[0].run).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
 });

@@ -170,10 +170,24 @@ if [[ "$LOCAL_BUILD" -ne 1 && -z "${APPLE_SIGNING_IDENTITY:-}" && -f "$HOME/.tau
   # shellcheck source=/dev/null
   source "$HOME/.tauri/froglips-notary.env"
 fi
+# A release is notarized or it is not built. NOTARY_AUTH holds whichever set of
+# notarytool credentials is present, for the repair step after the build.
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    NOTARY_AUTH=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+  elif [[ -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_PATH:-}" ]]; then
+    NOTARY_AUTH=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+  else
+    echo "✗ APPLE_SIGNING_IDENTITY is set but the notarization credentials are incomplete: set APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID, or APPLE_API_ISSUER, APPLE_API_KEY and APPLE_API_KEY_PATH." >&2
+    exit 1
+  fi
   echo "▶ Developer ID signing identity set — tauri build will notarize."
-else
+elif [[ "$LOCAL_BUILD" -eq 1 ]]; then
   echo "▶ No APPLE_SIGNING_IDENTITY — local ad-hoc build (not notarized)."
+else
+  echo "✗ No APPLE_SIGNING_IDENTITY (is ~/.tauri/froglips-notary.env there?) — a release must be notarized." >&2
+  echo "  For a local-only test install: FROGLIPS_LOCAL_BUILD=1 npm run release" >&2
+  exit 1
 fi
 
 # Try the build up to 2 times if DMG bundling flakes out
@@ -241,6 +255,16 @@ fi
 
 set -e
 
+# The bundle must still be exactly the commit checked above: nothing may have
+# been edited or committed while it was building.
+if [[ "$LOCAL_BUILD" -ne 1 ]]; then
+  if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" || -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    echo "✗ The checkout changed during the build (started at $HEAD_SHA) — refusing to ship it." >&2
+    git status --short >&2
+    exit 1
+  fi
+fi
+
 # ── Bundle budget gate ──────────────────────────────────────────────────────
 # `tauri build` ran the frontend build (beforeBuildCommand: npm run build),
 # producing dist/. Hard-fail the release if any window's boot graph or a
@@ -270,25 +294,28 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -d "$NOTARIZE_APP" ]]; then
       --sign "$APPLE_SIGNING_IDENTITY" "$NOTARIZE_APP"
     rm -f /tmp/froglips-notarize.zip
     ditto -c -k --keepParent "$NOTARIZE_APP" /tmp/froglips-notarize.zip
-    xcrun notarytool submit /tmp/froglips-notarize.zip \
-      --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-      --team-id "$APPLE_TEAM_ID" --wait
+    xcrun notarytool submit /tmp/froglips-notarize.zip "${NOTARY_AUTH[@]}" --wait
     xcrun stapler staple "$NOTARIZE_APP"
 
     # Rebuild distribution artifacts from the repaired app so the DMG and the
     # updater tarball carry the SAME (notarized) binary.
     REPAIR_DMG="src-tauri/target/release/bundle/dmg/Froglips_${VERSION}_aarch64.dmg"
     rm -f "$REPAIR_DMG"
-    hdiutil create -volname "Froglips" -srcfolder "$NOTARIZE_APP" -ov -format UDZO "$REPAIR_DMG" >/dev/null
+    # The image holds the app and an Applications shortcut to drag it onto.
+    DMG_STAGE=$(mktemp -d -t froglips-dmg)
+    ditto "$NOTARIZE_APP" "$DMG_STAGE/Froglips.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "Froglips" -srcfolder "$DMG_STAGE" -ov -format UDZO "$REPAIR_DMG" >/dev/null
+    rm -rf "$DMG_STAGE"
     codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$REPAIR_DMG"
-    xcrun notarytool submit "$REPAIR_DMG" \
-      --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-      --team-id "$APPLE_TEAM_ID" --wait
+    xcrun notarytool submit "$REPAIR_DMG" "${NOTARY_AUTH[@]}" --wait
     xcrun stapler staple "$REPAIR_DMG"
 
     REPAIR_TAR="src-tauri/target/release/bundle/macos/Froglips.app.tar.gz"
     rm -f "$REPAIR_TAR" "$REPAIR_TAR.sig"
-    tar -czf "$REPAIR_TAR" -C src-tauri/target/release/bundle/macos Froglips.app
+    # Without the variable, macOS tar adds a hidden "._" file per entry.
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$REPAIR_TAR" \
+      -C src-tauri/target/release/bundle/macos Froglips.app
     if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
       # The signer CLI treats TAURI_SIGNING_PRIVATE_KEY env as --private-key
       # (key CONTENT) and refuses to combine it with --private-key-path; our
@@ -323,22 +350,30 @@ fi
 # ── Updater signature gate ──────────────────────────────────────────────────
 if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
   require_signed_version "src-tauri/target/release/bundle/macos/Froglips.app.tar.gz.sig"
+  # A hidden "._" file makes the updater give up while unpacking. Python lists
+  # them; macOS tar hides them.
+  python3 -I - src-tauri/target/release/bundle/macos/Froglips.app.tar.gz <<'PY'
+import sys, tarfile
+names = tarfile.open(sys.argv[1]).getnames()
+if not names or names[0] != "Froglips.app" or any(p.startswith("._") for n in names for p in n.split("/")):
+    sys.exit("✗ The updater archive holds hidden '._' files or does not start with Froglips.app: in-app update would fail.")
+PY
 else
   echo "⚠ No updater signing key — this build has no updater archive and cannot be published." >&2
 fi
 
 # ── Smoke test ───────────────────────────────────────────────────────────
-# Launch the freshly built .app, give it a moment to come up, then assert it
-# is still alive and produced no new crash.log entry. A failed smoke test
+# Launch the freshly built .app, wait for its ready line, keep watching it, and
+# assert it stayed alive and produced no new crash.log entry. A failed smoke test
 # aborts the release — we never install a build that crashes on launch.
 BUILT_APP="src-tauri/target/release/bundle/macos/Froglips.app"
 LOG_DIR="$HOME/.local-llm-app"
 CRASH_LOG="$LOG_DIR/crash.log"
-# tracing-appender rotates daily as app.YYYY-MM-DD.log; the "Froglips backend
-# starting" line is emitted from lib.rs once the Tauri builder has set up its
-# windows and event loop, so its presence is a strong "the binary actually
-# came up" signal — much stronger than just `kill -0`.
+# tracing-appender rotates daily as app.YYYY-MM-DD.log. lib.rs logs this line as
+# the app starts, before the windows and database are set up, so the process is
+# watched for SMOKE_WATCH_SECONDS more after it appears.
 READY_MARKER="Froglips backend starting"
+SMOKE_WATCH_SECONDS=10
 
 quit_running_app
 if [[ -d "$BUILT_APP" ]]; then
@@ -378,17 +413,12 @@ if [[ -d "$BUILT_APP" ]]; then
   "$smoke_bin" >/dev/null 2>&1 &
   smoke_pid=$!
 
-  # Two-probe smoke test, polling for up to 20s:
-  #   (a) process is alive  (b) we saw the "ready" marker in app.*.log
-  # We pass only if at least one is true at the end (and the process must
-  # have stayed alive long enough to be observed — instant exit still fails).
-  proc_alive=0
+  # Up to 20s for the ready line; it has to appear.
   saw_ready=0
   deadline=$(( $(date +%s) + 20 ))
   while [[ $(date +%s) -lt $deadline ]]; do
-    if kill -0 "$smoke_pid" 2>/dev/null; then
-      proc_alive=1
-    fi
+    alive=0
+    kill -0 "$smoke_pid" 2>/dev/null && alive=1
 
     shopt -s nullglob
     for lf in "$LOG_DIR"/app.*.log; do
@@ -398,30 +428,34 @@ if [[ -d "$BUILT_APP" ]]; then
       cur_size=$(wc -c < "$lf" 2>/dev/null | tr -d ' ' || echo 0)
       if [[ "$cur_size" -gt "$start_off" ]]; then
         # tail just the new bytes since launch and look for the marker
-        if tail -c +$((start_off + 1)) "$lf" 2>/dev/null | grep -q "$READY_MARKER"; then
+        # (grep reads to the end, so pipefail never sees a cut-off tail)
+        if tail -c +$((start_off + 1)) "$lf" 2>/dev/null | grep "$READY_MARKER" >/dev/null; then
           saw_ready=1
         fi
       fi
     done
     shopt -u nullglob
 
-    if [[ "$proc_alive" -eq 1 && "$saw_ready" -eq 1 ]]; then
+    if [[ "$saw_ready" -eq 1 || "$alive" -eq 0 ]]; then
       break
     fi
     sleep 1
   done
 
-  # Final alive check (process may have died after we saw it).
-  final_alive=0
-  kill -0 "$smoke_pid" 2>/dev/null && final_alive=1
-
+  # A crash right after start must fail too, so the app has to stay up.
   smoke_ok=0
-  if [[ "$final_alive" -eq 1 || "$saw_ready" -eq 1 ]]; then
+  if [[ "$saw_ready" -ne 1 ]]; then
+    echo "  ✗ no '$READY_MARKER' line appeared in $LOG_DIR/app.*.log" >&2
+  else
     smoke_ok=1
-  fi
-
-  if [[ "$smoke_ok" -ne 1 ]]; then
-    echo "  ✗ process did not stay alive and no '$READY_MARKER' line appeared in $LOG_DIR/app.*.log within 20s" >&2
+    for _ in $(seq 1 "$SMOKE_WATCH_SECONDS"); do
+      sleep 1
+      if ! kill -0 "$smoke_pid" 2>/dev/null; then
+        echo "  ✗ the app exited right after starting" >&2
+        smoke_ok=0
+        break
+      fi
+    done
   fi
 
   crash_after=0
@@ -440,7 +474,7 @@ if [[ -d "$BUILT_APP" ]]; then
     echo "▶ Smoke test FAILED — refusing to install a broken build." >&2
     exit 1
   fi
-  echo "✓ Smoke test passed (proc_alive=$final_alive, ready_marker=$saw_ready)"
+  echo "✓ Smoke test passed (ready line seen, alive ${SMOKE_WATCH_SECONDS}s later)"
 fi
 
 # Install fresh copy — ATOMICALLY (2026-06-11). Direct ditto into

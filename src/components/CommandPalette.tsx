@@ -158,6 +158,8 @@ export function CommandPalette({
               setSel(0);
             }}
             onKeyDown={(e) => {
+              // Keys that drive an IME candidate list (CJK input) are not ours.
+              if (e.nativeEvent.isComposing) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 onClose();

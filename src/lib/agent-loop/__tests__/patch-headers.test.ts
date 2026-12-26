@@ -192,3 +192,16 @@ describe("patch headers", () => {
     expect(missed).toEqual([]);
   });
 });
+
+describe("lines inside a hunk that look like headers", () => {
+  it("are hunk body while the @@ counts say so", () => {
+    const patch = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- note\n+++ x\n keep\n";
+    expect(readPatchHeaders(patch).headers.map((h) => h.path)).toEqual(["q.sql", "q.sql"]);
+  });
+
+  it("still start the next file when the counts were written too high", () => {
+    const patch =
+      "--- a/a\n+++ b/a\n@@ -1,9 +1,9 @@\n-x\n+y\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n";
+    expect(readPatchHeaders(patch).headers.map((h) => h.path)).toEqual(["a", "a", "b", "b"]);
+  });
+});

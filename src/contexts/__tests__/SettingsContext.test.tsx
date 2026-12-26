@@ -30,6 +30,7 @@ import {
   useSettingsGetter,
   useUpdateSettings,
 } from "../SettingsContext";
+import { inferenceGate } from "../../lib/inference-gate";
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -323,5 +324,15 @@ describe("SettingsProvider", () => {
     });
     await flush();
     expect(seen).toEqual({ theme: "light" });
+  });
+});
+
+describe("settings held by other modules", () => {
+  it("applies the saved inference permits as soon as settings load", async () => {
+    store = { inference_permits: 4 };
+    mount(null);
+    await flush();
+    expect(inferenceGate.available()).toBe(4);
+    inferenceGate.setPermits(1);
   });
 });

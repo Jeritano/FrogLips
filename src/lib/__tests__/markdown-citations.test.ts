@@ -87,3 +87,23 @@ describe("markdown citation chips", () => {
     expect(renderMarkdown("   ")).not.toContain("citation-chip");
   });
 });
+
+describe("citation extensions", () => {
+  it.each(["src/App.tsx", "src/a.jsx", "src-tauri/tauri.conf.json"])(
+    "takes the whole extension of %s",
+    (path) => {
+      const out = renderMarkdown(`See \`${path}:42\`.`);
+      expect(out).toContain(`data-path="${path}"`);
+      expect(out).toContain('data-line="42"');
+    },
+  );
+});
+
+describe("math delimiters in an indented code block", () => {
+  it("stay as typed", () => {
+    const code = 'cp "$SRC/$DST" \\[a-z\\]';
+    const el = document.createElement("div");
+    el.innerHTML = renderMarkdown(`Run:\n\n    ${code}\n`);
+    expect(el.querySelector("pre code")?.textContent?.trim()).toBe(code);
+  });
+});

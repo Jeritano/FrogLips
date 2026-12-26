@@ -27,10 +27,17 @@ export function SkillImportReview({
   onCancel: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalA11y({ open: true, onClose: onCancel, containerRef: ref });
   const [preview, setPreview] = useState<ClaudeSkillPreview | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // An import in progress cannot be cancelled, so Escape waits for it too.
+  useModalA11y({
+    open: true,
+    onClose: () => {
+      if (!busy) onCancel();
+    },
+    containerRef: ref,
+  });
 
   useEffect(() => {
     let alive = true;

@@ -269,7 +269,6 @@ import type {
   AgentAuditRow,
   AgentAuditStats,
   AgentSessionMetricsEntry,
-  AgentSessionMetricsRow,
   AllModels,
   DashboardSummary,
   OllamaSearchPage,
@@ -308,7 +307,6 @@ import type {
   ApplyPatchResult,
   MultiReadResult,
   PdfResult,
-  PolicyDecision,
   ProjectPolicy,
   RagCorpusInfo,
   RagHit,
@@ -330,7 +328,6 @@ import type {
   SkillFull,
   SkillSummary,
   TaskInfo,
-  WorkflowRun,
   WatchHandle,
   WatchInfo,
   WatchPoll,
@@ -340,8 +337,7 @@ import type {
 
 /**
  * One persisted workflow run — mirrors the `WorkflowRun` struct serialized by
- * `src-tauri/src/workflows.rs` (NOT the stale `WorkflowRun` in `types.ts`,
- * which predates this and carries the wrong field names). `started_at` is unix
+ * `src-tauri/src/workflows.rs`. `started_at` is unix
  * seconds; `results_json` is the JSON-encoded {@link WorkflowRunResultRecord}
  * summary, or null for an older/empty run.
  */
@@ -834,18 +830,15 @@ export const api = {
       convId: convId ?? null,
     }),
 
-  // Dangerous-tool capability gate. `mintToolApproval` mints a single-use,
+  // Dangerous-tool capability gate. Each dangerous wrapper mints a single-use,
   // 60s token bound to a Rust command name AND to a tool-family-specific
-  // payload (path, pid+signal, url, etc.). Every dangerous wrapper passes
-  // the same payload to both `mintToolApproval` and the IPC call so the
-  // Rust side can recompute the SHA-256 binding from the live arguments
-  // and refuse a token that was approved for a different payload.
+  // payload (path, pid+signal, url, etc.), and passes the same payload to the
+  // IPC call so the Rust side can recompute the SHA-256 binding from the live
+  // arguments and refuse a token that was approved for a different payload.
   //
   // Payload shape mirrors `ApprovalPayload` in src-tauri/src/commands/agent.rs.
   // Only the fields the target tool requires need to be set; the rest stay
   // undefined (the canonical-string builder substitutes empty strings).
-  mintToolApproval: (tool: string, payload?: ApprovalPayload) =>
-    mintApproval(tool, payload),
 
   // Agent tools
   agentReadFile: (path: string, offset?: number, limit?: number) =>
@@ -1069,7 +1062,6 @@ export const api = {
       /** What the undo could not do, when it did only part of the change back. */
       note?: string;
     }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
-  agentClearUndoStack: () => invoke<void>("agent_clear_undo_stack"),
   agentGitStatus: (path?: string) =>
     invoke<GitResult>("agent_git_status", { path: path ?? null }),
   agentGitDiff: (path?: string, staged?: boolean) =>
@@ -1460,8 +1452,6 @@ export const api = {
   // Per-project policy (`.froglips/policy.json`)
   policyLoad: (cwd: string) =>
     invoke<ProjectPolicy | null>("policy_load", { cwd }),
-  policyEvaluateWrite: (cwd: string, path: string) =>
-    invoke<PolicyDecision>("policy_evaluate_write", { cwd, path }),
 
   // Settings
   settingsGet: () => invoke<AppSettings>("settings_get"),
@@ -1477,7 +1467,6 @@ export const api = {
   setupCompleteSet: (value: boolean) =>
     invoke<void>("setup_complete_set", { value }),
   mlxProbe: () => invoke<boolean>("mlx_probe"),
-  ollamaProbe: () => invoke<boolean>("ollama_probe"),
   ollamaStatus: () => invoke<"running" | "stopped" | "absent">("ollama_status"),
   ollamaServiceStatus: () =>
     invoke<OllamaServiceStatus>("ollama_service_status"),
@@ -1593,8 +1582,6 @@ export const api = {
     }),
   ragListCorpora: () => invoke<RagCorpusInfo[]>("rag_list_corpora"),
   ragCorpusStale: (name: string) => invoke<boolean>("rag_corpus_stale", { name }),
-  ragRebuildHybridIndex: (name: string) =>
-    invoke<number>("rag_rebuild_hybrid_index", { name }),
   ragDeleteCorpus: (name: string) =>
     invoke<void>("rag_delete_corpus", { name }),
   /**
@@ -1619,10 +1606,6 @@ export const api = {
   // Per-session metrics + dashboard summary
   agentSessionMetricsRecord: (entry: AgentSessionMetricsEntry) =>
     invoke<void>("agent_session_metrics_record", { entry }),
-  agentSessionMetricsQuery: (filter?: AgentAuditFilter) =>
-    invoke<AgentSessionMetricsRow[]>("agent_session_metrics_query", {
-      filter: filter ?? null,
-    }),
   agentDashboardSummary: (filter?: AgentAuditFilter) =>
     invoke<DashboardSummary>("agent_dashboard_summary", {
       filter: filter ?? null,
@@ -1799,28 +1782,8 @@ export const api = {
   /** Write exported transcript content (markdown/json) to a chosen path. */
   roundtableSaveFile: (destPath: string, content: string) =>
     invoke<void>("roundtable_save_file", { destPath, content }),
-  /**
-   * List the persisted runs for a workflow (most recent first, capped Rust-side).
-   *
-   * NOTE on the return type: the Rust `WorkflowRun` struct serializes
-   * `{ id, workflow_id, started_at, status, results_json }` where
-   * `results_json` is nullable. The `WorkflowRun` type imported here (from
-   * `types.ts`, owned by another module) is stale — it declares `created_at`
-   * and a non-nullable `results_json`. The binding keeps that declared type so
-   * the existing agent-tool consumer in `agent-loop/tool-registry.ts` keeps
-   * compiling; UI code that needs the ACCURATE shape should read rows through
-   * the local {@link WorkflowRunRecord} type (e.g. via a cast at the call
-   * site), which matches what Rust actually sends.
-   */
+  /** The persisted runs of a workflow, most recent first (capped natively). */
   workflowRunsList: (workflowId: number) =>
-    invoke<WorkflowRun[]>("workflow_runs_list", { workflowId }),
-  /**
-   * Same backend command as {@link workflowRunsList}, typed to the ACCURATE
-   * Rust serialization ({@link WorkflowRunRecord}: `started_at`, nullable
-   * `results_json`). Use this from UI that surfaces run history; the older
-   * `workflowRunsList` is retained only for the legacy agent-tool consumer.
-   */
-  workflowRunsListTyped: (workflowId: number) =>
     invoke<WorkflowRunRecord[]>("workflow_runs_list", { workflowId }),
 
   // Workflow skills (procedural memory). One skill = a named, replayable
@@ -1890,8 +1853,6 @@ export const api = {
     invoke<void>("claude_skill_set_enabled", { name, enabled }),
   claudeSkillSetPinned: (name: string, pinned: boolean) =>
     invoke<void>("claude_skill_set_pinned", { name, pinned }),
-  claudeSkillDelete: (name: string) =>
-    invoke<void>("claude_skill_delete", { name }),
   /* ── DB/storage maintenance (WS4) ── */
   /** Cheap read-only storage stats (db/wal/archive bytes + row counts). */
   dbMaintenanceStats: () => invoke<MaintenanceStats>("db_maintenance_stats"),
@@ -1899,7 +1860,4 @@ export const api = {
   dbMaintenanceRun: () => invoke<MaintenanceReport>("db_maintenance_run"),
   /** Explicit heavy reclaim: safe phases + a full VACUUM. */
   dbMaintenanceVacuum: () => invoke<MaintenanceReport>("db_maintenance_vacuum"),
-  /** Recovery: restore archived messages for a conversation. Returns count. */
-  dbMaintenanceRestoreArchived: (conversationId: number) =>
-    invoke<number>("db_maintenance_restore_archived", { conversationId }),
 };

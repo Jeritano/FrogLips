@@ -43,19 +43,23 @@ export function ApiRegistrySettings() {
       .catch(() => {});
   }, [getSettings]);
 
-  async function persist(next: SavedApi[]) {
-    setApis(next);
+  async function persist(next: SavedApi[]): Promise<boolean> {
     try {
       // Outbound keeps real/typed keys for entries being saved; redacted
       // marker for untouched ones (settings.rs leaves Keychain as-is on it).
-      await updateSettings({ saved_apis: next });
+      // The returned list has typed keys redacted again, which is what the
+      // moved-host check in `save` reads.
+      const merged = await updateSettings({ saved_apis: next });
+      setApis(merged.saved_apis ?? []);
       setErr(null);
+      return true;
     } catch (e) {
       setErr(String(e));
+      return false;
     }
   }
 
-  function save() {
+  async function save() {
     if (!draft) return;
     if (!draft.name.trim() || !draft.base_url.trim()) {
       setErr("Name and base URL are required.");
@@ -87,12 +91,13 @@ export function ApiRegistrySettings() {
       api_key: draft.api_key ? draft.api_key : REDACTED,
     };
     const exists = apis.some((a) => a.id === cleaned.id);
-    void persist(
+    const saved = await persist(
       exists
         ? apis.map((a) => (a.id === cleaned.id ? cleaned : a))
         : [...apis, cleaned],
     );
-    setDraft(null);
+    // A failed save keeps the form open with everything typed.
+    if (saved) setDraft((d) => (d?.id === cleaned.id ? null : d));
   }
 
   function edit(a: SavedApi) {
@@ -191,7 +196,7 @@ export function ApiRegistrySettings() {
             />
           </label>
           <div className="api-form-actions">
-            <button type="button" onClick={save}>
+            <button type="button" onClick={() => void save()}>
               Save
             </button>
             <button type="button" onClick={() => setDraft(null)}>

@@ -191,15 +191,29 @@ export async function streamOllamaChat(
     to.clear();
     const errText = await res.text().catch(() => "");
     // Cloud routing (kimi-k2.6:cloud, deepseek-v4-pro:cloud, …) re-validates
-    // the body strictly and returns 400 with cryptic JSON-shape errors. Dump
-    // the exact outgoing payload so the failure is reproducible without
-    // guessing which field tripped the validator. Routes through the Rust
+    // the body strictly and returns 400 with cryptic JSON-shape errors. Note
+    // what was sent (fields, roles, sizes) alongside the error. Routes through the Rust
     // `append_diag_log` command — WKWebView console is not user-accessible.
     if (res.status === 400) {
       try {
-        const dump = JSON.stringify({ url, err: errText, body });
+        // Only the shape of the request: the log never holds chat text, file
+        // contents or pictures.
+        const sent = body as {
+          model?: unknown;
+          messages?: Array<{ role?: unknown; content?: unknown }>;
+        };
+        const dump = JSON.stringify({
+          url,
+          err: errText,
+          model: sent.model,
+          keys: Object.keys(sent),
+          messages: sent.messages?.map((m) => ({
+            role: m.role,
+            chars: typeof m.content === "string" ? m.content.length : 0,
+          })),
+        });
         // eslint-disable-next-line no-console
-        console.error("[ollama-400] body =", dump);
+        console.error("[ollama-400]", dump);
         // 2026-05-26 CI fix: `void invoke(...)` doesn't catch the
         // promise rejection. In vitest (no Tauri runtime, mocked
         // window.__TAURI__) the invoke throws "Cannot read properties
@@ -226,6 +240,8 @@ export async function streamOllamaChat(
   let promptTok: number | undefined;
   let evalTok: number | undefined;
   let truncated = false;
+  // A failure after the reply began arrives as an `error` line in the stream.
+  let streamError: string | undefined;
   // Stays armed at the generous cold-start window until the first real
   // content/tool delta lands; flips to the 120s idle cadence thereafter.
   let sawFirstToken = false;
@@ -302,6 +318,10 @@ export async function streamOllamaChat(
       promptTok = obj.prompt_eval_count;
     if (typeof obj.eval_count === "number") evalTok = obj.eval_count;
     if (obj.done_reason === "length") truncated = true;
+    if (obj.error) {
+      streamError =
+        typeof obj.error === "string" ? obj.error : JSON.stringify(obj.error);
+    }
   };
 
   try {
@@ -309,6 +329,7 @@ export async function streamOllamaChat(
   } finally {
     to.clear();
   }
+  if (streamError !== undefined) throw new Error(`Ollama: ${streamError}`);
   // Close a reasoning-only span (model emitted thinking but no content) so the
   // live bubble's `<think>` sentinel is always balanced.
   if (thinkingOpen) onContentChunk("</think>");

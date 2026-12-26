@@ -326,11 +326,12 @@ describe("AgentToolbar undo button", () => {
   });
 
   it("keeps the reason in view when the refused entry was the last one", async () => {
-    agentUndoLastMock.mockRejectedValue(
-      "undo refused: parent directory of /work/proj changed since snapshot; the snapshot was dropped",
-    );
     const { container } = await mount(makeProps());
-    agentListUndoMock.mockResolvedValue([]);
+    // The refused entry is gone from the list once the undo has been tried.
+    agentUndoLastMock.mockImplementation(async () => {
+      agentListUndoMock.mockResolvedValue([]);
+      throw "undo refused: parent directory of /work/proj changed since snapshot; the snapshot was dropped";
+    });
     await clickTwice(container);
     expect(
       container.querySelector('[data-testid="agent-undo-btn"]'),
@@ -357,9 +358,11 @@ describe("AgentToolbar undo button", () => {
   });
 
   it("shows the next entry after an undo that worked", async () => {
-    agentUndoLastMock.mockResolvedValue({ path: "/work/proj" });
     const { container } = await mount(makeProps());
-    agentListUndoMock.mockResolvedValue([]);
+    agentUndoLastMock.mockImplementation(async () => {
+      agentListUndoMock.mockResolvedValue([]);
+      return { path: "/work/proj" };
+    });
     await clickTwice(container);
     expect(agentUndoLastMock).toHaveBeenCalledTimes(1);
     const labels = Array.from(container.querySelectorAll("button")).map(
@@ -368,5 +371,37 @@ describe("AgentToolbar undo button", () => {
     expect(labels.some((l) => l.includes("Undo (none)"))).toBe(true);
     expect(container.querySelector('[data-testid="agent-undo-btn"]')).toBeNull();
     expect(container.querySelector('[data-testid="agent-undo-partly"]')).toBeNull();
+  });
+});
+
+describe("AgentToolbar undo after a newer change", () => {
+  it("does not arm for a file the button was not naming", async () => {
+    const box = document.createElement("div");
+    document.body.appendChild(box);
+    const root = createRoot(box);
+    agentUndoLastMock.mockClear();
+    agentListUndoMock.mockResolvedValue([{ path: "/w/a.txt", kind: "write" }]);
+    await act(async () => root.render(<AgentToolbar {...makeProps()} />));
+    const btn = () =>
+      box.querySelector('[data-testid="agent-undo-btn"]') as HTMLButtonElement;
+    expect(btn().textContent).toContain("a.txt");
+    agentListUndoMock.mockResolvedValue([{ path: "/w/b.txt", kind: "write" }]);
+    await act(async () => btn().click());
+    expect(btn().textContent).toContain("Undo b.txt");
+    await act(async () => btn().click());
+    expect(btn().textContent).toContain("Click again");
+    expect(agentUndoLastMock).not.toHaveBeenCalled();
+
+    // A run moving on re-reads the list without waiting for the timer.
+    agentListUndoMock.mockResolvedValue([{ path: "/w/c.txt", kind: "write" }]);
+    await act(async () =>
+      root.render(
+        <AgentToolbar {...makeProps({ agentStatus: "done" as AgentStatus })} />,
+      ),
+    );
+    expect(btn().textContent).toContain("Undo c.txt");
+    agentListUndoMock.mockResolvedValue([]);
+    await act(async () => root.unmount());
+    box.remove();
   });
 });

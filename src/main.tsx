@@ -40,6 +40,8 @@ import { recordBootTiming } from "./lib/diagnostics";
 import { installPasteRecorder } from "./lib/agent-loop/pasted-text";
 import { installExactInputs } from "./lib/exact-inputs";
 import { ignoreStrayDrops } from "./lib/stray-drops";
+import { applyAllAppearance } from "./lib/appearance";
+import { applyBubbleColor } from "./lib/bubble-color";
 
 // Remember what is pasted in this window, so a site named only in pasted
 // text is not treated as named by the user.
@@ -81,6 +83,12 @@ const isQuick =
   url.searchParams.get("quick") === "1";
 
 const detached = parseDetachedParams(window.location.search);
+
+// <App> applies these itself; a detached window has no other place that does.
+if (detached) {
+  applyAllAppearance();
+  applyBubbleColor();
+}
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

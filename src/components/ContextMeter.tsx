@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Message, ServerStatus } from "../types";
 import { estimateMessagesTokens } from "../lib/agent-loop/context-manager";
-import {
-  prefetchContextLength,
-  resolveContextTokens,
-} from "../lib/model-context-lookup";
+import { usableWindow } from "../lib/auto-continue";
+import { prefetchContextLength } from "../lib/model-context-lookup";
 
 interface Props {
   /** Current conversation messages. */
@@ -48,16 +46,16 @@ export function ContextMeter({ messages, model, status }: Props) {
   }, [model, status]);
 
   const { used, total, pct } = useMemo(() => {
-    const t = resolveContextTokens(model, status);
+    const t = usableWindow(model, status);
     const u = estimateMessagesTokens(messages);
-    // Audit M-F5: when `resolveContextTokens` returns 0 (unknown backend),
+    // Audit M-F5: when `usableWindow` returns 0 (unknown backend),
     // u/t produces NaN → CSS renders "NaN%" width which collapses the bar
     // and surfaces as a console warning. Clamp the denominator.
     const pct =
       t > 0 ? Math.min(100, Math.max(0, Math.round((u / t) * 100))) : 0;
     return { used: u, total: t, pct };
     // lookupTick is in the dep array even though it's not read directly:
-    // it forces a memo re-run when prefetch lands so resolveContextTokens
+    // it forces a memo re-run when prefetch lands so usableWindow
     // returns the authoritative value from the module-state cache.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, model, status, lookupTick]);

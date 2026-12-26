@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -15,6 +23,7 @@ import { CollapsibleSidebar } from "./CollapsibleSidebar";
 import { api } from "../lib/tauri-api";
 import { Button, Input, Spinner, Badge } from "./ui";
 import { usePersistedState } from "../hooks/usePersistedState";
+import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
 import { useSettingsGetter } from "../contexts/SettingsContext";
 import {
   useRoundtableRun,
@@ -41,7 +50,6 @@ import type {
   RoundtableTotals,
   RoundtableEndReason,
 } from "../lib/roundtable/types";
-import "../styles/roundtable.css";
 
 // Cross-render markdown cache (perf, medium). The RtTurnBubble memo only holds
 // while turn objects keep referential identity during a live run; discrete
@@ -382,6 +390,62 @@ const PRESETS: Preset[] = [
   },
 ];
 
+/* Whether the latest finished run's outcome was stored. Kept outside the view
+ * because the save also happens while another page is on screen. */
+type SaveState = "saved" | "failed" | null;
+let saveState: SaveState = null;
+const saveListeners = new Set<() => void>();
+function setSaveState(next: SaveState) {
+  saveState = next;
+  saveListeners.forEach((l) => l());
+}
+function subscribeSaveState(listener: () => void) {
+  saveListeners.add(listener);
+  return () => void saveListeners.delete(listener);
+}
+
+/** A number box that keeps the text as typed. In-range values are handed on at
+ *  once; anything else is clamped, or dropped if unreadable, on leaving. */
+function NumberField({
+  value,
+  min,
+  max,
+  step,
+  onCommit,
+}: {
+  value: number;
+  min: number;
+  max?: number;
+  step?: number;
+  onCommit: (n: number) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const top = max ?? Number.MAX_SAFE_INTEGER;
+  return (
+    <Input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={text ?? String(value)}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = Number(e.target.value);
+        if (e.target.value !== "" && n >= min && n <= top) onCommit(n);
+      }}
+      onBlur={() => {
+        if (text !== null && text !== "" && Number.isFinite(Number(text)))
+          onCommit(Math.min(top, Math.max(min, Number(text))));
+        setText(null);
+      }}
+    />
+  );
+}
+
+function defaultSeats(): DraftSeat[] {
+  return [newSeat(PRESETS[0].personas[0]), newSeat(PRESETS[0].personas[1])];
+}
+
 /** A configurable seat in the setup form (model split out from Seat for the UI). */
 interface DraftSeat {
   id: string;
@@ -498,9 +562,10 @@ export function RoundtableView() {
   const [loadingModels, setLoadingModels] = useState(true);
   const [modelErr, setModelErr] = useState<string | null>(null);
 
+  const [initialSeats] = useState(defaultSeats);
   const [seats, setSeats] = usePersistedState<DraftSeat[]>(
     "roundtable.seats",
-    [newSeat(PRESETS[0].personas[0]), newSeat(PRESETS[0].personas[1])],
+    initialSeats,
     isDraftSeatArray,
   );
   const [topic, setTopic] = usePersistedState<string>(
@@ -540,11 +605,24 @@ export function RoundtableView() {
     [],
   );
 
-  // First-open demo outcome (product review 2026-06-10, onboarding #3): the
-  // outcomes list started empty, so the payoff of a finished multi-model
-  // debate was invisible until the user designed one themselves. Seed one
-  // canned transcript exactly once (clearly labeled as a sample), only when
-  // there are no real outcomes to drown out.
+  // Every stored outcome, for the ones no saved table can show.
+  const [allOutcomes, setAllOutcomes] = useState<RoundtableRunSummary[]>([]);
+  const refreshAllOutcomes = useCallback(() => {
+    api
+      .roundtableRunList(null)
+      .then(setAllOutcomes)
+      .catch((e) =>
+        logDiag({
+          level: "warn",
+          source: "roundtable",
+          message: "list outcomes failed",
+          detail: e,
+        }),
+      );
+  }, []);
+
+  // One finished sample outcome, saved once and only while there are no real
+  // ones, so a first-time user sees what a finished debate looks like.
   const demoTableSeeded = useRef(false);
   useEffect(() => {
     // M1 (review regression): claim the guard SYNCHRONOUSLY before the await —
@@ -653,6 +731,7 @@ export function RoundtableView() {
           JSON.stringify(payload),
         );
         localStorage.setItem("froglips.demoTableSeeded", "1");
+        refreshAllOutcomes();
       } catch (e) {
         logDiag({
           level: "info",
@@ -662,7 +741,7 @@ export function RoundtableView() {
         });
       }
     })();
-  }, []);
+  }, [refreshAllOutcomes]);
   const [setupErr, setSetupErr] = useState<string | null>(null);
   const [injectText, setInjectText] = useState("");
 
@@ -697,6 +776,9 @@ export function RoundtableView() {
   useEffect(() => {
     if (seeded.current) return;
     seeded.current = true;
+    // A stored list, even an empty one, means the import is behind us and
+    // deleted tables stay deleted.
+    if (localStorage.getItem("roundtable.saved") !== null) return;
     if (savedTables.length === 0 && seats.length >= 2) {
       setSavedTables([
         {
@@ -825,6 +907,7 @@ export function RoundtableView() {
     (id: string) => {
       setSavedTables((cur) => cur.filter((t) => t.id !== id));
       if (loadedId === id) {
+        setOutcomes([]);
         setLoadedId(null);
         setSaveName("");
       }
@@ -951,6 +1034,7 @@ export function RoundtableView() {
         editor,
         run: { config, turns, totals, endReason, completedAt },
       };
+      setSaveState(null);
       api
         .roundtableRunSave(
           tableId,
@@ -960,6 +1044,7 @@ export function RoundtableView() {
           JSON.stringify(payload),
         )
         .then(() => {
+          setSaveState("saved");
           if (tableId && loadedIdRef.current === tableId)
             refreshOutcomes(tableId);
         })
@@ -967,6 +1052,7 @@ export function RoundtableView() {
           // No retry: the row may have been committed before the failure was
           // reported, and a second save would duplicate it. The run stays in
           // memory and can still be saved to a file.
+          setSaveState("failed");
           logDiag({
             level: "error",
             source: "roundtable",
@@ -978,13 +1064,22 @@ export function RoundtableView() {
     [refreshOutcomes],
   );
 
+  const saved = useSyncExternalStore(subscribeSaveState, () => saveState);
+
   // Load a table's saved outcomes when its editor opens.
+  useEffect(() => {
+    setOutcomes((cur) => cur.filter((o) => o.table_id === loadedId));
+  }, [loadedId]);
+  useEffect(() => {
+    if (!editing) refreshAllOutcomes();
+  }, [editing, refreshAllOutcomes]);
   useEffect(() => {
     if (editing && loadedId) refreshOutcomes(loadedId);
   }, [editing, loadedId, refreshOutcomes]);
 
   // Open one saved outcome into the read-only viewer.
   const openOutcome = useCallback((id: number) => {
+    setFileMsg(null);
     api
       .roundtableRunGet(id)
       .then((row) => {
@@ -1014,6 +1109,7 @@ export function RoundtableView() {
         .roundtableRunDelete(id)
         .then(() => {
           if (loadedId) refreshOutcomes(loadedId);
+          refreshAllOutcomes();
         })
         .catch((e) =>
           logDiag({
@@ -1024,23 +1120,65 @@ export function RoundtableView() {
           }),
         );
     },
-    [loadedId, refreshOutcomes],
+    [loadedId, refreshOutcomes, refreshAllOutcomes],
   );
 
   // Restore a saved outcome's config into the editor so the user can re-run it.
+  // Settings that differ from what is on screen open as a new table, so the
+  // open one is not overwritten.
   const runAgain = useCallback(
-    (payload: OutcomePayload) => {
+    (payload: OutcomePayload, outcomeName: string) => {
       const ed = payload.editor;
-      setSeats(ed.seats.map((s) => ({ ...s })));
-      setTopic(ed.topic);
-      setMemoryMode(ed.memoryMode);
-      setMaxRounds(ed.maxRounds);
-      setMaxUsd(ed.maxUsd);
+      const same =
+        loadedId !== null &&
+        JSON.stringify([
+          ed.seats,
+          ed.topic,
+          ed.memoryMode,
+          ed.maxRounds,
+          ed.maxUsd,
+        ]) ===
+          JSON.stringify([seats, topic, memoryMode, maxRounds, maxUsd]);
+      if (!same) {
+        const table: SavedTable = {
+          id: `rt${Date.now()}`,
+          name: `${outcomeName.slice(0, 60)} (again)`,
+          seats:
+            ed.seats.length >= 2
+              ? ed.seats.map((s) => ({ ...s }))
+              : defaultSeats(),
+          topic: ed.topic,
+          memoryMode: ed.memoryMode,
+          maxRounds: ed.maxRounds,
+          maxUsd: ed.maxUsd,
+        };
+        setSavedTables((cur) => [...cur, table]);
+        setSeats(table.seats);
+        setTopic(table.topic);
+        setMemoryMode(table.memoryMode);
+        setMaxRounds(table.maxRounds);
+        setMaxUsd(table.maxUsd);
+        setLoadedId(table.id);
+        setSaveName(table.name);
+      }
       setViewing(null);
       setShowOutcomes(false);
       setEditing(true);
     },
-    [setSeats, setTopic, setMemoryMode, setMaxRounds, setMaxUsd],
+    [
+      loadedId,
+      seats,
+      topic,
+      memoryMode,
+      maxRounds,
+      maxUsd,
+      setSavedTables,
+      setSeats,
+      setTopic,
+      setMemoryMode,
+      setMaxRounds,
+      setMaxUsd,
+    ],
   );
 
   // Save a transcript to a user-chosen file (Markdown or JSON). "Cloud" = just
@@ -1184,7 +1322,18 @@ export function RoundtableView() {
     [setSeats],
   );
   const addSeat = useCallback(
-    () => setSeats((s) => (s.length >= 6 ? s : [...s, newSeat()])),
+    () =>
+      setSeats((s) => {
+        if (s.length >= 6) return s;
+        // Number and colour from the seats on the table, not from how many
+        // seats have ever been made.
+        let n = s.length + 1;
+        while (s.some((x) => x.name === `Seat ${n}`)) n++;
+        const color =
+          SEAT_COLORS.find((c) => !s.some((x) => x.color === c)) ??
+          SEAT_COLORS[s.length % SEAT_COLORS.length];
+        return [...s, { ...newSeat(), name: `Seat ${n}`, color }];
+      }),
     [setSeats],
   );
 
@@ -1277,6 +1426,7 @@ export function RoundtableView() {
     if (!started) {
       setSetupErr("A roundtable is already running.");
     } else {
+      setSaveState(null);
       setConfirmLocal(false); // run launched — disarm the local-models confirm
     }
   }, [
@@ -1295,20 +1445,12 @@ export function RoundtableView() {
   ]);
 
   // Full "start over": clear any finished run AND restore the default config
-  // (seats / topic / rounds / budget / memory). No-op mid-run — Stop first.
+  // (seats / topic / rounds / budget / memory) of the open table, which keeps
+  // its name and outcomes. No-op mid-run — Stop first.
   const resetAll = useCallback(() => {
     if (run.running) return;
     run.clear();
-    // Detach from any loaded saved table FIRST: the auto-save effect keys on
-    // `loadedId`, so resetting the config while still "loaded" would persist
-    // these defaults back over the saved entry (silent data loss). Clearing
-    // `loadedId` turns reset into a fresh, unsaved draft instead.
-    setLoadedId(null);
-    setSaveName("");
-    setSeats([
-      newSeat(PRESETS[0].personas[0]),
-      newSeat(PRESETS[0].personas[1]),
-    ]);
+    setSeats(defaultSeats());
     setTopic(PRESETS[0].topic);
     setMaxRounds(4);
     setMaxUsd(0.5);
@@ -1317,6 +1459,9 @@ export function RoundtableView() {
     setConfirmLocal(false);
     setInjectText("");
   }, [run, setSeats, setTopic, setMaxRounds, setMaxUsd, setMemoryMode]);
+  // Reset and the delete buttons take two clicks.
+  const confirmer = useTwoClickConfirm();
+  const resetArmed = confirmer.armed === "reset";
 
   const exportTranscript = useCallback(() => {
     const md = run.turns
@@ -1372,10 +1517,11 @@ export function RoundtableView() {
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={resetAll}
+                onClick={() => confirmer.request("reset", resetAll)}
                 title="Clear the run and restore default seats, topic, and settings"
               >
-                <RotateCcw size={16} /> Reset
+                <RotateCcw size={16} />{" "}
+                {resetArmed ? "Confirm reset?" : "Reset"}
               </Button>
             </>
           )}
@@ -1417,7 +1563,19 @@ export function RoundtableView() {
         {run.endReason && !run.running && (
           <div className="rt-end" role="status">
             Ended — {run.endReason.replace("_", " ")} · {run.totals.turns} turns
-            · {formatUsd(run.totals.usd)} · saved <Check size={14} />
+            · {formatUsd(run.totals.usd)}
+            {saved === "saved" && (
+              <>
+                {" "}
+                · saved <Check size={14} />
+              </>
+            )}
+            {saved === "failed" && (
+              <span role="alert">
+                {" "}
+                · could not save this outcome, use Save to file
+              </span>
+            )}
             <Button size="sm" variant="ghost" onClick={exportTranscript}>
               Copy
             </Button>
@@ -1478,10 +1636,10 @@ export function RoundtableView() {
           className="wf-btn"
           onClick={() => {
             setViewing(null);
-            setShowOutcomes(true);
+            setShowOutcomes(editing);
           }}
         >
-          ← Outcomes
+          ← {editing ? "Outcomes" : "Tables"}
         </button>
         <h1
           className="topbar-view-title"
@@ -1496,7 +1654,11 @@ export function RoundtableView() {
           {meta.name}
         </h1>
         <div className="rt-live-actions" style={{ marginLeft: "auto" }}>
-          <Button size="sm" variant="ghost" onClick={() => runAgain(payload)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => runAgain(payload, meta.name)}
+          >
             <RotateCw size={16} /> Run again
           </Button>
           <Button
@@ -1558,6 +1720,41 @@ export function RoundtableView() {
     );
   }
 
+  const deleteButton = (key: string, name: string, onDelete: () => void) => {
+    const armed = confirmer.armed === key;
+    return (
+      <button
+        type="button"
+        className="wf-list-del"
+        data-armed={armed || undefined}
+        onClick={() => confirmer.request(key, onDelete)}
+        aria-label={armed ? `Delete ${name} for good` : `Delete ${name}`}
+      >
+        {armed ? "Delete?" : <X size={16} />}
+      </button>
+    );
+  };
+  const outcomeRow = (o: RoundtableRunSummary) => (
+    <li key={o.id} className="wf-list-item">
+      <button
+        type="button"
+        className="wf-list-open"
+        onClick={() => openOutcome(o.id)}
+      >
+        <span className="wf-list-name">{o.name}</span>
+        <span className="wf-list-meta">{o.turns} turns</span>
+      </button>
+      {deleteButton(`o:${o.id}`, `outcome ${o.name}`, () =>
+        deleteOutcome(o.id),
+      )}
+    </li>
+  );
+  const fileNote = fileMsg && (
+    <div className="rt-warn-banner" role="status">
+      {fileMsg}
+    </div>
+  );
+
   // ── Outcomes list (saved runs for the open table) — uniform with the picker ──
   if (showOutcomes) {
     const oHead = (
@@ -1579,6 +1776,7 @@ export function RoundtableView() {
         ) : (
           <div className="rt-setup-head">{oHead}</div>
         )}
+        {fileNote}
         {outcomes.length === 0 ? (
           <EmptyState
             icon={<FileText size={24} />}
@@ -1586,28 +1784,7 @@ export function RoundtableView() {
             sub="Run this roundtable and its result is saved here automatically."
           />
         ) : (
-          <ul className="wf-list">
-            {outcomes.map((o) => (
-              <li key={o.id} className="wf-list-item">
-                <button
-                  type="button"
-                  className="wf-list-open"
-                  onClick={() => openOutcome(o.id)}
-                >
-                  <span className="wf-list-name">{o.name}</span>
-                  <span className="wf-list-meta">{o.turns} turns</span>
-                </button>
-                <button
-                  type="button"
-                  className="wf-list-del"
-                  onClick={() => deleteOutcome(o.id)}
-                  aria-label={`Delete outcome ${o.name}`}
-                >
-                  <X size={16} />
-                </button>
-              </li>
-            ))}
-          </ul>
+          <ul className="wf-list">{outcomes.map(outcomeRow)}</ul>
         )}
       </div>
     );
@@ -1616,6 +1793,10 @@ export function RoundtableView() {
   // ── Setup view ──
   // ── List landing (saved roundtables) — mirrors the Workflows picker ──
   if (!editing) {
+    // Saved without a table, or by a table since deleted.
+    const looseOutcomes = allOutcomes.filter(
+      (o) => !savedTables.some((t) => t.id === o.table_id),
+    );
     const listHead = (
       <>
         <h1 className="topbar-view-title">Roundtable</h1>
@@ -1661,17 +1842,19 @@ export function RoundtableView() {
                     <span className="wf-list-name">{t.name}</span>
                     <span className="wf-list-meta">{t.seats.length} seats</span>
                   </button>
-                  <button
-                    type="button"
-                    className="wf-list-del"
-                    onClick={() => deleteTable(t.id)}
-                    aria-label={`Delete ${t.name}`}
-                  >
-                    <X size={16} />
-                  </button>
+                  {deleteButton(`t:${t.id}`, t.name, () => deleteTable(t.id))}
                 </li>
               ))}
             </ul>
+          )}
+          {fileNote}
+          {looseOutcomes.length > 0 && (
+            <>
+              <h2 className="rt-templates-title rt-your-tables">
+                Other outcomes
+              </h2>
+              <ul className="wf-list">{looseOutcomes.map(outcomeRow)}</ul>
+            </>
           )}
         </div>
 
@@ -1746,10 +1929,10 @@ export function RoundtableView() {
         ))}
         <button
           className="rt-preset-btn"
-          onClick={resetAll}
+          onClick={() => confirmer.request("reset", resetAll)}
           title="Restore default seats, topic, and settings"
         >
-          <RotateCcw size={16} /> Reset
+          <RotateCcw size={16} /> {resetArmed ? "Confirm reset?" : "Reset"}
         </button>
       </div>
     </>
@@ -1859,28 +2042,20 @@ export function RoundtableView() {
         </label>
         <label className="rt-ctl">
           <span>Max rounds</span>
-          <Input
-            type="number"
+          <NumberField
             min={1}
             max={30}
             value={maxRounds}
-            onChange={(e) =>
-              setMaxRounds(
-                Math.min(30, Math.max(1, Number(e.target.value) || 1)),
-              )
-            }
+            onCommit={setMaxRounds}
           />
         </label>
         <label className="rt-ctl">
           <span>$ budget (0 = none)</span>
-          <Input
-            type="number"
+          <NumberField
             min={0}
             step={0.1}
             value={maxUsd}
-            onChange={(e) =>
-              setMaxUsd(Math.max(0, Number(e.target.value) || 0))
-            }
+            onCommit={setMaxUsd}
           />
         </label>
       </div>

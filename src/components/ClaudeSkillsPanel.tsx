@@ -22,22 +22,15 @@ interface Props {
  * agents discover skills via `list_claude_skills()` and mount one
  * with `load_claude_skill(name)` at runtime.
  *
- * Feature-detected: the Rust commands are landing in parallel with the
- * UI. When `api.claudeSkillList` is not present, the panel renders the
- * empty state with a hint that the feature isn't available yet instead
- * of crashing on an invoke that resolves to a missing handler.
- *
  * Layout mirrors the workflows `SkillsPanel`:
  *   - Modal overlay with a frosted-glass inner card.
  *   - Header: title + `[+ Import]` + close ×.
  *   - Body: empty state or table (name / desc / source path / chips / actions).
  *   - View-Body sub-modal: full body_md + parsed allowed_tools chips
  *     + Re-import button.
- *   - Delete uses ConfirmDialog with the risk-destructive variant.
+ *   - No delete: a skill is switched off instead.
  */
 export function ClaudeSkillsPanel({ open, onClose }: Props) {
-  const supported = "claudeSkillList" in api;
-
   const [list, setList] = useState<ClaudeSkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -54,7 +47,6 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   } | null>(null);
 
   const refresh = useCallback(async () => {
-    if (!supported) return;
     setLoading(true);
     setErr(null);
     try {
@@ -71,7 +63,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [supported]);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -96,7 +88,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   }
 
   async function onImportClick() {
-    if (!supported || review) return;
+    if (review) return;
     let folder: string | null = null;
     try {
       const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
@@ -117,7 +109,6 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   }
 
   async function onView(skill: ClaudeSkillSummary) {
-    if (!supported) return;
     setErr(null);
     try {
       const full = await api.claudeSkillGet(skill.name);
@@ -132,7 +123,6 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   }
 
   async function onToggleEnabled(skill: ClaudeSkillSummary) {
-    if (!supported) return;
     try {
       await api.claudeSkillSetEnabled(skill.name, !skill.enabled);
       announce(
@@ -147,7 +137,6 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   }
 
   async function onTogglePinned(skill: ClaudeSkillSummary) {
-    if (!supported) return;
     try {
       await api.claudeSkillSetPinned(skill.name, !skill.pinned);
       announce(
@@ -166,15 +155,9 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
   }
 
   const overlayRef = useRef<HTMLDivElement>(null);
-  useModalA11y({
-    open,
-    onClose,
-    containerRef: overlayRef,
-    // Skip autofocus while a sub-modal owns focus — ConfirmDialog and
-    // the body viewer each install their own a11y kit and will fight
-    // us for the active element otherwise.
-    autoFocus: !viewing && !review,
-  });
+  // The options stay the same while a sub-window is open, so the panel keeps
+  // its place under it and Escape closes only the sub-window.
+  useModalA11y({ open, onClose, containerRef: overlayRef });
 
   if (!open) return null;
 
@@ -197,7 +180,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
             type="button"
             className="cs-panel-import"
             onClick={() => void onImportClick()}
-            disabled={!supported || review != null}
+            disabled={review != null}
             data-testid="claude-skills-import"
           >
             + Import
@@ -216,14 +199,7 @@ export function ClaudeSkillsPanel({ open, onClose }: Props) {
         {err && <ErrorBar message={err} onDismiss={() => setErr(null)} />}
 
         <div className="cs-panel-body">
-          {!supported ? (
-            <EmptyState
-              icon={<Puzzle size={24} />}
-              heading="Skills not yet available"
-              sub="(claude skills feature not yet available)"
-              data-testid="claude-skills-unsupported"
-            />
-          ) : list.length === 0 && !loading ? (
+          {list.length === 0 && !loading ? (
             <EmptyState
               icon={<Puzzle size={24} />}
               heading="No Skills imported"

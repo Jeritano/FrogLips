@@ -1,7 +1,7 @@
 import type { AgentRunOptions } from "./types";
 import { runAgentLoop } from "./runner";
 import { cancelActiveShell } from "./dispatch";
-import { fenceUntrustedData, sanitizePromptLine } from "./untrusted-fence";
+import { fenceUntrustedData, headOf, sanitizePromptLine } from "./untrusted-fence";
 import { logDiag } from "../diagnostics";
 import { openEgressState } from "./egress";
 import { allowlistFromSelection, intersectAllowlists } from "./permissions";
@@ -85,13 +85,6 @@ function budgetExceededResult(): string {
   });
 }
 
-/** How long a finished/errored subagent stays visible to `list_subagents`. */
-const COMPLETED_TTL_MS = 60_000;
-/** Hard cap: any handle older than this is evicted regardless of status —
- * defends against a stuck "running" handle leaking memory across a session.
- * Maturity review P1 #33. */
-const HARD_TTL_MS = 5 * 60_000;
-
 export type SubagentStatus = "running" | "done" | "error" | "cancelled";
 
 export interface SubagentHandle {
@@ -112,25 +105,11 @@ export interface SubagentHandle {
 /** Module-level registry of all spawned-async subagents (in-memory only). */
 const registry = new Map<string, SubagentHandle>();
 
-/** Subagents waiting in the registry that should be GC'd after their TTL. */
+/** Drop the handles of runs that have ended. While a run lasts, its subagents'
+ *  results stay until it asks for them. */
 function pruneOldHandles(): void {
-  const now = Date.now();
   for (const [id, h] of registry) {
-    // Two eviction triggers.
-    //   1) Finished handle past its COMPLETED_TTL_MS — original behavior.
-    //   2) ANY handle (running OR stuck "error"/"done" without finished_at)
-    //      older than HARD_TTL_MS — covers the case the maturity review
-    //      called out: a subagent that crashed before recording its
-    //      finished_at, or one whose await never resolved, otherwise
-    //      lived in the map forever.
-    const finishedExpired =
-      h.status !== "running" &&
-      h.finished_at != null &&
-      now - h.finished_at > COMPLETED_TTL_MS;
-    const hardExpired = now - h.started_at > HARD_TTL_MS;
-    if (finishedExpired || hardExpired) {
-      registry.delete(id);
-    }
+    if (h.owner.aborted) registry.delete(id);
   }
 }
 
@@ -192,6 +171,10 @@ function buildSubOpts(
     disabledTools: parent.disabledTools,
     mcpServerConfigs: parent.mcpServerConfigs,
     projectPolicy: parent.projectPolicy,
+    // The user's settings for the model apply to its helpers too.
+    keepAlive: parent.keepAlive,
+    params: parent.params,
+    maxIterations: parent.maxIterations,
     workflowRunId: parent.workflowRunId,
     // A helper works on the scratchpad of the Flow run that started it.
     workflowPad: parent.workflowPad,
@@ -470,7 +453,7 @@ export async function spawnSubagentAsync(
     status: "running",
     promise,
     started_at: startedAt,
-    prompt_preview: prompt.length > 80 ? `${prompt.slice(0, 80)}...` : prompt,
+    prompt_preview: prompt.length > 80 ? `${headOf(prompt, 80)}...` : prompt,
     abortController: childAbort,
     depth,
     owner: parent.signal,
@@ -512,7 +495,6 @@ export async function awaitSubagents(
   timeoutMs: number,
   owner?: AbortSignal,
 ): Promise<string> {
-  pruneOldHandles();
   if (!Array.isArray(ids) || ids.length === 0) {
     return JSON.stringify({ ok: true, results: [] });
   }
@@ -592,10 +574,9 @@ export interface SubagentSnapshot {
   depth: number;
 }
 
-/** Snapshot of the tracked subagents (running + recent); with `owner`, only
+/** Snapshot of the tracked subagents (running + finished); with `owner`, only
  *  those that run started. */
 export function listSubagents(owner?: AbortSignal): string {
-  pruneOldHandles();
   const items: SubagentSnapshot[] = [];
   for (const h of registry.values()) {
     if (owner && h.owner !== owner) continue;

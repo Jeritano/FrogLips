@@ -82,12 +82,21 @@
   border-radius: var(--radius-md);
   font-weight: var(--fw-semibold);
   transition:
-    filter 0.15s ease,
+    background 0.15s ease,
     transform 0.05s ease;
 }
 .mb-pull-btn:hover:not(:disabled),
 .dashboard-action-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
+  /* Keeps the accent fill over the per-panel hover rules; a shade darker, so
+     the white label stays readable. */
+  background: color-mix(in srgb, var(--accent) 90%, black);
+}
+/* A pulled model keeps its green "done" look, hovered or not. */
+.mb-pull-btn.done {
+  border-color: transparent;
+}
+.mb-pull-btn.done:hover:not(:disabled) {
+  background: var(--green-bg);
 }
 .mb-pull-btn:active:not(:disabled),
 .dashboard-action-btn:active:not(:disabled) {
@@ -190,11 +199,6 @@
 .st-tab.sel,
 .st-chip.sel {
   border-color: var(--accent);
-}
-.st-search input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-bg);
 }
 
 /* ── Setup wizard ──────────────────────────────────────────────────────── */

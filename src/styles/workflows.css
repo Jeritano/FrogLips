@@ -4,22 +4,6 @@
  * motion is non-essential and already covered by the global
  * prefers-reduced-motion rule in components.css. */
 
-/* Live-run badge: small pulsing dot inside the Workflows tab in the
- * segmented control when a workflow run is in flight. User can be on
- * another tab (Froglips / Images) and still see at a glance that a run
- * is going. Click on the Workflows tab returns to that view.
- * (Stand-alone .workflows-entry sidebar button removed 2026-05-28 when
- * the VIEWS group was replaced by the segmented control in App.tsx.) */
-@keyframes workflows-running-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.35;
-  }
-}
-
 /* ── Page shell ── */
 .wf-page {
   display: flex;
@@ -255,11 +239,13 @@
     ),
     var(--surface);
 }
+/* The accent is mixed toward the text colour so it stays readable on both
+   themes. */
 .wf-node[data-themed="true"] .wf-node-name {
-  color: var(--wf-card-accent);
+  color: color-mix(in srgb, var(--wf-card-accent) 50%, var(--text));
 }
 .wf-node[data-themed="true"] .wf-node-preset {
-  color: var(--wf-card-accent);
+  color: color-mix(in srgb, var(--wf-card-accent) 50%, var(--text));
   background: color-mix(in srgb, var(--wf-card-accent) 16%, transparent);
 }
 
@@ -814,12 +800,21 @@
   font-size: var(--fs-xs);
   color: var(--danger-fg);
 }
-.wf-field-check {
+/* A checkbox row. Two classes, so the stacked `.wf-field` rules further down
+   do not turn it into a column with a text-field box. */
+.wf-field.wf-field-check {
   flex-direction: row;
   align-items: flex-start;
   gap: var(--space-2);
 }
-.wf-field-check span {
+.wf-field.wf-field-check input {
+  width: auto;
+  flex: none;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+.wf-field.wf-field-check span {
   font-size: var(--fs-sm);
   color: var(--text);
 }

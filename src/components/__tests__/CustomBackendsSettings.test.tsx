@@ -138,3 +138,54 @@ describe("CustomBackendsSettings", () => {
     expect(saved.allow_lan).toBe(false);
   });
 });
+
+describe("CustomBackendsSettings adding a server", () => {
+  let box: HTMLDivElement;
+  let r: Root;
+  afterEach(() => {
+    act(() => r.unmount());
+    box.remove();
+    vi.clearAllMocks();
+  });
+  const button = (text: string) =>
+    [...box.querySelectorAll("button")].find((b) => b.textContent === text)!;
+  const input = (label: string) =>
+    box.querySelector(`input[aria-label="${label}"]`) as HTMLInputElement;
+  async function fill(name: string, url: string) {
+    box = document.createElement("div");
+    document.body.appendChild(box);
+    r = createRoot(box);
+    await act(async () => r.render(<CustomBackendsSettings />));
+    await act(async () => button("+ Add server").click());
+    const set = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    for (const [label, value] of [
+      ["Custom backend name", name],
+      ["Custom backend base URL", url],
+      ["Custom backend model id", "m"],
+    ])
+      await act(async () => {
+        set.call(input(label), value);
+        input(label).dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    await act(async () => button("Add").click());
+  }
+
+  it("avoids the reserved id and lower-cases the scheme", async () => {
+    await fill("OpenRouter", "HTTPS://openrouter.ai/api");
+    const saved = settings.update.mock.calls[0][0].custom_backends[0];
+    expect(saved.id).toBe("openrouter-2");
+    expect(saved.base_url).toBe("https://openrouter.ai/api");
+  });
+
+  it("keeps what was typed when the save fails", async () => {
+    settings.update.mockRejectedValueOnce(new Error("disk full"));
+    await fill("Box", "https://api.example.com");
+    expect(box.textContent).toContain("disk full");
+    expect(input("Custom backend base URL").value).toBe(
+      "https://api.example.com",
+    );
+  });
+});

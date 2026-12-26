@@ -38,7 +38,7 @@ export function encodeTags(tags: string[]): string | null {
   return clean.length > 0 ? JSON.stringify(clean) : null;
 }
 
-/** Split a comma/whitespace-separated user string into tags. */
+/** Split a comma- or newline-separated user string into tags. */
 export function tagsFromInput(input: string): string[] {
   return input
     .split(/[,\n]/)

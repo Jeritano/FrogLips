@@ -3,6 +3,7 @@ import {
   finalizeToolCalls,
   mergeToolCallChunk,
   toolCallIndex,
+  attemptRepairArgs,
 } from "../tool-call-merge";
 import type { PartialToolCall } from "../stream-types";
 
@@ -193,5 +194,18 @@ describe("finalizeToolCalls", () => {
 
   it("returns an empty array for an empty accumulator", () => {
     expect(finalizeToolCalls([])).toEqual([]);
+  });
+});
+
+describe("argument repair leaves string contents alone", () => {
+  it("keeps curly apostrophes and commas inside values", () => {
+    const content = "it\u2019s [a,] {b,}";
+    const r = attemptRepairArgs(`{"path":"a","content":"${content}",}`);
+    expect(r?.repaired).toEqual({ path: "a", content });
+  });
+
+  it("still reads curly quotes used as delimiters", () => {
+    const r = attemptRepairArgs("{\u201cpath\u201d: \u201cit\u2019s.txt\u201d,}");
+    expect(r?.repaired).toEqual({ path: "it\u2019s.txt" });
   });
 });

@@ -298,3 +298,15 @@ export function isRemoteConfig(cfg: McpServerConfig): boolean {
 export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/** Split an argument line on spaces; quotes keep a part with spaces together. */
+export function splitArgs(line: string): string[] {
+  const parts = line.match(/(?:"[^"]*"|'[^']*'|[^\s"']+|["'])+/g) ?? [];
+  return parts.map((p) => p.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
+}
+
+/** Inverse of splitArgs for one argument. */
+export function quoteArg(a: string): string {
+  if (a && !/[\s"']/.test(a)) return a;
+  return a.includes("'") ? `"${a}"` : `'${a}'`;
+}

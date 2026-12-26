@@ -325,3 +325,44 @@ describe("collapsed-turn digest", () => {
     expect(digest).not.toContain("FILE-TEXT-MARKER");
   });
 });
+
+describe("what stays whole when over budget", () => {
+  const task = "do the task: " + "y".repeat(400);
+  const call = (id: string): Message => ({
+    conversation_id: CONV,
+    role: "assistant",
+    content: "",
+    tool_calls: [
+      { id, type: "function", function: { name: "read_file", arguments: {} } },
+    ],
+  });
+
+  it("keeps the latest user message verbatim after the digest", () => {
+    const msgs = [sys("s"), user(task), call("a"), tool(blob(900)), call("b"), tool(blob(900))];
+    const r = applyContextBudget(msgs, { contextTokens: 800 });
+    expect(r.turnsCollapsed).toBeGreaterThan(0);
+    expect(r.messages.some((m) => m.role === "user" && m.content === task)).toBe(true);
+  });
+
+  it("keeps the run's request when a later message steers it", () => {
+    const request = user(task);
+    const msgs = [sys("s"), request, call("a"), tool(blob(900)), user("also this"), call("b"), tool(blob(900))];
+    const r = applyContextBudget(msgs, { contextTokens: 800, request });
+    const said = r.messages.filter((m) => m.role === "user").map((m) => m.content);
+    expect(said).toEqual([task, "also this"]);
+  });
+
+  it("does not split an emoji at the cut", () => {
+    const body = "x".repeat(2047) + "\u{1F600}" + "x".repeat(8000);
+    const r = applyContextBudget([sys("s"), tool(body)], { contextTokens: 1000 });
+    const sent = r.messages.find((m) => m.role === "tool")!.content;
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(sent)).toBe(false);
+  });
+
+  it("takes the tool definitions out of the budget", () => {
+    const tools = [{ description: "d".repeat(8000) }];
+    const without = applyContextBudget([sys("s")], { contextTokens: 8000 });
+    const withTools = applyContextBudget([sys("s")], { contextTokens: 8000, tools });
+    expect(without.budget - withTools.budget).toBeGreaterThanOrEqual(2000);
+  });
+});

@@ -152,3 +152,23 @@ describe("ContextRolloverBanner", () => {
     expect(el.querySelector('[data-testid="ctx-rollover"]')).toBeNull();
   });
 });
+
+describe("ContextRolloverBanner switching chats", () => {
+  it("cancels a summary that belongs to the chat left behind", async () => {
+    let finish: (id: number) => void = () => {};
+    let signal: AbortSignal | undefined;
+    runContinuation.mockImplementation((...a: unknown[]) => {
+      signal = a[3] as AbortSignal;
+      return new Promise<number>((res) => (finish = res));
+    });
+    await render({ status: LOCAL, messages: msgs(6) });
+    await render({ status: LOCAL, messages: msgs(8) });
+    await tick(6);
+    expect(runContinuation).toHaveBeenCalledTimes(1);
+    const other = { ...CONV, id: 6 } as Conversation;
+    await render({ status: LOCAL, messages: msgs(8, 6), conversation: other });
+    expect(signal?.aborted).toBe(true);
+    await act(async () => finish(99));
+    expect(onContinued).not.toHaveBeenCalled();
+  });
+});

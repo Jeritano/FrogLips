@@ -402,3 +402,51 @@ describe("subagent tool limits", () => {
     expect(child.toolAllowlist).toEqual(["web_fetch"]);
   });
 });
+
+describe("async results while the run lasts", () => {
+  beforeEach(() => {
+    runAgentLoopMock.mockReset();
+    loadAllPresetsMock.mockImplementation(() => []);
+    __resetSubagentRegistryForTests();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetSubagentRegistryForTests();
+  });
+
+  it("are still there long after the subagent finished", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    runAgentLoopMock.mockImplementation(async () => "kept");
+    const parent = makeParent();
+    const a = JSON.parse(await spawnSubagentAsync({ prompt: "A" }, parent));
+    await new Promise((r) => setTimeout(r, 0));
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    await spawnSubagentAsync({ prompt: "B" }, parent);
+    const joined = JSON.parse(await awaitSubagents([a.subagent_id], 1000, parent.signal));
+    expect(joined.results[0].status).toBe("done");
+    expect(joined.results[0].result).toContain("kept");
+  });
+
+  it("are dropped once their run has ended", async () => {
+    runAgentLoopMock.mockImplementation(async () => "old");
+    const ended = new AbortController();
+    await spawnSubagentAsync({ prompt: "A" }, makeParent(ended.signal));
+    ended.abort();
+    await spawnSubagentAsync({ prompt: "B" }, makeParent());
+    expect(JSON.parse(listSubagents()).subagents).toHaveLength(1);
+  });
+
+  it("run with the parent's model settings", async () => {
+    runAgentLoopMock.mockImplementation(async () => "ok");
+    const params = { temperature: 0.1 } as AgentRunOptions["params"];
+    await runSubagent(
+      { prompt: "A" },
+      { ...makeParent(), keepAlive: "-1", params, maxIterations: 7 },
+    );
+    expect(runAgentLoopMock.mock.calls[0][0]).toMatchObject({
+      keepAlive: "-1",
+      params,
+      maxIterations: 7,
+    });
+  });
+});

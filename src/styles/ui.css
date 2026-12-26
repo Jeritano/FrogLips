@@ -99,7 +99,7 @@
 
 /* ── IconButton ─────────────────────────────────────────────────────────── */
 
-/* ── Input / Textarea ───────────────────────────────────────────────────── */
+/* ── Input ──────────────────────────────────────────────────────────────── */
 .ui-input {
   width: 100%;
   font-family: inherit;
@@ -121,13 +121,6 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-bg);
   outline: none;
-}
-.ui-input--invalid {
-  border-color: var(--danger-border);
-}
-.ui-textarea {
-  resize: vertical;
-  min-height: 64px;
 }
 
 /* ── Badge ──────────────────────────────────────────────────────────────── */
@@ -174,7 +167,7 @@
   border: 2px solid var(--spinner-track);
   border-top-color: var(--accent);
   border-radius: var(--radius-full);
-  animation: ui-spin var(--dur-slow) linear infinite;
+  animation: ui-spin var(--spin-period) linear infinite;
 }
 .ui-spinner--md {
   width: 20px;
@@ -212,15 +205,5 @@
   }
   to {
     opacity: 1;
-  }
-}
-@keyframes ui-pop-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
   }
 }

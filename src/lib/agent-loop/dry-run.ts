@@ -12,6 +12,7 @@
  * are unchanged — the shim lives entirely here.
  */
 
+import { headOf } from "./untrusted-fence";
 import { api } from "../tauri-api";
 import { makeUnifiedDiff } from "./diff";
 import { readPatchHeaders, UNREADABLE_HEADER_MESSAGE } from "./patch-headers";
@@ -56,7 +57,8 @@ export const DRY_RUN_READ_ONLY = lazyDerivedSet(() =>
 
 function truncForDryRun(s: string, max: number): string {
   if (s.length <= max) return s;
-  return `${s.slice(0, max)}\n…[truncated ${s.length - max} chars]`;
+  const head = headOf(s, max);
+  return `${head}\n…[truncated ${s.length - head.length} chars]`;
 }
 
 /** Best-effort SHA-256 → first 16 hex chars. Returns "" on environments
@@ -133,7 +135,8 @@ export async function dryRunExecute(
             message: `dry-run: old_string matches ${matchCount} times; pass replace_all=true to replace all`,
           });
         }
-        after = before.replace(oldStr, newStr);
+        // A function, so "$$" and "$&" in the new text stay as written.
+        after = before.replace(oldStr, () => newStr);
       }
       const diff = makeUnifiedDiff(path, before, after);
       return JSON.stringify({
@@ -184,7 +187,7 @@ export async function dryRunExecute(
               message: `dry-run: old_string matches ${matchCount} times; pass replace_all=true to replace all`,
             });
           }
-          after = after.replace(oldStr, newStr);
+          after = after.replace(oldStr, () => newStr);
         }
       }
       const diff = makeUnifiedDiff(path, before, after);

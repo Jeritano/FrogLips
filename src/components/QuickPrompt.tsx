@@ -9,7 +9,7 @@ import { logDiag } from "../lib/diagnostics";
  *  1. Window mounts, textarea auto-focuses.
  *  2. Enter (no shift) submits → invoke `quick_prompt_submit(op_id, text)`.
  *  3. Backend streams chunks on `quick-prompt-response:{op_id}` until done.
- *  4. Show Copy / Open-in-main buttons. Esc hides the window.
+ *  4. Show Copy / Copy-and-close buttons. Esc hides the window.
  */
 
 interface ChunkEvent {
@@ -26,7 +26,6 @@ export function QuickPrompt() {
   const [reply, setReply] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   const [err, setErr] = useState<string | null>(null);
-  const opIdRef = useRef<string | null>(null);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -69,7 +68,6 @@ export function QuickPrompt() {
     const prompt = text.trim();
     if (!prompt || phase === "streaming") return;
     const opId = `qp-${crypto.randomUUID()}`;
-    opIdRef.current = opId;
     setReply("");
     setErr(null);
     setPhase("streaming");
@@ -142,17 +140,16 @@ export function QuickPrompt() {
     }
   }
 
-  async function openInMain() {
-    // Surface result in the main chat. ChatWindow already toasts via
-    // `quick-prompt-completed`; this just brings the main window forward
-    // and hides ours. Strict v1.3: no auto-message-creation.
+  async function copyAndClose() {
+    // Strict v1.3: no auto-message-creation. The main window toasts via
+    // `quick-prompt-completed`; here the reply is copied and ours hides.
     try {
       await navigator.clipboard.writeText(reply);
     } catch (err) {
       logDiag({
         level: "info",
         source: "quick-prompt",
-        message: "openInMain: clipboard write failed",
+        message: "copyAndClose: clipboard write failed",
         detail: err,
       });
     }
@@ -162,7 +159,7 @@ export function QuickPrompt() {
       logDiag({
         level: "warn",
         source: "quick-prompt",
-        message: "openInMain: quick_prompt_hide invoke failed",
+        message: "copyAndClose: quick_prompt_hide invoke failed",
         detail: err,
       });
     }
@@ -216,8 +213,8 @@ export function QuickPrompt() {
               <button type="button" onClick={copyReply} disabled={!reply}>
                 Copy
               </button>
-              <button type="button" onClick={openInMain}>
-                Open in main app
+              <button type="button" onClick={copyAndClose}>
+                Copy and close
               </button>
               <button type="button" onClick={reset}>
                 New

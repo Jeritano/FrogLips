@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { abbrev, paramPill, relTime } from "../lib/format";
 import { api } from "../lib/tauri-api";
 import {
@@ -13,6 +19,27 @@ import { PIPELINE_COLOR } from "./hf-library/constants";
 import { extractParams, type HfModel } from "./hf-library/loader";
 
 const LLMPM_BACKEND_ID = "llmpm-local";
+
+/* An install or serve goes on when the user leaves this source, so its state
+ * is kept outside the panel and a reopened one shows it. */
+interface LlmpmOp {
+  busyRepo: string | null;
+  progress: string;
+  error: string | null;
+}
+let op: LlmpmOp = { busyRepo: null, progress: "", error: null };
+const opListeners = new Set<() => void>();
+function setOp(patch: Partial<LlmpmOp>) {
+  op = { ...op, ...patch };
+  opListeners.forEach((fn) => fn());
+}
+function subscribeOp(fn: () => void) {
+  opListeners.add(fn);
+  return () => {
+    opListeners.delete(fn);
+  };
+}
+const readOp = () => op;
 
 /** One catalog card — matches the HF library's `.hfl-card` layout (avatar,
  *  id, pipeline + param + library chips, updated/downloads/likes), with an
@@ -117,11 +144,7 @@ function LlmpmCard({
  * Froglips spawns `llmpm serve`, waits for the OpenAI endpoint, and
  * auto-registers it as a custom backend so it appears in the chat picker.
  */
-export function LlmpmPanel({
-  onBackendsChanged,
-}: {
-  onBackendsChanged?: () => void;
-}) {
+export function LlmpmPanel() {
   const [available, setAvailable] = useState<boolean | null>(null);
   const [missingReason, setMissingReason] = useState<string | null>(null);
   const [installed, setInstalled] = useState<
@@ -134,9 +157,10 @@ export function LlmpmPanel({
   const [searching, setSearching] = useState(false);
   const [searchErr, setSearchErr] = useState<string | null>(null);
 
-  const [busyRepo, setBusyRepo] = useState<string | null>(null);
-  const [progress, setProgress] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
+  const { busyRepo, progress, error } = useSyncExternalStore(
+    subscribeOp,
+    readOp,
+  );
   // Read the freshest custom_backends at action time (matches the prior
   // `await api.settingsGet()` inside these handlers), and persist through the
   // central store so the change propagates to every consumer.
@@ -166,9 +190,14 @@ export function LlmpmPanel({
         setMissingReason(a.reason ?? null);
       })
       .catch(() => setAvailable(false));
+  }, []);
+
+  // On opening, and whenever an install or serve starts or ends (it may have
+  // been started by an earlier opening).
+  useEffect(() => {
     void refreshInstalled();
     void refreshServe();
-  }, [refreshInstalled, refreshServe]);
+  }, [busyRepo, refreshInstalled, refreshServe]);
 
   // While serving, poll status so a crashed/out-of-band-stopped server clears
   // the stale "Serving" banner instead of hanging until remount.
@@ -181,14 +210,17 @@ export function LlmpmPanel({
   useTauriEvent<{ repo: string; line: string }>(
     "llmpm-install-progress",
     (e) => {
-      if (e.payload?.line) setProgress(e.payload.line);
+      // A late line must not come back after the job has ended.
+      if (e.payload?.line && op.busyRepo) setOp({ progress: e.payload.line });
     },
     [],
   );
 
   // Browse the HF GGUF catalog (rich fields via full=true). Empty query →
   // most-downloaded; query → filtered.
+  const searchSeq = useRef(0);
   const loadBrowse = useCallback(async (q: string) => {
+    const seq = ++searchSeq.current;
     setSearching(true);
     setSearchErr(null);
     try {
@@ -199,14 +231,16 @@ export function LlmpmPanel({
         full: true,
         search: q.trim(),
       });
+      if (seq !== searchSeq.current) return; // a newer search replaced it
       setHits(Array.isArray(res.models) ? (res.models as HfModel[]) : []);
     } catch (err) {
+      if (seq !== searchSeq.current) return;
       setSearchErr(
         err instanceof Error ? err.message : "couldn't reach HuggingFace",
       );
       setHits([]);
     } finally {
-      setSearching(false);
+      if (seq === searchSeq.current) setSearching(false);
     }
   }, []);
 
@@ -217,27 +251,25 @@ export function LlmpmPanel({
 
   const install = useCallback(
     async (repo: string) => {
-      setBusyRepo(repo);
-      setError(null);
-      setProgress("Starting install…");
+      setOp({ busyRepo: repo, error: null, progress: "Starting install…" });
       try {
         await api.llmpmInstall(repo, "Q4_K_M");
-        await refreshInstalled();
-        setProgress("");
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setOp({ error: err instanceof Error ? err.message : String(err) });
       } finally {
-        setBusyRepo(null);
+        setOp({ busyRepo: null, progress: "" });
       }
     },
-    [refreshInstalled],
+    [],
   );
 
   const serve = useCallback(
     async (repo: string) => {
-      setBusyRepo(repo);
-      setError(null);
-      setProgress("Starting server (model load can take ~30–60s)…");
+      setOp({
+        busyRepo: repo,
+        error: null,
+        progress: "Starting server (model load can take ~30–60s)…",
+      });
       try {
         const status = await api.llmpmServe(repo);
         setServeStatus(status);
@@ -259,20 +291,18 @@ export function LlmpmPanel({
               cb,
             ],
           });
-          onBackendsChanged?.();
         }
-        setProgress("");
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setOp({ error: err instanceof Error ? err.message : String(err) });
       } finally {
-        setBusyRepo(null);
+        setOp({ busyRepo: null, progress: "" });
       }
     },
-    [onBackendsChanged, getSettings, updateSettings],
+    [getSettings, updateSettings],
   );
 
   const stop = useCallback(async () => {
-    setError(null);
+    setOp({ error: null });
     try {
       await api.llmpmStop();
       const settings = await getSettings();
@@ -280,13 +310,12 @@ export function LlmpmPanel({
       const next = existing.filter((b) => b.id !== LLMPM_BACKEND_ID);
       if (next.length !== existing.length) {
         await updateSettings({ custom_backends: next });
-        onBackendsChanged?.();
       }
       await refreshServe();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setOp({ error: err instanceof Error ? err.message : String(err) });
     }
-  }, [onBackendsChanged, refreshServe, getSettings, updateSettings]);
+  }, [refreshServe, getSettings, updateSettings]);
 
   const installedRef = useRef(installed);
   installedRef.current = installed;
@@ -408,6 +437,42 @@ export function LlmpmPanel({
         >
           {searchErr} — paste an exact <code>org/model</code> above to install
           directly.
+        </div>
+      )}
+
+      {/* Every installed model, whether or not the search shows it. */}
+      {installed.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "var(--space-2)",
+            padding: "var(--space-2) var(--space-3)",
+            borderBottom: "1px solid var(--border-subtle)",
+            fontSize: "var(--fs-sm)",
+            maxHeight: 120,
+            overflowY: "auto",
+          }}
+          data-testid="llmpm-installed"
+        >
+          <span style={{ color: "var(--text-3)" }}>Installed:</span>
+          {installed.map(({ repo }) => (
+            <Button
+              key={repo}
+              size="sm"
+              variant="secondary"
+              onClick={() => void serve(repo)}
+              disabled={busyRepo !== null || serveStatus?.repo === repo}
+              aria-busy={busyRepo === repo}
+            >
+              {serveStatus?.repo === repo
+                ? `Serving ${repo}`
+                : busyRepo === repo
+                  ? `Starting ${repo}…`
+                  : `Serve ${repo}`}
+            </Button>
+          ))}
         </div>
       )}
 

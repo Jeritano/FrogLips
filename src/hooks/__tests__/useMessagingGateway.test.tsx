@@ -123,6 +123,19 @@ describe("useMessagingGateway", () => {
     expect(messagingSend).toHaveBeenCalledWith("telegram", "chat-1", "111", "the answer");
   });
 
+  it("an unrelated settings save does not restart the channels", async () => {
+    const { api } = await import("../../lib/tauri-api");
+    await mount();
+    await flush();
+    vi.mocked(api.messagingStart).mockClear();
+    vi.mocked(api.messagingStop).mockClear();
+    settings = JSON.parse(JSON.stringify(settings)); // a new blob, same values
+    await rerender();
+    await flush();
+    expect(api.messagingStart).not.toHaveBeenCalled();
+    expect(api.messagingStop).not.toHaveBeenCalled();
+  });
+
   it("does not run while the workspace folder is unavailable", async () => {
     workspace = { workspace_root: null, unavailable: "/gone" };
     runAgentLoop.mockResolvedValue("the answer");

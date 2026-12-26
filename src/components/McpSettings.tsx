@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/tauri-api";
 import { logDiag } from "../lib/diagnostics";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
@@ -12,6 +12,7 @@ import {
   normalizeServerName,
   isRemoteConfig,
   errorText,
+  splitArgs,
 } from "../lib/mcp-servers";
 import {
   useSettingsGetter,
@@ -50,6 +51,12 @@ export function McpSettings({ onConfigsChanged }: Props) {
   const [tools, setTools] = useState<Record<string, string[]>>({});
   const [err, setErr] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  // True while "Add & start" runs (an npx start can download for a while).
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  // The list as it is now, for saves that follow a slow start.
+  const configsRef = useRef(configs);
+  configsRef.current = configs;
   const [draftName, setDraftName] = useState("");
   const [draftCommand, setDraftCommand] = useState("");
   const [draftArgs, setDraftArgs] = useState("");
@@ -178,6 +185,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
   }
 
   async function addServer() {
+    if (startingRef.current) return;
     setErr(null);
     const rawName = draftName.trim();
     const command = draftCommand.trim();
@@ -190,18 +198,21 @@ export function McpSettings({ onConfigsChanged }: Props) {
       setErr(`A server named '${name}' already exists.`);
       return;
     }
-    const args = draftArgs
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+    const args = splitArgs(draftArgs);
     let env: Record<string, string> = {};
     if (draftEnv.trim()) {
       try {
         const parsed = JSON.parse(draftEnv);
-        if (parsed && typeof parsed === "object") {
-          for (const [k, v] of Object.entries(parsed)) {
-            if (typeof v === "string") env[k] = v;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setErr('env must be a JSON object, e.g. {"FOO":"bar"}');
+          return;
+        }
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!["string", "number", "boolean"].includes(typeof v)) {
+            setErr(`env '${k}' must be a text value`);
+            return;
           }
+          env[k] = String(v);
         }
       } catch (e) {
         setErr(`env must be valid JSON: ${e}`);
@@ -212,14 +223,23 @@ export function McpSettings({ onConfigsChanged }: Props) {
     // Start first and save only a server that actually connected, so a broken
     // command is never relaunched at every app start. The draft stays open on
     // failure so nothing typed is lost.
-    if (!(await startConfig(cfg))) return;
+    startingRef.current = true;
+    setStarting(true);
     try {
-      setConfigs(await saveStartedConfig(configs, cfg, updateSettings));
-      onConfigsChanged?.();
-    } catch (e) {
-      setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
-      refresh();
-      return;
+      if (!(await startConfig(cfg))) return;
+      try {
+        setConfigs(
+          await saveStartedConfig(configsRef.current, cfg, updateSettings),
+        );
+        onConfigsChanged?.();
+      } catch (e) {
+        setErr(`Couldn't save '${name}', so it was not added: ${errorText(e)}`);
+        refresh();
+        return;
+      }
+    } finally {
+      startingRef.current = false;
+      setStarting(false);
     }
     setDraftName("");
     setDraftCommand("");
@@ -324,6 +344,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
                 </button>
                 <button
                   className="agent-settings-btn"
+                  disabled={starting}
                   onClick={() =>
                     removeConfirm.request(cfg.name, (n) => {
                       void removeConfig(n);
@@ -434,6 +455,7 @@ export function McpSettings({ onConfigsChanged }: Props) {
           <div style={{ display: "flex", gap: 4 }}>
             <button
               className="agent-settings-btn"
+              disabled={starting}
               onClick={() => void addServer()}
             >
               Add & start

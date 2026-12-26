@@ -16,8 +16,29 @@ async function* reply(history: Message[]) {
 vi.mock("../../lib/custom-client", () => ({
   streamCustomChat: vi.fn((_id: string, history: Message[]) => reply(history)),
 }));
+const ollama: { host: string; port: number; keepAlive?: string; signal?: AbortSignal }[] = [];
+vi.mock("../../lib/ollama-plain-client", () => ({
+  streamOllamaPlain: async function* (
+    host: string,
+    port: number,
+    _m: string,
+    _h: Message[],
+    opts: { keepAlive?: string; signal?: AbortSignal },
+  ) {
+    ollama.push({ host, port, keepAlive: opts.keepAlive, signal: opts.signal });
+    // Runs until stopped.
+    await new Promise((r) => opts.signal?.addEventListener("abort", r));
+    yield { delta: "", done: true };
+  },
+}));
+vi.mock("../../lib/model-context-lookup", () => ({
+  runContextTokens: vi.fn(async () => undefined),
+}));
 vi.mock("../../lib/tauri-api", () => ({
-  api: { settingsGet: vi.fn(async () => ({})) },
+  api: {
+    settingsGet: vi.fn(async () => ({ ollama_keep_alive: "5m" })),
+    modelMetadata: vi.fn(async () => ({ remote: false })),
+  },
 }));
 vi.mock("../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
 
@@ -62,5 +83,34 @@ describe("Compare with the chat included", () => {
     expect(prompt.content).toBe("and now?");
     // The chat itself is unchanged.
     expect(history[0].content).toBe(file);
+  });
+});
+
+describe("Compare with an Ollama model", () => {
+  it("uses the Ollama address and keep-alive, and stops when Compare closes", async () => {
+    let compare: UseCompare | null = null;
+    function Probe() {
+      compare = useCompare();
+      return null;
+    }
+    const root = createRoot(document.createElement("div"));
+    await act(async () => root.render(<Probe />));
+    let running!: Promise<void>;
+    await act(async () => {
+      running = compare!.run(
+        "hi",
+        [{ key: "a", backend: "ollama", model: "llama3:8b", label: "L" }],
+        [],
+        {},
+        { running: true, backend: "native", host: "", port: 0 } as ServerStatus,
+      );
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(ollama[0]).toMatchObject({ host: "127.0.0.1", port: 11434, keepAlive: "5m" });
+    await act(async () => {
+      root.unmount();
+      await running;
+    });
+    expect(ollama[0].signal?.aborted).toBe(true);
   });
 });

@@ -142,4 +142,33 @@ describe("QuickPrompt", () => {
       root.unmount();
     });
   });
+
+  it("labels the after-reply button for what it does: copy, then close", async () => {
+    const { container, root } = await mount();
+    const ta = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!.call(ta, "hi");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      (container.querySelector(".quick-send") as HTMLButtonElement).click();
+    });
+    await flush();
+    const name = Object.keys(handlers)[0];
+    await act(async () =>
+      handlers[name]({
+        payload: { op_id: "x", delta: "yo", done: true, error: null },
+      }),
+    );
+    const labels = Array.from(
+      container.querySelectorAll(".quick-actions button"),
+    ).map((b) => b.textContent);
+    expect(labels).toEqual(["Copy", "Copy and close", "New"]);
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

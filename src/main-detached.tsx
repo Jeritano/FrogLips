@@ -42,6 +42,8 @@ import { installPasteRecorder } from "./lib/agent-loop/pasted-text";
 import { installExactInputs } from "./lib/exact-inputs";
 import { ignoreStrayDrops } from "./lib/stray-drops";
 import { recordBootTiming } from "./lib/diagnostics";
+import { applyAllAppearance } from "./lib/appearance";
+import { applyBubbleColor } from "./lib/bubble-color";
 import "./App.css";
 
 // Remember what is pasted in this window, so a site named only in pasted
@@ -49,6 +51,9 @@ import "./App.css";
 installPasteRecorder();
 installExactInputs();
 ignoreStrayDrops();
+// Bubble color, code palette, fonts, transcript size and contrast.
+applyAllAppearance();
+applyBubbleColor();
 
 // The dedicated entry IS the detached window, so it implies `detached=1` even
 // when the URL only carries `?conversation_id=NN`. Rather than re-implement the

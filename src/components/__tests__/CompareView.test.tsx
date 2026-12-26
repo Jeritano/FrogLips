@@ -8,8 +8,9 @@ import type { Message, ServerStatus } from "../../types";
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 const run = vi.fn(async () => undefined);
+const abort = vi.fn();
 vi.mock("../../hooks/useCompare", () => ({
-  useCompare: () => ({ columns: [], running: false, run, abort: vi.fn() }),
+  useCompare: () => ({ columns: [], running: false, run, abort }),
 }));
 vi.mock("../../contexts/SettingsContext", () => ({
   useSettingsField: () => [],
@@ -131,5 +132,15 @@ describe("CompareView", () => {
     ]);
     expect(ctx.some((m) => m.tool_calls || m.tool_call_id)).toBe(false);
     expect(JSON.stringify(ctx)).not.toContain("secret");
+  });
+});
+
+describe("CompareView on leaving", () => {
+  it("stops its streams", async () => {
+    abort.mockClear();
+    const { root } = await mount();
+    expect(abort).not.toHaveBeenCalled();
+    act(() => root.unmount());
+    expect(abort).toHaveBeenCalled();
   });
 });

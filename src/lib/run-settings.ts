@@ -5,6 +5,8 @@
  * workspace. Stored per machine, keyed by run id, capped so it cannot grow.
  */
 
+import { intersectAllowlists } from "./agent-loop/allowlist";
+
 export interface RunSettings {
   /** Tool allowlist in force; [] = unrestricted. */
   allowlist: string[];
@@ -77,8 +79,7 @@ export function mergeResumeSettings(
   if (saved.allowlist.length === 0) allowlist = current.allowlist;
   else if (current.allowlist.length === 0) allowlist = saved.allowlist;
   else {
-    const cur = new Set(current.allowlist);
-    allowlist = saved.allowlist.filter((t) => cur.has(t));
+    allowlist = intersectAllowlists(saved.allowlist, current.allowlist) ?? [];
     if (allowlist.length === 0) {
       return {
         ok: false,

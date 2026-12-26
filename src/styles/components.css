@@ -308,11 +308,19 @@
 /* ── Toast (reusable bottom-right notification) ──────────────────────────
  * Used for the undo-delete affordance. Mirrors .quick-toast geometry but
  * carries an action + close button. */
-.toast {
+/* One fixed column holds every toast, so two never cover each other. The first
+ * one in the markup sits at the bottom. */
+.toast-stack {
   position: fixed;
   bottom: 16px;
   right: 16px;
   z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  gap: 8px;
+}
+.toast {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -430,10 +438,8 @@
 }
 
 /* ── Motion polish ───────────────────────────────────────────────────────
- * Tasteful entrance motion for modal surfaces + message rows. `fadeIn` is
- * referenced by panels.css; defining it here makes those existing rules
- * actually animate. Every animation below is gated under
- * prefers-reduced-motion at the end of this file. */
+ * `fadeIn` is referenced by panels.css. The reduced-motion guard in
+ * tokens.css covers it. */
 @keyframes fadeIn {
   from {
     opacity: 0;
@@ -442,46 +448,11 @@
     opacity: 1;
   }
 }
-@keyframes scaleIn {
-  from {
-    opacity: 0;
-    transform: scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-@keyframes convRowIn {
-  from {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
 /* NOTE: blanket entrance animations on [class$="-overlay"] / [class$="-modal"]
    and on .message were removed — they re-ran on React re-renders and
    dismissed native <select> popups (the model-browser Source dropdown)
    mid-interaction. Motion polish must never disrupt interaction; if
    re-introduced, scope it to mount-only and exclude interactive surfaces. */
-
-/* Honour the OS "reduce motion" setting: all non-essential animation and
- * transition becomes instant. Scoped broadly but intentionally — none of
- * these animations convey information, so removing them loses nothing. */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
 
 /* ── Dashboard card actions ──────────────────────────────────────────────
  * Inline action buttons inside a dashboard-card (e.g. "Manage Claude
@@ -692,10 +663,9 @@
   text-overflow: ellipsis;
   max-width: 0;
 }
-.cs-cell-status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+/* Stays a table cell, so its border lines up with the row. */
+.cs-cell-status .cs-chip {
+  margin: 0 4px 4px 0;
 }
 .cs-cell-actions {
   text-align: right;
@@ -724,9 +694,8 @@
 }
 .cs-chip-disabled {
   background: var(--surface-2);
-  color: var(--text-3, var(--text-2, var(--text)));
+  color: var(--text-2);
   border-color: var(--border);
-  opacity: 0.7;
 }
 .cs-chip-pinned {
   background: var(--accent);

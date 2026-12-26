@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Download } from "lucide-react";
 import {
   conversationToMarkdown,
-  downloadText,
   safeFilename,
   type ExportMode,
 } from "../lib/export";
+import { saveErrorText, saveTextFile } from "../lib/save-text-file";
 import type { Conversation, Message } from "../types";
 
 interface Props {
@@ -22,7 +22,7 @@ const MODES: ReadonlyArray<{ mode: ExportMode; label: string }> = [
   { mode: "detailed", label: "Detailed Markdown" },
 ];
 
-/** How long "Saved … in Downloads" stays under the button. */
+/** How long the "Saved to …" note stays under the button. */
 const SAVED_NOTE_MS = 6000;
 
 /** Export-as-Markdown dropdown: a button plus a menu of the two formats. */
@@ -36,6 +36,7 @@ export function ExportMenu({
 }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const [saved, setSaved] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -59,12 +60,18 @@ export function ExportMenu({
     return () => clearTimeout(t);
   }, [saved]);
 
-  const save = (mode: ExportMode) => {
+  const save = async (mode: ExportMode) => {
     const suffix = mode === "detailed" ? "detailed" : undefined;
     const name = safeFilename(conversation.title, "md", suffix);
-    downloadText(conversationToMarkdown(conversation, messages, mode), name);
-    setSaved(name);
+    const text = conversationToMarkdown(conversation, messages, mode);
+    setSaved(null);
+    setFailed(null);
     onClose();
+    try {
+      setSaved(await saveTextFile(name, text));
+    } catch (e) {
+      setFailed(saveErrorText(e));
+    }
   };
 
   return (
@@ -88,7 +95,7 @@ export function ExportMenu({
               role="menuitem"
               data-testid={`export-${mode}`}
               className="export-menu-item"
-              onClick={() => save(mode)}
+              onClick={() => void save(mode)}
             >
               {label}
             </button>
@@ -97,7 +104,12 @@ export function ExportMenu({
       )}
       {saved && !open && (
         <div role="status" className="export-saved" data-testid="export-saved">
-          Saved to your Downloads folder: {saved}
+          Saved to {saved}
+        </div>
+      )}
+      {failed && !open && (
+        <div role="alert" className="export-saved" data-testid="export-failed">
+          {failed}
         </div>
       )}
     </div>

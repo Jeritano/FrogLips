@@ -76,6 +76,7 @@ export function CustomBackendsSettings({ onChanged }: Props) {
   const [draftKey, setDraftKey] = useState("");
   const [draftLan, setDraftLan] = useState(false);
   const [draftHttpKey, setDraftHttpKey] = useState(false);
+  const [saving, setSaving] = useState(false);
   const removeConfirm = useTwoClickConfirm();
   // Read/write through the central settings store. The editor keeps a local
   // working copy (`backends`) so edits apply optimistically; the store is the
@@ -96,14 +97,17 @@ export function CustomBackendsSettings({ onChanged }: Props) {
     void refresh();
   }, [refresh]);
 
+  /** True when the list was saved. */
   async function persist(next: CustomBackend[]) {
     setBackends(next);
     try {
       await updateSettings({ custom_backends: next });
       onChanged?.();
+      return true;
     } catch (e) {
       setErr(`Failed to save: ${e}`);
       void refresh();
+      return false;
     }
   }
 
@@ -118,10 +122,14 @@ export function CustomBackendsSettings({ onChanged }: Props) {
     setAdding(false);
   }
 
-  function addBackend() {
+  async function addBackend() {
     setErr(null);
     const name = draftName.trim();
-    const base_url = draftUrl.trim().replace(/\/+$/, "");
+    // The saved scheme must be lower case.
+    const base_url = draftUrl
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/^https?:/i, (scheme) => scheme.toLowerCase());
     const model = draftModel.trim();
     if (!name || !base_url || !model) {
       setErr("Name, base URL, and model are required.");
@@ -132,10 +140,13 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       return;
     }
     // Derive a unique id slug.
+    // "openrouter" is taken by the built-in OpenRouter key.
+    const taken = (x: string) =>
+      x === "openrouter" || backends.some((b) => b.id === x);
     let id = slugify(name);
-    if (backends.some((b) => b.id === id)) {
+    if (taken(id)) {
       let n = 2;
-      while (backends.some((b) => b.id === `${id}-${n}`)) n++;
+      while (taken(`${id}-${n}`)) n++;
       id = `${id}-${n}`;
     }
     const key = draftKey.trim();
@@ -157,8 +168,11 @@ export function CustomBackendsSettings({ onChanged }: Props) {
       allow_lan: draftLan,
       ...(key && draftHttpKey ? { allow_http_key: true } : {}),
     };
-    void persist([...backends, cb]);
-    resetDraft();
+    // The draft stays until the save works, so nothing has to be retyped.
+    setSaving(true);
+    const saved = await persist([...backends, cb]);
+    setSaving(false);
+    if (saved) resetDraft();
   }
 
   // "Local network" is saved either way: unset means a backend saved before
@@ -367,7 +381,11 @@ export function CustomBackendsSettings({ onChanged }: Props) {
             that's appended automatically.
           </div>
           <div style={{ display: "flex", gap: 4 }}>
-            <button className="agent-settings-btn" onClick={addBackend}>
+            <button
+              className="agent-settings-btn"
+              onClick={() => void addBackend()}
+              disabled={saving}
+            >
               Add
             </button>
             <button

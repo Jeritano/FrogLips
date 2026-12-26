@@ -7,6 +7,7 @@
  */
 
 import type { ToolCall } from "../../types";
+import { hasOwnKey } from "../own-key";
 import type { PartialToolCall } from "./stream-types";
 
 /**
@@ -113,6 +114,43 @@ export interface ArgRepair {
   kind: string;
 }
 
+/** The closing marks for each mark that can open a string. */
+const STRING_QUOTES: Record<string, string> = {
+  '"': '"',
+  "'": "'",
+  "“": '”"',
+  "”": '”"',
+  "‘": "’'",
+  "’": "’'",
+};
+
+/** Straighten curly quotes that delimit strings and drop trailing commas,
+ *  leaving the text inside every string exactly as it was. */
+function fixOutsideStrings(s: string): string {
+  const straight = (q: string) => ("“”\"".includes(q) ? '"' : "'");
+  let out = "";
+  let closers = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (closers) {
+      if (c === "\\") {
+        out += c + (s[++i] ?? "");
+      } else if (closers.includes(c)) {
+        out += straight(c);
+        closers = "";
+      } else {
+        out += c;
+      }
+    } else if (hasOwnKey(STRING_QUOTES, c)) {
+      out += straight(c);
+      closers = STRING_QUOTES[c];
+    } else if (c !== "," || !/^\s*[}\]]/.test(s.slice(i + 1))) {
+      out += c;
+    }
+  }
+  return out;
+}
+
 /**
  * Best-effort recovery of malformed tool-call arguments that weak models emit —
  * PURE SYNTAX only (never invents or renames fields, never touches the tool
@@ -150,10 +188,10 @@ export function attemptRepairArgs(raw: string): ArgRepair | null {
     if (r) return r;
   }
 
-  // 2. Smart quotes → straight.
-  s = s.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
+  // 2. Smart quotes used as delimiters → straight.
   // 3. Trailing commas before } or ].
-  s = s.replace(/,(\s*[}\]])/g, "$1");
+  // Both only outside string values, which may hold file content.
+  s = fixOutsideStrings(s);
   {
     const r = tryParse(s, "syntax");
     if (r) return r;

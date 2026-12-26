@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 
 const m = vi.hoisted(() => ({
   handlers: new Map<string, (e: { payload: unknown }) => void>(),
+  start: vi.fn(async () => {}),
+  stop: vi.fn(async () => {}),
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, fn: (e: { payload: unknown }) => void) => {
@@ -12,7 +14,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("../../lib/tauri-api", () => ({
-  api: { dictationStart: async () => {}, dictationStop: async () => {} },
+  api: { dictationStart: m.start, dictationStop: m.stop },
 }));
 
 import { ChatInput } from "../ChatInput";
@@ -67,5 +69,43 @@ describe("dictation in the message box", () => {
     await type("");
     await hear("the weather is sunny my green frog swims");
     expect(area().value).toBe("swims");
+  });
+});
+
+describe("dictation that is still starting", () => {
+  let release: () => void;
+  const mic = () => box.querySelector(".mic-btn[aria-pressed]") as HTMLElement;
+
+  beforeEach(async () => {
+    // Stop the dictation the outer setup began, then hold the next start.
+    await act(async () => m.handlers.get("dictation-end")!({ payload: null }));
+    m.start.mockClear();
+    m.stop.mockClear();
+    m.start.mockImplementationOnce(
+      () => new Promise<void>((r) => (release = () => r())),
+    );
+    await act(async () => mic().click());
+  });
+
+  it("starts one session however often the button is clicked", async () => {
+    await act(async () => mic().click());
+    await act(async () => release());
+    expect(m.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps what was typed during the start", async () => {
+    await type("typed meanwhile");
+    await act(async () => release());
+    await hear("hello");
+    expect(area().value).toBe("typed meanwhile hello");
+  });
+
+  it("stops a session that comes up after the chat was left", async () => {
+    await act(async () =>
+      root.render(<ChatInput onSend={() => {}} active={false} />),
+    );
+    await act(async () => release());
+    expect(m.stop).toHaveBeenCalled();
+    expect(mic().getAttribute("aria-pressed")).toBe("false");
   });
 });

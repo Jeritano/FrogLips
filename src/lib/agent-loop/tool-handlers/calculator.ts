@@ -121,7 +121,10 @@ export function safeCalculate(
       const unary =
         tk.v === "-" && (prev === null || prev.t === "op" || prev.t === "lp");
       const o: Tok = unary ? { t: "op", v: "u-" } : tk;
+      // A unary minus has no left operand, so it takes nothing off the stack:
+      // in "2^-1" the "^" waits for it.
       while (
+        o.v !== "u-" &&
         ops.length &&
         ops[ops.length - 1].t === "op" &&
         (prec[(ops[ops.length - 1] as { v: string }).v] > prec[o.v] ||

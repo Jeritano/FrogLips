@@ -9,7 +9,11 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "../lib/tauri-api";
-import { registerCustomBackendHosts } from "../lib/inference-gate";
+import {
+  inferenceGate,
+  registerCustomBackendHosts,
+} from "../lib/inference-gate";
+import { forgetCustomContextLengths } from "../lib/model-context-lookup";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { logDiag } from "../lib/diagnostics";
 import { migrateLegacyMcpCache } from "../lib/mcp-servers";
@@ -55,6 +59,19 @@ interface SettingsStore {
   set: (next: AppSettings | null) => void;
 }
 
+/** Hand a fresh blob to the modules that keep state derived from it. */
+function applyToModules(s: AppSettings): void {
+  // The inference gate's custom-backend host registry, so it can gate localhost
+  // endpoints (and bypass remote ones) without base_url at every call site.
+  registerCustomBackendHosts(s.custom_backends);
+  // Local-inference permits, for every surface that uses the gate.
+  if (typeof s.inference_permits === "number") {
+    inferenceGate.setPermits(s.inference_permits);
+  }
+  // A custom backend may name another model now.
+  forgetCustomContextLengths();
+}
+
 function createStore(): SettingsStore {
   let snapshot: AppSettings | null = null;
   const listeners = new Set<() => void>();
@@ -96,10 +113,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     try {
       const s = await api.settingsGet();
       store.set(s);
-      // Keep the inference-gate's custom-backend host registry in sync so it can
-      // gate localhost custom endpoints (and bypass genuinely-remote ones)
-      // without threading base_url through every call site.
-      registerCustomBackendHosts(s.custom_backends);
+      applyToModules(s);
       return s;
     } catch (err) {
       logDiag({
@@ -119,6 +133,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       // `settings-changed` round-trip reconcile (idempotent re-fetch).
       const merged = await api.settingsSet(patch);
       store.set(merged);
+      applyToModules(merged);
       return merged;
     },
     [store],
@@ -189,7 +204,13 @@ export function useSettings(): AppSettings | null {
 export function useSettingsField<T>(
   selector: (settings: AppSettings | null) => T,
 ): T {
-  const { store } = useSettingsContext();
+  return useStoreSlice(useSettingsContext().store, selector);
+}
+
+function useStoreSlice<T>(
+  store: SettingsStore,
+  selector: (settings: AppSettings | null) => T,
+): T {
   // `useSyncExternalStore` requires getSnapshot to return a referentially
   // STABLE value between calls when nothing changed — otherwise it loops
   // forever. Selectors commonly mint a fresh default (e.g. `?? []`) on every
@@ -259,6 +280,18 @@ export function useSettingsGetter(): () => Promise<AppSettings> {
   }, [store, refresh]);
 }
 
+/**
+ * Provider-optional {@link useSettingsGetter}: without a `<SettingsProvider>`
+ * every call reads the blob from Rust.
+ */
+export function useSettingsReader(): () => Promise<AppSettings> {
+  const ctx = useContext(SettingsContext);
+  return useCallback(async () => {
+    const s = ctx ? (ctx.store.get() ?? (await ctx.refresh())) : null;
+    return s ?? api.settingsGet();
+  }, [ctx]);
+}
+
 /** Imperative access to the persist path without a field subscription. */
 export function useUpdateSettings(): (
   patch: Partial<AppSettings>,
@@ -292,29 +325,5 @@ export function useSettingsFieldOptional<T>(
   selector: (settings: AppSettings | null) => T,
 ): T {
   const ctx = useContext(SettingsContext);
-  const store = ctx?.store ?? NULL_STORE;
-  const cacheRef = useRef<{
-    selector: (settings: AppSettings | null) => T;
-    input: AppSettings | null;
-    value: T;
-  } | null>(null);
-  const getSnapshot = useCallback(() => {
-    const input = store.get();
-    const cached = cacheRef.current;
-    if (
-      cached &&
-      Object.is(cached.selector, selector) &&
-      Object.is(cached.input, input)
-    ) {
-      return cached.value;
-    }
-    const next = selector(input);
-    if (cached && Object.is(cached.value, next)) {
-      cacheRef.current = { selector, input, value: cached.value };
-      return cached.value;
-    }
-    cacheRef.current = { selector, input, value: next };
-    return next;
-  }, [store, selector]);
-  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+  return useStoreSlice(ctx?.store ?? NULL_STORE, selector);
 }

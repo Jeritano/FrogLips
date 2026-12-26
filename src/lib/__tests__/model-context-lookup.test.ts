@@ -6,6 +6,8 @@ const { api } = vi.hoisted(() => ({
 vi.mock("../tauri-api", () => ({ api }));
 
 import {
+  forgetCustomContextLengths,
+  prefetchContextLength,
   resolveContextTokens,
   runContextTokens,
 } from "../model-context-lookup";
@@ -63,5 +65,22 @@ describe("runContextTokens", () => {
     expect(resolveContextTokens("big:cloud", { backend: "ollama" })).toBe(
       200_000,
     );
+  });
+});
+
+describe("what is remembered", () => {
+  it("does not ask again at once when a backend gives no size", async () => {
+    reports(null);
+    await prefetchContextLength("silent/model", { backend: "openrouter" });
+    await prefetchContextLength("silent/model", { backend: "openrouter" });
+    expect(api.modelMetadata).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks a custom backend again after a settings change", async () => {
+    reports(8_000);
+    expect(await prefetchContextLength("edited", { backend: "custom" })).toBe(8_000);
+    reports(16_000);
+    forgetCustomContextLengths();
+    expect(await prefetchContextLength("edited", { backend: "custom" })).toBe(16_000);
   });
 });

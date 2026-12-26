@@ -13,6 +13,44 @@ import { parseTags, encodeTags, tagsFromInput } from "../lib/conversation-tags";
 import { useCommitOnUnmount } from "./useCommitOnUnmount";
 import type { Conversation } from "../types";
 
+/** Deletes still waiting out their undo window, kept across a quit: closing
+ *  the app does not unmount React, so no cleanup runs then. */
+const PENDING_DELETES_KEY = "froglips.pendingConvDeletes";
+
+/** `created_at` tells the chat apart from another that has the same id. */
+type DeleteMark = Pick<Conversation, "id" | "created_at">;
+
+function readDeleteMarks(): DeleteMark[] {
+  try {
+    const v: unknown = JSON.parse(
+      localStorage.getItem(PENDING_DELETES_KEY) ?? "[]",
+    );
+    return Array.isArray(v) ? (v as DeleteMark[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDeleteMarks(marks: DeleteMark[]): void {
+  try {
+    if (marks.length === 0) localStorage.removeItem(PENDING_DELETES_KEY);
+    else localStorage.setItem(PENDING_DELETES_KEY, JSON.stringify(marks));
+  } catch {
+    /* storage unavailable: only the in-session delete is left */
+  }
+}
+
+function markDelete({ id, created_at }: Conversation): void {
+  writeDeleteMarks([
+    ...readDeleteMarks().filter((m) => m.id !== id),
+    { id, created_at },
+  ]);
+}
+
+function unmarkDelete(id: number): void {
+  writeDeleteMarks(readDeleteMarks().filter((m) => m.id !== id));
+}
+
 /** A conversation row annotated with its forest depth for sidebar indentation. */
 export interface OrderedConversation {
   conv: Conversation;
@@ -152,8 +190,35 @@ export function useConversations(opts: {
   // it just restored (regression-tested in the hook). Round 12 (2026-05-30).
   useCommitOnUnmount(pendingDelete, (pd) => {
     clearTimeout(pd.timer);
-    void api.deleteConversation(pd.conv.id).catch(() => {});
+    void api
+      .deleteConversation(pd.conv.id)
+      .then(() => unmarkDelete(pd.conv.id))
+      .catch(() => {});
   });
+
+  // Finish deletes that a quit cut off inside their undo window.
+  useEffect(() => {
+    const marks = readDeleteMarks();
+    if (marks.length === 0) return;
+    void (async () => {
+      try {
+        const list = await api.listConversations();
+        for (const m of marks) {
+          if (list.some((c) => c.id === m.id && c.created_at === m.created_at))
+            await api.deleteConversation(m.id);
+          unmarkDelete(m.id);
+        }
+      } catch (err) {
+        logDiag({
+          level: "warn",
+          source: "app",
+          message: "could not finish a delete left from the last session",
+          detail: err,
+        });
+      }
+      await refreshConversations();
+    })();
+  }, []);
 
   async function refreshConversations() {
     try {
@@ -242,6 +307,7 @@ export function useConversations(opts: {
       void commitDelete(pendingDelete.conv.id);
     }
     if (current?.id === id) setCurrent(null);
+    markDelete(conv);
     const timer = setTimeout(() => {
       void commitDelete(id);
       setPendingDelete(null);
@@ -251,10 +317,16 @@ export function useConversations(opts: {
   }
 
   async function commitDelete(id: number) {
+    // Drop the row now: the pending-delete filter stops hiding it before the
+    // reload below has answered. A failed delete brings it back.
+    setConversations((prev) => prev.filter((c) => c.id !== id));
     try {
       await api.deleteConversation(id);
+      unmarkDelete(id);
       await refreshConversations();
     } catch (e) {
+      // The row comes back with the error, so the next launch leaves it alone.
+      unmarkDelete(id);
       setErr(`Failed to delete conversation: ${e}`);
       await refreshConversations();
     }
@@ -264,6 +336,7 @@ export function useConversations(opts: {
     if (!pendingDelete) return;
     clearTimeout(pendingDelete.timer);
     const restored = pendingDelete.conv;
+    unmarkDelete(restored.id);
     setPendingDelete(null);
     announce(`Conversation "${restored.title}" restored.`);
   }

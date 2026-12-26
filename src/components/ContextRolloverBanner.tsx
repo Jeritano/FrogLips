@@ -147,6 +147,15 @@ export function ContextRolloverBanner({
   }, [autoAllowed]);
 
   const abortRef = useRef<AbortController | null>(null);
+  // A summary belongs to the chat and model it was started for: leaving either
+  // cancels it.
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    },
+    [conversation?.id, sizeKey],
+  );
   useEffect(() => {
     if (!autoAllowed || countdown !== 0 || !conversation) return;
     autoFiredRef.current.add(conversation.id);
@@ -188,8 +197,10 @@ export function ContextRolloverBanner({
         setErr(`Could not summarize and continue: ${e}`);
       })
       .finally(() => {
+        // A cancelled run leaves the state of any newer one alone.
+        if (abortRef.current !== ctrl) return;
+        abortRef.current = null;
         setRolling(false);
-        if (abortRef.current === ctrl) abortRef.current = null;
       });
   }
 

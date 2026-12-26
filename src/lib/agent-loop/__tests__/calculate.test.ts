@@ -47,3 +47,11 @@ describe("safeCalculate", () => {
     expect(safeCalculate("1 / 0").ok).toBe(false);
   });
 });
+
+describe("a negative exponent", () => {
+  it("binds the minus to the exponent", () => {
+    expect(safeCalculate("2^-1")).toMatchObject({ ok: true, result: 0.5 });
+    expect(safeCalculate("10^-3*2")).toMatchObject({ ok: true, result: 0.002 });
+    expect(safeCalculate("-2^2")).toMatchObject({ ok: true, result: -4 });
+  });
+});

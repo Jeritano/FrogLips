@@ -20,6 +20,19 @@
  */
 @import url("./tokens.css");
 
+/* Page reset: this window does not load layout.css, and `.quick-root` fills it
+   edge to edge. */
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
 /* ── Quick prompt (frameless floating window) ───────────────────────── */
 .quick-root {
   /* Glass: backdrop-filter for the macOS vibrancy feel; degrades to a
@@ -105,7 +118,9 @@
   border-radius: 6px;
   padding: 8px 10px;
   font-size: 12px;
-  max-height: 280px;
+  /* Takes whatever height the window has left, and scrolls inside it. */
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

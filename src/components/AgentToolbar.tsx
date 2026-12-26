@@ -58,11 +58,11 @@ interface Props {
  * here. The Rust IPC's approval token is still required; this is the
  * human-facing gate.
  */
-function AgentUndoButton() {
-  const [topEntry, setTopEntry] = useState<{
-    path: string;
-    kind: string;
-  } | null>(null);
+type UndoTop = { path: string; kind: string; taken_at_ms: number };
+const undoKey = (e: UndoTop) => `${e.taken_at_ms}:${e.kind}:${e.path}`;
+
+function AgentUndoButton({ activity }: { activity: string }) {
+  const [topEntry, setTopEntry] = useState<UndoTop | null>(null);
   const [busy, setBusy] = useState(false);
   // Why the last undo did not happen, or what part of it could not be done,
   // shown until the next click.
@@ -72,13 +72,19 @@ function AgentUndoButton() {
   const refresh = useCallback(async () => {
     try {
       const rows = await api.agentListUndo();
-      setTopEntry(rows[0] ?? null);
+      const top = rows[0] ?? null;
+      setTopEntry(top);
+      return top;
     } catch {
       setTopEntry(null);
+      return null;
     }
   }, []);
+  // Re-read as soon as a run moves on: it may have changed another file.
   useEffect(() => {
     void refresh();
+  }, [refresh, activity]);
+  useEffect(() => {
     // Audit H10 (2026-05-27): previously polled every 3s while visible —
     // ~1200 IPC/hour for a UI that only changes when the user issues a
     // mutating agent tool. Bumped to 30s and added an immediate refresh
@@ -156,7 +162,15 @@ function AgentUndoButton() {
     );
   }
   const base = topEntry.path.split("/").pop() ?? topEntry.path;
-  const armed = confirmer.armed === "undo";
+  // Armed for this entry only: a newer change on top disarms the button.
+  const key = undoKey(topEntry);
+  const armed = confirmer.armed === key;
+  // Undo takes no target, so read the list again and go on only if the entry
+  // named on the button is still the one that would be reverted.
+  const ifStillTop = async (go: () => void) => {
+    const top = await refresh();
+    if (top && undoKey(top) === key) go();
+  };
   return (
     <>
       <button
@@ -172,21 +186,24 @@ function AgentUndoButton() {
         onClick={() => {
           setFailure(null);
           setPartly(null);
-          confirmer.request("undo", () => {
-            void (async () => {
-              setBusy(true);
-              try {
-                const done = await api.agentUndoLast();
-                if (done?.note) setPartly(done.note);
-              } catch (err) {
-                // The reason says whether the entry stays for another try.
-                setFailure(err instanceof Error ? err.message : String(err));
-              } finally {
-                await refresh();
-                setBusy(false);
-              }
-            })();
-          });
+          const revert = async () => {
+            setBusy(true);
+            try {
+              const done = await api.agentUndoLast();
+              if (done?.note) setPartly(done.note);
+            } catch (err) {
+              // The reason says whether the entry stays for another try.
+              setFailure(err instanceof Error ? err.message : String(err));
+            } finally {
+              await refresh();
+              setBusy(false);
+            }
+          };
+          if (armed) {
+            confirmer.request(key, () => void ifStillTop(() => void revert()));
+          } else {
+            void ifStillTop(() => confirmer.request(key, () => {}));
+          }
         }}
       >
         {busy ? (
@@ -546,7 +563,9 @@ export function AgentToolbar(props: Props) {
           most-recent agent file-write off the snapshot stack without
           asking the model. The Rust IPC is approval-gated so a stray
           click still has to confirm. */}
-      {agentMode && <AgentUndoButton />}
+      {agentMode && (
+        <AgentUndoButton activity={`${agentStatus}:${messages.length}`} />
+      )}
     </div>
   );
 }

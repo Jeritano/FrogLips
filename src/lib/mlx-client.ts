@@ -14,7 +14,7 @@ import type { ChatParams } from "./agent-loop/types";
 import { resolveAgentChatConfig } from "./agent-loop/types";
 import { toOpenAiMessages } from "./openai-messages";
 import { withInactivityTimeout } from "./signal-utils";
-import { readLines } from "./stream-lines";
+import { iterLines, readLines } from "./stream-lines";
 import { api } from "./tauri-api";
 
 /** Server-reported reply stats, surfaced on the FINAL chunk when available
@@ -156,10 +156,6 @@ export async function* streamChat(
       throw new Error(`server ${res.status}: ${txt}`);
     }
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    const MAX_BUF = 1 << 20; // 1 MB — guard against malformed server output
     // Reasoning-model capture: some "thinking" models (R1, Qwen3, gpt-oss) stream
     // the chain-of-thought in a SEPARATE OpenAI-style `delta.reasoning` /
     // `reasoning_content` field instead of inline `<think>…</think>`. We wrap that
@@ -173,58 +169,45 @@ export async function* streamChat(
     let reasoningChars = 0;
     const REASONING_CAP = 1 << 20;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      to.kick(); // reset the idle timer on each received chunk
-      buf += decoder.decode(value, { stream: true });
-      if (buf.length > MAX_BUF) {
-        // Truncate only at a newline boundary so we don't slice "data:" prefix mid-line
-        const lastNl = buf.lastIndexOf("\n", buf.length - MAX_BUF);
-        buf = lastNl >= 0 ? buf.slice(lastNl + 1) : "";
+    for await (const raw of iterLines(res.body.getReader())) {
+      to.kick(); // reset the idle timer on each received line
+      const line = raw.trim();
+      if (!line || !line.startsWith("data:")) continue;
+
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") {
+        if (reasoningOpen) {
+          yield { delta: "</think>", done: false };
+          reasoningOpen = false;
+        }
+        yield { delta: "", done: true };
+        return;
       }
-
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line || !line.startsWith("data:")) continue;
-
-        const payload = line.slice(5).trim();
-        if (payload === "[DONE]") {
+      try {
+        const obj = JSON.parse(payload);
+        const d = obj?.choices?.[0]?.delta ?? {};
+        const content: string = d?.content ?? "";
+        const reasoning: string = d?.reasoning ?? d?.reasoning_content ?? "";
+        // Reasoning arrives first (and may interleave with no content yet).
+        // Open a single `<think>` span, stream the chain-of-thought into it,
+        // then close it the moment real content starts.
+        if (reasoning && !content && reasoningChars < REASONING_CAP) {
+          if (!reasoningOpen) {
+            yield { delta: "<think>", done: false };
+            reasoningOpen = true;
+          }
+          reasoningChars += reasoning.length;
+          yield { delta: reasoning, done: false };
+        }
+        if (content) {
           if (reasoningOpen) {
-            yield { delta: "</think>", done: false };
+            yield { delta: "</think>\n\n", done: false };
             reasoningOpen = false;
           }
-          yield { delta: "", done: true };
-          return;
+          yield { delta: content, done: false };
         }
-        try {
-          const obj = JSON.parse(payload);
-          const d = obj?.choices?.[0]?.delta ?? {};
-          const content: string = d?.content ?? "";
-          const reasoning: string = d?.reasoning ?? d?.reasoning_content ?? "";
-          // Reasoning arrives first (and may interleave with no content yet).
-          // Open a single `<think>` span, stream the chain-of-thought into it,
-          // then close it the moment real content starts.
-          if (reasoning && !content && reasoningChars < REASONING_CAP) {
-            if (!reasoningOpen) {
-              yield { delta: "<think>", done: false };
-              reasoningOpen = true;
-            }
-            reasoningChars += reasoning.length;
-            yield { delta: reasoning, done: false };
-          }
-          if (content) {
-            if (reasoningOpen) {
-              yield { delta: "</think>\n\n", done: false };
-              reasoningOpen = false;
-            }
-            yield { delta: content, done: false };
-          }
-        } catch {
-          // skip keepalives
-        }
+      } catch {
+        // skip keepalives
       }
     }
     if (reasoningOpen) yield { delta: "</think>", done: false };

@@ -10,6 +10,6 @@ export {
   type ButtonVariant,
   type ButtonSize,
 } from "./Button";
-export { Input, Textarea, type InputProps, type TextareaProps } from "./Input";
+export { Input, type InputProps } from "./Input";
 export { Badge, type BadgeProps, type BadgeTone } from "./Badge";
 export { Spinner, Kbd, type SpinnerProps } from "./Spinner";

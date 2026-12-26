@@ -194,3 +194,32 @@ describe("Dashboard", () => {
     container.remove();
   });
 });
+
+describe("Dashboard charts", () => {
+  it("plots only stretches with model time and marks only the capped bar", async () => {
+    const [a, b] = populatedSummary.session_metrics;
+    summaryToReturn = {
+      ...populatedSummary,
+      session_metrics: [a, { ...b, ts: a.ts + 86_400_000 }],
+    };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<Dashboard open={true} onClose={() => {}} />);
+    });
+    await flush();
+    expect(
+      container.querySelectorAll('[data-testid="dashboard-throughput"] circle'),
+    ).toHaveLength(2);
+    const titles = [
+      ...container.querySelectorAll(
+        '[data-testid="dashboard-iterations"] title',
+      ),
+    ].map((t) => t.textContent);
+    expect(titles).toContain("4 iter: 1");
+    expect(titles.join()).not.toContain("+");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+});

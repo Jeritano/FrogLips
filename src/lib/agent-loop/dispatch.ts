@@ -1,3 +1,4 @@
+import { headOf } from "./untrusted-fence";
 import { api } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import type { AuditApproval, AuditOutcome, ToolCall } from "../../types";
@@ -470,49 +471,27 @@ export async function agentRagSearch(
  * means we don't leak entries for completed loops whose signals were GC'd.
  */
 const activeShellByKey = new WeakMap<object, string>();
-// Fallback "key" for callers (older tests, non-loop entry points) that
-// don't supply one. Code review H3: the previous module-level singleton
-// could collide between concurrent unkeyed callers (e.g. tests spawning
-// nested runs); we now hand each caller a synthetic-per-mintActiveShell
-// key the first time they call without one, persisted via this Symbol
-// keyspace so a cancel from the same caller still finds the entry. The
-// Map is bounded — `clear` drops the key on shell completion.
-const fallbackKeyMap = new Map<symbol, string>();
-const SYNTHETIC_FALLBACK_KEY: unique symbol = Symbol(
-  "dispatch.fallbackShellKey",
-);
-type FallbackKey = typeof SYNTHETIC_FALLBACK_KEY;
-function fallbackKeyOrSynthetic(
-  key: ShellTrackKey | null | undefined,
-): object | FallbackKey {
-  return key ?? SYNTHETIC_FALLBACK_KEY;
-}
+// Callers with no key of their own (tests, non-loop entry points) share one
+// slot, emptied when that shell completes.
+let unkeyedShell: string | undefined;
 
 /** Stable key for the active-shell map. Use the AbortSignal when available. */
 export type ShellTrackKey = object;
 
 export function setActiveShell(key: ShellTrackKey | null, opId: string): void {
-  const k = fallbackKeyOrSynthetic(key);
-  if (k === SYNTHETIC_FALLBACK_KEY) {
-    fallbackKeyMap.set(SYNTHETIC_FALLBACK_KEY, opId);
-  } else {
-    activeShellByKey.set(k as object, opId);
-  }
+  if (key) activeShellByKey.set(key, opId);
+  else unkeyedShell = opId;
 }
 
 export function clearActiveShell(
   key: ShellTrackKey | null,
   opId: string,
 ): void {
-  const k = fallbackKeyOrSynthetic(key);
-  if (k === SYNTHETIC_FALLBACK_KEY) {
-    if (fallbackKeyMap.get(SYNTHETIC_FALLBACK_KEY) === opId) {
-      fallbackKeyMap.delete(SYNTHETIC_FALLBACK_KEY);
-    }
-    return;
+  if (!key) {
+    if (unkeyedShell === opId) unkeyedShell = undefined;
+  } else if (activeShellByKey.get(key) === opId) {
+    activeShellByKey.delete(key);
   }
-  if (activeShellByKey.get(k as object) === opId)
-    activeShellByKey.delete(k as object);
 }
 
 /**
@@ -520,14 +499,13 @@ export function clearActiveShell(
  * to the unkeyed entry. Returns true iff a cancel was dispatched.
  */
 export function cancelActiveShell(key?: ShellTrackKey | null): boolean {
-  let id: string | null = null;
-  const k = fallbackKeyOrSynthetic(key);
-  if (k === SYNTHETIC_FALLBACK_KEY) {
-    id = fallbackKeyMap.get(SYNTHETIC_FALLBACK_KEY) ?? null;
-    if (id) fallbackKeyMap.delete(SYNTHETIC_FALLBACK_KEY);
+  let id: string | undefined;
+  if (key) {
+    id = activeShellByKey.get(key);
+    if (id) activeShellByKey.delete(key);
   } else {
-    id = activeShellByKey.get(k as object) ?? null;
-    if (id) activeShellByKey.delete(k as object);
+    id = unkeyedShell;
+    unkeyedShell = undefined;
   }
   if (!id) return false;
   const captured = id;
@@ -557,7 +535,7 @@ const ARG_TRUNCATE_FIELDS: Readonly<Record<string, readonly string[]>> = {
 
 function truncateString(s: string, max: number): string {
   if (s.length <= max) return s;
-  return `${s.slice(0, max)}...`;
+  return `${headOf(s, max)}...`;
 }
 
 /**

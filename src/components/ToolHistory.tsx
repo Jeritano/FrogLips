@@ -14,7 +14,8 @@ interface Pair {
   args: unknown;
   id: string;
   result?: string;
-  ok: boolean;
+  /** Null while there is no result: still running, or the run was stopped. */
+  ok: boolean | null;
 }
 
 function parseArgs(raw: unknown): unknown {
@@ -77,7 +78,7 @@ export function ToolHistory({ messages, onClose }: Props) {
           const result = tc.id ? resultsById.get(tc.id) : undefined;
           const parsed = result
             ? cachedResult(result)
-            : { ok: true, pretty: "(no result)" };
+            : { ok: null, pretty: "(no result)" };
           out.push({
             id: tc.id ?? `${out.length}`,
             name: tc.function?.name ?? "unknown",
@@ -138,8 +139,12 @@ export function ToolHistory({ messages, onClose }: Props) {
             <div key={`${p.id}-${i}`} className="tool-history-item">
               <div className="tool-history-call-header">
                 <span className="tool-history-name">{p.name}</span>
-                <span className={`tool-history-status ${p.ok ? "ok" : "err"}`}>
-                  {p.ok ? "ok" : "err"}
+                <span
+                  className={`tool-history-status ${
+                    p.ok === null ? "pending" : p.ok ? "ok" : "err"
+                  }`}
+                >
+                  {p.ok === null ? "no result yet" : p.ok ? "ok" : "err"}
                 </span>
                 <button
                   className="tool-history-toggle"

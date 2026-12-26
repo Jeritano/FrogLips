@@ -18,7 +18,7 @@
  */
 
 import type { Message } from "../../types";
-import { stripRoleFraming } from "./untrusted-fence";
+import { headOf, stripRoleFraming } from "./untrusted-fence";
 import { splitUserText } from "./outside-text";
 import { userMessageHoldsPaste } from "./pasted-text";
 import { REGISTRY_BY_NAME } from "./tool-registry";
@@ -150,6 +150,11 @@ export interface BudgetOptions {
   replyReserveFraction?: number;
   /** Bytes of a truncated tool result to keep from the head. */
   toolResultHeadBytes?: number;
+  /** Tool definitions sent with the messages; they take up the same window. */
+  tools?: readonly unknown[];
+  /** The message that asked for this run. It is kept whole, like the latest
+   *  user message, so the task is never reduced to a digest line. */
+  request?: Message;
 }
 
 export interface BudgetResult {
@@ -175,9 +180,10 @@ const DEFAULT_TOOL_HEAD_BYTES = 2_048;
 /** Truncate a tool-result body to its head, appending a re-read marker. */
 function truncateToolBody(body: string, headBytes: number): string {
   if (body.length <= headBytes) return body;
-  const elided = body.length - headBytes;
+  const head = headOf(body, headBytes);
+  const elided = body.length - head.length;
   return (
-    body.slice(0, headBytes) +
+    head +
     `\n\n[… elided ${elided} bytes — re-read the file/url for more]`
   );
 }
@@ -226,7 +232,7 @@ function digestLine(m: Message): string | null {
   const own = stripRoleFraming(splitUserText(raw).typed)
     .replace(/\s+/g, " ")
     .trim();
-  const snippet = own.length > 200 ? own.slice(0, 200) + "…" : own;
+  const snippet = own.length > 200 ? headOf(own, 200) + "…" : own;
   return snippet ? `User: ${snippet}` : null;
 }
 
@@ -285,6 +291,23 @@ function snapToTurnBoundary(rest: Message[], desired: number): number {
   return start;
 }
 
+/** Indexes into `rest` of the user's words that must stay whole: the run's
+ *  request and the latest thing the user said (screenshot turns are not it). */
+function pinnedIndexes(rest: Message[], request: Message | undefined): number[] {
+  let latest = -1;
+  let asked = -1;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const m = rest[i];
+    if (m.role !== "user" || m.content?.startsWith("[Screenshot] ")) continue;
+    if (latest < 0) latest = i;
+    if (request && m.content === request.content) {
+      asked = i;
+      break;
+    }
+  }
+  return [...new Set([asked, latest])].filter((i) => i >= 0).sort((a, b) => a - b);
+}
+
 /**
  * Fit `msgs` inside the model's context window, returning a COPY safe to send.
  *
@@ -304,7 +327,13 @@ export function applyContextBudget(
   const contextTokens = opts.contextTokens ?? modelContextTokens(opts.model);
   const reserve = opts.replyReserveFraction ?? DEFAULT_REPLY_RESERVE;
   const headBytes = opts.toolResultHeadBytes ?? DEFAULT_TOOL_HEAD_BYTES;
-  const budget = Math.max(256, Math.floor(contextTokens * (1 - reserve)));
+  const room = Math.floor(contextTokens * (1 - reserve));
+  const toolTokens = opts.tools?.length
+    ? estimateTokens(JSON.stringify(opts.tools))
+    : 0;
+  // The definitions come out of the same window. A quarter of the room stays
+  // for messages even when they are very large.
+  const budget = Math.max(256, Math.floor(room / 4), room - toolTokens);
 
   const estimatedBefore = estimateMessagesTokens(msgs);
 
@@ -392,20 +421,40 @@ export function applyContextBudget(
     // string is only built once, on the success branch.
     const digestLines: string[] = [];
     let digestLen = 0; // length of lines.join("\n")
+    const pinned = pinnedIndexes(rest, opts.request);
+    const isPinned = new Set(pinned);
+    let pinnedSum = 0; // cost of the pinned messages passed so far
+    let folded = 0; // messages the digest stands for so far
+    // The system prompt, the digest, the user's pinned words, then the tail.
+    const assemble = (keptStart: number): void => {
+      const old = rest.slice(0, keptStart).filter((_, i) => !isPinned.has(i));
+      if (old.length === 0) return;
+      working = [
+        head,
+        summarizeCollapsedTurns(old, convId),
+        ...pinned.filter((i) => i < keptStart).map((i) => rest[i]),
+        ...rest.slice(keptStart),
+      ];
+      turnsCollapsed = old.length;
+    };
     for (
       let collapseCount = 0;
       collapseCount < rest.length - 1;
       collapseCount++
     ) {
+      if (isPinned.has(collapseCount)) {
+        pinnedSum += restCosts[collapseCount];
+        continue;
+      }
+      folded++;
       const line = digestLine(rest[collapseCount]);
       if (line != null) {
         digestLen += (digestLines.length > 0 ? 1 : 0) + line.length;
         digestLines.push(line);
       }
       const summaryCost =
-        Math.ceil((summaryHeader(collapseCount + 1).length + digestLen) / 4) +
-        4;
-      const keptSum = totalRest - prefix[collapseCount + 1];
+        Math.ceil((summaryHeader(folded).length + digestLen) / 4) + 4;
+      const keptSum = totalRest - prefix[collapseCount + 1] + pinnedSum;
       const candidateCost = headCost + summaryCost + keptSum;
       if (candidateCost <= budget) {
         // Snap the boundary so we never orphan a tool result (HIGH,
@@ -413,12 +462,7 @@ export function applyContextBudget(
         // only shrinks the kept suffix, so the candidate still fits.
         const keptStart = snapToTurnBoundary(rest, collapseCount + 1);
         if (keptStart < 1) break; // whole tail is one group — can't collapse safely
-        working = [
-          head,
-          summarizeCollapsedTurns(rest.slice(0, keptStart), convId),
-          ...rest.slice(keptStart),
-        ];
-        turnsCollapsed = keptStart;
+        assemble(keptStart);
         break;
       }
     }
@@ -426,14 +470,7 @@ export function applyContextBudget(
     // still snapped to a turn boundary so the final group stays paired.
     if (turnsCollapsed === 0 && rest.length > 1) {
       const keptStart = snapToTurnBoundary(rest, rest.length - 1);
-      if (keptStart >= 1) {
-        working = [
-          head,
-          summarizeCollapsedTurns(rest.slice(0, keptStart), convId),
-          ...rest.slice(keptStart),
-        ];
-        turnsCollapsed = keptStart;
-      }
+      if (keptStart >= 1) assemble(keptStart);
     }
   }
 

@@ -34,10 +34,15 @@ export function HistorySearch() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const seq = useRef(0);
+  // The query the current hits answer.
+  const [answered, setAnswered] = useState("");
 
   useEffect(() => {
     const q = query.trim();
     if (!q) {
+      seq.current++; // drop a pending or running search
+      setBusy(false);
+      setAnswered("");
       setHits([]);
       setErr(null);
       return;
@@ -50,6 +55,7 @@ export function HistorySearch() {
         .then((rows) => {
           if (seq.current !== mySeq) return; // superseded
           setHits(rows);
+          setAnswered(q);
           setErr(null);
         })
         .catch((e) => {
@@ -84,7 +90,7 @@ export function HistorySearch() {
           sub="Full-text, ranked by relevance — results land on the message, not just the conversation."
         />
       )}
-      {query.trim() && !busy && hits.length === 0 && !err && (
+      {query.trim() === answered && answered && hits.length === 0 && !err && (
         <EmptyState
           icon={<Search size={24} />}
           heading="No matches"

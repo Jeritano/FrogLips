@@ -1,5 +1,13 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useTauriEvent } from "../hooks/useTauriEvent";
 import { api } from "../lib/tauri-api";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
@@ -42,10 +50,64 @@ type Backend =
   | "modelscope";
 
 /* GGUF tree shape lives inside HuggingFaceLibraryView now (the GGUF tab
- * routes through that component in `ggufMode`). ModelBrowser keeps
- * ownership of the per-file download/install/progress state so a download
- * started here keeps progressing if the user wanders to another tab —
- * it's passed in through `ggufContext`. */
+ * routes through that component in `ggufMode`). */
+
+/* Downloads outlive the open library (nothing can list the running ones), so
+ * their state is kept here: closing and reopening it still shows progress and
+ * Stop. */
+interface Downloads {
+  /** Model id being pulled; one at a time. */
+  pulling: string | null;
+  /** Live progress of an ollama pull. */
+  ollamaProgress: OllamaPullProgress | null;
+  /** Model ids that finished pulling this session. */
+  done: Set<string>;
+  /** Id → why its download or removal failed. */
+  errors: Map<string, string>;
+  /** `${repo}/${filename}` of GGUF files being downloaded. */
+  ggufDownloading: Set<string>;
+  /** Their live progress, by the same key. */
+  ggufProgress: Map<string, GgufDownloadProgress>;
+  /** Counts finished downloads, so an open library re-reads what is installed. */
+  finished: number;
+}
+
+let downloads: Downloads = {
+  pulling: null,
+  ollamaProgress: null,
+  done: new Set(),
+  errors: new Map(),
+  ggufDownloading: new Set(),
+  ggufProgress: new Map(),
+  finished: 0,
+};
+const downloadListeners = new Set<() => void>();
+function subscribeDownloads(fn: () => void) {
+  downloadListeners.add(fn);
+  return () => {
+    downloadListeners.delete(fn);
+  };
+}
+const readDownloads = () => downloads;
+
+/** A state setter for one field of the shared download state. */
+function downloadSetter<K extends keyof Downloads>(key: K) {
+  return (
+    next: Downloads[K] | ((prev: Downloads[K]) => Downloads[K]),
+  ): void => {
+    const value =
+      typeof next === "function" ? next(downloads[key]) : (next as Downloads[K]);
+    downloads = { ...downloads, [key]: value };
+    downloadListeners.forEach((fn) => fn());
+  };
+}
+const setPulling = downloadSetter("pulling");
+const setOllamaProgress = downloadSetter("ollamaProgress");
+const setDone = downloadSetter("done");
+const setErrors = downloadSetter("errors");
+const setGgufDownloading = downloadSetter("ggufDownloading");
+const setGgufProgress = downloadSetter("ggufProgress");
+const setFinished = downloadSetter("finished");
 
 /* ───────────────────────────────────────────────────────────────────────────
    Curated Ollama catalog. Sourced from ollama.com/library — popular models.
@@ -661,20 +723,6 @@ export const OLLAMA: CatalogEntry[] = [
 
   // Tool use
   {
-    id: "hermes3:8b",
-    label: "Hermes 3 8B",
-    size: "4.7 GB",
-    tags: ["tools"],
-    desc: "NousResearch tool-use model",
-  },
-  {
-    id: "hermes3:70b",
-    label: "Hermes 3 70B",
-    size: "43 GB",
-    tags: ["tools"],
-    desc: "Large tool-use model",
-  },
-  {
     id: "llama3-groq-tool-use:8b",
     label: "Groq Tool Use 8B",
     size: "4.7 GB",
@@ -865,9 +913,15 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
   // Detected machine RAM for the Catalog tab's fit badges. Same module-deduped
   // hook the model picker uses, so the verdict is identical across surfaces.
   const { profile } = useHardwareProfile();
-  const [pulling, setPulling] = useState<string | null>(null);
-  const [done, setDone] = useState<Set<string>>(new Set());
-  const [errors, setErrors] = useState<Map<string, string>>(new Map());
+  const {
+    pulling,
+    ollamaProgress,
+    done,
+    errors,
+    ggufDownloading,
+    ggufProgress,
+    finished,
+  } = useSyncExternalStore(subscribeDownloads, readDownloads);
   const [installedOllama, setInstalledOllama] = useState<ModelEntry[]>([]);
   const [installedMlx, setInstalledMlx] = useState<ModelEntry[]>([]);
   const [installedErr, setInstalledErr] = useState<string | null>(null);
@@ -878,6 +932,8 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
   const removeConfirm = useTwoClickConfirm();
   const confirmDelete = removeConfirm.armed;
 
+  // Until the first list is in, "nothing installed" would be a guess.
+  const [scanning, setScanning] = useState(true);
   async function refreshInstalled() {
     try {
       const all = await api.listAllModels();
@@ -886,6 +942,8 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
       setInstalledErr(all.ollama_error ?? all.mlx_error ?? null);
     } catch (e) {
       setInstalledErr(String(e));
+    } finally {
+      setScanning(false);
     }
   }
 
@@ -943,73 +1001,19 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
   const [ggufTrees, setGgufTrees] = useState<
     Map<string, HfTreeEntry[] | "loading" | { error: string }>
   >(new Map());
-  /** Live download progress, keyed by `${repo}/${filename}`. */
-  const [ggufProgress, setGgufProgress] = useState<
-    Map<string, GgufDownloadProgress>
-  >(new Map());
-  /** Live progress for the in-flight ollama pull (one at a time). */
-  const [ollamaProgress, setOllamaProgress] =
-    useState<OllamaPullProgress | null>(null);
   /** Locally-cached `.gguf` files, populated from `nativeListGgufFiles`. */
   const [ggufInstalled, setGgufInstalled] = useState<GgufFile[]>([]);
   const [ggufInstalledErr, setGgufInstalledErr] = useState<string | null>(null);
-  /** Set of `${repo}/${filename}` currently being downloaded. */
-  const [ggufDownloading, setGgufDownloading] = useState<Set<string>>(
-    new Set(),
-  );
-
-  // Wire up the per-download progress event ONCE per browser open. Stays
-  // mounted across tab switches so a download started on the GGUF tab keeps
-  // updating its row even if the user wanders to "Installed".
-  useEffect(() => {
-    let off: UnlistenFn | undefined;
-    let cancelled = false;
-    (async () => {
-      try {
-        off = await listen<GgufDownloadProgress>(
-          "gguf-download-progress",
-          (e) => {
-            if (cancelled) return;
-            const p = e.payload;
-            setGgufProgress((m) => {
-              const key = `${p.repo}/${p.filename}`;
-              const next = new Map(m);
-              next.set(key, p);
-              return next;
-            });
-          },
-        );
-      } catch {
-        // listen() can fail in non-Tauri test environments — that's fine,
-        // the progress display just stays at 0 in that case.
-      }
-    })();
-    return () => {
-      cancelled = true;
-      off?.();
-    };
-  }, []);
-
-  // Live ollama-pull progress. One pull runs at a time, so a single latest
-  // payload is enough; the active card matches it by `name`.
-  useEffect(() => {
-    let off: UnlistenFn | undefined;
-    let cancelled = false;
-    (async () => {
-      try {
-        off = await listen<OllamaPullProgress>("ollama-pull-progress", (e) => {
-          if (cancelled) return;
-          setOllamaProgress(e.payload);
-        });
-      } catch {
-        // listen() unavailable in non-Tauri test env — bar just stays hidden.
-      }
-    })();
-    return () => {
-      cancelled = true;
-      off?.();
-    };
-  }, []);
+  // Progress events, for downloads started on any tab or an earlier opening.
+  useTauriEvent<GgufDownloadProgress>("gguf-download-progress", (e) => {
+    const p = e.payload;
+    setGgufProgress((m) => new Map(m).set(`${p.repo}/${p.filename}`, p));
+  });
+  // One ollama pull runs at a time, so a single latest payload is enough; the
+  // active card matches it by `name`.
+  useTauriEvent<OllamaPullProgress>("ollama-pull-progress", (e) => {
+    setOllamaProgress(e.payload);
+  });
 
   async function refreshGgufInstalled() {
     try {
@@ -1027,6 +1031,14 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
   useEffect(() => {
     if (tab === "hf" || tab === "installed") void refreshGgufInstalled();
   }, [tab]);
+  // A download finished, possibly one started before this opening.
+  const seenFinished = useRef(finished);
+  useEffect(() => {
+    if (seenFinished.current === finished) return;
+    seenFinished.current = finished;
+    void refreshInstalled();
+    void refreshGgufInstalled();
+  }, [finished]);
 
   // Audit L-F5 (2026-05-28): HF tree fetch had no AbortSignal. Closing
   // the browser mid-fetch let the request complete and call setGgufTrees
@@ -1061,13 +1073,16 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
       const ggufs = (Array.isArray(data) ? data : []).filter(
         (e) => e.type === "file" && /\.gguf$/i.test(e.path),
       );
-      setGgufTrees((m) => new Map([...m, [repoId, ggufs]]));
+      // The list may have been closed while it was loading.
+      setGgufTrees((m) => (m.has(repoId) ? new Map(m).set(repoId, ggufs) : m));
     } catch (e) {
       // Abort during unmount: swallow silently — setState would be a
       // no-op anyway and we don't want to surface a faux error toast.
       if (signal.aborted) return;
       const msg = e instanceof Error ? e.message : String(e);
-      setGgufTrees((m) => new Map([...m, [repoId, { error: msg }]]));
+      setGgufTrees((m) =>
+        m.has(repoId) ? new Map(m).set(repoId, { error: msg }) : m,
+      );
     }
   }
 
@@ -1086,12 +1101,19 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     try {
       await api.agentNativeDownloadGguf(repoId, filename);
       await refreshGgufInstalled();
+      setFinished((n) => n + 1);
       onPulled();
     } catch (e) {
       setErrors((m) => new Map([...m, [key, String(e)]]));
     } finally {
       setGgufDownloading((s) => {
         const n = new Set(s);
+        n.delete(key);
+        return n;
+      });
+      // A later download of this file starts from nothing.
+      setGgufProgress((m) => {
+        const n = new Map(m);
         n.delete(key);
         return n;
       });
@@ -1139,8 +1161,8 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
         await api.pullHfModel(id);
       }
       setDone((s) => new Set([...s, id]));
+      setFinished((n) => n + 1);
       onPulled();
-      refreshInstalled();
     } catch (e) {
       setErrors((m) => new Map([...m, [id, String(e)]]));
     } finally {
@@ -1248,6 +1270,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
         <div className={`mb-list ${tab === "hf" ? "mb-list-hfl" : ""}`}>
           {tab === "installed" && (
             <InstalledModelsTab
+              scanning={scanning}
               installedOllama={installedOllama}
               installedMlx={installedMlx}
               ggufInstalled={ggufInstalled}

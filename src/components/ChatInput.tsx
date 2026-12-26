@@ -110,7 +110,7 @@ interface Props {
    * send could not happen (e.g. self-healing model warm-up failed) — the
    * composer then RESTORES the text/images so nothing is lost.
    */
-  onSend: (text: string, images?: ChatImage[]) => void | Promise<boolean>;
+  onSend: (text: string, images?: ChatImage[]) => void | Promise<boolean | void>;
   /** Self-healing send: model is warming up for a just-submitted message. */
   warming?: boolean;
   onAbort?: () => void;
@@ -212,6 +212,18 @@ function ChatInputImpl({
   const typedOverRef = useRef(0);
   const listeningRef = useRef(false);
   const mountedRef = useRef(true);
+  /** True from a mic click until dictation is up or has failed. */
+  const startingVoiceRef = useRef(false);
+  // Latest values, for code that resumes after an await.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+  /** Attachments still being read; sending waits for them. */
+  const ingestingRef = useRef(0);
+  const [ingesting, setIngesting] = useState(0);
 
   // Bump on a successful backend capability lookup so the cache-first
   // `resolveVisionSupport` re-reads the authoritative answer without a
@@ -343,13 +355,17 @@ function ChatInputImpl({
   function send() {
     const t = text.trim();
     if (!t && images.length === 0) return;
+    if (ingestingRef.current > 0) {
+      setDropMsg("Still adding your attachment. Send again in a moment.");
+      return;
+    }
     const imgs = images.length > 0 ? images : undefined;
     const ret = onSend(t, imgs);
     // Self-healing send: an async onSend resolving false means the message
     // never dispatched (model warm-up failed) — restore the composer so the
     // user's text isn't lost.
-    if (ret && typeof (ret as Promise<boolean>).then === "function") {
-      void (ret as Promise<boolean>).then((ok) => {
+    if (ret && typeof (ret as Promise<boolean | void>).then === "function") {
+      void (ret as Promise<boolean | void>).then((ok) => {
         if (ok === false && mountedRef.current) {
           // L28: only restore if the user hasn't typed something new during the
           // warm-up window — a blind setText(t) would clobber their fresh input.
@@ -418,6 +434,17 @@ function ChatInputImpl({
   }
 
   async function ingestFiles(files: File[]) {
+    ingestingRef.current++;
+    setIngesting(ingestingRef.current);
+    try {
+      await readFiles(files);
+    } finally {
+      ingestingRef.current--;
+      setIngesting(ingestingRef.current);
+    }
+  }
+
+  async function readFiles(files: File[]) {
     // Partition: images go through the vision pipeline; the rest fall back to
     // the legacy text-attachment path so drag-drop of a mixed selection still
     // works.
@@ -456,7 +483,17 @@ function ChatInputImpl({
             unread.push(f.name);
           }
         }
-        if (accepted.length > 0) setImages((prev) => [...prev, ...accepted]);
+        // Another paste may have filled slots while these were encoding.
+        const room = Math.max(
+          0,
+          MAX_IMAGES_PER_MESSAGE - imagesRef.current.length,
+        );
+        const fits = accepted.slice(0, room);
+        rejectedSlots += accepted.length - fits.length;
+        if (fits.length > 0) {
+          imagesRef.current = [...imagesRef.current, ...fits];
+          setImages((prev) => [...prev, ...fits]);
+        }
         if (unread.length > 0)
           notes.push(`Could not open ${unread.join(", ")}.`);
         if (rejectedSlots > 0)
@@ -598,7 +635,6 @@ function ChatInputImpl({
    *  REAL native path are surfaced here and return true (no double-report
    *  through the fallback). */
   async function startNativeVoice(): Promise<boolean> {
-    baseTextRef.current = text ? text + (text.endsWith(" ") ? "" : " ") : "";
     heardWordsRef.current = 0;
     typedOverRef.current = 0;
     const unsubs: (() => void)[] = [];
@@ -634,6 +670,17 @@ function ChatInputImpl({
       );
       nativeUnsubsRef.current = unsubs;
       await api.dictationStart();
+      // The chat was left or closed while the mic was still coming up.
+      if (!mountedRef.current || !activeRef.current) {
+        cleanupNative();
+        void api.dictationStop().catch(() => {});
+        return true;
+      }
+      // Taken now, so text typed during the start is kept.
+      const typed = textRef.current;
+      baseTextRef.current = typed
+        ? typed + (typed.endsWith(" ") ? "" : " ")
+        : "";
       nativeActiveRef.current = true;
       listeningRef.current = true;
       setListening(true);
@@ -662,8 +709,14 @@ function ChatInputImpl({
       }
       return;
     }
-    if (await startNativeVoice()) return;
-    startWebkitVoice();
+    if (startingVoiceRef.current) return;
+    startingVoiceRef.current = true;
+    try {
+      if (await startNativeVoice()) return;
+      if (mountedRef.current && activeRef.current) startWebkitVoice();
+    } finally {
+      startingVoiceRef.current = false;
+    }
   }
 
   function startWebkitVoice() {
@@ -678,7 +731,10 @@ function ChatInputImpl({
       r.continuous = true;
       r.interimResults = true;
       r.lang = navigator.language || "en-US";
-      baseTextRef.current = text ? text + (text.endsWith(" ") ? "" : " ") : "";
+      const typed = textRef.current;
+      baseTextRef.current = typed
+        ? typed + (typed.endsWith(" ") ? "" : " ")
+        : "";
       heardWordsRef.current = 0;
       typedOverRef.current = 0;
 
@@ -987,7 +1043,9 @@ function ChatInputImpl({
           <button
             data-testid="send-btn"
             onClick={send}
-            disabled={disabled || (!text.trim() && images.length === 0)}
+            disabled={
+              disabled || ingesting > 0 || (!text.trim() && images.length === 0)
+            }
             className="send-btn"
             title="Send"
             aria-label="Send message"

@@ -65,8 +65,10 @@ import {
   leavesFileUnwritten,
   pastedNewFile,
   requestedNewFile,
+  asksForFile,
 } from "../unsaved-code";
 import { applyContextBudget } from "./context-manager";
+import { privateContextAllowedFor } from "../cloud-sharing";
 import { runContextTokens } from "../model-context-lookup";
 import { streamAgentChat } from "./agent-chat";
 import {
@@ -136,7 +138,11 @@ function holdRunAnswers(msgs: readonly Message[]): string[] {
  * password, key or code is stored masked (see {@link maskSensitiveAnswer}).
  * Exported for tests.
  */
-export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
+export function checkpointTurnsFrom(
+  msgs: Message[],
+  /** Rows that were already in the chat when the run began. */
+  earlier: ReadonlySet<Message> = new Set(),
+): CheckpointTurn[] {
   const turns: CheckpointTurn[] = [];
   let turnIndex = 0;
   // A sensitive answer is also hidden where a later call or result repeats it.
@@ -145,6 +151,7 @@ export function checkpointTurnsFrom(msgs: Message[]): CheckpointTurn[] {
   const mask = (t: string) => (masker ? masker.text(t) : t);
   for (const m of msgs) {
     if (m.role !== "assistant" && m.role !== "tool") continue;
+    if (earlier.has(m)) continue;
     let content = mask(m.content ?? "");
     if (
       m.role === "tool" &&
@@ -292,6 +299,17 @@ const CLAUDE_SKILLS_STUB_SCRATCHPAD_LINE =
 const CLAUDE_SKILLS_STUB_FOOTER =
   "\nWhen a skill body references one of the above Anthropic tool names, call the Froglips equivalent instead.";
 
+/** Longest skill description placed in the system prompt. */
+const SKILL_DESCRIPTION_MAX = 300;
+
+/** What injecting imported skills put into a run. */
+interface SkillContext {
+  /** Some imported skill text was placed in the prompt. */
+  injected: boolean;
+  /** Union of the tools the injected pinned skills declare; null = no limit. */
+  pinnedLimit: string[] | null;
+}
+
 /**
  * Inject Claude Skills context into `msgs` immediately after the main
  * system prompt (index 1) and before any user / assistant content.
@@ -315,17 +333,6 @@ const CLAUDE_SKILLS_STUB_FOOTER =
  * IPC failures are non-fatal — we log a diag and return. The runner
  * continues without skill context rather than crashing the chat.
  */
-/** Longest skill description placed in the system prompt. */
-const SKILL_DESCRIPTION_MAX = 300;
-
-/** What injecting imported skills put into a run. */
-interface SkillContext {
-  /** Some imported skill text was placed in the prompt. */
-  injected: boolean;
-  /** Union of the tools the injected pinned skills declare; null = no limit. */
-  pinnedLimit: string[] | null;
-}
-
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
@@ -807,7 +814,15 @@ async function runLeasedAgentLoop(
   // ("tool_call_id not found"). Sanitizing the runner input closes every such
   // path regardless of how the orphan got there. Round 6 (2026-05-30). For a
   // RESUME this is also what neutralizes the interruption-point half-pair.
-  const msgs: Message[] = stripUnpairedToolCalls(incoming);
+  // History and resumed turns are cleaned apart, to know which is which: a
+  // checkpoint leaves the history out, since Resume adds its turns after it.
+  const history = stripUnpairedToolCalls(opts.messages);
+  const earlier = new Set(history);
+  const msgs: Message[] = [
+    ...history,
+    ...stripUnpairedToolCalls(incoming.slice(opts.messages.length)),
+  ];
+  const request = [...opts.messages].reverse().find((m) => m.role === "user");
   const wire = new WireMessages();
 
   // What this run may call, and what it may send where. Both are handed to
@@ -1025,7 +1040,8 @@ async function runLeasedAgentLoop(
   // when we actually flush.
   const countAgentTurns = (): number => {
     let n = 0;
-    for (const m of msgs) if (m.role === "assistant" || m.role === "tool") n++;
+    for (const m of msgs)
+      if ((m.role === "assistant" || m.role === "tool") && !earlier.has(m)) n++;
     return n;
   };
   const flushCheckpoint = (force: boolean): void => {
@@ -1041,7 +1057,7 @@ async function runLeasedAgentLoop(
       if (newTurns < CHECKPOINT_MIN_TURNS && elapsed < CHECKPOINT_MIN_INTERVAL_MS)
         return;
     }
-    onCheckpoint(checkpointTurnsFrom(msgs));
+    onCheckpoint(checkpointTurnsFrom(msgs, earlier));
     checkpointedTurns = turnCount;
     lastCheckpointAt = performance.now();
   };
@@ -1074,6 +1090,24 @@ async function runLeasedAgentLoop(
     return notice;
   };
 
+  // Tell the model to stop and report, and arm the breaker so the next
+  // zero-progress iteration (including a dedupe / narration `continue`) stops
+  // the run.
+  const pushStopAndReportHint = (): void => {
+    breakerArmed = true;
+    msgs.push({
+      _tmpKey: makeTmpKey(),
+      conversation_id: opts.conversationId,
+      role: "system",
+      content:
+        `[agent-loop] Stuck: ${stuckReason}. ` +
+        "Stop retrying tools. Report to the user what you were trying to do, " +
+        "what failed, and the error messages — then ask how to proceed. " +
+        "If you keep making no progress the run will be halted.",
+    });
+    onUpdate([...msgs]);
+  };
+
   onStatusChange("thinking");
 
   // Tool-calling fitness for this model (item 7). Computed once: feeds the
@@ -1089,6 +1123,27 @@ async function runLeasedAgentLoop(
   // fetchMcpTools so the loop never blocks on a broken server.
   const mcpTools = await fetchMcpTools();
 
+  // search_project_knowledge needs an exact corpus name, so list them. Names
+  // are the user's own data: a model that may not receive documents gets none.
+  let ragCorpora: string[] = [];
+  if (
+    isToolPermitted(permissions, "search_project_knowledge") &&
+    privateContextAllowedFor(opts.backend ?? "ollama", opts.model).documents
+  ) {
+    try {
+      ragCorpora = (await api.ragListCorpora()).map((c) =>
+        sanitizePromptLine(c.name, SKILL_DESCRIPTION_MAX),
+      );
+    } catch (e) {
+      logDiag({
+        level: "warn",
+        source: "agent-loop",
+        message: "could not list knowledge corpora",
+        detail: e,
+      });
+    }
+  }
+
   // System prompt built after MCP discovery so the "Available tools" section
   // can name MCP tools — the model is otherwise never told they exist.
   const sysMsg: Message = {
@@ -1101,14 +1156,14 @@ async function runLeasedAgentLoop(
       mcpTools,
       modelFitness,
       opts.savedApiNames ?? [],
-      // ragCorpora is resolved elsewhere; keep the chat default (none) here.
-      [],
+      ragCorpora,
       // Skills & Tools hub gating: the caller's switches plus the saved ones.
       switches.disabledTools,
       switches.mcpServerConfigs,
       switches.computerUseEnabled,
       permissions.flowRun,
       permissions.noPersonToAsk,
+      opts.requestText ?? request?.content ?? "",
     ),
   };
   msgs.unshift(sysMsg);
@@ -1210,6 +1265,13 @@ async function runLeasedAgentLoop(
   // should be, and nudging it to write before it understands the
   // problem is counterproductive.
   const RESEARCH_TOOLS = new Set(["web_search", "web_fetch", "read_pdf"]);
+  const FILE_WRITE_TOOLS = new Set([
+    "write_file",
+    "write_files",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+  ]);
   // Nudge fires when the card has SOME way to commit the deliverable.
   // edit_file and multi_edit count too — a Coder-style card may prefer
   // edit_file over write_file, but it still needs to land its work on
@@ -1336,6 +1398,8 @@ async function runLeasedAgentLoop(
       const budgeted = applyContextBudget(sendMsgs, {
         model: opts.model,
         contextTokens: opts.contextTokens,
+        tools: codeBlockOnly ? [] : tools,
+        request,
       });
       if (budgeted.trimmed) {
         logDiag({
@@ -1734,11 +1798,20 @@ async function runLeasedAgentLoop(
         // stop-and-report hint has already fired, the model is now wedged
         // re-issuing the same rejected call — hard-stop rather than burning the
         // rest of the budget on dedupe `continue`s. (This branch skips the
-        // non-progress guard below, so it must check the breaker itself.)
+        // non-progress guard below, so it must count and check for itself.)
         if (breakerArmed) {
           stopAndReportHintsFired++;
           stuckReason = "repeating the same rejected tool call";
           return fireCircuitBreaker();
+        }
+        nonProgressTurns++;
+        if (nonProgressTurns >= MAX_NONPROGRESS_TURNS) {
+          stuckReason = "repeating the same rejected tool call";
+          stopAndReportHintsFired++;
+          if (stopAndReportHintsFired >= MAX_STOP_AND_REPORT_HINTS) {
+            return fireCircuitBreaker();
+          }
+          pushStopAndReportHint();
         }
         continue;
       }
@@ -2415,13 +2488,7 @@ async function runLeasedAgentLoop(
         // this point in the loop.)
         if (outcome !== "error") {
           if (RESEARCH_TOOLS.has(fnName)) researchCallCount++;
-          if (
-            fnName === "write_file" ||
-            fnName === "edit_file" ||
-            fnName === "multi_edit"
-          ) {
-            writeCallCount++;
-          }
+          if (FILE_WRITE_TOOLS.has(fnName)) writeCallCount++;
           if (REGISTRY_BY_NAME.get(fnName)?.sideEffect !== "read")
             metrics.mayHaveWritten = true;
         }
@@ -2454,6 +2521,8 @@ async function runLeasedAgentLoop(
           // signature would otherwise match a pre-write read and be rejected as
           // a duplicate. Clearing here keeps re-read-after-write flowing.
           prevTurnSigsHistory.length = 0;
+          // A read after a change is not the same read again.
+          readCounts.clear();
         }
       }
 
@@ -2489,6 +2558,7 @@ async function runLeasedAgentLoop(
         // Real progress — disarm the breaker so a later, unrelated stall starts
         // its own count from scratch instead of tripping on the first stumble.
         breakerArmed = false;
+        stopAndReportHintsFired = 0;
       }
 
       // Surface dropped parallel tool_calls (cloud-route truncation) as a
@@ -2538,22 +2608,9 @@ async function runLeasedAgentLoop(
         if (stopAndReportHintsFired >= MAX_STOP_AND_REPORT_HINTS) {
           return fireCircuitBreaker();
         }
-        // First firing(s): inject the polite hint and arm the breaker so the next
-        // zero-progress iteration (including a dedupe / narration `continue` that
-        // never reaches this guard) hard-stops.
-        breakerArmed = true;
+        // First firing(s): the polite hint.
         stopAndReportInjectedThisIter = true;
-        msgs.push({
-          _tmpKey: makeTmpKey(),
-          conversation_id: opts.conversationId,
-          role: "system",
-          content:
-            `[agent-loop] Stuck: ${stuckReason}. ` +
-            "Stop retrying tools. Report to the user what you were trying to do, " +
-            "what failed, and the error messages — then ask how to proceed. " +
-            "If you keep making no progress the run will be halted.",
-        });
-        onUpdate([...msgs]);
+        pushStopAndReportHint();
       }
 
       // Research-budget nudge: if the agent has done a lot of read-only
@@ -2573,7 +2630,9 @@ async function runLeasedAgentLoop(
         !stopAndReportInjectedThisIter &&
         canWriteFile &&
         writeCallCount === 0 &&
-        researchCallCount >= RESEARCH_NUDGE_THRESHOLD
+        researchCallCount >= RESEARCH_NUDGE_THRESHOLD &&
+        // In a chat, only when a file was asked for: a question is not.
+        (!isChatRun || asksForFile(opts.requestText ?? "", true))
       ) {
         researchNudgeFired = true;
         msgs.push({

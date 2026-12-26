@@ -117,11 +117,7 @@ export async function* streamNativeChat(
     offChunk();
     offDone();
     // Surface server-side error if any.
-    try {
-      await reqPromise;
-    } catch (e) {
-      throw e;
-    }
+    await reqPromise;
   }
 }
 
@@ -229,22 +225,10 @@ export async function streamNativeAgentChat(
     },
   );
 
-  // Wire the caller's abort signal to a best-effort native cancel. The native
-  // runtime may not expose a cancel command on every build (the API shape is
-  // backend-dependent), so we look it up dynamically and silently drop the
-  // call if it isn't there — the abort still stops further chunk forwarding
-  // via the `signal.aborted` guard in the listener above.
+  // Wire the caller's abort signal to a best-effort native cancel. Further
+  // chunks are also dropped by the `signal.aborted` guard in the listener.
   const onAbort = () => {
-    const cancelFn = (api as unknown as Record<string, unknown>)[
-      "nativeCancelChat"
-    ];
-    if (typeof cancelFn === "function") {
-      try {
-        void (cancelFn as (id: string) => Promise<unknown>)(opId);
-      } catch {
-        /* best-effort */
-      }
-    }
+    void api.nativeCancelChat(opId).catch(() => {});
   };
   signal.addEventListener("abort", onAbort, { once: true });
 

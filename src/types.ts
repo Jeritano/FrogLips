@@ -1346,40 +1346,6 @@ export interface RoundtableRun extends RoundtableRunSummary {
   transcript_json: string;
 }
 
-/** One recorded execution of a workflow. `results_json` is a JSON summary. */
-export interface WorkflowRun {
-  id: number;
-  workflow_id: number;
-  status: "ok" | "failed";
-  results_json: string;
-  created_at: number;
-}
-
-/**
- * Procedural-memory skill saved by an agent during a workflow run.
- * Skills are agent-authored sequences of tool calls — see the
- * `workflow_save_skill` tool on the Rust side. The renderer surfaces
- * them in `SkillsPanel` so the user can inspect or remove them.
- *
- * `last_used_at` is null until an agent re-invokes the skill via the
- * `workflow_use_skill` tool; `invocation_count` is the lifetime count.
- */
-export interface SkillSummary {
-  id: number;
-  name: string;
-  description: string;
-  last_used_at: number | null;
-  invocation_count: number;
-}
-
-/** Full skill row including the `steps_json` payload for inspection. */
-export interface SkillFull extends SkillSummary {
-  workflow_id: number;
-  /** JSON-encoded `[{tool, args}, ...]` — pretty-printed for display. */
-  steps_json: string;
-  created_at: number;
-}
-
 /**
  * Validate and normalize one raw card. Returns a well-formed `WorkflowCard`,
  * or `null` if required string fields are missing — a malformed card is
@@ -1525,7 +1491,7 @@ function normalizeWorkflowCard(raw: unknown): WorkflowCard | null {
 function normalizeNodeConfig(raw: unknown): WorkflowNodeConfig | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  const STR_CAP = 4096;
+  const STR_CAP = 16_384;
   const str = (v: unknown): string | null =>
     typeof v === "string" && v.trim().length > 0 ? v.slice(0, STR_CAP) : null;
   const intIn = (v: unknown, lo: number, hi: number): number | null => {

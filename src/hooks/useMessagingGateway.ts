@@ -93,9 +93,14 @@ export function useMessagingGateway(status: ServerStatus | null) {
   const drainingRef = useRef(false);
   const currentRef = useRef<{ m: Inbound; ctrl: AbortController } | null>(null);
 
+  // Every settings save replaces the blob, so compare the channel settings by
+  // value: an unrelated save must not restart the gateways.
+  const messagingKey = JSON.stringify(messaging ?? null);
+
   // Start / stop each channel as its enable flag changes, and drop or cancel
   // work for channels and senders that are no longer allowed.
   useEffect(() => {
+    const messaging = messagingRef.current;
     queueRef.current = pruneQueue(queueRef.current, messaging);
     const cur = currentRef.current;
     if (cur && !stillAllowed(messaging, cur.m)) {
@@ -134,7 +139,7 @@ export function useMessagingGateway(status: ServerStatus | null) {
     return () => {
       cancelled = true;
     };
-  }, [messaging, webProxy]);
+  }, [messagingKey, webProxy]);
 
   // Subscribe to inbound messages once.
   useEffect(() => {
