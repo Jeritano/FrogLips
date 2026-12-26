@@ -900,7 +900,7 @@ pub fn run() {
             commands::agent::rag_rebuild_hybrid_index,
             commands::agent::rag_delete_corpus,
             commands::misc::quick_prompt_submit,
-            commands::misc::quick_prompt_open,
+            commands::misc::quick_prompt_show_reply,
             commands::misc::quick_prompt_hide,
             commands::misc::custom_chat_stream,
             commands::misc::custom_chat_stream_tools,

@@ -259,7 +259,6 @@ async function mintApproval(
 ): Promise<string> {
   return await invoke<string>("mint_tool_approval", {
     tool,
-    command: payload?.command ?? null,
     payload: payload ?? null,
   });
 }
@@ -333,6 +332,7 @@ import type {
   WatchPoll,
   WebFetchResult,
   WebSearchResult,
+  MemoryScope,
 } from "../types";
 
 /**
@@ -808,10 +808,23 @@ export const api = {
       cwd: ctx?.cwd ?? null,
       convId: ctx?.convId ?? null,
     }),
-  findDuplicateMemory: (embedding: number[], threshold?: number) =>
+  /** A stored memory that says the same and is seen wherever a new one with
+   *  this scope would be. */
+  findDuplicateMemory: (
+    embedding: number[],
+    threshold: number,
+    audience: {
+      scope: MemoryScope;
+      projectRoot?: string | null;
+      conversationId?: number | null;
+    },
+  ) =>
     invoke<number | null>("find_duplicate_memory", {
       embedding,
-      threshold: threshold ?? 0.85,
+      threshold,
+      scope: audience.scope,
+      projectRoot: audience.projectRoot ?? null,
+      convId: audience.conversationId ?? null,
     }),
   /** Drop the Rust embedding cache (call on embedding-model change). */
   memoryInvalidateEmbeddingCache: () =>

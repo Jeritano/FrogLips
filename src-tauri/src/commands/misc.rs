@@ -1128,9 +1128,10 @@ pub async fn quick_prompt_submit(
     quick_prompt::run(app, op_id, text).await
 }
 
+/// Give the quick window room for a reply, or only for the prompt again.
 #[tauri::command]
-pub fn quick_prompt_open(app: tauri::AppHandle) -> Result<(), String> {
-    quick_prompt::ensure_window(&app).map_err(map_err)
+pub fn quick_prompt_show_reply(shown: bool, app: tauri::AppHandle) {
+    quick_prompt::show_reply(&app, shown);
 }
 
 #[tauri::command]
@@ -1194,7 +1195,7 @@ pub async fn custom_chat_stream_tools(
     if backend_id.is_empty() || backend_id.len() > 128 {
         return Err("invalid backend_id".into());
     }
-    crate::custom_backend::chat_stream_tools(
+    crate::custom_backend::chat_stream(
         app,
         op_id,
         backend_id,

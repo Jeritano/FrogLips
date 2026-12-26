@@ -15,16 +15,17 @@ import type { AgentStatus } from "../lib/agent-loop";
 import { saveMemory } from "../lib/memory-client";
 import { logDiag } from "../lib/diagnostics";
 import { getReplyStat, subscribeReplyStats } from "../lib/reply-stats";
-import {
-  renderMarkdown,
-  renderUserContent,
-  containsUserCode,
-  subscribeGrammarLoad,
-  getGrammarVersion,
-  setGrammarCacheInvalidator,
-} from "../lib/markdown";
+import { containsUserCode } from "../lib/markdown";
+import { newStreamScan, splitStreaming } from "../lib/streaming-split";
+import { splitThought } from "../lib/thinking";
 import { saveErrorText, saveTextFile } from "../lib/save-text-file";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
+import {
+  LiveMarkdown,
+  Markdown,
+  UserMarkdown,
+  useGrammarVersion,
+} from "./Markdown";
 // Syntax-highlight colors live in styles/syntax.css as theme-aware CSS
 // vars (was a hardcoded github-dark.css import — its dark-only palette
 // washed out on the light app theme). The chosen palette is applied via
@@ -73,104 +74,11 @@ function keyFor(m: Message, idx: number): string {
   return `idx:${idx}`;
 }
 
-// Per-message markdown cache so streaming chunks don't re-parse + re-sanitize
-// every prior message on every render. Keyed by content string — JS strings
-// are immutable so content unchanged ⇒ cached HTML reused. FIFO eviction
-// keeps the cache bounded across long sessions.
-const MARKDOWN_CACHE_MAX = 500;
-const markdownCache = new Map<string, string>();
-function cachedMarkdown(text: string): string {
-  const hit = markdownCache.get(text);
-  if (hit !== undefined) return hit;
-  const rendered = renderMarkdown(text);
-  if (markdownCache.size >= MARKDOWN_CACHE_MAX) {
-    const firstKey = markdownCache.keys().next().value;
-    if (firstKey !== undefined) markdownCache.delete(firstKey);
-  }
-  markdownCache.set(text, rendered);
-  return rendered;
-}
-
-// User-message code cache (item: render fenced/inline code in user bubbles).
-// Same FIFO bound + content-keying as markdownCache. A user message rendered
-// against a not-yet-loaded grammar (plaintext fallback) is invalidated by the
-// grammar-load hook below, identically to the assistant cache.
-const userCodeCache = new Map<string, string>();
-function cachedUserContent(text: string): string {
-  const hit = userCodeCache.get(text);
-  if (hit !== undefined) return hit;
-  const rendered = renderUserContent(text);
-  if (userCodeCache.size >= MARKDOWN_CACHE_MAX) {
-    const firstKey = userCodeCache.keys().next().value;
-    if (firstKey !== undefined) userCodeCache.delete(firstKey);
-  }
-  userCodeCache.set(text, rendered);
-  return rendered;
-}
-
-// When a lazily-loaded highlight.js grammar finishes registering, drop the HTML
-// memos that were produced against the plaintext fallback so the next render
-// re-highlights with the real grammar. markdown.ts owns the load lifecycle and
-// calls this hook (set once at module load) immediately before notifying the
-// React subscribers below. Clearing wholesale is fine — the caches refill
-// lazily and a grammar load is rare.
-setGrammarCacheInvalidator(() => {
-  markdownCache.clear();
-  userCodeCache.clear();
-});
-
 // Tool calls + results are NOT rendered inline. Agent runs stack many
 // web_search / web_fetch / write_file steps; showing each as a bubble buries
 // the answer. They're surfaced only via the Tool History panel (the toolbar
 // "History" button → <ToolHistory>), leaving the stream to the prose + the
 // live "Thinking…/Running tools…" status.
-
-// ── Reasoning-model "thinking" disclosure ───────────────────────────────────
-//
-// Thinking models (R1 / Qwen3 / gpt-oss …) emit their chain-of-thought either
-// inline as `<think>…</think>` or — for OpenAI-style streams — in a separate
-// `reasoning` field that the backend clients (mlx-client / ollama-client) wrap
-// in the same `<think>` sentinels. We split that span out of the answer here so
-// it renders in a collapsed "Thought for a moment" disclosure ABOVE the prose
-// instead of dumping the whole chain-of-thought inline.
-// Only a `<think>` that leads the reply is reasoning: one mentioned further in
-// is part of the answer.
-const THINK_BLOCK_RE = /^\s*<think>([\s\S]*?)<\/think>/i;
-// An unterminated `<think>…` (model still mid-reasoning, or a stream that ended
-// without closing the tag) — capture through end-of-string.
-const THINK_OPEN_RE = /^\s*<think>([\s\S]*)$/i;
-
-interface SplitThought {
-  /** Reasoning text (sans tags), or "" when none present. */
-  thought: string;
-  /** The answer with the reasoning span removed. */
-  answer: string;
-  /** True while the `<think>` span is still open (no closing tag yet). */
-  open: boolean;
-}
-
-function splitThought(content: string): SplitThought {
-  if (!content) {
-    return { thought: "", answer: content, open: false };
-  }
-  const closed = THINK_BLOCK_RE.exec(content);
-  if (closed) {
-    const answer =
-      content.slice(0, closed.index) +
-      content.slice(closed.index + closed[0].length);
-    return {
-      thought: closed[1].trim(),
-      answer: answer.replace(/^\n+/, ""),
-      open: false,
-    };
-  }
-  const open = THINK_OPEN_RE.exec(content);
-  if (open) {
-    const answer = content.slice(0, open.index);
-    return { thought: open[1].trim(), answer, open: true };
-  }
-  return { thought: "", answer: content, open: false };
-}
 
 /** What Copy and Pin take: the reply without its hidden reasoning. */
 function answerText(m: Message): string {
@@ -293,70 +201,35 @@ function PlanChecklist({ plan }: { plan: PlanStep[] }) {
   );
 }
 
-// Re-render trigger for lazily-loaded highlight.js grammars. A code block first
-// rendered before its grammar finished loading shows the plaintext fallback;
-// when the grammar lands, markdown.ts clears the HTML caches and bumps a version
-// counter. Subscribing here re-runs the (now cache-miss) render so the block
-// highlights for real. useSyncExternalStore keeps it concurrent-safe.
-function useGrammarVersion(): number {
-  return useSyncExternalStore(subscribeGrammarLoad, getGrammarVersion);
-}
-
-/** Completed assistant prose: collapsed reasoning disclosure (if the reply
- *  carried a `<think>` span) above the markdown-rendered answer. */
+/** Completed assistant prose: the reasoning, folded, above the answer. */
 function AssistantContent({ content }: { content: string }) {
   const { thought, answer } = splitThought(content);
-  // Subscribe so a lazy grammar load re-highlights this reply's code blocks.
-  useGrammarVersion();
   return (
     <div className="content markdown">
       <ThinkingDisclosure thought={thought} open={false} />
-      <div dangerouslySetInnerHTML={{ __html: cachedMarkdown(answer) }} />
+      {answer.trim() && <Markdown text={answer} />}
     </div>
   );
 }
 
-/** Assistant prose for a turn that ALSO made tool calls (tool chrome hidden).
- *  Renders only the prose + reasoning; returns null when there's nothing to
- *  show. Separate from AssistantContent so it can return null and still call
- *  the grammar-version hook unconditionally. */
+/** The prose of a turn that also made tool calls, or nothing without any. */
 function AssistantToolCallContent({ content }: { content: string }) {
   const { thought, answer } = splitThought(content);
-  // Subscribe so a lazy grammar load re-highlights this turn's code blocks.
-  useGrammarVersion();
-  const html = answer.trim() ? cachedMarkdown(answer) : "";
-  if (!html && !thought) return null;
+  if (!thought && !answer.trim()) return null;
   return (
     <div className="message assistant">
-      <div className="content markdown">
-        <ThinkingDisclosure thought={thought} open={false} />
-        {html && <div dangerouslySetInnerHTML={{ __html: html }} />}
-      </div>
+      <AssistantContent content={content} />
     </div>
   );
 }
 
-/** User message body. Plain prose stays literal text (no markdown surprises),
- *  but pasted fenced ``` blocks + inline `code` get the monospace + syntax-
- *  highlight + copy-button treatment. Falls back to the original plain-text
- *  node when the message contains no code, keeping the cheap path for the
- *  common case. */
+/** User message body. Prose stays literal text, in a bubble with
+ *  `white-space: pre-wrap`; only a message with code is marked up. */
 function UserContent({ content }: { content: string }) {
-  const hasCode = containsUserCode(content);
-  // Subscribe so a lazy grammar load re-highlights pasted code (mirrors the
-  // assistant path). Cheap no-op when the message has no code.
-  useGrammarVersion();
-  if (!hasCode) {
-    // No code → preserve the prior behavior exactly: a plain text node, with
-    // the bubble's `white-space: pre-wrap` handling newlines. No marked, no
-    // sanitizer, no surprise formatting.
-    return <div className="content">{content}</div>;
-  }
-  return (
-    <div
-      className="content markdown user-code"
-      dangerouslySetInnerHTML={{ __html: cachedUserContent(content) }}
-    />
+  return containsUserCode(content) ? (
+    <UserMarkdown className="content markdown user-code" text={content} />
+  ) : (
+    <div className="content">{content}</div>
   );
 }
 
@@ -471,8 +344,6 @@ function MessageRowImpl({
   if (msg.role === "assistant" && msg.tool_calls?.length) {
     // Tool-call chrome is hidden — render only the assistant's prose, if any.
     // Pure tool-call turns are already filtered out of `rows` upstream.
-    // Delegated to a component so it can subscribe to lazy-grammar reloads via
-    // useGrammarVersion (hooks can't run after MessageRowImpl's early returns).
     return <AssistantToolCallContent content={msg.content ?? ""} />;
   }
 
@@ -694,145 +565,6 @@ function ReplyStatFooter({ msg }: { msg: Message }) {
 
 const MessageRow = memo(MessageRowImpl);
 
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
-
-// Line-by-line scan state, carried across streaming frames so each frame only
-// scans the lines that COMPLETED since the last frame (O(delta)) instead of
-// re-scanning the whole growing answer from byte 0 (O(n) per frame → O(n²) over
-// a reply). All fields describe the scan AS OF `scannedLen` bytes consumed —
-// i.e. covering every COMPLETE line (terminated by "\n") up to that offset. The
-// trailing partial line after the last "\n" is never folded in here because it
-// keeps changing; it's replayed onto a copy each frame.
-interface FenceScanState {
-  /** Bytes of `answer` already folded into this state (start of the next
-   *  unscanned complete line). The answer text is append-only during a stream,
-   *  so everything before this offset is frozen and safe to skip. */
-  scannedLen: number;
-  fenceOpen: boolean;
-  fenceChar: string;
-  fenceLen: number;
-  /** Byte offset of the currently-open fence's opening line, or -1. */
-  fenceLineStart: number;
-  /** Byte offset just past the last blank line outside a fence. */
-  lastSafeBoundary: number;
-  /** Whether the last consumed complete line was blank. */
-  prevBlank: boolean;
-}
-
-function freshScanState(): FenceScanState {
-  return {
-    scannedLen: 0,
-    fenceOpen: false,
-    fenceChar: "",
-    fenceLen: 0,
-    fenceLineStart: -1,
-    lastSafeBoundary: 0,
-    prevBlank: false,
-  };
-}
-
-// Fold one line (without its trailing "\n") that starts at byte offset `pos`
-// into `s`. `consumedNl` is 1 when the line was terminated by a real "\n"
-// (a complete line) and 0 for the trailing partial line. Mirrors the original
-// per-line body exactly so the computed boundary is byte-for-byte identical.
-function foldLine(
-  s: FenceScanState,
-  line: string,
-  pos: number,
-  consumedNl: 0 | 1,
-) {
-  const fence = FENCE_RE.exec(line);
-  if (fence) {
-    const run = fence[1];
-    if (!s.fenceOpen) {
-      s.fenceOpen = true;
-      s.fenceChar = run[0];
-      s.fenceLen = run.length;
-      s.fenceLineStart = pos;
-    } else if (run[0] === s.fenceChar && run.length >= s.fenceLen) {
-      s.fenceOpen = false;
-      s.fenceLineStart = -1;
-    }
-  }
-  // A blank line outside any open fence is a block boundary — record the offset
-  // just past it (start of the next line). Note the original always added +1
-  // here even for the final (newline-less) segment; the trailing partial only
-  // contributes a boundary when it is the empty string left by a text that ends
-  // in "\n", so the +1 reproduces that exactly.
-  const isBlank = line.trim() === "";
-  if (isBlank && !s.fenceOpen && !s.prevBlank) {
-    s.lastSafeBoundary = pos + line.length + 1;
-  }
-  s.prevBlank = isBlank;
-  return pos + line.length + consumedNl;
-}
-
-// Progressive-markdown split point. During streaming we render the already-
-// COMPLETE prefix as cached markdown (so finished paragraphs + closed code
-// fences highlight live) and keep only the trailing in-flight tail as plain
-// text. The boundary is the last blank line (`\n\n`) that is NOT inside an open
-// (unterminated) code fence — markdown blocks are paragraph-delimited, so a
-// blank line outside a fence is always a safe block boundary. If a fence is
-// currently open, the split is pulled back to just before that fence's opening
-// line so the half-streamed fence stays in the plain tail (rendering it as
-// markdown would syntax-highlight an incomplete block and re-highlight every
-// frame). Keying the prefix on the stable `\n\n` boundary keeps cachedMarkdown
-// hits bounded — the key only advances when a new block completes, not per token.
-//
-// `cache` (a per-bubble ref) lets a streaming frame RESUME the scan from the
-// last completed line boundary rather than re-scanning the whole answer from
-// byte 0 every frame. The answer is append-only during a stream, so the bytes
-// before `cache.scannedLen` are frozen; if a caller passes a text that is no
-// longer an extension of what we scanned (conversation switch, edit), the cache
-// resets and we full-rescan. Output is byte-identical to the original.
-function splitStreamingPrefix(
-  text: string,
-  cache?: FenceScanState,
-): { prefix: string; tail: string } {
-  // Decide whether the cached scan state can be resumed. It can iff the text is
-  // still an extension of what we scanned: `scannedLen` within bounds AND the
-  // byte just before the resume point is the "\n" we consumed (every complete
-  // line we fold ends in one). If it isn't, the text was rewritten upstream
-  // (conversation switch / edit) — reset the cache and full-rescan from byte 0.
-  let s: FenceScanState;
-  if (
-    cache &&
-    cache.scannedLen <= text.length &&
-    (cache.scannedLen === 0 || text.charCodeAt(cache.scannedLen - 1) === 10)
-  ) {
-    s = cache;
-  } else {
-    if (cache) Object.assign(cache, freshScanState());
-    s = cache ?? freshScanState();
-  }
-
-  // Scan only the COMPLETE lines (those terminated by "\n") that are new since
-  // the last frame, advancing the cached state so the next frame starts here.
-  let pos = s.scannedLen;
-  let nl = text.indexOf("\n", pos);
-  while (nl !== -1) {
-    pos = foldLine(s, text.slice(pos, nl), pos, 1);
-    nl = text.indexOf("\n", pos);
-  }
-  s.scannedLen = pos; // start of the trailing partial line (after the last "\n")
-
-  // Replay the trailing partial line (the in-flight tail) onto a COPY — it isn't
-  // frozen yet, so it must never mutate the cached state. `text.split("\n")`
-  // always yields a trailing element after the last "\n" (empty when the text
-  // ends in "\n"), and the original folded it; reproduce that unconditionally so
-  // a text ending in a blank line records its boundary identically.
-  const work: FenceScanState = { ...s };
-  foldLine(work, text.slice(pos), pos, 0);
-
-  // An open fence caps the prefix at the fence's opening line, never past it.
-  let cut = work.lastSafeBoundary;
-  if (work.fenceOpen && work.fenceLineStart >= 0 && work.fenceLineStart < cut) {
-    cut = work.fenceLineStart;
-  }
-  if (cut <= 0) return { prefix: "", tail: text };
-  return { prefix: text.slice(0, cut), tail: text.slice(cut) };
-}
-
 const StreamingMessage = memo(function StreamingMessage({
   text,
 }: {
@@ -849,24 +581,9 @@ const StreamingMessage = memo(function StreamingMessage({
   // clients). Split it out so the live bubble shows a "Thinking…" disclosure
   // instead of dumping the raw chain-of-thought (and never the literal tags).
   const { thought, answer, open } = splitThought(text);
-  // Re-highlight the streamed prefix's code blocks when a lazy grammar lands.
-  useGrammarVersion();
-  // Per-bubble incremental fence-scan state so each streaming frame resumes the
-  // prefix scan from the last completed line boundary instead of re-scanning the
-  // whole (growing) answer from byte 0 — O(delta)/frame instead of O(n)/frame.
-  // The ref persists across this bubble's per-RAF re-renders and resets on
-  // unmount (conversation switch); a non-append text also self-heals via the
-  // divergence guard inside splitStreamingPrefix.
-  const scanCacheRef = useRef<FenceScanState>(freshScanState());
-  // PROGRESSIVE MARKDOWN: render the completed prefix as cached markdown (closed
-  // code fences highlight live, finished paragraphs format) and keep only the
-  // in-flight tail as plain escaped text. `cachedMarkdown` is keyed on the stable
-  // `\n\n` prefix so the marked → DOMPurify round-trip only re-runs when a new
-  // block completes — not per token — keeping the old O(n²)-per-frame regression
-  // from coming back. The trailing `{tail}` is a JSX text child → React escapes
-  // it, so the unfinished tail is never parsed/sanitized.
-  const { prefix, tail } = splitStreamingPrefix(answer, scanCacheRef.current);
-  const prefixHtml = prefix ? cachedMarkdown(prefix) : "";
+  // Finished parts keep their text, so only the newest one is drawn again.
+  const scanRef = useRef(newStreamScan());
+  const { parts, live, tail } = splitStreaming(answer, scanRef.current);
   return (
     <div
       className="message assistant"
@@ -876,11 +593,11 @@ const StreamingMessage = memo(function StreamingMessage({
     >
       <div className="content markdown streaming-plain">
         <ThinkingDisclosure thought={thought} open={open} />
-        {prefixHtml && (
-          <div
-            className="streaming-prefix"
-            dangerouslySetInnerHTML={{ __html: prefixHtml }}
-          />
+        {[...parts, live].map(
+          (part, i) =>
+            part && (
+              <LiveMarkdown key={i} className="streaming-prefix" text={part} />
+            ),
         )}
         {tail}
         <span className="cursor">▍</span>

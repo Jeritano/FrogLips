@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { EmptyState } from "./EmptyState";
+import { Markdown } from "./Markdown";
 import { CollapsibleSidebar } from "./CollapsibleSidebar";
 import { api } from "../lib/tauri-api";
 import { Button, Input, Spinner, Badge } from "./ui";
@@ -35,7 +36,6 @@ import {
   type PriceTable,
   type SeatPrice,
 } from "../lib/roundtable/cost";
-import { renderMarkdown } from "../lib/markdown";
 import { logDiag } from "../lib/diagnostics";
 import { localReloadWarning } from "../lib/roundtable/local-seats";
 import { useHardwareProfile } from "../hooks/useHardwareProfile";
@@ -50,28 +50,6 @@ import type {
   RoundtableTotals,
   RoundtableEndReason,
 } from "../lib/roundtable/types";
-
-// Cross-render markdown cache (perf, medium). The RtTurnBubble memo only holds
-// while turn objects keep referential identity during a live run; discrete
-// events (opening a saved outcome, view-switch/remount, theme toggle) drop that
-// identity and would otherwise re-run the full marked → highlight.js → DOMPurify
-// pipeline for every visible bubble. Keyed by the (immutable) content string so
-// a completed turn's HTML is parsed once and reused thereafter, mirroring
-// MessageList's `cachedMarkdown` (which is module-private there, so we keep a
-// local twin rather than reach across files). FIFO eviction bounds it.
-const RT_MARKDOWN_CACHE_MAX = 500;
-const rtMarkdownCache = new Map<string, string>();
-function rtCachedMarkdown(text: string): string {
-  const hit = rtMarkdownCache.get(text);
-  if (hit !== undefined) return hit;
-  const rendered = renderMarkdown(text);
-  if (rtMarkdownCache.size >= RT_MARKDOWN_CACHE_MAX) {
-    const firstKey = rtMarkdownCache.keys().next().value;
-    if (firstKey !== undefined) rtMarkdownCache.delete(firstKey);
-  }
-  rtMarkdownCache.set(text, rendered);
-  return rendered;
-}
 
 /**
  * One transcript bubble. Memoized: done turns keep referential identity across
@@ -100,10 +78,7 @@ const RtTurnBubble = memo(function RtTurnBubble({ turn: t }: { turn: Turn }) {
           <span className="rt-cursor">▍</span>
         </div>
       ) : (
-        <div
-          className="rt-bubble-body markdown"
-          dangerouslySetInnerHTML={{ __html: rtCachedMarkdown(t.text) }}
-        />
+        <Markdown className="rt-bubble-body markdown" text={t.text} />
       )}
     </div>
   );

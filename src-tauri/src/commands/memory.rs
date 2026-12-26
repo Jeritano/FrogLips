@@ -176,12 +176,20 @@ pub async fn memory_set_context(
 pub async fn find_duplicate_memory(
     embedding: Vec<f32>,
     threshold: Option<f32>,
+    // Where the new memory would be seen; a duplicate must be seen there too.
+    scope: String,
+    project_root: Option<String>,
+    conv_id: Option<i64>,
 ) -> Result<Option<i64>, String> {
     if embedding.len() > MAX_EMBEDDING_DIMS {
         return Err(format!("embedding exceeds {MAX_EMBEDDING_DIMS} dims"));
     }
     let threshold = threshold.unwrap_or(0.85);
-    blocking(move || memory::find_duplicate(embedding, threshold)).await
+    let audience = memory::Audience {
+        scope,
+        ctx: memory::MemoryContext::new(project_root, conv_id),
+    };
+    blocking(move || memory::find_duplicate(embedding, threshold, &audience)).await
 }
 
 /// Drop the in-memory embedding cache. Called when the embedding model changes:

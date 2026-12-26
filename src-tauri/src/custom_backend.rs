@@ -492,20 +492,6 @@ async fn unless_stopped<T>(
     }
 }
 
-/// The tool-calling command's entry point (agent loop + Flows). The same
-/// stream as [`chat_stream`]: the caller sets `params.tools`, and the model's
-/// `delta.tool_calls` are emitted over `custom-toolcall:{op_id}`.
-pub async fn chat_stream_tools(
-    app: AppHandle,
-    op_id: String,
-    backend_id: String,
-    messages: Vec<ChatMessage>,
-    params: CustomChatParams,
-    model_override: Option<String>,
-) -> Result<(), String> {
-    chat_stream(app, op_id, backend_id, messages, params, model_override).await
-}
-
 async fn chat_stream_inner(
     app: &AppHandle,
     op_id: &str,

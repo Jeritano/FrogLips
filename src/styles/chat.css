@@ -469,6 +469,11 @@
 .content.markdown.streaming-plain .streaming-prefix {
   white-space: normal;
 }
+/* A reply is drawn in parts; only the last paragraph of the last part goes
+   without its margin. */
+.markdown .streaming-prefix:not(:last-of-type) > p:last-child {
+  margin-bottom: 0.5em;
+}
 
 @keyframes blink {
   50% {

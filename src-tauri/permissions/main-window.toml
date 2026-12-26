@@ -205,7 +205,6 @@ commands.allow = [
   "pull_hf_model",
   "pull_ollama_model",
   "quick_prompt_hide",
-  "quick_prompt_open",
   "quick_prompt_submit",
   "rag_corpus_stale",
   "rag_delete_corpus",

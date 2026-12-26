@@ -440,9 +440,14 @@ export async function saveMemory(args: {
 }): Promise<{ id: number; deduped: boolean }> {
   // Stored as it will be shown and recalled.
   args = { ...args, content: stripHiddenChars(args.content) };
+  const scope = args.scope ?? "global";
   const emb = await embed(args.content);
   if (emb && emb.length) {
-    const dup = await api.findDuplicateMemory(emb, getDedupThreshold());
+    const dup = await api.findDuplicateMemory(emb, getDedupThreshold(), {
+      scope,
+      projectRoot: args.projectRoot,
+      conversationId: args.conversationId,
+    });
     if (dup != null) {
       await api.touchMemory(dup);
       return { id: dup, deduped: true };
@@ -455,7 +460,7 @@ export async function saveMemory(args: {
     tags: args.tags,
     embedding: emb ?? undefined,
     status: args.status ?? "active",
-    scope: args.scope ?? "global",
+    scope,
     projectRoot: args.projectRoot ?? null,
   });
   return { id, deduped: false };

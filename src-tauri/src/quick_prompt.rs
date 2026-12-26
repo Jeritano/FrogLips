@@ -29,10 +29,10 @@ static QUICK_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
 });
 
 /// Quick-prompt window logical size. Frameless, always-on-top, centered.
-/// Width holds a comfortable prompt; height fits the textarea + a single
-/// streamed-reply preview pane (caller may grow content but we don't auto-resize).
+/// The height fits the prompt; it grows while a reply is shown.
 pub const QUICK_WIDTH: f64 = 600.0;
 pub const QUICK_HEIGHT: f64 = 120.0;
+const QUICK_REPLY_HEIGHT: f64 = 420.0;
 
 /// Stable label for the quick prompt window. Single instance; reopen reuses it.
 pub const QUICK_LABEL: &str = "quick";
@@ -208,6 +208,22 @@ pub fn toggle_window(app: &AppHandle) {
         }
     } else {
         let _ = ensure_window(app);
+    }
+}
+
+/// Size the window for a reply, or for the prompt alone. Its top edge stays.
+pub fn show_reply(app: &AppHandle, shown: bool) {
+    let height = if shown {
+        QUICK_REPLY_HEIGHT
+    } else {
+        QUICK_HEIGHT
+    };
+    if let Some(w) = app.get_webview_window(QUICK_LABEL) {
+        let top_left = w.outer_position();
+        let _ = w.set_size(tauri::LogicalSize::new(QUICK_WIDTH, height));
+        if let Ok(p) = top_left {
+            let _ = w.set_position(p);
+        }
     }
 }
 

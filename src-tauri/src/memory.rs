@@ -132,25 +132,24 @@ pub struct Audience {
 }
 
 /// Is an existing memory seen wherever the new one would be? Only then is the
-/// new one a duplicate of it. With no audience every memory counts.
+/// new one a duplicate of it.
 fn covers(
-    audience: Option<&Audience>,
+    audience: &Audience,
     scope: Option<&str>,
     project_root: Option<&str>,
     conversation_id: Option<i64>,
 ) -> bool {
-    let Some(a) = audience else { return true };
     match scope.unwrap_or("global") {
         "global" => true,
         "project" => {
-            a.scope != "global"
+            audience.scope != "global"
                 && project_root.is_some()
-                && project_root == a.ctx.workspace_root.as_deref()
+                && project_root == audience.ctx.workspace_root.as_deref()
         }
         "conversation" => {
-            a.scope == "conversation"
+            audience.scope == "conversation"
                 && conversation_id.is_some()
-                && conversation_id == a.ctx.conv_id
+                && conversation_id == audience.ctx.conv_id
         }
         _ => false,
     }
@@ -1064,16 +1063,12 @@ pub fn set_memory_context(id: i64, project_root: Option<&str>, conv_id: Option<i
     })
 }
 
-pub fn find_duplicate(query_emb: Vec<f32>, threshold: f32) -> Result<Option<i64>> {
-    find_duplicate_for(query_emb, threshold, None)
-}
-
 /// An active or pending memory within `threshold` of `query_emb` that
 /// [`covers`] the new memory's audience.
-pub fn find_duplicate_for(
+pub fn find_duplicate(
     query_emb: Vec<f32>,
     threshold: f32,
-    audience: Option<&Audience>,
+    audience: &Audience,
 ) -> Result<Option<i64>> {
     if query_emb.is_empty() {
         return Ok(None);
@@ -1176,7 +1171,7 @@ fn find_duplicate_vec0(
     conn: &rusqlite::Connection,
     query_emb: &[f32],
     threshold: f32,
-    audience: Option<&Audience>,
+    audience: &Audience,
 ) -> Result<Option<i64>> {
     // Small over-fetch so inactive neighbours occupying the top-k can't hide an
     // active/pending duplicate just behind them. Bounded constant — dedup only
@@ -1495,11 +1490,15 @@ mod tests {
         let conn = seed_memories(20, dim);
         // Query equal to memory #1's vector → exact match (cosine ~1) ≥ 0.85.
         let q = norm_vec(1, dim);
-        let hit = find_duplicate_vec0(&conn, &q, 0.85, None).unwrap();
+        let everyone = Audience {
+            scope: "global".into(),
+            ctx: MemoryContext::default(),
+        };
+        let hit = find_duplicate_vec0(&conn, &q, 0.85, &everyone).unwrap();
         assert_eq!(hit, Some(1), "exact match must be found");
         // An absurdly high threshold no real pair meets → None.
         let q2 = norm_vec(99_999, dim);
-        let none = find_duplicate_vec0(&conn, &q2, 0.999_999, None).unwrap();
+        let none = find_duplicate_vec0(&conn, &q2, 0.999_999, &everyone).unwrap();
         assert!(none.is_none(), "no near-duplicate should be found");
     }
 
@@ -1534,7 +1533,11 @@ mod tests {
         // Query equal to the shared vector → exact match. The inactive row (id 1)
         // is the closest by id-tiebreak, but must be skipped; a pending OR active
         // survivor is acceptable.
-        let hit = find_duplicate_vec0(&conn, &v, 0.85, None).unwrap();
+        let everyone = Audience {
+            scope: "global".into(),
+            ctx: MemoryContext::default(),
+        };
+        let hit = find_duplicate_vec0(&conn, &v, 0.85, &everyone).unwrap();
         let surviving: Vec<i64> = {
             let mut stmt = conn
                 .prepare("SELECT id FROM memories WHERE status IN ('active','pending')")
@@ -1560,7 +1563,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let none = find_duplicate_vec0(&conn, &v, 0.85, None).unwrap();
+        let none = find_duplicate_vec0(&conn, &v, 0.85, &everyone).unwrap();
         assert!(
             none.is_none(),
             "all-inactive neighbours must not be treated as a duplicate"
@@ -1665,17 +1668,16 @@ mod tests {
         let new_global = audience("global");
         let new_project = audience("project");
         let new_chat = audience("conversation");
-        let project = |a, root| covers(Some(a), Some("project"), Some(root), None);
+        let project = |a, root| covers(a, Some("project"), Some(root), None);
         assert!(!project(&new_global, "/here"));
         assert!(project(&new_project, "/here"));
         assert!(!project(&new_project, "/there"));
         assert!(project(&new_chat, "/here"));
-        let chat = |a, id| covers(Some(a), Some("conversation"), None, Some(id));
+        let chat = |a, id| covers(a, Some("conversation"), None, Some(id));
         assert!(chat(&new_chat, 7));
         assert!(!chat(&new_chat, 8));
         assert!(!chat(&new_project, 7));
-        assert!(covers(Some(&new_global), Some("global"), None, None));
-        assert!(covers(None, Some("project"), Some("/there"), None));
+        assert!(covers(&new_global, Some("global"), None, None));
     }
 
     #[test]

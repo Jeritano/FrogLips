@@ -34,6 +34,19 @@ export function QuickPrompt() {
     inputRef.current?.focus();
   }, [phase]);
 
+  // The window is one prompt high until there is a reply to read.
+  const showsReply = phase !== "idle";
+  useEffect(() => {
+    invoke("quick_prompt_show_reply", { shown: showsReply }).catch((err) =>
+      logDiag({
+        level: "info",
+        source: "quick-prompt",
+        message: "quick window could not be resized",
+        detail: err,
+      }),
+    );
+  }, [showsReply]);
+
   // Global Esc to hide. Window is kept alive between invocations so we
   // don't re-pay the WebviewWindow cold-start.
   useEffect(() => {
