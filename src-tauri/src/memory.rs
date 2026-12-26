@@ -113,6 +113,67 @@ fn scope_matches(m: &Memory, ctx: &MemoryContext) -> bool {
     }
 }
 
+/// [`scope_matches`] as a WHERE clause, so a query drops other chats' and
+/// projects' memories before its LIMIT. `root` and `conv` name the parameters
+/// bound to the context; an absent one is NULL and matches nothing.
+fn visible_sql(root: &str, conv: &str) -> String {
+    format!(
+        "(scope IS NULL OR scope = 'global' \
+          OR (scope = 'project' AND project_root = {root}) \
+          OR (scope = 'conversation' AND conversation_id = {conv}))"
+    )
+}
+
+/// Who will see a memory about to be saved: its scope and where it is saved.
+#[derive(Debug)]
+pub struct Audience {
+    pub scope: String,
+    pub ctx: MemoryContext,
+}
+
+/// Is an existing memory seen wherever the new one would be? Only then is the
+/// new one a duplicate of it. With no audience every memory counts.
+fn covers(
+    audience: Option<&Audience>,
+    scope: Option<&str>,
+    project_root: Option<&str>,
+    conversation_id: Option<i64>,
+) -> bool {
+    let Some(a) = audience else { return true };
+    match scope.unwrap_or("global") {
+        "global" => true,
+        "project" => {
+            a.scope != "global"
+                && project_root.is_some()
+                && project_root == a.ctx.workspace_root.as_deref()
+        }
+        "conversation" => {
+            a.scope == "conversation"
+                && conversation_id.is_some()
+                && conversation_id == a.ctx.conv_id
+        }
+        _ => false,
+    }
+}
+
+/// Index one embedding. A dropped index (after an import or a model change) is
+/// refilled here, so it never holds only what was saved since.
+fn index_memory(tx: &rusqlite::Transaction<'_>, id: i64, emb: &[f32], blob: &[u8]) {
+    use crate::history::{vec_table_dim, VEC_MEMORIES};
+    let absent = vec_table_dim(tx, VEC_MEMORIES).is_none();
+    crate::history::vec_insert_memory(tx, id, emb, blob);
+    if absent && vec_table_dim(tx, VEC_MEMORIES).is_some() {
+        // Best-effort, like the insert: the BLOBs stay the source of truth.
+        if let Err(e) = crate::history::backfill_vec_memories(tx, emb.len()) {
+            crate::diagnostics::warn_with(
+                "memory",
+                "vector index refill failed",
+                serde_json::json!({ "error": e.to_string() }),
+            );
+        }
+    }
+}
+
 /* ───────────────────────────────────────────────────────────────────────────
 In-memory embedding cache. Lazily populated on first vector search.
 Invalidated on add/delete. Avoids decoding the BLOBs from disk on every
@@ -429,7 +490,7 @@ pub fn add_memory(
         // mismatch leaves the BLOB authoritative and recall uses the linear
         // fallback.
         if let (Some(emb), Some(b)) = (&embedding, &blob) {
-            crate::history::vec_insert_memory(tx, new_id, emb, b);
+            index_memory(tx, new_id, emb, b);
         }
         Ok(new_id)
     })?;
@@ -450,42 +511,37 @@ pub fn add_memory(
 }
 
 pub fn list_memories(status_filter: Option<&str>, ctx: &MemoryContext) -> Result<Vec<Memory>> {
-    // Two-tier limit: HARD_LIMIT is the largest result set we'll ever
-    // return to the renderer (UI safeguard), OVER_FETCH is what we pull
-    // from disk before the scope filter prunes it. Without over-fetching,
-    // a global memory pool with many out-of-scope entries could yield
-    // far fewer than the user expects after filtering.
-    const HARD_LIMIT: usize = 1000;
-    const OVER_FETCH: i64 = 4000;
+    // The largest result set ever returned to the renderer.
+    const HARD_LIMIT: i64 = 1000;
     let conn = get_db()?;
-    let sql_with = format!(
-        "SELECT {MEM_COLS} FROM memories WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2"
-    );
-    let sql_all = format!("SELECT {MEM_COLS} FROM memories ORDER BY created_at DESC LIMIT ?1");
-    let sql: &str = match status_filter {
-        Some(_) => &sql_with,
-        None => &sql_all,
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let raw: Vec<Memory> = if let Some(s) = status_filter {
-        stmt.query_map(params![s, OVER_FETCH], row_to_memory)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+    list_visible(&conn, status_filter, ctx, HARD_LIMIT)
+}
+
+/// The newest `limit` memories visible from `ctx`. Other chats' and projects'
+/// memories are never returned.
+fn list_visible(
+    conn: &rusqlite::Connection,
+    status_filter: Option<&str>,
+    ctx: &MemoryContext,
+    limit: i64,
+) -> Result<Vec<Memory>> {
+    let status = if status_filter.is_some() {
+        "status = ?4"
     } else {
-        stmt.query_map(params![OVER_FETCH], row_to_memory)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        "?4 IS NULL"
     };
-    // SECURITY: previously this function returned the entire memories table
-    // ignoring scope, so conversation-scoped memories from other chats and
-    // project-scoped memories from other workspaces leaked across contexts.
-    // Apply the same scope_matches filter the search paths use so the list
-    // honors the caller's MemoryContext. Pass MemoryContext::default() to
-    // recover the legacy behaviour (returns only global-scoped memories +
-    // any project/conversation that explicitly matches the empty context).
-    let mut filtered: Vec<Memory> = raw.into_iter().filter(|m| scope_matches(m, ctx)).collect();
-    if filtered.len() > HARD_LIMIT {
-        filtered.truncate(HARD_LIMIT);
-    }
-    Ok(filtered)
+    let sql = format!(
+        "SELECT {MEM_COLS} FROM memories WHERE {status} AND {} ORDER BY created_at DESC LIMIT ?1",
+        visible_sql("?2", "?3")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![limit, ctx.workspace_root, ctx.conv_id, status_filter],
+            row_to_memory,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Delete the memories scoped to conversation `conv_id` (and their vec rows)
@@ -581,7 +637,7 @@ pub fn fill_missing_embedding(id: i64, emb: &[f32]) -> Result<bool> {
             params![blob, id],
         )?;
         if n > 0 {
-            crate::history::vec_insert_memory(tx, id, emb, &blob);
+            index_memory(tx, id, emb, &blob);
         }
         Ok(n > 0)
     })
@@ -702,27 +758,7 @@ pub fn search_keyword(query: &str, limit: i64, ctx: &MemoryContext) -> Result<Ve
     // literal `\` under `ESCAPE '\'`.
     let like = format!("%{}%", crate::history::escape_like(q));
     let conn = get_db()?;
-    // Fetch a broader candidate set then filter by scope in Rust — the join
-    // expression for "global OR (project AND root match) OR (conv AND conv
-    // match)" is awkward to template and would still need NULL-safety, and
-    // limit values are bounded (<= 50) so the over-fetch cost is bounded.
-    let over_fetch = (limit.saturating_mul(4)).clamp(limit, 200);
-    let sql = format!(
-        "SELECT {MEM_COLS}
-         FROM memories
-         WHERE status = 'active' AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
-         ORDER BY created_at DESC
-         LIMIT ?2"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<Memory> = stmt
-        .query_map(params![like, over_fetch], row_to_memory)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let filtered: Vec<Memory> = rows
-        .into_iter()
-        .filter(|m| scope_matches(m, ctx))
-        .take(limit as usize)
-        .collect();
+    let filtered = keyword_visible(&conn, &like, limit, ctx)?;
     // 2026-05-26 SE review round 2: bump last_used_at on returned hits so a
     // future LRU eviction policy (or even a "recently recalled" UI sort)
     // sees true recency. Best-effort — DB failure here shouldn't mask a
@@ -734,6 +770,32 @@ pub fn search_keyword(query: &str, limit: i64, ctx: &MemoryContext) -> Result<Ve
     Ok(filtered)
 }
 
+/// The newest `limit` active memories visible from `ctx` that match `like`.
+fn keyword_visible(
+    conn: &rusqlite::Connection,
+    like: &str,
+    limit: i64,
+    ctx: &MemoryContext,
+) -> Result<Vec<Memory>> {
+    let sql = format!(
+        "SELECT {MEM_COLS}
+         FROM memories
+         WHERE status = 'active' AND (content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\')
+           AND {}
+         ORDER BY created_at DESC
+         LIMIT ?2",
+        visible_sql("?3", "?4")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![like, limit, ctx.workspace_root, ctx.conv_id],
+            row_to_memory,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn search_vector(
     query_emb: Vec<f32>,
     limit: usize,
@@ -743,8 +805,8 @@ pub fn search_vector(
     if query_emb.is_empty() {
         return Ok(vec![]);
     }
-    // Over-fetch so post-filter (scope + min_score) trimming still yields
-    // `limit` when most candidates belong to a scope the caller can't see.
+    // Scope is filtered before the cut; the margin covers rows deleted between
+    // ranking and fetching.
     let over_fetch = limit.saturating_mul(4).clamp(limit, 200);
 
     // Prefer the vec0 ANN index when usable for this query's dim; else fall
@@ -754,7 +816,7 @@ pub fn search_vector(
     let scored: Vec<(i64, f32)> = {
         let conn = get_db()?;
         if vec0_memories_usable(&conn, query_emb.len()) {
-            match search_vector_vec0(&conn, &query_emb, over_fetch, min_score) {
+            match search_vector_vec0(&conn, &query_emb, over_fetch, min_score, ctx) {
                 // CORRECTNESS (under-return fix): the vec0 index holds every
                 // non-null embedding (active + pending + inactive), and the
                 // active-status filter is applied POST-KNN via the JOIN. So when
@@ -768,7 +830,7 @@ pub fn search_vector(
                 Ok(s) if s.len() >= limit => s,
                 Ok(_) => {
                     drop(conn);
-                    search_vector_linear(&query_emb, over_fetch, min_score)?
+                    search_vector_linear(&query_emb, over_fetch, min_score, ctx)?
                 }
                 Err(e) => {
                     crate::diagnostics::warn_with(
@@ -777,12 +839,12 @@ pub fn search_vector(
                         serde_json::json!({ "error": e.to_string() }),
                     );
                     drop(conn);
-                    search_vector_linear(&query_emb, over_fetch, min_score)?
+                    search_vector_linear(&query_emb, over_fetch, min_score, ctx)?
                 }
             }
         } else {
             drop(conn);
-            search_vector_linear(&query_emb, over_fetch, min_score)?
+            search_vector_linear(&query_emb, over_fetch, min_score, ctx)?
         }
     };
 
@@ -810,6 +872,21 @@ pub fn search_vector(
     Ok(mems)
 }
 
+/// The ids of the active memories visible from `ctx`.
+fn visible_active_ids(
+    conn: &rusqlite::Connection,
+    ctx: &MemoryContext,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id FROM memories WHERE status = 'active' AND {}",
+        visible_sql("?1", "?2")
+    ))?;
+    let ids = stmt
+        .query_map(params![ctx.workspace_root, ctx.conv_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
 /// Cache-backed linear cosine scan over active memories — the verbatim pre-vec0
 /// ranking, preserved as the fallback (and the parity reference). Returns up to
 /// `over_fetch` `(id, score)` pairs (score DESC) with `score >= min_score`.
@@ -817,9 +894,12 @@ fn search_vector_linear(
     query_emb: &[f32],
     over_fetch: usize,
     min_score: f32,
+    ctx: &MemoryContext,
 ) -> Result<Vec<(i64, f32)>> {
+    let visible = visible_active_ids(&*get_db()?, ctx)?;
     let mut scored: Vec<(i64, f32)> = with_cache(|map| {
         map.iter()
+            .filter(|(id, _)| visible.contains(id))
             .map(|(id, emb)| (*id, cosine(query_emb, emb)))
             .filter(|(_, s)| *s >= min_score)
             .collect()
@@ -839,6 +919,7 @@ fn search_vector_vec0(
     query_emb: &[f32],
     over_fetch: usize,
     min_score: f32,
+    ctx: &MemoryContext,
 ) -> Result<Vec<(i64, f32)>> {
     // vec0 forbids combining `k = ?` with `LIMIT`, so `k` IS the candidate
     // count; the active-status filter is applied post-KNN via the JOIN.
@@ -848,11 +929,12 @@ fn search_vector_vec0(
         "SELECT v.memory_id, v.distance
          FROM {table} v
          JOIN memories m ON m.id = v.memory_id
-         WHERE v.embedding MATCH ?1 AND k = ?2 AND m.status = 'active'
+         WHERE v.embedding MATCH ?1 AND k = ?2 AND m.status = 'active' AND {visible}
          ORDER BY v.distance",
-        table = crate::history::VEC_MEMORIES
+        table = crate::history::VEC_MEMORIES,
+        visible = visible_sql("?3", "?4")
     ))?;
-    let rows = stmt.query_map(params![q_blob, k], |r| {
+    let rows = stmt.query_map(params![q_blob, k, ctx.workspace_root, ctx.conv_id], |r| {
         let id: i64 = r.get(0)?;
         let distance: f64 = r.get(1)?;
         Ok((id, distance))
@@ -887,7 +969,7 @@ fn read_scope_row(id: i64) -> Result<(String, Option<String>, Option<i64>)> {
 /// Bump scope one step "up" the chain: conversation → project → global.
 /// Already-global memories return `Err`.
 pub fn promote_memory(id: i64) -> Result<()> {
-    let (scope, project_root, conv_id) = read_scope_row(id)?;
+    let (scope, project_root, _conv_id) = read_scope_row(id)?;
     let next_scope = match scope.as_str() {
         "conversation" => "project",
         "project" => "global",
@@ -902,9 +984,8 @@ pub fn promote_memory(id: i64) -> Result<()> {
         ));
     }
     // WS3: single-writer gate.
-    // When promoting to global, null out project_root + conversation_id so
-    // demote later requires the user to re-specify context (avoids stale
-    // bindings that don't reflect the new use case).
+    // Promoting to global drops project_root, so a later demote needs the
+    // project named again. conversation_id stays on the row.
     crate::history::with_write(|tx| {
         if next_scope == "global" {
             tx.execute(
@@ -919,8 +1000,6 @@ pub fn promote_memory(id: i64) -> Result<()> {
         }
         Ok(())
     })?;
-    // Silence unused warning when promotion path doesn't need conv_id
-    let _ = conv_id;
     Ok(())
 }
 
@@ -986,6 +1065,16 @@ pub fn set_memory_context(id: i64, project_root: Option<&str>, conv_id: Option<i
 }
 
 pub fn find_duplicate(query_emb: Vec<f32>, threshold: f32) -> Result<Option<i64>> {
+    find_duplicate_for(query_emb, threshold, None)
+}
+
+/// An active or pending memory within `threshold` of `query_emb` that
+/// [`covers`] the new memory's audience.
+pub fn find_duplicate_for(
+    query_emb: Vec<f32>,
+    threshold: f32,
+    audience: Option<&Audience>,
+) -> Result<Option<i64>> {
     if query_emb.is_empty() {
         return Ok(None);
     }
@@ -996,7 +1085,7 @@ pub fn find_duplicate(query_emb: Vec<f32>, threshold: f32) -> Result<Option<i64>
     {
         let conn = get_db()?;
         if vec0_memories_usable(&conn, query_emb.len()) {
-            match find_duplicate_vec0(&conn, &query_emb, threshold) {
+            match find_duplicate_vec0(&conn, &query_emb, threshold, audience) {
                 // L8: only short-circuit on a HIT. On Ok(None), fall through to
                 // the linear cache+pending scan — find_duplicate_vec0 over-fetches
                 // a bounded DEDUP_K then post-filters to active/pending, so a
@@ -1016,20 +1105,36 @@ pub fn find_duplicate(query_emb: Vec<f32>, threshold: f32) -> Result<Option<i64>
         }
     }
     // Check active (cache) first
-    if let Some(hit) = with_cache(|map| {
-        for (id, emb) in map.iter() {
-            if cosine(&query_emb, emb) >= threshold {
-                return Some(*id);
-            }
+    let near: Vec<i64> = with_cache(|map| {
+        map.iter()
+            .filter(|(_, emb)| cosine(&query_emb, emb) >= threshold)
+            .map(|(id, _)| *id)
+            .collect()
+    })?;
+    let conn = get_db()?;
+    for id in near {
+        let row = conn
+            .query_row(
+                "SELECT scope, project_root, conversation_id FROM memories WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if row.is_some_and(|(s, root, conv)| covers(audience, s.as_deref(), root.as_deref(), conv))
+        {
+            return Ok(Some(id));
         }
-        None
-    })? {
-        return Ok(Some(hit));
     }
     // Also check pending (uncached) — avoids duplicate inbox entries
-    let conn = get_db()?;
     let mut stmt = conn.prepare(
-        "SELECT id, embedding FROM memories WHERE status = 'pending' AND embedding IS NOT NULL",
+        "SELECT id, embedding, scope, project_root, conversation_id FROM memories
+         WHERE status = 'pending' AND embedding IS NOT NULL",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1039,7 +1144,14 @@ pub fn find_duplicate(query_emb: Vec<f32>, threshold: f32) -> Result<Option<i64>
             Ok(b) => cosine_blob(&query_emb, b),
             _ => 0.0,
         };
-        if score >= threshold {
+        if score >= threshold
+            && covers(
+                audience,
+                row.get::<_, Option<String>>(2)?.as_deref(),
+                row.get::<_, Option<String>>(3)?.as_deref(),
+                row.get(4)?,
+            )
+        {
             return Ok(Some(id));
         }
     }
@@ -1064,6 +1176,7 @@ fn find_duplicate_vec0(
     conn: &rusqlite::Connection,
     query_emb: &[f32],
     threshold: f32,
+    audience: Option<&Audience>,
 ) -> Result<Option<i64>> {
     // Small over-fetch so inactive neighbours occupying the top-k can't hide an
     // active/pending duplicate just behind them. Bounded constant — dedup only
@@ -1071,7 +1184,7 @@ fn find_duplicate_vec0(
     const DEDUP_K: i64 = 16;
     let q_blob = embedding_to_blob(query_emb);
     let mut stmt = conn.prepare(&format!(
-        "SELECT v.memory_id, v.distance
+        "SELECT v.memory_id, v.distance, m.scope, m.project_root, m.conversation_id
          FROM {table} v
          JOIN memories m ON m.id = v.memory_id
          WHERE v.embedding MATCH ?1 AND k = ?2 AND m.status IN ('active', 'pending')
@@ -1079,13 +1192,19 @@ fn find_duplicate_vec0(
         table = crate::history::VEC_MEMORIES
     ))?;
     let mut rows = stmt.query(params![q_blob, DEDUP_K])?;
-    // Rows arrive nearest-first; the first survivor is the nearest active/
-    // pending neighbour, so its score is the max among survivors.
-    if let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
+    // Rows arrive nearest-first, so stop at the first one below the threshold.
+    while let Some(row) = rows.next()? {
         let distance: f64 = row.get(1)?;
-        if (1.0f32 - distance as f32) >= threshold {
-            return Ok(Some(id));
+        if (1.0f32 - distance as f32) < threshold {
+            break;
+        }
+        if covers(
+            audience,
+            row.get::<_, Option<String>>(2)?.as_deref(),
+            row.get::<_, Option<String>>(3)?.as_deref(),
+            row.get(4)?,
+        ) {
+            return Ok(Some(row.get(0)?));
         }
     }
     Ok(None)
@@ -1345,7 +1464,8 @@ mod tests {
             reference.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
             let over_fetch = 20usize;
-            let vec0 = search_vector_vec0(&conn, &q, over_fetch, -1.0).unwrap();
+            let vec0 =
+                search_vector_vec0(&conn, &q, over_fetch, -1.0, &MemoryContext::default()).unwrap();
             assert!(!vec0.is_empty(), "expected hits for seed {q_seed}");
             // Exact top-1.
             assert_eq!(
@@ -1375,11 +1495,11 @@ mod tests {
         let conn = seed_memories(20, dim);
         // Query equal to memory #1's vector → exact match (cosine ~1) ≥ 0.85.
         let q = norm_vec(1, dim);
-        let hit = find_duplicate_vec0(&conn, &q, 0.85).unwrap();
+        let hit = find_duplicate_vec0(&conn, &q, 0.85, None).unwrap();
         assert_eq!(hit, Some(1), "exact match must be found");
         // An absurdly high threshold no real pair meets → None.
         let q2 = norm_vec(99_999, dim);
-        let none = find_duplicate_vec0(&conn, &q2, 0.999_999).unwrap();
+        let none = find_duplicate_vec0(&conn, &q2, 0.999_999, None).unwrap();
         assert!(none.is_none(), "no near-duplicate should be found");
     }
 
@@ -1414,7 +1534,7 @@ mod tests {
         // Query equal to the shared vector → exact match. The inactive row (id 1)
         // is the closest by id-tiebreak, but must be skipped; a pending OR active
         // survivor is acceptable.
-        let hit = find_duplicate_vec0(&conn, &v, 0.85).unwrap();
+        let hit = find_duplicate_vec0(&conn, &v, 0.85, None).unwrap();
         let surviving: Vec<i64> = {
             let mut stmt = conn
                 .prepare("SELECT id FROM memories WHERE status IN ('active','pending')")
@@ -1440,7 +1560,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let none = find_duplicate_vec0(&conn, &v, 0.85).unwrap();
+        let none = find_duplicate_vec0(&conn, &v, 0.85, None).unwrap();
         assert!(
             none.is_none(),
             "all-inactive neighbours must not be treated as a duplicate"
@@ -1488,5 +1608,101 @@ mod tests {
             crate::history::VEC_MEMORIES,
             other
         ));
+    }
+
+    /// Two projects' memories and one global one, all matching "frog", the
+    /// global one oldest.
+    fn scoped_rows(conn: &Connection) {
+        for (i, (scope, root)) in [
+            ("global", None),
+            ("project", Some("/here")),
+            ("project", Some("/there")),
+            ("project", Some("/there")),
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO memories (content, tags, status, created_at, embedding, scope, project_root)
+                 VALUES ('frog', '', 'active', ?1, ?2, ?3, ?4)",
+                params![i as i64, embedding_to_blob(&[1.0, 0.0]), scope, root],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn other_projects_memories_do_not_use_up_the_limit() {
+        let conn = crate::history::test_migrated_in_memory();
+        scoped_rows(&conn);
+        let here = MemoryContext::new(Some("/here".into()), None);
+        let ids = |m: Vec<Memory>| m.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(keyword_visible(&conn, "%frog%", 2, &here).unwrap()),
+            [2, 1]
+        );
+        assert_eq!(ids(list_visible(&conn, None, &here, 2).unwrap()), [2, 1]);
+        assert_eq!(
+            ids(list_visible(&conn, Some("active"), &here, 2).unwrap()),
+            [2, 1]
+        );
+        assert_eq!(
+            visible_active_ids(&conn, &here).unwrap(),
+            [1, 2].into_iter().collect()
+        );
+        assert_eq!(
+            visible_active_ids(&conn, &MemoryContext::default()).unwrap(),
+            [1].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn a_duplicate_must_be_seen_wherever_the_new_memory_would_be() {
+        let audience = |scope: &str| Audience {
+            scope: scope.into(),
+            ctx: MemoryContext::new(Some("/here".into()), Some(7)),
+        };
+        let new_global = audience("global");
+        let new_project = audience("project");
+        let new_chat = audience("conversation");
+        let project = |a, root| covers(Some(a), Some("project"), Some(root), None);
+        assert!(!project(&new_global, "/here"));
+        assert!(project(&new_project, "/here"));
+        assert!(!project(&new_project, "/there"));
+        assert!(project(&new_chat, "/here"));
+        let chat = |a, id| covers(Some(a), Some("conversation"), None, Some(id));
+        assert!(chat(&new_chat, 7));
+        assert!(!chat(&new_chat, 8));
+        assert!(!chat(&new_project, 7));
+        assert!(covers(Some(&new_global), Some("global"), None, None));
+        assert!(covers(None, Some("project"), Some("/there"), None));
+    }
+
+    #[test]
+    fn a_dropped_vector_index_is_refilled_by_the_next_save() {
+        if !crate::history::vec0_available() {
+            return;
+        }
+        let mut conn = seed_memories(3, 4);
+        conn.execute_batch(&format!("DROP TABLE {}", crate::history::VEC_MEMORIES))
+            .unwrap();
+        let emb = [1.0f32, 0.0, 0.0, 0.0];
+        let blob = embedding_to_blob(&emb);
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO memories (content, tags, status, created_at, embedding, scope)
+             VALUES ('new', '', 'active', 0, ?1, 'global')",
+            params![blob],
+        )
+        .unwrap();
+        index_memory(&tx, tx.last_insert_rowid(), &emb, &blob);
+        let indexed: i64 = tx
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {}", crate::history::VEC_MEMORIES),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 4);
     }
 }

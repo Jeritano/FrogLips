@@ -24,10 +24,8 @@
 //! `custom-error:{op_id}`, and the frontend `custom-client.ts` reassembles
 //! them into an async stream.
 //!
-//! The SSE parse + body-cap logic is intentionally identical to
-//! `quick_prompt::parse_mlx_chunk` (both consume the OpenAI streaming
-//! format); kept as a local copy so the two call sites can evolve
-//! independently without a shared-helper coupling.
+//! The SSE line parsing follows `quick_prompt::parse_mlx_chunk` and adds
+//! reasoning, tool calls and in-stream errors.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -38,9 +36,11 @@ use tokio_util::sync::CancellationToken;
 use crate::net::{self, Reach, RouteError, SharedClient};
 use crate::settings;
 
-/// Cloud first-token latency on a cold model can be several seconds, and a long
-/// reply streams for a while.
+/// How long a server may stay silent: before it answers, and between pieces of
+/// a reply. Cloud first-token latency on a cold model can be long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// The most one streamed reply may take in all, however steadily it arrives.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Client for the OpenRouter catalogue.
 static CATALOGUE_HTTP: SharedClient = SharedClient::new(|b| {
@@ -168,6 +168,27 @@ struct StreamProgress {
     /// the existing content path is unaffected.
     tool_calls: Vec<serde_json::Value>,
     done: bool,
+    /// An error the server sent inside the stream; the reply is not complete.
+    error: Option<String>,
+}
+
+/// The message of an error reported in a stream frame, after the HTTP 200.
+fn stream_error(frame: &serde_json::Value) -> Option<String> {
+    let error = frame
+        .get("error")
+        .filter(|e| e.is_object() || e.is_string());
+    let failed = frame
+        .pointer("/choices/0/finish_reason")
+        .and_then(|r| r.as_str())
+        == Some("error");
+    if error.is_none() && !failed {
+        return None;
+    }
+    let message = error
+        .and_then(|e| e.get("message").unwrap_or(e).as_str())
+        .filter(|m| !m.is_empty())
+        .unwrap_or("the server reported an error while answering");
+    Some(message.chars().take(500).collect())
 }
 
 /// Parse OpenAI-compatible SSE `data:` lines. `buf` carries the partial
@@ -179,6 +200,7 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
     let mut reasoning = Vec::new();
     let mut tool_calls = Vec::new();
     let mut done = false;
+    let mut error = None;
     // Process every COMPLETE line in one pass over `buf[..=last_nl]` by slices
     // (no per-line `to_string`), then drain that prefix in a SINGLE shift. The
     // old `while buf.find('\n') { … buf.drain(..=nl) }` was O(n²) when one
@@ -190,6 +212,7 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
             reasoning,
             tool_calls,
             done,
+            error,
         };
     };
     for line in buf[..=last_nl].split('\n') {
@@ -238,6 +261,10 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
                     tool_calls.push(serde_json::Value::Array(tc.clone()));
                 }
             }
+            error = stream_error(&v);
+            if error.is_some() {
+                break;
+            }
         }
     }
     buf.drain(..=last_nl);
@@ -246,6 +273,7 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
         reasoning,
         tool_calls,
         done,
+        error,
     }
 }
 
@@ -315,7 +343,11 @@ fn resolve_backend(id: &str) -> Result<Backend> {
 }
 
 fn configured_backend(backend: settings::CustomBackend, key: Option<String>) -> Result<Backend> {
-    let base = backend.base_url.trim_end_matches('/').to_string();
+    let mut base = backend.base_url.trim_end_matches('/').to_string();
+    // Many servers show their address with the `/v1` that requests add.
+    if let Some(root) = base.strip_suffix("/v1").filter(|root| !root.ends_with('/')) {
+        base = root.to_string();
+    }
     if !(base.starts_with("https://") || base.starts_with("http://")) {
         return Err(anyhow!("custom backend base_url must be http(s): {base}"));
     }
@@ -445,14 +477,24 @@ pub async fn chat_stream(
     res.map_err(|e| e.to_string())
 }
 
-/// Stream a TOOL-CALLING chat completion from a custom OpenAI-compatible
-/// backend (agent loop + Flows). Identical to [`chat_stream`] in every respect
-/// — it reuses ALL of `resolve_backend` / `client_for` / cancel-token /
-/// body-cap — the only difference is that `params.tools` is populated, so the
-/// request body carries `tools` and the model can stream `delta.tool_calls`
-/// (emitted over `custom-toolcall:{op_id}`). Kept as a distinct entry point so
-/// the content-only `custom_chat_stream` command stays byte-identical for the
-/// plain chat path; both funnel into the same `chat_stream`.
+/// Wait for `work`, giving up after `idle`. None when the user stopped first.
+async fn unless_stopped<T>(
+    cancel: &CancellationToken,
+    idle: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Option<Result<T>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        done = tokio::time::timeout(idle, work) => Some(done.map_err(|_| {
+            anyhow!("the server sent nothing for {} seconds", idle.as_secs())
+        })),
+    }
+}
+
+/// The tool-calling command's entry point (agent loop + Flows). The same
+/// stream as [`chat_stream`]: the caller sets `params.tools`, and the model's
+/// `delta.tool_calls` are emitted over `custom-toolcall:{op_id}`.
 pub async fn chat_stream_tools(
     app: AppHandle,
     op_id: String,
@@ -499,22 +541,32 @@ async fn chat_stream_inner(
     let url = format!("{base}/v1/chat/completions");
     let body = build_request_body(&model, &messages, &params);
 
-    let client = client_for(&base, reach).await?;
-    let mut req = client.post(&url).json(&body);
-    if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(k);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow!(unreachable_message(&base, &e)))?;
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let txt = net::read_text_capped(resp, net::ERROR_BODY_BYTES).await;
-        // Trim the body so a giant HTML error page doesn't bloat the event.
-        let snippet: String = txt.chars().take(500).collect();
-        return Err(anyhow!("custom backend {st}: {snippet}"));
-    }
+    let open = async {
+        let client = client_for(&base, reach).await?;
+        // Replaces the client's limit on the whole answer; silence is bounded
+        // around each wait instead.
+        let mut req = client.post(&url).json(&body).timeout(STREAM_TIMEOUT);
+        if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!(unreachable_message(&base, &e)))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = net::read_text_capped(resp, net::ERROR_BODY_BYTES).await;
+            // Trim the body so a giant HTML error page doesn't bloat the event.
+            let snippet: String = txt.chars().take(500).collect();
+            return Err(anyhow!("custom backend {st}: {snippet}"));
+        }
+        Ok(resp)
+    };
+    // A stop counts from the start, not only once the reply is streaming.
+    let Some(resp) = unless_stopped(cancel, REQUEST_TIMEOUT, open).await else {
+        return Ok(());
+    };
+    let resp = resp??;
 
     let mut acc_len = 0usize;
     // Track whether any `content` arrived. If none did, fall back to the
@@ -534,14 +586,12 @@ async fn chat_stream_inner(
     let toolcall_event = format!("custom-toolcall:{op_id}");
     loop {
         // Race the SSE body against the cancel token so a user Stop ends the
-        // stream promptly instead of draining to the client timeout.
-        let chunk = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            next = stream.next() => match next {
-                Some(c) => c,
-                None => break,
-            },
+        // stream promptly instead of waiting for the next piece.
+        let Some(next) = unless_stopped(cancel, REQUEST_TIMEOUT, stream.next()).await else {
+            return Ok(());
+        };
+        let Some(chunk) = next? else {
+            break;
         };
         let bytes = chunk.context("read chunk")?;
         // Decode incrementally so a codepoint split across network chunks
@@ -617,6 +667,10 @@ async fn chat_stream_inner(
                     break;
                 }
             }
+        }
+        // After this chunk's text, so what did arrive is shown first.
+        if let Some(message) = progress.error {
+            return Err(anyhow!("custom backend: {message}"));
         }
         if progress.done {
             break;
@@ -1004,6 +1058,58 @@ mod tests {
         let blob = format!("{}{}", line("foo"), line("bar"));
         let (acc, _) = collect(&[&blob]);
         assert_eq!(acc, "foobar");
+    }
+
+    #[test]
+    fn an_error_sent_inside_the_stream_is_reported() {
+        let parse = |frame: &str| {
+            let mut buf = String::new();
+            parse_openai_chunk(&mut buf, &format!("data: {frame}\n"))
+        };
+        let failed = parse(r#"{"error":{"code":502,"message":"provider failed"}}"#);
+        assert_eq!(failed.error.as_deref(), Some("provider failed"));
+        assert_eq!(
+            parse(r#"{"error":"rate limited"}"#).error.as_deref(),
+            Some("rate limited")
+        );
+        assert!(
+            parse(r#"{"choices":[{"delta":{},"finish_reason":"error"}]}"#)
+                .error
+                .is_some()
+        );
+        // What came with the error frame is still text of the reply.
+        let partial = parse(r#"{"choices":[{"delta":{"content":"Hi"}}],"error":{}}"#);
+        assert_eq!(partial.deltas, ["Hi"]);
+        assert!(partial.error.is_some());
+        // Some servers send a null error with every frame.
+        let ok = parse(r#"{"error":null,"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        assert_eq!(ok.error, None);
+    }
+
+    #[test]
+    fn a_base_address_may_end_in_v1() {
+        let base = |b: &str| configured_backend(backend(b), None).unwrap().base;
+        assert_eq!(base("http://localhost:1234/v1"), "http://localhost:1234");
+        assert_eq!(base("http://localhost:1234/v1/"), "http://localhost:1234");
+        assert_eq!(
+            base("https://example.com/openai/v1"),
+            "https://example.com/openai"
+        );
+        assert_eq!(base("http://v1"), "http://v1");
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_on_stop_or_after_too_long_a_silence() {
+        let cancel = CancellationToken::new();
+        let idle = Duration::from_millis(20);
+        let never = std::future::pending::<()>;
+        let silent = unless_stopped(&cancel, idle, never()).await;
+        assert!(silent.unwrap().is_err());
+        let answered = unless_stopped(&cancel, idle, async { 7 }).await;
+        assert_eq!(answered.unwrap().unwrap(), 7);
+        cancel.cancel();
+        let stopped = unless_stopped(&cancel, Duration::from_secs(60), never()).await;
+        assert!(stopped.is_none());
     }
 
     #[test]

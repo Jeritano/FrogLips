@@ -1,7 +1,7 @@
 //! Persistent on-disk logging via `tracing`.
 //!
-//! Initializes a daily-rolling, size-bounded log file at
-//! `~/.local-llm-app/app.log`. Non-panic failures previously vanished on
+//! Initializes daily log files, `app.<date>.log` in `~/.local-llm-app/`: the
+//! last 5 are kept, with no size cap. Non-panic failures previously vanished on
 //! restart (`eprintln!` only); now every `diagnostics` emission is also
 //! durably recorded here. The in-webview event stream is kept additively.
 

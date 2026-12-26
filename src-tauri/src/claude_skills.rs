@@ -223,6 +223,8 @@ fn parse_skill_md(source: &str) -> Result<ParsedSkill> {
     let mut fm_start: usize = 0;
     let mut fm_end: usize = 0;
     let mut cursor: usize = 0;
+    // A byte order mark is not whitespace to `trim`, and no editor shows it.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
 
     for raw in source.split_inclusive('\n') {
         let trimmed = raw.trim_end_matches('\n').trim_end_matches('\r');
@@ -282,16 +284,27 @@ fn parse_skill_md(source: &str) -> Result<ParsedSkill> {
         let rest = &source[body_start..];
         // Eat at most one leading "\n" or "\r\n" so a typical
         // "---\n\n# Heading\n" body starts at "# Heading".
-        let rest = rest.strip_prefix('\n').unwrap_or(rest);
+        let rest = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
         rest.to_string()
     };
+
+    /// `allowed-tools` is written as a YAML list or on one line.
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RawTools {
+        List(Vec<String>),
+        Line(String),
+    }
 
     #[derive(serde::Deserialize)]
     struct RawFrontmatter {
         name: Option<String>,
         description: Option<String>,
         #[serde(rename = "allowed-tools")]
-        allowed_tools: Option<Vec<String>>,
+        allowed_tools: Option<RawTools>,
         category: Option<String>,
     }
 
@@ -327,10 +340,30 @@ fn parse_skill_md(source: &str) -> Result<ParsedSkill> {
     Ok(ParsedSkill {
         name,
         description: one_line(&description),
-        allowed_tools: raw.allowed_tools,
+        allowed_tools: raw.allowed_tools.map(|t| match t {
+            RawTools::List(tools) => tools,
+            RawTools::Line(line) => split_tools(&line),
+        }),
         body_md,
         category,
     })
+}
+
+/// Split a one-line tool list on commas and spaces. Those inside parentheses
+/// belong to the entry: `Bash(git add:*)`.
+fn split_tools(line: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    line.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && (c == ',' || c.is_whitespace())
+    })
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -380,7 +413,7 @@ fn validate_description(description: &str) -> Result<()> {
             "description contains control, zero-width or text-direction characters",
         ));
     }
-    if description.len() > MAX_DESCRIPTION_LEN {
+    if description.chars().count() > MAX_DESCRIPTION_LEN {
         return Err(err(
             "bad_description",
             format!("description exceeds {MAX_DESCRIPTION_LEN} chars"),
@@ -946,6 +979,27 @@ mod tests {
         let src = "---\nname: x\ndescription: d\nallowed-tools:\n  - [unclosed\n---\n\nbody\n";
         let e = parse_skill_md(src).unwrap_err();
         assert_eq!(err_kind(&e), Some("bad_skill_md"));
+    }
+
+    #[test]
+    fn allowed_tools_may_be_written_on_one_line() {
+        let md = "---\nname: s\ndescription: d\nallowed-tools: Read, Grep Bash(git add:*, git log)\n---\nbody\n";
+        assert_eq!(
+            parse_skill_md(md).unwrap().allowed_tools.unwrap(),
+            ["Read", "Grep", "Bash(git add:*, git log)"]
+        );
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_crlf_endings_are_accepted() {
+        let md = "\u{feff}---\r\nname: s\r\ndescription: d\r\n---\r\n\r\n# Heading\r\n";
+        assert_eq!(parse_skill_md(md).unwrap().body_md, "# Heading\r\n");
+    }
+
+    #[test]
+    fn description_length_is_counted_in_characters() {
+        assert!(validate_description(&"\u{8a9e}".repeat(MAX_DESCRIPTION_LEN)).is_ok());
+        assert!(validate_description(&"\u{8a9e}".repeat(MAX_DESCRIPTION_LEN + 1)).is_err());
     }
 
     #[test]
