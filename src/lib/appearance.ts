@@ -180,7 +180,7 @@ export function setCodeFont(name: string): void {
   applyCodeFont();
 }
 
-export function applyCodeFont(): void {
+function applyCodeFont(): void {
   if (typeof document === "undefined") return;
   const v = getCodeFont().replace(/["\\;{}]/g, ""); // sanitize before CSS injection
   if (v)
@@ -209,7 +209,7 @@ export function setUiFont(v: UiFont): void {
   applyUiFont();
 }
 
-export function applyUiFont(): void {
+function applyUiFont(): void {
   if (typeof document === "undefined") return;
   document.documentElement.style.setProperty(
     "--ui-font",
@@ -231,7 +231,7 @@ export function setTranscriptSize(v: TranscriptSize): void {
   applyTranscriptSize();
 }
 
-export function applyTranscriptSize(): void {
+function applyTranscriptSize(): void {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.transcriptSize = getTranscriptSize();
 }
@@ -276,7 +276,7 @@ export function setUiScale(v: UiScale): void {
 
 /** Write `--ui-scale` (a unitless multiplier, e.g. 1.25) to <html>. Called at
  *  boot and whenever the preference changes. 100% sets exactly 1. */
-export function applyUiScale(): void {
+function applyUiScale(): void {
   if (typeof document === "undefined") return;
   const mult = Number(getUiScale()) / 100;
   document.documentElement.style.setProperty("--ui-scale", String(mult));
@@ -293,7 +293,7 @@ export function setHighContrast(on: boolean): void {
   applyHighContrast();
 }
 
-export function applyHighContrast(): void {
+function applyHighContrast(): void {
   if (typeof document === "undefined") return;
   if (getHighContrast()) document.documentElement.dataset.highContrast = "1";
   else delete document.documentElement.dataset.highContrast;

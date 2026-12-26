@@ -58,7 +58,7 @@ export const NO_FILTERS: HfFilters = {
   sort: "",
 };
 
-export const PAGE_SIZE = 50;
+const PAGE_SIZE = 50;
 
 export function toQuery(f: HfFilters): HfModelQuery {
   const [sort, order] = f.sort.split(":");

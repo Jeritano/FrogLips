@@ -23,7 +23,7 @@ const NO_PAD_NOTE = "This run has no shared blackboard.";
 /** Blackboard: operate on the shared run scratchpad (snapshot / summarize /
  *  clear). Only the pad of the card's own run is read or cleared; a run
  *  without one sees an empty blackboard. */
-export async function runBlackboard(ctx: NodeRunContext): Promise<string> {
+async function runBlackboard(ctx: NodeRunContext): Promise<string> {
   const cfg: BlackboardConfig = ctx.card.nodeConfig ?? {};
   const op = cfg.blackboardOp ?? "snapshot";
   const pad = ctx.base.workflowPad ?? null;

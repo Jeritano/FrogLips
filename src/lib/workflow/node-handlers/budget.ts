@@ -20,7 +20,7 @@ export type BudgetConfig = Pick<
 
 /** Budget node: run a single base-agent pass under a token and/or wall-clock
  *  ceiling. */
-export async function runBudget(ctx: NodeRunContext): Promise<string> {
+async function runBudget(ctx: NodeRunContext): Promise<string> {
   const cfg: BudgetConfig = ctx.card.nodeConfig ?? {};
   const limits = budgetLimits(cfg);
   ctx.emit(`Budget run${limits.length ? ` (${limits.join(", ")})` : ""}…\n`);

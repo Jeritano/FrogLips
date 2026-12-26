@@ -20,7 +20,7 @@ import type { PartialToolCall } from "./stream-types";
  * bug+perf hardening: bounds memory and avoids sparse-array blowups regardless
  * of upstream behavior.
  */
-export const MAX_TOOL_CALL_SLOTS = 256;
+const MAX_TOOL_CALL_SLOTS = 256;
 
 /**
  * Resolve which accumulator slot a streaming tool_call chunk belongs to.

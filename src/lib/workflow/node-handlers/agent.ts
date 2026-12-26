@@ -9,7 +9,7 @@ import { NODE_META } from "./metadata";
 import { runSub } from "./shared";
 import type { NodeHandler, NodeRunContext } from "./types";
 
-export async function runAgent(ctx: NodeRunContext): Promise<string> {
+async function runAgent(ctx: NodeRunContext): Promise<string> {
   return runSub(ctx, { stream: true });
 }
 

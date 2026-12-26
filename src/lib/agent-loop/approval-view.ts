@@ -183,7 +183,7 @@ function asText(v: unknown): string {
 }
 
 /** The keys a tool declares, in schema order; null for MCP and unknown tools. */
-export function declaredKeys(name: string): string[] | null {
+function declaredKeys(name: string): string[] | null {
   const props = declaredProperties(name);
   return props ? Object.keys(props) : null;
 }

@@ -11,19 +11,7 @@ import type {
   ToolLatencyRow,
 } from "../types";
 import { isBackdropClick } from "../lib/backdrop";
-
-/** Human-readable byte size. */
-function fmtBytes(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
-  let v = n;
-  let u = 0;
-  while (v >= 1024 && u < units.length - 1) {
-    v /= 1024;
-    u++;
-  }
-  return `${v.toFixed(u === 0 ? 0 : 1)} ${units[u]}`;
-}
+import { fmtBytesBinary as fmtBytes } from "../lib/format";
 
 type WindowKey = "1h" | "24h" | "7d" | "all";
 
@@ -559,15 +547,15 @@ export function Dashboard({ open, onClose }: Props) {
                 <tbody>
                   <tr>
                     <td>Database</td>
-                    <td className="num">{fmtBytes(storage.db_bytes)}</td>
+                    <td className="num">{fmtBytes(storage.db_bytes, 1)}</td>
                   </tr>
                   <tr>
                     <td>WAL</td>
-                    <td className="num">{fmtBytes(storage.wal_bytes)}</td>
+                    <td className="num">{fmtBytes(storage.wal_bytes, 1)}</td>
                   </tr>
                   <tr>
                     <td>Archive</td>
-                    <td className="num">{fmtBytes(storage.archive_bytes)}</td>
+                    <td className="num">{fmtBytes(storage.archive_bytes, 1)}</td>
                   </tr>
                   <tr>
                     <td>Conversations</td>
@@ -595,8 +583,8 @@ export function Dashboard({ open, onClose }: Props) {
             {lastReport && (
               <div className="dashboard-hint" data-testid="storage-last-report">
                 Last pass: archived {fmtInt(lastReport.archive.rows)} · trimmed{" "}
-                {fmtInt(lastReport.caps.rows)} · {fmtBytes(lastReport.bytes_before)}{" "}
-                → {fmtBytes(lastReport.bytes_after)}
+                {fmtInt(lastReport.caps.rows)} · {fmtBytes(lastReport.bytes_before, 1)}{" "}
+                → {fmtBytes(lastReport.bytes_after, 1)}
                 {lastReport.vacuumed ? " (VACUUMed)" : ""}
               </div>
             )}

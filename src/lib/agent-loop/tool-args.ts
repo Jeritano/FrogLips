@@ -30,7 +30,7 @@ function describe(v: unknown): string {
  * where text is declared is refused, because its text form is not what the
  * caller wrote. Numbers and booleans also accept their plain text spelling.
  */
-export function coerceValue(schema: unknown, v: unknown, where: string): CoerceResult {
+function coerceValue(schema: unknown, v: unknown, where: string): CoerceResult {
   if (!isPlainObject(schema)) return { ok: true, value: v };
   const type = schema.type;
   if (typeof type !== "string") return { ok: true, value: v };

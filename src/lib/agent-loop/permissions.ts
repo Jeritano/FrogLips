@@ -113,7 +113,7 @@ export function withSavedSwitches<T extends PermissionSources>(
 }
 
 /** True for a Flow card or remote run, or anything started from one. */
-export function isUnattendedOrigin(origin: RunOrigin | undefined): boolean {
+function isUnattendedOrigin(origin: RunOrigin | undefined): boolean {
   let o = origin;
   while (o?.parent) o = o.parent;
   return o?.kind === "flow" || o?.kind === "remote";
@@ -138,7 +138,7 @@ export function isUnattendedRun(
 export const DEFAULT_PERMISSIONS: ToolPermissions = resolvePermissions({});
 
 /** True for the tools that act on a Flow run's scratchpad and saved skills. */
-export function isWorkflowOnlyTool(name: string): boolean {
+function isWorkflowOnlyTool(name: string): boolean {
   return REGISTRY_BY_NAME.get(name)?.scope === "workflow-only";
 }
 

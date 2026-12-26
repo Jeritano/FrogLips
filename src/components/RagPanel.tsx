@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { fmtBytesBinary as fmtBytes } from "../lib/format";
+import { fmtBytesBinary as fmtBytes, shortAge } from "../lib/format";
 import { Database, ExternalLink, FileText, RefreshCw, X } from "lucide-react";
 import { api } from "../lib/tauri-api";
 import { EmptyState } from "./EmptyState";
@@ -15,16 +15,6 @@ import type { RagCorpusInfo, RagHit, RagIngestReport } from "../types";
  *
  * The folder is typed as a path or picked in the system folder window.
  */
-
-function fmtAge(unix: number): string {
-  if (!unix) return "—";
-  const now = Math.floor(Date.now() / 1000);
-  const diff = Math.max(0, now - unix);
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
-}
 
 /** `set` with `name` added or removed. */
 function withName(set: ReadonlySet<string>, name: string, on: boolean) {
@@ -392,7 +382,7 @@ export function RagPanel() {
                     )}
                   </td>
                   <td className="rag-col-r">{c.chunk_count}</td>
-                  <td className="rag-col-r">{fmtAge(c.updated_at)}</td>
+                  <td className="rag-col-r">{c.updated_at ? shortAge(c.updated_at * 1000) : "—"}</td>
                   <td className="rag-col-r">
                     <button
                       onClick={() =>

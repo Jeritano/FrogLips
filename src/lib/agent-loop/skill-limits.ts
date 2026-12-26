@@ -11,7 +11,7 @@ import type { Message } from "../../types";
  */
 
 /** Always callable so the model can still list and load skills. */
-export const SKILL_META_TOOLS = ["load_claude_skill", "list_claude_skills"];
+const SKILL_META_TOOLS = ["load_claude_skill", "list_claude_skills"];
 
 /** Anthropic tool names used in SKILL.md frontmatter → Froglips tool names.
  *  A Map: a declared name matches only these entries, never an inherited

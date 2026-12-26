@@ -8,6 +8,7 @@ import { EmptyState } from "../EmptyState";
 import { ErrorBar } from "../ErrorBar";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { isBackdropClick } from "../../lib/backdrop";
+import { shortAge } from "../../lib/format";
 
 interface Props {
   workflowId: number;
@@ -21,11 +22,6 @@ interface Props {
  * this workflow with the `workflow_save_skill` tool, lets the
  * user inspect a skill's `steps_json`, and delete the ones they don't want
  * future agent runs to use.
- *
- * Feature-detected: the Rust commands are still rolling out alongside this
- * panel. When `api.workflowSkillList` is not present, the panel renders
- * the empty state with a hint that the feature isn't available yet instead
- * of crashing on an invoke that resolves to a missing handler.
  */
 export function SkillsPanel({
   workflowId,
@@ -33,8 +29,6 @@ export function SkillsPanel({
   open,
   onClose,
 }: Props) {
-  const supported = "workflowSkillList" in api;
-
   const [list, setList] = useState<SkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -51,7 +45,6 @@ export function SkillsPanel({
   const [deleting, setDeleting] = useState(false);
 
   const refresh = useCallback(async () => {
-    if (!supported) return;
     setLoading(true);
     setErr(null);
     try {
@@ -68,7 +61,7 @@ export function SkillsPanel({
     } finally {
       setLoading(false);
     }
-  }, [supported, workflowId]);
+  }, [workflowId]);
 
   // Refetch when the panel opens AND whenever `workflowId` changes while
   // open — the spec is explicit: switching workflows while the panel is
@@ -82,7 +75,6 @@ export function SkillsPanel({
   }, [open, workflowId, refresh]);
 
   async function onViewSteps(skill: SkillSummary) {
-    if (!supported) return;
     setErr(null);
     try {
       const full = await api.workflowSkillGet(workflowId, skill.name);
@@ -105,7 +97,7 @@ export function SkillsPanel({
   }
 
   async function onConfirmDelete() {
-    if (!pendingDelete || !supported) return;
+    if (!pendingDelete) return;
     setDeleting(true);
     setErr(null);
     try {
@@ -165,14 +157,7 @@ export function SkillsPanel({
         {err && <ErrorBar message={err} onDismiss={() => setErr(null)} />}
 
         <div className="skills-panel-body">
-          {!supported ? (
-            <EmptyState
-              icon={<Wrench size={24} />}
-              heading="Skills not yet available"
-              sub="(skills feature not yet available)"
-              data-testid="skills-panel-unsupported"
-            />
-          ) : list.length === 0 && !loading ? (
+          {list.length === 0 && !loading ? (
             <EmptyState
               icon={<Wrench size={24} />}
               heading="No skills saved"
@@ -280,7 +265,7 @@ function SkillsTable({ skills, onViewSteps, onDelete, loading }: TableProps) {
               </td>
               <td className="skills-cell-num">{s.invocation_count}</td>
               <td className="skills-cell-time">
-                {formatRelativeTime(s.last_used_at)}
+                {s.last_used_at == null ? "Never" : shortAge(s.last_used_at)}
               </td>
               <td className="skills-cell-actions">
                 <button
@@ -358,32 +343,3 @@ function StepsViewer({
 }
 
 /* ── Relative-time formatter ────────────────────────────────────────────── */
-
-/**
- * Best-effort relative time for the "Last used" column. Falls back to
- * "Never" for null timestamps. Mirrors the bucket scheme used in the
- * model-browser tab so the chrome stays visually consistent across the app.
- */
-function formatRelativeTime(ms: number | null): string {
-  if (ms == null) return "Never";
-  const diff = Date.now() - ms;
-  // Future timestamp (clock skew, test fixtures with `Date.now() + N`) —
-  // we still want a stable label rather than a negative number.
-  if (diff < 0) return "just now";
-  const sec = Math.floor(diff / 1000);
-  if (sec < 60) return "just now";
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
-  const day = Math.floor(hr / 24);
-  if (day < 30) return `${day}d ago`;
-  const mo = Math.floor(day / 30);
-  if (mo < 12) return `${mo}mo ago`;
-  const yr = Math.floor(day / 365);
-  return `${yr}y ago`;
-}
-
-// Re-exported only so unit tests can pin the formatting behavior without
-// touching the panel's React internals. Not part of the public API.
-export const __test = { formatRelativeTime };

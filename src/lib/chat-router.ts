@@ -177,7 +177,7 @@ export function loadConfigs(): RouterConfig[] {
   }
 }
 
-export function saveConfigs(configs: RouterConfig[]): void {
+function saveConfigs(configs: RouterConfig[]): void {
   try {
     localStorage.setItem(
       CONFIGS_LS,
@@ -208,7 +208,7 @@ export function setActiveConfigId(id: string): void {
   }
 }
 
-export function activeConfig(): RouterConfig | null {
+function activeConfig(): RouterConfig | null {
   const configs = loadConfigs();
   if (configs.length === 0) return null;
   const id = getActiveConfigId();
@@ -655,7 +655,7 @@ export function targetStatus(
   return next;
 }
 
-export function makeClassifier(
+function makeClassifier(
   status: ServerStatus,
   signal?: AbortSignal,
 ): (prompt: string) => Promise<string> {

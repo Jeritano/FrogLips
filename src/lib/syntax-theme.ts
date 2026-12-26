@@ -62,7 +62,7 @@ export function setSyntaxTheme(id: SyntaxThemeId): void {
 }
 
 /** Write the dataset attribute the CSS reads. Call once on app start. */
-export function applySyntaxTheme(id: SyntaxThemeId = getSyntaxTheme()): void {
+function applySyntaxTheme(id: SyntaxThemeId = getSyntaxTheme()): void {
   if (typeof document === "undefined") return;
   if (id === "auto") {
     delete document.documentElement.dataset.syntaxTheme;

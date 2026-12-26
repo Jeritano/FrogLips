@@ -46,7 +46,7 @@ const EXTRACTOR_FALLBACKS = ["phi4-mini:3.8b", "llama3.2:3b", "qwen2.5:7b"];
  * to 0.85 — preserving prior behavior — but it tracks recall when the user
  * tightens or loosens it.
  */
-export function getDedupThreshold(): number {
+function getDedupThreshold(): number {
   return Math.max(
     DEDUP_THRESHOLD_FLOOR,
     _recallThreshold + DEDUP_DELTA_ABOVE_RECALL,
@@ -228,7 +228,7 @@ function lruSet(k: string, v: number[]) {
   }
 }
 
-export async function embeddingsReady(signal?: AbortSignal): Promise<boolean> {
+async function embeddingsReady(signal?: AbortSignal): Promise<boolean> {
   const now = Date.now();
   const ttl =
     embeddingAvailable === false ? EMBED_NEGATIVE_TTL_MS : EMBED_READY_TTL_MS;

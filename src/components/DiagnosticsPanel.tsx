@@ -43,14 +43,6 @@ const LEVEL_COLORS: Record<DiagLevel, string> = {
 
 const COPY_TAIL = 50;
 
-function fmtTs(ms: number): string {
-  try {
-    return new Date(ms).toLocaleString();
-  } catch {
-    return String(ms);
-  }
-}
-
 function detailToString(d: unknown): string {
   if (d === undefined) return "";
   if (typeof d === "string") return d;
@@ -495,7 +487,7 @@ export function DiagnosticsPanel({ open, onClose }: Props) {
                       data-level={e.level}
                       data-source={e.source}
                     >
-                      <td className="diag-cell-nowrap">{fmtTs(e.ts)}</td>
+                      <td className="diag-cell-nowrap">{new Date(e.ts).toLocaleString()}</td>
                       <td style={{ color: LEVEL_COLORS[e.level] }}>
                         {e.level}
                       </td>

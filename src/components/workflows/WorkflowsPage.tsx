@@ -1627,12 +1627,9 @@ function RunHistoryRow({
 
 /** Format a unix-SECONDS run timestamp as a readable local date+time. */
 function formatRunTimestamp(unixSecs: number): string {
-  if (!Number.isFinite(unixSecs) || unixSecs <= 0) return "unknown time";
-  try {
-    return new Date(unixSecs * 1000).toLocaleString();
-  } catch {
-    return "unknown time";
-  }
+  return unixSecs > 0
+    ? new Date(unixSecs * 1000).toLocaleString()
+    : "unknown time";
 }
 
 /** Single-line-ish preview of a card output for the collapsed history row. */

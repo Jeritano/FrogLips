@@ -27,7 +27,7 @@ export type CascadeConfig = Pick<
 >;
 
 /** Cascade: cheap/local model first; escalate to a stronger model if it scores low. */
-export async function runCascade(ctx: NodeRunContext): Promise<string> {
+async function runCascade(ctx: NodeRunContext): Promise<string> {
   const cfg: CascadeConfig = ctx.card.nodeConfig ?? {};
   const threshold = cfg.passThreshold ?? 70;
   const task = taskText(ctx.base);

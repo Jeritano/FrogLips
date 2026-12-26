@@ -37,12 +37,12 @@ import { api, type OllamaServiceStatus } from "./tauri-api";
 
 /** Default local-inference permits — serialize local inference by default so a
  *  fan-out doesn't thrash one GPU/CPU. */
-export const DEFAULT_INFERENCE_PERMITS = 1;
+const DEFAULT_INFERENCE_PERMITS = 1;
 
 /** Module-init slot count. Settings are async (IPC), so this is the static
  *  default; `inferenceGate.setPermits(...)` reconfigures it once settings load
  *  (from `inference_permits`, applied by SettingsProvider and before each send). */
-export function resolveSlots(): number {
+function resolveSlots(): number {
   return DEFAULT_INFERENCE_PERMITS;
 }
 

@@ -205,7 +205,7 @@ const PRIVATE_AND_OUTSIDE: readonly Carried[] = ["private", "untrusted"];
  * tool that also reaches this Mac (commands, code, MCP servers, subagents,
  * unknown tools) may hold local data as well.
  */
-export function contentOriginsOf(name: string | undefined): readonly Carried[] {
+function contentOriginsOf(name: string | undefined): readonly Carried[] {
   if (!name) return LOCAL_AND_OUTSIDE;
   if (SIGNED_IN.has(name)) return PRIVATE_AND_OUTSIDE;
   const origin = contentOriginOf(name);

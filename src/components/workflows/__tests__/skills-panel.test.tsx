@@ -6,13 +6,6 @@
  * a stub `api` object with just the surface this panel touches. Each test
  * file maintains its own fixture set so a refactor of one panel doesn't
  * silently change another's expectations.
- *
- * The "feature-detection" test is intentionally placed in a SEPARATE
- * describe block with its own vi.mock setup — the panel checks
- * `"workflowSkillList" in api`, so we need a module-scope mock that
- * lacks those keys for that case. We achieve that with two test files
- * here actually folded into one via vi.doMock + dynamic import to keep
- * the file count low. See the `unsupported` block below.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act } from "react";
@@ -269,62 +262,5 @@ describe("SkillsPanel", () => {
     ).toBeGreaterThan(firstCallCount);
 
     await h.cleanup();
-  });
-});
-
-/* ── Feature-detection branch ──────────────────────────────────────────
- * The panel checks `"workflowSkillList" in api` and renders the
- * unavailable hint when it's false. We can't change the module-scope
- * mock from above, but vi.resetModules + vi.doMock + dynamic import
- * gives us a fresh copy with a different api shape for this block.
- */
-describe("SkillsPanel feature detection", () => {
-  it("renders the unavailable hint and does not call the API when workflowSkillList is missing", async () => {
-    vi.resetModules();
-    const listSpy = vi.fn(async () => []);
-    vi.doMock("../../../lib/tauri-api", () => ({
-      api: {
-        // Intentionally NO workflowSkill* methods. We still expose `listSpy`
-        // under a different name so we can prove it wasn't reached even by
-        // accident if the panel called the wrong method.
-        unrelated: listSpy,
-      },
-    }));
-    vi.doMock("../../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
-
-    const { SkillsPanel: FreshPanel } = await import("../SkillsPanel");
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <FreshPanel
-          workflowId={1}
-          workflowName="WF"
-          open={true}
-          onClose={() => undefined}
-        />,
-      );
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    const hint = container.querySelector(
-      '[data-testid="skills-panel-unsupported"]',
-    );
-    expect(hint).not.toBeNull();
-    expect(hint?.textContent).toContain("not yet available");
-    expect(listSpy).not.toHaveBeenCalled();
-
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-
-    vi.doUnmock("../../../lib/tauri-api");
-    vi.doUnmock("../../../lib/diagnostics");
-    vi.resetModules();
   });
 });

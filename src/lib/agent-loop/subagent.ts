@@ -30,7 +30,7 @@ export const MAX_SUBAGENT_DEPTH = 3;
  * (wired from settings). Inference admission control (item 1) further serializes
  * the actual network calls, but this gate stops the loops from even starting.
  */
-export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
+const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 4;
 
 /** Current global concurrency budget. Mutable so settings can override it. */
 let maxConcurrentSubagents = DEFAULT_MAX_CONCURRENT_SUBAGENTS;

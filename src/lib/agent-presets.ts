@@ -272,22 +272,8 @@ function loadCustom(): AgentPreset[] {
   }
 }
 
-function saveCustom(list: AgentPreset[]) {
-  localStorage.setItem("agent.presets.custom", JSON.stringify(list));
-}
-
 export function loadAllPresets(): AgentPreset[] {
   return [...BUILTIN_PRESETS, ...loadCustom()];
-}
-
-export function saveCustomPreset(p: AgentPreset) {
-  const custom = loadCustom().filter((q) => q.id !== p.id);
-  custom.push({ ...p, builtIn: false });
-  saveCustom(custom);
-}
-
-export function deleteCustomPreset(id: string) {
-  saveCustom(loadCustom().filter((p) => p.id !== id));
 }
 
 export function getActivePresetId(): string {

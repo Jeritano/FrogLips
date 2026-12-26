@@ -58,9 +58,3 @@ export async function resolveModelLocality(
   inFlight.set(k, p);
   return p;
 }
-
-/** Test-only: forget when each model was last asked about. */
-export function __resetLocalityAsksForTests(): void {
-  asked.clear();
-  inFlight.clear();
-}

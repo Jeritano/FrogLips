@@ -62,6 +62,7 @@ import { useAppearance, isThemePref } from "./hooks/useAppearance";
 import { useConversations } from "./hooks/useConversations";
 import type { Conversation, ServerStatus } from "./types";
 import { useMessagingGateway } from "./hooks/useMessagingGateway";
+import { useDegradedHealth } from "./hooks/useDegradedHealth";
 import { usePersistedState } from "./hooks/usePersistedState";
 import { ModelPicker } from "./components/ModelPicker";
 import { ChatWindow } from "./components/ChatWindow";
@@ -376,14 +377,7 @@ function App() {
     useAppearance();
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  // Subsystem degradation pill (item 6): non-empty when any backend/mcp/
-  // workspace subsystem is degraded or failed. Refreshed from the Rust health
-  // registry on mount and whenever an `app-diagnostics` event fires (the same
-  // events that record a degradation). Observational only — clicking opens the
-  // existing Diagnostics panel.
-  const [degradedHealth, setDegradedHealth] = useState<
-    import("./lib/tauri-api").HealthSubsystem[]
-  >([]);
+  const degradedHealth = useDegradedHealth();
   // DB recovery / availability banner (item 1). `dbNotice` holds the worst-case
   // startup DB condition surfaced from the Rust pool layer: an unavailable pool
   // (disk full / permission denied) or a corrupt DB that was quarantined +
@@ -656,45 +650,8 @@ function App() {
         message: typeof p.message === "string" ? p.message : "",
         detail: p.detail,
       });
-      // A degradation is always recorded alongside an app-diagnostics emit, so
-      // re-poll the health registry here to keep the pill current. A recovery
-      // clear() also rides one of these events.
-      api
-        .healthSnapshot()
-        .then((rows) => setDegradedHealth(rows.filter((r) => r.state !== "ok")))
-        .catch(() => {
-          /* observational — leave the pill as-is on a transient IPC failure */
-        });
     }, []),
   );
-
-  // Initial health-registry poll on mount (degradations recorded during boot,
-  // before the listener above attached, are surfaced on first render), plus a
-  // modest 5s timer poll so the pill CLEARS once a subsystem recovers. A
-  // recovery (state → ok) does not always ride an `app-diagnostics` event the
-  // way a degradation does, so the event-driven re-poll above alone could leave
-  // a stale "Degraded" pill up; this interval keeps it honest. Cleared on
-  // unmount.
-  useEffect(() => {
-    let cancelled = false;
-    const poll = () => {
-      api
-        .healthSnapshot()
-        .then((rows) => {
-          if (!cancelled)
-            setDegradedHealth(rows.filter((r) => r.state !== "ok"));
-        })
-        .catch(() => {
-          /* observational — leave the pill as-is on a transient IPC failure */
-        });
-    };
-    poll();
-    const id = window.setInterval(poll, 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, []);
 
   // DB recovery / availability notice (item 1): probe the Rust pool layer once
   // on mount. An unavailable pool (disk full / permission denied at startup)

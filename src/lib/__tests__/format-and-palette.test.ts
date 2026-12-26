@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { relTime, relTimeEpoch } from "../format";
+import { fmtBytesBinary, relTime, relTimeEpoch, shortAge } from "../format";
 import { getCodeTheme, setCodeTheme } from "../appearance";
 import { getSyntaxTheme, setSyntaxTheme } from "../syntax-theme";
 import { parseWorkflow } from "../../types";
@@ -18,6 +18,31 @@ describe("relative time", () => {
     const then = Date.now() - 362 * 86_400_000;
     expect(relTime(new Date(then).toISOString())).toBe("12 months ago");
     expect(relTimeEpoch(then / 1000)).toBe("12 months ago");
+    expect(relTime("no date")).toBeNull();
+    expect(relTime()).toBeNull();
+  });
+
+  it.each([
+    [-5, "just now"],
+    [59, "just now"],
+    [60, "1m ago"],
+    [3 * 3600, "3h ago"],
+    [29 * 86_400, "29d ago"],
+    [362 * 86_400, "12mo ago"],
+    [800 * 86_400, "2y ago"],
+  ])("%i seconds is %s", (sec, label) => {
+    expect(shortAge(Date.now() - sec * 1000)).toBe(label);
+  });
+});
+
+describe("base-1024 sizes", () => {
+  it.each([
+    [512, "512 B"],
+    [1536, "1.5 KB"],
+    [2.5 * 1024 ** 2, "2.5 MB"],
+    [3 * 1024 ** 3, "3.0 GB"],
+  ])("%i bytes is %s", (n, label) => {
+    expect(fmtBytesBinary(n, 1)).toBe(label);
   });
 });
 

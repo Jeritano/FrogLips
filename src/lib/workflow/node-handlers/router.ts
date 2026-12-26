@@ -24,7 +24,7 @@ export type RouterConfig = Pick<
 >;
 
 /** Router: classify the task → run the best-fit route (model/backend/preset). */
-export async function runRouter(ctx: NodeRunContext): Promise<string> {
+async function runRouter(ctx: NodeRunContext): Promise<string> {
   const cfg: RouterConfig = ctx.card.nodeConfig ?? {};
   const routes = cfg.routes ?? [];
   const task = taskText(ctx.base);

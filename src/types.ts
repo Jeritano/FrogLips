@@ -130,14 +130,6 @@ export interface ConversationParams {
   imported_system_prompt?: string | null;
 }
 
-/** Direct-child branch summary, returned by `conversationListBranches`. */
-export interface BranchInfo {
-  id: number;
-  title: string;
-  created_at: number;
-  parent_message_id?: number | null;
-}
-
 /** Recursive fork tree, returned by `conversationForkTree`. */
 export interface ForkTree {
   id: number;
@@ -785,9 +777,6 @@ export interface ProjectPolicy {
   notes?: string | null;
   source_path?: string | null;
 }
-
-/** Tagged-decision returned by `policy_evaluate_*` Tauri commands. */
-export type PolicyDecision = "auto" | "needs-confirm" | "denied";
 
 /* ── Agent audit log ── */
 

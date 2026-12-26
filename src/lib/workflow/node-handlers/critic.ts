@@ -53,7 +53,7 @@ const VERIFY_SCORING_RULES =
   " score at most 40.";
 
 /** Critic loop: generate → critique (scored) → revise, until pass or maxIters. */
-export async function runCritic(ctx: NodeRunContext): Promise<string> {
+async function runCritic(ctx: NodeRunContext): Promise<string> {
   const cfg: CriticConfig = ctx.card.nodeConfig ?? {};
   const maxIters = cfg.maxIters ?? 3;
   const threshold = cfg.passThreshold ?? 80;

@@ -1134,7 +1134,7 @@ function restoreMathInCode(
  * Exported for unit tests — production code should use `renderMarkdown`
  * which runs this automatically.
  */
-export function renderMathPlaceholders(
+function renderMathPlaceholders(
   root: HTMLElement | DocumentFragment,
   segments: MathSegment[],
 ): void {
@@ -1173,7 +1173,7 @@ export function renderMathPlaceholders(
 }
 
 /** Inputs past these limits render as escaped plain text instead of markdown. */
-export const MAX_MARKDOWN_CHARS = 200_000;
+const MAX_MARKDOWN_CHARS = 200_000;
 /** Nested containers (quotes and list markers) opened on one line. */
 const MAX_CONTAINER_DEPTH = 50;
 const MAX_LIST_INDENT = 200;

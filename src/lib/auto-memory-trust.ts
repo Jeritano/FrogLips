@@ -4,7 +4,7 @@ import type { ChatImage, Message } from "../types";
 
 /** True when a user message holds text the user did not type: pasted text,
  *  file bodies or fenced data. The same rule the site guard uses. */
-export function userTextHoldsOutside(
+function userTextHoldsOutside(
   text: string,
   provenance?: Message["provenance"],
 ): boolean {

@@ -7,8 +7,8 @@ import { looksLikeSecret } from "../memory-client";
 import type { RunOrigin } from "./types";
 
 /** Limits the native side also enforces, in bytes. */
-export const QUESTION_MAX_BYTES = 4096;
-export const HINT_MAX_BYTES = 512;
+const QUESTION_MAX_BYTES = 4096;
+const HINT_MAX_BYTES = 512;
 export const ANSWER_MAX_BYTES = 16 * 1024;
 
 /** Questions one run may ask; a subagent counts as its own run. */

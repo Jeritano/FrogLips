@@ -243,7 +243,7 @@ export interface AdvanceApprovals {
  * may just have rewritten. Approvals given ahead of time, remembered commands
  * and policy entries were given for the project as it was.
  */
-export function mayRunRewrittenCode(
+function mayRunRewrittenCode(
   command: string,
   workspaceRoot: string | null,
   filesChangedUnasked: boolean | undefined,

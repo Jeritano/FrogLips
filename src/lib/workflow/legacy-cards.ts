@@ -10,7 +10,7 @@ import type { WorkflowCard } from "../../types";
 import { PASSWORD_CHECKUP } from "./templates";
 
 /** Asked after an authorization card that carries no question of its own. */
-export const DEFAULT_GATE_QUESTION =
+const DEFAULT_GATE_QUESTION =
   "Do you own everything this flow will check, or have written permission to test it?";
 
 /** The yes/no question that must be answered after `card`, or null. */

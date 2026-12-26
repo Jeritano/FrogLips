@@ -36,7 +36,7 @@ import type { RunWorkflowOptions } from "./runner";
  * and the completion notification applies. One run goes at a time: a flow that
  * comes due during another run starts when that one has ended.
  */
-export function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
+function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
   const run = useWorkflowRunControl();
   const statusRef = useRef(status);
   statusRef.current = status;

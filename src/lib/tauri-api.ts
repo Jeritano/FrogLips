@@ -273,7 +273,6 @@ import type {
   OllamaSearchPage,
   OllamaTag,
   AppSettings,
-  BranchInfo,
   ClaudeSkillPreview,
   ClaudeSkillRow,
   ClaudeSkillSummary,
@@ -730,12 +729,9 @@ export const api = {
 
   // Conversation branching — `conversationFork` deep-copies messages from
   // `sourceId` up to (and including) `atMessageId` into a fresh conversation
-  // and records the parent ref on the new row. The two list APIs let callers
-  // render branch trees in the sidebar / a dedicated visualizer.
+  // and records the parent ref on the new row.
   conversationFork: (sourceId: number, atMessageId: number) =>
     invoke<number>("conversation_fork", { sourceId, atMessageId }),
-  conversationListBranches: (convId: number) =>
-    invoke<BranchInfo[]>("conversation_list_branches", { convId }),
   conversationForkTree: (rootId: number) =>
     invoke<ForkTree>("conversation_fork_tree", { rootId }),
 

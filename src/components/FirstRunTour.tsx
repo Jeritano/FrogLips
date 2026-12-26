@@ -36,7 +36,7 @@ import { isBackdropClick } from "../lib/backdrop";
 const TOUR_SEEN_KEY = "froglips.tourSeen";
 
 /** Event that (re-)opens the tour from anywhere. */
-export const START_TOUR_EVENT = "froglips:start-tour";
+const START_TOUR_EVENT = "froglips:start-tour";
 
 /** Imperative re-trigger used by CommandPalette + EmptyChatLanding. */
 export function startFirstRunTour() {

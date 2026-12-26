@@ -124,7 +124,7 @@ export function toolTargets(
  * Collapse `.` and `..` without touching the disk, so a detour through another
  * folder is judged by where it ends up. Leading `..` of a relative path is kept.
  */
-export function collapsePath(p: string): string {
+function collapsePath(p: string): string {
   const out: string[] = [];
   for (const seg of p.split("/")) {
     if (seg === "..") {

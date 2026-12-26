@@ -12,14 +12,6 @@ const TIME_FILTERS: { label: string; sinceDeltaMs: number | null }[] = [
   { label: "7d", sinceDeltaMs: 7 * 24 * 60 * 60 * 1000 },
 ];
 
-function fmtTs(ms: number): string {
-  try {
-    return new Date(ms).toLocaleString();
-  } catch {
-    return String(ms);
-  }
-}
-
 /* The Rust `AuditStats` carries derived tool-failure fields (error_calls_24h /
  * error_rate_24h) that roll up into the health pill. Read them tolerantly so
  * this stays correct whether or not the shared `AgentAuditStats` type has the
@@ -265,7 +257,7 @@ export function AuditLog() {
                 )}
                 {rows.map((r) => (
                   <tr key={r.id}>
-                    <td className="audit-cell-nowrap">{fmtTs(r.ts)}</td>
+                    <td className="audit-cell-nowrap">{new Date(r.ts).toLocaleString()}</td>
                     <td className="audit-cell-nowrap">{r.tool_name}</td>
                     <td>{r.approval}</td>
                     <td

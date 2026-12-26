@@ -46,7 +46,7 @@ export interface ScrollBox {
 
 /** Every box in `root`, `root` included, that the user can scroll and whose
  *  content runs past its bottom or right edge. */
-export function scrollBoxes(root: HTMLElement): ScrollBox[] {
+function scrollBoxes(root: HTMLElement): ScrollBox[] {
   const out: ScrollBox[] = [];
   for (const el of [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))]) {
     const tall = el.scrollHeight > el.clientHeight + EDGE_SLACK;
@@ -61,7 +61,7 @@ export function scrollBoxes(root: HTMLElement): ScrollBox[] {
 }
 
 /** True when the end of the box, in every direction it scrolls, is in view. */
-export function endInView({ el, down, across }: ScrollBox): boolean {
+function endInView({ el, down, across }: ScrollBox): boolean {
   return (
     (!down || el.scrollTop + el.clientHeight >= el.scrollHeight - EDGE_SLACK) &&
     (!across || el.scrollLeft + el.clientWidth >= el.scrollWidth - EDGE_SLACK)

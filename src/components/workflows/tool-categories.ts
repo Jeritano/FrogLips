@@ -172,8 +172,8 @@ export const TOOL_CATEGORIES: readonly ToolCategory[] = [
 ];
 
 /** Stable id for the catch-all bucket. */
-export const OTHER_CATEGORY_ID = "other";
-export const OTHER_CATEGORY_LABEL = "Other";
+const OTHER_CATEGORY_ID = "other";
+const OTHER_CATEGORY_LABEL = "Other";
 
 /**
  * Derive `{ categorizedSet: Set<string> }` once at module init so per-render

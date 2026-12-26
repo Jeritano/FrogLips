@@ -844,7 +844,7 @@ export const TOOL_CALL_CEILING_MS = 15 * 60_000;
 const UNCAPPED_TOOLS: ReadonlySet<string> = new Set(["workflow_invoke_skill"]);
 
 /** Failed tool result returned when a call passes {@link TOOL_CALL_CEILING_MS}. */
-export function toolTimeoutResult(name: string): string {
+function toolTimeoutResult(name: string): string {
   const minutes = Math.round(TOOL_CALL_CEILING_MS / 60_000);
   return JSON.stringify({
     ok: false,

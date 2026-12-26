@@ -21,11 +21,11 @@ import { logDiag } from "../diagnostics";
 import { hasOwnKey } from "../own-key";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 
-export const SCRATCHPAD_MAX_BYTES = 64 * 1024;
+const SCRATCHPAD_MAX_BYTES = 64 * 1024;
 /** Hard cap on key count — prevents a runaway card from filling the pad
  *  with tens of thousands of tiny entries even when byte count stays low.
  *  Audit M10 (2026-05-27). */
-export const SCRATCHPAD_MAX_KEYS = 256;
+const SCRATCHPAD_MAX_KEYS = 256;
 
 /** Internal shape — kept narrow so the keys/values remain JSON-roundtrip-safe. */
 type ScratchValue =

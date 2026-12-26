@@ -43,12 +43,12 @@ import { stripHiddenChars } from "../hidden-text";
 import { NODE_META } from "./node-handlers/metadata";
 
 export const MAX_FLOW_STEPS = 12;
-export const MAX_INSTRUCTIONS = 4000;
-export const MAX_FLOW_NAME = 80;
-export const MAX_STEP_TITLE = 60;
+const MAX_INSTRUCTIONS = 4000;
+const MAX_FLOW_NAME = 80;
+const MAX_STEP_TITLE = 60;
 /** verifyCmd is a shell command line — clamp it so a corrupt/adversarial blob
  *  can't push a runaway string into every critic pass. */
-export const MAX_VERIFY_CMD = 2000;
+const MAX_VERIFY_CMD = 2000;
 
 const READ_ONLY_LOCAL = [
   "read_file",
@@ -111,7 +111,7 @@ const ALL_CURATED_TOOLS = new Set(Object.values(CURATED_TOOLS_FOR_ROLE).flat());
 /** Roles reachable in advanced mode. The safe roles PLUS researcher/general so
  *  web/edit tools are even selectable — gated behind needsReview, which blocks
  *  running until the user arms the card. */
-export const ADVANCED_FLOW_ROLES = new Set([
+const ADVANCED_FLOW_ROLES = new Set([
   ...ALLOWED_FLOW_ROLES,
   "researcher",
   "general",

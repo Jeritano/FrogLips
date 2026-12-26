@@ -5,7 +5,7 @@ export interface DiffLine {
 }
 
 /** Inputs above this many lines per side are not diffed (quadratic table). */
-export const MAX_DIFF_LINES = 1500;
+const MAX_DIFF_LINES = 1500;
 
 /**
  * Line diff (longest common subsequence). Returns null when either side is
