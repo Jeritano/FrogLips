@@ -2,7 +2,7 @@
  *
  * Theme-aware replacement for the old hardcoded `github-dark.css` import,
  * whose dark-only palette rendered as faint pastels on the light app theme
- * (washed out, hard to read — user report 2026-05-29).
+ * (washed out, hard to read).
  *
  * Colors are driven by `--hl-*` custom properties so they adapt to BOTH the
  * app theme (dark / light, via `:root[data-theme]`) AND a user-selected

@@ -28,7 +28,7 @@ function fmt(n: number): string {
 export function ContextMeter({ messages, model, status }: Props) {
   // Bump on a successful backend lookup so the memo below re-resolves and we
   // swap the heuristic total for the authoritative one without remount.
-  // Audit re-review LOW (2026-05-28): previously `[, setLookupTick]` —
+  // Previously `[, setLookupTick]` —
   // the prefetch-landed tick was never wired into the memo deps, so
   // the authoritative window didn't paint until messages/status next
   // changed. Read the value too and include it in deps.
@@ -48,7 +48,7 @@ export function ContextMeter({ messages, model, status }: Props) {
   const { used, total, pct } = useMemo(() => {
     const t = usableWindow(model, status);
     const u = estimateMessagesTokens(messages);
-    // Audit M-F5: when `usableWindow` returns 0 (unknown backend),
+    // When `usableWindow` returns 0 (unknown backend),
     // u/t produces NaN → CSS renders "NaN%" width which collapses the bar
     // and surfaces as a console warning. Clamp the denominator.
     const pct =

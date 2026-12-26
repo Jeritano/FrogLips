@@ -622,7 +622,7 @@ export const api = {
   /** [level (1=ok,2=warn,4=critical), total_ram_gb] */
   ramPressure: () => invoke<[number, number]>("ram_pressure"),
   /**
-   * Native dictation (2026-06-11). webkitSpeechRecognition is default-denied
+   * Native dictation. webkitSpeechRecognition is default-denied
    * inside WKWebView (no wry speech permission delegate), so recognition
    * runs app-side: AVAudioEngine → SFSpeechRecognizer, transcripts arrive
    * via "dictation-partial" / "dictation-end" / "dictation-error" events.
@@ -1249,7 +1249,7 @@ export const api = {
       title,
       body,
       // Binding uses title + body as independent length-prefixed fields
-      // (sec re-review M-NEW-1 — previous joined-string was collision-prone).
+      //.
       approval: await mintApproval("agent_show_notification", { title, body }),
     }),
   /** Which file a citation path really is (links followed). Opens nothing. */
@@ -1268,7 +1268,7 @@ export const api = {
     invoke<ShellResult>("agent_applescript_run", {
       script,
       allowUnsandboxed: allowUnsandboxed ?? null,
-      // Sec re-review H-1: payload-bind the script body.
+      // Payload-bind the script body.
       approval: await mintApproval("agent_applescript_run", {
         script,
         unsandboxed: allowUnsandboxed === true || undefined,
@@ -1332,7 +1332,7 @@ export const api = {
         local_app: localApp || undefined,
       }),
     }),
-  // Sec re-review H-NEW-2: each interactive browser action is approval-
+  // Each interactive browser action is approval-
   // gated and bound to the target selector / value. Previously only
   // navigate gated; the rest rode the post-navigate session.
   agentBrowserClick: async (selector: string, stayOnHost = false) =>
@@ -1389,7 +1389,7 @@ export const api = {
     }),
 
   // Task queue. task_create runs `sh -c` like agent_run_shell, so it goes
-  // through the same command-bound approval gate (SEC-HIGH 2026-05-30).
+  // through the same command-bound approval gate.
   // `asked`: a person approved this exact command in the dialog (bound into
   // the token, as for agent_run_shell). `useOllama`: and that it may use Ollama.
   taskCreate: async (
@@ -1487,7 +1487,7 @@ export const api = {
     args?: string[],
     env?: Record<string, string>,
   ) => {
-    // Sec review S-C1: mcp_start_server spawns an arbitrary subprocess with
+    // mcp_start_server spawns an arbitrary subprocess with
     // arbitrary args + env — full user-level RCE if abused. Bind the
     // approval to (command + args + sorted env keys). The Rust side
     // recomputes the same canonical string and refuses a mismatched token.
@@ -1642,7 +1642,7 @@ export const api = {
   }) => invoke<string>("native_chat_stream", { args }),
 
   /** Cancel an in-flight native chat stream by op_id. Best-effort; resolves
-   *  true if a stream was actually pending. (2026-05-30) */
+   *  true if a stream was actually pending. */
   nativeCancelChat: (opId: string) =>
     invoke<boolean>("native_cancel", { opId }),
 
@@ -1710,7 +1710,7 @@ export const api = {
     }),
 
   /** Cancel an in-flight custom/OpenRouter chat stream by op_id. Best-effort;
-   *  resolves true if a stream was actually pending. (2026-05-30) */
+   *  resolves true if a stream was actually pending. */
   customCancel: (opId: string) => invoke<boolean>("custom_cancel", { opId }),
 
   /** Live OpenRouter model catalogue (no key needed to list). */

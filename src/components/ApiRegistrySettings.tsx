@@ -8,7 +8,7 @@ import type { SavedApi } from "../types";
 import { sameOrigin } from "../lib/secret-redact";
 
 /*
- * Saved-API registry editor (Settings → APIs, 2026-06-11). Lets the user
+ * Saved-API registry editor (Settings → APIs). Lets the user
  * register named external APIs the agent can call via the `call_api` tool.
  * The key is written to the Keychain on save (settings.rs redacts it on
  * disk); the model only ever references the API by name and never sees the

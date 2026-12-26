@@ -4290,7 +4290,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           durationMs: 0,
           approval: "auto",
           outcome: "ok",
-          // Audit L-A2 (2026-05-28): thread the parent workflow run id so the
+          // Thread the parent workflow run id so the
           // bracket pair is correlated to its workflow row in the audit view.
           // Previously hardcoded null — skill replays inside a workflow were
           // orphaned from their parent run.

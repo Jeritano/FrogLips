@@ -100,7 +100,7 @@ function DetachedChat({ conversationId }: Props) {
   // strategy: re-fetch the Conversation row (cheap, picks up renames) and let
   // ChatWindow refetch its messages on the next id transition. For full
   // message sync we expose a re-listing via a key bump.
-  // Audit H-F3: `refreshTick` state previously drove `key={refreshTick}`
+  // `refreshTick` state previously drove `key={refreshTick}`
   // on <ChatWindow>, remounting it on every conversation-updated event
   // and killing any in-flight stream. The remount strategy is gone; the
   // listener stays so we can re-fetch the Conversation header row (title
@@ -140,7 +140,7 @@ function DetachedChat({ conversationId }: Props) {
       <div className="app detached" data-testid="detached-error">
         {/* Dismiss RE-RUNS the fetch instead of dead-ending on "Loading…"
             forever (the effect only re-fires on conversationId, which never
-            changes for a window). 2026-05-30 */}
+            changes for a window). */}
         <ErrorBar
           message={`${loadError} — dismiss to retry.`}
           onDismiss={() => setRetryTick((t) => t + 1)}
@@ -180,7 +180,7 @@ function DetachedChat({ conversationId }: Props) {
           </span>
         </header>
         {/*
-          Audit H-F3 (2026-05-27): previously `key={refreshTick}` triggered
+          Previously `key={refreshTick}` triggered
           a full unmount/remount of ChatWindow on every `conversation-
           updated` event from another window — which also tore down any
           in-flight stream and AbortController on the detached window

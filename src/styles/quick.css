@@ -1,6 +1,6 @@
 /* ── Lean stylesheet for the menu-bar Quick Prompt popover ──────────────────
  *
- * Perf review (2026-06-16, B2-lean-css): main-quick.tsx used to import the full
+ * main-quick.tsx used to import the full
  * App.css aggregator (~173 KB of render-blocking CSS) even though the popover
  * renders only the eight `.quick-*` rules below. App.css is pure @imports, so it
  * carries no markdown JS — but it IS render-blocking style weight, and every
@@ -67,7 +67,7 @@ body,
     background: var(--surface);
   }
 }
-/* a11y (2026-06-15): honor the OS "reduce transparency" setting — make the
+/* a11y: honor the OS "reduce transparency" setting — make the
    frosted-glass Quick Prompt opaque and drop the blur (mirrors the
    no-backdrop-filter fallback above). */
 @media (prefers-reduced-transparency: reduce) {

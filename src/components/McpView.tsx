@@ -105,7 +105,7 @@ function stillNeeded(e: McpRegistryEntry): string | null {
 
 export function McpView() {
   const [tab, setTab] = useState<"installed" | "browse">("installed");
-  // Skills front door (product review 2026-06-10, IA #5): the Claude Skills
+  // Skills front door: the Claude Skills
   // library — a marquee agent capability — was reachable only from inside
   // the metrics Dashboard, where nobody managing agent capabilities would
   // look. Tools view is where MCP servers (the other "things the agent can

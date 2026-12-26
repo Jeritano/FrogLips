@@ -12,7 +12,7 @@ import {
 import type { Conversation } from "../types";
 
 /*
- * Cmd+K command palette (product review 2026-06-10, IA #7). Every
+ * Cmd+K command palette. Every
  * destination beyond the four nav tabs used to require mouse travel through
  * the hamburger menu or nested toggles. The palette is a flat, fuzzy-typed
  * action registry: views, modals, theme, new chat, and jump-to-conversation

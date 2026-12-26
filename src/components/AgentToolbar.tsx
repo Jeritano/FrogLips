@@ -53,7 +53,7 @@ interface Props {
  * "Undo last (filename)" when there's something to revert, and pops via
  * the approval-gated IPC. Stays disabled while empty.
  *
- * Code re-review H-NEW-1: wrapped in `useTwoClickConfirm` so a single
+ * Wrapped in `useTwoClickConfirm` so a single
  * misclick can't revert. Same pattern as conversation delete + Fork-from-
  * here. The Rust IPC's approval token is still required; this is the
  * human-facing gate.
@@ -85,7 +85,7 @@ function AgentUndoButton({ activity }: { activity: string }) {
     void refresh();
   }, [refresh, activity]);
   useEffect(() => {
-    // Audit H10 (2026-05-27): previously polled every 3s while visible —
+    // Previously polled every 3s while visible —
     // ~1200 IPC/hour for a UI that only changes when the user issues a
     // mutating agent tool. Bumped to 30s and added an immediate refresh
     // on tab-visibility regain so a backgrounded → foregrounded session
@@ -398,7 +398,7 @@ export function AgentToolbar(props: Props) {
 
   return (
     <div className="agent-toolbar">
-      {/* Audit H-F4 (2026-05-27): mount ExportMenu only when a real
+      {/* Mount ExportMenu only when a real
           conversation is selected. The previous `conversation as
           Conversation` cast silenced TS but passed `null` through to
           ExportMenu's typed prop — the disabled-state branch was the
@@ -558,7 +558,7 @@ export function AgentToolbar(props: Props) {
             </span>
           );
         })()}
-      {/* UX re-review M1: agent_undo had no UI surface — only the model
+      {/* agent_undo had no UI surface — only the model
           could revert its own writes. This button lets the user pop the
           most-recent agent file-write off the snapshot stack without
           asking the model. The Rust IPC is approval-gated so a stray

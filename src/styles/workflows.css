@@ -223,7 +223,7 @@
   border-color: var(--danger-border);
 }
 
-/* User-chosen accent (2026-05-28): a thick left rail + a faint top-edge
+/* User-chosen accent: a thick left rail + a faint top-edge
    wash tinted by `--wf-card-accent`, plus a tinted preset chip. Scoped
    under [data-themed] so a null color keeps the neutral chrome. The
    run-state border rules above still win on their own edges (running/
@@ -1040,7 +1040,7 @@
 
 /* Collapsible field (System prompt / Instructions) — native <details>.
    The summary mimics a `.wf-field > span` label + a disclosure caret so
-   it reads as part of the form, not a generic OS twisty. (2026-05-28) */
+   it reads as part of the form, not a generic OS twisty. */
 .wf-collapse {
   gap: 0;
 }

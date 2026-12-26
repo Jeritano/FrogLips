@@ -136,7 +136,7 @@ function extractSubSteps(output: string): string[] {
 }
 
 /**
- * One status row. Extracted + memoized (perf 2026-06-12) so a 16ms streaming
+ * One status row. Extracted + memoized so a 16ms streaming
  * flush — which rebuilds the whole `CardRunInfo[]` with fresh object refs even
  * for unchanged cards — only reconciles the ONE row whose `output` grew. The
  * comparator checks the visible fields; the parent's handlers are `useCallback`
@@ -337,7 +337,7 @@ const RunPanelRow = memo(
  * Run/Stop has moved into the global top-bar (next to the theme toggle) so
  * the workflow header stays at parity with chat's ModelPicker — see
  * WorkflowsPage.editorHeader. This panel is now read-only status PLUS recovery
- * + inspection affordances (adversarial review UX, 2026-06-12):
+ * + inspection affordances:
  *   - the running card auto-scrolls into view as the run advances, so a long
  *     chain doesn't bury the active step below the fold;
  *   - a failed card's row is clickable (focus its canvas node) and offers a

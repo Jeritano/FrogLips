@@ -169,7 +169,7 @@ export function Dashboard({ open, onClose }: Props) {
 
   const refresh = useCallback(async () => {
     refreshStorage();
-    // Per-model perf ledger (wave D). Replaces the old derivation from
+    // Per-model perf ledger. Replaces the old derivation from
     // agent_session_metrics, whose tok/s folded prefill + every loop
     // iteration into the denominator — a model decoding at 15 tok/s could
     // display 3.
@@ -181,7 +181,7 @@ export function Dashboard({ open, onClose }: Props) {
     setBusy(true);
     setErr(null);
     try {
-      // Audit M-F6: replace `.find(...)!` non-null assertion with a
+      // Replace `.find(...)!` non-null assertion with a
       // default-fallback. If a future window key is added without
       // landing it in WINDOW_OPTIONS, the user sees the all-time
       // window instead of a null deref. Default = full history.
@@ -246,7 +246,7 @@ export function Dashboard({ open, onClose }: Props) {
     return sorted;
   }, [summary, sortKey, sortDir]);
 
-  // Audit A19: histogramIterations + bucketSessions spread+sort up to 10k
+  // HistogramIterations + bucketSessions spread+sort up to 10k
   // session rows; computing them in the render body re-ran the whole pass on
   // every render (sort toggles, hover, parent re-render). Memoize on `summary`.
   const { iterHist, maxIter, throughput, maxTokps } = useMemo(() => {

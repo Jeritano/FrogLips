@@ -214,7 +214,7 @@ export async function streamOllamaChat(
         });
         // eslint-disable-next-line no-console
         console.error("[ollama-400]", dump);
-        // 2026-05-26 CI fix: `void invoke(...)` doesn't catch the
+        // `void invoke(...)` doesn't catch the
         // promise rejection. In vitest (no Tauri runtime, mocked
         // window.__TAURI__) the invoke throws "Cannot read properties
         // of undefined (reading 'invoke')" and bubbles as an unhandled

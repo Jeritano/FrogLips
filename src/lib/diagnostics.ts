@@ -55,7 +55,7 @@ function hydrate(): void {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return;
-    // 2026-05-26 SE review round 2: pre-slice to CAP_ENTRIES so we don't
+    // Pre-slice to CAP_ENTRIES so we don't
     // momentarily bloat the ring buffer during hydration. The prior
     // push-then-shift loop is functionally correct but doubles peak
     // memory on a localStorage with > CAP_ENTRIES entries.

@@ -99,7 +99,6 @@ export function MemoryPanel({
 
   // Monotonic request id so a slower earlier refresh can't paint over a
   // newer one's results (out-of-order resolution on rapid scope changes).
-  // LOW (2026-05-29).
   const refreshSeqRef = useRef(0);
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;

@@ -52,7 +52,7 @@ export const SAFE_REMOTE_TOOLS: readonly string[] = [
 // "lethal trifecta" (private data + untrusted content + outbound channel): a
 // prompt-injection in the chat message (or in content the agent reads) could
 // read a local secret and exfiltrate it to an attacker URL with no human to
-// veto it (sec audit 2026-06 HIGH). Remote runs may read local context and reply
+// veto it. Remote runs may read local context and reply
 // to the (allowlisted) requester over the chat channel. The reply itself is the
 // one outbound path, so it is constrained in Rust (messaging::send): schemes,
 // hosts (named, punycode or numeric) and protocol-relative prefixes in the

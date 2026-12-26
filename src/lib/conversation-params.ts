@@ -49,7 +49,7 @@ export function parseConversationParams(
   const out: ConversationParams = {
     temperature: clampNum(obj.temperature, 0, 2),
     top_p: clampNum(obj.top_p, 0, 1),
-    // 2026-05-26 SE review round 2: a manually-edited localStorage with
+    // A manually-edited localStorage with
     // max_tokens=0 or a negative int would slip past the prior
     // `Math.max(1, Math.floor(...))` because the user's value bypassed
     // the typeof gate (typeof is fine; Math.max clamps). But
@@ -58,7 +58,7 @@ export function parseConversationParams(
     // max_tokens=1 (some models reject as too small). Floor first,
     // require > 0, else treat as missing.
     max_tokens: (() => {
-      // 2026-05-26 SE review round 2: localStorage edited to
+      // localStorage edited to
       // max_tokens=0 or negative previously slipped past the type
       // guard and reached the backend with max_tokens=1 (some models
       // reject as too small). Reject ≤0 outright; positive fractional

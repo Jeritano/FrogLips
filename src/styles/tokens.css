@@ -19,7 +19,7 @@ html {
   --border: #27272a;
   --border-subtle: #1a1a1d;
   --text: #fafafa;
-  /* a11y (2026-06-15): bumped for WCAG AA. --text-2 #71717a was ~3.9:1 on
+  /* a11y: bumped for WCAG AA. --text-2 #71717a was ~3.9:1 on
      surface (fails AA 4.5); #8a8a93 is ≥4.97:1 on every dark surface. --text-3
      #3f3f46 was ~1.8:1; #6e6e75 clears the 3:1 large/non-essential floor
      (≥3.36:1) on surface/surface-2/hover. */
@@ -120,7 +120,7 @@ html {
   /* Caret SVG for select / dropdown — re-themed in light mode below */
   --caret-svg: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2'><polyline points='6 9 12 15 18 9'/></svg>");
 
-  /* ── Design-system scales (2026-05-31) ─────────────────────────────────
+  /* ── Design-system scales ─────────────────────────────────
      Additive: these complete the token layer (weight / leading / elevation
      / motion) the existing color+space+radius+type scales already started.
      Consumed by src/components/ui/* and the Radix primitive wrappers. */
@@ -200,7 +200,7 @@ html {
   --border-subtle: #e4e4e7;
   --text: #18181b;
   --text-2: #3f3f46;
-  /* a11y (2026-06-15): light --text-3 #71717a dipped to ~3.8:1 on surface-2;
+  /* a11y: light --text-3 #71717a dipped to ~3.8:1 on surface-2;
      #65656d lifts it to ≥4.55:1 there (and AA-clean on bg/surface) while
      staying a notch lighter than --text-2. */
   --text-3: #65656d;
@@ -279,7 +279,7 @@ html {
   }
 }
 
-/* ── Premium global polish (2026-06-04) ───────────────────────────────────── */
+/* ── Premium global polish ───────────────────────────────────── */
 
 /* Tinted text selection instead of the default OS blue. */
 ::selection {

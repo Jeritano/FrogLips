@@ -1,6 +1,6 @@
 // Dedicated entry for the menu-bar Quick Prompt popover (quick.html).
 //
-// Perf review (2026-06-14): the Quick Prompt window used to boot from the
+// The Quick Prompt window used to boot from the
 // shared index.html and branch in main.tsx on `?quick=1`. Because the single
 // entry chunk statically reaches the markdown renderer (marked + dompurify +
 // highlight.js + katex ≈ 415 KB JS + 270 KB katex fonts), that whole payload
@@ -44,7 +44,7 @@ import { recordBootTiming } from "./lib/diagnostics";
 // `.quick-*` classes (the boot skeleton in quick.html is self-contained inline
 // CSS), so loading the whole app stylesheet just delayed first paint with rules
 // this window never uses. quick.css @imports tokens.css for the design tokens
-// the rules reference. (2026-06-16, B2-lean-css.)
+// the rules reference.
 import "./styles/quick.css";
 import { installExactInputs } from "./lib/exact-inputs";
 

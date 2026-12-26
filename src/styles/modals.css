@@ -271,7 +271,7 @@
  * The popover's own rules (.quick-root / .quick-input* / .quick-send /
  * .quick-reply* / .quick-error / .quick-actions* + the --quick-glass token and
  * the reduced-transparency / no-backdrop-filter fallbacks) MOVED to
- * src/styles/quick.css (2026-06-16, B2-lean-css) so the lightweight popover
+ * src/styles/quick.css so the lightweight popover
  * boots a lean stylesheet instead of the whole App.css aggregator. They are NOT
  * referenced anywhere else, so they were removed from here rather than
  * duplicated. `.quick-toast` below stays — it renders on the MAIN window.
@@ -1288,7 +1288,7 @@
   border-radius: var(--radius-xs);
 }
 
-/* ── Unified modal motion + material (2026-06-05 premium consolidation) ─────
+/* ── Unified modal motion + material ─────
    The hand-rolled modals share ONE enter animation, frosted backdrop, and
    depth here instead of a per-modal Radix rewrite — same visible premium win
    (consistent chrome + scale/fade entrance) at near-zero regression risk
@@ -1313,7 +1313,7 @@
   backdrop-filter: var(--blur-glass);
   -webkit-backdrop-filter: var(--blur-glass);
 }
-/* a11y (2026-06-15): drop the behind-modal blur when the OS requests reduced
+/* a11y: drop the behind-modal blur when the OS requests reduced
    transparency. The overlays keep their semi-opaque scrim tint (set on each
    selector elsewhere), they just stop blurring the content behind them. */
 @media (prefers-reduced-transparency: reduce) {

@@ -9,13 +9,13 @@ import { BrandMark } from "./BrandMark";
 const TAGLINE = "the local-LLM power workstation";
 
 /*
- * Workstation launchpad (product review 2026-06-10, onboarding #7). The
+ * Workstation launchpad. The
  * surface every user stares at most in week one previously sold none of the
  * product — four plain-chat chips, one of which ("Summarize the README") was
  * an agent prompt that hallucinated in plain chat. Now: one action card per
  * pillar (Agent / Flows / Table / Knowledge) plus honest plain-chat starters.
  *
- * Zero-model landing (2026-06-11): with NO local models installed every lane
+ * Zero-model landing: with NO local models installed every lane
  * card dead-ends (nothing can answer), so the card grid collapses to a single
  * "Download a starter model" card that opens the model browser in place —
  * same lazy-mount pattern as ModelPicker, so the heavy browser chunk only

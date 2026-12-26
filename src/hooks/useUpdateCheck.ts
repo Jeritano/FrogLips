@@ -22,7 +22,7 @@ export function useUpdateCheck(): UpdateInfo | null {
     let alive = true;
     const run = async () => {
       // Auto-check is ON BY DEFAULT (settings.auto_update_check). It was briefly
-      // gated OFF in 2026-06 during the "vanishing app" investigation, but the
+      // gated OFF during the "vanishing app" investigation, but the
       // real cause was a release-script `ln -sf` Desktop alias that broke the
       // codesign seal (since fixed) — never the updater. Default-on means an
       // absent/`null` field (legacy installs) and an explicit `true` both enable

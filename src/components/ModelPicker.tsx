@@ -134,7 +134,7 @@ interface Props {
    */
   desiredModel?: string | null;
   /**
-   * Self-healing send (2026-06-11): registers an imperative "start whatever
+   * Self-healing send: registers an imperative "start whatever
    * is selected" handle with the parent so the composer can warm the model
    * on first send instead of sitting disabled behind the Start ceremony.
    * Resolves true when the backend came up.
@@ -215,7 +215,7 @@ export function ModelPicker({
   // IPCs per open — and Ollama's `ollama list` shell-out is not free.
   // Skip a refetch when the cache is younger than STALE_MS unless the
   // caller forces it (post-pull / post-close, where the list genuinely
-  // changed). Audit MED (2026-05-28).
+  // changed).
   const lastLoadRef = useRef<number>(0);
   const LIST_STALE_MS = 30_000;
 
@@ -261,7 +261,7 @@ export function ModelPicker({
   );
   // The backend emits `native-error` when an in-process load fails. Without a
   // listener the spinner sat on "loading · native" forever (only a later
-  // SUCCESSFUL load cleared it). Clear it here too. MED (2026-05-29).
+  // SUCCESSFUL load cleared it). Clear it here too.
   useTauriEvent<{ model?: string; error?: string }>(
     "native-error",
     useCallback((e) => {
@@ -416,7 +416,7 @@ export function ModelPicker({
       custom ? "custom" : backend,
     );
     setPick(next ?? { entry: null, custom: null });
-    // Live switch (self-healing send, 2026-06-11): picking a different
+    // Live switch: picking a different
     // model while one runs swaps it in place — no Stop ceremony.
     const id = (next?.entry ?? next?.custom)?.id;
     if (next && status?.running && id !== status.model) void liveSwitch(next);
@@ -425,7 +425,7 @@ export function ModelPicker({
   /** Stop whatever runs, then start the given pick — one user gesture. */
   async function liveSwitch(next: Pick) {
     const { entry } = next;
-    // M6: if the target is still downloading, start() bails AFTER stop() and
+    // If the target is still downloading, start() bails AFTER stop() and
     // leaves NOTHING running where a model was working. Check before tearing
     // down the current model.
     if (entry && (entry.backend === "mlx" || entry.backend === "native")) {
@@ -527,7 +527,7 @@ export function ModelPicker({
         `Could not start "${entry.id}" on ${entry.backend}: ${e}. Press Start to retry.`,
       );
       // A failed native load rejects here; clear the in-process loading
-      // spinner so it doesn't hang on "loading · native". MED (2026-05-29).
+      // spinner so it doesn't hang on "loading · native".
       setNativeLoading(null);
       return false;
     } finally {

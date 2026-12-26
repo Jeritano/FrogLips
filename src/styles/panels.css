@@ -1071,7 +1071,7 @@ button.cancel {
   align-items: center;
   gap: 8px;
   padding: 0 2px 6px;
-  /* UX re-review U-H5 / H4: 10+ chips + buttons would clip off-screen
+  /* 10+ chips + buttons would clip off-screen
      on narrow widths (sidebar expanded + 1100px window). Allow wrap so
      low-priority chips drop to a second row instead of disappearing. */
   flex-wrap: wrap;
@@ -1443,7 +1443,7 @@ button.cancel {
   font-size: var(--fs-md);
 }
 
-/* UX re-review H-3: long-running call chip surfaced beside the risk
+/* Long-running call chip surfaced beside the risk
    badge so a 600-s shell timeout doesn't surprise the user. */
 .agent-confirm-chip {
   display: inline-flex;
@@ -1457,7 +1457,7 @@ button.cancel {
   color: var(--text-muted);
   border: 1px solid var(--border-subtle);
 }
-/* UX re-review H-new-2: irreversible/danger variant — strong border +
+/* Irreversible/danger variant — strong border +
    heavier weight so it visually separates from neutral metadata chips
    sitting next to it. */
 .agent-confirm-chip.danger {
@@ -1582,7 +1582,7 @@ button.cancel {
   background: var(--accent-bg);
   color: var(--accent);
 }
-/* UI re-review H-new-1: was no :disabled rule — disabled buttons (e.g.
+/* Was no :disabled rule — disabled buttons (e.g.
    empty agent-undo) flashed hover background as if clickable. */
 .agent-settings-btn:disabled {
   opacity: 0.45;
@@ -1891,7 +1891,7 @@ button.cancel {
   filter: brightness(1.05);
 }
 
-/* ── OpenRouter model browser (2026-05-29) ───────────────────────────── */
+/* ── OpenRouter model browser ───────────────────────────── */
 .openrouter-key-row {
   display: flex;
   align-items: center;

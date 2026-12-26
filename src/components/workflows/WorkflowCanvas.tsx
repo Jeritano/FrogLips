@@ -318,7 +318,7 @@ function WorkflowCanvasInner({
   // edge array from `{from,to}` shape, losing internal `selected` state)
   // so this is the only reliable disconnect affordance.
   //
-  // Audit C-F1 (2026-05-27): previously used `window.confirm()` for the
+  // Previously used `window.confirm()` for the
   // two-click guard, which Tauri 2 WKWebView blocks → the prompt never
   // appeared and `ok` was always falsy → edge deletion silent no-op.
   // Replaced with an in-component armed-state two-click pattern: first
@@ -379,7 +379,7 @@ function WorkflowCanvasInner({
 }
 
 /**
- * Memoized (perf 2026-06-12). During a run the parent RunSurface re-renders on
+ * Memoized. During a run the parent RunSurface re-renders on
  * every 16ms streaming flush, but the canvas only depends on `cardStates`
  * (now a referentially-stable status map — see RunSurface), `runningCardId`,
  * `cards`/`edges` (change only on edits), and useCallback-stable handlers. So

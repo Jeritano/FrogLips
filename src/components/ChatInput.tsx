@@ -198,7 +198,7 @@ function ChatInputImpl({
   const [showLibrary, setShowLibrary] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // Audit L-F4 (2026-05-28): SpeechRecognition isn't in the lib.dom.d.ts
+  // SpeechRecognition isn't in the lib.dom.d.ts
   // baseline (it's a non-standard Web Speech API, prefixed in WebKit). A
   // minimal local shape captures the surface this component touches —
   // enough to drop the `any` typings without committing to the upstream
@@ -403,7 +403,7 @@ function ChatInputImpl({
   function onKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     // Don't treat Enter as "send" (or as a slash-menu pick) while an IME is
     // composing — for CJK input the Enter that confirms a candidate would
-    // otherwise fire the message mid-composition. (2026-05-30)
+    // otherwise fire the message mid-composition.
     if (e.nativeEvent.isComposing) return;
     if (slashCtx && matches.length > 0) {
       if (e.key === "ArrowDown") {
@@ -554,7 +554,7 @@ function ChatInputImpl({
   // Paste an image (the Cmd+V-after-screenshot flow). The textarea's default
   // paste handles text; here we pull any image items off the clipboard and
   // route them through the same vision pipeline as drop / the file picker.
-  // (2026-05-30)
+  //
   async function onPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -599,7 +599,7 @@ function ChatInputImpl({
     if (files.length > 0) await ingestFiles(files);
   }
 
-  /* ── Native dictation (2026-06-11) ─────────────────────────────────────
+  /* ── Native dictation ─────────────────────────────────────
    * webkitSpeechRecognition is default-denied inside WKWebView — wry has no
    * speech permission delegate, so the JS API errors `not-allowed` without
    * ever consulting macOS TCC (no prompt can fix it). Dictation therefore
@@ -811,7 +811,7 @@ function ChatInputImpl({
       {images.length > 0 && (
         <div className="image-chips" data-testid="image-chips">
           {images.map((img, i) => (
-            // Audit LOW (2026-05-27): key was `img.base64.slice(0, 64)`
+            // Key was `img.base64.slice(0, 64)`
             // which collides for two PNGs sharing the same header (common
             // for screenshots from the same source). Combine with the
             // array index + (filename ?? "") so collisions can't reorder

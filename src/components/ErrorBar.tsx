@@ -29,7 +29,7 @@ interface Props {
   /**
    * Hide the × button entirely. Used when the error is server-driven and
    * will clear on its own (next status tick) — surfacing a dismiss the
-   * user can click forever is worse than no dismiss. UX re-review M-NEW-1.
+   * user can click forever is worse than no dismiss.
    */
   dismissable?: boolean;
   /**

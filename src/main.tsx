@@ -1,4 +1,4 @@
-// Perf review C8 (2026-06-09): apply the persisted theme SYNCHRONOUSLY,
+// Apply the persisted theme SYNCHRONOUSLY,
 // before the first render. The authoritative copy lives in settings.json
 // behind an async IPC — light-theme users got a full dark first frame every
 // launch while that round-trip resolved. App.tsx mirrors every theme change
@@ -49,7 +49,7 @@ installPasteRecorder();
 installExactInputs();
 ignoreStrayDrops();
 
-// Perf review (2026-06-13, medium): lazy-load the three window roots so each
+// Lazy-load the three window roots so each
 // auxiliary webview boots from its own chunk instead of the full chat bundle.
 // Static imports forced a single shared entry chunk (~878 KB incl.
 // ChatWindow/markdown/katex) onto the lightweight QuickPrompt window. With
@@ -66,7 +66,7 @@ const DetachedChatView = lazy(() =>
   })),
 );
 
-// index.html is the MAIN App entry. As of 2026-06-14 the auxiliary webviews
+// index.html is the MAIN App entry. The auxiliary webviews
 // have their own dedicated HTML entries (quick.html / main-quick.tsx and
 // detached.html / main-detached.tsx) that the Rust side opens directly, so the
 // lightweight Quick Prompt popover no longer boots from this (App-bearing)

@@ -91,7 +91,7 @@ interface Props {
    */
   onForked?: (newConvId: number) => void;
   /**
-   * Self-healing send (2026-06-11): starts the model currently selected in
+   * Self-healing send: starts the model currently selected in
    * the ModelPicker. Called when the user sends with no backend running so
    * the composer never has to sit disabled. Resolves true once running.
    */
@@ -334,7 +334,7 @@ export function ChatWindow({
   // Badges and cloud checks below follow where the active model runs.
   useModelLocality(status);
   const [messages, setMessages] = useState<Message[]>([]);
-  // Streaming text isolation (perf 2026-06-12). The per-token reply text used
+  // Streaming text isolation. The per-token reply text used
   // to live in ChatWindow state, so every rAF flush (~60×/sec) re-rendered the
   // WHOLE window — toolbar, composer, context meter, rollover banner — even
   // though only the streaming bubble changes. Now the per-frame TEXT lives in
@@ -669,7 +669,7 @@ export function ChatWindow({
         });
         setWorkspaceErr(`Workspace picker unavailable: ${msg}`);
       }
-      // Audit L-F1 (2026-05-28): the old fallback called `window.prompt`,
+      // The old fallback called `window.prompt`,
       // which Tauri 2 WKWebView blocks → the user got nothing. Removed
       // the dead branch; the picker-unavailable error above is now the
       // terminal state. If the user needs to set the workspace and the
@@ -1162,7 +1162,7 @@ export function ChatWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firstRunArmed, agentAvailable, workspaceRoot]);
 
-  // 2026-05-25 user-reported "Stop model didn't unstick the spinner". When
+  // Reported as "Stop model didn't unstick the spinner". When
   // `status.running` flips false while a send is in flight, abort the
   // outbound controller so the UI returns to idle. Without this the
   // streaming fetch sits waiting for bytes from a server that's now dead

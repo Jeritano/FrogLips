@@ -1,7 +1,7 @@
 import type { ReplyUsage } from "./mlx-client";
 
 /*
- * Per-reply performance stats (inference perf wave D, 2026-06-11). Volatile,
+ * Per-reply performance stats. Volatile,
  * session-only: keyed by persisted message id once the assistant turn lands.
  * MessageRow renders the footer from here; the durable per-model ledger is
  * the Rust `model_perf_samples` table (recorded at capture time).

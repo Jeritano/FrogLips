@@ -105,7 +105,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: React.ReactNode }[] = [
   { id: "roundtable", label: "Table", icon: <Users size={17} /> },
   // Knowledge is a PILLAR (memory + RAG + history) — it was exiled to the
   // hamburger menu next to "Re-run setup wizard", making the pillar
-  // undiscoverable in session one (product review 2026-06-10, IA #4).
+  // undiscoverable in session one.
   { id: "knowledge", label: "Knowledge", icon: <BookOpen size={17} /> },
   // The ViewId stays "mcp" (renaming the union/event-contract/topbar-slot id
   // would be invasive and risk breaking the froglips:navigate contract); only
@@ -125,7 +125,6 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: React.ReactNode }[] = [
  * Subscribes to `useWorkflowRunControl()` so the workflow-running dot
  * updates on run start/stop without re-rendering on every streamed
  * token (the per-card delta surface lives in a different context).
- * Audit H7 (2026-05-27).
  *
  * Stacked view-nav buttons at the top of the conversation sidebar — one
  * full-width button per view (icon + label). Replaced the horizontal
@@ -332,7 +331,7 @@ function App() {
   // Messaging gateway: bridges Telegram inbound -> agent (safe-tools-only) ->
   // reply. Mounted once; reacts to the channel toggle in settings.
   useMessagingGateway(status);
-  // Self-healing send (2026-06-11): ModelPicker registers its "start the
+  // Self-healing send: ModelPicker registers its "start the
   // current selection" handle here so ChatWindow can warm the model on
   // first send instead of gating the composer behind the Start button.
   const ensureStartRef = useRef<(() => Promise<boolean>) | null>(null);
@@ -393,7 +392,7 @@ function App() {
   // Keyboard-shortcuts cheatsheet overlay — opened by pressing "?" outside any
   // text field (discoverability for the Cmd+N/L/K/, shortcuts).
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  // RAM-pressure chip (inference wave D): macOS memorystatus level, polled
+  // RAM-pressure chip: macOS memorystatus level, polled
   // every 5s while visible. Renders ONLY at warn/critical — the early
   // warning before swap turns decode speed to sludge, invisible otherwise.
   const ramPressure = useRamPressure();
@@ -461,7 +460,7 @@ function App() {
   // Right-click context menu on a conversation row. Replaces the inline
   // pin/tag/detach/delete action chrome that previously hung on every
   // row — those buttons cost ~24px of vertical real-estate on each row
-  // even when unused. UX refinement 2026-05-28. The two-click confirm
+  // even when unused. The two-click confirm
   // hook is no longer needed here because the existing soft-delete
   // toast (`pendingDelete`, 5s undo window) already provides the safety
   // net for accidental delete clicks.
@@ -508,7 +507,7 @@ function App() {
 
   // Initial data + first-run wizard gate.
   useEffect(() => {
-    // Audit M-F4 (2026-05-28): React 18 StrictMode runs effects twice in
+    // React 18 StrictMode runs effects twice in
     // dev → two parallel settings reads. Without an `ignored` guard the
     // second read's resolution overwrites whatever state the first set,
     // and on a fresh install both could race setWizardOpen. Guard each
@@ -726,8 +725,7 @@ function App() {
         return;
       }
       if (key === "k") {
-        // Cmd+K is the command palette now (product review 2026-06-10,
-        // IA #7). The old behavior (focus the model picker) lives on as a
+        // Cmd+K is the command palette now. The old behavior (focus the model picker) lives on as a
         // palette action, so the muscle memory path is Cmd+K → "model" →
         // Enter.
         e.preventDefault();
@@ -1642,7 +1640,7 @@ function App() {
             {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </header>
-        {/* Audit LOW (2026-05-27): per-view ErrorBoundary so a render
+        {/* Per-view ErrorBoundary so a render
             crash inside one view doesn't blank the sidebar — the user
             needs the sidebar to switch away from the crashed view. The
             root-level ErrorBoundary in main.tsx still catches anything

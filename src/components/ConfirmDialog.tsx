@@ -50,7 +50,7 @@ export function ConfirmDialog({
   bodyLabel,
   ...rest
 }: Props) {
-  // Audit H9 (2026-05-27): the four ConfirmDialog instances in ChatWindow
+  // The four ConfirmDialog instances in ChatWindow
   // (ask-user / edit-message / citation-open / tool-confirm) previously
   // mounted without any focus management. Keyboard-only users tabbed into
   // the underlying ChatWindow with the modal technically open. Worse,

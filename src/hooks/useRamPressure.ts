@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../lib/tauri-api";
 
 /**
- * RAM-pressure chip (inference wave D): macOS memorystatus level, polled
+ * RAM-pressure chip: macOS memorystatus level, polled
  * every 5s while visible. Renders ONLY at warn/critical — the early
  * warning before swap turns decode speed to sludge, invisible otherwise.
  *

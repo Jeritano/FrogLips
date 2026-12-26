@@ -262,7 +262,7 @@
   border: 0;
 }
 
-/* ── Unified pill base (2026-06-16 luxury pass) ──────────────────────────
+/* ── Unified pill base ──────────────────────────
  * One token-driven recipe behind every small rounded toggle/chip so the
  * three parallel pill systems (panel + skills + chat) read as one family.
  * Chat-owned pills (.route-toggle / .compare-chip / .recall-pill in chat.css)
@@ -379,7 +379,7 @@
 }
 
 /* ── Conversation organisation: pin + tags ───────────────────────────────
- * Inline pin/tag buttons removed 2026-05-28 — actions moved to the
+ * Inline pin/tag buttons removed — actions moved to the
  * right-click context menu (`.conv-context-menu`). The `.conv-pin-dot`
  * left-side indicator below is the only persistent affordance left,
  * showing the pinned state at-a-glance. */
@@ -845,7 +845,7 @@
 
 /* ── Conv-row right-click context menu ─────────────────────────────────
  * Replaces the persistent inline pin / tag / detach / delete buttons
- * on every conv row (UX refinement 2026-05-28). Triggered by
+ * on every conv row. Triggered by
  * `onContextMenu` on the `<li>`; positioned at the cursor via inline
  * top/left. The backdrop is a transparent overlay above everything
  * else — clicking anywhere dismisses the menu. */

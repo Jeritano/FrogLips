@@ -65,7 +65,7 @@ export async function* streamNativeChat(
 
   // Abort → tell the native runtime to stop decoding (otherwise it runs to
   // max_tokens after Stop), and wake the loop so it observes signal.aborted
-  // immediately. CORR-HIGH (2026-05-30): this wiring was present on the agent
+  // immediately. This wiring was present on the agent
   // path but missing here, so plain native chat Stop was a no-op.
   const onAbort = () => {
     void api.nativeCancelChat(opId).catch(() => {});

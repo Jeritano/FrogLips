@@ -22,7 +22,7 @@
  * prompt-injected agent: an inert, read-only Flow the trusted user must open +
  * run manually (where non-unattended cards still deny dangerous tools).
  *
- * ADVANCED mode (`buildAdvancedFlow`, 2026-06-12) lets the model author genuinely
+ * ADVANCED mode (`buildAdvancedFlow`) lets the model author genuinely
  * powerful Flows — non-agent node types, a verifyCmd, network/edit/shell tools —
  * but EVERY elevated card lands `needsReview:true`, which the runner + scheduler
  * refuse to execute until the user arms it in the editor. The model still never
@@ -92,7 +92,7 @@ export const ALLOWED_FLOW_ROLES = new Set(Object.keys(CURATED_TOOLS_FOR_ROLE));
  *  set. Nothing outside this can ever appear in a SAFE-mode create_flow graph. */
 const ALL_CURATED_TOOLS = new Set(Object.values(CURATED_TOOLS_FOR_ROLE).flat());
 
-/* ── ADVANCED mode (2026-06-12) ──────────────────────────────────────────────
+/* ── ADVANCED mode ──────────────────────────────────────────────
  *
  * Advanced Flows let the chat model author genuinely powerful pipelines —
  * non-agent node types (critic/cascade/moa/…), a per-step verifyCmd, and

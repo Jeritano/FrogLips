@@ -63,7 +63,7 @@ export type AgentBackend =
   | "custom"
   | "openrouter";
 
-/** Per-tool execution stats. Maturity review P1 #23 — was previously only
+/** Per-tool execution stats. Was previously only
  *  recorded as a total, so a chatty `web_fetch` dominating the run was
  *  invisible. Populated by the agent loop; exposed via AgentMetrics. */
 export interface ToolStat {

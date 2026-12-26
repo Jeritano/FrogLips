@@ -41,7 +41,7 @@ export function PromptLibrary({ open, onClose, onChange }: Props) {
   const [tick, setTick] = useState(0);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  // Audit H-F1 (2026-05-27): previously the overlay had no role="dialog",
+  // Previously the overlay had no role="dialog",
   // no aria-modal, no focus trap, no Escape handler — keyboard-only
   // users could tab into the underlying ChatWindow with the library
   // technically open. Wire the shared a11y kit so every modal in the

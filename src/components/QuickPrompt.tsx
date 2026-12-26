@@ -88,7 +88,7 @@ export function QuickPrompt() {
     // Listen first so we don't miss the leading chunks (backend may emit
     // synchronously after the invoke resolves the future scheduler).
     //
-    // Audit H-F2 (2026-05-27): unlistenRef.current was overwritten on
+    // unlistenRef.current was overwritten on
     // each submit() without unlisten-ing the prior handle, so a user
     // resubmitting from the "error" state leaked a listener per attempt
     // for the lifetime of the window. Drop any prior handle before
@@ -190,7 +190,7 @@ export function QuickPrompt() {
           disabled={phase === "streaming"}
           onKeyDown={(e) => {
             // Skip Enter-to-submit during IME composition (CJK candidate
-            // confirmation) so the prompt isn't sent mid-composition. (2026-05-30)
+            // confirmation) so the prompt isn't sent mid-composition.
             if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();

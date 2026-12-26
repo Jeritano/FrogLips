@@ -1,6 +1,6 @@
 // Dedicated entry for a detached single-conversation window (detached.html).
 //
-// Perf review (2026-06-14): split out of the shared index.html so this window
+// Split out of the shared index.html so this window
 // boots from its own chunk graph instead of the full chat App shell (sidebar,
 // settings panels, workflows, roundtable, etc.). It still pulls <ChatWindow>
 // and the markdown renderer — a detached window renders real chat messages and

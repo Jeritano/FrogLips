@@ -442,7 +442,7 @@ function substituteDatePlaceholders(prompt: string): string {
 /** Resolve agent-run options for a single card, given upstream context text.
  *
  * `presets` is hoisted to the caller so a 10-card run does 1 load instead
- * of 10 (audit M8, 2026-05-27). loadAllPresets reads localStorage + the
+ * of 10. loadAllPresets reads localStorage + the
  * built-in registry; constant cost per call, but redundant inside a chain.
  */
 function buildCardOptions(
@@ -731,7 +731,7 @@ async function runCards(
   // without one (a card test) cannot reset another run's counts.
   if (pad) beginSkillRun(pad);
 
-  // MED (2026-05-30): everything from here to the run result is wrapped in
+  // Everything from here to the run result is wrapped in
   // try/finally so the scratchpad + skill-run singletons are ALWAYS released —
   // even if `loadAllPresets`, `buildCardOptions`, or any future addition
   // throws outside the per-card catch. A leaked singleton would otherwise make
@@ -848,7 +848,7 @@ async function runCards(
           } catch (e) {
             lastErr = e;
             if (attempt < retryMax && !signal.aborted) {
-              // Audit M11 (2026-05-27): fixed backoff caused two scheduled
+              // Fixed backoff caused two scheduled
               // workflows triggered by the same cron to retry against the
               // same upstream (Ollama / MLX) in lock-step. Exponential
               // backoff with ±25% jitter de-correlates concurrent retries
@@ -864,7 +864,7 @@ async function runCards(
                 detail: e instanceof Error ? e.message : String(e),
               });
               await new Promise<void>((resolve) => {
-                // Audit M-A1 (2026-05-27): previous impl spawned a SECOND
+                // Previous impl spawned a SECOND
                 // setTimeout for `backoffMs + 1ms` to clean up the abort
                 // listener on the timeout-wins path. That orphan timer
                 // held the event loop alive past run completion + the
@@ -1030,7 +1030,7 @@ async function runCards(
           status: runResult.status,
           ...(runResult.halted != null ? { halted: runResult.halted } : {}),
           cards: runResult.cards.map((c) =>
-            // Maturity review P1 #16: explicit marker disambiguates the
+            // Explicit marker disambiguates the
             // record-cap (6 KiB) from the in-memory handoff cap (64 KiB).
             // A reviewer replaying from the audit row knows the persisted
             // text is a SHORTER SUMMARY of what the next card actually

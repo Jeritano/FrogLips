@@ -41,7 +41,7 @@ export const DEFAULT_CONTEXT_TOKENS = 8192;
 const CONTEXT_OVERRIDES: Array<{ pattern: RegExp; tokens: number }> = [
   // Order matters — first match wins, so explicit "256k"/"1m" markers
   // and the largest-window families sit above the broad fallbacks.
-  // (Audit MED 2026-05-28: this heuristic only fires when the backend
+  // (This heuristic only fires when the backend
   // doesn't report an authoritative window — Ollama's /api/show does;
   // MLX + native don't yet. Broadened so common modern families land
   // closer to their real window instead of the 8k default.)
@@ -103,7 +103,7 @@ export function estimateTokens(text: string): number {
  * Per-Message token estimate cache. `applyContextBudget` calls
  * `estimateMessagesTokens` 2-4× per turn, and each call re-scans every
  * message in the array including the JSON.stringify of tool_calls.
- * Maturity review H4 (2026-05-27): a 30-turn run with 30 messages was
+ * A 30-turn run with 30 messages was
  * doing ~3600 redundant char-scans per loop iteration on the runner's
  * hot path. WeakMap keyed by Message ref means the cache invalidates
  * automatically when the runner replaces a message reference (e.g.
@@ -112,7 +112,7 @@ export function estimateTokens(text: string): number {
  *
  * Note: correctness rests on messages never being mutated in place once
  * estimated (the runner replaces, never mutates, since the streaming
- * placeholder was removed in the 2026-06-09 perf pass), so the cache never
+ * placeholder was removed in a perf pass), so the cache never
  * needs explicit invalidation — a mutated message is a different object.
  */
 const MESSAGE_TOKEN_CACHE = new WeakMap<Message, number>();
@@ -269,7 +269,7 @@ function summarizeCollapsedTurns(
  * `tool_call_id`. If the collapse boundary lands between them, the sent array
  * begins with an orphan `tool` whose `tool_call_id` references a message that
  * was folded into the summary — and Ollama / MLX / the cloud routes reject the
- * whole request with a 400 mid-run (HIGH, 2026-05-30). This precisely defeats
+ * whole request with a 400 mid-run. This precisely defeats
  * the small-context-plus-long-tool-run scenario this module exists for.
  *
  * Rule: a valid start is any non-`tool` message. If `desired` lands on a
@@ -358,7 +358,7 @@ export function applyContextBudget(
   // ── Pass 1: truncate large tool-result bodies, oldest first. ──
   // The first message is never touched even if (defensively) it were a tool.
   //
-  // Perf review (low, 2026-06-13): the under-budget check formerly re-ran
+  // The under-budget check formerly re-ran
   // estimateMessagesTokens(working) — a full O(n) scan — at the top of every
   // iteration, making Pass 1 O(n²) on over-budget turns. Track a running scalar
   // instead, adjusting it by the delta on each truncation (the same prefix-sum
@@ -380,7 +380,7 @@ export function applyContextBudget(
   }
 
   // ── Pass 2: collapse oldest non-system turns into a summary. ──
-  // Audit L-A3 (2026-05-28): previous implementation was O(n²) — each
+  // Previous implementation was O(n²) — each
   // collapseCount iteration rebuilt the candidate array and called
   // `estimateMessagesTokens` over the full N messages. On a 40-turn run
   // with 80 messages that's ~3200 char-scans per budget pass on the hot
@@ -410,7 +410,7 @@ export function applyContextBudget(
     // remains. We always keep at least the final message so the model has
     // the live user request to act on.
     //
-    // Perf review M3 (2026-06-09): the previous loop materialized the full
+    // The previous loop materialized the full
     // summary Message per candidate — `summarizeCollapsedTurns(rest.slice(0,
     // k+1))` re-digested an ever-growing prefix, O(k²) string work per
     // budget pass (measured 4-40ms per agent iteration at 50-140 messages,

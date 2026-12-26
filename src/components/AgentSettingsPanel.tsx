@@ -93,7 +93,7 @@ interface Props {
   agent: AgentSettings;
   workspaceRoot: string | null;
   workspaceErr: string | null;
-  /** Optional dismiss callback for the workspace error — UX re-review H-2
+  /** Optional dismiss callback for the workspace error
    *  added so this surface uses the shared ErrorBar component with a real
    *  close button instead of a sticky inline string. */
   onDismissWorkspaceErr?: () => void;

@@ -530,7 +530,7 @@ function PinControl({
 // memo on shallow-equal props — handlers are stabilized via useCallback in
 // the parent. Without this, a single streaming chunk re-renders every prior
 // message (cached markdown helps but DOM diff still runs).
-/** Per-reply perf footer (wave D): "42.3 tok/s · TTFT 180ms · 512 tok" with
+/** Per-reply perf footer: "42.3 tok/s · TTFT 180ms · 512 tok" with
  *  a cold-load badge when the server reported a >1s model load. Subscribes
  *  to the volatile stat store so the footer appears the moment the stat
  *  lands (stats key on persisted message id, which arrives post-stream). */
@@ -570,7 +570,7 @@ const StreamingMessage = memo(function StreamingMessage({
 }: {
   text: string;
 }) {
-  // Maturity dim 10 (a11y): announce streaming text to assistive
+  // Announce streaming text to assistive
   // tech. `aria-live="polite"` instructs the screen reader to
   // queue updates rather than interrupting other speech;
   // `aria-atomic="false"` so only the delta is re-read, not the
@@ -805,7 +805,7 @@ function clearFindMarks(root: HTMLElement): void {
     const parent = mark.parentNode;
     if (!parent) continue;
     // Replace the <mark> with its text content, then merge adjacent text nodes.
-    // M5: this DOM lives inside React-owned dangerouslySetInnerHTML subtrees. If
+    // This DOM lives inside React-owned dangerouslySetInnerHTML subtrees. If
     // React reconciled the subtree while Find was open, `mark` can already be
     // detached → replaceChild/normalize throw NotFoundError. Degrade to leaving
     // a stray mark rather than crashing the whole render.
@@ -884,7 +884,7 @@ function applyFindMarks(root: HTMLElement, query: string): HTMLElement[] {
     }
     if (last < text.length)
       frag.appendChild(doc.createTextNode(text.slice(last)));
-    // M5: guard against a node React already reconciled out from under us.
+    // Guard against a node React already reconciled out from under us.
     try {
       node.parentNode?.replaceChild(frag, node);
     } catch {
@@ -1186,7 +1186,7 @@ export function MessageList({
   // turn doesn't flash a stale "Switched to" banner.
   const lastAsstModel = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      // Audit M-F3: bind the indexed message once so TS narrows
+      // Bind the indexed message once so TS narrows
       // `m.model` through the truthiness check instead of relying on
       // a `messages[i].model!` non-null assertion the next refactor
       // could outlive.

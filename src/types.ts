@@ -946,7 +946,7 @@ export interface RagCorpusInfo {
   /**
    * Whether the corpus's source folder has drifted since its last ingest.
    *
-   * W4-RAG3 (2026-06-15): the cheap `rag_list_corpora` payload OMITS this
+   * W4-RAG3: the cheap `rag_list_corpora` payload OMITS this
    * field (computing it walks + stats every file under each corpus root, far
    * too heavy per-list), so it arrives `undefined` from the list call. The
    * RagPanel fills it in lazily, one corpus at a time, via the on-demand
@@ -1066,7 +1066,7 @@ export interface WorkflowCard {
    */
   nodeConfig?: WorkflowNodeConfig | null;
   /**
-   * Set true ONLY by the advanced `create_flow` builder (2026-06-12): a card
+   * Set true ONLY by the advanced `create_flow` builder: a card
    * the chat model authored with elevated capabilities (a non-agent nodeType,
    * a verifyCmd, or network/edit/shell tools beyond the safe read-only set).
    * The runner AND the scheduler REFUSE to execute a card with

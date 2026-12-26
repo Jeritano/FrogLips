@@ -6,8 +6,7 @@ import { withInactivityTimeout } from "./signal-utils";
 import { admitOllamaCloudChat } from "./inference-gate";
 
 /*
- * Plain-chat client for LOCAL Ollama via the native /api/chat endpoint
- * (inference perf review 2026-06-11, finding O2).
+ * Plain-chat client for LOCAL Ollama via the native /api/chat endpoint.
  *
  * Why not /v1/chat/completions like MLX: Ollama's OpenAI-compat endpoint
  * does not accept `num_ctx` AT ALL, so plain chat ran at the daemon's

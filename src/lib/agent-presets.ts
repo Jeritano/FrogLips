@@ -42,7 +42,7 @@ export const BUILTIN_PRESETS: AgentPreset[] = [
       "git_branches",
       "git_commit",
       // A coding agent that can't read API docs or look up an error is
-      // half-crippled (2026-06-11). http_request/call_api ask unless a run-wide
+      // half-crippled. http_request/call_api ask unless a run-wide
       // approval covers a plain GET; a body or another method always asks. Any
       // request to a site the user did not name asks once the run holds
       // content. All SSRF-guarded; call_api injects saved keys server-side.

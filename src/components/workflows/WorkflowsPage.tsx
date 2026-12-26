@@ -100,12 +100,12 @@ export function WorkflowsPage({ status }: Props) {
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
   const [importErr, setImportErr] = useState<string | null>(null);
-  // 2026-05-26 Option-A lift: workflow run state now lives in the
+  // Workflow run state now lives in the
   // App-level WorkflowRunProvider so a navigate-away no longer aborts
   // the run. The provider also owns the AbortController + synchronous
   // running-id ref so the entry-point gating semantics are preserved.
   //
-  // Perf (adversarial review HIGH, 2026-06-12): the page shell subscribes
+  // The page shell subscribes
   // ONLY to the STABLE control surface (running id, summary, start/stop) so
   // a streamed token no longer repaints this ~1000-line component. The HOT
   // per-card snapshot — the only thing that changes per token — is isolated
@@ -162,7 +162,7 @@ export function WorkflowsPage({ status }: Props) {
     void refreshList();
   }, [refreshList]);
 
-  // First-open demo seed (product review 2026-06-10, onboarding #3): a new
+  // First-open demo seed: a new
   // user opening Flows saw an empty canvas plus abstract template cards —
   // nothing demonstrating what a finished multi-agent run looks like. Seed
   // ONE ready-to-run flow from the gallery exactly once (flag in
@@ -554,7 +554,7 @@ export function WorkflowsPage({ status }: Props) {
   const deleteCard = useCallback((id: string) => {
     setCards((c) => c.filter((x) => x.id !== id));
     setEdges((e) => e.filter((x) => x.from !== id && x.to !== id));
-    // L28: if the card being deleted has its edit form open, close it —
+    // If the card being deleted has its edit form open, close it —
     // otherwise a later Save maps over a `cards` list missing the id and
     // silently evaporates the edits.
     setFormCard((fc) => (fc?.id === id ? null : fc));
@@ -1299,7 +1299,7 @@ interface RunSurfaceProps {
 }
 
 /**
- * The HOT subtree (adversarial review HIGH, 2026-06-12). This is the ONLY
+ * The HOT subtree. This is the ONLY
  * part of the Workflows editor that subscribes to the per-card run snapshot,
  * so a streamed token re-renders just the canvas badges + status panel — not
  * the ~1000-line page shell. Everything it needs from the page (cards, edges,
@@ -1327,7 +1327,7 @@ function RunSurface({
   // badges + node graph consume. Derived (not duplicated) so an in-flight run
   // paints the instant the user returns to the Workflows view.
   //
-  // Perf (2026-06-12): the snapshot gets a fresh object identity on EVERY
+  // The snapshot gets a fresh object identity on EVERY
   // 16ms streaming flush (its `output` text grows), but the canvas only cares
   // about each card's `state`. Returning a NEW map each flush forced the
   // (now-memoized) WorkflowCanvas + its `nodes` memo to rebuild every node's

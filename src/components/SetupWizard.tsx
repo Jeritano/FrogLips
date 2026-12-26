@@ -89,14 +89,14 @@ interface StarterModel {
 // Tweakable recommendations — bundling here (not in Rust) avoids a recompile
 // when we want to refresh the starter list (per spec).
 //
-// RAM tiers (2026-06-11): a 128 GB Mac used to get the same 3B starter as an
+// RAM tiers: a 128 GB Mac used to get the same 3B starter as an
 // 8 GB Air. Each entry now carries a `tier` and step 2 leads with the tier
 // that matches the detected RAM. Ids are reused verbatim from the ModelBrowser
 // curated catalog — never invent ids here.
 const STARTER_MODELS_BY_BACKEND: Record<BackendKey, StarterModel[]> = {
   native: [
     {
-      // SHIP-BLOCKER FIX (2026-06-15): the native backend is mistralrs +
+      // The native backend is mistralrs +
       // candle, which loads STANDARD HF transformers checkpoints
       // (safetensors + config.json). An `mlx-community/*-4bit` id is
       // MLX-format — candle can't load it and the loader may panic
@@ -218,7 +218,7 @@ const STARTER_MODELS_BY_BACKEND: Record<BackendKey, StarterModel[]> = {
 // only does that for ollama/mlx (see onDone in App.tsx). The native backend
 // can't run agent tools, so handing a fresh native user "What's in my current
 // directory?" made the model HALLUCINATE a directory listing as the literal
-// first reply (product review 2026-06-11). Native — and the skipped-download
+// first reply. Native — and the skipped-download
 // path, where the backend is unknown — get pure-chat prompts instead.
 const AGENT_SAMPLE_PROMPTS: { title: string; text: string }[] = [
   {
@@ -264,7 +264,7 @@ interface Props {
   /**
    * Called when the user finishes (or skips through) the wizard. The parent
    * is responsible for persisting `setup_complete=true` and unmounting.
-   * Product review 2026-06-10 (onboarding #1): the wizard now also reports
+   * The wizard now also reports
    * WHAT was downloaded so App can hand a tool-prompt off to agent mode —
    * previously the sample agent prompts ran in plain chat against a model
    * that wasn't even started, and the model hallucinated a directory listing
@@ -439,7 +439,7 @@ export function SetupWizard({ onDone }: Props) {
     if (step !== 1) return;
     const ref = { current: false };
     const t = setInterval(() => {
-      // Perf N6 (2026-06-11): each probe round spawns `mlx_lm.server --help`
+      // Each probe round spawns `mlx_lm.server --help`
       // (a Python interpreter) — don't do that while the window is hidden,
       // and stop entirely once every backend reads Available (nothing left
       // to flip).
@@ -535,7 +535,7 @@ export function SetupWizard({ onDone }: Props) {
     setDownloadErr(null);
     try {
       if (m.backend === "native") {
-        // SHIP-BLOCKER FIX (2026-06-15): the native backend has NO external
+        // The native backend has NO external
         // tooling. `pullHfModel` shells out to the `hf`/`huggingface-cli`
         // binary, which a zero-install Mac does not have → the headline
         // "install nothing" path hard-failed on step 2 with "no huggingface
@@ -564,7 +564,7 @@ export function SetupWizard({ onDone }: Props) {
             detail: err,
           });
         });
-      // Auto-start the model NOW (product review 2026-06-10, onboarding #1):
+      // Auto-start the model NOW:
       // the wizard used to leave the server stopped, so the user's very
       // first send hit "pick a model and press Start". Native already loaded
       // above (the load IS the warm), so only ollama/mlx need a start here.
@@ -1035,7 +1035,7 @@ function WizardOverlay({ children }: { children: React.ReactNode }) {
     open: true,
     onClose: () => {
       // Focus the wizard's "Skip setup" exit button. UX
-      // re-review caught the first `.setup-wizard-skip` selector
+      // A review caught the first `.setup-wizard-skip` selector
       // grabbing the "Back" button (which shares the class) on Steps
       // 2 + 3. Now we query a stable data-attribute that ONLY the
       // skip-all-of-setup buttons carry; on Step 3 we fall back to

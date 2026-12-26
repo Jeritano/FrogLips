@@ -33,7 +33,7 @@ export interface CustomChunk {
  *
  * Abort: on `signal`, we fire `custom_cancel(opId)` so the Rust SSE loop stops
  * draining the upstream body promptly (instead of running to the 180s client
- * timeout), then stop yielding deltas. (2026-05-30)
+ * timeout), then stop yielding deltas.
  */
 export async function* streamCustomChat(
   backendId: string,

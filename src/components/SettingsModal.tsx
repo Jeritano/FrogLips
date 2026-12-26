@@ -16,7 +16,7 @@ import type { ModelEntry, ServerStatus } from "../types";
 import { isBackdropClick } from "../lib/backdrop";
 
 /*
- * App settings window (Cmd+, — product review 2026-06-10, IA #2). App-level
+ * App settings window (Cmd+,). App-level
  * configuration used to be gated behind the per-conversation agent toggle:
  * adding a cloud backend required being on the chat view, with an agent-
  * capable backend running, with the agent gear open. This modal hosts the
@@ -41,7 +41,7 @@ interface Props {
 }
 
 /**
- * Inference perf O3/O6/M1 (2026-06-11): the daemon-level Ollama knobs (flash
+ * The daemon-level Ollama knobs (flash
  * attention, KV-cache quantization) are ENV VARS on the daemon process — the
  * app can only set them when it spawns the daemon itself (it does, when the
  * port is closed at Start). For user-managed daemons this card surfaces the

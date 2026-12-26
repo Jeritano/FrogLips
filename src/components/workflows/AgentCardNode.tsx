@@ -153,7 +153,7 @@ function AgentCardNodeImpl({ data }: NodeProps) {
 }
 
 /**
- * Audit M-F2 (2026-05-28): the parent WorkflowCanvas rebuilds the per-card
+ * The parent WorkflowCanvas rebuilds the per-card
  * `data` object inside a useMemo that re-runs on every `cardStates`
  * change — i.e. every streamed delta during a workflow run. With the
  * default shallow-prop comparator, `memo(AgentCardNode)` sees a new

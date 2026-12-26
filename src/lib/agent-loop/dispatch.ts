@@ -361,7 +361,7 @@ export function formatToolError(raw: unknown): string {
           message: parsed.message,
         });
       }
-      // Audit M13 (2026-05-27): also recognise the common upstream shapes
+      // Also recognise the common upstream shapes
       // so MCP servers / Ollama / MLX errors carry context instead of
       // collapsing to kind:"unknown". Priority order:
       //   1. {error: {message}}      — Ollama, OpenAI-ish
@@ -738,7 +738,7 @@ export interface ExecuteToolOptions {
    * Parent workflow_runs.id when this dispatch is happening inside a workflow
    * card's agent loop. Threaded into audit-marker rows (skill_invocation_*)
    * so the bracket pair correlates back to the run. Null/absent for
-   * interactive chat turns. Audit L-A2 (2026-05-28).
+   * interactive chat turns.
    */
   workflowRunId?: number | null;
   /**
@@ -910,7 +910,7 @@ async function runTool(
 //      non-read-only tool may have changed filesystem / process / network
 //      state in ways the cached read would miss.
 //
-//   2. **Parallel execution (wired — opt #1, 2026-06-12).** When an assistant
+//   2. **Parallel execution.** When an assistant
 //      turn issues multiple tool calls AND every one is in this set (minus
 //      `load_claude_skill`, which mutates the run's allowlist), the runner
 //      prefetches them concurrently with a bounded pool and the serial loop

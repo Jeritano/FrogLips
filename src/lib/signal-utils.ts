@@ -23,7 +23,7 @@ export function withTimeout(
   message = "request timed out",
 ): TimeoutSignal {
   const ctrl = new AbortController();
-  // Audit M-A3 (2026-05-27): the parent-abort forwarder used to be
+  // The parent-abort forwarder used to be
   // `parent.addEventListener("abort", ..., { once: true })`. The agent
   // loop's signal lives for the entire ~40-iteration run; repeated
   // streamOllamaChat calls piled up dead listeners on it (the timeout

@@ -56,7 +56,7 @@
   /* Chrome band: above page content but BELOW modal overlays
      (z 100-200) so an open Model Library / Appearance / etc. dialog
      covers the hamburger instead of it floating on top. Was 10000,
-     which beat every modal (2026-05-29 fix). */
+     which beat every modal. */
   z-index: 60;
   -webkit-app-region: no-drag;
 }
@@ -463,7 +463,7 @@ body {
    so the user always knows where they are. Sized to sit at parity with
    the ModelPicker (Chat's header) so the chrome height is constant. */
 .topbar-view-title {
-  /* UI re-review M2: was 14px/600 — header chrome grew 1-2px taller on
+  /* Was 14px/600 — header chrome grew 1-2px taller on
      non-chat views. ModelPicker controls in chat are 13px so match. */
   font-size: var(--fs-md);
   font-weight: 600;
@@ -767,7 +767,7 @@ body {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
-/* Inline action buttons (pin / tag / detach / delete) removed 2026-05-28
+/* Inline action buttons (pin / tag / detach / delete) removed
    when the per-row chrome was replaced by a right-click context menu.
    The `.conv-context-menu` rules in components.css handle the new
    surface. Keep `.conv-title` + `.conv-rename` rules below — they govern
@@ -839,7 +839,7 @@ header {
    chrome elements sit in a stacking context that paints above the modal
    regardless of z. `visibility:hidden` is deterministic + keeps layout.
    Toggled by ModelBrowserOverlay via the `chrome-hidden` root class.
-   (2026-05-29) */
+ */
 :root.chrome-hidden .topbar-hamburger,
 :root.chrome-hidden .topbar-collapse,
 :root.chrome-hidden .window-drag-strip {

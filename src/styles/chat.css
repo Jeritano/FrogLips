@@ -457,7 +457,7 @@
 }
 
 /* Streaming bubble: the trailing in-flight TAIL renders as plain (un-parsed)
-   text, so preserve its newlines/whitespace. PERF (2026-05-30). */
+   text, so preserve its newlines/whitespace. */
 .content.markdown.streaming-plain {
   white-space: pre-wrap;
   word-break: break-word;
@@ -560,7 +560,7 @@
   font-size: var(--fs-base);
   line-height: 1;
   cursor: pointer;
-  /* UI re-review L-2: padding-block was effectively 0 so the hit area was
+  /* Padding-block was effectively 0 so the hit area was
      under the 24×24 WCAG min. Bumping vertical padding so keyboard +
      touch targets satisfy the guideline. */
   padding: 4px 6px;
@@ -1028,7 +1028,7 @@
   color: var(--text-3, #888);
 }
 
-/* Per-reply perf footer (inference wave D) */
+/* Per-reply perf footer */
 .reply-stat {
   display: flex;
   gap: 10px;

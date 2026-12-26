@@ -23,8 +23,7 @@ import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 
 const SCRATCHPAD_MAX_BYTES = 64 * 1024;
 /** Hard cap on key count — prevents a runaway card from filling the pad
- *  with tens of thousands of tiny entries even when byte count stays low.
- *  Audit M10 (2026-05-27). */
+ *  with tens of thousands of tiny entries even when byte count stays low. */
 const SCRATCHPAD_MAX_KEYS = 256;
 
 /** Internal shape — kept narrow so the keys/values remain JSON-roundtrip-safe. */
@@ -70,7 +69,7 @@ function emptyPad(): Record<string, ScratchValue> {
 /** Called by the workflow runner before any card runs. Initializes an
  *  empty scratchpad scoped to this run.
  *
- *  Audit M9 (2026-05-27): previously last-call-wins silently. Two
+ *  Previously last-call-wins silently. Two
  *  scheduled triggers firing during an in-flight run would overwrite
  *  the live scratchpad mid-flight. Now refuses if a run is already
  *  active and logs a diag — the caller is expected to dedupe before
@@ -127,7 +126,7 @@ export function clearAll(run: ScratchpadRun | null | undefined): boolean {
  *  including the leading comma when not the first key. Takes the value's
  *  ALREADY-stringified JSON so a caller that holds it (setEntry) doesn't
  *  re-stringify the same value twice. Stringify of the KEY only here — no
- *  whole-pad rescan. (Audit M10; single-stringify follow-up 2026-06.) */
+ *  whole-pad rescan. */
 function pairBytes(key: string, valueJson: string, isFirst: boolean): number {
   // `"key":<value>` plus the comma separator if not first.
   return (
@@ -205,7 +204,7 @@ export function setEntry(
   // with: when it's the ONLY key (keysBefore === 1) it carried no leading
   // comma, so subtracting a comma'd size under-counts by 1 byte on every
   // overwrite — over many overwrites of a single accumulator key that drift
-  // defeats the SCRATCHPAD_MAX_BYTES cap. (audit re-review 2026-06)
+  // defeats the SCRATCHPAD_MAX_BYTES cap.
   const oldContribution = replacingExisting
     ? pairBytes(key, JSON.stringify(active.data[key]), keysBefore === 1)
     : 0;

@@ -3,7 +3,7 @@ import { Activity, lazy, Suspense, useState } from "react";
 /**
  * Top-level view for the user's knowledge pillar. Peer to `WorkflowsPage`.
  *
- * Act 2 (2026-06-10): grew from a RagPanel shell into the pillar surface the
+ * Grew from a RagPanel shell into the pillar surface the
  * positioning promises — Corpora (RAG folders) and History (full-text
  * message search) as tabs. Memories stay reachable via the Memories modal /
  * command palette for now; folding them in is the next step of the

@@ -69,7 +69,7 @@ export function configureMemory(opts: {
   recallThreshold?: number | null;
 }) {
   if (opts.embeddingModel && typeof opts.embeddingModel === "string") {
-    // Maturity review P0 #10: previously the embed LRU survived a model
+    // Previously the embed LRU survived a model
     // change, so cached vectors from the OLD model (different dimension)
     // were silently compared against NEW-model embeddings — dedup
     // (0.85 cosine) failed nonsensically. Drop the cache when the model
@@ -80,7 +80,7 @@ export function configureMemory(opts: {
       // Also drop the Rust-side embedding cache — clearing only the TS LRU left
       // the backend comparing new-model query vectors against stale old-model
       // cached vectors (broken dedup/recall). Fire-and-forget; no-op on an
-      // empty cache. (Review finding 2026-06.)
+      // empty cache.
       api.memoryInvalidateEmbeddingCache().catch(() => {});
     }
     _embedModel = opts.embeddingModel;
@@ -136,7 +136,7 @@ export function setMemoryMode(m: MemoryMode) {
 const EMBED_READY_TTL_MS = 60_000;
 const EMBED_NEGATIVE_TTL_MS = 5_000; // recheck quickly when Ollama is down
 const MAX_EMBED_INPUT = 4096;
-// Maturity review P0 #2: was 16, too small — every unique recall query hit
+// Was 16, too small — every unique recall query hit
 // Ollama (50–500ms RTT). Bumped to 256 so a 50-turn chat with typical
 // repeated phrases keeps a hot cache.
 const EMBED_LRU_SIZE = 256;
@@ -289,7 +289,7 @@ async function embeddingsReady(signal?: AbortSignal): Promise<boolean> {
   return embeddingAvailable;
 }
 
-// Perf review M22 (2026-06-09): pre-send recall and semantic routing run
+// Pre-send recall and semantic routing run
 // concurrently (Promise.all in useChatSend) and both embed the SAME user
 // text — the LRU only helps the second call once the first resolved, so the
 // text was embedded twice per send. Coalesce identical in-flight requests:
@@ -553,11 +553,10 @@ export interface ExtractedFact {
 }
 
 // Patterns that look like credentials — never persist as memories.
-// Maturity review P0 #11: expanded coverage. Original patterns missed
+// Expanded coverage. Original patterns missed
 // several common formats — GCP service-account JSON, Stripe underscore
 // keys, Postgres/MySQL connection URLs w/ passwords, RSA/SSH PEM blocks,
 // Twilio Account SIDs, Firebase FCM tokens. Each addition cited in the
-// 2026-05-25 maturity review.
 const SECRET_PATTERNS: RegExp[] = [
   /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}\b/, // AWS access key
   /\b(?:sk|pk)-[A-Za-z0-9_-]{20,}/, // OpenAI/Anthropic/OpenRouter dash forms (sk-proj-, sk-ant-api03-, sk-or-v1-)
@@ -571,7 +570,7 @@ const SECRET_PATTERNS: RegExp[] = [
   /password\s*[:=]/i,
   /api[_-]?key\s*[:=]/i,
   /bearer\s+[A-Za-z0-9._-]{20,}/i,
-  // Added 2026-05-25 maturity review:
+  // Also:
   /"type"\s*:\s*"service_account"/i, // GCP service-account JSON
   /\bAC[a-f0-9]{32}\b/, // Twilio Account SID
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s]+:[^@\s]+@/i, // DB URL w/ creds

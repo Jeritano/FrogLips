@@ -101,7 +101,7 @@ export function buildSystemPrompt(
   // rules block is DROPPED when a preset supplies a systemPromptOverride —
   // which is exactly when small models, missing rule #2, recite training-
   // data disclaimers ("I can't browse the web / access APIs / run GUI apps")
-  // that are FALSE: the listed tools are real and callable now. (2026-06-11)
+  // that are FALSE: the listed tools are real and callable now.
   const canDo = `These tools are REAL and available to you RIGHT NOW — not hypothetical. If a tool is listed above, you CAN do that thing: ${
     builtIn.includes("web_fetch") ||
     builtIn.includes("http_request") ||

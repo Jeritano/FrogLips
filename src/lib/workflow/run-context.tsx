@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-// Perf review M29 (2026-06-09): the workflow runner statically imports the
+// The workflow runner statically imports the
 // whole agent-loop package; importing it here (this provider mounts eagerly
 // in App) dragged ~55 KB minified into the boot chunk even for chat-only
 // sessions. Load it when a run actually starts — user-initiated, so the
@@ -125,8 +125,7 @@ interface WorkflowRunControlCtx {
  * **Hot** per-card state surface. Updates on every onCardOutput delta
  * (60+ times per second during streaming). Split from control surface
  * so consumers that only care about the runningWorkflowId chip — App
- * top bar, sidebar status — don't re-render per token (audit H7,
- * 2026-05-27).
+ * top bar, sidebar status — don't re-render per token.
  */
 interface WorkflowRunCardCtx {
   cardStates: Record<string, CardRunSnapshot>;
@@ -304,7 +303,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
           if (!ac.signal.aborted) await preflight?.(ac.signal);
           if (ac.signal.aborted) return;
 
-          // Audit M-A2 (2026-05-27): per-card delta coalescing mirrors the
+          // Per-card delta coalescing mirrors the
           // chat-path fix (H5/H6). Previous impl did `prev.output + text`
           // inside setCardStates on every delta — O(n²) over a card
           // streaming 60+ deltas/sec for 30 s. Buffer deltas per card in
@@ -328,7 +327,7 @@ export function WorkflowRunProvider({ children }: { children: ReactNode }) {
                   state: "running" as CardRunState,
                   output: "",
                 };
-                // Perf review C5 (2026-06-09): cap the DISPLAY buffer to a
+                // Cap the DISPLAY buffer to a
                 // tail. The run panel renders this as one <pre>; past
                 // ~30-60 KB each 16ms flush re-laid-out thousands of wrapped
                 // lines (multi-ms frames) and the buffer was retained

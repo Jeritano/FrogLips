@@ -1040,7 +1040,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     void refreshGgufInstalled();
   }, [finished]);
 
-  // Audit L-F5 (2026-05-28): HF tree fetch had no AbortSignal. Closing
+  // HF tree fetch had no AbortSignal. Closing
   // the browser mid-fetch let the request complete and call setGgufTrees
   // on an unmounted component (React 18 warns; setState was a no-op).
   // Single AbortController scoped to the component lifetime; loadGgufTree
@@ -1393,8 +1393,8 @@ function ModelBrowserOverlay({
   // Deterministically hide the top chrome (hamburger / collapse / view-
   // tabs / drag strip) while the library is open. z-index alone wasn't
   // enough — the chrome's fixed/absolute elements live in a stacking
-  // context that paints above the modal regardless of z values
-  // (2026-05-29). Toggling a root class + `visibility:hidden` in CSS
+  // context that paints above the modal regardless of z values.
+  // Toggling a root class + `visibility:hidden` in CSS
   // sidesteps the stacking quirk entirely.
   useEffect(() => {
     document.documentElement.classList.add("chrome-hidden");

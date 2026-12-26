@@ -435,7 +435,7 @@ async function injectClaudeSkillsContext(
   return { injected, pinnedLimit };
 }
 
-// Default agent turn budget. Raised 40 → 80 (2026-06-12): a whole-app build
+// Default agent turn budget. Raised 40 → 80: a whole-app build
 // (e.g. scaffolding a multi-file frontend) routinely needs more than 40 tool
 // turns and was stalling mid-task. Overridable per-run via
 // `AgentRunOptions.maxIterations` (wired from the agent setting), clamped to a
@@ -556,7 +556,7 @@ interface PushToolResultOpts {
   /** Tool wall-clock duration in ms (default 0 for short-circuited calls). */
   durationMs?: number;
   /**
-   * Perf: when true, skip the per-call `onUpdate([...msgs])` fan-out. Used by
+   * When true, skip the per-call `onUpdate([...msgs])` fan-out. Used by
    * tight loops that push many results in one pass (duplicate-turn, abort-pair)
    * so they can coalesce into a SINGLE `onUpdate` after the loop instead of one
    * O(n) array clone per call. The audit row and `msgs` push still happen.
@@ -610,7 +610,7 @@ function pushToolResult(
  * Drops any assistant `tool_calls` turn that isn't fully paired (keeping its
  * text as a plain assistant message so context isn't lost) and any orphan tool
  * result whose call was dropped/absent. A healthy history is returned
- * unchanged. Round 6 (2026-05-30).
+ * unchanged.
  */
 export function stripUnpairedToolCalls(messages: Message[]): Message[] {
   const resultIds = new Set<string>();
@@ -649,7 +649,7 @@ const ABORTED_TOOL_RESULT = JSON.stringify({
 });
 
 /**
- * C1 (2026-06-01): race a tool execution against the run's abort signal. The
+ * Race a tool execution against the run's abort signal. The
  * loop only checked `signal.aborted` *between* tool calls, so a Stop during a
  * long in-flight tool (http_request, web_fetch, browser_*) was ignored
  * until that tool's own timeout elapsed. This wrapper resolves immediately
@@ -812,7 +812,7 @@ async function runLeasedAgentLoop(
   // confirmation) can leave such an orphan in the React message list; on the
   // next same-conversation send it would reach the backend verbatim and 400
   // ("tool_call_id not found"). Sanitizing the runner input closes every such
-  // path regardless of how the orphan got there. Round 6 (2026-05-30). For a
+  // path regardless of how the orphan got there. For a
   // RESUME this is also what neutralizes the interruption-point half-pair.
   // History and resumed turns are cleaned apart, to know which is which: a
   // checkpoint leaves the history out, since Resume adds its turns after it.
@@ -934,7 +934,7 @@ async function runLeasedAgentLoop(
     completionTokens: 0,
     toolStats: {},
   };
-  /** Maturity review P1 #23: increment per-tool stats after each call. */
+  /** Increment per-tool stats after each call. */
   const recordToolStat = (name: string, ms: number, ok: boolean): void => {
     if (!metrics.toolStats) metrics.toolStats = {};
     const slot = metrics.toolStats[name] ?? { count: 0, totalMs: 0, errors: 0 };
@@ -996,7 +996,7 @@ async function runLeasedAgentLoop(
   // point the cached read may no longer reflect disk state. See dispatch.ts
   // for the registry definition.
   //
-  // Code review H1: bounded at READ_ONLY_CACHE_CAP entries with FIFO
+  // Bounded at READ_ONLY_CACHE_CAP entries with FIFO
   // eviction so a long-running loop that reads many distinct files can't
   // grow the map unboundedly. JS Map preserves insertion order, so we
   // delete the oldest key (the first one) when at cap.
@@ -1012,7 +1012,7 @@ async function runLeasedAgentLoop(
     return `${name}::${JSON.stringify(norm)}`;
   };
   const cacheStore = (key: string, value: string) => {
-    // Code re-review M-3: skip eviction when overwriting an existing
+    // Skip eviction when overwriting an existing
     // entry. Without this guard, hitting the cap with a re-set drops a
     // different unrelated entry while just updating the present key.
     if (!readOnlyCache.has(key) && readOnlyCache.size >= READ_ONLY_CACHE_CAP) {
@@ -1423,7 +1423,7 @@ async function runLeasedAgentLoop(
       // appended message, but the post-budget array is the one on the wire, so it
       // gets the same guard here.
       //
-      // Perf: orphans can only be introduced by the budgeter's Pass-2 turn
+      // Orphans can only be introduced by the budgeter's Pass-2 turn
       // collapse, which runs ONLY when it actually trimmed. When `trimmed` is
       // false, `budgeted.messages` is an unmutated shallow copy of the already-
       // sanitized `msgs`, so it is provably paired — skip the O(n) re-scan.
@@ -1442,7 +1442,7 @@ async function runLeasedAgentLoop(
         eval_count?: number;
         truncated?: boolean;
       };
-      // Streaming contract (perf review 2026-06-09, finding C1): in-flight text
+      // Streaming contract: in-flight text
       // travels ONLY through `onAssistantDelta`; `onUpdate` fires on structural
       // changes (a canonical message landing in `msgs`), never per token. The
       // old in-place-mutated placeholder + per-flush `onUpdate([...msgs])` was
@@ -1754,7 +1754,7 @@ async function runLeasedAgentLoop(
           "duplicate_call",
           "You just called this exact tool with these exact arguments. Try a different approach or report what you've learned to the user.",
         );
-        // Perf: suppress the per-call onUpdate; coalesce into ONE fan-out after
+        // Suppress the per-call onUpdate; coalesce into ONE fan-out after
         // the loop (and the optional dropped-call reminder) so a multi-call
         // duplicate turn doesn't clone the whole msgs array once per call.
         for (const tc of toolCalls) {
@@ -1775,7 +1775,7 @@ async function runLeasedAgentLoop(
             opts.workflowRunId ?? null,
           );
         }
-        // Audit A30: a cloud-route turn truncated to one call (the rest dropped)
+        // A cloud-route turn truncated to one call (the rest dropped)
         // that then hits the dedupe branch would lose the "calls were dropped"
         // reminder (emitted only after the serial loop the dedupe `continue`
         // skips). Surface it here too so the model still knows to reissue them.
@@ -1919,7 +1919,7 @@ async function runLeasedAgentLoop(
       // turn actually executes (non-error outcome). After the loop, a turn that
       // issued calls but made zero progress bumps nonProgressTurns.
       let anyToolProgressThisTurn = false;
-      // Audit A33: on abort mid-turn, pair EVERY not-yet-resulted tool call in
+      // On abort mid-turn, pair EVERY not-yet-resulted tool call in
       // this assistant turn with an aborted result before returning. Otherwise a
       // multi-call turn is left partially paired; stripUnpairedToolCalls then
       // drops the whole turn (including completed results) at the next send.
@@ -1928,7 +1928,7 @@ async function runLeasedAgentLoop(
         DENY_MESSAGE_BY_REASON.aborted ?? DENY_MESSAGE_BY_REASON.user_deny,
       );
       const pairAbortedFrom = (start: number) => {
-        // Perf: suppress the per-call onUpdate and fire a single coalesced one
+        // Suppress the per-call onUpdate and fire a single coalesced one
         // after the loop, so pairing many remaining calls on abort doesn't clone
         // the whole msgs array once per call. Only fan out if anything was paired.
         for (let j = start; j < toolCalls.length; j++) {
@@ -2222,7 +2222,7 @@ async function runLeasedAgentLoop(
         // to cancel — even on a late "Allow" click. Pair THIS tool call with a
         // denied/aborted result before bailing so the assistant tool_calls
         // message is never left with an unpaired id (which would 400 the next
-        // send). Round 6 HIGH (2026-05-30).
+        // send).
         if (signal.aborted) {
           pushToolResult(
             msgs,
@@ -2338,7 +2338,7 @@ async function runLeasedAgentLoop(
                   // Thread the parent workflow_runs.id (if any) so that nested
                   // tools that emit their own audit rows (today: the skill
                   // invocation start/end markers) can correlate back to the
-                  // run that produced them. L-A2 (2026-05-28).
+                  // run that produced them.
                   workflowRunId: opts.workflowRunId ?? null,
                   permissions,
                   egress,
@@ -2516,7 +2516,7 @@ async function runLeasedAgentLoop(
         // the just-mutated files. Conservative: nuke the whole map.
         if (!isReadOnlyTool(fnName)) {
           readOnlyCache.clear();
-          // Audit A20: also drop the dedupe history. After a write the model
+          // Also drop the dedupe history. After a write the model
           // legitimately re-reads the changed file to verify; that read's
           // signature would otherwise match a pre-write read and be rejected as
           // a duplicate. Clearing here keeps re-read-after-write flowing.

@@ -533,7 +533,7 @@ export async function routeMessage(
     const protos = opts.prototypes;
     // Catch ONLY the embedding I/O — let synchronous defects (Type/RangeError)
     // in the scoring below escape instead of being masked as a "trying
-    // classifier" fallback. (Review finding 2026-06.)
+    // classifier" fallback.
     let q: number[] | null = null;
     try {
       q = await opts.embedQuery();

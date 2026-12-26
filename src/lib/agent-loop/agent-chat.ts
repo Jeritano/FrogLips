@@ -148,7 +148,7 @@ export async function streamAgentChat(
       if (cfg.temperature != null) ollamaOptions.temperature = cfg.temperature;
       if (cfg.top_p != null) ollamaOptions.top_p = cfg.top_p;
       if (cfg.max_tokens != null) ollamaOptions.num_predict = cfg.max_tokens;
-      // Inference perf O1 (2026-06-11): the resolved per-model context
+      // The resolved per-model context
       // (opts.contextTokens — the SAME number the runner budgets prompts
       // to) wins over the static config default. Mismatch here was the
       // silent-truncation bug: budgeting to a 128k window while telling

@@ -11,7 +11,7 @@ import { useEffect, useRef } from "react";
  * cleanup on every change of `value`, capturing the PREVIOUS value. For a
  * soft-delete-with-undo that means clearing the pending state (value → null)
  * fires the captured cleanup and commits the delete the user just undid —
- * silent data loss. Round 12 (2026-05-30) extracted this so the behavior is
+ * silent data loss. Kept apart so the behavior is
  * regression-tested. `commit` is read via a ref too, so an unstable callback
  * identity can't cause the effect to re-run.
  */

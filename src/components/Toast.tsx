@@ -30,7 +30,7 @@ export function Toast({
     return () => clearTimeout(t);
   }, [durationMs, message]);
 
-  // Audit L-F3 (2026-05-28): role=status (polite live region) so
+  // role=status (polite live region) so
   // assistive tech announces the toast on mount. The App-level
   // announce() helper still drives most state messaging, but the
   // toast contents (e.g. "Undo delete · Restore") aren't always

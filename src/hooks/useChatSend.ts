@@ -22,7 +22,7 @@ import {
   modelPlacePhrase,
 } from "../lib/model-locality";
 import { resolveModelLocality } from "../lib/model-locality-resolve";
-// Perf review M29 (2026-06-09): the agent-loop package (runner + dispatch +
+// The agent-loop package (runner + dispatch +
 // tools, ~55 KB minified) is the largest first-party block that used to ride
 // the boot chunk. Load it on first agent-mode send instead; `import()`
 // resolves from the module cache after that. Type imports below are erased
@@ -762,7 +762,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       );
       const historyForApi: Message[] = reference.messages;
 
-      // 2026-05-25 user-reported "model doesn't see history across a stop/start"
+      // Reported as "model doesn't see history across a stop/start"
       // verification log. Records the full message manifest sent to the model
       // on every send so a reviewer can confirm the prior turns are present
       // in the outbound payload (DB-backed; survives backend stop/start since
@@ -882,7 +882,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             });
           });
         };
-        // Perf review C1 (2026-06-09): in-flight agent text renders through
+        // In-flight agent text renders through
         // the same plain-text StreamingMessage path as regular chat. The old
         // design pushed a placeholder Message mutated in place through
         // onUpdate — MessageRow's memo saw identical props every flush, so
@@ -1354,7 +1354,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             cancelAnimationFrame(accRaf);
             accRaf = 0;
           }
-          // Audit re-review HIGH (2026-05-28): only null out if this send's
+          // Only null out if this send's
           // controller is still the active one. Otherwise a second send
           // that already installed its own controller would lose its Stop
           // affordance — the first send's finally would wipe the second's
@@ -1400,7 +1400,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         liveReplyRef.current = acc;
         if (isStreamConvActive()) setStreaming(acc);
       };
-      // Perf review C3 (2026-06-09): the plain path used to ship the ENTIRE
+      // The plain path used to ship the ENTIRE
       // history every send — unbounded growth, with pasted images re-inlined
       // as base64 forever (~1.5 MB each, every send, on the loopback path).
       // Two-step fit, mirroring what the agent path already does per
@@ -1599,8 +1599,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
           pending.length = 0;
         }
         if (scheduled) cancelAnimationFrame(scheduled);
-        // Only null out if this send's controller is still active. Audit
-        // re-review HIGH (2026-05-28) — same race as the agent-path
+        // Only null out if this send's controller is still active. Same race as the agent-path
         // finally above; second send's controller must survive the first's
         // teardown.
         // Some clients end a stopped stream normally instead of throwing.
@@ -1659,7 +1658,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
               effModel,
             );
             asst.id = id;
-            // Per-reply perf stat (wave D): footer renders from the volatile
+            // Per-reply perf stat: footer renders from the volatile
             // store; the durable per-model ledger row is fire-and-forget.
             const stat = buildReplyStat(
               effModel,

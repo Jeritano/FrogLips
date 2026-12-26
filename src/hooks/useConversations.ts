@@ -187,7 +187,7 @@ export function useConversations(opts: {
   // within the 5s undo window should honor the delete). The unmount-only
   // semantics live in `useCommitOnUnmount` — a naive `[pendingDelete]` dep
   // array would run the cleanup on every change and make Undo delete the row
-  // it just restored (regression-tested in the hook). Round 12 (2026-05-30).
+  // it just restored (regression-tested in the hook).
   useCommitOnUnmount(pendingDelete, (pd) => {
     clearTimeout(pd.timer);
     void api

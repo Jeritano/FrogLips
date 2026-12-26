@@ -544,7 +544,7 @@ export function chipifyCitations(root: HTMLElement | DocumentFragment): void {
     // non-empty `frag` alone can't tell us whether a chip was emitted).
     CITATION_RE.lastIndex = 0;
 
-    // Audit L-F6 (2026-05-28): hoist `code.ownerDocument` once per loop
+    // Hoist `code.ownerDocument` once per loop
     // body and fall back to the global `document` so we drop the five
     // `code.ownerDocument!` non-null assertions that previously littered
     // this block. A detached node has a non-null ownerDocument by spec,
