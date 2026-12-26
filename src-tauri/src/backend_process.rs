@@ -753,14 +753,17 @@ impl ServerState {
     /// info. Build from `live_status()` (keeps running:true + correct host/port)
     /// and override `ready=false` + set `last_error` so the UI shows
     /// "running but degraded" instead.
-    pub fn emit_unresponsive(&self, model: &str, backend: &str, consecutive: u32) {
-        let mut s = self.live_status(model, backend);
-        s.ready = false;
-        s.last_error = Some(format!(
-            "{backend} backend stopped responding ({consecutive} consecutive failed liveness probes) — \
-             the port is open but the server is not answering"
-        ));
-        self.emit(&s);
+    pub fn emit_unresponsive(&self, model: &str, backend: &str) {
+        // `live_status` reports the failed probes itself, so every sender
+        // agrees and the payload stays the same from tick to tick.
+        self.emit(&self.live_status(model, backend));
+    }
+
+    /// Whether the watcher may give a fresh restart budget: the server is not
+    /// still loading and no liveness probe is currently failing.
+    pub async fn crash_budget_renews(&self) -> bool {
+        let status = self.status().await;
+        !(status.running && !status.ready) && self.unresponsive_streak.load(Ordering::Acquire) == 0
     }
 
     /// Emit a transient "restarting" status so the UI can show progress while
@@ -862,14 +865,23 @@ impl ServerState {
             let port = self.endpoint.lock().as_ref().map_or(0, |e| e.port);
             (MLX_HOST, port)
         };
+        // `ready` stays set for a wedged server so it keeps being probed; what
+        // is reported is that it can't answer.
+        let wedged = is_unresponsive(self.unresponsive_streak.load(Ordering::Acquire));
         ServerStatus {
             running: true,
-            ready: self.ready.load(Ordering::Acquire),
+            ready: self.ready.load(Ordering::Acquire) && !wedged,
             model: Some(model.into()),
             backend: Some(backend.into()),
             host: host.into(),
             port,
-            last_error: None,
+            last_error: wedged.then(|| {
+                format!(
+                    "{backend} backend stopped responding ({UNRESPONSIVE_THRESHOLD} or more \
+                     consecutive failed liveness probes) — the port is open but the server is \
+                     not answering"
+                )
+            }),
         }
     }
 
@@ -1341,6 +1353,39 @@ mod tests {
         assert!(!dead.running);
         assert_eq!(dead.host, "");
         assert_eq!(dead.port, 0);
+    }
+
+    #[test]
+    fn a_wedged_backend_reports_one_steady_not_ready_status() {
+        let st = ServerState::default();
+        st.ready.store(true, Ordering::Release);
+        st.unresponsive_streak
+            .store(UNRESPONSIVE_THRESHOLD - 1, Ordering::Release);
+        assert!(st.live_status("llama3", "ollama").ready);
+        st.unresponsive_streak
+            .store(UNRESPONSIVE_THRESHOLD, Ordering::Release);
+        let first = st.live_status("llama3", "ollama");
+        assert!(first.running && !first.ready && first.last_error.is_some());
+        st.unresponsive_streak
+            .store(UNRESPONSIVE_THRESHOLD + 5, Ordering::Release);
+        assert!(st.live_status("llama3", "ollama") == first);
+    }
+
+    #[tokio::test]
+    async fn a_failing_probe_keeps_the_restart_count() {
+        let st = ServerState::default();
+        *st.inner.lock().await = Some(RunningServer {
+            child: None,
+            model: "m".into(),
+            backend: "mlx".into(),
+        });
+        st.ready.store(true, Ordering::Release);
+        assert!(st.crash_budget_renews().await);
+        st.unresponsive_streak.store(1, Ordering::Release);
+        assert!(!st.crash_budget_renews().await);
+        st.unresponsive_streak.store(0, Ordering::Release);
+        st.ready.store(false, Ordering::Release);
+        assert!(!st.crash_budget_renews().await);
     }
 
     #[test]

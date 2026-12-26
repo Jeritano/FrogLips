@@ -192,19 +192,23 @@ pub fn llmpm_installed_models() -> Result<Vec<LlmpmModel>, String> {
 }
 
 fn infer_backend(dir: &std::path::Path) -> String {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            if n.ends_with(".gguf") {
-                return "gguf".to_string();
-            }
-            if n == "config.json" || n.ends_with(".safetensors") {
-                return "transformers".to_string();
-            }
-        }
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    // A GGUF model often ships a config.json too, so .gguf decides first.
+    if names.iter().any(|n| n.ends_with(".gguf")) {
+        "gguf".to_string()
+    } else if names
+        .iter()
+        .any(|n| n == "config.json" || n.ends_with(".safetensors"))
+    {
+        "transformers".to_string()
+    } else {
+        "unknown".to_string()
     }
-    "unknown".to_string()
 }
 
 /// Install a model via `llmpm install <repo> [--quant <q>]`. Streams stdout/
@@ -1543,5 +1547,18 @@ def entry():
             "{reply}"
         );
         stop_inner(&state);
+    }
+
+    #[test]
+    fn a_gguf_file_wins_over_a_config_file() {
+        let dir = std::env::temp_dir().join(format!("froglips-llmpm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.json", "config.json", "z.gguf"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        assert_eq!(infer_backend(&dir), "gguf");
+        std::fs::remove_file(dir.join("z.gguf")).unwrap();
+        assert_eq!(infer_backend(&dir), "transformers");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

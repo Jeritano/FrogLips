@@ -183,6 +183,63 @@ fn parse_conv_id(text: Option<&str>) -> Option<i64> {
     text.and_then(|s| s.trim().parse::<i64>().ok())
 }
 
+/// Insert one audit row. `conv_id` is filled only for a conversation that
+/// exists: Flows send id 0, and a chat can be deleted while its run goes on.
+fn insert_row(
+    conn: &Connection,
+    ts: i64,
+    entry: &AuditEntry,
+    args_capped: &str,
+    hash: &str,
+    size: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO agent_audit
+            (ts, conversation_id, conv_id, tool_name, args_json, result_hash, result_size,
+             duration_ms, approval, outcome, error_kind, workflow_run_id)
+         VALUES (?1, ?2, (SELECT id FROM conversations WHERE id = ?3),
+                 ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            ts,
+            entry.conversation_id,
+            parse_conv_id(entry.conversation_id.as_deref()),
+            entry.tool_name,
+            args_capped,
+            hash,
+            size,
+            entry.duration_ms,
+            entry.approval,
+            entry.outcome,
+            entry.error_kind,
+            entry.workflow_run_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// [`insert_row`] for a session metrics row.
+fn insert_metrics(conn: &Connection, ts: i64, entry: &SessionMetricsEntry) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO agent_session_metrics
+            (ts, conversation_id, conv_id, iterations, tool_calls, total_tool_ms,
+             total_llm_ms, prompt_tokens, completion_tokens)
+         VALUES (?1, ?2, (SELECT id FROM conversations WHERE id = ?3),
+                 ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            ts,
+            entry.conversation_id,
+            parse_conv_id(Some(entry.conversation_id.as_str())),
+            entry.iterations,
+            entry.tool_calls,
+            entry.total_tool_ms,
+            entry.total_llm_ms,
+            entry.prompt_tokens,
+            entry.completion_tokens,
+        ],
+    )?;
+    Ok(())
+}
+
 /// SHA-256 truncated to first 16 hex chars (64 bits) — enough to dedupe
 /// identical results without bloating the index.
 fn hash_result(body: &str) -> String {
@@ -246,33 +303,10 @@ fn storable_fields(entry: &AuditEntry) -> (String, i64, String) {
 pub fn record(entry: AuditEntry) -> Result<()> {
     let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
     let (hash, size, args_capped) = storable_fields(&entry);
-    // WS2: write the numeric `conv_id` sibling alongside the unchanged TEXT
-    // `conversation_id`. Parsed from the same incoming string; `None` for
-    // non-numeric ids so the FK/IN constraints stay satisfiable.
-    let conv_id = parse_conv_id(entry.conversation_id.as_deref());
     // WS3: route through the single-writer gate. The INSERT + periodic trim
     // share the one serialized IMMEDIATE transaction.
     let trimmed = crate::history::with_write(|tx| {
-        tx.execute(
-            "INSERT INTO agent_audit
-                (ts, conversation_id, conv_id, tool_name, args_json, result_hash, result_size,
-                 duration_ms, approval, outcome, error_kind, workflow_run_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                ts,
-                entry.conversation_id,
-                conv_id,
-                entry.tool_name,
-                args_capped,
-                hash,
-                size,
-                entry.duration_ms,
-                entry.approval,
-                entry.outcome,
-                entry.error_kind,
-                entry.workflow_run_id,
-            ],
-        )?;
+        insert_row(tx, ts, &entry, &args_capped, &hash, size)?;
         // Audit A07: self-bound on insert so the table can't grow without limit
         // (the only purge was a manual IPC nothing called). Best-effort, every 256th
         // insert, keep the newest MAX_AUDIT_ROWS by id. Cheap + non-fatal.
@@ -496,33 +530,20 @@ pub struct SessionMetricsRow {
 
 pub fn session_metrics_record(entry: SessionMetricsEntry) -> Result<()> {
     let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
-    // WS2: numeric `conv_id` sibling (see `record`). The legacy
-    // `conversation_id` here is a non-Option String, so parse it directly.
-    let conv_id = parse_conv_id(Some(entry.conversation_id.as_str()));
     // WS3: single-writer gate.
     crate::history::with_write(|tx| {
-        tx.execute(
-            "INSERT INTO agent_session_metrics
-                (ts, conversation_id, conv_id, iterations, tool_calls, total_tool_ms,
-                 total_llm_ms, prompt_tokens, completion_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                ts,
-                entry.conversation_id,
-                conv_id,
-                entry.iterations,
-                entry.tool_calls,
-                entry.total_tool_ms,
-                entry.total_llm_ms,
-                entry.prompt_tokens,
-                entry.completion_tokens,
-            ],
-        )?;
+        insert_metrics(tx, ts, &entry)?;
         Ok(())
     })
 }
 
 pub fn session_metrics_query(filter: AuditFilter) -> Result<Vec<SessionMetricsRow>> {
+    session_metrics_rows(filter, false)
+}
+
+/// Rows in time order. The limit keeps the oldest matching rows, or with
+/// `newest` the latest ones.
+fn session_metrics_rows(filter: AuditFilter, newest: bool) -> Result<Vec<SessionMetricsRow>> {
     let conn = get_db()?;
     let limit = filter.limit.unwrap_or(1000).clamp(1, 10_000);
     let offset = filter.offset.unwrap_or(0).max(0);
@@ -550,7 +571,14 @@ pub fn session_metrics_query(filter: AuditFilter) -> Result<Vec<SessionMetricsRo
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(" ORDER BY ts ASC, id ASC LIMIT ? OFFSET ?");
+    if newest {
+        sql = format!(
+            "SELECT * FROM ({sql} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?)
+              ORDER BY ts ASC, id ASC"
+        );
+    } else {
+        sql.push_str(" ORDER BY ts ASC, id ASC LIMIT ? OFFSET ?");
+    }
     binds.push(Box::new(limit));
     binds.push(Box::new(offset));
 
@@ -712,7 +740,7 @@ pub fn dashboard_summary(filter: AuditFilter) -> Result<DashboardSummary> {
     let mut stmt = conn.prepare(
         "SELECT approval, COUNT(*) AS c
            FROM agent_audit
-          WHERE ts >= ?1 AND ts <= ?2
+          WHERE ts >= ?1 AND ts <= ?2 AND outcome <> 'dry_run'
           GROUP BY approval",
     )?;
     let mut approval_counts: Vec<ApprovalCount> = stmt
@@ -723,9 +751,8 @@ pub fn dashboard_summary(filter: AuditFilter) -> Result<DashboardSummary> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Also include rows whose outcome is dry_run (those are recorded under approval=auto
-    // but the dashboard renders them as a separate slice). Pull outcome counts and
-    // synthesize a dry_run pseudo-approval row.
+    // Dry runs are recorded under approval=auto but the dashboard renders them
+    // as a slice of their own, so they are counted only there.
     drop(stmt);
     let dry_run: i64 = conn.query_row(
         "SELECT COUNT(*) FROM agent_audit
@@ -741,12 +768,15 @@ pub fn dashboard_summary(filter: AuditFilter) -> Result<DashboardSummary> {
     }
 
     // Session metrics rows in the window.
-    let session_metrics = session_metrics_query(AuditFilter {
-        since_ts: Some(since),
-        until_ts: Some(until),
-        limit: Some(10_000),
-        ..AuditFilter::default()
-    })?;
+    let session_metrics = session_metrics_rows(
+        AuditFilter {
+            since_ts: Some(since),
+            until_ts: Some(until),
+            limit: Some(10_000),
+            ..AuditFilter::default()
+        },
+        true,
+    )?;
     let total_prompt_tokens: i64 = session_metrics.iter().map(|r| r.prompt_tokens).sum();
     let total_completion_tokens: i64 = session_metrics.iter().map(|r| r.completion_tokens).sum();
 
@@ -1138,5 +1168,88 @@ mod tests {
         assert_eq!(a.len(), 16);
         // SHA-256("hello") = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
         assert_eq!(a, "2cf24dba5fb0a30e");
+    }
+
+    fn call(ts: i64, conversation: &str, outcome: &str) -> AuditEntry {
+        AuditEntry {
+            ts,
+            conversation_id: Some(conversation.into()),
+            tool_name: "read_file".into(),
+            args_json: "{}".into(),
+            result_body: String::new(),
+            duration_ms: 1,
+            approval: "auto".into(),
+            outcome: outcome.into(),
+            error_kind: None,
+            workflow_run_id: None,
+        }
+    }
+
+    fn metrics(ts: i64, conversation: &str) -> SessionMetricsEntry {
+        SessionMetricsEntry {
+            ts,
+            conversation_id: conversation.into(),
+            iterations: 1,
+            tool_calls: 1,
+            total_tool_ms: 1,
+            total_llm_ms: 1,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        }
+    }
+
+    #[test]
+    fn a_run_without_a_stored_conversation_is_still_recorded() {
+        let conn = fresh_db();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             DROP INDEX IF EXISTS idx_agent_audit_conv_id;
+             CREATE TABLE conversations (id INTEGER PRIMARY KEY);
+             INSERT INTO conversations (id) VALUES (3);
+             ALTER TABLE agent_audit DROP COLUMN conv_id;
+             ALTER TABLE agent_audit ADD COLUMN conv_id INTEGER REFERENCES conversations(id);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // Flows send 0.
+        insert_row(&conn, 1, &call(1, "0", "ok"), "{}", "", 0).unwrap();
+        insert_row(&conn, 2, &call(2, "3", "ok"), "{}", "", 0).unwrap();
+        insert_metrics(&conn, 1, &metrics(1, "0")).unwrap();
+        let ids: Vec<Option<i64>> = conn
+            .prepare("SELECT conv_id FROM agent_audit ORDER BY ts")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, vec![None, Some(3)]);
+    }
+
+    #[test]
+    fn the_dashboard_counts_a_dry_run_once_and_keeps_the_newest_sessions() {
+        // A time range no other test writes to.
+        const AT: i64 = 7_000_000;
+        record(call(AT + 1, "0", "ok")).unwrap();
+        record(call(AT + 2, "0", "dry_run")).unwrap();
+        for i in 1..=3 {
+            session_metrics_record(metrics(AT + i, "0")).unwrap();
+        }
+        let window = AuditFilter {
+            since_ts: Some(AT),
+            until_ts: Some(AT + 10),
+            ..AuditFilter::default()
+        };
+        let summary = dashboard_summary(window.clone()).unwrap();
+        let total: i64 = summary.approval_counts.iter().map(|a| a.count).sum();
+        assert_eq!(total, 2);
+        let limited = AuditFilter {
+            limit: Some(2),
+            ..window
+        };
+        let times: Vec<i64> = session_metrics_rows(limited, true)
+            .unwrap()
+            .iter()
+            .map(|r| r.ts)
+            .collect();
+        assert_eq!(times, vec![AT + 2, AT + 3]);
     }
 }

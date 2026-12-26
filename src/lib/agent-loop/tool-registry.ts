@@ -2658,7 +2658,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Watchers",
     schema: {
       description:
-        "Drain filesystem events accumulated by a watcher since `since_ms` (or all if unset). Returns {events: [{kind, path, ts}], next_ts, dropped}. Pass next_ts back as since_ms on the next call. `dropped` reports events elided by the per-call max (ring-buffer overflow is in list_watches).",
+        "Drain filesystem events accumulated by a watcher after the `since_ms` cursor (or all if unset). Returns {events: [{kind, path, ts}], next_ts, dropped}. Pass next_ts back as since_ms on the next call. `dropped` reports events elided by the per-call max (ring-buffer overflow is in list_watches).",
       parameters: {
         type: "object",
         properties: {
@@ -2669,7 +2669,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           since_ms: {
             type: "number",
             description:
-              "Unix-ms cursor — drain only events with ts > since_ms.",
+              "Cursor: the next_ts of the previous call. Not a clock time.",
           },
           max_events: {
             type: "number",

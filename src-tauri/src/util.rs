@@ -28,6 +28,22 @@ pub fn expand_home(p: &str) -> Result<PathBuf> {
     }
 }
 
+/// `p` with `.` and `..` resolved by name, without touching the file system.
+pub fn lexically_normalize(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Directory holding Froglips runtime state (`~/.local-llm-app`: database,
 /// archive, logs). Test builds use a per-process temp directory instead, so
 /// the test suite can never read, migrate or clean up a real profile.

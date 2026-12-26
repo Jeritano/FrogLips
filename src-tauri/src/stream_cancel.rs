@@ -7,11 +7,9 @@
 //! wasted GPU / bandwidth. This registry, keyed by the frontend-minted
 //! `op_id`, lets the `*_cancel(op_id)` IPC fire a token the stream loop is
 //! racing via `tokio::select!`. Mirrors the image engine's per-op token map.
-//! (2026-05-30)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 fn registry() -> &'static Mutex<HashMap<String, CancellationToken>> {
@@ -19,30 +17,22 @@ fn registry() -> &'static Mutex<HashMap<String, CancellationToken>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Stops that arrived before their stream had registered, with the time.
-fn early() -> &'static Mutex<HashMap<String, Instant>> {
-    static EARLY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    EARLY.get_or_init(|| Mutex::new(HashMap::new()))
-}
+/// Ids stopped before their stream registered. Ids are never reused, and only
+/// the latest few are kept, so one stopped after it finished does no harm.
+static EARLY: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const MAX_EARLY: usize = 64;
 
-/// How long an early stop waits for its stream. One that never comes (the id
-/// had just finished) is dropped at the next early stop after this.
-const EARLY_STOP_KEPT: Duration = Duration::from_secs(60);
-
-/// Mint (or reuse) the cancellation token for `op_id`. A stop that landed
-/// before this gives a token that is already cancelled, so it is not lost.
+/// Mint (or reuse) the cancellation token for `op_id`. It is already cancelled
+/// when the Stop arrived before the stream started.
 pub fn register(op_id: &str) -> CancellationToken {
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = map.get(op_id) {
         return t.clone();
     }
     let t = CancellationToken::new();
-    if early()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(op_id)
-        .is_some()
-    {
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = early.iter().position(|id| id == op_id) {
+        early.remove(i);
         t.cancel();
     }
     map.insert(op_id.to_string(), t.clone());
@@ -88,18 +78,19 @@ impl Drop for CancelGuard {
     }
 }
 
-/// Fire the token for `op_id`, or remember the stop if its stream has not
-/// registered yet. Returns `true` when a registered op was stopped.
+/// Fire the token for `op_id`. Returns `true` when an op was pending; an
+/// unknown id is remembered for [`register`] and returns `false`.
 pub fn cancel(op_id: &str) -> bool {
-    // Held until the early stop is stored, so `register` sees one or the other.
     let map = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = map.get(op_id) {
         t.cancel();
         return true;
     }
-    let mut early = early().lock().unwrap_or_else(|e| e.into_inner());
-    early.retain(|_, at| at.elapsed() < EARLY_STOP_KEPT);
-    early.insert(op_id.to_string(), Instant::now());
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    if early.len() >= MAX_EARLY {
+        early.pop_front();
+    }
+    early.push_back(op_id.to_string());
     false
 }
 
@@ -108,14 +99,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stop_before_the_stream_registers_still_stops_it() {
-        assert!(!cancel("early-stop"));
-        let guard = CancelGuard::new("early-stop");
-        assert!(guard.token().is_cancelled());
-        drop(guard);
-        // Used up: the same id would start fresh.
-        assert!(!register("early-stop").is_cancelled());
-        assert!(cancel("early-stop"));
-        release("early-stop");
+    fn a_stop_before_the_stream_starts_is_kept() {
+        assert!(!cancel("test-only/early"));
+        assert!(CancelGuard::new("test-only/early").token().is_cancelled());
+        // Used once, and it touches no other stream.
+        assert!(!CancelGuard::new("test-only/early").token().is_cancelled());
+        assert!(!CancelGuard::new("test-only/other").token().is_cancelled());
     }
 }

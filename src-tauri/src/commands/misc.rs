@@ -312,19 +312,6 @@ fn os_description() -> String {
     format!("{os} {arch} {detail}").trim().to_string()
 }
 
-/// Whether a value contains a credential shape. Thin alias over the shared
-/// redactor so existing callers keep one rule.
-#[allow(dead_code)]
-pub(crate) fn value_looks_secret(s: &str) -> bool {
-    crate::redact::looks_secret(s)
-}
-
-/// Display copy of a URL with userinfo, query values and fragment masked.
-#[allow(dead_code)]
-pub(crate) fn mask_url_userinfo(tok: &str) -> String {
-    crate::redact::redact_url(tok)
-}
-
 /// Origin (`scheme://host:port`) of a configured URL for the bundle; never the
 /// path or query, which can carry tokens.
 fn origin_for_bundle(url: &str) -> serde_json::Value {
@@ -1295,23 +1282,6 @@ fn open_conversation_window_impl<R: tauri::Runtime>(
     Ok(label)
 }
 
-// `list_open_conversation_windows` IPC removed 2026-05-26 SE review
-// round 2 — no FE consumer. The impl below is retained because the
-// test at line ~658 still drives it (it validates the conv- label
-// filter convention so future re-exposures are correct).
-#[allow(dead_code)]
-fn list_open_conversation_windows_impl<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-) -> Vec<String> {
-    // Only return labels matching our convention so callers can map them
-    // back to conversation ids. The main window's "main" label is filtered.
-    app.webview_windows()
-        .keys()
-        .filter(|l| l.starts_with("conv-"))
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod settings_validation_tests {
     use super::validate_settings_patch;
@@ -1586,15 +1556,6 @@ mod multi_window_tests {
         let second = open_conversation_window_impl(&handle, 7, Some("Hello"))
             .expect("second open should focus, not crash");
         assert_eq!(second, "conv-7");
-
-        // list_open_conversation_windows should report only conv-* labels
-        // (excludes any "main" window). MockRuntime may or may not surface
-        // the window — accept either, the load-bearing check is the
-        // no-crash invariant above.
-        let open = list_open_conversation_windows_impl(&handle);
-        if !open.is_empty() {
-            assert!(open.iter().any(|l| l == "conv-7"));
-        }
     }
 }
 

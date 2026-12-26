@@ -715,44 +715,42 @@ pub(crate) fn db_path() -> Result<PathBuf> {
     Ok(base.join("db.sqlite"))
 }
 
-/// RFC3339-ish UTC timestamp safe for use in a filename (no colons).
+/// UTC timestamp for a filename: YYYYMMDDTHHMMSSZ.
 fn quarantine_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Reuse the colon-free convention: YYYYMMDDTHHMMSSZ.
-    let days = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+    crate::crash_log::rfc3339_utc(secs).replace(['-', ':'], "")
 }
 
-/// Run `PRAGMA integrity_check` on the DB at `path`. Returns `true` when the
-/// DB is healthy ("ok"), `false` when corruption is detected. A DB that cannot
-/// even be opened is treated as corrupt so it gets quarantined.
-fn integrity_ok(path: &Path) -> bool {
+/// Run `PRAGMA integrity_check` on the DB at `path`. `false` only when the
+/// file is damaged. A check that could not be made (locked, no permission,
+/// disk full or failing) is an error, so a healthy DB is never set aside.
+fn integrity_ok(path: &Path) -> Result<bool> {
     if !path.exists() {
         // A non-existent DB is fine — schema setup will create a fresh one.
-        return true;
+        return Ok(true);
     }
-    let conn = match Connection::open(path) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
-        Ok(s) => s == "ok",
-        Err(_) => false,
+    let report = Connection::open(path)
+        .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)));
+    check_verdict(report).context("could not check the database")
+}
+
+fn check_verdict(report: rusqlite::Result<String>) -> rusqlite::Result<bool> {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match report {
+        // The check reports a page the disk would not give (SQLITE_IOERR_READ)
+        // as a line of its report.
+        Ok(line) if line.ends_with("error code=266") => Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_READ),
+            Some(line),
+        )),
+        Ok(line) => Ok(line == "ok"),
+        Err(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1785,16 +1783,7 @@ pub fn model_perf_summary() -> Result<Vec<PerfSummaryRow>> {
 /// Idempotently add the `images` JSON column to the `messages` table. Detects
 /// via `pragma_table_info` so re-runs on an upgraded schema are no-ops.
 pub(crate) fn ensure_messages_images_column(conn: &Connection) -> Result<()> {
-    let has: bool = match conn.query_row(
-        "SELECT 1 FROM pragma_table_info('messages') WHERE name = 'images'",
-        [],
-        |_| Ok(true),
-    ) {
-        Ok(v) => v,
-        Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => return Err(anyhow::anyhow!("pragma_table_info(images) failed: {e}")),
-    };
-    if !has {
+    if !column_exists(conn, "messages", "images")? {
         conn.execute("ALTER TABLE messages ADD COLUMN images TEXT", [])?;
     }
     Ok(())
@@ -1803,24 +1792,13 @@ pub(crate) fn ensure_messages_images_column(conn: &Connection) -> Result<()> {
 /// Idempotently add scope columns to the `memories` table. Detects each
 /// column via `pragma_table_info` before running `ALTER TABLE`.
 pub(crate) fn ensure_memory_scope_columns(conn: &Connection) -> Result<()> {
-    let has_col = |name: &str| -> Result<bool> {
-        match conn.query_row(
-            "SELECT 1 FROM pragma_table_info('memories') WHERE name = ?1",
-            params![name],
-            |_| Ok(true),
-        ) {
-            Ok(v) => Ok(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(e) => Err(anyhow::anyhow!("pragma_table_info failed: {e}")),
-        }
-    };
-    if !has_col("scope")? {
+    if !column_exists(conn, "memories", "scope")? {
         conn.execute(
             "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
             [],
         )?;
     }
-    if !has_col("project_root")? {
+    if !column_exists(conn, "memories", "project_root")? {
         conn.execute("ALTER TABLE memories ADD COLUMN project_root TEXT", [])?;
     }
     conn.execute(
@@ -1833,24 +1811,13 @@ pub(crate) fn ensure_memory_scope_columns(conn: &Connection) -> Result<()> {
 /// Idempotently add fork tracking columns to the `conversations` table.
 /// Detects each column via `pragma_table_info` before running `ALTER TABLE`.
 pub(crate) fn ensure_conversation_fork_columns(conn: &Connection) -> Result<()> {
-    let has_col = |name: &str| -> Result<bool> {
-        match conn.query_row(
-            "SELECT 1 FROM pragma_table_info('conversations') WHERE name = ?1",
-            params![name],
-            |_| Ok(true),
-        ) {
-            Ok(v) => Ok(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(e) => Err(anyhow::anyhow!("pragma_table_info failed: {e}")),
-        }
-    };
-    if !has_col("parent_conv_id")? {
+    if !column_exists(conn, "conversations", "parent_conv_id")? {
         conn.execute(
             "ALTER TABLE conversations ADD COLUMN parent_conv_id INTEGER",
             [],
         )?;
     }
-    if !has_col("parent_message_id")? {
+    if !column_exists(conn, "conversations", "parent_message_id")? {
         conn.execute(
             "ALTER TABLE conversations ADD COLUMN parent_message_id INTEGER",
             [],
@@ -1878,16 +1845,7 @@ pub(crate) fn ensure_conversation_fork_columns(conn: &Connection) -> Result<()> 
 /// Idempotently add the `params` JSON column to the `conversations` table.
 /// Detects via `pragma_table_info` so re-runs on an upgraded schema are no-ops.
 pub(crate) fn ensure_conversation_params_column(conn: &Connection) -> Result<()> {
-    let has: bool = match conn.query_row(
-        "SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'params'",
-        [],
-        |_| Ok(true),
-    ) {
-        Ok(v) => v,
-        Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => return Err(anyhow::anyhow!("pragma_table_info(params) failed: {e}")),
-    };
-    if !has {
+    if !column_exists(conn, "conversations", "params")? {
         conn.execute("ALTER TABLE conversations ADD COLUMN params TEXT", [])?;
     }
     Ok(())
@@ -1985,9 +1943,9 @@ fn build_pool() -> Result<Pool<SqliteManager>> {
     register_vec0_once();
     let path = db_path()?;
     // Corruption recovery: probe the existing DB before any pooled connection
-    // touches it. A failed integrity check quarantines the file so schema
-    // setup recreates a fresh DB instead of panicking the whole app.
-    if !integrity_ok(&path) {
+    // touches it. A damaged file is quarantined so schema setup recreates a
+    // fresh DB; a check that fails otherwise leaves the file alone.
+    if !integrity_ok(&path)? {
         quarantine_corrupt_db(&path)?;
     }
     {
@@ -3798,6 +3756,29 @@ mod tests {
         assert!(validate(Some("\"a string\"")).is_err());
     }
 
+    #[test]
+    fn a_check_that_could_not_be_made_does_not_condemn_the_database() {
+        use rusqlite::ffi;
+        let failed = |code| Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_PERM,
+            ffi::SQLITE_NOMEM,
+        ] {
+            assert!(check_verdict(failed(code)).is_err(), "{code}");
+        }
+        for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB] {
+            assert!(!check_verdict(failed(code)).unwrap(), "{code}");
+        }
+        assert!(check_verdict(Ok("ok".into())).unwrap());
+        assert!(!check_verdict(Ok("row 3 missing from index i".into())).unwrap());
+        let unread = "Page 5: unable to get the page. error code=266";
+        assert!(check_verdict(Ok(unread.into())).is_err());
+    }
+
     /// Feed a deliberately-corrupt SQLite file: the integrity probe must flag
     /// it, quarantine must rename it aside (with siblings), and schema setup
     /// must then produce a usable fresh DB at the original path.
@@ -3813,7 +3794,10 @@ mod tests {
         std::fs::write(&db, b"this is definitely not a sqlite database file").unwrap();
 
         // Probe flags it as corrupt.
-        assert!(!integrity_ok(&db), "garbage file must fail integrity check");
+        assert!(
+            !integrity_ok(&db).unwrap(),
+            "garbage file must fail integrity check"
+        );
 
         // Plausible WAL/SHM siblings that must also be moved aside. Written
         // after the probe — SQLite may clean up sidecar files when it closes
@@ -3887,9 +3871,12 @@ mod tests {
             let conn = Connection::open(&db).unwrap();
             setup_schema(&conn).unwrap();
         }
-        assert!(integrity_ok(&db), "a real db must pass integrity check");
+        assert!(
+            integrity_ok(&db).unwrap(),
+            "a real db must pass integrity check"
+        );
         // A non-existent path is treated as fine — schema setup will create it.
-        assert!(integrity_ok(&dir.join("does-not-exist.sqlite")));
+        assert!(integrity_ok(&dir.join("does-not-exist.sqlite")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

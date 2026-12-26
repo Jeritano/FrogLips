@@ -5,6 +5,14 @@ use tauri::Emitter;
 use super::{blocking, MAX_MESSAGE_BYTES, MAX_TITLE_LEN};
 use crate::history;
 
+/// Titles are limited in characters, not bytes.
+fn check_title(title: &str) -> Result<(), String> {
+    if title.chars().count() > MAX_TITLE_LEN {
+        return Err(format!("title exceeds {MAX_TITLE_LEN} chars"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_conversations() -> Result<Vec<history::Conversation>, String> {
     blocking(history::list_conversations).await
@@ -16,9 +24,7 @@ pub async fn create_conversation(title: String, model: Option<String>) -> Result
     if trimmed.is_empty() {
         return Err("title must not be empty".into());
     }
-    if trimmed.len() > MAX_TITLE_LEN {
-        return Err(format!("title exceeds {MAX_TITLE_LEN} chars"));
-    }
+    check_title(trimmed)?;
     super::check_model_name(model.as_deref())?;
     let title = trimmed.to_string();
     blocking(move || history::create_conversation(&title, model.as_deref())).await
@@ -35,9 +41,7 @@ pub async fn rename_conversation(id: i64, title: String) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("title must not be empty".into());
     }
-    if trimmed.len() > MAX_TITLE_LEN {
-        return Err(format!("title exceeds {MAX_TITLE_LEN} chars"));
-    }
+    check_title(trimmed)?;
     let title = trimmed.to_string();
     blocking(move || history::rename_conversation(id, &title)).await
 }
@@ -176,7 +180,7 @@ pub async fn set_conversation_tags(id: i64, tags: Option<String>) -> Result<(), 
 /// search.
 #[tauri::command]
 pub async fn search_messages(query: String) -> Result<Vec<history::MessageSearchHit>, String> {
-    if query.len() > MAX_TITLE_LEN {
+    if query.chars().count() > MAX_TITLE_LEN {
         return Err(format!("query exceeds {MAX_TITLE_LEN} chars"));
     }
     blocking(move || history::search_messages(&query)).await
@@ -223,4 +227,15 @@ pub async fn conversation_list_branches(conv_id: i64) -> Result<Vec<history::Bra
 #[tauri::command]
 pub async fn conversation_fork_tree(root_id: i64) -> Result<history::ForkTree, String> {
     blocking(move || history::get_fork_tree(root_id)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_limited_in_characters_not_bytes() {
+        assert!(check_title(&"字".repeat(MAX_TITLE_LEN)).is_ok());
+        assert!(check_title(&"字".repeat(MAX_TITLE_LEN + 1)).is_err());
+    }
 }

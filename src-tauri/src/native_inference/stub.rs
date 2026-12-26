@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{ChatMsg, ModelRef, NativeBackend, SamplingOpts};
+use super::{ChatMsg, NativeBackend, SamplingOpts};
 
 #[derive(Clone)]
 pub struct NativeRuntime;
@@ -42,24 +42,4 @@ pub fn new_shared() -> SharedRuntime {
 
 /* ── Trait impl ───────────────────────────────────────────────────────── */
 
-impl NativeBackend for NativeRuntime {
-    fn load(
-        _model_ref: ModelRef,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
-        Box::pin(async move { Err(anyhow!("Native backend not available on this platform")) })
-    }
-
-    fn model_id(&self) -> &str {
-        NativeRuntime::model_id(self)
-    }
-
-    fn chat_stream(
-        &self,
-        _messages: Vec<ChatMsg>,
-        _sampling: SamplingOpts,
-        _on_chunk: Box<dyn FnMut(String) + Send + 'static>,
-        _cancel: CancellationToken,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
-        Box::pin(async move { Err(anyhow!("Native backend not available on this platform")) })
-    }
-}
+impl NativeBackend for NativeRuntime {}
