@@ -457,8 +457,7 @@ export function applyContextBudget(
       const keptSum = totalRest - prefix[collapseCount + 1] + pinnedSum;
       const candidateCost = headCost + summaryCost + keptSum;
       if (candidateCost <= budget) {
-        // Snap the boundary so we never orphan a tool result (HIGH,
-        // 2026-05-30). Folding extra orphaned tool messages into the summary
+        // Snap the boundary so we never orphan a tool result. Folding extra orphaned tool messages into the summary
         // only shrinks the kept suffix, so the candidate still fits.
         const keptStart = snapToTurnBoundary(rest, collapseCount + 1);
         if (keptStart < 1) break; // whole tail is one group — can't collapse safely

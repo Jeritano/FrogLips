@@ -151,11 +151,9 @@ let embeddingCheckedAt = 0;
 let embeddingUnavailableWarned = false;
 let embeddingProbeWarned = false;
 
-// Perf review (low): embeddingsReady and pickExtractorModel each fetched and
-// JSON-parsed GET /api/tags independently, with separate caches/TTLs — so a
-// send that triggers both recall and fact-extraction issued two identical
-// loopback requests in one turn. One shared TTL-cached fetch (with in-flight
-// coalescing, mirroring embedInFlight) serves both. The result is a
+// embeddingsReady and pickExtractorModel both need GET /api/tags, often in the
+// same turn. One shared TTL-cached fetch (with in-flight coalescing, mirroring
+// embedInFlight) serves both. The result is a
 // discriminated union so callers can still tell "non-ok HTTP" from "fetch
 // threw" — embeddingsReady warns differently for each.
 type TagListResult =
@@ -394,7 +392,7 @@ async function searchMemories(
   const emb = await embed(query, signal);
   if (emb && emb.length) {
     try {
-      // Perf review (low): a successful-but-empty vector search is NOT the same
+      // A successful-but-empty vector search is NOT the same
       // as an unavailable/failed one. Previously `if (hits.length) return hits`
       // let an empty success fall through to the keyword query, so a user with
       // memory enabled but no matching memory paid an extra (local SQLite)

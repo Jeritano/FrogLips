@@ -109,8 +109,8 @@ interface Props {
 }
 
 /**
- * Owns the per-frame streaming TEXT so ChatWindow doesn't have to (perf
- * 2026-06-12). It registers its own `setStreaming` into the parent's ref on
+ * Owns the per-frame streaming TEXT so ChatWindow doesn't have to. It
+ * registers its own `setStreaming` into the parent's ref on
  * mount, then re-renders 60×/sec on its OWN state during a stream — the parent
  * ChatWindow (and its toolbar/composer/meter siblings) stay put. Memoized so a
  * parent re-render with unchanged list props doesn't touch it; the list props
@@ -1139,8 +1139,7 @@ export function ChatWindow({
     }
   }, [status?.running, compareMode]);
 
-  // First-run handoff from the setup wizard (product review 2026-06-10,
-  // onboarding #1). The wizard's sample prompts are agent-TOOL prompts —
+  // First-run handoff from the setup wizard. The wizard's sample prompts are agent-TOOL prompts —
   // running them in plain chat made the model hallucinate a directory
   // listing as the user's first-ever response. The wizard auto-starts the
   // downloaded model and App fires this event; we ARM agent mode here and

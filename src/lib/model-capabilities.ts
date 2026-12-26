@@ -6,8 +6,7 @@
  * heuristic. False positives here are cheap (the backend just rejects the
  * image); false negatives hide the image-attach button on a capable model.
  *
- * The list is the authoritative fallback. A future maturity step (audit
- * MED, 2026-05-28) is to consult Ollama's `/api/show` `capabilities`
+ * The list is the authoritative fallback. A future maturity step is to consult Ollama's `/api/show` `capabilities`
  * array (it lists "vision" for multimodal models) and treat this regex
  * set as the default only when the backend doesn't report. Until that
  * lands, keeping the family list current is the cheapest way to stay

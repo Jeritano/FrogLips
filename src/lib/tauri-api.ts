@@ -1416,8 +1416,6 @@ export const api = {
       id,
       approval: await mintApproval("task_cancel", { text: id }),
     }),
-  // task_prune binding deleted 2026-05-26 SE review round 2 — no FE
-  // consumer; opportunistic prune already runs inside task_queue::create.
 
   // ask_user
   agentAskUser: (id: string, question: string, hint?: string) =>
@@ -1455,8 +1453,6 @@ export const api = {
       conversationId,
       title: title ?? null,
     }),
-  // listOpenConversationWindows binding deleted 2026-05-26 SE review
-  // round 2 — no FE consumer. Rust IPC + handler removed in same wave.
 
   // Per-project policy (`.froglips/policy.json`)
   policyLoad: (cwd: string) =>

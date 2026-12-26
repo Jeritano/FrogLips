@@ -6,8 +6,7 @@ import { logDiag } from "../lib/diagnostics";
 /**
  * Persist window geometry changes (debounced 500ms) on every resize/move.
  *
- * RESTORE happens on the Rust side now (lib.rs setup hook, perf review C7,
- * 2026-06-09): the window is created hidden and geometry is applied before
+ * RESTORE happens on the Rust side (lib.rs setup hook): the window is created hidden and geometry is applied before
  * `show()`, so there's no post-paint 800×600 → saved-size jump and no
  * redundant settingsGet IPC on boot. This hook only writes.
  *

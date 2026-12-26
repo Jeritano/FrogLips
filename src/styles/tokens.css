@@ -113,9 +113,6 @@ html {
   /* Confirmations and questions (approvals, a Flow's yes/no, ask-user): above
      every panel, wizard and banner, so a request is never drawn under one. */
   --z-approval: 2000;
-  /* Removed 2026-05-26 SE review: --z-modal-stack/--z-wizard/--z-confirm/
-     --z-drag-strip never referenced. If a future modal needs above-100,
-     reintroduce inline. */
 
   /* Caret SVG for select / dropdown — re-themed in light mode below */
   --caret-svg: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2'><polyline points='6 9 12 15 18 9'/></svg>");

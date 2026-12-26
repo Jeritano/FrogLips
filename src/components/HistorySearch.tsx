@@ -5,9 +5,7 @@ import { EmptyState } from "./EmptyState";
 import type { FtsMessageHit } from "../types";
 
 /*
- * Knowledge → History: full-text message search (product review Act 2,
- * 2026-06-10). "Where did we discuss the watermark swap?" used to mean a
- * shorter sidebar conversation list and manual scrolling; this surfaces the
+ * Knowledge → History: full-text message search. It surfaces the
  * MESSAGE — BM25-ranked FTS5 hits with snippets — and clicking a hit opens
  * its conversation (via the App-level `froglips:open-conversation` event,
  * same pattern as the launchpad's navigate).
