@@ -561,6 +561,26 @@ pub fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> Value {
     }
 }
 
+/// Most UTF-16 units one key event reliably carries.
+const MAX_EVENT_UNITS: usize = 20;
+
+/// `text` cut into pieces one key event carries, never splitting a character.
+fn keystroke_chunks(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut units = 0;
+    for c in text.chars() {
+        if out.is_empty() || units + c.len_utf16() > MAX_EVENT_UNITS {
+            out.push(String::new());
+            units = 0;
+        }
+        units += c.len_utf16();
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+    }
+    out
+}
+
 pub fn type_text(text: &str) -> Value {
     if let Err(v) = guard_keys("cu_type") {
         return v;
@@ -568,12 +588,9 @@ pub fn type_text(text: &str) -> Value {
     let Ok(src) = source() else {
         return soft_fail("cu_type", "failed to create event source");
     };
-    // CGEventKeyboardSetUnicodeString is bounded per event; chunk so long
-    // strings type reliably. Each chunk posts as keydown+keyup carrying the
-    // unicode payload (keycode 0 is a placeholder the unicode string overrides).
-    let chars: Vec<char> = text.chars().collect();
-    for chunk in chars.chunks(16) {
-        let s: String = chunk.iter().collect();
+    // Each chunk posts as keydown+keyup carrying the unicode payload (keycode
+    // 0 is a placeholder the unicode string overrides).
+    for s in keystroke_chunks(text) {
         if let Ok(down) = CGEvent::new_keyboard_event(src.clone(), 0, true) {
             down.set_string(&s);
             down.set_flags(CGEventFlags::empty());
@@ -585,7 +602,7 @@ pub fn type_text(text: &str) -> Value {
             up.post(CGEventTapLocation::HID);
         }
     }
-    ok_action("cu_type", format!("typed {} chars", chars.len()))
+    ok_action("cu_type", format!("typed {} chars", text.chars().count()))
 }
 
 /// Map a key name (case-insensitive) to a US-layout virtual keycode.
@@ -782,6 +799,16 @@ pub fn cursor_position() -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keystroke_chunks_count_utf16_units() {
+        let text = format!("{}ab", "\u{1F600}".repeat(15));
+        let chunks = super::keystroke_chunks(&text);
+        assert!(chunks.iter().all(|c| c.encode_utf16().count() <= 20));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.concat(), text);
+        assert!(super::keystroke_chunks("").is_empty());
+    }
+
     use super::*;
 
     #[test]

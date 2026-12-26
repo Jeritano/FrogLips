@@ -268,14 +268,23 @@ mod backend {
         }))
     }
 
+    /// Whether the Chrome process is still there (it can crash or be killed
+    /// between two calls).
+    fn is_running(browser: &mut Browser) -> bool {
+        matches!(browser.try_wait(), Ok(None))
+    }
+
     async fn close_session(session: &mut Session) {
-        let _ = session.browser.close().await;
+        // A Chrome that already exited has nothing left to answer a close.
+        if is_running(&mut session.browser) {
+            let _ = session.browser.close().await;
+        }
         let _ = session.browser.wait().await;
         session.handler.abort();
         session.nav_guard.abort();
     }
 
-    /// Lock the session, starting Chrome again unless it already runs under
+    /// Lock the session, starting Chrome again unless it still runs under
     /// the current proxy setting and may reach exactly `app_port` of this Mac.
     /// A new one also has none of the old one's open connections.
     async fn ensure_session(
@@ -283,10 +292,9 @@ mod backend {
     ) -> Result<tokio::sync::MutexGuard<'static, Option<Session>>, String> {
         let proxy = crate::net::proxy_url();
         let mut guard = SESSION.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|s| s.proxy == proxy && s.app_port == app_port)
-        {
+        if guard.as_mut().is_some_and(|s| {
+            s.proxy == proxy && s.app_port == app_port && is_running(&mut s.browser)
+        }) {
             return Ok(guard);
         }
         if let Some(mut old) = guard.take() {

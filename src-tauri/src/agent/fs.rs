@@ -1030,24 +1030,6 @@ pub struct ReadResult {
     pub next_offset: Option<u64>,
 }
 
-/// Threshold beyond which we treat a file as binary purely on size, without
-/// scanning the head bytes. A "text" file 8× larger than the per-call read
-/// cap is almost certainly something the agent should not be slurping in
-/// full (large log, minified bundle, generated asset) — short-circuiting
-/// here also caps the worst-case bytes read by `tokio::fs::read` below.
-pub(super) const BINARY_SIZE_THRESHOLD: u64 = (MAX_READ_BYTES as u64) * 8;
-
-pub(super) fn looks_binary_with_size(bytes: &[u8], total_bytes: u64) -> bool {
-    // Size short-circuit: anything materially larger than the read cap is
-    // treated as binary regardless of its head bytes. Cheap and bounds the
-    // damage from a giant text-ish payload that would otherwise stream in
-    // its entirety only to be truncated for display.
-    if total_bytes > BINARY_SIZE_THRESHOLD {
-        return true;
-    }
-    looks_binary(bytes)
-}
-
 pub(super) fn looks_binary(bytes: &[u8]) -> bool {
     // Scan the first ~8 KB for bytes that text files never contain.
     // - NUL is the classic binary tell.
@@ -1067,25 +1049,9 @@ pub async fn read_file(
     limit: Option<u64>,
 ) -> Result<ReadResult, String> {
     let resolved = validate_for_read(&path).map_err(err_string)?;
-    // Stat first so we can short-circuit on size before slurping a huge file
-    // off disk just to call it binary. Anything beyond BINARY_SIZE_THRESHOLD
-    // is reported as binary on the metadata alone.
     let meta = tokio::fs::metadata(&resolved)
         .await
         .map_err(|e| err_string(classify_io(&e)))?;
-    let total_meta = meta.len();
-    if total_meta > BINARY_SIZE_THRESHOLD {
-        return Ok(ReadResult {
-            content: format!(
-                "[binary file, {total_meta} bytes — use a different tool for binary data]"
-            ),
-            bytes_read: 0,
-            total_bytes: total_meta,
-            truncated: true,
-            binary: true,
-            next_offset: None,
-        });
-    }
     // Perf (medium): total comes from the stat above, not from re-slurping the
     // whole file. Previously this did `tokio::fs::read(&resolved)` — slurping
     // the ENTIRE file into a Vec on EVERY paginated call — then sliced out the
@@ -1093,7 +1059,7 @@ pub async fn read_file(
     // next_offset re-read the whole file (+ re-scanned + re-allocated) per page,
     // i.e. O(file × pages). Now each page is O(page): read only the head for the
     // binary check, then seek to `start` and read at most `cap` bytes.
-    let total = total_meta;
+    let total = meta.len();
     let start = offset.unwrap_or(0).min(total);
     // Clamp tiny limits to MIN_READ_BYTES to prevent agents from blowing
     // iteration budget on pathologically small chunked reads (e.g. limit=300).
@@ -1153,10 +1119,10 @@ pub async fn read_file(
         .map_err(|e| err_string(ToolError::io(e.to_string())))?
         .map_err(|e| err_string(classify_io(&e)))?;
 
-    // Binary check: size short-circuit first (BINARY_SIZE_THRESHOLD already
-    // ruled out >512 KiB above, but keep the head-scan), then scan head bytes.
+    // Binary check on the head bytes only: pages are bounded, so a large text
+    // file is read like any other.
     let head_bytes = head.as_deref().unwrap_or(&buf);
-    if looks_binary_with_size(head_bytes, total) {
+    if looks_binary(head_bytes) {
         return Ok(ReadResult {
             content: format!("[binary file, {total} bytes — use a different tool for binary data]"),
             bytes_read: 0,
@@ -1444,6 +1410,7 @@ async fn write_validated(
             None => super::snapshot::capture(&resolved, snapshot_label),
         }
         super::safe_io::write(&resolved, content.as_bytes(), false, 0o666)
+            .inspect_err(|_| super::snapshot::discard_if_unchanged(&resolved))
     })
     .await
     .map_err(|e| err_string(ToolError::io(e.to_string())))?
@@ -1677,13 +1644,7 @@ pub async fn file_exists(path: String) -> Result<ExistsResult, String> {
     }
     match tokio::fs::metadata(&resolved).await {
         Ok(m) => {
-            let kind = if m.is_dir() {
-                "dir"
-            } else if m.file_type().is_symlink() {
-                "symlink"
-            } else {
-                "file"
-            };
+            let kind = if m.is_dir() { "dir" } else { "file" };
             Ok(ExistsResult {
                 exists: true,
                 kind: Some(kind.into()),
@@ -1719,6 +1680,9 @@ pub struct SearchHit {
 /// one search can pull into context even with many hits.
 const MAX_SEARCH_CONTEXT: u32 = 5;
 
+/// Larger files are not searched.
+const MAX_SEARCH_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Serialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
@@ -1731,18 +1695,29 @@ pub struct SearchResult {
     pub injection_warning: Option<String>,
 }
 
-fn name_matches_glob(name: &str, glob: &str) -> bool {
-    // Very simple glob — supports trailing `*` and `*.ext`.
-    if glob == "*" || glob.is_empty() {
-        return true;
+/// The search glob, or `None` when every file passes. `*` and `?` stay within
+/// one path segment; `**` and `{a,b}` work as usual.
+fn search_glob(glob: &str) -> Result<Option<globset::GlobMatcher>, String> {
+    let glob = glob.strip_prefix("./").unwrap_or(glob);
+    if glob.is_empty() || glob == "*" {
+        return Ok(None);
     }
-    if let Some(suffix) = glob.strip_prefix("*") {
-        return name.ends_with(suffix);
+    globset::GlobBuilder::new(glob)
+        .literal_separator(true)
+        .build()
+        .map(|g| Some(g.compile_matcher()))
+        .map_err(|e| err_string(ToolError::invalid(format!("glob: {e}"))))
+}
+
+/// A glob with a `/` is matched against the path below the searched folder,
+/// any other against the file name.
+fn matches_search_glob(glob: Option<&globset::GlobMatcher>, relative: &Path) -> bool {
+    let Some(m) = glob else { return true };
+    if m.glob().glob().contains('/') {
+        m.is_match(relative)
+    } else {
+        relative.file_name().is_some_and(|name| m.is_match(name))
     }
-    if let Some(prefix) = glob.strip_suffix("*") {
-        return name.starts_with(prefix);
-    }
-    name == glob
 }
 
 const SKIP_DIRS: &[&str] = &[
@@ -1775,7 +1750,7 @@ impl Matcher {
 fn walk_search(
     root: &Path,
     matcher: &Matcher,
-    glob: &str,
+    glob: Option<&globset::GlobMatcher>,
     context: u32,
     files_scanned: &mut u32,
     hits: &mut Vec<SearchHit>,
@@ -1807,11 +1782,7 @@ fn walk_search(
             if !ft.is_file() {
                 continue;
             }
-            let name = match p.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            if !name_matches_glob(name, glob) {
+            if !matches_search_glob(glob, p.strip_prefix(root).unwrap_or(&p)) {
                 continue;
             }
             *files_scanned += 1;
@@ -1824,64 +1795,79 @@ fn walk_search(
             // hundred-MB file whose name matched the glob (DB, video, core dump)
             // was fully allocated into RAM just to be discarded. `entry` is the
             // DirEntry we already hold, so its metadata is a cheap lstat.
-            if entry.metadata().is_ok_and(|md| md.len() > 2 * 1024 * 1024) {
+            if entry
+                .metadata()
+                .is_ok_and(|md| md.len() > MAX_SEARCH_FILE_BYTES as u64)
+            {
                 continue; // skip files > 2 MiB without reading them
             }
-            // The file may have grown since the stat above, so cap the read too.
-            let Ok(bytes) = super::safe_io::read(&p, 2 * 1024 * 1024) else {
-                continue;
-            };
-            if bytes.len() > 2 * 1024 * 1024 {
-                continue; // skip files > 2 MiB
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            // Clamp a line to a char boundary — raw `String::truncate` at a
-            // fixed byte index PANICS mid-codepoint (a multibyte char straddling
-            // byte 1024 is common in minified JS / unicode comments), which
-            // would crash the agent_search_files task. MED (2026-05-30). Applied
-            // to match AND context lines alike.
-            let clamp_line = |line: &str| -> String {
-                let mut s = line.to_string();
-                if s.len() > MAX_GREP_LINE_BYTES {
-                    s.truncate(super::shell::safe_truncate_idx(&s, MAX_GREP_LINE_BYTES));
-                    s.push('…');
-                }
-                s
-            };
-            // Collect lines once so we can index neighbors for `context`. Only
-            // materialized when context is requested or for the match itself —
-            // the collect is cheap relative to the read+utf8 above (file < 2 MiB).
-            let lines: Vec<&str> = text.lines().collect();
-            for i in 0..lines.len() {
-                if matcher.matches(lines[i]) {
-                    let (before, after) = if context > 0 {
-                        let ctx = context as usize;
-                        let lo = i.saturating_sub(ctx);
-                        let hi = (i + 1 + ctx).min(lines.len());
-                        (
-                            lines[lo..i].iter().map(|l| clamp_line(l)).collect(),
-                            lines[i + 1..hi].iter().map(|l| clamp_line(l)).collect(),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    hits.push(SearchHit {
-                        path: p.to_string_lossy().into_owned(),
-                        line: (i + 1) as u32,
-                        text: clamp_line(lines[i]),
-                        before,
-                        after,
-                    });
-                    if hits.len() >= MAX_SEARCH_HITS {
-                        return false;
-                    }
-                }
+            // A file that cannot be searched is passed over.
+            if search_file(&p, matcher, context, hits) == Ok(true) {
+                return false;
             }
         }
     }
     false
+}
+
+/// Add the matching lines of one file to `hits`. `Ok(true)` once `hits` is
+/// full; `Err` says why the file could not be searched.
+fn search_file(
+    p: &Path,
+    matcher: &Matcher,
+    context: u32,
+    hits: &mut Vec<SearchHit>,
+) -> Result<bool, &'static str> {
+    const TOO_BIG: &str = "it is larger than 2 MiB; read it with read_file";
+    // The file may have grown since it was listed, so cap the read too.
+    let bytes = super::safe_io::read(p, MAX_SEARCH_FILE_BYTES).map_err(|_| "it cannot be read")?;
+    if bytes.len() > MAX_SEARCH_FILE_BYTES {
+        return Err(TOO_BIG);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "it is not UTF-8 text")?;
+    // Clamp a line to a char boundary — raw `String::truncate` at a
+    // fixed byte index PANICS mid-codepoint (a multibyte char straddling
+    // byte 1024 is common in minified JS / unicode comments), which
+    // would crash the agent_search_files task. MED (2026-05-30). Applied
+    // to match AND context lines alike.
+    let clamp_line = |line: &str| -> String {
+        let mut s = line.to_string();
+        if s.len() > MAX_GREP_LINE_BYTES {
+            s.truncate(super::shell::safe_truncate_idx(&s, MAX_GREP_LINE_BYTES));
+            s.push('…');
+        }
+        s
+    };
+    // Collect lines once so we can index neighbors for `context`. Only
+    // materialized when context is requested or for the match itself —
+    // the collect is cheap relative to the read+utf8 above (file < 2 MiB).
+    let lines: Vec<&str> = text.lines().collect();
+    for i in 0..lines.len() {
+        if matcher.matches(lines[i]) {
+            let (before, after) = if context > 0 {
+                let ctx = context as usize;
+                let lo = i.saturating_sub(ctx);
+                let hi = (i + 1 + ctx).min(lines.len());
+                (
+                    lines[lo..i].iter().map(|l| clamp_line(l)).collect(),
+                    lines[i + 1..hi].iter().map(|l| clamp_line(l)).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            hits.push(SearchHit {
+                path: p.to_string_lossy().into_owned(),
+                line: (i + 1) as u32,
+                text: clamp_line(lines[i]),
+                before,
+                after,
+            });
+            if hits.len() >= MAX_SEARCH_HITS {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub async fn search_files(
@@ -1898,7 +1884,7 @@ pub async fn search_files(
         return Err(err_string(ToolError::invalid("pattern too long")));
     }
     let resolved = validate_for_read(&path).map_err(err_string)?;
-    let glob = glob.unwrap_or_else(|| "*".into());
+    let glob = search_glob(glob.as_deref().unwrap_or("*"))?;
     // Clamp surrounding-context request to a sane ceiling.
     let context = context.unwrap_or(0).min(MAX_SEARCH_CONTEXT);
     let matcher = if regex_mode.unwrap_or(false) {
@@ -1918,29 +1904,44 @@ pub async fn search_files(
     };
 
     let resolved2 = resolved.clone();
-    let glob2 = glob.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> Result<SearchResult, String> {
         let mut hits: Vec<SearchHit> = Vec::new();
         let mut files_scanned: u32 = 0;
-        let truncated_scan = walk_search(
-            &resolved2,
-            &matcher,
-            &glob2,
-            context,
-            &mut files_scanned,
-            &mut hits,
-        );
+        let truncated_scan = if resolved2.is_file() {
+            // A file named as `path` is searched itself, and says so when it
+            // cannot be: no hits must mean the text is not there.
+            let name = resolved2.file_name().map(Path::new).unwrap_or(&resolved2);
+            if matches_search_glob(glob.as_ref(), name) {
+                files_scanned = 1;
+                search_file(&resolved2, &matcher, context, &mut hits).map_err(|why| {
+                    err_string(ToolError::invalid(format!(
+                        "cannot search {}: {why}",
+                        resolved2.display()
+                    )))
+                })?;
+            }
+            false
+        } else {
+            walk_search(
+                &resolved2,
+                &matcher,
+                glob.as_ref(),
+                context,
+                &mut files_scanned,
+                &mut hits,
+            )
+        };
         let truncated_hits = hits.len() >= MAX_SEARCH_HITS;
-        SearchResult {
+        Ok(SearchResult {
             hits,
             files_scanned,
             truncated_hits,
             truncated_scan,
             injection_warning: None,
-        }
+        })
     })
     .await
-    .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    .map_err(|e| err_string(ToolError::io(e.to_string())))??;
     // Sec re-review M-NEW-5: search hits are primary input back to the
     // agent loop. Files under workspace are theoretically user-owned but
     // `read_file` results are scanned and consistency matters — wrap
@@ -2070,6 +2071,8 @@ enum HunkLine {
 
 struct Hunk {
     old_start: usize,
+    /// The old-file length the `@@` header states, when it states one.
+    old_len: Option<usize>,
     lines: Vec<HunkLine>,
 }
 
@@ -2217,10 +2220,70 @@ fn parse_hunk_old_start(line: &str) -> Result<usize, String> {
         .map_err(|_| format!("malformed hunk header: {line}"))
 }
 
+/// The old and new line counts of a `@@ -a[,b] +c[,d] @@` header (a count
+/// left out is 1), or `None` for any other shape. `patch-headers.ts` reads
+/// them the same way.
+fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+    fn number(s: &str) -> Option<usize> {
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse().unwrap_or(usize::MAX))
+    }
+    fn count(range: &str) -> Option<usize> {
+        match range.split_once(',') {
+            Some((start, len)) => number(start).and(number(len)),
+            None => number(range).map(|_| 1),
+        }
+    }
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    Some((count(old)?, count(new)?))
+}
+
+/// The patch's lines, each marked `true` when it is hunk body by the `@@`
+/// counts: there `--- x` removes `-- x` and `+++ x` adds `++ x`. A `---`,
+/// `+++`, `@@` run is read as the next file even then, in case the counts were
+/// written too high. `readPatchHeaders` in `patch-headers.ts` follows the same
+/// rules.
+fn marked_patch_lines(diff: &str) -> Vec<(&str, bool)> {
+    let lines: Vec<&str> = patch_lines(diff).collect();
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, &line) in lines.iter().enumerate() {
+        if old > 0 || new > 0 {
+            let next_file = line.starts_with("--- ")
+                && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "))
+                && lines.get(i + 2).is_some_and(|l| l.starts_with("@@"));
+            let body = if line.starts_with('-') && old > 0 && !next_file {
+                old -= 1;
+                true
+            } else if line.starts_with('+') && new > 0 {
+                new -= 1;
+                true
+            } else if line.is_empty() || line.starts_with(' ') {
+                old = old.saturating_sub(1);
+                new = new.saturating_sub(1);
+                true
+            } else {
+                line.starts_with('\\')
+            };
+            if body {
+                out.push((line, true));
+                continue;
+            }
+            (old, new) = (0, 0);
+        }
+        if line.starts_with("@@") {
+            (old, new) = hunk_counts(line).unwrap_or((0, 0));
+        }
+        out.push((line, false));
+    }
+    out
+}
+
 fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
     let mut files: Vec<FilePatch> = Vec::new();
     let mut cur: Option<FilePatch> = None;
-    for line in patch_lines(diff) {
+    for (line, in_hunk) in marked_patch_lines(diff) {
         if line.starts_with("diff --git ") {
             if let Some(f) = cur.take() {
                 files.push(f);
@@ -2232,7 +2295,10 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
             });
             continue;
         }
-        let header = header_path(line).transpose()?;
+        let header = match in_hunk {
+            true => None,
+            false => header_path(line).transpose()?,
+        };
         if let Some((HeaderSide::Old, path)) = header {
             match cur.as_mut() {
                 // Fill the slot opened by a preceding `diff --git`.
@@ -2264,6 +2330,7 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, String> {
                 .ok_or_else(|| "hunk @@ appears before any file header".to_string())?;
             f.hunks.push(Hunk {
                 old_start,
+                old_len: hunk_counts(line).map(|c| c.0),
                 lines: Vec::new(),
             });
             continue;
@@ -2300,6 +2367,11 @@ fn split_lines(s: &str) -> Vec<String> {
     s.split('\n').map(|l| l.to_string()).collect()
 }
 
+/// A line without the `\r` of a CRLF ending. Patch lines have none.
+fn without_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 /// Find where `needle` (the hunk's context+removed lines, in order) matches in
 /// `orig` at or after `from`, at the diff's hinted `expected` position.
 ///
@@ -2317,7 +2389,8 @@ fn locate_hunk(orig: &[String], from: usize, expected: usize, needle: &[String])
         return None;
     }
     let last = orig.len() - needle.len();
-    let matches_at = |pos: usize| (0..needle.len()).all(|k| orig[pos + k] == needle[k]);
+    let matches_at =
+        |pos: usize| (0..needle.len()).all(|k| without_cr(&orig[pos + k]) == needle[k]);
     let exp = expected.max(from);
     if exp <= last && matches_at(exp) {
         return Some(exp);
@@ -2337,7 +2410,18 @@ fn locate_hunk(orig: &[String], from: usize, expected: usize, needle: &[String])
 
 /// Apply one file's hunks to `orig` lines, returning the new lines. Exact match
 /// only — any context/removed line that doesn't match the file fails the apply.
+/// Line endings are not compared: kept lines keep theirs, and added lines take
+/// the file's.
 fn apply_file_hunks(orig: &[String], hunks: &[Hunk]) -> Result<Vec<String>, String> {
+    let ended = &orig[..orig.len().saturating_sub(1)];
+    let crlf = ended.iter().filter(|l| l.ends_with('\r')).count() * 2 > ended.len();
+    // The last element has no `\n` after it, so it takes no `\r` either.
+    let bare_end = crlf && orig.last().is_some_and(|l| !l.ends_with('\r'));
+    let mut orig = orig.to_vec();
+    if let Some(last) = orig.last_mut().filter(|l| bare_end && !l.is_empty()) {
+        last.push('\r');
+    }
+    let orig = orig.as_slice();
     let mut out: Vec<String> = Vec::new();
     let mut idx = 0usize;
     for (hi, h) in hunks.iter().enumerate() {
@@ -2349,7 +2433,11 @@ fn apply_file_hunks(orig: &[String], hunks: &[Hunk]) -> Result<Vec<String>, Stri
                 HunkLine::Add(_) => None,
             })
             .collect();
-        let expected = h.old_start.saturating_sub(1);
+        // A range of no old lines names the line to insert after.
+        let expected = match h.old_len {
+            Some(0) if needle.is_empty() => h.old_start,
+            _ => h.old_start.saturating_sub(1),
+        };
         let pos = locate_hunk(orig, idx, expected, &needle).ok_or_else(|| {
             format!(
                 "hunk #{} does not match the file (context/removed lines not found)",
@@ -2361,14 +2449,14 @@ fn apply_file_hunks(orig: &[String], hunks: &[Hunk]) -> Result<Vec<String>, Stri
         for hl in &h.lines {
             match hl {
                 HunkLine::Context(s) => {
-                    if orig.get(o) != Some(s) {
+                    if orig.get(o).map(|l| without_cr(l)) != Some(s.as_str()) {
                         return Err(format!("hunk #{} context drift at line {}", hi + 1, o + 1));
                     }
-                    out.push(s.clone());
+                    out.push(orig[o].clone());
                     o += 1;
                 }
                 HunkLine::Del(s) => {
-                    if orig.get(o) != Some(s) {
+                    if orig.get(o).map(|l| without_cr(l)) != Some(s.as_str()) {
                         return Err(format!(
                             "hunk #{} removed-line drift at line {}",
                             hi + 1,
@@ -2377,12 +2465,16 @@ fn apply_file_hunks(orig: &[String], hunks: &[Hunk]) -> Result<Vec<String>, Stri
                     }
                     o += 1;
                 }
+                HunkLine::Add(s) if crlf => out.push(format!("{s}\r")),
                 HunkLine::Add(s) => out.push(s.clone()),
             }
         }
         idx = o;
     }
     out.extend_from_slice(&orig[idx..]);
+    if let Some(last) = out.last_mut().filter(|l| bare_end && l.ends_with('\r')) {
+        last.pop();
+    }
     Ok(out)
 }
 
@@ -2570,6 +2662,80 @@ mod tests {
     use super::super::workspace::{get_workspace_root, set_root_for_tests, WS_TEST_LOCK};
     use super::*;
 
+    fn patched(orig: &str, diff: &str) -> String {
+        let patches = parse_unified_diff(diff).unwrap();
+        apply_file_hunks(&split_lines(orig), &patches[0].hunks)
+            .unwrap()
+            .join("\n")
+    }
+
+    #[test]
+    fn apply_patch_reads_header_like_lines_inside_a_hunk_as_lines() {
+        let diff =
+            "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++ new note\n select 1;\n\
+                    --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        let patches = parse_unified_diff(diff).unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[1].new_path, "b.txt");
+        assert_eq!(
+            patched("-- old note\nselect 1;\n", diff),
+            "++ new note\nselect 1;\n"
+        );
+    }
+
+    #[test]
+    fn apply_patch_inserts_after_the_line_an_empty_old_range_names() {
+        let diff = "--- a/x\n+++ b/x\n@@ -3,0 +4 @@\n+new\n";
+        assert_eq!(patched("a\nb\nc\nd\n", diff), "a\nb\nc\nnew\nd\n");
+        let top = "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+new\n";
+        assert_eq!(patched("a\n", top), "new\na\n");
+    }
+
+    #[test]
+    fn apply_patch_keeps_crlf_endings() {
+        let diff = "--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n a\n-b\n+B\n+c\n";
+        assert_eq!(patched("a\r\nb\r\n", diff), "a\r\nB\r\nc\r\n");
+        assert_eq!(patched("a\r\nb", diff), "a\r\nB\r\nc");
+        let append = "--- a/x\n+++ b/x\n@@ -2,0 +3 @@\n+c\n";
+        assert_eq!(patched("a\r\nb\r\n", append), "a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn read_file_pages_through_a_large_text_file() {
+        let _g = WS_TEST_LOCK.lock();
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        set_root_for_tests(Some(root.to_string_lossy().into())).unwrap();
+        let file = root.join("big.log");
+        std::fs::write(&file, "needle line\n".repeat(60_000)).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = rt.block_on(read_file(path.clone(), Some(600_000), None));
+        let found = rt.block_on(search_files(path, "needle".into(), None, None, None));
+        std::fs::write(&file, vec![b'a'; MAX_SEARCH_FILE_BYTES + 1]).unwrap();
+        let too_big = rt.block_on(search_files(
+            file.to_string_lossy().into_owned(),
+            "a".into(),
+            None,
+            None,
+            None,
+        ));
+        set_root_for_tests(None).unwrap();
+        let read = read.unwrap();
+        assert!(!read.binary);
+        assert!(read.content.contains("needle line"));
+        assert!(read.next_offset.is_some());
+        let found = found.unwrap();
+        assert_eq!(found.files_scanned, 1);
+        assert_eq!(found.hits.len(), MAX_SEARCH_HITS);
+        assert!(too_big
+            .err()
+            .is_some_and(|e| e.contains("larger than 2 MiB")));
+    }
+
     #[test]
     fn apply_patch_modifies_middle_line() {
         let orig = "alpha\nbravo\ncharlie\n";
@@ -2645,7 +2811,11 @@ mod tests {
             serde_json::from_str(include_str!("../../patch-header-fixture.json")).unwrap();
         for c in fixture["cases"].as_array().unwrap() {
             let (name, patch) = (c["name"].as_str().unwrap(), c["patch"].as_str().unwrap());
-            let read: Result<Vec<_>, String> = patch_lines(patch).filter_map(header_path).collect();
+            let read: Result<Vec<_>, String> = marked_patch_lines(patch)
+                .into_iter()
+                .filter(|(_, body)| !body)
+                .filter_map(|(line, _)| header_path(line))
+                .collect();
             if c["unreadable"].as_bool() == Some(true) {
                 assert!(read.is_err(), "{name}");
                 assert!(parse_unified_diff(patch).is_err(), "{name}");
@@ -3753,14 +3923,24 @@ mod tests {
     }
 
     #[test]
-    fn name_matches_glob_wildcards() {
-        assert!(name_matches_glob("foo.ts", "*.ts"));
-        assert!(name_matches_glob("README.md", "*.md"));
-        assert!(name_matches_glob("config", "config"));
-        assert!(name_matches_glob("config.json", "config*"));
-        assert!(name_matches_glob("anything", "*"));
-        assert!(name_matches_glob("anything", ""));
-        assert!(!name_matches_glob("foo.ts", "*.rs"));
+    fn search_glob_patterns() {
+        let hit = |glob: &str, path: &str| {
+            matches_search_glob(search_glob(glob).unwrap().as_ref(), Path::new(path))
+        };
+        assert!(hit("*.ts", "foo.ts"));
+        assert!(hit("*.ts", "src/deep/foo.ts"));
+        assert!(hit("config", "config"));
+        assert!(hit("config*", "config.json"));
+        assert!(hit("*", "anything"));
+        assert!(hit("", "anything"));
+        assert!(!hit("*.rs", "foo.ts"));
+        assert!(hit("**/*.ts", "foo.ts"));
+        assert!(hit("**/*.ts", "src/deep/foo.ts"));
+        assert!(hit("*.{ts,tsx}", "src/a.tsx"));
+        assert!(hit("src/**/*.ts", "src/a/b.ts"));
+        assert!(!hit("src/**/*.ts", "lib/b.ts"));
+        assert!(!hit("src/*.ts", "src/a/b.ts"));
+        assert!(search_glob("a{b").is_err());
     }
 
     #[test]
@@ -3770,17 +3950,6 @@ mod tests {
         assert!(looks_binary(b"\x7fELF\x02"));
         assert!(looks_binary(b"some\0text"));
         assert!(!looks_binary(&[]));
-    }
-
-    #[test]
-    fn looks_binary_with_size_short_circuits_on_large_files() {
-        // Even pure-ASCII content is flagged binary once the file is
-        // materially larger than the per-call read cap — protects against
-        // slurping a multi-MiB log/minified bundle just to truncate.
-        let ascii = b"abcd";
-        assert!(!looks_binary_with_size(ascii, 1024));
-        assert!(!looks_binary_with_size(ascii, BINARY_SIZE_THRESHOLD));
-        assert!(looks_binary_with_size(ascii, BINARY_SIZE_THRESHOLD + 1));
     }
 
     #[test]
