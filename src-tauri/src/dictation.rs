@@ -28,7 +28,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use block2::RcBlock;
@@ -63,7 +63,70 @@ struct ActiveSession {
 // classes is the documented Apple pattern; all access is mutex-serialized.
 unsafe impl Send for ActiveSession {}
 
-static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
+static SESSION: Mutex<Slot<ActiveSession>> = Mutex::new(Slot(None));
+/// The number of the newest session. A result handler with an older number
+/// says nothing, so a replaced session cannot end the one that replaced it.
+static LATEST: AtomicU64 = AtomicU64::new(0);
+
+/// The one live session and its number. `S` stands in for the system objects.
+struct Slot<S>(Option<(u64, S)>);
+
+impl<S> Slot<S> {
+    /// Number a new session and hand back the one it replaces. Keep the lock
+    /// until [`Slot::put`], so two starts cannot both fill the slot.
+    fn claim(&mut self, latest: &AtomicU64) -> (u64, Option<S>) {
+        let id = latest.fetch_add(1, Ordering::AcqRel) + 1;
+        (id, self.take())
+    }
+
+    fn put(&mut self, id: u64, session: S) {
+        self.0 = Some((id, session));
+    }
+
+    fn take(&mut self) -> Option<S> {
+        self.0.take().map(|(_, s)| s)
+    }
+
+    /// The live session, only if it still is session `id`.
+    fn take_own(&mut self, id: u64) -> Option<S> {
+        if self.0.as_ref().is_some_and(|(live, _)| *live == id) {
+            self.take()
+        } else {
+            None
+        }
+    }
+
+    fn get(&self) -> Option<&S> {
+        self.0.as_ref().map(|(_, s)| s)
+    }
+}
+
+/// Release the microphone of a session: tap off, engine stopped.
+fn close_mic(s: &ActiveSession) {
+    s.stopping.store(true, Ordering::Release);
+    unsafe {
+        s.input.removeTapOnBus(0);
+        s.engine.stop();
+    }
+}
+
+/// Release session `id` once the recognizer has ended it by itself. On its
+/// own thread: the caller is the recognizer's result handler, which may run
+/// while [`start`] still holds the slot.
+fn release_ended(id: u64) {
+    std::thread::spawn(move || {
+        let ended = SESSION.lock().take_own(id);
+        if let Some(s) = ended {
+            close_mic(&s);
+        }
+    });
+}
+
+/// False for the format of a Mac without an input device. Installing a tap
+/// with it raises an Objective-C exception, which ends the app.
+fn input_usable(sample_rate: f64, channels: u32) -> bool {
+    sample_rate > 0.0 && channels > 0
+}
 
 /// Everything heard in one session. After a pause the recognizer finishes the
 /// utterance and reports the next one from an empty text, so the finished ones
@@ -107,7 +170,11 @@ impl Transcript {
         if self.finished {
             // Some recognizers go on from the finished text, or send it once
             // more with corrections: most of it is then still there.
-            return same * 2 < old.len() || new.len() + 1 < old.len();
+            // A shorter text must keep more than half: the first word of the next
+            // sentence may repeat the first word of a short one.
+            return same * 2 < old.len()
+                || new.len() + 1 < old.len()
+                || (new.len() < old.len() && same * 2 <= old.len());
         }
         // Not marked as finished: a correction changes a few words, it does
         // not drop most of them and begin with another one.
@@ -333,21 +400,18 @@ where
 /// that the rule no longer allows, and tell the window why.
 fn route_changed() {
     let mut slot = SESSION.lock();
-    let Some(why) = slot.as_ref().and_then(|s| server_stop_reason(s.server)) else {
+    let Some(why) = slot.get().and_then(|s| server_stop_reason(s.server)) else {
         return;
     };
     let Some(s) = slot.take() else {
         return;
     };
+    LATEST.fetch_add(1, Ordering::AcqRel);
     drop(slot);
     // The reason goes first, so the window shows it rather than a plain end.
     emit_error(&s.app, &why);
-    s.stopping.store(true, Ordering::Release);
-    unsafe {
-        s.input.removeTapOnBus(0);
-        s.engine.stop();
-        s.task.cancel();
-    }
+    close_mic(&s);
+    unsafe { s.task.cancel() };
 }
 
 /// Start a dictation session. Idempotent-ish: a second start while one is
@@ -385,6 +449,9 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
         let engine = AVAudioEngine::new();
         let input: Retained<AVAudioInputNode> = engine.inputNode();
         let format = input.inputFormatForBus(0);
+        if !input_usable(format.sampleRate(), format.channelCount()) {
+            return Err("speech-unavailable: no microphone is connected".into());
+        }
 
         // Mic buffers → recognition request. Runs on the audio render thread.
         let tap_request = request.clone();
@@ -418,6 +485,13 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
             return Err(why);
         }
 
+        // A start that ran alongside this one may have filled the slot.
+        let (id, replaced) = slot.claim(&LATEST);
+        if let Some(old) = replaced {
+            close_mic(&old);
+            old.task.cancel();
+        }
+
         let stopping = Arc::new(AtomicBool::new(false));
         let handler_app = app.clone();
         let handler_stopping = stopping.clone();
@@ -425,6 +499,9 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
         let handler = RcBlock::new(
             move |result: *mut objc2_speech::SFSpeechRecognitionResult,
                   error: *mut objc2_foundation::NSError| {
+                if LATEST.load(Ordering::Acquire) != id {
+                    return;
+                }
                 if let Some(result) = result.as_ref() {
                     let text = result.bestTranscription().formattedString().to_string();
                     let last = result.isFinal();
@@ -434,6 +511,7 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
                     let _ = handler_app.emit("dictation-partial", whole);
                     if last {
                         let _ = handler_app.emit("dictation-end", ());
+                        release_ended(id);
                         return;
                     }
                 }
@@ -446,21 +524,25 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
                     } else {
                         emit_error(&handler_app, &error.localizedDescription().to_string());
                     }
+                    release_ended(id);
                 }
             },
         );
         let task: Retained<SFSpeechRecognitionTask> =
             recognizer.recognitionTaskWithRequest_resultHandler(&request, &handler);
 
-        *slot = Some(ActiveSession {
-            engine,
-            input,
-            request,
-            task,
-            stopping,
-            server,
-            app,
-        });
+        slot.put(
+            id,
+            ActiveSession {
+                engine,
+                input,
+                request,
+                task,
+                stopping,
+                server,
+                app,
+            },
+        );
     }
     Ok(())
 }
@@ -471,13 +553,17 @@ pub fn stop() {
 }
 
 fn stop_internal(graceful: bool) {
-    let Some(s) = SESSION.lock().take() else {
+    let mut slot = SESSION.lock();
+    if !graceful {
+        // A new start follows: nothing from an earlier session may reach it.
+        LATEST.fetch_add(1, Ordering::AcqRel);
+    }
+    let Some(s) = slot.take() else {
         return;
     };
-    s.stopping.store(true, Ordering::Release);
+    drop(slot);
+    close_mic(&s);
     unsafe {
-        s.input.removeTapOnBus(0);
-        s.engine.stop();
         if graceful {
             // Let the recognizer flush a final result for audio already
             // captured; the result handler emits dictation-end.
@@ -534,6 +620,41 @@ mod tests {
             ]),
             "The weather is sunny today The frog swims"
         );
+    }
+
+    #[test]
+    fn a_short_sentence_is_kept_when_the_next_begins_with_the_same_word() {
+        assert_eq!(
+            heard(&[("I agree", true), ("I", false), ("I will send it", false)]),
+            "I agree I will send it"
+        );
+    }
+
+    #[test]
+    fn a_session_is_released_only_by_its_own_number() {
+        let latest = AtomicU64::new(0);
+        let mut slot = Slot(None);
+        let (first, none) = slot.claim(&latest);
+        assert!(none.is_none());
+        slot.put(first, "first");
+        // A second start replaces the live session and outnumbers it.
+        let (second, replaced) = slot.claim(&latest);
+        assert_eq!(replaced, Some("first"));
+        slot.put(second, "second");
+        assert_ne!(latest.load(Ordering::Acquire), first);
+        // The replaced session ending by itself leaves the new one alone.
+        assert_eq!(slot.take_own(first), None);
+        assert_eq!(slot.get(), Some(&"second"));
+        assert_eq!(slot.take_own(second), Some("second"));
+        assert!(slot.get().is_none());
+    }
+
+    #[test]
+    fn a_mac_without_a_microphone_gets_no_tap() {
+        assert!(!input_usable(0.0, 0));
+        assert!(!input_usable(0.0, 1));
+        assert!(!input_usable(48_000.0, 0));
+        assert!(input_usable(48_000.0, 1));
     }
 
     #[test]

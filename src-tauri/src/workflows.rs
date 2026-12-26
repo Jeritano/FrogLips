@@ -125,7 +125,7 @@ pub(crate) fn ensure_card_fired_workflow_id_column(conn: &Connection) -> Result<
 
 /// Parse the leading run of digits before the first `:` out of a card_key.
 /// Returns `None` if the key has no `:` or the prefix is not a positive
-/// integer. Used by the v9 migration backfill.
+/// integer.
 fn parse_workflow_id_prefix(key: &str) -> Option<i64> {
     let (head, _) = key.split_once(':')?;
     head.parse::<i64>().ok()
@@ -782,10 +782,8 @@ pub fn parse_schedule(raw: &str) -> Option<Schedule> {
             return None;
         }
         let local_unix = civil_to_local_unix(year, month, day, hh, mm, ss)?;
-        // Components are LOCAL wall-clock: subtract the machine offset at that
-        // instant to recover the true UTC unix timestamp.
-        let ts = local_unix - local_utc_offset_secs(local_unix);
-        return Some(Schedule::At(ts));
+        // Components are LOCAL wall-clock.
+        return Some(Schedule::At(local_wall_to_unix(local_unix)));
     }
     None
 }
@@ -825,15 +823,6 @@ fn local_weekday(local_secs: i64) -> u8 {
     (days + 4).rem_euclid(7) as u8
 }
 
-/// Decide whether a schedule is due at `now` (unix seconds), given the unix
-/// time it last fired (`last_fired`, `None` if never).
-///
-/// `Every(n)`: due when at least `n` seconds have elapsed since `last_fired`.
-/// A never-fired interval card is *not* due immediately — it fires one window
-/// after first being seen (handled by the caller seeding `last_fired = now`).
-///
-/// `Daily(m)`: due when `now` is at/after today's `m`-th minute and the card
-/// has not already fired within the current day's window.
 /// Current machine UTC offset in seconds (east of UTC positive) for the given
 /// unix timestamp, via libc `localtime_r().tm_gmtoff`. Returns 0 (UTC) if the
 /// call fails. Used to interpret `daily HH:MM` in the user's LOCAL wall clock.
@@ -856,7 +845,44 @@ fn local_utc_offset_secs(_now: i64) -> i64 {
     0
 }
 
-/// UTC-based scheduling predicate. Thin wrapper over
+/// The unix time of a local wall-clock time, given as the seconds it would be
+/// in UTC. Uses the offset in effect at that time, not the one in effect now,
+/// so a time on the far side of a clock change is right. A time that happens
+/// twice gives one instant; a skipped one moves past the gap.
+#[cfg(unix)]
+fn local_wall_to_unix(wall: i64) -> i64 {
+    // SAFETY: gmtime_r fills a zeroed `tm` we own, and mktime only reads and
+    // normalizes that same struct.
+    unsafe {
+        let t = wall as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::gmtime_r(&t, &mut tm).is_null() {
+            return wall;
+        }
+        tm.tm_isdst = -1;
+        match libc::mktime(&mut tm) {
+            -1 => wall - local_utc_offset_secs(wall),
+            unix => unix as i64,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn local_wall_to_unix(wall: i64) -> i64 {
+    wall
+}
+
+/// Decide whether a schedule is due at `now` (unix seconds), given the unix
+/// time it last fired (`last_fired`, `None` if never).
+///
+/// `Every(n)`: due when at least `n` seconds have elapsed since `last_fired`.
+/// A never-fired interval card is *not* due immediately — it fires one window
+/// after first being seen (handled by the caller seeding `last_fired = now`).
+///
+/// `Daily(m)`: due when `now` is at/after today's `m`-th minute and the card
+/// has not already fired within the current day's window.
+///
+/// This form is the UTC one: a thin wrapper over
 /// [`schedule_is_due_at_offset`] with a zero offset — preserves the original
 /// pure, deterministic contract used by the unit tests. The live scheduler
 /// uses the offset-aware variant so `daily HH:MM` fires in local time, so in
@@ -878,6 +904,20 @@ pub fn schedule_is_due_at_offset(
     last_fired: Option<i64>,
     offset_secs: i64,
 ) -> bool {
+    schedule_is_due_with(sched, now, last_fired, offset_secs, |wall| {
+        wall - offset_secs
+    })
+}
+
+/// [`schedule_is_due_at_offset`] where `offset_secs` (in effect at `now`) only
+/// names the local day, and `to_unix` converts that day's wall-clock target.
+fn schedule_is_due_with(
+    sched: Schedule,
+    now: i64,
+    last_fired: Option<i64>,
+    offset_secs: i64,
+    to_unix: impl Fn(i64) -> i64,
+) -> bool {
     match sched {
         Schedule::Every(interval) => match last_fired {
             Some(last) => now.saturating_sub(last) >= interval,
@@ -892,7 +932,7 @@ pub fn schedule_is_due_at_offset(
             // time. With offset 0 this collapses to the original UTC math.
             let local_now = now + offset_secs;
             let local_day_start = local_now - local_now.rem_euclid(86_400);
-            let target = (local_day_start + minute_of_day * 60) - offset_secs;
+            let target = to_unix(local_day_start + minute_of_day * 60);
             if now < target {
                 return false;
             }
@@ -917,7 +957,7 @@ pub fn schedule_is_due_at_offset(
             if (days & (1u8 << weekday)) == 0 {
                 return false;
             }
-            let target = (local_day_start + minute_of_day * 60) - offset_secs;
+            let target = to_unix(local_day_start + minute_of_day * 60);
             if now < target {
                 return false;
             }
@@ -964,6 +1004,45 @@ const SCAN_INTERVAL_SECS: u64 = 30;
 /// deleted workflow's rows never linger long; this cap only governs the idle
 /// case. 20 ticks ≈ every 10 minutes.
 const IDLE_PRUNE_EVERY_N_SCANS: u64 = 20;
+
+/// What one scan does with a scheduled card.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CardStep {
+    /// A first fire time to record, so the card is not due for the past.
+    seed: Option<i64>,
+    /// Emit the trigger and record the card as fired now.
+    fire: bool,
+}
+
+/// `fresh` is a card first seen, or one whose schedule was just edited;
+/// `saved_at` is when its workflow was last saved. `listening` is false while
+/// there is no window to start runs: a due card then stays due.
+///
+/// A fresh interval card waits one full window. A fresh daily or weekly card
+/// counts from the save, so a time that had already passed then waits for the
+/// next one. `At` is never seeded: a past one-shot still runs once.
+fn card_step(
+    sched: Schedule,
+    now: i64,
+    last_fired: Option<i64>,
+    fresh: bool,
+    saved_at: i64,
+    listening: bool,
+    offset_secs: i64,
+    to_unix: impl Fn(i64) -> i64,
+) -> CardStep {
+    let seed = match sched {
+        Schedule::Every(_) if fresh => Some(now),
+        Schedule::Daily(_) | Schedule::Weekly { .. } if fresh => Some(saved_at.min(now)),
+        _ => None,
+    };
+    let last = seed.or(last_fired);
+    let fire = listening && schedule_is_due_with(sched, now, last, offset_secs, to_unix);
+    CardStep { seed, fire }
+}
+
+/// The window that starts scheduled runs. Events sent without it are lost.
+const RUNNER_WINDOW: &str = "main";
 
 /// A workflow's extracted schedule, cached so the hot scan does not re-parse the
 /// `graph_json` blob on every 30s tick. `updated_at` is the invalidation key:
@@ -1013,12 +1092,23 @@ fn extract_schedules(graph_json: &str) -> Vec<(String, Schedule)> {
     out
 }
 
+/// The ids of cards whose schedule differs from the cached one.
+fn edited_cards(
+    old: &[(String, Schedule)],
+    new: &[(String, Schedule)],
+) -> std::collections::HashSet<String> {
+    new.iter()
+        .filter(|(id, sched)| old.iter().any(|(o, s)| o == id && s != sched))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// One scheduler scan: load every workflow's lightweight schedule row, resolve
 /// its parsed schedules (from `cache`, re-parsing only rows whose `updated_at`
 /// changed), and for each due card emit `workflow-trigger`. `last_fired` tracks
 /// the last unix time a card fired (keyed by `"<workflow_id>:<card_id>"`) so an
-/// interval card fires once per window, not every scan. Newly-seen interval
-/// cards are seeded with `now` so their first fire lands a full window later.
+/// interval card fires once per window, not every scan. See [`card_step`] for
+/// new and edited cards.
 ///
 /// `scans_since_prune` is incremented and reset here to throttle the idle
 /// disk-prune (see `IDLE_PRUNE_EVERY_N_SCANS`).
@@ -1029,8 +1119,9 @@ fn scheduler_scan(
     scans_since_prune: &mut u64,
     now: i64,
 ) {
-    use tauri::Emitter;
+    use tauri::{Emitter, Manager};
 
+    let listening = app.get_webview_window(RUNNER_WINDOW).is_some();
     let rows = match list_workflow_schedule_rows() {
         Ok(w) => w,
         Err(e) => {
@@ -1058,6 +1149,8 @@ fn scheduler_scan(
     // `seen`) must be skipped — pruning against a partial `seen` would delete
     // valid persisted fire records for not-yet-scanned live cards.
     let mut scan_complete = true;
+    // Workflows whose graph could not be read: their fire times are kept.
+    let mut unread: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
     for row in &rows {
         // Bug (review 2026-06-13, low): bail out of a long scan promptly if a
@@ -1078,6 +1171,8 @@ fn scheduler_scan(
         // edited schedule takes effect on the next scan without re-parsing every
         // unchanged blob every tick.
         let hit = matches!(cache.get(&row.id), Some(c) if c.updated_at == row.updated_at);
+        // Cards whose schedule this save changed; they start over like new ones.
+        let mut edited: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !hit {
             // Cache miss: this workflow was edited (or is new) since we last
             // parsed it — only NOW do we pay to read + parse its graph_json.
@@ -1089,9 +1184,14 @@ fn scheduler_scan(
                         "scheduler could not read workflow graph_json",
                         serde_json::json!({ "id": row.id, "error": e.to_string() }),
                     );
-                    Vec::new()
+                    // Not cached, so the next scan reads it again.
+                    unread.insert(row.id);
+                    continue;
                 }
             };
+            if let Some(old) = cache.get(&row.id) {
+                edited = edited_cards(&old.cards, &cards);
+            }
             cache.insert(
                 row.id,
                 CachedSchedules {
@@ -1109,26 +1209,27 @@ fn scheduler_scan(
             let key = format!("{}:{}", row.id, card_id);
             seen.insert(key.clone());
 
-            // Seed a never-seen interval card so its first fire lands one full
-            // window from now rather than immediately. Persisted so a restart
-            // does not reset the window. Gated to `Every` ON PURPOSE: `Daily`
-            // anchors to a wall-clock time, and `At` is a one-shot — seeding
-            // last_fired=now for an `At` whose ts is already past would make it
-            // satisfy `last_fired >= ts` and NEVER fire. Do not broaden this.
-            if matches!(sched, Schedule::Every(_)) && !last_fired.contains_key(&key) {
-                last_fired.insert(key.clone(), now);
-                pending_persist.push((key, row.id, now));
-                continue;
+            let last = last_fired.get(&key).copied();
+            let step = card_step(
+                sched,
+                now,
+                last,
+                last.is_none() || edited.contains(card_id),
+                row.updated_at,
+                listening,
+                tz_offset,
+                local_wall_to_unix,
+            );
+            // Seeds and fires are persisted so a restart does not reset a
+            // window or fire a `daily HH:MM` card twice in a day. If the
+            // write fails the in-memory mark still holds for this process.
+            if let Some(seed) = step.seed {
+                last_fired.insert(key.clone(), seed);
+                pending_persist.push((key.clone(), row.id, seed));
             }
 
-            if schedule_is_due_at_offset(sched, now, last_fired.get(&key).copied(), tz_offset) {
+            if step.fire {
                 last_fired.insert(key.clone(), now);
-                // Queue the fire time so a `daily HH:MM` card cannot multi-fire
-                // across app restarts within the same day. The in-memory insert
-                // above prevents re-fire within THIS process; the persist (run
-                // once at end of tick) guards the restart window. If it fails we
-                // keep the in-memory mark (no 30s re-fire spam) but log loudly
-                // so the residual restart-re-fire risk is diagnosable.
                 pending_persist.push((key, row.id, now));
                 // RACE (LOW): `row` is a snapshot from the start of this scan; a
                 // concurrent `delete_workflow` could remove the workflow between
@@ -1161,6 +1262,13 @@ fn scheduler_scan(
         return;
     }
 
+    seen.extend(
+        last_fired
+            .keys()
+            .filter(|k| parse_workflow_id_prefix(k).is_some_and(|id| unread.contains(&id)))
+            .cloned(),
+    );
+
     // Drop cache entries for workflows that no longer exist so the cache can't
     // grow unbounded across a long app session.
     cache.retain(|id, _| live_ids.contains(id));
@@ -1184,7 +1292,7 @@ fn scheduler_scan(
 
 /// Start the app-lifetime workflow scheduler. Spawns a tokio task that scans
 /// every ~30s for due cards and emits `workflow-trigger`. Runs only while the
-/// app is open — the per-card timer state lives in memory and is not persisted.
+/// app is open; each card's last fire time is kept in `workflow_card_fired`.
 ///
 /// `shutdown` is the app-level `Notify` flipped on `RunEvent::Exit`; the loop
 /// `select!`s on it so the task exits promptly on app exit instead of being
@@ -1875,6 +1983,105 @@ mod tests {
         assert_eq!(parse_schedule("at 2027-01-15T09:30:00:00"), None);
         assert_eq!(parse_schedule("at 2027-1-15-09T09:30"), None);
         assert_eq!(parse_schedule("at "), None);
+    }
+
+    /// One scan of a card under a fixed UTC clock.
+    fn step(sched: &str, now: i64, last: Option<i64>, saved: i64, listening: bool) -> CardStep {
+        card_step(
+            parse_schedule(sched).unwrap(),
+            now,
+            last,
+            last.is_none(),
+            saved,
+            listening,
+            0,
+            |wall| wall,
+        )
+    }
+
+    #[test]
+    fn a_new_daily_or_weekly_card_waits_for_a_time_after_its_save() {
+        let day = 19_675 * 86_400;
+        let saved = day + 15 * 3600;
+        // 09:00 had passed when the card was saved at 15:00.
+        let first = step("daily 09:00", saved + 20, None, saved, true);
+        assert_eq!(
+            first,
+            CardStep {
+                seed: Some(saved),
+                fire: false
+            }
+        );
+        let next = day + 86_400 + 9 * 3600;
+        assert!(step("daily 09:00", next, first.seed, saved, true).fire);
+        let week = "weekly sun,mon,tue,wed,thu,fri,sat 09:00";
+        assert!(!step(week, saved + 20, None, saved, true).fire);
+        // A time between the save and the first scan still runs.
+        let soon = step("daily 15:00", saved + 20, None, saved - 10, true);
+        assert!(soon.fire);
+    }
+
+    #[test]
+    fn an_edited_schedule_is_told_apart_from_an_unchanged_one() {
+        let card = |id: &str, s: &str| (id.to_string(), parse_schedule(s).unwrap());
+        let old = [card("a", "daily 18:00"), card("b", "every 5m")];
+        let new = [
+            card("a", "daily 09:00"),
+            card("b", "every 5m"),
+            card("c", "daily 09:00"),
+        ];
+        let edited = edited_cards(&old, &new);
+        assert_eq!(edited.into_iter().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_due_card_stays_due_while_no_window_can_start_it() {
+        let at = "at 2027-01-15T09:30";
+        let Schedule::At(ts) = parse_schedule(at).unwrap() else {
+            panic!("not an at schedule");
+        };
+        let closed = step(at, ts + 30, None, ts - 3600, false);
+        assert_eq!(closed, CardStep::default());
+        assert!(step(at, ts + 60, None, ts - 3600, true).fire);
+        assert!(!step("daily 00:00", 86_400 + 60, Some(0), 0, false).fire);
+    }
+
+    #[test]
+    fn a_target_time_uses_the_offset_in_effect_at_that_time() {
+        // Clocks go back an hour at 02:00 local (01:00 UTC): +2h, then +1h.
+        let day = 19_675 * 86_400;
+        let change = day + 3600;
+        let offset = |now: i64| if now < change { 7200 } else { 3600 };
+        // 01:30 local, taken as its first occurrence.
+        let to_unix = |wall: i64| wall - 7200;
+        let sched = Schedule::Daily(90);
+        let target = day + 90 * 60 - 7200;
+        assert!(schedule_is_due_with(
+            sched,
+            target,
+            Some(target - 86_400),
+            offset(target),
+            to_unix
+        ));
+        // The second 01:30, an hour later, is not another run.
+        let again = target + 3600;
+        assert!(!schedule_is_due_with(
+            sched,
+            again,
+            Some(target),
+            offset(again),
+            to_unix
+        ));
+    }
+
+    #[test]
+    fn local_wall_time_converts_back_from_the_machine_offset() {
+        // Mid-month noons, far from any clock change.
+        for month in [1, 7] {
+            let wall = civil_to_local_unix(2027, month, 15, 12, 0, 0).unwrap();
+            let unix = local_wall_to_unix(wall);
+            assert_eq!(unix + local_utc_offset_secs(unix), wall);
+        }
     }
 
     #[test]
