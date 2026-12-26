@@ -531,7 +531,7 @@ pub fn status() -> Vec<ChannelStatus> {
 fn channel_config(channel: &str) -> Result<(String, HashSet<String>, Value), String> {
     let kc = format!("messaging:{channel}");
     let token = crate::settings::keychain_get(&kc).unwrap_or_default();
-    let m = crate::settings::load().messaging;
+    let m = crate::settings::load_plain().messaging;
     let raw = serde_json::to_value(&m).unwrap_or(Value::Null);
     let chan = raw.get(channel).cloned().unwrap_or(Value::Null);
     let allowed: HashSet<String> = chan
@@ -781,6 +781,17 @@ pub fn save_cursor(channel: &str, cursor: &str) {
     save_state(channel, "cursor", cursor)
 }
 
+/// A cursor saved with the account it belongs to. Another account's cursor is
+/// ignored.
+pub fn load_account_cursor(channel: &str, account: &str) -> Option<String> {
+    let saved = load_cursor(channel)?;
+    let (owner, cursor) = saved.split_once('\n')?;
+    (owner == account).then(|| cursor.to_string())
+}
+pub fn save_account_cursor(channel: &str, account: &str, cursor: &str) {
+    save_cursor(channel, &format!("{account}\n{cursor}"))
+}
+
 /// Largest connector state file read back.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
@@ -824,16 +835,6 @@ pub fn stop(channel: &str) {
     r.seen.retain(|k, _| !k.starts_with(&prefix));
     if let Some(s) = r.status.get_mut(channel) {
         s.running = false;
-    }
-}
-
-/// Stop every running channel. Reserved for an app-shutdown hook; tasks also die
-/// with the process. `#[allow(dead_code)]` until that hook is wired.
-#[allow(dead_code)]
-pub fn stop_all() {
-    let channels: Vec<String> = REG.lock().tasks.keys().cloned().collect();
-    for c in channels {
-        stop(&c);
     }
 }
 

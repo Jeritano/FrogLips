@@ -270,10 +270,10 @@ pub struct MaintenanceConfig {
     /// opt-in command. Default on.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Move messages older than `archive_age_days` to the cold archive DB
-    /// instead of leaving them in the hot DB. Default on (archive, never
-    /// delete — fully recoverable via `db_maintenance_restore_archived`).
-    #[serde(default = "default_true")]
+    /// Move messages older than `archive_age_days` to the cold archive DB,
+    /// which takes them out of their chats. Off unless the file turns it on;
+    /// while off, maintenance puts messages moved earlier back.
+    #[serde(default)]
     pub archive_messages: bool,
     /// Age threshold (days) for archiving a message. Default 365.
     #[serde(default = "default_archive_age_days")]
@@ -320,7 +320,7 @@ impl Default for MaintenanceConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            archive_messages: true,
+            archive_messages: false,
             archive_age_days: default_archive_age_days(),
             active_window_secs: default_active_window_secs(),
             hard_delete_archived: false,
@@ -594,11 +594,15 @@ fn keychain_set(account: &str, key: &str) -> bool {
     }
     let _g = SECRETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if use_keychain_backend() {
-        match security_framework::passwords::set_generic_password(
-            KC_SERVICE,
-            account,
-            key.as_bytes(),
-        ) {
+        // A save repeats every key; one already stored is not written again.
+        let stored = security_framework::passwords::get_generic_password(KC_SERVICE, account)
+            .is_ok_and(|v| v == key.as_bytes());
+        let wrote = if stored {
+            Ok(())
+        } else {
+            security_framework::passwords::set_generic_password(KC_SERVICE, account, key.as_bytes())
+        };
+        match wrote {
             Ok(()) => {
                 // Purge any legacy plaintext copy now the Keychain holds it.
                 let mut map = load_secrets();
@@ -741,7 +745,9 @@ fn keychain_read_cached(
                 // stale 0600-file copy left behind by a migration whose
                 // write_secrets() failed (bug, low).
                 let val = String::from_utf8(bytes).ok().filter(|s| !s.is_empty());
-                if val.is_some() {
+                // A snapshot without this account means there is no copy to
+                // purge, so the file is not read again.
+                if val.is_some() && file_cache.is_none_or(|m| m.contains_key(account)) {
                     let mut map = load_secrets();
                     if map.remove(account).is_some() {
                         let _ = write_secrets(&map);
@@ -1141,6 +1147,12 @@ pub fn load() -> Settings {
         }
     }
     s
+}
+
+/// The settings for a caller that needs no API key: nothing is read from the
+/// secret store, and keys are blank or marked, so never save the result.
+pub fn load_plain() -> Settings {
+    read_disk_settings().unwrap_or_else(load)
 }
 
 /// [`load`] for a load → change → save sequence: fails instead of returning
@@ -1860,6 +1872,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_plain_load_resolves_no_key() {
+        with_tempdir(|dir| {
+            std::fs::write(
+                dir.join("settings.json"),
+                r#"{ "setup_complete": true, "saved_apis": [
+                    { "id": "p1", "name": "n", "base_url": "https://x.example", "api_key": "" }
+                ] }"#,
+            )
+            .unwrap();
+            assert!(keychain_set("api:p1", "sk-plain"));
+            let s = load_plain();
+            assert_eq!(s.setup_complete, Some(true));
+            assert_eq!(s.saved_apis.unwrap()[0].api_key.as_deref(), Some(""));
+            assert_eq!(
+                load().saved_apis.unwrap()[0].api_key.as_deref(),
+                Some("sk-plain")
+            );
+            keychain_delete("api:p1");
+        });
+    }
+
     /// Round-trip the wizard's setup-complete flag through `save → load` to
     /// guarantee the persistence path actually writes + reads the field. This
     /// is the only state the wizard relies on to decide whether to show
@@ -2045,7 +2079,7 @@ mod tests {
             // The agent's effective config is the safe default.
             let eff = s.maintenance.unwrap_or_default();
             assert!(eff.enabled);
-            assert!(eff.archive_messages);
+            assert!(!eff.archive_messages, "moving messages out is opt-in");
             assert!(!eff.auto_vacuum);
             assert!(!eff.hard_delete_archived);
             assert_eq!(eff.archive_age_days, 365);
@@ -2060,7 +2094,7 @@ mod tests {
             .expect("write partial");
             let p = load().maintenance.expect("partial block parses");
             assert!(!p.enabled);
-            assert!(p.archive_messages, "missing field → default true");
+            assert!(!p.archive_messages, "missing field → off");
             assert_eq!(p.archive_age_days, 365);
 
             // Explicit config survives save → load.

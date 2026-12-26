@@ -45,10 +45,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 use super::mail_auth::{self, AuthVerdict};
-use super::{accept, bump_blocked, chunk, emit, set_error, set_username, GwCtx};
+use super::{accept, bump_blocked, emit, set_error, set_username, GwCtx};
 
-/// SMTP bodies aren't hard-capped like chat platforms; keep parts large.
-const MAX_CHARS: usize = 50_000;
 /// How long to wait between IMAP polls.
 const POLL_SECS: u64 = 20;
 /// Largest message whose body is downloaded.
@@ -1251,15 +1249,18 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
         .parse()
         .map_err(|e| format!("bad recipient {target}: {e}"))?;
 
-    // Email isn't chunked into separate messages — keep one body, but cap the
-    // individual pieces so an enormous reply can't blow the line length.
-    let body = chunk(text, MAX_CHARS).join("");
     let (orig_id, orig_subject) = REPLY_CTX
         .lock()
         .get(&target.to_lowercase())
         .cloned()
         .unwrap_or((None, String::new()));
-    let email = build_reply(from, to, &orig_subject, orig_id.as_deref(), body)?;
+    let email = build_reply(
+        from,
+        to,
+        &orig_subject,
+        orig_id.as_deref(),
+        text.to_string(),
+    )?;
 
     tokio::time::timeout(
         Duration::from_secs(45),

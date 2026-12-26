@@ -135,20 +135,40 @@ pub(crate) fn read_message(d: &Value, bot_id: &str) -> Option<Incoming> {
     })
 }
 
+/// Why the gateway will refuse this bot again however often it reconnects,
+/// for a close code that means that.
+fn permanent_close(code: u16) -> Option<&'static str> {
+    Some(match code {
+        4004 => "the bot token was rejected",
+        4010 | 4011 => "the bot needs sharding, which is not supported",
+        4012 => "this gateway version is no longer accepted",
+        4013 => "the requested intents are not valid",
+        4014 => "enable the Message Content intent for the bot in the Discord developer portal",
+        _ => return None,
+    })
+}
+
 pub async fn run(ctx: GwCtx) {
-    let bot_id = match fetch_me(&ctx.token).await {
-        Ok((id, name)) => {
-            set_username("discord", Some(name));
-            id
-        }
-        Err(_) => String::new(),
-    };
+    // Empty until the "who am I" call succeeds; mentions need it.
+    let mut bot_id = String::new();
     // Reconnect loop: re-run the entire connect/identify on any socket close.
     let mut backoff = super::Backoff::new();
     loop {
         let started = std::time::Instant::now();
-        if let Err(e) = run_once(&ctx, &bot_id).await {
+        if bot_id.is_empty() {
+            if let Ok((id, name)) = fetch_me(&ctx.token).await {
+                set_username("discord", Some(name));
+                bot_id = id;
+            }
+        }
+        let mut refused = false;
+        if let Err(e) = run_once(&ctx, &bot_id, &mut refused).await {
             set_error("discord", Some(e));
+        }
+        if refused {
+            // Idle with the reason shown until the channel is restarted:
+            // identifying over and over would get the token reset.
+            std::future::pending::<()>().await;
         }
         // A connection that lasted a while was healthy — reset so a later
         // transient drop reconnects fast; otherwise grow the delay so a revoked
@@ -160,7 +180,8 @@ pub async fn run(ctx: GwCtx) {
     }
 }
 
-async fn run_once(ctx: &GwCtx, bot_id: &str) -> Result<(), String> {
+/// One gateway connection. `refused` is set when reconnecting cannot help.
+async fn run_once(ctx: &GwCtx, bot_id: &str, refused: &mut bool) -> Result<(), String> {
     // Discover the gateway URL.
     let gw: Value = client(15)?
         .get(format!("{API}/gateway"))
@@ -230,11 +251,22 @@ async fn run_once(ctx: &GwCtx, bot_id: &str) -> Result<(), String> {
                 let _ = w.send(Message::Pong(p)).await;
                 continue;
             }
-            Message::Close(_) => {
+            Message::Close(frame) => {
                 if let Some(h) = hb_task.take() {
                     h.abort();
                 }
-                return Err("ws closed by server".to_string());
+                let code = frame.map(|f| u16::from(f.code));
+                if let Some(why) = code.and_then(permanent_close) {
+                    *refused = true;
+                    return Err(format!(
+                        "Discord closed the connection: {why}. Turn the channel off and on \
+                         once that is fixed."
+                    ));
+                }
+                return Err(match code {
+                    Some(c) => format!("ws closed by server (code {c})"),
+                    None => "ws closed by server".to_string(),
+                });
             }
             _ => continue,
         };
@@ -365,18 +397,50 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
     }
     let client = client(30)?;
     let url = format!("{API}/channels/{target}/messages");
+    send_parts(&client, &url, token, text).await
+}
+
+/// Times one part is sent again after a rate-limit answer.
+const RATE_RETRIES: u32 = 5;
+/// Longest wait honoured for one rate-limit answer.
+const MAX_RETRY_AFTER_SECS: f64 = 60.0;
+
+/// Send `text` in parts, waiting out the rate limit between them.
+async fn send_parts(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    text: &str,
+) -> Result<(), String> {
     for part in chunk(text, MAX_CHARS) {
-        let resp = client
-            .post(&url)
-            .header("Authorization", format!("Bot {token}"))
-            .json(&send_payload(&part))
-            .send()
-            .await
-            .map_err(|e| net_err("send failed", e))?;
-        if !resp.status().is_success() {
+        let mut retries = 0;
+        loop {
+            let resp = client
+                .post(url)
+                .header("Authorization", format!("Bot {token}"))
+                .json(&send_payload(&part))
+                .send()
+                .await
+                .map_err(|e| net_err("send failed", e))?;
             let code = resp.status();
-            let body: String = resp.error_text().await.chars().take(300).collect();
-            return Err(format!("send {code}: {body}"));
+            if code.is_success() {
+                break;
+            }
+            let body = resp.error_text().await;
+            let wait = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                .filter(|s| (0.0..=MAX_RETRY_AFTER_SECS).contains(s));
+            match wait {
+                Some(secs) if code.as_u16() == 429 && retries < RATE_RETRIES => {
+                    retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
+                }
+                _ => {
+                    let body: String = body.chars().take(300).collect();
+                    return Err(format!("send {code}: {body}"));
+                }
+            }
         }
     }
     Ok(())
@@ -385,6 +449,37 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_refusals_stop_the_reconnecting() {
+        for code in [4004, 4010, 4011, 4012, 4013, 4014] {
+            assert!(permanent_close(code).is_some(), "{code}");
+        }
+        for code in [1000, 4000, 4007, 4008, 4009] {
+            assert!(permanent_close(code).is_none(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_part_is_sent_again() {
+        use crate::net::test_support::{response, FakeServer};
+        use std::sync::atomic::AtomicUsize;
+        let n = AtomicUsize::new(0);
+        let server = FakeServer::start(move |_| {
+            if n.fetch_add(1, Ordering::SeqCst) == 1 {
+                response("429 Too Many Requests", br#"{"retry_after":0.05}"#)
+            } else {
+                response("200 OK", b"{}")
+            }
+        })
+        .await;
+        let c = client(10).unwrap();
+        let url = format!("http://127.0.0.1:{}/m", server.port);
+        send_parts(&c, &url, "t", &"a".repeat(MAX_CHARS * 2))
+            .await
+            .unwrap();
+        assert_eq!(server.requests().len(), 3);
+    }
 
     #[test]
     fn payload_suppresses_embeds_and_mentions() {

@@ -46,6 +46,9 @@ const STDERR_CAP: usize = 16 * 1024;
 /// Max combined tool-result text we return. Higher than typical tool output
 /// but a sane upper bound so a misbehaving server can't OOM us.
 const MAX_RESULT_BYTES: usize = 512 * 1024;
+/// Cap on one protocol message. Well above [`MAX_RESULT_BYTES`], so a large
+/// reply (a big file, a base64 image) is read and then cut to the result cap.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) use crate::net::{read_json_capped, read_text_capped};
 
@@ -166,6 +169,10 @@ struct RemoteTransport {
     /// Bearer token; behind a lock so an OAuth 401 can refresh it in place
     /// (the access token expires ~1h after connect).
     auth: RwLock<Option<String>>,
+    /// Held while the token is renewed, so concurrent calls renew it once.
+    refreshing: Mutex<()>,
+    /// Held while an expired session is replaced.
+    renewing: Mutex<()>,
 }
 
 impl RemoteTransport {
@@ -271,6 +278,41 @@ impl ServerHandle {
         self.stop.notify_waiters();
     }
 
+    /// Write one line to the server. The write and flush are bounded: a wedged
+    /// server that stops draining its stdin would block them forever while
+    /// holding the stdin Mutex, which also deadlocks `shutdown`. On a timeout
+    /// or write error the server is torn down so no caller hangs. The guard is
+    /// dropped before `fail_stdio_write`, which locks stdin again.
+    async fn write_stdio(&self, t: &StdioTransport, msg: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(msg).context("encode rpc")?;
+        line.push('\n');
+        let write_outcome: Result<()> = {
+            let mut g = t.stdin.lock().await;
+            match g.as_mut() {
+                None => Err(anyhow!("server stdin closed")),
+                Some(stdin) => match timeout(WRITE_TIMEOUT, async {
+                    stdin
+                        .write_all(line.as_bytes())
+                        .await
+                        .context("write rpc")?;
+                    stdin.flush().await.context("flush rpc")
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow!(
+                        "stdin write timed out after {}s",
+                        WRITE_TIMEOUT.as_secs()
+                    )),
+                },
+            }
+        };
+        if write_outcome.is_err() {
+            self.fail_stdio_write(t).await;
+        }
+        write_outcome
+    }
+
     async fn send_rpc_stdio(
         &self,
         t: &StdioTransport,
@@ -306,39 +348,7 @@ impl ServerHandle {
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_string(&msg).context("encode rpc")?;
-        line.push('\n');
-
-        // Bound the write+flush: a wedged server that stops draining its stdin
-        // would block these awaits forever while holding the stdin Mutex, which
-        // also deadlocks `shutdown`. On timeout (or a write error) tear the
-        // server down so no caller hangs. Compute the outcome under the lock,
-        // then drop the guard BEFORE `fail_stdio_write` (which re-locks stdin).
-        let write_outcome: Result<()> = {
-            let mut g = t.stdin.lock().await;
-            match g.as_mut() {
-                None => Err(anyhow!("server stdin closed")),
-                Some(stdin) => match timeout(WRITE_TIMEOUT, async {
-                    stdin
-                        .write_all(line.as_bytes())
-                        .await
-                        .context("write rpc")?;
-                    stdin.flush().await.context("flush rpc")
-                })
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow!(
-                        "stdin write timed out after {}s",
-                        WRITE_TIMEOUT.as_secs()
-                    )),
-                },
-            }
-        };
-        if let Err(e) = write_outcome {
-            self.fail_stdio_write(t).await;
-            return Err(e);
-        }
+        self.write_stdio(t, &msg).await?;
 
         let result = timeout(RPC_TIMEOUT, rx).await;
         // Clear waiter on timeout to avoid leaks.
@@ -368,36 +378,7 @@ impl ServerHandle {
             "params": params,
         });
         match &self.transport {
-            Transport::Stdio(t) => {
-                let mut line = serde_json::to_string(&msg)?;
-                line.push('\n');
-                // Bound write+flush like send_rpc_stdio so a wedged server can't
-                // hang the stdin Mutex (and `shutdown` with it). Drop the guard
-                // before fail_stdio_write, which re-locks stdin.
-                let write_outcome: Result<()> = {
-                    let mut g = t.stdin.lock().await;
-                    match g.as_mut() {
-                        None => Err(anyhow!("server stdin closed")),
-                        Some(stdin) => match timeout(WRITE_TIMEOUT, async {
-                            stdin.write_all(line.as_bytes()).await?;
-                            stdin.flush().await
-                        })
-                        .await
-                        {
-                            Ok(r) => r.map_err(anyhow::Error::from),
-                            Err(_) => Err(anyhow!(
-                                "stdin write timed out after {}s",
-                                WRITE_TIMEOUT.as_secs()
-                            )),
-                        },
-                    }
-                };
-                if let Err(e) = write_outcome {
-                    self.fail_stdio_write(t).await;
-                    return Err(e);
-                }
-                Ok(())
-            }
+            Transport::Stdio(t) => self.write_stdio(t, &msg).await,
             Transport::Remote(t) => {
                 // Fire-and-forget POST; a 202 (or any 2xx) is success, errors
                 // are non-fatal for a notification.
@@ -431,7 +412,12 @@ impl ServerHandle {
     /// transport's own origin, whose access token is the bearer in use, is
     /// ever refreshed, so a pasted or newly issued token is never silently
     /// swapped for an older grant. Returns true iff a new token was obtained.
-    async fn try_oauth_refresh(&self, t: &RemoteTransport) -> bool {
+    async fn try_oauth_refresh(&self, t: &RemoteTransport, used: Option<&str>) -> bool {
+        let _one_at_a_time = t.refreshing.lock().await;
+        // Another call renewed the token while this one waited.
+        if t.auth.read().as_deref() != used {
+            return true;
+        }
         let creds = match credentials::load_oauth(&self.name, &t.url) {
             credentials::Saved::Match(c) => c,
             _ => return false,
@@ -462,6 +448,8 @@ impl ServerHandle {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        // Wait out a session renewal in progress.
+        drop(t.renewing.lock().await);
         let id = self.next_request_id().await;
         let msg = json!({
             "jsonrpc": "2.0",
@@ -469,123 +457,176 @@ impl ServerHandle {
             "method": method,
             "params": params,
         });
+        let (mut resp, session) = self.post_rpc(t, method, &msg).await?;
+        // 404 on a request carrying a session id: the server no longer knows
+        // that session, so a new one is opened and the request sent once more.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && method != "initialize" {
+            if let Some(expired) = session {
+                self.renew_session(t, &expired).await?;
+                if method == "tools/call" {
+                    self.tools_usable()?;
+                }
+                resp = self.post_rpc(t, method, &msg).await?.0;
+            }
+        }
+        read_reply(resp, method, id).await
+    }
+
+    /// Replace the `expired` session: `initialize` again, then read the tool
+    /// list again, which is checked like the one read at connect.
+    async fn renew_session(&self, t: &RemoteTransport, expired: &str) -> Result<()> {
+        let _one_at_a_time = t.renewing.lock().await;
+        if t.session.read().as_deref() != Some(expired) {
+            return Ok(());
+        }
+        *t.session.write() = None;
+        let renewed: Result<()> = async {
+            self.request_once(t, "initialize", init_params()).await?;
+            self.send_notify("notifications/initialized", json!({}))
+                .await?;
+            let tools = self.request_once(t, "tools/list", json!({})).await?;
+            self.apply_tools(&tools);
+            Ok(())
+        }
+        .await;
+        if renewed.is_err() {
+            // Keep the old id so the next call tries again.
+            *t.session.write() = Some(expired.to_string());
+        }
+        renewed.context("the server session expired and could not be renewed")
+    }
+
+    async fn request_once(
+        &self,
+        t: &RemoteTransport,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let id = self.next_request_id().await;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let (resp, _) = self.post_rpc(t, method, &msg).await?;
+        read_reply(resp, method, id).await
+    }
+
+    /// POST one request. Returns the response and the session id it was sent
+    /// with.
+    async fn post_rpc(
+        &self,
+        t: &RemoteTransport,
+        method: &str,
+        msg: &Value,
+    ) -> Result<(reqwest::Response, Option<String>)> {
         // Up to 2 attempts: on a 401 with stored OAuth creds, refresh the token
         // in place and retry ONCE (access tokens expire ~1h after connect).
-        let mut resp = {
-            let mut attempt = 0u8;
-            loop {
-                attempt += 1;
-                let mut req = t
-                    .http()
-                    .await?
-                    .post(&t.url)
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
-                    .json(&msg);
-                if let Some(sid) = t.session.read().clone() {
-                    req = req.header("Mcp-Session-Id", sid);
-                }
-                if let Some(auth) = t.auth.read().clone() {
-                    req = req.bearer_auth(auth);
-                }
-                let resp = timeout(RPC_TIMEOUT, req.send())
-                    .await
-                    .map_err(|_| {
-                        anyhow!(
-                            "rpc '{}' timed out after {}s",
-                            method,
-                            RPC_TIMEOUT.as_secs()
-                        )
-                    })?
-                    // The endpoint URL can carry a key in its query; keep it out of errors.
-                    .map_err(|e| e.without_url())
-                    .with_context(|| format!("remote rpc '{method}' transport error"))?;
-                // Capture / refresh the session id (servers set it on `initialize`).
-                if let Some(sid) = resp
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
-                {
-                    *t.session.write() = Some(sid);
-                }
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                    && attempt == 1
-                    && self.try_oauth_refresh(t).await
-                {
-                    continue;
-                }
-                break resp;
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let mut req = t
+                .http()
+                .await?
+                .post(&t.url)
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+                .json(msg);
+            let session = t.session.read().clone();
+            if let Some(sid) = &session {
+                req = req.header("Mcp-Session-Id", sid);
             }
-        };
+            let auth = t.auth.read().clone();
+            if let Some(auth) = &auth {
+                req = req.bearer_auth(auth);
+            }
+            let resp = timeout(RPC_TIMEOUT, req.send())
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "rpc '{}' timed out after {}s",
+                        method,
+                        RPC_TIMEOUT.as_secs()
+                    )
+                })?
+                // The endpoint URL can carry a key in its query; keep it out of errors.
+                .map_err(|e| e.without_url())
+                .with_context(|| format!("remote rpc '{method}' transport error"))?;
+            // Capture / refresh the session id (servers set it on `initialize`).
+            if let Some(sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+            {
+                *t.session.write() = Some(sid);
+            }
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                && attempt == 1
+                && self.try_oauth_refresh(t, auth.as_deref()).await
+            {
+                continue;
+            }
+            return Ok((resp, session));
+        }
+    }
 
-        let status = resp.status();
-        let ctype = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
+    /// Take a `tools/list` reply as this server's tools and compare it with
+    /// the list the user accepted.
+    fn apply_tools(&self, tools_resp: &Value) -> Vec<ToolDescriptor> {
+        let name = &self.name;
+        // 2026-05-25 SE review: cap accepted tool count to prevent a hostile
+        // (or buggy) MCP server from returning millions of entries and bloating
+        // the registry's RwLock for the lifetime of the process. 256 tools per
+        // server is generous — the well-known servers (filesystem, github, etc.)
+        // expose < 30 each.
+        const MAX_TOOLS_PER_SERVER: usize = 256;
+        let mut tools: Vec<ToolDescriptor> = tools_resp
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(MAX_TOOLS_PER_SERVER)
+                    .filter_map(|t| serde_json::from_value::<ToolDescriptor>(t.clone()).ok())
+                    .filter_map(sanitize_mcp_tool_descriptor)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Log if the cap actually clipped something — operator should know.
+        if let Some(arr) = tools_resp.get("tools").and_then(|t| t.as_array()) {
+            if arr.len() > MAX_TOOLS_PER_SERVER {
+                crate::diagnostics::warn_with(
+                    "mcp",
+                    &format!(
+                        "server '{}' returned {} tools — clipped to {} (per-server cap)",
+                        &self.name,
+                        arr.len(),
+                        MAX_TOOLS_PER_SERVER,
+                    ),
+                    serde_json::json!({
+                        "server": &self.name,
+                        "reported": arr.len(),
+                        "accepted": MAX_TOOLS_PER_SERVER,
+                    }),
+                );
+            }
+        }
+        // Trim allocation since `take()` may leave capacity over.
+        tools.shrink_to_fit();
 
-        if !status.is_success() {
-            // Sec audit round 4: cap the error body too — `resp.text()` buffers
-            // the whole thing, so a hostile remote returning HTTP 500 with a
-            // multi-GB body would OOM us. The success path below is already
-            // streaming-capped; this matches it.
-            let body = read_text_capped(resp, 8 * 1024).await;
-            bail!(
-                "remote rpc '{}' HTTP {}: {}",
-                method,
-                status,
-                body.chars().take(300).collect::<String>()
+        // Compare the list with the one the user accepted for this launch. A
+        // changed list keeps the server running but its tools off until reviewed.
+        let hash = tool_set_hash(&tools);
+        let state = trust::check_tools(name, &self.launch, &hash);
+        if state == trust::ToolsState::Changed {
+            crate::diagnostics::warn_with(
+                "mcp",
+                &format!(
+                    "the tool list of '{name}' changed since it was accepted; its tools are off until reviewed"
+                ),
+                json!({ "server": name }),
             );
         }
-
-        // Bounded STREAMING read: accumulate chunks and abort the moment the
-        // total exceeds MAX_RESULT_BYTES. `resp.bytes()` would buffer the
-        // entire body into RAM before any size check, so a hostile server
-        // could force a huge allocation; chunked reads cap it. The whole loop
-        // is wrapped in one timeout so a slow-drip body can't hold the
-        // connection open past RPC_TIMEOUT.
-        let body: Vec<u8> = timeout(RPC_TIMEOUT, async {
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| e.without_url())
-                .with_context(|| format!("remote rpc '{method}' body error"))?
-            {
-                if buf.len() + chunk.len() > MAX_RESULT_BYTES {
-                    bail!(
-                        "remote rpc '{}' response exceeds {} bytes",
-                        method,
-                        MAX_RESULT_BYTES
-                    );
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok::<Vec<u8>, anyhow::Error>(buf)
-        })
-        .await
-        .map_err(|_| anyhow!("rpc '{}' body read timed out", method))??;
-        let text = String::from_utf8_lossy(&body);
-
-        let envelope = if ctype.contains("text/event-stream") {
-            parse_sse_for_id(&text, id)
-                .ok_or_else(|| anyhow!("remote rpc '{}': no response in SSE stream", method))?
-        } else {
-            serde_json::from_str::<Value>(text.trim())
-                .with_context(|| format!("remote rpc '{method}' bad JSON"))?
-        };
-
-        if let Some(err) = envelope.get("error") {
-            let m = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("rpc error");
-            bail!("{}", m);
-        }
-        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+        *self.tools_hash.write() = hash;
+        *self.tools_state.write() = state;
+        *self.tools.write() = tools.clone();
+        tools
     }
 
     async fn shutdown(&self) {
@@ -633,6 +674,234 @@ impl ServerHandle {
 
 static REGISTRY: Lazy<RwLock<HashMap<String, Arc<ServerHandle>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+
+/// Read the reply to request `id` from a remote server's response.
+async fn read_reply(mut resp: reqwest::Response, method: &str, id: u64) -> Result<Value> {
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if !status.is_success() {
+        // Sec audit round 4: cap the error body too — `resp.text()` buffers
+        // the whole thing, so a hostile remote returning HTTP 500 with a
+        // multi-GB body would OOM us. The success path below is already
+        // streaming-capped; this matches it.
+        let body = read_text_capped(resp, 8 * 1024).await;
+        bail!(
+            "remote rpc '{}' HTTP {}: {}",
+            method,
+            status,
+            body.chars().take(300).collect::<String>()
+        );
+    }
+
+    // Bounded STREAMING read: accumulate chunks and abort the moment the
+    // total exceeds MAX_MESSAGE_BYTES. `resp.bytes()` would buffer the
+    // entire body into RAM before any size check, so a hostile server
+    // could force a huge allocation; chunked reads cap it. The whole loop
+    // is wrapped in one timeout so a slow-drip body can't hold the
+    // connection open past RPC_TIMEOUT.
+    let body: Vec<u8> = timeout(RPC_TIMEOUT, async {
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("remote rpc '{method}' body error"))?
+        {
+            if buf.len() + chunk.len() > MAX_MESSAGE_BYTES {
+                bail!(
+                    "remote rpc '{}' response exceeds {} bytes",
+                    method,
+                    MAX_MESSAGE_BYTES
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .map_err(|_| anyhow!("rpc '{}' body read timed out", method))??;
+    let text = String::from_utf8_lossy(&body);
+
+    let envelope = if ctype.contains("text/event-stream") {
+        parse_sse_for_id(&text, id)
+            .ok_or_else(|| anyhow!("remote rpc '{}': no response in SSE stream", method))?
+    } else {
+        serde_json::from_str::<Value>(text.trim())
+            .with_context(|| format!("remote rpc '{method}' bad JSON"))?
+    };
+
+    if let Some(err) = envelope.get("error") {
+        let m = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("rpc error");
+        bail!("{}", m);
+    }
+    Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Starts per server name. Only the latest start of a name may register, and
+/// stopping or removing the name calls off every start still connecting.
+#[derive(Default)]
+struct Starts {
+    latest: u64,
+    pending: usize,
+}
+
+static STARTS: Lazy<parking_lot::Mutex<HashMap<String, Starts>>> =
+    Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// One start in progress.
+struct StartTicket {
+    name: String,
+    turn: u64,
+}
+
+impl StartTicket {
+    fn take(name: &str) -> Self {
+        let mut starts = STARTS.lock();
+        let s = starts.entry(name.to_string()).or_default();
+        s.latest += 1;
+        s.pending += 1;
+        Self {
+            name: name.to_string(),
+            turn: s.latest,
+        }
+    }
+
+    fn current(&self) -> bool {
+        STARTS
+            .lock()
+            .get(&self.name)
+            .is_some_and(|s| s.latest == self.turn)
+    }
+}
+
+impl Drop for StartTicket {
+    fn drop(&mut self) {
+        if let Some(s) = STARTS.lock().get_mut(&self.name) {
+            s.pending -= 1;
+        }
+    }
+}
+
+/// Call off the starts of `name` still connecting; true if there were any.
+fn cancel_starts(name: &str) -> bool {
+    STARTS.lock().get_mut(name).is_some_and(|s| {
+        s.latest += 1;
+        s.pending > 0
+    })
+}
+
+/// A start that was called off by a stop, a removal or a newer start.
+#[derive(Debug)]
+struct Superseded(String);
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' was stopped or started again while it was connecting",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+/// One line from a server's output.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Text(String),
+    /// Longer than the cap and dropped; its first and last bytes are kept.
+    Skipped {
+        head: String,
+        tail: String,
+    },
+}
+
+/// Bounded line reader — caps a single line at `max` so a misbehaving stdio
+/// server can't OOM the app with one unterminated multi-GB line (tokio's
+/// `Lines` grows its buffer unbounded). An oversized line is drained to the
+/// next newline rather than buffered.
+async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<Line>> {
+    use tokio::io::AsyncBufReadExt;
+    const HEAD: usize = 256;
+    const TAIL: usize = 128;
+    let mut line: Vec<u8> = Vec::new();
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut over = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        let end = chunk.is_empty();
+        if end && line.is_empty() && !over {
+            return Ok(None); // EOF
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..newline.unwrap_or(chunk.len())];
+        head.extend_from_slice(&part[..part.len().min(HEAD - head.len())]);
+        tail.extend_from_slice(&part[part.len().saturating_sub(TAIL)..]);
+        tail.drain(..tail.len().saturating_sub(TAIL));
+        if !over && line.len() + part.len() <= max {
+            line.extend_from_slice(part);
+        } else {
+            over = true; // past the cap — stop accumulating, keep draining
+            line.clear();
+        }
+        let used = part.len() + usize::from(newline.is_some());
+        reader.consume(used);
+        if end || newline.is_some() {
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            return Ok(Some(if over {
+                Line::Skipped {
+                    head: text(&head),
+                    tail: text(&tail),
+                }
+            } else {
+                Line::Text(text(&line))
+            }));
+        }
+    }
+}
+
+/// The request id of a reply too long to parse, read from the start or the end
+/// of its line, where the envelope's own keys are.
+fn skipped_reply_id(head: &str, tail: &str) -> Option<u64> {
+    fn after_id(s: &str, at: usize) -> Option<(u64, &str)> {
+        let rest = s[at + 5..].trim_start().trim_start_matches('"');
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        Some((rest[..end].parse().ok()?, &rest[end..]))
+    }
+    let envelope = &head[..head.find("\"result\"").unwrap_or(head.len())];
+    if let Some((id, _)) = envelope.find("\"id\":").and_then(|i| after_id(envelope, i)) {
+        return Some(id);
+    }
+    let (id, rest) = after_id(tail, tail.rfind("\"id\":")?)?;
+    (rest.trim_start_matches('"').trim() == "}").then_some(id)
+}
+
+fn init_params() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "capabilities": { "tools": {} },
+        "clientInfo": {
+            "name": "froglips",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
 
 /// The proxy setting every MCP decision is made against.
 #[cfg(not(test))]
@@ -1071,13 +1340,18 @@ pub fn autostart_skipped_note(name: &str) -> String {
 /// Start (or connect) a saved server at app launch. Variable values come
 /// from the Keychain for this same launch; an unconfirmed launch is refused.
 pub async fn autostart(cfg: crate::settings::McpServerConfig) -> Result<Vec<ToolDescriptor>> {
-    match cfg.url.clone().filter(|u| !u.trim().is_empty()) {
+    let started = match cfg.url.clone().filter(|u| !u.trim().is_empty()) {
         // Only a credential saved for this URL's origin is attached.
         Some(url) => connect_remote(cfg.name, url, None).await,
         None => {
             let env = (!cfg.env.is_empty()).then_some(cfg.env);
             start_server(cfg.name, cfg.command, cfg.args, env).await
         }
+    };
+    // The user stopping or restarting it meanwhile is not a failed start.
+    match started {
+        Err(e) if e.is::<Superseded>() => Ok(Vec::new()),
+        other => other,
     }
 }
 
@@ -1365,7 +1639,9 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     let program = server_program(&command).map_err(started)?;
     let launchers = prepare_launchers_dir().map_err(started)?;
 
-    // Stop any existing server with the same name (idempotent restart).
+    // Stop any existing server with the same name (idempotent restart), and
+    // call off a start of it still connecting.
+    let ticket = StartTicket::take(&name);
     if let Some(existing) = REGISTRY.write().remove(&name) {
         let h = existing.clone();
         tokio::spawn(async move { h.shutdown().await });
@@ -1506,9 +1782,10 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
                     line = read_capped_line(&mut reader, STDERR_CAP) => {
                         match line {
                             Ok(Some(line)) => {
-                                if line.is_empty() {
-                                    continue; // skipped oversized / blank line
-                                }
+                                let line = match line {
+                                    Line::Text(line) if !line.is_empty() => line,
+                                    _ => continue, // oversized / blank line
+                                };
                                 let mut g = buf.lock().await;
                                 g.push_str(&line);
                                 g.push('\n');
@@ -1541,55 +1818,6 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
         });
     }
 
-    // Bounded line reader — caps a single line at MAX_RESULT_BYTES so a
-    // misbehaving stdio server can't OOM the app with one unterminated
-    // multi-GB line (tokio's `Lines` grows its buffer unbounded). Oversized
-    // lines are skipped (drained to the next newline) rather than buffered.
-    async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
-        reader: &mut R,
-        max: usize,
-    ) -> std::io::Result<Option<String>> {
-        use tokio::io::AsyncBufReadExt;
-        let mut line: Vec<u8> = Vec::new();
-        let mut over = false;
-        loop {
-            let chunk = reader.fill_buf().await?;
-            if chunk.is_empty() {
-                if line.is_empty() && !over {
-                    return Ok(None); // EOF
-                }
-                let out = if over {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(&line).into_owned()
-                };
-                return Ok(Some(out));
-            }
-            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                if !over && line.len() + pos <= max {
-                    line.extend_from_slice(&chunk[..pos]);
-                } else {
-                    over = true;
-                }
-                reader.consume(pos + 1);
-                if over {
-                    // Oversized line fully consumed → skip it, start the next.
-                    line.clear();
-                    over = false;
-                    continue;
-                }
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-            }
-            let take = chunk.len();
-            if !over && line.len() + take <= max {
-                line.extend_from_slice(chunk);
-            } else {
-                over = true; // past the cap — stop accumulating, keep draining
-            }
-            reader.consume(take);
-        }
-    }
-
     // Stdout pump — parse JSON-RPC and route responses / log notifications.
     {
         let waiters = waiters.clone();
@@ -1598,8 +1826,25 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             loop {
-                match read_capped_line(&mut reader, MAX_RESULT_BYTES).await {
-                    Ok(Some(line)) => {
+                match read_capped_line(&mut reader, MAX_MESSAGE_BYTES).await {
+                    Ok(Some(Line::Skipped { head, tail })) => {
+                        // Fail the call this reply belongs to now, rather
+                        // than leave it to time out.
+                        let mut w = waiters.lock().await;
+                        let only = (w.len() == 1 && !head.contains("\"method\""))
+                            .then(|| w.keys().next().copied())
+                            .flatten();
+                        if let Some(tx) = skipped_reply_id(&head, &tail)
+                            .or(only)
+                            .and_then(|id| w.remove(&id))
+                        {
+                            let _ = tx.send(Err(format!(
+                                "the server's reply was over {MAX_MESSAGE_BYTES} bytes and \
+                                 was dropped"
+                            )));
+                        }
+                    }
+                    Ok(Some(Line::Text(line))) => {
                         if line.trim().is_empty() {
                             continue;
                         }
@@ -1614,7 +1859,35 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
                                     x.as_u64()
                                         .or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()))
                                 });
-                                if let Some(id) = id_opt {
+                                if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
+                                    // A notification, or a request from the
+                                    // server, whose ids are its own. Log the
+                                    // method name only (no params — may hold
+                                    // secrets).
+                                    crate::diagnostics::info(
+                                        "mcp",
+                                        &format!("{}: notification {}", server_name, method),
+                                    );
+                                    if let Some(rid) = v.get("id").cloned() {
+                                        let reply = if method == "ping" {
+                                            json!({ "jsonrpc": "2.0", "id": rid, "result": {} })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": rid,
+                                                "error": { "code": -32601, "message": "method not found" },
+                                            })
+                                        };
+                                        // Written off this task, which must
+                                        // keep draining the server's output.
+                                        let h = status_handle.clone();
+                                        tokio::spawn(async move {
+                                            if let Transport::Stdio(t) = &h.transport {
+                                                let _ = h.write_stdio(t, &reply).await;
+                                            }
+                                        });
+                                    }
+                                } else if let Some(id) = id_opt {
                                     // Response.
                                     let waiter = waiters.lock().await.remove(&id);
                                     if let Some(tx) = waiter {
@@ -1631,17 +1904,6 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
                                             let _ = tx.send(Ok(result));
                                         }
                                     }
-                                } else if let Some(method) =
-                                    v.get("method").and_then(|m| m.as_str())
-                                {
-                                    // Notification / server-initiated request.
-                                    // We don't currently route these; log the
-                                    // method name only (no params — may hold
-                                    // secrets) and move on.
-                                    crate::diagnostics::info(
-                                        "mcp",
-                                        &format!("{}: notification {}", server_name, method),
-                                    );
                                 }
                             }
                             Err(e) => {
@@ -1681,39 +1943,48 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
         });
     }
 
-    finish_start(handle, name).await
+    finish_start(handle, ticket).await
+}
+
+/// Stops the server if its start is abandoned before it is registered (the
+/// caller gave up waiting). The stdout pump holds the handle, so dropping the
+/// start alone would leave a local server running, unlisted.
+struct StopIfAbandoned(Option<Arc<ServerHandle>>);
+
+impl Drop for StopIfAbandoned {
+    fn drop(&mut self) {
+        if let (Some(h), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(async move { h.shutdown().await });
+        }
+    }
 }
 
 /// Shared post-construction handshake for both transports: `initialize` →
 /// `notifications/initialized` → `tools/list`, then register the running
 /// server in the global REGISTRY. On any failure the handle is shut down and
 /// the error propagated.
-async fn finish_start(handle: Arc<ServerHandle>, name: String) -> Result<Vec<ToolDescriptor>> {
+async fn finish_start(
+    handle: Arc<ServerHandle>,
+    ticket: StartTicket,
+) -> Result<Vec<ToolDescriptor>> {
+    let mut abandoned = StopIfAbandoned(Some(handle.clone()));
+    let result = connect(&handle, &ticket).await;
+    if let Err(e) = &result {
+        *handle.last_error.write() = Some(format!("{e:#}"));
+        handle.shutdown().await;
+    }
+    abandoned.0 = None;
+    result
+}
+
+async fn connect(handle: &Arc<ServerHandle>, ticket: &StartTicket) -> Result<Vec<ToolDescriptor>> {
+    let name = &ticket.name;
     // Initialize handshake.
-    let init_params = json!({
-        "protocolVersion": "2024-11-05",
-        "capabilities": { "tools": {} },
-        "clientInfo": {
-            "name": "froglips",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-    });
-    let init_fut = handle.send_rpc("initialize", init_params);
-    let init_res = timeout(INIT_TIMEOUT, init_fut).await;
-    match init_res {
+    let init_fut = handle.send_rpc("initialize", init_params());
+    match timeout(INIT_TIMEOUT, init_fut).await {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            let err_msg = format!("initialize failed: {}", server_text(&format!("{e:#}")));
-            *handle.last_error.write() = Some(err_msg.clone());
-            handle.shutdown().await;
-            bail!(err_msg);
-        }
-        Err(_) => {
-            let err_msg = format!("initialize timed out after {}s", INIT_TIMEOUT.as_secs());
-            *handle.last_error.write() = Some(err_msg.clone());
-            handle.shutdown().await;
-            bail!(err_msg);
-        }
+        Ok(Err(e)) => bail!("initialize failed: {}", server_text(&format!("{e:#}"))),
+        Err(_) => bail!("initialize timed out after {}s", INIT_TIMEOUT.as_secs()),
     }
 
     // Spec requires `notifications/initialized` after initialize succeeds.
@@ -1721,72 +1992,15 @@ async fn finish_start(handle: Arc<ServerHandle>, name: String) -> Result<Vec<Too
         .send_notify("notifications/initialized", json!({}))
         .await;
 
-    // Fetch tools list. A failure here must also stop the server: the stdout
-    // pump holds the handle, so dropping it would leave the process running.
-    let tools_resp = match handle.send_rpc("tools/list", json!({})).await {
-        Ok(v) => v,
-        Err(e) => {
-            let err_msg = format!("tools/list failed: {}", server_text(&format!("{e:#}")));
-            *handle.last_error.write() = Some(err_msg.clone());
-            handle.shutdown().await;
-            bail!(err_msg);
-        }
-    };
-    // 2026-05-25 SE review: cap accepted tool count to prevent a hostile
-    // (or buggy) MCP server from returning millions of entries and bloating
-    // the registry's RwLock for the lifetime of the process. 256 tools per
-    // server is generous — the well-known servers (filesystem, github, etc.)
-    // expose < 30 each.
-    const MAX_TOOLS_PER_SERVER: usize = 256;
-    let mut tools: Vec<ToolDescriptor> = tools_resp
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(|arr| {
-            arr.iter()
-                .take(MAX_TOOLS_PER_SERVER)
-                .filter_map(|t| serde_json::from_value::<ToolDescriptor>(t.clone()).ok())
-                .filter_map(sanitize_mcp_tool_descriptor)
-                .collect()
-        })
-        .unwrap_or_default();
-    // Log if the cap actually clipped something — operator should know.
-    if let Some(arr) = tools_resp.get("tools").and_then(|t| t.as_array()) {
-        if arr.len() > MAX_TOOLS_PER_SERVER {
-            crate::diagnostics::warn_with(
-                "mcp",
-                &format!(
-                    "server '{}' returned {} tools — clipped to {} (per-server cap)",
-                    &handle.name,
-                    arr.len(),
-                    MAX_TOOLS_PER_SERVER,
-                ),
-                serde_json::json!({
-                    "server": &handle.name,
-                    "reported": arr.len(),
-                    "accepted": MAX_TOOLS_PER_SERVER,
-                }),
-            );
-        }
+    let tools_resp = handle
+        .send_rpc("tools/list", json!({}))
+        .await
+        .map_err(|e| anyhow!("tools/list failed: {}", server_text(&format!("{e:#}"))))?;
+    if !ticket.current() {
+        return Err(Superseded(name.clone()).into());
     }
-    // Trim allocation since `take()` may leave capacity over.
-    tools.shrink_to_fit();
+    let tools = handle.apply_tools(&tools_resp);
 
-    // Compare the list with the one the user accepted for this launch. A
-    // changed list keeps the server running but its tools off until reviewed.
-    let hash = tool_set_hash(&tools);
-    let state = trust::check_tools(&name, &handle.launch, &hash);
-    if state == trust::ToolsState::Changed {
-        crate::diagnostics::warn_with(
-            "mcp",
-            &format!(
-                "the tool list of '{name}' changed since it was accepted; its tools are off until reviewed"
-            ),
-            json!({ "server": name }),
-        );
-    }
-    *handle.tools_hash.write() = hash;
-    *handle.tools_state.write() = state;
-    *handle.tools.write() = tools.clone();
     let exited = {
         let mut status = handle.status.write();
         let exited = status.as_str() == "stopped";
@@ -1796,26 +2010,29 @@ async fn finish_start(handle: Arc<ServerHandle>, name: String) -> Result<Vec<Too
         exited
     };
     if exited {
-        handle.shutdown().await;
         bail!("MCP server '{}' exited during startup", handle.name);
     }
     *handle.last_error.write() = None;
 
-    REGISTRY.write().insert(name.clone(), handle.clone());
+    {
+        // Checked under the lock `stop_server` takes to remove the entry.
+        let mut registry = REGISTRY.write();
+        if !ticket.current() {
+            return Err(Superseded(name.clone()).into());
+        }
+        registry.insert(name.clone(), handle.clone());
+    }
 
     // A proxy change saved while this local server was starting missed it in
     // the registry sweep; re-checked after the insert so one of the two sees it.
     if let Transport::Stdio(t) = &handle.transport {
         if let Err(e) =
-            stdio_proxy_current(&name, t.proxy_at_start.as_deref(), proxy_now().as_deref())
+            stdio_proxy_current(name, t.proxy_at_start.as_deref(), proxy_now().as_deref())
         {
-            {
-                let mut g = REGISTRY.write();
-                if g.get(&name).is_some_and(|h| Arc::ptr_eq(h, &handle)) {
-                    g.remove(&name);
-                }
+            let mut g = REGISTRY.write();
+            if g.get(name).is_some_and(|h| Arc::ptr_eq(h, handle)) {
+                g.remove(name);
             }
-            handle.shutdown().await;
             return Err(e);
         }
     }
@@ -2173,6 +2390,7 @@ pub async fn start_remote_server(
 
     // SSRF / DNS-rebinding-hardened client (validate + pin + no redirects),
     // built for the proxy setting read just before it.
+    let ticket = StartTicket::take(&name);
     let client_proxy = proxy_now();
     let client = build_pinned_client(&url).await?;
 
@@ -2200,6 +2418,8 @@ pub async fn start_remote_server(
             url,
             session: RwLock::new(None),
             auth: RwLock::new(token.filter(|t| !t.is_empty())),
+            refreshing: Mutex::new(()),
+            renewing: Mutex::new(()),
         }),
         tools: RwLock::new(Vec::new()),
         tools_hash: RwLock::new(String::new()),
@@ -2210,7 +2430,7 @@ pub async fn start_remote_server(
         stop: Arc::new(Notify::new()),
     });
 
-    finish_start(handle, name).await
+    finish_start(handle, ticket).await
 }
 
 /// Connect a remote server, using a freshly pasted token or the one saved for
@@ -2279,6 +2499,7 @@ async fn connect_without_saved(
 /// The single removal path for both settings surfaces.
 pub async fn remove_server(name: &str) -> Result<()> {
     validate_name(name)?;
+    cancel_starts(name);
     let running = REGISTRY.write().remove(name);
     if let Some(h) = running {
         h.shutdown().await;
@@ -2290,12 +2511,14 @@ pub async fn remove_server(name: &str) -> Result<()> {
 }
 
 pub async fn stop_server(name: &str) -> Result<()> {
+    let was_connecting = cancel_starts(name);
     let handle = REGISTRY.write().remove(name);
     match handle {
         Some(h) => {
             h.shutdown().await;
             Ok(())
         }
+        None if was_connecting => Ok(()),
         None => Err(anyhow!("no MCP server named '{}'", name)),
     }
 }
@@ -2639,6 +2862,14 @@ async fn call_tool_unfenced(server: &str, tool: &str, args_json: Value) -> Resul
     } else {
         // Server returned something non-standard; serialize the whole result.
         out = resp.to_string();
+        if out.len() > MAX_RESULT_BYTES {
+            let mut cut = MAX_RESULT_BYTES;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("\n[truncated]");
+        }
     }
 
     if is_error {
@@ -3736,6 +3967,274 @@ done
         .to_string();
         assert!(err.contains("tools/list failed"), "{err}");
         assert!(!list_servers().iter().any(|s| s.name == "stdio-test-2"));
+    }
+
+    /// Write `body` as a confirmed `/bin/sh` server named `name`.
+    fn shell_server(dir: &std::path::Path, name: &str, body: &str) -> Vec<String> {
+        let script = dir.join("server.sh");
+        std::fs::write(&script, body).unwrap();
+        let args = vec![script.to_string_lossy().into_owned()];
+        confirm_launch(name, "/bin/sh", &args, None);
+        args
+    }
+
+    async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what} did not happen");
+    }
+
+    fn process_is_running(pid_file: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+
+    /// The first copy started never answers; later ones connect at once.
+    fn first_copy_hangs(dir: &std::path::Path) -> String {
+        format!(
+            "#!/bin/sh\nif mkdir '{0}/first' 2>/dev/null; then\n  echo $$ > '{0}/pid'\n  \
+             while :; do sleep 1; done\nfi\n{1}",
+            dir.display(),
+            STDIO_SERVER.trim_start_matches("#!/bin/sh")
+        )
+    }
+
+    #[tokio::test]
+    async fn a_start_the_caller_gives_up_on_stops_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "abandoned-1";
+        let args = shell_server(dir.path(), name, &first_copy_hangs(dir.path()));
+        let pid = dir.path().join("pid");
+        let start = start_server(name.into(), "/bin/sh".into(), args, None);
+        assert!(timeout(Duration::from_secs(2), start).await.is_err());
+        wait_until("the abandoned program stopping", || {
+            !process_is_running(&pid)
+        })
+        .await;
+        assert!(!list_servers().iter().any(|s| s.name == name));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_server_that_is_still_connecting_calls_the_start_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "stop-pending-1";
+        let slow = STDIO_SERVER.replacen("#!/bin/sh", "#!/bin/sh\nsleep 1", 1);
+        let args = shell_server(dir.path(), name, &slow);
+        let start = tokio::spawn(start_server(name.into(), "/bin/sh".into(), args, None));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop_server(name)
+            .await
+            .expect("a connecting server can be stopped");
+        let err = start.await.unwrap().unwrap_err();
+        assert!(err.is::<Superseded>(), "{err}");
+        assert!(!list_servers().iter().any(|s| s.name == name));
+        assert!(stop_server(name).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_latest_of_two_overlapping_starts_is_the_one_that_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "overlap-1";
+        let slow_first = format!(
+            "#!/bin/sh\nif mkdir '{}/first' 2>/dev/null; then sleep 2; fi\n{}",
+            dir.path().display(),
+            STDIO_SERVER.trim_start_matches("#!/bin/sh")
+        );
+        let args = shell_server(dir.path(), name, &slow_first);
+        let first = tokio::spawn(start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            None,
+        ));
+        let marker = dir.path().join("first");
+        wait_until("the first copy starting", || marker.exists()).await;
+        start_server(name.into(), "/bin/sh".into(), args, None)
+            .await
+            .unwrap();
+        let current = REGISTRY.read().get(name).cloned().unwrap();
+        assert!(first.await.unwrap().unwrap_err().is::<Superseded>());
+        assert!(Arc::ptr_eq(&current, &REGISTRY.read()[name]));
+        stop_server(name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_replies_are_cut_and_oversized_ones_fail_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "large-reply-1";
+        let body = r#"#!/bin/sh
+reply() {
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$id"
+  head -c "$1" /dev/zero | tr '\0' a
+  printf '"}]}}\n'
+  }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*|*'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"name":"big"'*) reply 700000 ;;
+    *'"name":"huge"'*) reply 17000000 ;;
+  esac
+done
+"#;
+        let args = shell_server(dir.path(), name, body);
+        start_server(name.into(), "/bin/sh".into(), args, None)
+            .await
+            .unwrap();
+        let out = call_tool(name, "big", json!({})).await.unwrap();
+        assert!(out.contains("aaaa") && out.contains("[truncated]"));
+        let err = timeout(Duration::from_secs(30), call_tool(name, "huge", json!({})))
+            .await
+            .expect("fails without waiting for the request timeout")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("was dropped"), "{err}");
+        stop_server(name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_from_the_server_is_answered_and_is_not_our_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "ping-1";
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*|*'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"method":"ping"}\n' "$id"
+      IFS= read -r pong
+      case "$pong" in *'"result":{}'*) got=answered ;; *) got=unanswered ;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ping %s"}]}}\n' "$id" "$got" ;;
+  esac
+done
+"#;
+        let args = shell_server(dir.path(), name, body);
+        start_server(name.into(), "/bin/sh".into(), args, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            call_tool(name, "x", json!({})).await.unwrap(),
+            "ping answered"
+        );
+        stop_server(name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skipped_lines_keep_their_ends_and_name_their_request() {
+        let input = format!("{{\"id\":7,\"result\":\"{}\"}}\nnext\n", "a".repeat(600));
+        let mut reader = BufReader::with_capacity(64, input.as_bytes());
+        let Some(Line::Skipped { head, tail }) = read_capped_line(&mut reader, 100).await.unwrap()
+        else {
+            panic!("the long line is skipped");
+        };
+        assert_eq!(skipped_reply_id(&head, &tail), Some(7));
+        assert_eq!(
+            read_capped_line(&mut reader, 100).await.unwrap(),
+            Some(Line::Text("next".into()))
+        );
+        assert_eq!(read_capped_line(&mut reader, 100).await.unwrap(), None);
+        // The id after the result, and an id inside it that is not the reply's.
+        assert_eq!(
+            skipped_reply_id("{\"result\":{\"id\":3,", "aaa\"},\"id\":9}"),
+            Some(9)
+        );
+        assert_eq!(
+            skipped_reply_id("{\"result\":{\"id\":3,", "\"id\":4}]}}"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_remote_session_is_opened_again() {
+        use crate::net::test_support::{response, FakeServer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let live = sessions.clone();
+        let server = FakeServer::start(move |req| {
+            let n = live.load(Ordering::SeqCst);
+            let body: Value = req
+                .split_once("\r\n\r\n")
+                .and_then(|(_, b)| serde_json::from_str(b).ok())
+                .unwrap_or(Value::Null);
+            let id = body["id"].clone();
+            let ok = |head: &str, result: Value| {
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                response(head, reply.to_string().as_bytes())
+            };
+            match body["method"].as_str() {
+                Some("initialize") => {
+                    let next = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    ok(&format!("200 OK\r\nMcp-Session-Id: s{next}"), json!({}))
+                }
+                Some(_) if !req.contains(&format!("mcp-session-id: s{n}\r\n")) => {
+                    response("404 Not Found", b"unknown session")
+                }
+                Some("tools/list") => ok("200 OK", json!({ "tools": [] })),
+                Some("tools/call") => ok(
+                    "200 OK",
+                    json!({ "content": [{ "type": "text", "text": "done" }] }),
+                ),
+                _ => response("202 Accepted", b""),
+            }
+        })
+        .await;
+        let name = "session-1";
+        let url = format!("http://127.0.0.1:{}/mcp", server.port);
+        assert!(trust::record_consent(name, &trust::remote_launch(&url)));
+        start_remote_server(name.into(), url, None).await.unwrap();
+        // The server forgets the session.
+        sessions.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(call_tool(name, "x", json!({})).await.unwrap(), "done");
+        assert_eq!(sessions.load(Ordering::SeqCst), 3, "one new session");
+        stop_server(name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_another_call_already_renewed_is_not_renewed_again() {
+        let url = "http://127.0.0.1:1/mcp";
+        let t = RemoteTransport {
+            client: RwLock::new(build_pinned_client(url).await.unwrap()),
+            client_proxy: RwLock::new(None),
+            url: url.into(),
+            session: RwLock::new(None),
+            auth: RwLock::new(Some("new".into())),
+            refreshing: Mutex::new(()),
+            renewing: Mutex::new(()),
+        };
+        let h = ServerHandle {
+            name: "refresh-1".into(),
+            command: url.into(),
+            args: Vec::new(),
+            launch: String::new(),
+            next_id: Mutex::new(1),
+            transport: Transport::Remote(t),
+            tools: RwLock::new(Vec::new()),
+            tools_hash: RwLock::new(String::new()),
+            tools_state: RwLock::new(trust::ToolsState::Accepted),
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            status: RwLock::new("running".into()),
+            last_error: RwLock::new(None),
+            stop: Arc::new(Notify::new()),
+        };
+        let Transport::Remote(t) = &h.transport else {
+            unreachable!()
+        };
+        // Sent with the old token, which has been replaced since: retry.
+        assert!(h.try_oauth_refresh(t, Some("old")).await);
+        // Sent with the current one and nothing saved to renew it with.
+        assert!(!h.try_oauth_refresh(t, Some("new")).await);
     }
 
     fn sa(s: &str) -> std::net::SocketAddr {

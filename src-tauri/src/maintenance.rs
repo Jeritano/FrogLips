@@ -3,14 +3,16 @@
 //! A periodic, fail-open housekeeper for the live SQLite DB. Every phase is
 //! best-effort: a failure is logged via diagnostics, the phase is skipped, and
 //! the next phase still runs. The headline guarantee is **never lose chat
-//! history** — messages are ARCHIVED to a cold attached DB, never hard-deleted,
-//! and a recovery command (`db_maintenance_restore_archived`) brings them back.
+//! history** — old messages move out only when the settings file asks for it,
+//! to a cold attached DB, never hard-deleted. Otherwise a pass puts any moved
+//! earlier back into their chats.
 //!
 //! Phases (in order):
 //!   1. caps — trim audit / perf / session-metrics ledgers to their row caps.
-//!   2. archive — move messages older than `archive_age_days` (for
-//!      conversations with NO recent activity) to `db.archive.sqlite`. The
-//!      move + delete is ONE atomic IMMEDIATE transaction via `with_write`.
+//!   2. archive — with `archive_messages` on, move messages older than
+//!      `archive_age_days` (for conversations with NO recent activity) to
+//!      `db.archive.sqlite` in one IMMEDIATE transaction; with it off, move
+//!      every archived message back.
 //!   3. reclaim — `ANALYZE`, FTS `optimize`, then the WAL is emptied
 //!      (`wal_checkpoint(TRUNCATE)`, brief and retried while readers hold it).
 //!      Full `VACUUM` is NEVER run here — only via the explicit opt-in command.
@@ -259,7 +261,8 @@ fn ensure_archive_schema(conn: &rusqlite::Connection) -> Result<()> {
             created_at INTEGER NOT NULL,
             model TEXT,
             images TEXT,
-            archived_at INTEGER NOT NULL
+            archived_at INTEGER NOT NULL,
+            provenance TEXT
          );
          CREATE INDEX IF NOT EXISTS arch.idx_messages_archive_conv
             ON messages_archive(conversation_id);
@@ -267,7 +270,22 @@ fn ensure_archive_schema(conn: &rusqlite::Connection) -> Result<()> {
             ON messages_archive(archived_at);",
     )
     .context("create messages_archive table")?;
+    if !archive_has_provenance(conn)? {
+        conn.execute_batch("ALTER TABLE arch.messages_archive ADD COLUMN provenance TEXT")
+            .context("add the archive provenance column")?;
+    }
     Ok(())
+}
+
+/// Whether the attached archive records each message's provenance.
+fn archive_has_provenance(conn: &rusqlite::Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('messages_archive', 'arch')
+         WHERE name = 'provenance'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 /// Whether the attached archive (`arch`) belongs to the live database.
@@ -359,6 +377,7 @@ fn archive_mismatch_notice() {
 /// `messages_fts` consistent automatically. Returns rows archived.
 fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
     if !cfg.archive_messages {
+        restore_all_archived();
         return PhaseResult {
             ran: false,
             skipped_reason: Some("archive_messages disabled".into()),
@@ -405,9 +424,9 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
                     conn.execute(
                         "INSERT INTO arch.messages_archive
                             (id, conversation_id, conversation_title, role, content,
-                             created_at, model, images, archived_at)
+                             created_at, model, images, archived_at, provenance)
                          SELECT m.id, m.conversation_id, c.title, m.role, m.content,
-                                m.created_at, m.model, m.images, ?1
+                                m.created_at, m.model, m.images, ?1, m.provenance
                          FROM messages m
                          JOIN conversations c ON c.id = m.conversation_id
                          WHERE m.created_at < ?2
@@ -687,6 +706,12 @@ pub fn refresh_stale_corpora() -> RefreshReport {
 /// trigger additionally runs a full `VACUUM` at the end (the only path that
 /// does so).
 pub fn run_maintenance(cfg: &MaintenanceConfig, trigger: Trigger) -> MaintenanceReport {
+    run_pass(cfg, trigger, true)
+}
+
+/// [`run_maintenance`]; `archive_due` false leaves out moving messages out,
+/// which the scheduler does at most once a day.
+fn run_pass(cfg: &MaintenanceConfig, trigger: Trigger, archive_due: bool) -> MaintenanceReport {
     let started_at = now_unix();
     let t0 = std::time::Instant::now();
     let bytes_before = live_bytes();
@@ -695,7 +720,15 @@ pub fn run_maintenance(cfg: &MaintenanceConfig, trigger: Trigger) -> Maintenance
     // regardless, since the user explicitly asked).
     let (caps, archive, reclaim) = if cfg.enabled || trigger == Trigger::Vacuum {
         let caps = run_caps_phase();
-        let archive = run_archive_phase(cfg);
+        let archive = if archive_due || !cfg.archive_messages {
+            run_archive_phase(cfg)
+        } else {
+            PhaseResult {
+                ran: false,
+                skipped_reason: Some("messages were archived within the last day".into()),
+                rows: 0,
+            }
+        };
         let reclaim = run_reclaim_phase();
         (caps, archive, reclaim)
     } else {
@@ -784,7 +817,9 @@ const ARCHIVE_EVAL_SECS: i64 = 86_400;
 /// pass right after a recent one won't re-archive.
 pub fn light_boot_pass() {
     tauri::async_runtime::spawn_blocking(|| {
-        let cfg = crate::settings::load().maintenance.unwrap_or_default();
+        let cfg = crate::settings::load_plain()
+            .maintenance
+            .unwrap_or_default();
         if !cfg.enabled {
             return;
         }
@@ -818,7 +853,9 @@ pub fn start_maintenance_scheduler(
                 break;
             }
             // Re-read policy each wake so settings edits take effect live.
-            let mut cfg = crate::settings::load().maintenance.unwrap_or_default();
+            let cfg = crate::settings::load_plain()
+                .maintenance
+                .unwrap_or_default();
             if !cfg.enabled {
                 continue;
             }
@@ -832,13 +869,11 @@ pub fn start_maintenance_scheduler(
             // mutating last_archive_at up front — that timestamp only advances
             // after the pass actually archives (below), so a failed/fail-open
             // pass doesn't suppress archiving for the next 24h.
-            if now - last_archive_at < ARCHIVE_EVAL_SECS {
-                cfg.archive_messages = false;
-            }
+            let archive_due = now - last_archive_at >= ARCHIVE_EVAL_SECS;
             // Run off the async runtime's worker via spawn_blocking — the pass
             // does synchronous SQLite I/O.
             let report = tauri::async_runtime::spawn_blocking(move || {
-                run_maintenance(&cfg, Trigger::Scheduled)
+                run_pass(&cfg, Trigger::Scheduled, archive_due)
             })
             .await;
             if let Ok(r) = &report {
@@ -908,94 +943,212 @@ const ARCHIVE_MISMATCH: &str =
 /// table does not exist; an error, with nothing changed, when the archive
 /// belongs to a different database.
 fn with_archive(f: impl FnOnce(&rusqlite::Connection) -> Result<usize>) -> Result<usize> {
+    with_archive_attached(|conn| bound_transaction(conn, f))
+}
+
+/// Run `f` as the single writer on a pooled connection with the archive
+/// attached as `arch`. No-op (0) when the archive or its table does not exist.
+fn with_archive_attached(f: impl FnOnce(&rusqlite::Connection) -> Result<usize>) -> Result<usize> {
     let archive = archive_db_path()?;
     if !archive.exists() {
         return Ok(0);
     }
     let conn = get_db()?;
-    let archive_str = archive.to_string_lossy().replace('\'', "''");
-    conn.execute_batch(&format!("ATTACH DATABASE '{archive_str}' AS arch"))
-        .context("attach archive db")?;
-    let out = (|| -> Result<usize> {
-        let has_table: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM arch.sqlite_master \
-                 WHERE type='table' AND name='messages_archive'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if has_table == 0 {
+    attach_archive_scope(&conn, |conn| {
+        if !has_archive_table(conn)? {
             return Ok(0);
         }
-        history::with_write_lock(|| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let bound = archive_matches_live(&conn).and_then(|ok| {
-                if ok {
-                    Ok(())
-                } else {
-                    archive_mismatch_notice();
-                    Err(anyhow::anyhow!(ARCHIVE_MISMATCH))
-                }
-            });
-            match bound.and_then(|()| f(&conn)) {
-                Ok(n) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(n)
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            }
-        })
-    })();
-    let _ = conn.execute_batch("DETACH DATABASE arch");
-    out
+        history::with_write_lock(|| f(conn))
+    })
+}
+
+fn has_archive_table(conn: &rusqlite::Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM arch.sqlite_master \
+         WHERE type='table' AND name='messages_archive'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// `f` in one IMMEDIATE transaction, after checking that the attached archive
+/// belongs to this database.
+fn bound_transaction(
+    conn: &rusqlite::Connection,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<usize>,
+) -> Result<usize> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let bound = archive_matches_live(conn).and_then(|ok| {
+        if ok {
+            Ok(())
+        } else {
+            archive_mismatch_notice();
+            Err(anyhow::anyhow!(ARCHIVE_MISMATCH))
+        }
+    });
+    match bound.and_then(|()| f(conn)) {
+        Ok(n) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /* ── Recovery: restore archived messages ── */
 
+/// Copy the archived messages (of `only`, or of every conversation that still
+/// exists) into `main.messages` under their original ids.
+fn copy_from_archive(
+    conn: &rusqlite::Connection,
+    only: Option<i64>,
+    provenance: bool,
+) -> Result<usize> {
+    let column = if provenance { "provenance" } else { "NULL" };
+    // The FTS insert-trigger reindexes each restored row.
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO main.messages
+                (id, conversation_id, role, content, created_at, model, images, provenance)
+             SELECT id, conversation_id, role, content, created_at, model, images, {column}
+             FROM arch.messages_archive
+             WHERE (?1 IS NULL OR conversation_id = ?1)
+               AND conversation_id IN (SELECT id FROM main.conversations)"
+        ),
+        params![only],
+    )
+    .map_err(Into::into)
+}
+
+/// Move archived messages back: copy them and commit, then delete from the
+/// archive only the rows now present in the database, so an interruption can
+/// leave a message in both places but never in neither.
+fn restore(only: Option<i64>) -> Result<usize> {
+    with_archive_attached(|conn| {
+        // The copy must be on disk before the archive forgets the rows.
+        let sync: i64 = conn.query_row("PRAGMA main.synchronous", [], |r| r.get(0))?;
+        conn.execute_batch("PRAGMA main.synchronous = FULL")?;
+        let copied = bound_transaction(conn, |conn| {
+            ensure_archive_schema(conn)?;
+            if let Some(id) = only {
+                // Archives written by older builds can still hold messages of
+                // a conversation deleted later (the archive snapshots the
+                // title for this case). Recreate a stub from that title, or
+                // there is nowhere to put them (review M5). A no-op when the
+                // conversation exists or nothing is archived.
+                conn.execute(
+                    "INSERT OR IGNORE INTO conversations (id, title, created_at)
+                     SELECT ?1,
+                            COALESCE(MIN(conversation_title), 'Restored conversation'),
+                            COALESCE(MIN(created_at), strftime('%s','now'))
+                     FROM arch.messages_archive
+                     WHERE conversation_id = ?1
+                     HAVING COUNT(*) > 0",
+                    params![id],
+                )?;
+            }
+            copy_from_archive(conn, only, true)
+        });
+        let _ = conn.execute_batch(&format!("PRAGMA main.synchronous = {sync}"));
+        let copied = copied?;
+        bound_transaction(conn, |conn| {
+            conn.execute(
+                "DELETE FROM arch.messages_archive
+                 WHERE (?1 IS NULL OR conversation_id = ?1)
+                   AND EXISTS (
+                     SELECT 1 FROM main.messages m
+                     WHERE m.id = messages_archive.id
+                       AND m.conversation_id = messages_archive.conversation_id
+                       AND m.content = messages_archive.content)",
+                params![only],
+            )?;
+            // Archived messages of conversations the user deleted are not
+            // brought back; they go.
+            conn.execute(
+                "DELETE FROM arch.messages_archive
+                 WHERE ?1 IS NULL
+                   AND conversation_id NOT IN (SELECT id FROM main.conversations)
+                   AND EXISTS (SELECT 1 FROM main.conversations)",
+                params![only],
+            )?;
+            Ok(0)
+        })?;
+        Ok(copied)
+    })
+}
+
 /// Restore every archived message for `conversation_id` back into the live
-/// `messages` table, then delete them from the archive. Makes archive-not-delete
-/// real: an archived conversation can be fully reconstituted. Returns the number
-/// of messages restored. Atomic via the write gate. Deleting a conversation
-/// removes its archived copy, so only conversations that still exist (or
-/// archives written before that rule) have anything to restore.
+/// `messages` table, then delete them from the archive. Returns the number of
+/// messages restored.
 pub fn restore_archived(conversation_id: i64) -> Result<usize> {
-    with_archive(|conn| {
-        // Archives written by older builds can still hold messages of a
-        // conversation deleted later (the archive snapshots the title for
-        // this case). Recreate a stub from the snapshotted title first, or
-        // the restored messages would be orphaned / violate the
-        // messages→conversations FK (review M5). INSERT OR IGNORE is a
-        // no-op when the conversation still exists; HAVING COUNT(*)>0
-        // means no stub is created when there's nothing to restore.
-        conn.execute(
-            "INSERT OR IGNORE INTO conversations (id, title, created_at)
-             SELECT ?1,
-                    COALESCE(MIN(conversation_title), 'Restored conversation'),
-                    COALESCE(MIN(created_at), strftime('%s','now'))
-             FROM arch.messages_archive
-             WHERE conversation_id = ?1
-             HAVING COUNT(*) > 0",
-            params![conversation_id],
-        )?;
-        // Re-insert with the ORIGINAL ids (the archive preserves them).
-        // The FTS insert-trigger reindexes each restored row.
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO messages
-                (id, conversation_id, role, content, created_at, model, images)
-             SELECT id, conversation_id, role, content, created_at, model, images
-             FROM arch.messages_archive
-             WHERE conversation_id = ?1",
-            params![conversation_id],
-        )?;
-        conn.execute(
-            "DELETE FROM arch.messages_archive WHERE conversation_id = ?1",
-            params![conversation_id],
-        )?;
-        Ok(n)
+    restore(Some(conversation_id))
+}
+
+/// Put every message that was moved out back into its chat.
+fn restore_all_archived() {
+    match restore(None) {
+        Ok(0) => {}
+        Ok(n) => crate::diagnostics::info(
+            "maintenance",
+            &format!("put {n} archived message(s) back into their chats"),
+        ),
+        // Another database's archive holds nothing of these chats.
+        Err(e) if e.to_string() == ARCHIVE_MISMATCH => {}
+        Err(e) => crate::diagnostics::warn_with(
+            "maintenance",
+            "could not put archived messages back — they stay in the archive",
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+/* ── Reading the archive for backup and export ── */
+
+const ARCHIVE_UNREADABLE: &str = "the message archive (db.archive.sqlite) could not be read, \
+     so the messages in it would be left out";
+
+/// Run `f` with the archive attached to `conn` as `arch`, told whether it
+/// holds messages of this database. Nothing is changed. Call as the single
+/// writer, so no message moves between the database and the archive meanwhile.
+pub(crate) fn with_readable_archive<T>(
+    conn: &rusqlite::Connection,
+    f: impl FnOnce(bool) -> Result<T>,
+) -> Result<T> {
+    if !archive_db_path()?.exists() {
+        return f(false);
+    }
+    attach_archive_scope(conn, |conn| {
+        let readable = (|| -> Result<bool> {
+            if !has_archive_table(conn)? {
+                return Ok(false);
+            }
+            // The check records the binding; rolled back to change nothing.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let ok = archive_matches_live(conn);
+            conn.execute_batch("ROLLBACK")?;
+            let ok = ok?;
+            if !ok {
+                archive_mismatch_notice();
+            }
+            Ok(ok)
+        })()
+        .context(ARCHIVE_UNREADABLE)?;
+        f(readable)
+    })
+}
+
+/// Copy the messages still in the archive into `conn`, a backup copy of the
+/// live database. The archive is only read.
+pub(crate) fn merge_archived_into(conn: &rusqlite::Connection) -> Result<usize> {
+    with_readable_archive(conn, |holds| {
+        if !holds {
+            return Ok(0);
+        }
+        copy_from_archive(conn, None, archive_has_provenance(conn)?).context(ARCHIVE_UNREADABLE)
     })
 }
 
@@ -1191,6 +1344,144 @@ mod tests {
         // Cleanup.
         history::delete_conversation(quiet).unwrap();
         history::delete_conversation(active).unwrap();
+    }
+
+    fn archiving(on: bool) -> MaintenanceConfig {
+        MaintenanceConfig {
+            archive_messages: on,
+            ..MaintenanceConfig::default()
+        }
+    }
+
+    /// A chat whose one message, with a provenance record, is two years old.
+    fn aged_chat(label: &str) -> (i64, i64) {
+        let conv = history::create_conversation(
+            &format!("__test_maint_{label}_{}", std::process::id()),
+            None,
+        )
+        .unwrap();
+        let msg = history::add_message(conv, "user", "aged and pasted", None, None).unwrap();
+        history::with_write(|tx| {
+            tx.execute(
+                "UPDATE messages SET created_at = ?1, provenance = '{\"allOutside\":true}'
+                 WHERE id = ?2",
+                params![now_unix() - 2 * 365 * 86_400, msg],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (conv, msg)
+    }
+
+    fn live_provenance(msg: i64) -> Option<String> {
+        get_db()
+            .unwrap()
+            .query_row(
+                "SELECT provenance FROM messages WHERE id = ?1",
+                params![msg],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn archived_rows(conv: i64) -> i64 {
+        let conn = get_db().unwrap();
+        attach_archive_scope(&conn, |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM arch.messages_archive WHERE conversation_id = ?1",
+                params![conv],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn with_archiving_off_a_pass_puts_moved_messages_back_once() {
+        let _guard = maint_test_lock();
+        let (conv, msg) = aged_chat("back");
+        assert!(run_archive_phase(&archiving(true)).ran);
+        assert_eq!(live_provenance(msg), None, "moved out");
+        assert_eq!(archived_rows(conv), 1);
+
+        assert!(!run_archive_phase(&archiving(false)).ran);
+        assert_eq!(
+            live_provenance(msg).as_deref(),
+            Some("{\"allOutside\":true}"),
+            "back, with its provenance"
+        );
+        assert_eq!(archived_rows(conv), 0);
+
+        assert_eq!(restore(None).unwrap(), 0, "a second pass has nothing to do");
+        run_archive_phase(&archiving(false));
+        let count: i64 = get_db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+                params![conv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        history::delete_conversation(conv).unwrap();
+    }
+
+    #[test]
+    fn a_message_left_in_both_places_is_kept_once() {
+        let _guard = maint_test_lock();
+        let (conv, msg) = aged_chat("both");
+        assert!(run_archive_phase(&archiving(true)).ran);
+        // As after an interruption between the copy and the delete.
+        with_archive(|c| copy_from_archive(c, Some(conv), true)).unwrap();
+        assert_eq!(archived_rows(conv), 1);
+        run_archive_phase(&archiving(false));
+        assert_eq!(archived_rows(conv), 0);
+        assert!(live_provenance(msg).is_some());
+        history::delete_conversation(conv).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_pass_that_is_not_due_moves_nothing_either_way() {
+        let _guard = maint_test_lock();
+        let (conv, msg) = aged_chat("gate");
+        let report = run_pass(&archiving(true), Trigger::Scheduled, false);
+        assert!(!report.archive.ran);
+        assert!(live_provenance(msg).is_some());
+        history::delete_conversation(conv).unwrap();
+    }
+
+    #[test]
+    fn backup_and_export_include_archived_messages() {
+        let _guard = maint_test_lock();
+        let (conv, msg) = aged_chat("copies");
+        assert!(run_archive_phase(&archiving(true)).ran);
+        let dir = tempfile::tempdir().unwrap();
+
+        let backup = dir.path().join("backup.sqlite");
+        crate::data_backup::backup_database(&backup).unwrap();
+        let copy = rusqlite::Connection::open(&backup).unwrap();
+        let text: String = copy
+            .query_row(
+                "SELECT content FROM messages WHERE id = ?1",
+                params![msg],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "aged and pasted");
+
+        let export = dir.path().join("export.json");
+        crate::data_backup::export_data(&export).unwrap();
+        let doc =
+            crate::data_backup::parse_export(&std::fs::read_to_string(&export).unwrap()).unwrap();
+        let chat = doc.conversations.iter().find(|c| c.id == conv).unwrap();
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].content, "aged and pasted");
+
+        // Neither moved anything.
+        assert_eq!(archived_rows(conv), 1);
+        assert_eq!(live_provenance(msg), None);
+        history::delete_conversation(conv).unwrap();
     }
 
     /// Deleting a conversation removes its archived copy and its

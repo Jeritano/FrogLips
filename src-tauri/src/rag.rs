@@ -743,8 +743,6 @@ fn hash_token(tok: &str) -> usize {
 }
 
 /// Tokenize: lowercase, split on non-alphanumeric, drop length-1 tokens.
-/// `code_` and `code-aware` heuristics: also yield camelCase splits and
-/// snake_case pieces so identifiers contribute multiple features.
 fn tokenize(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut toks = Vec::new();
@@ -989,7 +987,10 @@ fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mu
                     continue;
                 }
                 if let Some(g) = glob_matcher {
-                    if !g.is_match(&path) {
+                    // Written against the folder (`src/**/*.ts`) or as a
+                    // full path.
+                    let inside = path.strip_prefix(root).unwrap_or(&path);
+                    if !g.is_match(inside) && !g.is_match(&path) {
                         continue;
                     }
                 }
@@ -1208,6 +1209,10 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     };
 
     let started = std::time::Instant::now();
+    // An unreadable folder must not read as an empty one: that would replace
+    // the corpus with nothing.
+    std::fs::read_dir(&root_canon)
+        .with_context(|| format!("cannot read the folder '{}'", root_canon.display()))?;
     let mut files: Vec<PathBuf> = Vec::new();
     walk_files(&root_canon, glob_matcher.as_ref(), &mut files);
     let files_seen = files.len();
@@ -2218,6 +2223,47 @@ pub fn delete_corpus(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_relative_glob_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/a")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("src/a/x.ts"), "x").unwrap();
+        std::fs::write(root.join("docs/y.md"), "y").unwrap();
+        for (glob, want) in [("src/**/*.ts", "src/a/x.ts"), ("docs/*.md", "docs/y.md")] {
+            let m = globset::Glob::new(glob).unwrap().compile_matcher();
+            let mut out = Vec::new();
+            walk_files(root, Some(&m), &mut out);
+            assert_eq!(out, vec![root.join(want)], "{glob}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_folder_keeps_its_corpus() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.md"), "words to index here").unwrap();
+        let name = format!("__test_unreadable_{}", std::process::id());
+        let opts = || IngestOpts {
+            name: name.clone(),
+            root: root.to_string_lossy().into_owned(),
+            glob: None,
+        };
+        ingest_folder_unchecked(opts()).unwrap();
+        let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let again = ingest_folder_unchecked(opts());
+        mode(0o700);
+        assert!(again.is_err());
+        let kept = list_corpora().unwrap();
+        let kept = kept.iter().find(|c| c.name == name).unwrap();
+        assert!(kept.chunk_count > 0);
+        delete_corpus(&name).unwrap();
+    }
 
     #[test]
     fn a_walk_from_home_skips_library_but_one_started_there_does_not() {
