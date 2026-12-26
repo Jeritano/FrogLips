@@ -156,7 +156,7 @@ fn consume_remote_approval(url: &str, approval: &str) -> Result<(), String> {
 /// What a saved token for `name` would do when connecting to `url`: none
 /// saved, saved for this server, saved for another server, or saved without a
 /// server address (older format, not used).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mcp_remote_token_status(name: String, url: String) -> mcp::credentials::TokenStatus {
     mcp::credentials::token_status(&name, &url)
 }

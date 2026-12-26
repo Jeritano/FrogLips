@@ -18,7 +18,7 @@ fn known(channel: &str) -> Result<(), String> {
 }
 
 /// Store (or clear, when empty) a channel's secret in the Keychain.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn messaging_set_token(channel: String, token: String) -> Result<(), String> {
     known(&channel)?;
     let t = token.trim();
@@ -33,7 +33,7 @@ pub fn messaging_set_token(channel: String, token: String) -> Result<(), String>
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn messaging_has_token(channel: String) -> bool {
     crate::settings::keychain_get(&kc(&channel)).is_some()
 }

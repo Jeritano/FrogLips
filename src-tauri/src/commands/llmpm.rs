@@ -156,7 +156,7 @@ pub fn llmpm_available() -> LlmpmAvailability {
 /// List installed models by scanning `<llmpm home>/models/<org>/<name>/`.
 /// Robust against the CLI's un-parseable output. Backend is inferred from
 /// whether a `.gguf` file is present in the model dir.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn llmpm_installed_models() -> Result<Vec<LlmpmModel>, String> {
     let root = llmpm_home()
         .ok_or("cannot resolve home directory")?

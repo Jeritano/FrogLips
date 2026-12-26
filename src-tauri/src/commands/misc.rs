@@ -112,7 +112,7 @@ pub async fn system_info() -> Result<SystemInfo, String> {
 
 /// Return the local crash log (last ~64 KB), or an empty string if none.
 /// The log lives at `~/.local-llm-app/crash.log` and never leaves the device.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_crash_log() -> String {
     crate::crash_log::read_log()
 }
@@ -625,7 +625,7 @@ pub async fn export_diagnostics_bundle(dest_path: String) -> Result<(), String> 
 
 /* ── Settings ────────────────────────────────────────────────────────────── */
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_get() -> settings::Settings {
     // Redact API keys before they cross to the webview — the frontend only
     // needs to know a key is set, never its plaintext value.
@@ -1068,7 +1068,7 @@ pub fn settings_set(
 /// Returns whether the user has dismissed the first-run setup wizard.
 /// Absent flag → `false` (i.e. legacy installs without the field rerun the
 /// wizard once, then it self-marks complete).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn setup_complete_get() -> bool {
     settings::load().setup_complete.unwrap_or(false)
 }
@@ -1220,7 +1220,7 @@ pub async fn openrouter_list_models() -> Result<Vec<crate::custom_backend::OpenR
 }
 
 /// Store (or clear, on empty) the OpenRouter API key in the Keychain.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn openrouter_set_key(key: String) -> Result<(), String> {
     crate::custom_backend::set_openrouter_key(&key)
 }

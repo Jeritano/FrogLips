@@ -473,7 +473,7 @@ pub fn agent_cancel_shell(op_id: String) {
 }
 
 /// Whether the shell sandbox is in force, and why not when it is off.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_sandbox_status() -> agent::shell::SandboxStatus {
     agent::shell::sandbox_status()
 }
@@ -1381,7 +1381,7 @@ pub fn agent_stop_watch(id: String, approval: String) -> Result<(), String> {
 
 /* ── Task queue ──────────────────────────────────────────────────────────── */
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn task_create(
     command: String,
     cwd: Option<String>,
@@ -1479,12 +1479,12 @@ pub fn agent_classify_http(method: String, has_auth: bool) -> String {
     agent::classify_http_risk(&method, has_auth).to_string()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn policy_load(cwd: String) -> Option<policy::ProjectPolicy> {
     policy::load_for_cwd(std::path::Path::new(&cwd))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn policy_evaluate_write(cwd: String, path: String) -> policy::Decision {
     match policy::load_for_cwd(std::path::Path::new(&cwd)) {
         Some(p) => policy::evaluate_write(std::path::Path::new(&path), &p),

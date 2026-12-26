@@ -176,6 +176,12 @@ pub fn map_err<E: std::fmt::Display>(e: E) -> String {
     format!("{e:#}")
 }
 
+// A plain `#[tauri::command] fn` runs on the main thread, and the window stands
+// still until it returns. A command that reads files or folders, asks the
+// Keychain or starts a program is therefore either `#[tauri::command(async)]`
+// or uses `blocking` below. `settings_set` stays on the main thread so that two
+// quick changes are stored in the order they were made.
+
 /// Run a blocking closure on the blocking thread pool and flatten both the
 /// join error and the closure's own error into a `String`. Collapses the
 /// `spawn_blocking(...).await.map_err(...)?.map_err(...)` boilerplate that
