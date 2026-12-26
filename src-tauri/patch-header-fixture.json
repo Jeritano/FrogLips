@@ -554,6 +554,42 @@
       "name": "selector after another invisible character",
       "patch": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/a\u200b\ufe0f.md\n@@ -0,0 +1 @@\n+x\n",
       "unreadable": true
+    },
+    {
+      "name": "header-like lines inside a hunk",
+      "patch": "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- note\n+++ x\n keep\n",
+      "headers": [
+        [
+          "---",
+          "q.sql"
+        ],
+        [
+          "+++",
+          "q.sql"
+        ]
+      ]
+    },
+    {
+      "name": "counts written too high still show the next file",
+      "patch": "--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n",
+      "headers": [
+        [
+          "---",
+          "x"
+        ],
+        [
+          "+++",
+          "x"
+        ],
+        [
+          "---",
+          "y"
+        ],
+        [
+          "+++",
+          "y"
+        ]
+      ]
     }
   ]
 }

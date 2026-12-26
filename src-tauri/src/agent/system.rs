@@ -118,15 +118,10 @@ pub fn classify_applescript_risk(script: &str) -> &'static str {
     if destructive.iter().any(|p| lc.contains(p)) {
         return "destructive";
     }
-    if lc.contains("system events") && (lc.contains("keystroke") || lc.contains("click")) {
-        return "privileged"; // synthetic input — can drive arbitrary UI
-    }
-    if lc.contains("with administrator privileges") {
-        return "privileged";
-    }
     // Everything else, including other ways to run a command or more script
     // text (`do script`, `run script`, `load script`, `write text`), still
-    // drives another app: never "normal".
+    // drives another app (synthetic input and administrator rights
+    // included): never "normal".
     "privileged"
 }
 
@@ -180,6 +175,16 @@ fn clipboard_is_private() -> bool {
     false
 }
 
+/// `pbcopy` or `pbpaste`, told that text is UTF-8. An app started from the
+/// Finder has no locale set, and they would read and write Mac Roman.
+fn pasteboard_command(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.env("LC_CTYPE", "UTF-8")
+        .env_remove("LC_ALL")
+        .kill_on_drop(true);
+    cmd
+}
+
 pub async fn clipboard_get() -> Result<String, String> {
     let private = || {
         err_string(ToolError::Protected {
@@ -191,8 +196,7 @@ pub async fn clipboard_get() -> Result<String, String> {
     if clipboard_is_private() {
         return Err(private());
     }
-    let mut cmd = tokio::process::Command::new("/usr/bin/pbpaste");
-    cmd.kill_on_drop(true);
+    let cmd = pasteboard_command("/usr/bin/pbpaste");
     // capped_output bounds stdout buffering — clipboard contents are unbounded.
     let (out, _err, code) = super::shell::capped_output(cmd, MAX_READ_BYTES, false)
         .await
@@ -218,9 +222,8 @@ pub async fn clipboard_set(text: String) -> Result<(), String> {
         }));
     }
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("/usr/bin/pbcopy")
+    let mut child = pasteboard_command("/usr/bin/pbcopy")
         .stdin(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -474,35 +477,17 @@ pub async fn open_app(name: String) -> Result<String, String> {
 /* ── Notifications ───────────────────────────────────────────────────────── */
 
 pub async fn show_notification(title: String, body: String) -> Result<(), String> {
-    // Parameterize via environment variables rather than interpolating user
-    // input into the AppleScript source. AppleScript's `system attribute`
-    // reads an env var verbatim — quotes, newlines, unicode look-alikes, and
-    // backslashes inside the value are inert because they never touch the
-    // script's tokenizer. The script source itself is a constant string,
-    // so there is no way for the model to break out of the string literal
-    // (the old approach swapped `"` → `'`, but a unicode close-quote, NEL,
-    // or `\n` could still terminate or extend the line).
     if title.len() > 2048 || body.len() > 2048 {
         return Err(err_string(ToolError::invalid("notification text too long")));
     }
-    // Reject NULs outright — env vars can't contain them and the spawn
-    // would error in a less-clear way otherwise.
+    // Reject NULs outright: an argument can't contain them and the spawn
+    // would error in a less clear way.
     if title.contains('\0') || body.contains('\0') {
         return Err(err_string(ToolError::invalid(
             "notification text may not contain NUL",
         )));
     }
-    const SCRIPT: &str = r#"
-        set t to (system attribute "FROGLIPS_NOTIF_TITLE")
-        set b to (system attribute "FROGLIPS_NOTIF_BODY")
-        display notification b with title t
-    "#;
-    let status = tokio::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(SCRIPT)
-        .env("FROGLIPS_NOTIF_TITLE", &title)
-        .env("FROGLIPS_NOTIF_BODY", &body)
-        .kill_on_drop(true)
+    let status = notification_command(&title, &body)
         .status()
         .await
         .map_err(|e| err_string(ToolError::io(e.to_string())))?;
@@ -510,6 +495,20 @@ pub async fn show_notification(title: String, body: String) -> Result<(), String
         return Err(err_string(ToolError::io("osascript failed")));
     }
     Ok(())
+}
+
+/// The `osascript` run for one notification. The script is a constant and the
+/// text reaches it only as arguments, so it is never read as script. Arguments
+/// stay UTF-8, where `system attribute` would read Mac Roman; `--` keeps a
+/// title that starts with `-` from being read as an option.
+fn notification_command(title: &str, body: &str) -> tokio::process::Command {
+    const SCRIPT: &str = "on run argv\n\
+        display notification (item 2 of argv) with title (item 1 of argv)\n\
+        end run";
+    let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
+    cmd.args(["-e", SCRIPT, "--", title, body])
+        .kill_on_drop(true);
+    cmd
 }
 
 /* ── Open path in editor ─────────────────────────────────────────────────── */
@@ -916,6 +915,22 @@ mod tests {
     /// A secret a password manager marked as private is refused, an ordinary
     /// copy is not. Uses a private pasteboard, never the user's clipboard.
     #[cfg(target_os = "macos")]
+    #[test]
+    fn clipboard_commands_say_the_text_is_utf8() {
+        let cmd = pasteboard_command("/usr/bin/pbcopy");
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(envs.contains(&("LC_CTYPE".as_ref(), Some("UTF-8".as_ref()))));
+        assert!(envs.contains(&("LC_ALL".as_ref(), None)));
+    }
+
+    #[test]
+    fn notification_text_is_passed_as_arguments() {
+        let cmd = notification_command("-café", "a \"b\" — ✓");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args[args.len() - 3..], ["--", "-café", "a \"b\" — ✓"]);
+        assert!(!args[1].to_string_lossy().contains("system attribute"));
+    }
+
     #[test]
     fn private_clipboard_content_is_recognised() {
         use objc2::rc::Retained;

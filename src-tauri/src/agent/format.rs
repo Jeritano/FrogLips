@@ -576,6 +576,62 @@ impl Json5 {
     }
 }
 
+/// The raw value of `key` in the table `section` (`""` is the top level) of a
+/// TOML text, without quotes or a trailing comment. Enough for the one-line
+/// values read here.
+fn toml_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let mut at = "";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            at = line
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('[')
+                .trim();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if at == section && k.trim() == key {
+            let v = v.split('#').next().unwrap_or("").trim();
+            return Some(v.trim_matches(['"', '\'']));
+        }
+    }
+    None
+}
+
+/// The edition of the package in the nearest Cargo.toml, following
+/// `edition.workspace = true` upwards; 2021 when none is stated. The manifest is
+/// only read as data.
+fn cargo_edition(dirs: &[PathBuf]) -> Result<String, String> {
+    const EDITIONS: &[&str] = &["2015", "2018", "2021", "2024"];
+    let mut inherit = false;
+    for dir in dirs {
+        let Some(text) = read_settings(dir, "Cargo.toml")? else {
+            continue;
+        };
+        if !inherit {
+            let own = toml_value(&text, "package", "edition");
+            if let Some(edition) = own.filter(|e| EDITIONS.contains(e)) {
+                return Ok(edition.to_string());
+            }
+            inherit = toml_value(&text, "package", "edition.workspace") == Some("true")
+                || own.is_some_and(|v| v.starts_with('{'));
+        }
+        let shared =
+            toml_value(&text, "workspace.package", "edition").filter(|e| EDITIONS.contains(e));
+        match shared {
+            Some(edition) if inherit => return Ok(edition.to_string()),
+            // The nearest package states no edition and inherits none.
+            _ if !inherit => break,
+            _ => {}
+        }
+    }
+    Ok("2021".to_string())
+}
+
 /* ── Private folder ──────────────────────────────────────────────────────── */
 
 /// A private folder the formatter runs in, deleted when dropped.
@@ -588,6 +644,8 @@ struct Stage {
     /// The file's place inside `tree`. The file itself is not put there.
     file: PathBuf,
     config: Option<PathBuf>,
+    /// The `--edition` rustfmt is given, unless its settings name one.
+    edition: Option<String>,
 }
 
 impl Drop for Stage {
@@ -624,6 +682,7 @@ impl Stage {
             file: mirror(parent).join(name),
             project: project.clone(),
             config: None,
+            edition: None,
             tree: tree.clone(),
             root,
         };
@@ -646,13 +705,19 @@ impl Stage {
             std::fs::write(&path, config.to_string()).map_err(io_err)?;
             stage.config = Some(path);
         }
+        let mut settings_edition = false;
         'search: for dir in &dirs {
             for name in tool.data_settings() {
                 if let Some(text) = read_settings(dir, name)? {
+                    settings_edition = toml_value(&text, "", "edition").is_some();
                     std::fs::write(mirror(dir).join(name), text).map_err(io_err)?;
                     break 'search;
                 }
             }
+        }
+        // Read from stdin, rustfmt sees no Cargo.toml and would assume 2015.
+        if tool == Tool::Rustfmt && !settings_edition {
+            stage.edition = Some(cargo_edition(&dirs)?);
         }
         Ok(stage)
     }
@@ -674,7 +739,11 @@ impl Stage {
                     file,
                 ]
             }
-            Tool::Rustfmt | Tool::Gofmt => vec![],
+            Tool::Rustfmt => match &self.edition {
+                Some(edition) => vec!["--edition".into(), edition.clone()],
+                None => vec![],
+            },
+            Tool::Gofmt => vec![],
             Tool::Black => vec![
                 "--quiet".into(),
                 "--stdin-filename".into(),
@@ -997,6 +1066,31 @@ echo "text=$(cat)""#;
         assert_eq!(text, "fn main() {\n  let x = 1;\n}\n");
         let again = format_file(Tool::Rustfmt, &rustfmt, file).await.unwrap();
         assert_eq!(again.stdout, "already formatted");
+    }
+
+    #[test]
+    fn rustfmt_gets_the_edition_of_the_nearest_manifest() {
+        let (_t, root) = project();
+        let edition = || {
+            let stage = Stage::build(Tool::Rustfmt, &root.join("src/m.rs"), b"x").unwrap();
+            stage.args(Tool::Rustfmt)
+        };
+        let is = |e: &str| vec!["--edition".to_string(), e.to_string()];
+        assert_eq!(edition(), is("2021"));
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nedition = \"2018\" # old\n",
+        )
+        .unwrap();
+        assert_eq!(edition(), is("2018"));
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nedition = \"2024\"\n[package]\nedition.workspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(edition(), is("2024"));
+        std::fs::write(root.join("rustfmt.toml"), "edition = \"2015\"\n").unwrap();
+        assert!(edition().is_empty());
     }
 
     #[test]

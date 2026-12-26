@@ -18,6 +18,7 @@ use crate::agent::shell::capped_output;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -138,6 +139,20 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
             "destination exists; pass overwrite=true to replace it",
         ));
     }
+    // Opening the destination empties it, so it must not be the source under
+    // another spelling or a hard link.
+    let existing = std::fs::metadata(&dst).ok();
+    if existing
+        .as_ref()
+        .is_some_and(|d| (d.dev(), d.ino()) == (meta.dev(), meta.ino()))
+    {
+        return Err(ok_err(
+            "invalid_argument",
+            "source and destination are the same file",
+        ));
+    }
+    // A new file gets the source's permissions; a replaced one keeps its own.
+    let new_mode = existing.is_none().then(|| meta.mode() & 0o777);
     let (src2, dst2) = (src.clone(), dst.clone());
     let recorded = blocking_io(move || {
         if let Some(folder) = dst2.parent() {
@@ -150,10 +165,17 @@ pub async fn copy_path(from: String, to: String, overwrite: bool) -> Result<File
         // source is unchanged by copy and doesn't need a snapshot.
         let (mut writer, recorded) = if overwrite {
             let recorded = super::snapshot::capture_file(&dst2, "copy_path");
-            (safe_io::open_write(&dst2, false, 0o666)?, recorded)
+            let writer = safe_io::open_write(&dst2, false, 0o666)
+                .inspect_err(|_| super::snapshot::discard_if_unchanged(&dst2))?;
+            (writer, recorded)
         } else {
             (super::fs::create_new_for_undo(&dst2, "copy_path")?, true)
         };
+        // Set before any byte is written, so a private file is never readable
+        // by others in between.
+        if let Some(mode) = new_mode {
+            writer.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         std::io::copy(&mut reader, &mut writer)?;
         Ok(recorded)
     })
@@ -640,6 +662,27 @@ mod tests {
 
     fn s(p: &Path) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn copy_path_never_empties_its_source_and_keeps_its_mode() {
+        workspace(|root| {
+            let a = root.join("run.sh");
+            std::fs::write(&a, "echo hi\n").unwrap();
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::hard_link(&a, root.join("link.sh")).unwrap();
+            for to in [a.clone(), root.join("link.sh")] {
+                let r = block_on(copy_path(s(&a), s(&to), true));
+                assert!(r.err().is_some_and(|e| e.contains("same file")));
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), "echo hi\n");
+            }
+            for (name, overwrite) in [("b.sh", false), ("c.sh", true)] {
+                let b = root.join(name);
+                block_on(copy_path(s(&a), s(&b), overwrite)).unwrap();
+                let mode = std::fs::metadata(&b).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{name}");
+            }
+        });
     }
 
     #[test]

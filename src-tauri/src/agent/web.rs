@@ -185,10 +185,10 @@ fn api_port_allowed(p: u16) -> bool {
     )
 }
 
-/// Follow redirects by hand: every hop is checked again and gets a client that
-/// can only connect where that check allowed. `build_req` makes the request for
-/// each hop, so it decides what to send there. Returns the first response that
-/// is not a redirect.
+/// Follow redirects by hand for a GET: every hop is checked again and gets a
+/// client that can only connect where that check allowed. `build_req` makes the
+/// request for each hop, so it decides what to send there. Returns the first
+/// response that is not a redirect.
 async fn send_following_redirects<F>(
     url: url::Url,
     timeout: std::time::Duration,
@@ -198,7 +198,15 @@ async fn send_following_redirects<F>(
 where
     F: Fn(&reqwest::Client, &url::Url) -> reqwest::RequestBuilder,
 {
-    send_with_redirects(url, timeout, port_allowed, false, build_req).await
+    send_with_redirects(
+        url,
+        timeout,
+        port_allowed,
+        false,
+        reqwest::Method::GET,
+        |client, u, _| build_req(client, u),
+    )
+    .await
 }
 
 /// Host names equal for redirect purposes: case, a trailing dot and a leading
@@ -209,6 +217,22 @@ pub(crate) fn same_site_host(a: &str, b: &str) -> bool {
         h.strip_prefix("www.").map(str::to_string).unwrap_or(h)
     }
     canon(a) == canon(b)
+}
+
+/// The method a redirect is followed with: 303, and 301 or 302 answering a
+/// POST, turn into a GET, as browsers and curl do, so a form is not submitted
+/// twice. Only 307 and 308 always keep it.
+fn method_after_redirect(status: reqwest::StatusCode, method: reqwest::Method) -> reqwest::Method {
+    let get = match status.as_u16() {
+        303 => method != reqwest::Method::HEAD,
+        301 | 302 => method == reqwest::Method::POST,
+        _ => false,
+    };
+    if get {
+        reqwest::Method::GET
+    } else {
+        method
+    }
 }
 
 /// The address a response with `status` and `location` sent from `base`
@@ -244,22 +268,25 @@ fn follows_redirect(origin_host: &str, next: &url::Url, stay_on_host: bool) -> b
 /// As `send_following_redirects`. With `stay_on_host`, a redirect to another
 /// host is not followed: the redirect response itself is returned, so the
 /// caller can report the new address and any request to it is checked anew.
+/// The first request is sent as `method`; `build_req` is told the method of each
+/// hop, which [`method_after_redirect`] may turn into GET.
 async fn send_with_redirects<F>(
     mut url: url::Url,
     timeout: std::time::Duration,
     port_allowed: &(dyn Fn(u16) -> bool + Sync),
     stay_on_host: bool,
+    mut method: reqwest::Method,
     build_req: F,
 ) -> Result<reqwest::Response, String>
 where
-    F: Fn(&reqwest::Client, &url::Url) -> reqwest::RequestBuilder,
+    F: Fn(&reqwest::Client, &url::Url, &reqwest::Method) -> reqwest::RequestBuilder,
 {
     let origin_host = url.host_str().unwrap_or("").to_string();
     for _hop in 0..=MAX_REDIRECT_HOPS {
         let route = route_public(&url, port_allowed).await?;
         let client = net::pinned_client(url.host_str().unwrap_or(""), &route, timeout)
             .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-        let resp = build_req(&client, &url)
+        let resp = build_req(&client, &url, &method)
             .send()
             .await
             .map_err(|e| err_string(ToolError::io(e.to_string())))?;
@@ -270,16 +297,19 @@ where
         let loc = resp
             .headers()
             .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                err_string(ToolError::io("redirect response without Location header"))
-            })?;
+            .and_then(|v| v.to_str().ok());
+        // Without a Location there is nowhere to go (304 Not Modified): the
+        // response itself is the answer.
+        let Some(loc) = loc else {
+            return Ok(resp);
+        };
         let next = url
             .join(loc)
             .map_err(|e| err_string(ToolError::invalid(format!("bad redirect Location: {e}"))))?;
         if !follows_redirect(&origin_host, &next, stay_on_host) {
             return Ok(resp);
         }
+        method = method_after_redirect(resp.status(), method);
         url = next;
     }
     Err(err_string(ToolError::invalid("too many redirects")))
@@ -338,7 +368,8 @@ pub async fn web_fetch(url_str: String, stay_on_host: bool) -> Result<WebFetchRe
         timeout,
         &web_port_allowed,
         stay_on_host,
-        |client, u| client.get(u.clone()),
+        reqwest::Method::GET,
+        |client, u, _| client.get(u.clone()),
     )
     .await?;
     fetched(url_str, resp).await
@@ -457,55 +488,14 @@ pub async fn web_search(query: String, n: Option<usize>) -> Result<WebSearchResu
         client.get(u.clone())
     })
     .await?;
+    let status = resp.status();
     // Read with the larger search cap so the structured `result__a` parse below
     // can't be clipped mid-tag (which would silently drop the final hit). The
     // body is parsed, never returned wholesale, so the larger cap is parse-only.
     let (bytes, _total, _truncated) = read_capped(resp, WEB_SEARCH_MAX_BYTES).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
 
-    // Parse <a class="result__a" href="..."> + <a class="result__snippet">
-    static RESULT_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
-            r#"(?s)<a\s+rel="nofollow"\s+class="result__a"\s+href="([^"]+)"[^>]*>(.*?)</a>.*?<a\s+class="result__snippet"[^>]*>(.*?)</a>"#
-        ).unwrap()
-    });
-    fn unwrap_ddg_redirect(href: &str) -> String {
-        // DDG returns //duckduckgo.com/l/?uddg=<url>&...
-        if let Some(idx) = href.find("uddg=") {
-            let enc = &href[idx + 5..];
-            let end = enc.find('&').unwrap_or(enc.len());
-            return percent_decode(&enc[..end]);
-        }
-        href.to_string()
-    }
-
-    let mut hits = Vec::new();
-    for cap in RESULT_RE.captures_iter(&text) {
-        if hits.len() >= n {
-            break;
-        }
-        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let title_html = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let snippet_html = cap.get(3).map(|m| m.as_str()).unwrap_or("");
-        let url = unwrap_ddg_redirect(href);
-        // The result URL comes from attacker-influenceable DDG markup. Only
-        // surface http(s) results to a safe public host so we never hand the
-        // model a `file://` or internal-IP "result" to fetch (sec review
-        // 2026-06 MED). web_fetch re-validates with resolve+pin at fetch time;
-        // this string-level filter stops bad URLs from being surfaced at all.
-        let url_ok = url::Url::parse(&url).ok().is_some_and(|u| {
-            matches!(u.scheme(), "http" | "https")
-                && u.host_str().map(is_safe_public_host).unwrap_or(false)
-        });
-        if !url_ok {
-            continue;
-        }
-        hits.push(WebSearchHit {
-            url,
-            title: strip_tags(title_html),
-            snippet: strip_tags(snippet_html),
-        });
-    }
+    let mut hits = search_hits(status, &text, n)?;
 
     // Search titles + snippets are untrusted attacker-controlled text — concat
     // and scan. If any hit contains injection patterns we re-wrap the
@@ -532,6 +522,86 @@ pub async fn web_search(query: String, n: Option<usize>) -> Result<WebSearchResu
     }
 
     Ok(WebSearchResult { query, hits })
+}
+
+/// The results of a search answer. A rate limit or bot check is an error, not
+/// an answer of "nothing found".
+fn search_hits(
+    status: reqwest::StatusCode,
+    text: &str,
+    n: usize,
+) -> Result<Vec<WebSearchHit>, String> {
+    let hits = parse_results(text, n);
+    let challenged = text.contains("anomaly-modal") || text.contains("challenge-form");
+    if status != reqwest::StatusCode::OK || (hits.is_empty() && challenged) {
+        return Err(err_string(ToolError::io(format!(
+            "the search engine refused this search (status {}), likely a rate limit or bot \
+             check; try again later",
+            status.as_u16()
+        ))));
+    }
+    Ok(hits)
+}
+
+/// Up to `n` results of a DuckDuckGo HTML page. Each result's snippet is looked
+/// for only up to the next title.
+fn parse_results(text: &str, n: usize) -> Vec<WebSearchHit> {
+    static TITLE_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r#"(?s)<a\s+rel="nofollow"\s+class="result__a"\s+href="([^"]+)"[^>]*>(.*?)</a>"#,
+        )
+        .unwrap()
+    });
+    static SNIPPET_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?s)<a\s+class="result__snippet"[^>]*>(.*?)</a>"#).unwrap()
+    });
+    fn unwrap_ddg_redirect(href: &str) -> String {
+        // DDG returns //duckduckgo.com/l/?uddg=<url>&...
+        if let Some(idx) = href.find("uddg=") {
+            let enc = &href[idx + 5..];
+            let end = enc.find('&').unwrap_or(enc.len());
+            return percent_decode(&enc[..end]);
+        }
+        href.to_string()
+    }
+
+    let titles: Vec<regex::Captures> = TITLE_RE.captures_iter(text).collect();
+    let mut hits = Vec::new();
+    for (i, cap) in titles.iter().enumerate() {
+        if hits.len() >= n {
+            break;
+        }
+        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let title_html = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let from = cap.get(0).map_or(0, |m| m.end());
+        let to = titles
+            .get(i + 1)
+            .and_then(|next| next.get(0))
+            .map_or(text.len(), |m| m.start());
+        let snippet_html = SNIPPET_RE
+            .captures(&text[from..to])
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str());
+        let url = unwrap_ddg_redirect(href);
+        // The result URL comes from attacker-influenceable DDG markup. Only
+        // surface http(s) results to a safe public host so we never hand the
+        // model a `file://` or internal-IP "result" to fetch (sec review
+        // 2026-06 MED). web_fetch re-validates with resolve+pin at fetch time;
+        // this string-level filter stops bad URLs from being surfaced at all.
+        let url_ok = url::Url::parse(&url).ok().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().map(is_safe_public_host).unwrap_or(false)
+        });
+        if !url_ok {
+            continue;
+        }
+        hits.push(WebSearchHit {
+            url,
+            title: strip_tags(title_html),
+            snippet: strip_tags(snippet_html),
+        });
+    }
+    hits
 }
 
 fn urlencoding(s: &str) -> String {
@@ -637,13 +707,15 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
         timeout,
         &api_port_allowed,
         input.stay_on_host,
-        |client, u| {
-            let mut req = client.request(method_obj.clone(), u.clone());
+        method_obj.clone(),
+        |client, u, method| {
+            let mut req = client.request(method.clone(), u.clone());
             if same_site(&url, u) {
                 for (k, v) in &headers {
                     req = req.header(k, v);
                 }
-                if let Some(b) = &body {
+                // A redirect that turned into a GET drops the body.
+                if let Some(b) = body.as_ref().filter(|_| *method == method_obj) {
                     req = req.body(b.clone());
                 }
             }
@@ -820,8 +892,9 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
         timeout,
         &api_port_allowed,
         input.stay_on_host,
-        |client, u| {
-            let mut req = client.request(method_obj.clone(), u.clone());
+        method_obj.clone(),
+        |client, u, method| {
+            let mut req = client.request(method.clone(), u.clone());
             // The key, headers and body stay with the registered origin. The user
             // registered one server; another port or scheme is a different one,
             // so a downgrade to plain http never carries the key either.
@@ -829,7 +902,7 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
                 for (k, v) in &model_headers {
                     req = req.header(k, v);
                 }
-                if let Some(b) = &body {
+                if let Some(b) = body.as_ref().filter(|_| *method == method_obj) {
                     req = req.body(b.clone());
                 }
                 if let Some(av) = &auth_value {
@@ -1049,6 +1122,72 @@ mod tests {
         .err()
         .unwrap();
         assert!(req.contains("standard form"), "{req}");
+    }
+
+    #[test]
+    fn a_result_without_a_snippet_keeps_the_next_result() {
+        let title =
+            |u: &str| format!(r#"<a rel="nofollow" class="result__a" href="https://{u}/">{u}</a>"#);
+        let page = format!(
+            r#"{}{}<a class="result__snippet" href="x">second</a>"#,
+            title("a.example.com"),
+            title("b.example.com")
+        );
+        let hits = parse_results(&page, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].snippet, "");
+        assert_eq!(hits[1].snippet, "second");
+    }
+
+    #[tokio::test]
+    async fn a_redirected_post_is_not_posted_again() {
+        for (status, second) in [("303 See Other", "GET "), ("307 Temporary", "POST ")] {
+            let proxy = FakeServer::as_proxy(move |req| {
+                if req.contains("/done") {
+                    response("200 OK", b"ok")
+                } else {
+                    response(&format!("{status}\r\nLocation: /done"), b"")
+                }
+            })
+            .await;
+            let got = http_request(HttpReqInput {
+                method: "POST".into(),
+                body: Some("payload-1".into()),
+                ..request("http://form.example.com/")
+            })
+            .await
+            .unwrap();
+            assert_eq!(got.status, 200);
+            let sent = proxy.requests()[1].clone();
+            assert!(sent.starts_with(second), "{sent}");
+            assert_eq!(sent.contains("payload-1"), second == "POST ", "{sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_not_modified_answer_is_returned() {
+        FakeServer::as_proxy(|_| response("304 Not Modified", b"")).await;
+        let got = http_request(request("http://cache.example.com/"))
+            .await
+            .unwrap();
+        assert_eq!(got.status, 304);
+    }
+
+    #[test]
+    fn a_refused_search_is_an_error() {
+        use reqwest::StatusCode;
+        let challenge = "<div class=anomaly-modal>";
+        for (status, page) in [
+            (StatusCode::ACCEPTED, challenge),
+            (StatusCode::TOO_MANY_REQUESTS, ""),
+            (StatusCode::OK, challenge),
+        ] {
+            let err = search_hits(status, page, 5).err().unwrap();
+            assert!(err.contains("rate limit"), "{err}");
+        }
+        assert!(search_hits(StatusCode::OK, "no results", 5)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

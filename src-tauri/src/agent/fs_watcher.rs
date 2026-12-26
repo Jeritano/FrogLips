@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -121,7 +122,6 @@ fn now_ms() -> u64 {
 
 fn random_id() -> String {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicU64, Ordering};
     // Process-wide monotonic counter guarantees uniqueness even if two threads
     // call on the same nanosecond with identically-seeded thread-local PRNGs.
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -189,12 +189,13 @@ fn debounce_admit(
     true
 }
 
+/// The last sequence number given to an event.
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Push an event into the ring, evicting the oldest if full. Stamps a
 /// monotonic `seq` (the poll cursor) so same-millisecond events stay
 /// individually addressable.
 fn push_event(entry: &mut WatchEntry, mut ev: WatchEvent) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
     ev.seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1; // seqs start at 1
     if entry.ring.len() >= RING_CAPACITY {
         entry.ring.pop_front();
@@ -311,20 +312,9 @@ pub async fn watch_path(
             if !event_visible(p, &root_for_cb) {
                 continue;
             }
-            // SECURITY (review H2): the watch ROOT is gated at registration, but
-            // a recursive watch under a broad root (e.g. $HOME, the fallback
-            // when no workspace is configured) would otherwise stream
-            // Create/Modify/Delete events — path + timing — for credential
-            // stores (~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, the Froglips
-            // secret store, browser/Mail stores) straight to the agent. That is
-            // exactly the side channel `is_protected_read_path` exists to close,
-            // and `search_files`/RAG already re-check it per entry. Re-apply it
-            // here per event so a watcher can never become a credential-activity
-            // oracle (reachable via prompt injection on a fresh install with no
-            // workspace set).
             let p_str = p.to_string_lossy().into_owned();
             if let Some(m) = &matcher_for_cb {
-                if !m.is_match(p) {
+                if !glob_matches(m, p, &root_for_cb) {
                     continue;
                 }
             }
@@ -407,7 +397,12 @@ pub async fn poll_watch(
         .cloned()
         .ok_or_else(|| format!("no watch {id}"))?;
     let cap = max_events.unwrap_or(DEFAULT_MAX_EVENTS).max(1) as usize;
-    let cutoff = since_ms.unwrap_or(0);
+    // The cursor is a sequence number. A value no event has reached yet (a
+    // clock time, say) would drain the buffer and return nothing, so it counts
+    // as no cursor.
+    let cutoff = since_ms
+        .filter(|&since| since <= EVENT_SEQ.load(Ordering::Relaxed))
+        .unwrap_or(0);
 
     let mut g = entry.lock();
     g.last_poll_ms = now_ms();
@@ -490,6 +485,16 @@ pub fn shutdown_all() {
     drop(drained); // explicit — drops all watchers
 }
 
+/// Whether the glob names `p`, as a full path or relative to the watched
+/// `root` (a watched file is named by its file name).
+fn glob_matches(m: &GlobMatcher, p: &Path, root: &Path) -> bool {
+    let relative = match p.strip_prefix(root) {
+        Ok(rest) if !rest.as_os_str().is_empty() => Some(rest),
+        _ => p.file_name().map(Path::new),
+    };
+    m.is_match(p) || relative.is_some_and(|r| m.is_match(r))
+}
+
 /// An event is reported only for a path under the watched root that the
 /// file tools could read: not protected, and inside the workspace (so a
 /// home-wide watch stays out of hidden settings folders and ~/Library).
@@ -517,6 +522,54 @@ mod tests {
 
     // Single-threaded test runtime; the lock only keeps other tests from
     // changing the workspace meanwhile.
+    #[test]
+    fn a_relative_glob_names_paths_below_the_root() {
+        let m = Glob::new("src/**/*.ts").unwrap().compile_matcher();
+        let root = Path::new("/p");
+        assert!(glob_matches(&m, Path::new("/p/src/a/b.ts"), root));
+        assert!(!glob_matches(&m, Path::new("/p/lib/b.ts"), root));
+        let file = Glob::new("a.ts").unwrap().compile_matcher();
+        assert!(glob_matches(
+            &file,
+            Path::new("/p/a.ts"),
+            Path::new("/p/a.ts")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_clock_time_as_cursor_keeps_the_buffered_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = notify::recommended_watcher(|_: notify::Result<NotifyEvent>| {}).unwrap();
+        let info = WatchInfo {
+            watch_id: "w_cursor_test".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+            glob: None,
+            started_at: now_ms(),
+            events_seen: 0,
+            buffered: 0,
+            dropped: 0,
+        };
+        let mut entry = WatchEntry {
+            info,
+            ring: VecDeque::new(),
+            last_poll_ms: now_ms(),
+            _watcher: watcher,
+        };
+        push_event(
+            &mut entry,
+            WatchEvent {
+                path: "/p/a".into(),
+                ..Default::default()
+            },
+        );
+        REGISTRY
+            .lock()
+            .insert("w_cursor_test".into(), Arc::new(Mutex::new(entry)));
+        let poll = poll_watch("w_cursor_test".into(), Some(now_ms()), None).await;
+        stop_watch("w_cursor_test".into()).unwrap();
+        assert_eq!(poll.unwrap().events.len(), 1);
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn watcher_detects_file_create() {

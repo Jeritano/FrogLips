@@ -41,6 +41,8 @@ enum PriorState {
         mode: Option<u32>,
     },
     Absent,
+    /// A change to a file too large to keep a copy of: undo can only say so.
+    Unsaved,
     /// A folder that was deleted, recreated as a whole by undo.
     Folder(FolderSnapshot),
     /// The part of a folder that a delete which stopped part way removed.
@@ -403,6 +405,7 @@ fn now_ms() -> u64 {
 /// second read for callers (like `edit_file`) that just loaded the file.
 pub fn capture_with_bytes(path: &Path, prior_bytes: Vec<u8>, kind: &'static str) {
     if prior_bytes.len() > MAX_PER_ENTRY_BYTES {
+        push(path, PriorState::Unsaved, kind);
         return;
     }
     let mode = std::fs::symlink_metadata(path)
@@ -429,7 +432,7 @@ fn file_mode(md: &std::fs::Metadata) -> u32 {
 fn entry_bytes(e: &Entry) -> usize {
     match &e.prior {
         PriorState::Bytes { bytes, .. } => bytes.len(),
-        PriorState::Absent => 0,
+        PriorState::Absent | PriorState::Unsaved => 0,
         PriorState::Folder(f) | PriorState::FolderRest { snap: f, .. } => f.bytes,
         PriorState::Moved(m) => m.replaced.bytes(),
     }
@@ -531,12 +534,35 @@ pub fn capture_created(path: &Path, kind: &'static str) {
 }
 
 /// Snapshot the current contents of `path` (or mark it absent) before a
-/// mutating operation. Skips a file larger than the
-/// per-entry cap so we never block a legitimate large write — the user
-/// just loses undo coverage for that one file. `path` must be canonical, as the
-/// path gates return it.
+/// mutating operation. A file larger than the per-entry cap never blocks the
+/// write: an entry without a copy records that this change cannot be undone, so
+/// the next undo does not revert an older one unnoticed. `path` must be
+/// canonical, as the path gates return it.
 pub fn capture(path: &Path, kind: &'static str) {
-    capture_file(path, kind);
+    let too_big = || {
+        std::fs::metadata(path)
+            .is_ok_and(|md| md.is_file() && md.len() as usize > MAX_PER_ENTRY_BYTES)
+    };
+    if !capture_file(path, kind) && too_big() {
+        push(path, PriorState::Unsaved, kind);
+    }
+}
+
+/// Drop the newest entry if it is a snapshot of `path` and the file still holds
+/// it: the change it was taken for did not happen.
+pub fn discard_if_unchanged(path: &Path) {
+    let mut stack = STACK.lock();
+    let unchanged = stack.back().is_some_and(|e| {
+        e.path == path && matches!(&e.prior, PriorState::Bytes { bytes, .. } if holds(path, bytes))
+    });
+    if unchanged {
+        stack.pop_back();
+    }
+}
+
+/// Whether the file at `path` holds exactly `bytes`.
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    super::safe_io::read(path, bytes.len()).is_ok_and(|now| now == bytes)
 }
 
 /// [`capture`], returning whether a snapshot was recorded.
@@ -672,6 +698,13 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
     // the restore.
     if let Some(captured_parent) = &entry.canonical_parent {
         let now_parent = canonical_parent_of(path);
+        // A folder that is only missing can be put back.
+        if now_parent.is_none() {
+            return Err(Refusal::Keep(format!(
+                "undo refused: parent directory of {} is missing",
+                path.display()
+            )));
+        }
         if now_parent.as_ref() != Some(captured_parent) {
             return Err(Refusal::Drop(format!(
                 "undo refused: parent directory of {} changed since snapshot",
@@ -712,6 +745,14 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
     match &entry.prior {
         PriorState::Bytes { bytes, mode } => {
             gate(super::fs::check_restore(path, false))?;
+            // Nothing to write: also how the entry of a write that failed
+            // leaves the stack when the file cannot be written.
+            if holds(path, bytes) {
+                return Ok(UndoResult {
+                    note: Some(format!("{} already held this content", path.display())),
+                    ..done(0, false, 0)
+                });
+            }
             // `safe_io` refuses a symlink swapped in since the snapshot, so the
             // bytes can only go back to the file they came from. A file gone
             // since comes back with its own permission bits; one still there
@@ -742,6 +783,12 @@ fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
             }
             Ok(done(0, true, 0))
         }
+        PriorState::Unsaved => Err(Refusal::Drop(format!(
+            "undo cannot revert the change to {}: the file was larger than {} MiB, so no copy \
+             was kept. The next undo goes to the change before it",
+            path.display(),
+            MAX_PER_ENTRY_BYTES >> 20
+        ))),
         PriorState::Folder(snap) => {
             // Never merged into, or put over, something made there since.
             if std::fs::symlink_metadata(path).is_ok() {
@@ -983,6 +1030,62 @@ mod tests {
         assert!(r.was_absent);
         assert!(!p.exists());
         crate::agent::workspace::set_root_for_tests(None).unwrap();
+    }
+
+    #[test]
+    fn a_change_too_large_to_keep_is_not_skipped_over_by_undo() {
+        let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
+        clear();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        workspace_at(&root);
+        let (small, big) = (root.join("small"), root.join("big"));
+        std::fs::write(&small, b"old").unwrap();
+        capture(&small, "test");
+        std::fs::write(&small, b"new").unwrap();
+        std::fs::write(&big, vec![0u8; MAX_PER_ENTRY_BYTES + 1]).unwrap();
+        capture(&big, "test");
+        let first = undo_last();
+        let after_first = std::fs::read(&small).unwrap();
+        let second = undo_last();
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        assert!(first.err().is_some_and(|e| e.contains("larger than")));
+        assert_eq!(after_first, b"new");
+        second.unwrap();
+        assert_eq!(std::fs::read(&small).unwrap(), b"old");
+    }
+
+    #[test]
+    fn undo_keeps_what_a_missing_folder_or_an_unwritable_file_needs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _g = TEST_LOCK.lock();
+        let _ws = crate::agent::workspace::WS_TEST_LOCK.lock();
+        clear();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        workspace_at(&root);
+        let file = root.join("d/a");
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(&file, b"old").unwrap();
+        capture(&file, "test");
+        std::fs::write(&file, b"new").unwrap();
+        std::fs::rename(root.join("d"), root.join("gone")).unwrap();
+        let missing = undo_last();
+        std::fs::rename(root.join("gone"), root.join("d")).unwrap();
+        let back = undo_last();
+        // A snapshot of a file that was then never written.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        capture(&file, "test");
+        let unwritten = undo_last();
+        capture(&file, "test");
+        discard_if_unchanged(&file);
+        let left = list_undo().len();
+        crate::agent::workspace::set_root_for_tests(None).unwrap();
+        assert!(missing.err().is_some_and(|e| e.contains("kept")));
+        back.unwrap();
+        unwritten.unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

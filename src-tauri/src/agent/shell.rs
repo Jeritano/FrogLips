@@ -222,26 +222,23 @@ pub async fn run_code(
         // Minimal env — the snippet runs with no app-env leak (A23).
         harden_env(&mut cmd, None);
         let timeout = std::time::Duration::from_secs(timeout_secs);
-        // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
-        // so a child spewing gigabytes can't OOM the app before truncation
-        // (the old cmd.output() buffered the entire output first).
-        let (out, err, exit_code) =
-            match tokio::time::timeout(timeout, capped_output(cmd, MAX_SHELL_OUTPUT, true)).await {
-                Ok(Ok(triple)) => triple,
-                Ok(Err(e)) => {
-                    return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
-                }
-                Err(_) => {
-                    return Ok(ShellResult {
-                        stdout: String::new(),
-                        stderr: format!("timed out after {timeout_secs}s"),
-                        exit_code: -1,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: true,
-                        sandboxed,
-                    });
-                }
-            };
+        // Both pipes are drained CONCURRENTLY with a hard byte cap, so a child
+        // spewing gigabytes can't OOM the app (the old cmd.output() buffered
+        // the entire output first). Past the cap the output is dropped, not
+        // the child. The buffers outlive the timeout.
+        let mut out = Capped::new(MAX_SHELL_OUTPUT, true);
+        let mut err = Capped::new(MAX_SHELL_OUTPUT, true);
+        let run = capped_output_into(cmd, true, true, &mut out, &mut err);
+        let exit_code = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(code)) => code,
+            Ok(Err(e)) => {
+                return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
+            }
+            Err(_) => {
+                return Ok(timed_out_result(out, err, timeout_secs, started, sandboxed));
+            }
+        };
+        let (out, err) = (out.into_bytes(), err.into_bytes());
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: note_model_server_refusal(
@@ -442,26 +439,20 @@ pub async fn run_shell(
         };
 
         let timeout = std::time::Duration::from_secs(timeout_secs);
-        // capped_output drains stdout+stderr CONCURRENTLY with a hard byte cap,
-        // so a child spewing gigabytes can't OOM the app before truncation
-        // (the old cmd.output() buffered the entire output first).
-        let run = capped_output_of(cmd, MAX_SHELL_OUTPUT, true, background);
-        let (out, err, exit_code) = match tokio::time::timeout(timeout, run).await {
-            Ok(Ok(triple)) => triple,
+        // Drained and capped as in `run_code`.
+        let mut out = Capped::new(MAX_SHELL_OUTPUT, true);
+        let mut err = Capped::new(MAX_SHELL_OUTPUT, true);
+        let run = capped_output_into(cmd, true, true, &mut out, &mut err);
+        let exit_code = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(code)) => code,
             Ok(Err(e)) => {
                 return Err::<ShellResult, String>(err_string(ToolError::io(e.to_string())))
             }
             Err(_) => {
-                return Ok(ShellResult {
-                    stdout: String::new(),
-                    stderr: format!("timed out after {timeout_secs}s"),
-                    exit_code: -1,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    timed_out: true,
-                    sandboxed,
-                });
+                return Ok(timed_out_result(out, err, timeout_secs, started, sandboxed));
             }
         };
+        let (out, err) = (out.into_bytes(), err.into_bytes());
         Ok(ShellResult {
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: note_model_server_refusal(
@@ -701,33 +692,103 @@ fn guard_plain_readers(line: String, cwd: &Path) -> Result<String, String> {
     })
 }
 
-/// Read an async reader into a buffer with a hard byte cap so a process
-/// emitting an unbounded stream can't buffer all of it in memory before
-/// truncation. Returns `(bytes, truncated)`.
+/// Output held to a byte cap, so a process emitting an unbounded stream can't
+/// buffer all of it in memory. With `keep_end`, half of the cap holds the
+/// latest bytes, so the closing errors of a long log survive.
+struct Capped {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    head_cap: usize,
+    tail_cap: usize,
+    /// Bytes read and not held.
+    dropped: u64,
+}
+
+impl Capped {
+    fn new(cap: usize, keep_end: bool) -> Capped {
+        let tail_cap = if keep_end { cap / 2 } else { 0 };
+        Capped {
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            head_cap: cap - tail_cap,
+            tail_cap,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let take = bytes.len().min(self.head_cap - self.head.len());
+        self.head.extend_from_slice(&bytes[..take]);
+        self.tail.extend(&bytes[take..]);
+        let over = self.tail.len().saturating_sub(self.tail_cap);
+        self.tail.drain(..over);
+        self.dropped += over as u64;
+    }
+
+    fn truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// The held bytes, with a note where some were left out.
+    fn into_bytes(self) -> Vec<u8> {
+        let truncated = self.truncated();
+        let mut out = self.head;
+        if truncated && self.tail_cap > 0 {
+            out.extend_from_slice(
+                format!("\n[... {} bytes left out ...]\n", self.dropped).as_bytes(),
+            );
+        }
+        out.extend(self.tail);
+        if truncated {
+            out.extend_from_slice(b"\n[truncated]");
+        }
+        out
+    }
+}
+
+/// Read an async reader into `into`. Without `keep_reading`, stop at the first
+/// byte that does not fit, which closes the pipe.
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut r: R,
-    cap: usize,
+    into: &mut Capped,
     keep_reading: bool,
-) -> std::io::Result<(Vec<u8>, bool)> {
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let mut truncated = false;
     let mut chunk = vec![0u8; 8192];
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
-        let take = n.min(cap.saturating_sub(buf.len()));
-        buf.extend_from_slice(&chunk[..take]);
-        if take < n {
-            truncated = true;
-            if !keep_reading {
-                break;
-            }
+        into.push(&chunk[..n]);
+        if into.truncated() && !keep_reading {
+            break;
         }
     }
-    Ok((buf, truncated))
+    Ok(())
+}
+
+/// What a command that ran out of time had printed, with the reason.
+fn timed_out_result(
+    out: Capped,
+    err: Capped,
+    timeout_secs: u64,
+    started: Instant,
+    sandboxed: bool,
+) -> ShellResult {
+    let mut stderr = fence_output(&String::from_utf8_lossy(&err.into_bytes()));
+    if !stderr.is_empty() {
+        stderr.push('\n');
+    }
+    stderr.push_str(&format!("timed out after {timeout_secs}s"));
+    ShellResult {
+        stdout: fence_output(&String::from_utf8_lossy(&out.into_bytes())),
+        stderr,
+        exit_code: -1,
+        duration_ms: started.elapsed().as_millis() as u64,
+        timed_out: true,
+        sandboxed,
+    }
 }
 
 /// Build the Seatbelt (sandbox-exec) profile for agent shell/code children
@@ -2024,8 +2085,8 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
     Err(err_string(ToolError::PermissionDenied {
         message: format!(
             "the shell sandbox is not working on this Mac ({}), so this was not run. Shell, \
-             code and AppleScript tools stay off until it works again; the user can run the \
-             command in their own terminal.",
+             code and AppleScript tools stay off until Froglips is restarted and it works; \
+             the user can run the command in their own terminal.",
             st.reason.unwrap_or_else(|| "unknown reason".into())
         ),
     }))
@@ -2309,13 +2370,28 @@ pub(super) async fn capped_output(
 
 /// [`capped_output`]; with `keep_reading`, output past the cap is read and
 /// dropped, so a long-running child that logs a lot is not ended by a closed
-/// pipe.
+/// pipe, and the end of its output is kept.
 async fn capped_output_of(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     cap: usize,
     harden: bool,
     keep_reading: bool,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, i32)> {
+    let mut out = Capped::new(cap, keep_reading);
+    let mut err = Capped::new(cap, keep_reading);
+    let code = capped_output_into(cmd, harden, keep_reading, &mut out, &mut err).await?;
+    Ok((out.into_bytes(), err.into_bytes(), code))
+}
+
+/// [`capped_output_of`] into the caller's buffers, which keep what was read
+/// when the returned future is dropped. Returns the exit code.
+async fn capped_output_into(
+    mut cmd: tokio::process::Command,
+    harden: bool,
+    keep_reading: bool,
+    out: &mut Capped,
+    err: &mut Capped,
+) -> std::io::Result<i32> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if harden {
         // SAFETY: pre_exec runs in the forked child before exec; only async-
@@ -2350,35 +2426,23 @@ async fn capped_output_of(
     // the child blocks on `write(stderr)`. MED (2026-05-30).
     let drain_out = async move {
         match stdout {
-            Some(s) => {
-                let (mut b, t) = read_capped(s, cap, keep_reading).await?;
-                if t {
-                    b.extend_from_slice(b"\n[truncated]");
-                }
-                Ok::<Vec<u8>, std::io::Error>(b)
-            }
-            None => Ok(Vec::new()),
+            Some(s) => read_capped(s, out, keep_reading).await,
+            None => Ok(()),
         }
     };
     let drain_err = async move {
         match stderr {
-            Some(s) => {
-                let (mut b, t) = read_capped(s, cap, keep_reading).await?;
-                if t {
-                    b.extend_from_slice(b"\n[truncated]");
-                }
-                Ok::<Vec<u8>, std::io::Error>(b)
-            }
-            None => Ok(Vec::new()),
+            Some(s) => read_capped(s, err, keep_reading).await,
+            None => Ok(()),
         }
     };
     let (out_r, err_r) = tokio::join!(drain_out, drain_err);
-    let out = out_r?;
-    let err = err_r?;
+    out_r?;
+    err_r?;
     let status = child.wait().await?;
     // Child exited on its own — don't group-kill a now-reusable pgid.
     group_guard.armed = false;
-    Ok((out, err, status.code().unwrap_or(-1)))
+    Ok(status.code().unwrap_or(-1))
 }
 
 /// One simple command inside a shell line.
@@ -2589,6 +2653,32 @@ fn structural_risk(line: &str, depth: u8) -> &'static str {
     risk
 }
 
+/// Whether every command on the line only reads or prints: nothing on it runs
+/// a word it is given or writes to a file.
+fn only_reads(line: &str) -> bool {
+    const READERS: &[&str] = &[
+        "cat", "cd", "echo", "egrep", "fgrep", "file", "git", "grep", "head", "ls", "printf", "rg",
+        "stat", "tail", "type", "wc", "which",
+    ];
+    // Git reads with these only; `git submodule foreach` and others run words.
+    const GIT_READS: &[&str] = &["blame", "diff", "grep", "log", "show", "status"];
+    let line = line.replace("2>&1", " ").replace("2>/dev/null", " ");
+    simple_commands(&line).iter().all(|c| {
+        let words = unwrapped(&c.words);
+        let program = words.first().map(|w| w.rsplit('/').next().unwrap_or(w));
+        let runs_a_word = |w: &String| match program {
+            Some("git") => ["-o", "--o", "--ext"].iter().any(|f| w.starts_with(f)),
+            Some("rg") => w.starts_with("--pre") || w.starts_with("--hostname-bin"),
+            _ => false,
+        };
+        if program == Some("git") && !words.get(1).is_some_and(|s| GIT_READS.contains(&s.as_str())) {
+            return false;
+        }
+        program.is_some_and(|p| READERS.contains(&p))
+            && !c.words.iter().any(|w| w.contains('>') || runs_a_word(w))
+    })
+}
+
 /// Heuristic classifier for visibly destructive shell commands. Drives the
 /// warning on the confirmation. It never decides on its own that a command may
 /// run unasked: that takes a match in the renderer's list of routine commands.
@@ -2618,11 +2708,7 @@ pub fn classify_shell_risk(command: &str) -> &'static str {
         "rm -rf ~",
         "rm -rf --no-preserve-root",
         ":(){:|:&};:",
-        "mkfs",
         "dd of=/dev/",
-        "shutdown",
-        "reboot",
-        "halt",
         "diskutil erasedisk",
         "format /",
         "chown -r root",
@@ -2632,6 +2718,20 @@ pub fn classify_shell_risk(command: &str) -> &'static str {
     if patterns.iter().any(|p| normalized.contains(p)) {
         return "destructive";
     }
+    // These are program names: matched as whole words, and not at all on a
+    // line that only reads, where they are search text or file names.
+    let words = if only_reads(&lc) {
+        Vec::new()
+    } else {
+        lc.split(|c: char| !(c.is_alphanumeric() || "_-.".contains(c)))
+            .collect::<Vec<_>>()
+    };
+    if words
+        .iter()
+        .any(|w| matches!(*w, "shutdown" | "reboot" | "halt" | "mkfs") || w.starts_with("mkfs."))
+    {
+        return "destructive";
+    }
     let structural = structural_risk(command, 0);
     if structural != "normal" {
         return structural;
@@ -2639,7 +2739,7 @@ pub fn classify_shell_risk(command: &str) -> &'static str {
     if normalized.contains("curl ") && normalized.contains("| sh") {
         return "pipe-from-network";
     }
-    if normalized.contains("sudo ") || normalized.starts_with("sudo") {
+    if words.contains(&"sudo") {
         return "privileged";
     }
     "normal"
@@ -3685,6 +3785,58 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
         ] {
             assert_eq!(classify_shell_risk(cmd), "pipe-from-network", "case: {cmd}");
         }
+    }
+
+    #[test]
+    fn program_names_count_only_where_they_can_run() {
+        for cmd in [
+            "grep -rn shutdown src",
+            "cat asphalt.txt",
+            "git log --grep=reboot",
+            "cat docs/mkfs.md | head",
+            "ls /tmp/pseudo code",
+            "rg -n 'sudo ' . 2>/dev/null",
+            "make pseudo code",
+        ] {
+            assert_eq!(classify_shell_risk(cmd), "normal", "case: {cmd}");
+        }
+        for cmd in [
+            "reboot",
+            "sudo /sbin/reboot",
+            "ssh host 'sudo shutdown -h now'",
+            "echo reboot | sh",
+            "true && halt",
+            "echo $(reboot)",
+            "echo `reboot`",
+            "echo \"$(reboot)\"",
+            "cat <(reboot)",
+            "echo hi\nreboot",
+            "git submodule foreach reboot",
+            "git -c core.pager=reboot log",
+            "git bisect run reboot",
+            "git grep -O reboot x",
+            "rg --pre=reboot x",
+            "cat x > shutdown",
+            "timeout 5 mkfs.ext4 /dev/sda1",
+        ] {
+            assert_eq!(classify_shell_risk(cmd), "destructive", "case: {cmd}");
+        }
+    }
+
+    /// A long foreground log runs to its end and keeps how it ended.
+    #[tokio::test]
+    async fn a_kept_log_holds_its_start_and_end() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "echo first; i=0; while [ $i -lt 3000 ]; do echo 0123456789; i=$((i+1)); done; \
+             echo last error",
+        );
+        let (out, _, code) = capped_output_of(cmd, 200, true, true).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0);
+        assert!(text.starts_with("first\n"), "{text}");
+        assert!(text.contains("last error\n\n[truncated]"), "{text}");
+        assert!(text.contains("bytes left out"), "{text}");
     }
 
     #[test]
