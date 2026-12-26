@@ -94,11 +94,8 @@ pub(crate) fn read_message(msg: &Value, bot_username: Option<&str>) -> Option<In
 }
 
 pub async fn run(ctx: GwCtx) {
-    let me = get_me(&ctx.token).await.ok();
-    if let Some(m) = &me {
-        super::set_username("telegram", Some(m.username.clone()));
-    }
-    let bot_username = me.map(|m| m.username);
+    // None until getMe succeeds; group mentions need it.
+    let mut bot_username: Option<String> = None;
     let client = match super::transport::http_client(40) {
         Ok(c) => c,
         Err(e) => {
@@ -108,10 +105,19 @@ pub async fn run(ctx: GwCtx) {
     };
     let token = ctx.token.clone();
     let mut backoff = super::Backoff::new();
-    let mut offset: i64 = super::load_cursor("telegram")
+    // Update ids are per bot, so the saved offset is too. The bot id is the
+    // part of the token before the colon.
+    let account = token.split(':').next().unwrap_or_default().to_string();
+    let mut offset: i64 = super::load_account_cursor("telegram", &account)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     loop {
+        if bot_username.is_none() {
+            if let Ok(me) = get_me(&token).await {
+                super::set_username("telegram", Some(me.username.clone()));
+                bot_username = Some(me.username);
+            }
+        }
         let url = format!(
             "https://api.telegram.org/bot{token}/getUpdates?timeout=25&offset={offset}&allowed_updates=%5B%22message%22%5D"
         );
@@ -168,7 +174,7 @@ pub async fn run(ctx: GwCtx) {
             emit(&ctx, &m.chat, &m.sender, &m.name, &m.text, m.is_direct);
         }
         if offset != offset_before {
-            super::save_cursor("telegram", &offset.to_string());
+            super::save_account_cursor("telegram", &account, &offset.to_string());
         }
     }
 }

@@ -15,6 +15,8 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 const MAX_CHARS: usize = 14000;
+/// Longer than the server's 60s ping interval, so a quiet socket stays open.
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Normalize the configured server URL to a scheme://host[:port] base with no
 /// trailing slash and no path.
@@ -220,17 +222,17 @@ pub async fn run(ctx: GwCtx) {
         }
 
         set_error("mattermost", None);
-        backoff.reset();
+        let connected = std::time::Instant::now();
 
         // Read events until the socket drops, then reconnect.
         // Bound each read so a stale-but-open socket can't hang the task
         // forever; on timeout, break and let the loop re-establish the socket.
         loop {
-            let frame = match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
+            let frame = match tokio::time::timeout(READ_TIMEOUT, stream.next()).await {
                 Ok(Some(frame)) => frame,
                 // Stream ended.
                 Ok(None) => break,
-                // No traffic for 60s — assume the socket is stale; reconnect.
+                // No traffic — assume the socket is stale; reconnect.
                 Err(_) => {
                     set_error("mattermost", Some("read timeout".into()));
                     break;
@@ -283,7 +285,12 @@ pub async fn run(ctx: GwCtx) {
             );
         }
 
-        // Socket closed — back off (exponential, review M2) and reconnect.
+        // Socket closed — back off (exponential, review M2) and reconnect. Only
+        // a connection that lasted resets the delay, so a rejected token is
+        // not retried every few seconds.
+        if connected.elapsed() >= READ_TIMEOUT {
+            backoff.reset();
+        }
         backoff.sleep().await;
     }
 }

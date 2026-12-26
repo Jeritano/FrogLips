@@ -381,6 +381,11 @@ pub fn get(workflow_id: i64, name: &str) -> Result<Option<SkillFull>> {
 pub fn delete(workflow_id: i64, name: &str) -> Result<()> {
     // WS3: single-writer gate.
     crate::history::with_write(|tx| {
+        // Its overwritten versions go with it.
+        tx.execute(
+            "DELETE FROM workflow_skills_history WHERE workflow_id = ?1 AND name = ?2",
+            params![workflow_id, name],
+        )?;
         tx.execute(
             "DELETE FROM workflow_skills WHERE workflow_id = ?1 AND name = ?2",
             params![workflow_id, name],
@@ -523,6 +528,30 @@ mod tests {
         {"tool":"fs_read","args":{"path":"/tmp/x"}},
         {"tool":"fs_write","args":{"path":"/tmp/y","content":"hi"}}
     ]"#;
+
+    #[test]
+    fn deleting_a_skill_removes_its_overwritten_versions() {
+        crate::history::with_write(|tx| {
+            tx.execute(
+                "INSERT INTO workflow_skills_history
+                    (workflow_id, name, description, steps_json, overwrote_at)
+                 VALUES (987654, 'gone', '', '[]', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        delete(987654, "gone").unwrap();
+        let left: i64 = crate::history::get_db()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_skills_history WHERE workflow_id = 987654",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
 
     #[test]
     fn migration_is_idempotent() {

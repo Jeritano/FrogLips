@@ -98,13 +98,8 @@ async fn open_connection(client: &reqwest::Client, app_token: &str) -> Result<St
 }
 
 pub async fn run(ctx: GwCtx) {
-    let bot_user_id = match auth_test(&ctx.token).await {
-        Ok((id, name)) => {
-            super::set_username("slack", Some(name));
-            id
-        }
-        Err(_) => String::new(),
-    };
+    // Empty until auth.test succeeds; mentions need it.
+    let mut bot_user_id = String::new();
     let (app_token, _bot_token) = match split_tokens(&ctx.token) {
         Ok(t) => t,
         Err(e) => {
@@ -127,6 +122,13 @@ pub async fn run(ctx: GwCtx) {
 
     let mut backoff = super::Backoff::new();
     loop {
+        if bot_user_id.is_empty() {
+            if let Ok((id, name)) = auth_test(&ctx.token).await {
+                super::set_username("slack", Some(name));
+                bot_user_id = id;
+            }
+        }
+
         // 1) Negotiate a Socket Mode WSS URL. `apps.connections.open` is rate
         // limited, so a persistent failure must back off (review M2) rather than
         // hammer the endpoint every 5s and risk a throttle/ban.
@@ -149,7 +151,7 @@ pub async fn run(ctx: GwCtx) {
             }
         };
         set_error("slack", None);
-        backoff.reset();
+        let connected = std::time::Instant::now();
         let (mut write, mut read) = ws.split();
 
         // 3) Pump frames until the socket drops, then reconnect.
@@ -224,6 +226,10 @@ pub async fn run(ctx: GwCtx) {
 
         // Socket dropped or asked us to reconnect; loop and re-open.
         set_error("slack", Some("reconnecting".into()));
+        // Only a connection that lasted resets the delay.
+        if connected.elapsed() >= Duration::from_secs(60) {
+            backoff.reset();
+        }
         backoff.sleep().await;
     }
 }
@@ -236,6 +242,13 @@ pub(crate) struct Incoming {
     pub text: String,
     pub is_direct: bool,
     pub mentions_bot: bool,
+}
+
+/// Slack sends `&`, `<` and `>` in message text as entities.
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// Read an Events API event: only plain user posts (no bot, integration or
@@ -257,9 +270,9 @@ pub(crate) fn read_event(event: &Value, bot_user_id: &str) -> Option<Incoming> {
     let tag = format!("<@{bot_user_id}>");
     let mentions_bot = !bot_user_id.is_empty() && raw.contains(&tag);
     let text = if mentions_bot {
-        raw.replace(&tag, "").trim().to_string()
+        unescape(raw.replace(&tag, "").trim())
     } else {
-        raw.to_string()
+        unescape(raw)
     };
     Some(Incoming {
         channel,
@@ -325,6 +338,16 @@ pub async fn send(token: &str, _fields: &Value, target: &str, text: &str) -> Res
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_characters_arrive_as_typed() {
+        let ev = serde_json::json!({ "type": "message", "user": "U1", "channel": "D1",
+            "channel_type": "im", "text": "<@UBOT> if a &lt; b &amp;&amp; c &gt; d: &amp;lt;" });
+        assert_eq!(
+            read_event(&ev, "UBOT").unwrap().text,
+            "if a < b && c > d: &lt;"
+        );
+    }
 
     #[test]
     fn payload_turns_unfurling_off() {

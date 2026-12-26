@@ -158,6 +158,15 @@ pub(crate) fn read_event(ev: &Value, self_id: Option<&str>, bot_id: &str) -> Opt
     })
 }
 
+/// The saved sync position for `account`, and whether it was saved without
+/// naming its account (tried once, and dropped if the server rejects it).
+fn saved_position(account: &str) -> (Option<String>, bool) {
+    match super::load_cursor("matrix") {
+        Some(c) if !c.contains('\n') => (Some(c), true),
+        _ => (super::load_account_cursor("matrix", account), false),
+    }
+}
+
 pub async fn run(ctx: GwCtx) {
     let hs = match base(&ctx.fields) {
         Ok(h) => h,
@@ -170,12 +179,19 @@ pub async fn run(ctx: GwCtx) {
     };
     // Authoritative self-id from /account/whoami — used to suppress the bot's
     // own messages so it can't get into an echo loop (review H1). This is the
-    // reliable source; the optional `bot_user_id` config field is only a
-    // fallback for when whoami can't be reached at startup.
-    let self_id: Option<String> = validate(&ctx.token, &ctx.fields).await.ok();
-    if let Some(uid) = &self_id {
-        super::set_username("matrix", Some(uid.clone()));
-    }
+    // reliable source, and group mentions and the saved sync position need it,
+    // so syncing waits for it.
+    let mut backoff = super::Backoff::new();
+    let self_id = loop {
+        match validate(&ctx.token, &ctx.fields).await {
+            Ok(uid) => break uid,
+            Err(e) => {
+                set_error("matrix", Some(e));
+                backoff.sleep().await;
+            }
+        }
+    };
+    super::set_username("matrix", Some(self_id.clone()));
     let bot_id = ctx
         .fields
         .get("bot_user_id")
@@ -196,8 +212,9 @@ pub async fn run(ctx: GwCtx) {
     let initial_filter = "%7B%22room%22%3A%7B%22timeline%22%3A%7B%22limit%22%3A0%7D%7D%7D";
     // Resume from a persisted cursor if one exists; only a fresh start (no saved
     // cursor) goes through the first-sync history-skip path below.
-    let mut since: Option<String> = super::load_cursor("matrix");
-    let mut backoff = super::Backoff::new();
+    let account = format!("{hs} {self_id}");
+    let (mut since, mut untagged) = saved_position(&account);
+    backoff.reset();
 
     loop {
         let url = match &since {
@@ -219,6 +236,11 @@ pub async fn run(ctx: GwCtx) {
             let code = resp.status();
             let body: String = resp.error_text().await.chars().take(300).collect();
             set_error("matrix", Some(format!("sync {code}: {body}")));
+            // A position saved without its account may be another account's.
+            if untagged && code.as_u16() == 400 {
+                since = None;
+                untagged = false;
+            }
             backoff.sleep().await;
             continue;
         }
@@ -232,6 +254,7 @@ pub async fn run(ctx: GwCtx) {
         };
         set_error("matrix", None);
         backoff.reset();
+        untagged = false;
 
         let next_batch = v
             .get("next_batch")
@@ -249,7 +272,7 @@ pub async fn run(ctx: GwCtx) {
         // When resuming from a persisted cursor `since` is already Some, so
         // `first` is false and we process this sync normally.
         let first = since.is_none();
-        super::save_cursor("matrix", &nb);
+        super::save_account_cursor("matrix", &account, &nb);
         since = Some(nb);
         if first {
             continue;
@@ -263,7 +286,7 @@ pub async fn run(ctx: GwCtx) {
                 continue;
             };
             for ev in events {
-                let Some(m) = read_event(ev, self_id.as_deref(), &bot_id) else {
+                let Some(m) = read_event(ev, Some(&self_id), &bot_id) else {
                     continue;
                 };
                 // Strangers are dropped before any membership lookup.
@@ -340,6 +363,18 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_sync_position_belongs_to_one_account() {
+        super::super::save_account_cursor("matrix", "hs @a:hs", "s1");
+        assert_eq!(saved_position("hs @a:hs"), (Some("s1".into()), false));
+        assert_eq!(saved_position("hs @b:hs"), (None, false));
+        super::super::save_cursor("matrix", "s0");
+        assert_eq!(saved_position("hs @b:hs"), (Some("s0".into()), true));
+        // Telegram reads only an offset saved for the same bot.
+        super::super::save_cursor("matrix", "42");
+        assert_eq!(super::super::load_account_cursor("matrix", "1"), None);
+    }
 
     #[test]
     fn replies_are_notices() {

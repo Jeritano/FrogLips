@@ -51,11 +51,24 @@ pub struct ExportConversation {
     pub model: Option<String>,
     pub created_at: i64,
     pub params: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    /// JSON array of strings, as stored.
+    #[serde(default)]
+    pub tags: Option<String>,
+    /// The conversation and message (source ids) this one was forked from.
+    #[serde(default)]
+    pub parent_conv_id: Option<i64>,
+    #[serde(default)]
+    pub parent_message_id: Option<i64>,
     pub messages: Vec<ExportMessage>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct ExportMessage {
+    /// Original id, used only to remap fork points.
+    #[serde(default)]
+    pub id: Option<i64>,
     pub role: String,
     pub content: String,
     pub created_at: i64,
@@ -185,11 +198,18 @@ pub fn backup_database(dest: &Path) -> Result<()> {
         .context("set source busy_timeout")?;
     // VACUUM INTO writes a compacted copy from one read snapshot: consistent
     // under concurrent writers, and free pages (which can still hold deleted
-    // text) are not carried over.
+    // text) are not carried over. Messages still in the archive are then added
+    // to the copy; writers wait meanwhile, so none moves between the two.
     let target = dest_partial.to_string_lossy().into_owned();
-    if let Err(e) = src.execute("VACUUM INTO ?1", params![target]) {
+    let copied = with_write_lock(|| {
+        src.execute("VACUUM INTO ?1", params![target])
+            .context("write compacted backup")?;
+        let copy = Connection::open(&dest_partial).context("open backup copy")?;
+        crate::maintenance::merge_archived_into(&copy)
+    });
+    if let Err(e) = copied {
         let _ = std::fs::remove_file(&dest_partial);
-        return Err(anyhow!(e).context("write compacted backup"));
+        return Err(e);
     }
     // Keyword indexes keep the terms of deleted rows in old segments until
     // they are merged; merge them in the copy and compact it again.
@@ -213,15 +233,27 @@ struct ConvRow {
     model: Option<String>,
     created_at: i64,
     params: Option<String>,
+    pinned: bool,
+    tags: Option<String>,
+    parent_conv_id: Option<i64>,
+    parent_message_id: Option<i64>,
 }
 
 /// Collect the full export document from a connection. Factored out so tests
 /// can run it against an in-memory DB.
 pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
+    collect_from(conn, false)
+}
+
+/// [`collect_export`]; with `archived`, also the messages in the archive
+/// attached as `arch`.
+fn collect_from(conn: &Connection, archived: bool) -> Result<ExportDoc> {
     let mut conversations = Vec::new();
     {
         let mut conv_stmt = conn.prepare(
-            "SELECT id, title, model, created_at, params FROM conversations ORDER BY id",
+            "SELECT id, title, model, created_at, params, pinned, tags,
+                    parent_conv_id, parent_message_id
+             FROM conversations ORDER BY id",
         )?;
         let convs: Vec<ConvRow> = conv_stmt
             .query_map([], |r| {
@@ -231,6 +263,10 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
                     model: r.get(2)?,
                     created_at: r.get(3)?,
                     params: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                    tags: r.get(6)?,
+                    parent_conv_id: r.get(7)?,
+                    parent_message_id: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -240,10 +276,18 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
         // (perf), matching how conv_stmt/mem_stmt are each prepared once.
         // Visible messages only: agent-run checkpoint rows (non-null run_id)
         // are internal state, hidden everywhere else, and not importable.
-        let mut msg_stmt = conn.prepare(
-            "SELECT role, content, created_at, model, images
-             FROM messages WHERE conversation_id = ?1 AND run_id IS NULL ORDER BY id",
-        )?;
+        let live = "SELECT role, content, created_at, model, images, id
+             FROM main.messages WHERE conversation_id = ?1 AND run_id IS NULL";
+        let moved_out = if archived {
+            " UNION ALL
+             SELECT role, content, created_at, model, images, id
+             FROM arch.messages_archive a
+             WHERE conversation_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.id = a.id)"
+        } else {
+            ""
+        };
+        let mut msg_stmt = conn.prepare(&format!("{live}{moved_out} ORDER BY id"))?;
         for c in convs {
             let messages: Vec<ExportMessage> = msg_stmt
                 .query_map(params![c.id], |r| {
@@ -253,6 +297,7 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
                         created_at: r.get(2)?,
                         model: r.get(3)?,
                         images: r.get(4)?,
+                        id: r.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
@@ -262,6 +307,10 @@ pub fn collect_export(conn: &Connection) -> Result<ExportDoc> {
                 model: c.model,
                 created_at: c.created_at,
                 params: c.params,
+                pinned: c.pinned,
+                tags: c.tags,
+                parent_conv_id: c.parent_conv_id,
+                parent_message_id: c.parent_message_id,
                 messages,
             });
         }
@@ -304,8 +353,11 @@ pub fn export_data(dest: &Path) -> Result<()> {
     }
     let dest = &resolved_dest(dest)?;
     let conn = get_db()?;
-    let doc = collect_export(&conn)?;
+    let doc = with_write_lock(|| {
+        crate::maintenance::with_readable_archive(&conn, |archived| collect_from(&conn, archived))
+    })?;
     let json = serde_json::to_string_pretty(&doc).context("serialize export document")?;
+    check_export_size(json.len() as u64)?;
     // Atomic write: same `.partial-<pid>` + rename pattern as the DB backup
     // path. A power-loss mid-write otherwise leaves a truncated JSON file
     // under the user's expected backup name. Data-layer audit C1.
@@ -628,6 +680,13 @@ fn plan_import(doc: &ExportDoc) -> Result<ImportPlan<'_>> {
         }
         crate::commands::check_model_name(conv.model.as_deref())
             .map_err(|e| anyhow!("import rejected: conversation {e}"))?;
+        if let Some(tags) = conv.tags.as_deref() {
+            if tags.len() > crate::commands::MAX_MESSAGE_BYTES {
+                bail!("import rejected: tags payload too large");
+            }
+            crate::history::validate_tags_json(Some(tags))
+                .map_err(|e| anyhow!("import rejected: {e}"))?;
+        }
         // Hidden agent-run rows never reach the transcript (dropped by
         // `drop_run_copies`, which needs their positions).
         let mut cands: Vec<&ExportMessage> = Vec::with_capacity(conv.messages.len());
@@ -741,10 +800,11 @@ fn write_import(conn: &mut Connection, plan: ImportPlan<'_>) -> Result<ImportSum
     let mut sum = plan.summary;
     // Maps source conversation id -> freshly assigned id in this DB.
     let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut msg_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     {
         let mut insert_conv = tx.prepare_cached(
-            "INSERT INTO conversations (title, model, created_at, params)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO conversations (title, model, created_at, params, pinned, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         let mut insert_msg = tx.prepare_cached(
             "INSERT INTO messages
@@ -757,12 +817,14 @@ fn write_import(conn: &mut Connection, plan: ImportPlan<'_>) -> Result<ImportSum
                 conv.title,
                 conv.model,
                 conv.created_at,
-                planned.params
+                planned.params,
+                conv.pinned,
+                conv.tags
             ])?;
             id_map.insert(conv.id, new_id);
             sum.conversations += 1;
             for (m, model) in &planned.messages {
-                insert_msg.execute(params![
+                let new_msg = insert_msg.insert(params![
                     new_id,
                     m.role,
                     m.content,
@@ -771,7 +833,23 @@ fn write_import(conn: &mut Connection, plan: ImportPlan<'_>) -> Result<ImportSum
                     m.images,
                     imported_provenance(&m.role)
                 ])?;
+                if let Some(old) = m.id {
+                    msg_map.insert(old, new_msg);
+                }
                 sum.messages += 1;
+            }
+        }
+        // Fork links, once every conversation has its new id.
+        let mut link = tx.prepare_cached(
+            "UPDATE conversations SET parent_conv_id = ?1, parent_message_id = ?2
+             WHERE id = ?3",
+        )?;
+        for planned in &plan.conversations {
+            let conv = planned.conv;
+            let parent = conv.parent_conv_id.and_then(|p| id_map.get(&p));
+            if let (Some(parent), Some(new_id)) = (parent, id_map.get(&conv.id)) {
+                let at = conv.parent_message_id.and_then(|m| msg_map.get(&m));
+                link.execute(params![parent, at, new_id])?;
             }
         }
         let mut insert_mem = tx.prepare_cached(
@@ -810,9 +888,20 @@ fn apply_import(conn: &mut Connection, doc: &ExportDoc) -> Result<ImportSummary>
 }
 
 /// Hard cap on an import file. The whole file is read into memory then parsed,
-/// so an accidental multi-GB selection would OOM/freeze the app. 256 MiB is far
-/// past any real export (conversations are text). LOW (2026-05-30).
-const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
+/// so an accidental multi-GB selection would OOM/freeze the app. Messages hold
+/// images inline, so real exports reach hundreds of MiB.
+const MAX_IMPORT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// An export is only written if it can be imported again.
+fn check_export_size(bytes: u64) -> Result<()> {
+    if bytes > MAX_IMPORT_BYTES {
+        bail!(
+            "the export would be {bytes} bytes, more than the {MAX_IMPORT_BYTES} that can be \
+             imported; use Database backup instead"
+        );
+    }
+    Ok(())
+}
 
 /// Read, validate, and import a JSON export file at `src` into the live DB.
 pub fn import_data(src: &Path) -> Result<ImportSummary> {
@@ -913,6 +1002,38 @@ mod tests {
         let mem_conv_ids: Vec<Option<i64>> =
             round.memories.iter().map(|m| m.conversation_id).collect();
         assert_eq!(mem_conv_ids, vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn pins_tags_and_fork_links_survive_export_and_import() {
+        let src = seed_db();
+        src.execute_batch(
+            "INSERT INTO conversations (id, title, created_at, pinned, tags)
+                 VALUES (7, 'parent', 1, 1, '[\"work\"]');
+             INSERT INTO messages (id, conversation_id, role, content, created_at)
+                 VALUES (41, 7, 'user', 'q', 2);
+             INSERT INTO conversations (id, title, created_at, parent_conv_id, parent_message_id)
+                 VALUES (9, 'fork', 3, 7, 41);",
+        )
+        .unwrap();
+        let doc = collect_export(&src).unwrap();
+        let mut dst = empty_db();
+        // Ids already taken, so the imported ones differ from the source's.
+        dst.execute_batch("INSERT INTO conversations (title, created_at) VALUES ('here', 1);")
+            .unwrap();
+        apply_import(&mut dst, &doc).unwrap();
+        let got = collect_export(&dst).unwrap().conversations;
+        let (parent, fork) = (&got[1], &got[2]);
+        assert!(parent.pinned && !fork.pinned);
+        assert_eq!(parent.tags.as_deref(), Some("[\"work\"]"));
+        assert_eq!(fork.parent_conv_id, Some(parent.id));
+        assert_eq!(fork.parent_message_id, parent.messages[0].id);
+    }
+
+    #[test]
+    fn an_export_too_large_to_import_is_refused() {
+        assert!(check_export_size(MAX_IMPORT_BYTES).is_ok());
+        assert!(check_export_size(MAX_IMPORT_BYTES + 1).is_err());
     }
 
     #[test]
@@ -1032,7 +1153,12 @@ mod tests {
                 model: None,
                 created_at: 1,
                 params: None,
+                pinned: false,
+                tags: None,
+                parent_conv_id: None,
+                parent_message_id: None,
                 messages: vec![ExportMessage {
+                    id: None,
                     role: "bogus".into(),
                     content: "x".into(),
                     created_at: 1,
@@ -1057,9 +1183,14 @@ mod tests {
             model: None,
             created_at: 1,
             params: params.map(str::to_string),
+            pinned: false,
+            tags: None,
+            parent_conv_id: None,
+            parent_message_id: None,
             messages: msgs
                 .iter()
                 .map(|(r, c)| ExportMessage {
+                    id: None,
                     role: (*r).into(),
                     content: (*c).into(),
                     created_at: 1,
@@ -1452,6 +1583,7 @@ mod tests {
 
     fn timed_msg(role: &str, content: &str, created_at: i64) -> ExportMessage {
         ExportMessage {
+            id: None,
             role: role.into(),
             content: content.into(),
             created_at,

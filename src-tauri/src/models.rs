@@ -763,10 +763,9 @@ fn dir_size_cache_key(path: &Path) -> Option<SystemTime> {
 }
 
 fn dir_size(path: &Path) -> Result<u64> {
-    // Resolve the root once so symlinks pointing outside the model directory
-    // are not followed. HF snapshots contain symlinks into the blob store
-    // (same root, different subtree) — we resolve those and check containment.
-    let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Symlinks are not counted: HF snapshots link into the blob store of the
+    // same folder, whose files the walk counts, and links out of the folder
+    // are not this model's bytes.
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     // Best-effort walk (low-severity bug fix): a single unreadable entry
@@ -779,17 +778,6 @@ fn dir_size(path: &Path) -> Result<u64> {
             continue;
         };
         if md.file_type().is_symlink() {
-            // Resolve the symlink; only follow if it stays inside the model root
-            // and points to a regular file. Skip directories to avoid loops.
-            if let Ok(target) = std::fs::canonicalize(&p) {
-                if target.starts_with(&root) {
-                    if let Ok(tmd) = std::fs::metadata(&target) {
-                        if tmd.is_file() {
-                            total += tmd.len();
-                        }
-                    }
-                }
-            }
             continue;
         }
         if md.is_dir() {
@@ -808,6 +796,17 @@ fn dir_size(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_link_to_a_blob_is_not_counted_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, snap) = (dir.path().join("blobs"), dir.path().join("snapshots/rev"));
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(blobs.join("h"), [0u8; 100]).unwrap();
+        std::os::unix::fs::symlink(blobs.join("h"), snap.join("model.safetensors")).unwrap();
+        assert_eq!(dir_size(dir.path()).unwrap(), 100);
+    }
 
     #[test]
     fn delete_mlx_rejects_invalid_repo_ids() {

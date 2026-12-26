@@ -178,19 +178,13 @@ pub fn repo_to_dir(repo: &str) -> String {
     repo.replace('/', "_")
 }
 
-/// Reverse `repo_to_dir`: turn `org_name` back into `org/name`. Best-effort
-/// — if the dir name contains zero underscores we return it unchanged.
-/// HF org+name segments cannot themselves contain `/`, but they CAN contain
-/// `_`, so we split only on the FIRST underscore (HF orgs never have an
-/// underscore? Some do — e.g. an org id like `some_org`). To be safe we keep the original
-/// dir name as a fallback identifier when there's ambiguity; the UI just
-/// shows whatever this returns and never round-trips through file lookups.
+/// Reverse `repo_to_dir`: turn `org_name` back into `org/name`. A dir name
+/// without an underscore is returned unchanged. A namespace that itself holds
+/// an underscore comes back split in the wrong place.
 fn dir_to_repo(dir: &str) -> String {
-    // Heuristic: split at the LAST underscore, since HF model names also
-    // frequently contain underscores. Neither direction is perfectly
-    // recoverable; downstream consumers should treat this as a display
-    // hint only.
-    if let Some(idx) = dir.rfind('_') {
+    // Split at the FIRST underscore: model names often contain underscores,
+    // namespaces rarely do.
+    if let Some(idx) = dir.find('_') {
         let (org, name) = dir.split_at(idx);
         let name = &name[1..]; // strip the underscore
         if !org.is_empty() && !name.is_empty() {
@@ -307,11 +301,13 @@ pub fn list_files(app_data_dir: &Path) -> Result<Vec<GgufFile>> {
     Ok(out)
 }
 
-/// Startup sweep: remove abandoned `*.gguf.part` files from interrupted
-/// downloads. Safe to call only at startup — a fresh process has no download
-/// in flight, so every `.part` is orphaned (a resumable retry re-creates it).
-/// Best-effort; never follows symlinks; returns the count removed.
-/// LOW (2026-05-30).
+/// How long an unfinished download is kept for resuming.
+const PART_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(14 * 86_400);
+
+/// Startup sweep: remove `*.gguf.part` files nobody has resumed within
+/// [`PART_MAX_AGE`]; a younger one continues where it stopped. Safe to call
+/// only at startup, when no download is in flight. Best-effort; never follows
+/// symlinks; returns the count removed.
 pub fn cleanup_orphan_part_files(app_data_dir: &Path) -> usize {
     let Ok(canon_root) = std::fs::canonicalize(cache_root(app_data_dir)) else {
         return 0; // cache never created → nothing to sweep
@@ -339,10 +335,15 @@ pub fn cleanup_orphan_part_files(app_data_dir: &Path) -> usize {
             }
             // Regular files only — never unlink through a symlink.
             let p = f.path();
-            let is_regular = std::fs::symlink_metadata(&p)
-                .map(|md| md.is_file())
-                .unwrap_or(false);
-            if is_regular && std::fs::remove_file(&p).is_ok() {
+            let abandoned = std::fs::symlink_metadata(&p).is_ok_and(|md| {
+                md.is_file()
+                    && md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > PART_MAX_AGE)
+            });
+            if abandoned && std::fs::remove_file(&p).is_ok() {
                 removed += 1;
             }
         }
@@ -596,6 +597,30 @@ pub async fn download<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recent_partial_download_survives_the_startup_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = cache_root(dir.path()).join("org_name");
+        std::fs::create_dir_all(&repo).unwrap();
+        let (recent, old) = (repo.join("a.gguf.part"), repo.join("b.gguf.part"));
+        std::fs::write(&recent, b"half").unwrap();
+        std::fs::write(&old, b"half").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - PART_MAX_AGE - std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(cleanup_orphan_part_files(dir.path()), 1);
+        assert!(recent.exists() && !old.exists());
+    }
+
+    #[test]
+    fn a_model_name_with_an_underscore_keeps_its_repo_id() {
+        let repo = "bartowski/Qwen_Qwen3-8B-GGUF";
+        assert_eq!(dir_to_repo(&repo_to_dir(repo)), repo);
+    }
 
     /// Reject every shape of filename input that could escape the cache
     /// dir or trick us into writing a non-GGUF.
