@@ -84,13 +84,27 @@ pub fn is_shutting_down() -> bool {
 use backend_process::ServerState;
 use commands::{NativeHandle, ServerHandle};
 
+/// Whether closing the window `label` only hides it. The main window is kept
+/// while other windows (the hidden quick prompt, detached chats) hold the app
+/// open, so the tray and the Dock can bring it back. Alone, it closes and the
+/// app quits.
+fn close_only_hides(label: &str, open_windows: usize) -> bool {
+    label == "main" && open_windows > 1
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 /// The app's generated config, icons and window permissions. Generated once
 /// per crate, so tests use it from here too.
 fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 fn ensure_path_for_gui() {
     let home = dirs::home_dir();
     let path = gui_path(&std::env::var("PATH").unwrap_or_default(), home.as_deref());
@@ -128,6 +142,7 @@ fn gui_path(inherited: &str, home: Option<&std::path::Path>) -> String {
     parts.join(":")
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // A parser child does its one job and exits here, before any app state.
     parse_helper::run_if_child();
@@ -328,6 +343,12 @@ pub fn run() {
         .manage(native_state.clone())
         .manage(commands::llmpm::LlmpmState::default())
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if close_only_hides(window.label(), window.app_handle().webview_windows().len()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
             // A closed window can't end its own runs; release them here.
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 agent::release_window_runs(window.label());
@@ -454,11 +475,10 @@ pub fn run() {
                         }
                         match s.poll().await {
                             WatchOutcome::Idle => {
-                                // Still loading after a crash: keep counting, or
-                                // a model that always dies while loading would
-                                // be restarted forever.
-                                let status = s.status().await;
-                                if status.running && !status.ready {
+                                // Still loading after a crash, or failing its
+                                // probes: keep counting, or a model that always
+                                // dies or wedges would be restarted forever.
+                                if !s.crash_budget_renews().await {
                                     continue;
                                 }
                                 // Server seen healthy (or intentionally stopped):
@@ -563,7 +583,7 @@ pub fn run() {
                                 // Unresponsive every 2s poll) would spam the
                                 // rolling app.log and the diagnostics IPC channel
                                 // indefinitely.
-                                s.emit_unresponsive(&model, &backend, consecutive);
+                                s.emit_unresponsive(&model, &backend);
                                 if !backend_degraded_warned {
                                     backend_degraded_warned = true;
                                     diagnostics::warn_with(
@@ -674,12 +694,7 @@ pub fn run() {
                 }
                 tray.on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => show_main_window(app),
                     "quick" => {
                         quick_prompt::toggle_window(app);
                     }
@@ -874,7 +889,6 @@ pub fn run() {
             commands::mcp::mcp_remove_server,
             commands::mcp::mcp_registry_search,
             commands::agent::policy_load,
-            commands::agent::policy_evaluate_write,
             commands::agent::agent_audit_record,
             commands::agent::agent_audit_list,
             commands::agent::agent_audit_purge,
@@ -892,7 +906,6 @@ pub fn run() {
             commands::agent::agent_kill_process,
             commands::agent::agent_list_undo,
             commands::agent::agent_undo_last,
-            commands::agent::agent_clear_undo_stack,
             commands::agent::rag_ingest_folder,
             commands::agent::rag_search,
             commands::agent::rag_list_corpora,
@@ -954,6 +967,11 @@ pub fn run() {
     // kill_on_drop on the child handles teardown; this is belt-and-suspenders
     let cleanup = server_state.clone();
     app.run(move |_app, event| {
+        // A click on the Dock icon.
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            show_main_window(_app);
+        }
         if matches!(
             event,
             tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
@@ -989,6 +1007,19 @@ pub fn run() {
             agent::kill_running_children();
         }
     });
+}
+
+#[cfg(test)]
+mod close_window_tests {
+    use super::close_only_hides;
+
+    #[test]
+    fn the_main_window_is_hidden_only_while_another_window_holds_the_app_open() {
+        assert!(close_only_hides("main", 2));
+        assert!(!close_only_hides("main", 1));
+        assert!(!close_only_hides("quick", 2));
+        assert!(!close_only_hides("conv-7", 3));
+    }
 }
 
 #[cfg(test)]

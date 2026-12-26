@@ -87,6 +87,14 @@ pub async fn delete_mlx_model(repo_id: String) -> Result<(), String> {
 /// it in memory unbounded; this caps it.
 const PULL_OUTPUT_CAP: usize = 64 * 1024;
 
+/// Append `chunk`, keeping only the last `cap` bytes: the error comes last.
+fn keep_tail(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    buf.extend_from_slice(chunk);
+    if buf.len() > cap {
+        buf.drain(..buf.len() - cap);
+    }
+}
+
 /// Run `cmd` to completion, draining stdout+stderr each capped at
 /// `PULL_OUTPUT_CAP` bytes so a chatty/long-running pull cannot OOM the app.
 /// Returns `(success, stderr_text)`.
@@ -99,15 +107,15 @@ async fn run_capped_pull(mut cmd: tokio::process::Command) -> Result<(bool, Stri
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("{e:#}"))?;
 
+    // Reads to the end, so the child never meets a closed pipe.
     async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
         while let Ok(n) = r.read(&mut chunk).await {
-            if n == 0 || buf.len() >= cap {
+            if n == 0 {
                 break;
             }
-            let take = n.min(cap - buf.len());
-            buf.extend_from_slice(&chunk[..take]);
+            keep_tail(&mut buf, &chunk[..n], cap);
         }
         buf
     }
@@ -400,7 +408,8 @@ pub async fn pull_ollama_model(app: tauri::AppHandle, name: String) -> Result<St
         Ok((true, _)) => Ok(format!("Pulled {name}")),
         Ok((false, stderr)) => {
             if is_cloud && is_ollama_auth_error(&stderr) {
-                run_ollama_signin().await?;
+                // Stop has to end the wait for the browser sign-in too.
+                crate::download_registry::stoppable(&name, run_ollama_signin()).await?;
                 match run_ollama_pull_once(&app, &name).await {
                     Ok((true, _)) => Ok(format!("Pulled {name}")),
                     Ok((false, e)) => Err(e),
@@ -454,18 +463,11 @@ async fn run_streaming_pull(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Defensive: drain stdout (capped). `ollama pull` writes progress to
-    // stderr, but an unread full stdout pipe would block the child.
+    // Defensive: drain stdout. `ollama pull` writes progress to stderr, but
+    // an unread full stdout pipe would block the child.
     let out_fut = async move {
         if let Some(mut s) = stdout {
-            let mut sunk = 0usize;
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = s.read(&mut chunk).await {
-                if n == 0 || sunk >= PULL_OUTPUT_CAP {
-                    break;
-                }
-                sunk += n;
-            }
+            let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
         }
     };
 
@@ -485,10 +487,7 @@ async fn run_streaming_pull(
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                if tail.len() < PULL_OUTPUT_CAP {
-                    let take = n.min(PULL_OUTPUT_CAP - tail.len());
-                    tail.extend_from_slice(&chunk[..take]);
-                }
+                keep_tail(&mut tail, &chunk[..n], PULL_OUTPUT_CAP);
                 for ch in String::from_utf8_lossy(&chunk[..n]).chars() {
                     if ch == '\r' || ch == '\n' {
                         emit_pull_frame(app, name, &frame, &mut last_percent, &mut last_emit);
@@ -614,11 +613,7 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
     .flatten()
     .map(|bin| (bin, "download"))
     .collect();
-    let mut last_err = crate::programs::not_found_message(
-        "hf",
-        Some(&home.join(".venvs/mlx/bin/hf")),
-        "Install it with: ~/.venvs/mlx/bin/pip install -U huggingface_hub",
-    );
+    let mut last_err: Option<String> = None;
     for (bin, sub) in candidates {
         if !crate::programs::trusted(&bin) {
             continue;
@@ -633,19 +628,14 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
         let pull = crate::download_registry::stoppable(&repo_id, run_capped_pull(cmd));
         match tokio::time::timeout(PULL_TIMEOUT, pull).await {
             Ok(Ok((success, stderr))) => {
-                if success && !stderr.contains("deprecated and no longer works") {
+                if success && !stderr.contains(HF_CLI_REMOVED) {
                     return Ok(format!("Downloaded {repo_id}"));
                 }
-                last_err = stderr;
-                if last_err.contains("socksio") {
-                    last_err = "the Hugging Face downloader cannot use your SOCKS proxy yet. \
-                                Install its support with: ~/.venvs/mlx/bin/pip install socksio"
-                        .into();
-                }
+                note_pull_error(&mut last_err, stderr);
             }
             Ok(Err(e)) if e == crate::download_registry::STOPPED => return Err(e),
             Ok(Err(e)) => {
-                last_err = e;
+                last_err = Some(e);
             }
             Err(_) => {
                 return Err(format!(
@@ -655,7 +645,31 @@ pub async fn pull_hf_model(repo_id: String) -> Result<String, String> {
             }
         }
     }
-    Err(last_err)
+    Err(last_err.unwrap_or_else(|| {
+        crate::programs::not_found_message(
+            "hf",
+            Some(&home.join(".venvs/mlx/bin/hf")),
+            "Install it with: ~/.venvs/mlx/bin/pip install -U huggingface_hub",
+        )
+    }))
+}
+
+/// What the old `huggingface-cli` prints instead of downloading.
+const HF_CLI_REMOVED: &str = "deprecated and no longer works";
+
+/// Record why a downloader failed. The old command's notice, or silence, does
+/// not replace the reason an earlier one gave.
+fn note_pull_error(last: &mut Option<String>, stderr: String) {
+    if last.is_some() && (stderr.trim().is_empty() || stderr.contains(HF_CLI_REMOVED)) {
+        return;
+    }
+    *last = Some(if stderr.contains("socksio") {
+        "the Hugging Face downloader cannot use your SOCKS proxy yet. \
+         Install its support with: ~/.venvs/mlx/bin/pip install socksio"
+            .into()
+    } else {
+        stderr
+    });
 }
 
 /// True while a HuggingFace pull is in flight for `repo_id`. The frontend uses
@@ -1064,5 +1078,35 @@ mod tests {
             let got = pick_native_source("a/b", complete, None, false, None, false);
             assert_eq!(got.as_deref(), Ok("a/b"));
         }
+    }
+
+    #[test]
+    fn the_old_downloader_notice_does_not_replace_the_real_reason() {
+        let notice = format!("huggingface-cli is {HF_CLI_REMOVED}.");
+        let mut last = None;
+        note_pull_error(&mut last, "403: gated repo".into());
+        note_pull_error(&mut last, notice.clone());
+        assert_eq!(last.as_deref(), Some("403: gated repo"));
+        // With no other downloader, the notice is the reason.
+        let mut last = None;
+        note_pull_error(&mut last, notice.clone());
+        assert_eq!(last, Some(notice));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chatty_downloader_keeps_its_last_error_and_is_not_cut_off() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "i=0; while [ $i -lt 3000 ]; do echo progress-line-of-some-length-$i >&2 || exit 9; \
+             i=$((i+1)); done; echo 'Error: disk full' >&2; exit 1",
+        );
+        let (ok, err) = run_capped_pull(cmd).await.unwrap();
+        assert!(!ok);
+        assert!(
+            err.ends_with("Error: disk full"),
+            "{}",
+            &err[err.len() - 80..]
+        );
     }
 }

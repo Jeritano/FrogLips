@@ -9,7 +9,7 @@
 //! racing via `tokio::select!`. Mirrors the image engine's per-op token map.
 //! (2026-05-30)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -18,15 +18,24 @@ fn registry() -> &'static Mutex<HashMap<String, CancellationToken>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Mint (or reuse) the cancellation token for `op_id`. Idempotent: a cancel
-/// that landed between IPC dispatch and stream start reuses the same token, so
-/// the user's Stop is never lost to a fresh-token overwrite.
+/// Ids stopped before their stream registered. Ids are never reused, and only
+/// the latest few are kept, so one stopped after it finished does no harm.
+static EARLY: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const MAX_EARLY: usize = 64;
+
+/// Mint (or reuse) the cancellation token for `op_id`. It is already cancelled
+/// when the Stop arrived before the stream started.
 pub fn register(op_id: &str) -> CancellationToken {
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = map.get(op_id) {
         return t.clone();
     }
     let t = CancellationToken::new();
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = early.iter().position(|id| id == op_id) {
+        early.remove(i);
+        t.cancel();
+    }
     map.insert(op_id.to_string(), t.clone());
     t
 }
@@ -70,20 +79,32 @@ impl Drop for CancelGuard {
     }
 }
 
-/// Fire the token for `op_id` if one is registered. Returns `true` when an op
-/// was actually pending, `false` when the id was unknown (already finished or
-/// never started).
+/// Fire the token for `op_id`. Returns `true` when an op was pending; an
+/// unknown id is remembered for [`register`] and returns `false`.
 pub fn cancel(op_id: &str) -> bool {
-    match registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(op_id)
-        .cloned()
-    {
-        Some(t) => {
-            t.cancel();
-            true
-        }
-        None => false,
+    let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = map.get(op_id) {
+        t.cancel();
+        return true;
+    }
+    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    if early.len() >= MAX_EARLY {
+        early.pop_front();
+    }
+    early.push_back(op_id.to_string());
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_before_the_stream_starts_is_kept() {
+        assert!(!cancel("test-only/early"));
+        assert!(CancelGuard::new("test-only/early").token().is_cancelled());
+        // Used once, and it touches no other stream.
+        assert!(!CancelGuard::new("test-only/early").token().is_cancelled());
+        assert!(!CancelGuard::new("test-only/other").token().is_cancelled());
     }
 }

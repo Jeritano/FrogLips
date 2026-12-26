@@ -72,6 +72,8 @@ struct OllamaStreamLine {
     message: Option<OllamaMessage>,
     #[serde(default)]
     done: bool,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +88,8 @@ struct StreamProgress {
     deltas: Vec<String>,
     /// True once a stream-terminating line was seen (`[DONE]` / `done:true`).
     done: bool,
+    /// What the server reported when it failed after the stream opened.
+    error: Option<String>,
 }
 
 /// Parse SSE `data:` lines from the OpenAI-compatible streaming format.
@@ -95,10 +99,15 @@ fn parse_mlx_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
     buf.push_str(chunk);
     let mut deltas = Vec::new();
     let mut done = false;
+    let mut error = None;
     // Single O(n) pass over complete lines + one drain (see parse_openai_chunk
     // in custom_backend.rs — the old per-line drain was O(n²)). PERF 2026-05-30.
     let Some(last_nl) = buf.rfind('\n') else {
-        return StreamProgress { deltas, done };
+        return StreamProgress {
+            deltas,
+            done,
+            error,
+        };
     };
     for line in buf[..=last_nl].split('\n') {
         let line = line.trim();
@@ -111,6 +120,11 @@ fn parse_mlx_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
             break;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                let text = e.as_str().or_else(|| e["message"].as_str());
+                error = Some(text.map_or_else(|| e.to_string(), str::to_string));
+                break;
+            }
             if let Some(delta) = v
                 .pointer("/choices/0/delta/content")
                 .and_then(|x| x.as_str())
@@ -122,7 +136,11 @@ fn parse_mlx_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
         }
     }
     buf.drain(..=last_nl);
-    StreamProgress { deltas, done }
+    StreamProgress {
+        deltas,
+        done,
+        error,
+    }
 }
 
 /// Parse Ollama NDJSON streaming frames. Same line-buffering contract as
@@ -131,8 +149,13 @@ fn parse_ollama_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
     buf.push_str(chunk);
     let mut deltas = Vec::new();
     let mut done = false;
+    let mut error = None;
     let Some(last_nl) = buf.rfind('\n') else {
-        return StreamProgress { deltas, done };
+        return StreamProgress {
+            deltas,
+            done,
+            error,
+        };
     };
     for line in buf[..=last_nl].split('\n') {
         let line = line.trim();
@@ -140,6 +163,10 @@ fn parse_ollama_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
             continue;
         }
         if let Ok(parsed) = serde_json::from_str::<OllamaStreamLine>(line) {
+            if parsed.error.is_some() {
+                error = parsed.error;
+                break;
+            }
             if let Some(msg) = parsed.message {
                 if !msg.content.is_empty() {
                     deltas.push(msg.content);
@@ -152,7 +179,11 @@ fn parse_ollama_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
         }
     }
     buf.drain(..=last_nl);
-    StreamProgress { deltas, done }
+    StreamProgress {
+        deltas,
+        done,
+        error,
+    }
 }
 
 /// Create the quick prompt window on demand. If it already exists, just
@@ -271,73 +302,7 @@ async fn stream_mlx(
         let txt = crate::net::read_text_capped(resp, crate::net::ERROR_BODY_BYTES).await;
         return Err(anyhow!("mlx server {st}: {txt}"));
     }
-    let mut acc = String::new();
-    let stream = resp.bytes_stream();
-    use futures::StreamExt;
-    let mut buf = String::new();
-    let mut decoder = crate::sse_decode::Utf8StreamDecoder::default();
-    tokio::pin!(stream);
-    // Hoist the per-op event name once — it's invariant for the whole stream.
-    // (Was re-formatted via `format!` on every per-token emit.) PERF: IPC
-    // coalesce 2026-06-16.
-    let event_name = format!("quick-prompt-response:{op_id}");
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.context("read chunk")?;
-        let text = decoder.push(&bytes);
-        let progress = parse_mlx_chunk(&mut buf, &text);
-        if buf.len() > QUICK_LINE_BUF_MAX {
-            return Err(anyhow!(
-                "stream line exceeded {QUICK_LINE_BUF_MAX} bytes without a delimiter"
-            ));
-        }
-        // Coalesce this network chunk's token deltas into ONE IPC event
-        // instead of one event per token. ORDER is preserved (concat in
-        // arrival order) and the per-reply byte cap is applied to the JOINED
-        // string with the same char-boundary-safe truncation as before. PERF:
-        // IPC coalesce 2026-06-16.
-        if !progress.deltas.is_empty() {
-            let joined: String = progress.deltas.concat();
-            // Body cap: if appending this chunk would exceed the per-reply
-            // ceiling, append what fits and bail out — defends against a
-            // hostile local server replying with unbounded bytes.
-            if acc.len() + joined.len() > QUICK_REPLY_MAX_BYTES {
-                let remaining = QUICK_REPLY_MAX_BYTES.saturating_sub(acc.len());
-                // Respect char boundaries so we don't push half a codepoint.
-                let mut take = joined.len().min(remaining);
-                while take > 0 && !joined.is_char_boundary(take) {
-                    take -= 1;
-                }
-                let truncated = joined[..take].to_string();
-                if !truncated.is_empty() {
-                    acc.push_str(&truncated);
-                    let _ = app.emit(
-                        &event_name,
-                        QuickPromptChunk {
-                            op_id: op_id.clone(),
-                            delta: truncated,
-                            done: false,
-                            error: None,
-                        },
-                    );
-                }
-                return Ok(acc);
-            }
-            acc.push_str(&joined);
-            let _ = app.emit(
-                &event_name,
-                QuickPromptChunk {
-                    op_id: op_id.clone(),
-                    delta: joined,
-                    done: false,
-                    error: None,
-                },
-            );
-        }
-        if progress.done {
-            return Ok(acc);
-        }
-    }
-    Ok(acc)
+    read_reply(app, op_id, resp, parse_mlx_chunk, "mlx server").await
 }
 
 /// Stream from Ollama's `/api/chat`. Uses its native NDJSON stream rather
@@ -374,64 +339,71 @@ async fn stream_ollama(
         let txt = crate::net::read_text_capped(resp, crate::net::ERROR_BODY_BYTES).await;
         return Err(anyhow!("ollama {st}: {txt}"));
     }
-    // NDJSON: pull bytes, split on '\n', JSON-decode each non-empty frame.
+    read_reply(app, op_id, resp, parse_ollama_chunk, "ollama").await
+}
+
+/// Read a streamed reply with `parse`, emitting the deltas on
+/// `quick-prompt-response:{op_id}`. Returns the accumulated reply.
+async fn read_reply(
+    app: AppHandle,
+    op_id: String,
+    resp: reqwest::Response,
+    parse: fn(&mut String, &str) -> StreamProgress,
+    server: &str,
+) -> Result<String> {
+    use futures::StreamExt;
     let mut acc = String::new();
     let stream = resp.bytes_stream();
-    use futures::StreamExt;
     let mut buf = String::new();
     let mut decoder = crate::sse_decode::Utf8StreamDecoder::default();
     tokio::pin!(stream);
-    // Hoist the per-op event name once (see stream_mlx). PERF: IPC coalesce.
     let event_name = format!("quick-prompt-response:{op_id}");
+    // One IPC event per network chunk rather than per token, order kept.
+    let emit = |delta: String| {
+        let _ = app.emit(
+            &event_name,
+            QuickPromptChunk {
+                op_id: op_id.clone(),
+                delta,
+                done: false,
+                error: None,
+            },
+        );
+    };
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.context("read ollama chunk")?;
+        let bytes = chunk.with_context(|| format!("read {server} reply"))?;
         let text = decoder.push(&bytes);
-        let progress = parse_ollama_chunk(&mut buf, &text);
+        let progress = parse(&mut buf, &text);
         if buf.len() > QUICK_LINE_BUF_MAX {
             return Err(anyhow!(
                 "stream line exceeded {QUICK_LINE_BUF_MAX} bytes without a delimiter"
             ));
         }
-        // Coalesce this chunk's deltas into one IPC event — order-preserving,
-        // cap applied to the joined string. Same shape as the MLX path. PERF:
-        // IPC coalesce 2026-06-16.
         if !progress.deltas.is_empty() {
-            let joined: String = progress.deltas.concat();
-            // Same body cap as the MLX path — bail at QUICK_REPLY_MAX_BYTES.
-            if acc.len() + joined.len() > QUICK_REPLY_MAX_BYTES {
-                let remaining = QUICK_REPLY_MAX_BYTES.saturating_sub(acc.len());
-                let mut take = joined.len().min(remaining);
+            let mut joined: String = progress.deltas.concat();
+            // Past the per-reply ceiling, keep what fits and stop: a hostile
+            // local server must not grow the reply without bound.
+            let remaining = QUICK_REPLY_MAX_BYTES.saturating_sub(acc.len());
+            if joined.len() > remaining {
+                let mut take = remaining;
                 while take > 0 && !joined.is_char_boundary(take) {
                     take -= 1;
                 }
-                let truncated = joined[..take].to_string();
-                if !truncated.is_empty() {
-                    acc.push_str(&truncated);
-                    let _ = app.emit(
-                        &event_name,
-                        QuickPromptChunk {
-                            op_id: op_id.clone(),
-                            delta: truncated,
-                            done: false,
-                            error: None,
-                        },
-                    );
+                joined.truncate(take);
+                if !joined.is_empty() {
+                    acc.push_str(&joined);
+                    emit(joined);
                 }
                 return Ok(acc);
             }
             acc.push_str(&joined);
-            let _ = app.emit(
-                &event_name,
-                QuickPromptChunk {
-                    op_id: op_id.clone(),
-                    delta: joined,
-                    done: false,
-                    error: None,
-                },
-            );
+            emit(joined);
+        }
+        if let Some(error) = progress.error {
+            return Err(anyhow!("{server}: {error}"));
         }
         if progress.done {
-            return Ok(acc);
+            break;
         }
     }
     Ok(acc)
@@ -635,5 +607,19 @@ mod tests {
     fn ollama_skips_blank_lines() {
         let (acc, _) = collect_ollama(&["\n\n{\"message\":{\"content\":\"z\"},\"done\":false}\n"]);
         assert_eq!(acc, "z");
+    }
+
+    #[test]
+    fn an_error_inside_a_stream_is_reported() {
+        let mut buf = String::new();
+        let p = parse_ollama_chunk(&mut buf, "{\"error\":\"out of memory\"}\n");
+        assert_eq!(p.error.as_deref(), Some("out of memory"));
+        for line in [
+            "data: {\"error\":{\"message\":\"out of memory\"}}\n",
+            "data: {\"error\":\"out of memory\"}\n",
+        ] {
+            let p = parse_mlx_chunk(&mut String::new(), line);
+            assert_eq!(p.error.as_deref(), Some("out of memory"), "{line}");
+        }
     }
 }

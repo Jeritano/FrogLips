@@ -23,7 +23,7 @@ fn crash_log_path() -> Option<PathBuf> {
 
 /// Format a unix timestamp (whole seconds) as an RFC3339 UTC string. Avoids a
 /// `chrono`/`time` dependency for a single best-effort log line.
-fn rfc3339_utc(unix_secs: u64) -> String {
+pub(crate) fn rfc3339_utc(unix_secs: u64) -> String {
     // Days since 1970-01-01 (civil calendar, valid for all years we care about).
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;

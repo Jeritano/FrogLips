@@ -12,26 +12,13 @@
 //! falls through to `stub`, which returns "Native backend not available on
 //! this platform" so the Ollama + MLX paths keep working.
 
-#![allow(dead_code)]
-
-use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
-
-/// Identifier for a model the backend should load. The mistralrs backend
-/// accepts `HfRepo` (and rejects `GgufPath`); the llama.cpp backend
-/// accepts `GgufPath` (and rejects `HfRepo` until Phase 3 wires up the
-/// HF GGUF download path).
-#[derive(Clone, Debug)]
-pub enum ModelRef {
-    /// Hugging Face repo id, e.g. `"mlx-community/Llama-3.2-3B-Instruct-4bit"`.
-    HfRepo(String),
-    /// Local path to a `.gguf` file (llama.cpp backend).
-    GgufPath(PathBuf),
-}
 
 /// Sampling knobs we expose at the IPC boundary. Backends translate this
 /// to their native sampling params type.
 #[derive(Clone, Debug, Default)]
+// The stub backend reads none of these.
+#[cfg_attr(not(feature = "native-mistralrs"), allow(dead_code))]
 pub struct SamplingOpts {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -61,33 +48,9 @@ pub struct ChatTurn {
     pub tool_calls: Vec<NativeToolCall>,
 }
 
-/// Abstraction every backend implements. Named `NativeBackend` rather
-/// than `NativeRuntime` because the concrete type at the call sites in
-/// `lib.rs` is still `NativeRuntime`, and Rust doesn't allow a trait and
-/// a type to share a name in the same module. Phase 2 will add a
-/// second impl (`LlamaCppRuntime`) and dispatch via cfg below.
+/// Chat operations of the loaded model. Named `NativeBackend` because the
+/// concrete type is `NativeRuntime`, and a trait and a type can't share a name.
 pub trait NativeBackend: Clone + Send + Sync {
-    /// Load a model. The current call sites pass a HF repo id; future
-    /// callers will be able to pass a local GGUF path.
-    fn load(
-        model_ref: ModelRef,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Self>> + Send>>
-    where
-        Self: Sized;
-
-    fn model_id(&self) -> &str;
-
-    /// Stream a chat completion. `on_chunk` fires once per assistant
-    /// delta; returns the concatenated final text on success.
-    #[allow(clippy::type_complexity)]
-    fn chat_stream(
-        &self,
-        messages: Vec<ChatMsg>,
-        sampling: SamplingOpts,
-        on_chunk: Box<dyn FnMut(String) + Send + 'static>,
-        cancel: CancellationToken,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + '_>>;
-
     /// Stream a tool-calling chat turn. `messages` and `tools` are
     /// OpenAI-style JSON values (messages carry `role`/`content` plus
     /// optional `tool_calls`/`tool_call_id`); `on_chunk` fires per assistant

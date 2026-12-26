@@ -29,7 +29,7 @@ pub async fn workflow_save(
     if trimmed.is_empty() {
         return Err("name must not be empty".into());
     }
-    if trimmed.len() > MAX_TITLE_LEN {
+    if trimmed.chars().count() > MAX_TITLE_LEN {
         return Err(format!("name exceeds {MAX_TITLE_LEN} chars"));
     }
     if graph_json.len() > MAX_GRAPH_BYTES {

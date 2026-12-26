@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use super::{ChatMsg, ChatTurn, ModelRef, NativeBackend, NativeToolCall, SamplingOpts};
+use super::{ChatMsg, ChatTurn, NativeBackend, NativeToolCall, SamplingOpts};
 
 /// One loaded model + the engine that drives requests against it.
 /// Cheap to clone (`Arc` inside).
@@ -448,42 +448,6 @@ pub fn new_shared() -> SharedRuntime {
 /* ── Trait impl ───────────────────────────────────────────────────────── */
 
 impl NativeBackend for NativeRuntime {
-    fn load(
-        model_ref: ModelRef,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
-        Box::pin(async move {
-            match model_ref {
-                ModelRef::HfRepo(id) => {
-                    // The same source check as the load command: files on
-                    // disk, never a direct download behind a proxy or a hold.
-                    let source = crate::commands::models::native_model_source(&id)
-                        .await
-                        .map_err(|e| anyhow!(e))?;
-                    NativeRuntime::load_from(id, source).await
-                }
-                ModelRef::GgufPath(_) => Err(anyhow!(
-                    "mistralrs backend does not support local GGUF paths (use llama.cpp backend)"
-                )),
-            }
-        })
-    }
-
-    fn model_id(&self) -> &str {
-        NativeRuntime::model_id(self)
-    }
-
-    fn chat_stream(
-        &self,
-        messages: Vec<ChatMsg>,
-        sampling: SamplingOpts,
-        on_chunk: Box<dyn FnMut(String) + Send + 'static>,
-        cancel: CancellationToken,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
-        Box::pin(async move {
-            NativeRuntime::chat_stream(self, messages, sampling, on_chunk, cancel).await
-        })
-    }
-
     fn chat_stream_tools(
         &self,
         messages: Vec<serde_json::Value>,

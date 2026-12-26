@@ -452,7 +452,10 @@ fn local_sources(key: &str, value: &str) -> Result<Vec<String>, String> {
             Some((name, rest)) if !name.contains('/') && !name.contains(':') => rest,
             _ => part,
         };
-        if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+        if url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+        {
             let path = url::Url::parse(url)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
@@ -788,7 +791,7 @@ fn site_extensions(site: &Path) -> Vec<PathBuf> {
                 }
                 continue;
             }
-            out.push(lexical(&site.join(line)));
+            out.push(crate::util::lexically_normalize(&site.join(line)));
         }
     }
     out.retain(|d| !d.starts_with(&site));
@@ -817,25 +820,9 @@ fn quoted_absolute_paths(text: &str) -> Vec<PathBuf> {
         };
         let s = &after[..j];
         if s.starts_with('/') && !s.contains('\n') {
-            out.push(lexical(Path::new(s)));
+            out.push(crate::util::lexically_normalize(Path::new(s)));
         }
         rest = &after[j + 1..];
-    }
-    out
-}
-
-/// `p` with `.` and `..` resolved by name, as Python's `abspath` does.
-fn lexical(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
     }
     out
 }
@@ -1938,5 +1925,11 @@ mod tests {
         // The models llmpm serve loads are not.
         assert!(rows.blocks_write(&home.join(".llmpm/models/x")));
         assert!(rows.blocks_write(&home.join(".llmpm/registry.json")));
+    }
+
+    #[test]
+    fn a_package_source_with_non_ascii_letters_is_read() {
+        let got = super::local_sources("UV_FIND_LINKS", "/abc\u{e9}").unwrap();
+        assert_eq!(got, vec!["/abc\u{e9}".to_string()]);
     }
 }

@@ -308,6 +308,15 @@ pub(crate) async fn start_if_closed(service: &Service) -> Result<()> {
     if port_open(service.port).await {
         return Ok(());
     }
+    // One we started may not be listening yet. A second would exit on the
+    // taken port and leave the record naming a dead process.
+    if let Some(record) = read_record(&service.record) {
+        let running = identity(record.pid);
+        let s = judge(Some(&record), running.as_ref(), &service.program, None);
+        if s.alive && s.is_ollama {
+            return Ok(());
+        }
+    }
     spawn_recorded(service)
 }
 
@@ -703,5 +712,39 @@ mod tests {
             restart_if_off_proxy(&service).await.unwrap(),
             Restart::NotOurs
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_service_still_coming_up_is_not_started_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = temp_dir();
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = spawned.clone();
+        // Never listens, like a service in its first second.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let service = Service {
+            record: record_path(&dir.0.join("settings.json")),
+            port,
+            program: "sleep".to_string(),
+            command: Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30");
+                Ok(cmd)
+            }),
+        };
+        start_if_closed(&service).await.unwrap();
+        start_if_closed(&service).await.unwrap();
+        let record = read_record(&service.record).unwrap();
+        // SAFETY: the sleep process this test started just above.
+        unsafe {
+            libc::kill(record.pid as libc::pid_t, libc::SIGKILL);
+        }
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
     }
 }

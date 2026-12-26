@@ -299,10 +299,10 @@ fn registry_entry(s: &serde_json::Value) -> Option<McpRegistryEntry> {
     let id = text_at(s, &["name"])?;
     let list = |key: &str| s[key].as_array().cloned().unwrap_or_default();
     let remotes = list("remotes");
+    // Only streamable HTTP: the app can't talk to the older SSE transport.
     let remote_url = remotes
         .iter()
         .find(|r| r["type"] == "streamable-http")
-        .or(remotes.first())
         .and_then(|r| text_at(r, &["url"]));
     let kind = |p: &serde_json::Value| text_at(p, &["registryType", "registry_type"]);
     let packages = list("packages");
@@ -415,5 +415,17 @@ mod tests {
             .servers
             .iter()
             .all(|e| all.servers.iter().all(|a| a.id != e.id)));
+    }
+
+    #[test]
+    fn an_sse_only_remote_leaves_the_package_to_use() {
+        let e = registry_entry(&serde_json::json!({
+            "name": "io.example/server",
+            "remotes": [{ "type": "sse", "url": "https://example.com/sse" }],
+            "packages": [{ "registryType": "npm", "identifier": "example-server" }],
+        }))
+        .unwrap();
+        assert_eq!(e.transport, "package");
+        assert_eq!(e.remote_url, None);
     }
 }

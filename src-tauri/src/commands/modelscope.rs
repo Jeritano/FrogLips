@@ -45,9 +45,11 @@ fn is_modelscope_host(host: &str) -> bool {
 
 /// Far above any real model-catalog page.
 const MS_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on the per-org dolphin fan-out so a response listing hundreds of
-/// distinct orgs can't trigger a burst of hundreds of parallel PUTs.
+/// Most per-org lookups running at once, so a list with many organisations
+/// does not send them all in one burst.
 const MS_MAX_ORG_FANOUT: usize = 16;
+/// Most organisations looked up for one list.
+const MS_MAX_ORG_LOOKUPS: usize = 64;
 
 async fn read_json(resp: reqwest::Response) -> Result<serde_json::Value, String> {
     net::read_json_capped(resp, MS_MAX_BYTES)
@@ -196,6 +198,24 @@ async fn inference_models(client: &reqwest::Client) -> Result<Vec<(String, i64)>
     Ok(out)
 }
 
+/// Every organisation in the list, those with the most models first, up to
+/// [`MS_MAX_ORG_LOOKUPS`].
+fn orgs_to_look_up(ids: &[(String, i64)]) -> Vec<String> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for (repo, _) in ids {
+        let org = repo.split('/').next().unwrap_or("");
+        if !org.is_empty() {
+            *count.entry(org).or_default() += 1;
+        }
+    }
+    let mut orgs: Vec<(&str, usize)> = count.into_iter().collect();
+    orgs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    orgs.into_iter()
+        .take(MS_MAX_ORG_LOOKUPS)
+        .map(|(o, _)| o.to_string())
+        .collect()
+}
+
 /// List/search connectable ModelScope LLMs as cards (with avatar/cover images).
 ///   * No query → the inference API's `/v1/models` (the exact set of models
 ///     servable via ModelScope's OpenAI-compatible endpoint → all "Use in
@@ -233,21 +253,17 @@ pub async fn modelscope_search(query: Option<String>) -> Result<Vec<MsModel>, St
     // ── Default browse: connectable inference LLMs, enriched per-org ──
     let ids = inference_models(&client).await?;
 
-    let mut orgs: Vec<String> = ids
-        .iter()
-        .map(|(r, _)| r.split('/').next().unwrap_or("").to_string())
-        .filter(|o| !o.is_empty())
-        .collect();
-    orgs.sort();
-    orgs.dedup();
-    orgs.truncate(MS_MAX_ORG_FANOUT);
+    let orgs = orgs_to_look_up(&ids);
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MS_MAX_ORG_FANOUT));
 
     // One dolphin lookup per org, in parallel, to harvest the org avatar and
     // (where the exact repo appears) real download/star/cover metadata.
     let mut set = tokio::task::JoinSet::new();
     for org in orgs {
         let c = client.clone();
+        let slots = slots.clone();
         set.spawn(async move {
+            let _slot = slots.acquire_owned().await;
             let arr = dolphin_search(&c, &org, 30).await.unwrap_or_default();
             let mut org_avatar: Option<String> = None;
             let mut meta: HashMap<String, MsModel> = HashMap::new();
@@ -331,5 +347,15 @@ mod tests {
         assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(image_type(b"<svg onload=x>"), None);
         assert_eq!(image_type(b""), None);
+    }
+
+    #[test]
+    fn no_listed_organisation_is_left_out_by_its_spelling() {
+        let mut ids: Vec<(String, i64)> = (0..20).map(|i| (format!("Org{i:02}/m"), 0)).collect();
+        ids.push(("deepseek-ai/a".into(), 0));
+        ids.push(("deepseek-ai/b".into(), 0));
+        let orgs = orgs_to_look_up(&ids);
+        assert_eq!(orgs.len(), 21);
+        assert_eq!(orgs[0], "deepseek-ai");
     }
 }

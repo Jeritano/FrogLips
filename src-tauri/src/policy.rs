@@ -12,6 +12,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::util::lexically_normalize;
+
 const POLICY_DIR: &str = ".froglips";
 const POLICY_FILE: &str = "policy.json";
 
@@ -32,11 +34,7 @@ pub struct ProjectPolicy {
     #[serde(default)]
     pub denied_write_paths: Option<Vec<String>>,
     #[serde(default)]
-    pub allowed_env_vars: Option<Vec<String>>,
-    #[serde(default)]
     pub auto_approve_dangerous_tools: Option<Vec<String>>,
-    #[serde(default)]
-    pub max_iterations: Option<u32>,
     #[serde(default)]
     pub notes: Option<String>,
     /// Filesystem path the policy was loaded from. Filled by `load_for_cwd`
@@ -59,112 +57,116 @@ pub enum Decision {
 
 pub type WriteDecision = Decision;
 
-/// Walk upward from `cwd` looking for `.froglips/policy.json`. Returns
-/// `None` if no policy file exists or the file is unreadable / malformed.
-/// Parse errors are logged via `eprintln!` and treated as absent.
+/// Walk upward from `cwd` looking for `.froglips/policy.json` files.
 ///
-/// Sec review M4: a project policy can auto-approve dangerous shell
-/// commands, so it must be owned by the current uid. An untrusted git
-/// repo cloned to disk could otherwise ship a `.froglips/policy.json`
-/// that auto-approves arbitrary shells, and the agent would honor it
-/// silently. We compare ownership via the file's stat uid against the
-/// running process's uid and ignore the policy on mismatch.
+/// The closest file is the project's policy: its settings apply when it can be
+/// honored. Every honored policy further up adds its `denied_write_paths`, so a
+/// nested project can add deny rules but never switch off those above it.
+/// `None` when nothing applies.
+///
+/// A file is honored only when it and its `.trusted` marker belong to the
+/// current user (see [`user_trusts_policy_dir`]); one that is not, or can't be
+/// read or parsed, is ignored.
 pub fn load_for_cwd(cwd: &Path) -> Option<ProjectPolicy> {
+    let mut closest: Option<ProjectPolicy> = None;
+    let mut seen_closest = false;
+    let mut inherited: Vec<String> = Vec::new();
+    let mut inherited_from: Option<String> = None;
     let mut current: Option<&Path> = Some(cwd);
     while let Some(dir) = current {
         let candidate: PathBuf = dir.join(POLICY_DIR).join(POLICY_FILE);
         if candidate.is_file() {
-            // Sec re-review H-1: the uid check below is necessary but not
-            // sufficient — files extracted from an attacker-shipped repo
-            // ARE owned by the extracting user, so uid match alone never
-            // distinguishes "I wrote this" from "I cloned it". The real
-            // defense is a sticky per-project trust marker the user
-            // explicitly opts into. Until that lands we ALSO require the
-            // policy directory to carry a `trust_marker` file the user
-            // (not the repo) authored. Absence = the policy is parsed
-            // for diagnostics only, NOT honored as auto-approval.
-            if !is_owned_by_current_user(&candidate) {
-                // Maturity review P1 #34: routed through diagnostics so
-                // policy-load failures surface in the rolling log + UI
-                // diagnostics panel, not just stderr (which on macOS is
-                // captured only by Console.app — invisible to non-dev
-                // users investigating "why isn't my policy in effect?").
-                crate::diagnostics::warn_with(
-                    "policy",
-                    &format!(
-                        "refusing {} — file is not owned by the current user",
-                        candidate.display()
-                    ),
-                    serde_json::json!({ "path": candidate.to_string_lossy() }),
-                );
-                return None;
-            }
-            if !user_trusts_policy_dir(dir) {
-                crate::diagnostics::info(
-                    "policy",
-                    &format!(
-                        "{} found but project is not user-trusted — policy will be ignored \
-                         until the user creates `{}/.froglips/.trusted`",
-                        candidate.display(),
-                        dir.display()
-                    ),
-                );
-                return None;
-            }
-            match std::fs::read_to_string(&candidate) {
-                Ok(text) => match serde_json::from_str::<ProjectPolicy>(&text) {
-                    Ok(mut p) => {
-                        p.source_path = Some(candidate.to_string_lossy().into_owned());
-                        return Some(p);
-                    }
-                    Err(e) => {
-                        crate::diagnostics::warn_with(
-                            "policy",
-                            &format!("failed to parse {}: {} — ignoring", candidate.display(), e),
-                            serde_json::json!({
-                                "path": candidate.to_string_lossy(),
-                                "error": e.to_string(),
-                            }),
-                        );
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    crate::diagnostics::warn_with(
-                        "policy",
-                        &format!("failed to read {}: {} — ignoring", candidate.display(), e),
-                        serde_json::json!({
-                            "path": candidate.to_string_lossy(),
-                            "error": e.to_string(),
-                        }),
-                    );
-                    return None;
+            let policy = honored_policy(dir, &candidate);
+            if !seen_closest {
+                seen_closest = true;
+                closest = policy;
+            } else if let Some(p) = policy {
+                if let Some(deny) = p.denied_write_paths.filter(|d| !d.is_empty()) {
+                    inherited_from = inherited_from.or(p.source_path);
+                    inherited.extend(deny);
                 }
             }
         }
         current = dir.parent();
     }
-    None
+    if inherited.is_empty() {
+        return closest;
+    }
+    let mut out = closest.unwrap_or_else(|| ProjectPolicy {
+        source_path: inherited_from,
+        ..ProjectPolicy::default()
+    });
+    let deny = out.denied_write_paths.get_or_insert_with(Vec::new);
+    for pattern in inherited {
+        if !deny.contains(&pattern) {
+            deny.push(pattern);
+        }
+    }
+    Some(out)
 }
 
-/// Unix-only ownership check. Returns `true` if the file's owner uid
-/// equals the running process's effective uid. Sec re-review M-NEW-4:
-/// previously compared against the owner of `$HOME` as a "stable proxy"
-/// — but the kernel sets a file's owner to whoever extracts/creates it,
-/// so an attacker-shipped policy file inside a cloned repo is owned by
-/// the EXTRACTING user (same uid as $HOME) and the check never fired.
-/// Now uses `libc::geteuid` directly so the comparison reflects the
-/// running process's real uid.
+/// The policy in `candidate`, the policy file of the project at `dir`, if it
+/// may be honored. The reason it may not is logged.
+fn honored_policy(dir: &Path, candidate: &Path) -> Option<ProjectPolicy> {
+    // Files extracted from someone else's repo are owned by the extracting
+    // user too, so ownership alone is not enough: the trust marker is needed.
+    if !is_owned_by_current_user(candidate) {
+        crate::diagnostics::warn_with(
+            "policy",
+            &format!(
+                "refusing {} — file is not owned by the current user",
+                candidate.display()
+            ),
+            serde_json::json!({ "path": candidate.to_string_lossy() }),
+        );
+        return None;
+    }
+    if !user_trusts_policy_dir(dir) {
+        crate::diagnostics::info(
+            "policy",
+            &format!(
+                "{} found but project is not user-trusted — policy will be ignored \
+                 until the user creates `{}/.froglips/.trusted`",
+                candidate.display(),
+                dir.display()
+            ),
+        );
+        return None;
+    }
+    let parsed = std::fs::read_to_string(candidate)
+        .map_err(|e| ("read", e.to_string()))
+        .and_then(|text| {
+            serde_json::from_str::<ProjectPolicy>(&text).map_err(|e| ("parse", e.to_string()))
+        });
+    match parsed {
+        Ok(mut p) => {
+            p.source_path = Some(candidate.to_string_lossy().into_owned());
+            Some(p)
+        }
+        Err((step, error)) => {
+            crate::diagnostics::warn_with(
+                "policy",
+                &format!(
+                    "failed to {step} {}: {error} — ignoring",
+                    candidate.display()
+                ),
+                serde_json::json!({ "path": candidate.to_string_lossy(), "error": error }),
+            );
+            None
+        }
+    }
+}
+
 /// User-opt-in trust marker. A project's `.froglips/policy.json` is honored
 /// only when `.froglips/.trusted` exists in the same directory AND is owned by
 /// the current user.
 ///
 /// L30: this is a WEAK marker — presence + ownership ONLY. There is no
-/// signature / keychain binding / content check (an earlier comment overclaimed
-/// one). The real defense against a repo shipping an auto-approve policy is
-/// `isRepoLocalPolicy` in runner.ts, which suppresses repo-local Auto verdicts
-/// regardless of this marker. Do not treat `.trusted` as cryptographically
-/// strong, and do not "simplify away" the runner.ts suppression on its account.
+/// signature / keychain binding / content check. The real defense against a
+/// repo shipping an auto-approve policy is `isRepoLocalPolicy` in runner.ts,
+/// which suppresses repo-local Auto verdicts regardless of this marker. Do not
+/// treat `.trusted` as cryptographically strong, and do not "simplify away" the
+/// runner.ts suppression on its account.
 fn user_trusts_policy_dir(project_root: &Path) -> bool {
     let marker = project_root.join(POLICY_DIR).join(".trusted");
     if !marker.is_file() {
@@ -175,6 +177,8 @@ fn user_trusts_policy_dir(project_root: &Path) -> bool {
     is_owned_by_current_user(&marker)
 }
 
+/// Unix-only ownership check: whether the file's owner is the running
+/// process's effective user.
 fn is_owned_by_current_user(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -209,26 +213,8 @@ fn is_owned_by_current_user(path: &Path) -> bool {
 /// `denied_write_paths` is checked first (deny wins). Then if
 /// `allowed_write_paths` is set and the path matches one of its entries,
 /// return `Auto`. Otherwise return `NeedsConfirm`.
-/// Collapse `.` / `..` segments purely lexically (no filesystem access) so a
-/// traversal in a renderer-supplied path can't fool the allow/deny patterns
-/// (review L1). Filesystem canonicalization still happens later in fs.rs.
-fn lexically_normalize(p: &Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 pub fn evaluate_write(path: &Path, policy: &ProjectPolicy) -> WriteDecision {
-    // L1: evaluate the LEXICALLY-NORMALIZED path, not the raw IPC string. A `..`
+    // L1: evaluate the LEXICALLY-NORMALIZED path, not the raw string. A `..`
     // segment could otherwise satisfy an allow pattern (granting Auto) or dodge
     // a deny pattern. fs.rs re-canonicalizes before the actual write (defense in
     // depth), but the auto-approve VERDICT must never be granted on a traversal.
@@ -308,9 +294,9 @@ struct FileStamp {
     is_file: bool,
 }
 
-/// What decides whether a cached policy is still current: the policy file
-/// candidates [`load_for_cwd`] looks at, up to the first one that exists,
-/// and that one's trust marker.
+/// What decides whether a cached policy is still current: every policy file
+/// candidate [`load_for_cwd`] looks at, and the trust marker of each that
+/// exists.
 type Stamp = Vec<Option<FileStamp>>;
 
 fn file_stamp(p: &Path) -> Option<FileStamp> {
@@ -337,7 +323,6 @@ fn policy_stamp(root: &Path) -> Stamp {
         out.push(st);
         if found {
             out.push(file_stamp(&dir.join(POLICY_DIR).join(".trusted")));
-            break;
         }
         current = dir.parent();
     }
@@ -376,7 +361,7 @@ pub fn load_for_root_cached(root: &Path) -> Option<std::sync::Arc<ProjectPolicy>
 ///   - Leading `*` for extension globs (`*.key` matches `foo.key`).
 ///   - Trailing `*` for prefix matches.
 ///   - `*` alone matches everything.
-///   - Plain substring match for path-like patterns (`src/` substring rule).
+///   - Anything else: the whole path, or the file name.
 ///
 /// Anything fancier (`**`, brace expansion) is intentionally out of scope.
 fn matches_pattern(path: &str, pattern: &str) -> bool {
@@ -458,7 +443,6 @@ mod tests {
             p.allowed_shell_prefixes.as_deref(),
             Some(["cargo".to_string(), "git".to_string()].as_slice())
         );
-        assert_eq!(p.max_iterations, Some(60));
         assert_eq!(p.notes.as_deref(), Some("hello"));
         assert!(p.source_path.unwrap().ends_with("policy.json"));
 
@@ -498,6 +482,53 @@ mod tests {
             p.allowed_shell_prefixes.as_deref(),
             Some(["ls".to_string()].as_slice())
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn write_policy(dir: &Path, body: &str, trusted: bool) {
+        let policy_dir = dir.join(POLICY_DIR);
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::write(policy_dir.join(POLICY_FILE), body).unwrap();
+        if trusted {
+            std::fs::write(policy_dir.join(".trusted"), b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_nested_policy_cannot_switch_off_a_parents_deny_rules() {
+        let root = tempdir();
+        write_policy(
+            &root,
+            r#"{"denied_write_paths":["secrets/"],"allowed_shell_prefixes":["ls"]}"#,
+            true,
+        );
+        let nested = root.join("repo");
+        // Untrusted or broken: the parent's deny rules only, none of its allows.
+        for (body, trusted) in [("{}", false), ("{not json", true)] {
+            std::fs::remove_dir_all(&nested).ok();
+            write_policy(&nested, body, trusted);
+            let p = load_for_cwd(&nested).expect("parent deny rules apply");
+            assert_eq!(p.denied_write_paths, Some(vec!["secrets/".to_string()]));
+            assert!(p.allowed_shell_prefixes.is_none());
+        }
+        // Trusted: its own settings, and both sets of deny rules.
+        std::fs::remove_dir_all(&nested).ok();
+        write_policy(&nested, r#"{"denied_write_paths":["*.key"]}"#, true);
+        let p = load_for_cwd(&nested).unwrap();
+        assert_eq!(
+            p.denied_write_paths,
+            Some(vec!["*.key".to_string(), "secrets/".to_string()])
+        );
+        assert!(p.source_path.unwrap().contains("repo"));
+        // A change to the parent reaches the cached answer.
+        assert!(load_for_root_cached(&nested).is_some());
+        write_policy(&root, r#"{"denied_write_paths":["vault/"]}"#, true);
+        let cached = load_for_root_cached(&nested).unwrap();
+        assert!(cached
+            .denied_write_paths
+            .as_ref()
+            .unwrap()
+            .contains(&"vault/".into()));
         std::fs::remove_dir_all(&root).ok();
     }
 

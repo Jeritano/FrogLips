@@ -79,16 +79,9 @@ pub struct ApprovalPayload {
 #[tauri::command]
 pub fn mint_tool_approval(
     tool: String,
-    command: Option<String>,
     payload: Option<ApprovalPayload>,
 ) -> Result<String, String> {
-    // Back-compat: the original signature took only `command`. New call
-    // sites use `payload`; legacy ones (still in flight on tauri-api.ts at
-    // commit time) keep working via the synthetic merge below.
-    let mut p = payload.unwrap_or_default();
-    if p.command.is_none() {
-        p.command = command;
-    }
+    let p = payload.unwrap_or_default();
     match binding_for(&tool, &p) {
         Some(fp) => approval::mint_with_binding(&tool, &fp),
         None => approval::mint(&tool),
@@ -336,14 +329,6 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
     }
 }
 
-/// Length-prefixed canonical encoding of key/value pairs. Returns a string
-/// like `7:command=ls -la\x1f` — the leading `&lt;len&gt;:` makes the boundary
-/// unambiguous regardless of what the value contains.
-///
-/// Code re-review L-NEW-5: pairs are sorted by key before encoding so the
-/// canonical form is independent of caller-side argument order. A future
-/// contributor reordering arms in `binding_for` would otherwise silently
-/// break mint/verify symmetry with no compile-time signal.
 /// Binding for a tool that runs code: its fields, plus the choice to run
 /// without the shell sandbox when that was approved, so a token for a caged
 /// run can't start an uncaged one.
@@ -379,6 +364,14 @@ fn write_binding(key: &str, p: &ApprovalPayload) -> String {
     sha256_hex(&kv(&pairs))
 }
 
+/// Length-prefixed canonical encoding of key/value pairs. Returns a string
+/// like `7:command=ls -la\x1f` — the leading `&lt;len&gt;:` makes the boundary
+/// unambiguous regardless of what the value contains.
+///
+/// Code re-review L-NEW-5: pairs are sorted by key before encoding so the
+/// canonical form is independent of caller-side argument order. A future
+/// contributor reordering arms in `binding_for` would otherwise silently
+/// break mint/verify symmetry with no compile-time signal.
 fn kv(pairs: &[(&str, &str)]) -> String {
     let mut sorted: Vec<&(&str, &str)> = pairs.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -1484,14 +1477,6 @@ pub fn policy_load(cwd: String) -> Option<policy::ProjectPolicy> {
     policy::load_for_cwd(std::path::Path::new(&cwd))
 }
 
-#[tauri::command(async)]
-pub fn policy_evaluate_write(cwd: String, path: String) -> policy::Decision {
-    match policy::load_for_cwd(std::path::Path::new(&cwd)) {
-        Some(p) => policy::evaluate_write(std::path::Path::new(&path), &p),
-        None => policy::Decision::NeedsConfirm,
-    }
-}
-
 /* ── Workspace root ──────────────────────────────────────────────────────── */
 
 // Item 6 (default-reach confinement) — migration decision, recorded here next to
@@ -1518,11 +1503,21 @@ pub fn policy_evaluate_write(cwd: String, path: String) -> policy::Decision {
 pub const WORKSPACE_CHANGED_EVENT: &str = "workspace-changed";
 
 #[tauri::command]
-pub fn agent_set_workspace(
+pub async fn agent_set_workspace(
     path: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
+    // Off the main thread: clearing the undo stack waits for a running undo.
+    tokio::task::spawn_blocking(move || set_workspace(path, app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn set_workspace(path: Option<String>, app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri::Emitter;
+    // One change at a time, so the saved root is the one the agent is on.
+    static CHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _change = CHANGE.lock();
     // The root is shared by every run in the process, so a change is refused
     // while a run is using another one. Surface the refusal in the health pill
     // too, then return it (the caller's UI shows it).
@@ -1853,13 +1848,6 @@ pub async fn agent_undo_last(approval: String) -> Result<agent::snapshot::UndoRe
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn agent_clear_undo_stack() -> Result<(), String> {
-    tokio::task::spawn_blocking(agent::snapshot::clear)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod binding_tests {
     //! Symmetry tests for `binding_for`. Each dangerous tool family that
@@ -2028,7 +2016,6 @@ mod binding_tests {
         );
         let other = mint_tool_approval(
             "agent_web_fetch".into(),
-            None,
             Some(ApprovalPayload {
                 url: Some("https://example.com/b".into()),
                 ..Default::default()
@@ -2149,7 +2136,6 @@ mod binding_tests {
         assert!(open("/w/a.html", String::new()).await.is_err());
         let token = mint_tool_approval(
             "agent_open_result".into(),
-            None,
             Some(ApprovalPayload {
                 path: Some("/w/b.html".into()),
                 ..Default::default()
