@@ -79,6 +79,7 @@ fn other_windows_get_a_subset_without_main_only_commands() {
         [
             "append_diag_log",
             "quick_prompt_hide",
+            "quick_prompt_show_reply",
             "quick_prompt_submit"
         ]
         .map(String::from)

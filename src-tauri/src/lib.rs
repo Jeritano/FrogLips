@@ -243,7 +243,6 @@ pub fn run() {
             // as earlier ones complete.
             use futures::future::join_all;
             use std::sync::Arc;
-            use std::time::Duration;
             use tokio::sync::Semaphore;
             const MCP_AUTOSTART_PARALLEL: usize = 8;
             let limiter = Arc::new(Semaphore::new(MCP_AUTOSTART_PARALLEL));
@@ -278,35 +277,15 @@ pub fn run() {
                         // Remote: only a credential saved for this URL's origin
                         // is attached. Local: saved variable values come from
                         // the Keychain for this same launch.
-                        let start_res =
-                            tokio::time::timeout(Duration::from_secs(15), mcp::autostart(cfg))
-                                .await;
-                        match start_res {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => {
-                                diagnostics::warn_with(
-                                    "mcp",
-                                    &format!("auto-start '{}' failed: {}", name, e),
-                                    serde_json::json!({ "server": name, "error": e.to_string() }),
-                                );
-                                health::set(
-                                    "mcp",
-                                    health::HealthState::Degraded,
-                                    &format!("auto-start '{name}' failed: {e}"),
-                                );
-                            }
-                            Err(_) => {
-                                diagnostics::warn_with(
-                                    "mcp",
-                                    &format!("auto-start '{}' timed out after 15s", name),
-                                    serde_json::json!({ "server": name, "error": "timeout" }),
-                                );
-                                health::set(
-                                    "mcp",
-                                    health::HealthState::Degraded,
-                                    &format!("auto-start '{name}' timed out after 15s"),
-                                );
-                            }
+                        // Every step of the start has its own time limit.
+                        if let Err(e) = mcp::autostart(cfg).await {
+                            let note = format!("auto-start '{name}' failed: {e}");
+                            diagnostics::warn_with(
+                                "mcp",
+                                &note,
+                                serde_json::json!({ "server": name, "error": e.to_string() }),
+                            );
+                            health::set("mcp", health::HealthState::Degraded, &note);
                         }
                     })
                 })
@@ -746,10 +725,8 @@ pub fn run() {
             commands::history::agent_run_close,
             commands::history::delete_message,
             commands::history::conversation_fork,
-            commands::history::conversation_list_branches,
             commands::history::conversation_fork_tree,
             commands::history::update_conversation_params,
-            commands::history::get_conversation,
             commands::history::set_conversation_pinned,
             commands::history::set_conversation_tags,
             commands::history::search_messages,
@@ -863,7 +840,6 @@ pub fn run() {
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,
-            commands::server::ollama_probe,
             commands::server::ollama_status,
             commands::server::ollama_service_status,
             commands::models::native_supported,
@@ -894,7 +870,6 @@ pub fn run() {
             commands::agent::agent_audit_purge,
             commands::agent::agent_audit_stats,
             commands::agent::agent_session_metrics_record,
-            commands::agent::agent_session_metrics_query,
             commands::agent::agent_dashboard_summary,
             commands::agent::agent_move_path,
             commands::agent::agent_copy_path,
@@ -955,7 +930,6 @@ pub fn run() {
             commands::claude_skills::claude_skill_get,
             commands::claude_skills::claude_skill_set_enabled,
             commands::claude_skills::claude_skill_set_pinned,
-            commands::claude_skills::claude_skill_delete,
             commands::maintenance::db_maintenance_stats,
             commands::maintenance::db_maintenance_run,
             commands::maintenance::db_maintenance_vacuum,

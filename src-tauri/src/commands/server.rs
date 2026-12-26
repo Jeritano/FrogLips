@@ -158,8 +158,7 @@ pub async fn mlx_probe() -> bool {
 /// Probe for a running Ollama daemon via the official tags endpoint with a
 /// 1s hard ceiling. Hardcoded to localhost:11434 so there's no SSRF surface
 /// (the URL isn't user-controlled). Any error → false.
-#[tauri::command]
-pub async fn ollama_probe() -> bool {
+async fn ollama_probe() -> bool {
     match OLLAMA_PROBE_CLIENT
         .get("http://127.0.0.1:11434/api/tags")
         .send()

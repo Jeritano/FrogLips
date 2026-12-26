@@ -771,9 +771,7 @@ export interface ProjectPolicy {
   allowed_shell_prefixes?: string[] | null;
   allowed_write_paths?: string[] | null;
   denied_write_paths?: string[] | null;
-  allowed_env_vars?: string[] | null;
   auto_approve_dangerous_tools?: string[] | null;
-  max_iterations?: number | null;
   notes?: string | null;
   source_path?: string | null;
 }

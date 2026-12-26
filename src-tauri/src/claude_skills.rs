@@ -830,15 +830,6 @@ pub fn set_pinned(name: &str, pinned: bool) -> Result<()> {
     })
 }
 
-/// Delete a skill. No-op (returns Ok) if the row doesn't exist.
-pub fn delete(name: &str) -> Result<()> {
-    // WS3: single-writer gate.
-    crate::history::with_write(|tx| {
-        tx.execute("DELETE FROM claude_skills WHERE name = ?1", params![name])?;
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

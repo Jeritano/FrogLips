@@ -149,12 +149,6 @@ pub async fn update_conversation_params(id: i64, params: Option<String>) -> Resu
     blocking(move || history::update_conversation_params(id, params.as_deref())).await
 }
 
-/// Fetch a single conversation by id, including its stored `params` JSON.
-#[tauri::command]
-pub async fn get_conversation(id: i64) -> Result<history::Conversation, String> {
-    blocking(move || history::get_conversation(id)).await
-}
-
 /* ── Conversation organization ── */
 
 /// Pin or unpin a conversation. Pinned conversations sort ahead of the rest.
@@ -217,11 +211,6 @@ pub async fn conversation_fork(source_id: i64, at_message_id: i64) -> Result<i64
         return Err("at_message_id must be non-negative".into());
     }
     blocking(move || history::fork_conversation(source_id, at_message_id)).await
-}
-
-#[tauri::command]
-pub async fn conversation_list_branches(conv_id: i64) -> Result<Vec<history::BranchInfo>, String> {
-    blocking(move || history::list_branches(conv_id)).await
 }
 
 #[tauri::command]

@@ -32,10 +32,7 @@ pub async fn export_data(dest_path: String) -> Result<(), String> {
 /// Import a JSON document produced by `export_data` into the live DB. Additive:
 /// existing data is preserved; imported rows get fresh ids.
 #[tauri::command]
-pub async fn import_data(
-    src_path: String,
-    app: tauri::AppHandle,
-) -> Result<ImportSummary, String> {
+pub async fn import_data(src_path: String, app: tauri::AppHandle) -> Result<ImportSummary, String> {
     let src = validate_read_src(&src_path)?;
     let result = blocking(move || data_backup::import_data(&src)).await;
     // Imports raw-insert memory rows the warm-once embedding cache never saw —

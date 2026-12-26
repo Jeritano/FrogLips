@@ -1031,10 +1031,8 @@ const MIGRATIONS: &[Migration] = &[
     // table that captures the prior row on every overwrite, capped to 50
     // entries per (workflow_id, name) so the audit trail can't grow
     // unbounded. ON DELETE CASCADE on `workflow_id` so dropping a workflow
-    // also drops its skills (history rows are not cascaded — they carry
-    // workflow_id but no FK, intentionally, so a deleted workflow's
-    // history survives long enough for forensics if needed; the production
-    // delete-workflow path doesn't keep them, see workflow_skills::delete).
+    // also drops its skills. History rows have no foreign key; deleting the
+    // workflow or the skill removes them.
     Migration {
         version: 14,
         apply: crate::workflow_skills::ensure_workflow_skills_tables,
@@ -2071,15 +2069,6 @@ pub struct Conversation {
     pub tags: Option<String>,
 }
 
-/// Direct-child branch summary, returned by `list_branches`.
-#[derive(Serialize, Clone)]
-pub struct BranchInfo {
-    pub id: i64,
-    pub title: String,
-    pub created_at: i64,
-    pub parent_message_id: Option<i64>,
-}
-
 /// Recursive tree node returned by `get_fork_tree`. Depth-capped to bound the
 /// response — deeper descendants are silently truncated at the cap.
 #[derive(Serialize, Clone)]
@@ -2167,7 +2156,7 @@ pub fn delete_conversation(id: i64) -> Result<()> {
         // conversation whose `parent_conv_id` points at the deleted row has its
         // parent reference cleared. Without this, deleting a parent leaves
         // every descendant fork pointing at a non-existent id and the
-        // fork-tree query (get_fork_tree / list_branches) surfaces "parent
+        // fork-tree query (get_fork_tree) surfaces "parent
         // conversation not found" errors. Run both updates + the final delete
         // in a single transaction so a crash can never leave dangling refs.
         tx.execute(
@@ -2252,7 +2241,7 @@ pub fn rename_conversation(id: i64, title: &str) -> Result<()> {
 }
 
 /// Map a `conversations` row (in the canonical 9-column projection) to a
-/// `Conversation`. Shared by `list_conversations` and `get_conversation`.
+/// `Conversation`. Used by `list_conversations`.
 fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation {
         id: r.get(0)?,
@@ -2265,19 +2254,6 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> 
         pinned: r.get::<_, i64>(7)? != 0,
         tags: r.get(8)?,
     })
-}
-
-/// Fetch a single conversation row by id, including its `params` JSON.
-pub fn get_conversation(id: i64) -> Result<Conversation> {
-    let conn = get_db()?;
-    conn.query_row(
-        "SELECT id, title, model, created_at, parent_conv_id, parent_message_id, params,
-                pinned, tags
-         FROM conversations WHERE id = ?1",
-        params![id],
-        row_to_conversation,
-    )
-    .context("conversation not found")
 }
 
 /// Validate a `tags` payload: either `None` (clears the column) or a string
@@ -3109,29 +3085,6 @@ fn fork_conversation_tx(
     )?;
 
     Ok(new_id)
-}
-
-/// Direct children of `conv_id` — does not recurse. Use `get_fork_tree` for
-/// the full descendant tree.
-pub fn list_branches(conv_id: i64) -> Result<Vec<BranchInfo>> {
-    let conn = get_db()?;
-    let mut stmt = conn.prepare(
-        "SELECT id, title, created_at, parent_message_id
-         FROM conversations
-         WHERE parent_conv_id = ?1
-         ORDER BY created_at ASC",
-    )?;
-    let rows = stmt
-        .query_map(params![conv_id], |r| {
-            Ok(BranchInfo {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                created_at: r.get(2)?,
-                parent_message_id: r.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
 }
 
 /// Recursive walk producing a tree of conversation nodes rooted at

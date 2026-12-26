@@ -113,8 +113,3 @@ pub async fn claude_skill_set_enabled(name: String, enabled: bool) -> Result<(),
 pub async fn claude_skill_set_pinned(name: String, pinned: bool) -> Result<(), String> {
     blocking(move || claude_skills::set_pinned(&name, pinned)).await
 }
-
-#[tauri::command]
-pub async fn claude_skill_delete(name: String) -> Result<(), String> {
-    blocking(move || claude_skills::delete(&name)).await
-}

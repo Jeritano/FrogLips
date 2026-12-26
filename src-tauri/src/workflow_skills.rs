@@ -9,8 +9,8 @@
 //!                               so the audit trail cannot grow unbounded.
 //!
 //! `workflow_skills.workflow_id` carries `ON DELETE CASCADE`; dropping a
-//! workflow drops its skills. History rows have no FK (they are an audit
-//! trail) — they live and die by the explicit caps in this module.
+//! workflow drops its skills. History rows have no foreign key: deleting the
+//! workflow or the skill removes them explicitly.
 //!
 //! All validation lives at save time so the column never holds garbage:
 //!   * name: 1..=64 chars, `[A-Za-z0-9_-]+`

@@ -537,13 +537,8 @@ pub fn session_metrics_record(entry: SessionMetricsEntry) -> Result<()> {
     })
 }
 
-pub fn session_metrics_query(filter: AuditFilter) -> Result<Vec<SessionMetricsRow>> {
-    session_metrics_rows(filter, false)
-}
-
-/// Rows in time order. The limit keeps the oldest matching rows, or with
-/// `newest` the latest ones.
-fn session_metrics_rows(filter: AuditFilter, newest: bool) -> Result<Vec<SessionMetricsRow>> {
+/// The latest matching rows, up to the limit, in time order.
+fn session_metrics_rows(filter: AuditFilter) -> Result<Vec<SessionMetricsRow>> {
     let conn = get_db()?;
     let limit = filter.limit.unwrap_or(1000).clamp(1, 10_000);
     let offset = filter.offset.unwrap_or(0).max(0);
@@ -571,14 +566,10 @@ fn session_metrics_rows(filter: AuditFilter, newest: bool) -> Result<Vec<Session
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    if newest {
-        sql = format!(
-            "SELECT * FROM ({sql} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?)
-              ORDER BY ts ASC, id ASC"
-        );
-    } else {
-        sql.push_str(" ORDER BY ts ASC, id ASC LIMIT ? OFFSET ?");
-    }
+    sql = format!(
+        "SELECT * FROM ({sql} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?)
+          ORDER BY ts ASC, id ASC"
+    );
     binds.push(Box::new(limit));
     binds.push(Box::new(offset));
 
@@ -768,15 +759,12 @@ pub fn dashboard_summary(filter: AuditFilter) -> Result<DashboardSummary> {
     }
 
     // Session metrics rows in the window.
-    let session_metrics = session_metrics_rows(
-        AuditFilter {
-            since_ts: Some(since),
-            until_ts: Some(until),
-            limit: Some(10_000),
-            ..AuditFilter::default()
-        },
-        true,
-    )?;
+    let session_metrics = session_metrics_rows(AuditFilter {
+        since_ts: Some(since),
+        until_ts: Some(until),
+        limit: Some(10_000),
+        ..AuditFilter::default()
+    })?;
     let total_prompt_tokens: i64 = session_metrics.iter().map(|r| r.prompt_tokens).sum();
     let total_completion_tokens: i64 = session_metrics.iter().map(|r| r.completion_tokens).sum();
 
@@ -1245,7 +1233,7 @@ mod tests {
             limit: Some(2),
             ..window
         };
-        let times: Vec<i64> = session_metrics_rows(limited, true)
+        let times: Vec<i64> = session_metrics_rows(limited)
             .unwrap()
             .iter()
             .map(|r| r.ts)

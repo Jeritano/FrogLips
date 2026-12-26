@@ -1689,14 +1689,6 @@ pub async fn agent_session_metrics_record(
 }
 
 #[tauri::command]
-pub async fn agent_session_metrics_query(
-    filter: Option<agent_audit::AuditFilter>,
-) -> Result<Vec<agent_audit::SessionMetricsRow>, String> {
-    let filter = filter.unwrap_or_default();
-    blocking(move || agent_audit::session_metrics_query(filter)).await
-}
-
-#[tauri::command]
 pub async fn agent_dashboard_summary(
     filter: Option<agent_audit::AuditFilter>,
 ) -> Result<agent_audit::DashboardSummary, String> {

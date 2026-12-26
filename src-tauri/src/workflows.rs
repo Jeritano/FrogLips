@@ -525,9 +525,9 @@ pub fn save_workflow(id: Option<i64>, name: &str, graph_json: &str) -> Result<i6
 }
 
 pub fn delete_workflow(id: i64) -> Result<()> {
-    // WS3: single-writer gate. All three deletes go in a single transaction so
-    // a crash mid-delete can never leave orphan run rows or fire-tracking rows
-    // pointing at a workflow that no longer exists. `workflow_card_fired`
+    // WS3: single-writer gate. All deletes go in a single transaction so a
+    // crash mid-delete can never leave orphan rows pointing at a workflow that
+    // no longer exists. `workflow_card_fired`
     // carries a dedicated `workflow_id` integer column (v9 migration) so we
     // delete by equality — the prior `card_key LIKE '<id>:%'` approach was
     // fragile against any future prefix-collision and over-matched once
@@ -539,6 +539,11 @@ pub fn delete_workflow(id: i64) -> Result<()> {
         )?;
         tx.execute(
             "DELETE FROM workflow_card_fired WHERE workflow_id = ?1",
+            params![id],
+        )?;
+        // Its skills go with the row (foreign key); their older versions have none.
+        tx.execute(
+            "DELETE FROM workflow_skills_history WHERE workflow_id = ?1",
             params![id],
         )?;
         tx.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
