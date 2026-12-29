@@ -6,6 +6,38 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.43] — 2026-12-29
+
+### Added
+
+- **Full access.** A menu in the chat bar lets the agent work without asking,
+  for one project or everywhere. It still asks before it deletes for good, sends
+  something out in your name, spends money, or clicks and types in other apps.
+  It is off until you turn it on, and says the risk first: a web page or file
+  can trick a model, and Froglips cannot see what a program does once it runs.
+- **Context size per model**, up to the model's own maximum (1M tokens where the
+  model supports it). Until now a model on this Mac was held to 64K. A larger
+  size takes more memory and time; Froglips says so and leaves it to you.
+- **Thinking level per model** for Ollama models that can think: off, low, or
+  any other level the model offers.
+
+### Changed
+
+- Shell lines that only read inside the workspace, such as
+  `cd src && grep -rn x . | head`, no longer ask. They run without the ability
+  to write files or use the network.
+- With Full access on, the agent's delete tool moves things to the Trash.
+
+### Fixed
+
+- **The Allow button could stay locked** in an approval window whose text was
+  wider than the window.
+- The context meter showed a cloud model's maximum instead of the size in use.
+- Checking which model fits a message, and saving memories, could make Ollama
+  load the same model again with another context size.
+- A long conversation no longer runs into a time limit while a model on this Mac
+  is still reading it.
+
 ## [0.14.42] — 2026-12-25
 
 Every source file was read from start to end, and nearly all of the faults found

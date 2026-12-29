@@ -23,6 +23,7 @@ Froglips is a desktop app that gives an LLM direct access to the user's filesyst
 Out of scope:
 
 - A user explicitly approving a destructive `run_shell` command — that's the user's call.
+- What a program or script does after the user turned on **Full access**, which is off by default and states this risk before it is switched on. A way to turn it on without the user, or to make a call that should still ask run without a question, is in scope.
 - Anything that requires the attacker to already have shell access on the user's machine.
 - Gatekeeper bypass on a third-party machine — the app ships signed with a Developer ID certificate, notarized, and stapled, so it launches without a right-click-Open; the minisign-signed updater bundle carries the integrity guarantee for in-place updates, and the signed SHA256SUMS lets a manual download be verified.
 

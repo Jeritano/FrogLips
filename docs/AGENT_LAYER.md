@@ -74,8 +74,14 @@ LOOP (default 80 iterations; in chat the Agent turn limit setting sets it, 5–4
        risk = classifyToolRisk (risk.ts; rule declared per tool, none → asks)
        project policy (approvals.ts): deny rules on every path the call
           writes or removes (tool-targets.ts) → policy_denied
-       IF a user-level policy or an advance approval covers it (routine
+       IF Full access is on (full-access.ts; read again for every call):
+          fullAccessStop(name, args) → delete | message | money | screen |
+             unknown → must ask, and the window says why; null → skip confirm
+       ELSE IF a user-level policy or an advance approval covers it (routine
           command | all writes | run trust; normal risk only) → skip confirm
+       ELSE IF it is a shell line that only reads in the workspace
+          (agent_shell_reads_only) → skip confirm, run with read_only: the
+          sandbox then allows no writes and no network
     IF it sends a request (egress.ts) after local/private/untrusted content,
        to a site the user did not name → must ask (or egress_blocked when
        nobody can answer)
@@ -502,6 +508,15 @@ The git tools and `format_code` use the same wrapper with stricter rules on top 
 
 Beyond the path sandbox, the agent's authorization layer enforces:
 
+- **Full access is the user's standing answer, off by default.** It is saved in
+  `settings.agent_full_access` (`everywhere`, or a list of project folders),
+  which only the main window can write and no tool can. While it is on, a call
+  runs as if a person had approved it, unless `fullAccessStop` names a reason to
+  ask. That check reads the call itself; what a started program does is not
+  visible to it. `delete_path` moves to the Trash (`to_trash`, bound into its
+  token). Project deny rules, the sandbox and the protected paths still apply.
+  Subagents inherit it; Flow cards and remote messages do not. The rules in the
+  rest of this section describe a run without it.
 - **No blanket subagent inheritance.** Subagents do not inherit the parent's
   session-wide shell/write approvals (see `spawn_subagent` above).
 - **Repo-supplied policy cannot auto-approve.** Auto-approve entries in a

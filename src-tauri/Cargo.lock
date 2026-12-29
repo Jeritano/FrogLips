@@ -4350,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "local-llm-app"
-version = "0.14.42"
+version = "0.14.43"
 dependencies = [
  "anyhow",
  "async-imap",

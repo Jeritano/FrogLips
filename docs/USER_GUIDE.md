@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.42 · macOS (Apple Silicon)
+Version 0.14.43 · macOS (Apple Silicon)
 
 ## 1. Install
 
@@ -79,11 +79,31 @@ picker annotates models with lightweight badges derived from the model id:
   Qwen 2.5/3, Mistral, Llama 3.1/3.3, frontier cloud models), **weak** (small or
   abliterated/uncensored builds that tend to narrate instead of calling), or
   **untested** (unknown family — no warning either way).
-- **Context window** — a compact marker (`8k` / `32k` / `128k` / `1M`) of the
-  model's context size.
+- **Context window** — a compact marker (`8K` / `32K` / `128K` / `1M`) of the
+  most the model can hold.
 
 These are heuristics meant to steer, not gates — a "weak" model still loads, and
 where the backend can report real capabilities it overrides the heuristic.
+
+### Context size and thinking
+
+Two menus beside the model name set how the picked model runs. Each choice is
+saved for that model and counts everywhere it runs: chat, agent, subagents,
+Compare, the Table and Flows. It takes effect with your next message.
+
+- **Context** — how much of the conversation, files and results the model can
+  hold at once, from 8K up to the model's own maximum (up to 1M tokens for
+  models that support it). Until you choose, a model on this Mac gets up to 64K
+  and a cloud model up to 128K. On this Mac a larger size takes many gigabytes
+  more memory, and a conversation that fills it can take many minutes to read;
+  Froglips says so and leaves the choice to you. With a cloud model, every
+  message sends the conversation again, so a larger size can cost more. The
+  meter beside the message box shows the size in use. The menu is there when
+  the model's own maximum is known.
+- **Thinking** — how long a reasoning model thinks before it answers: **Off**,
+  or the levels the model offers, with **Full** as its highest. Less is faster.
+  Shown for Ollama models that report that they can think; a cloud model has
+  **Off** only when it lists it.
 
 ## 5. Memory system
 
@@ -305,7 +325,45 @@ Next to the Agent toggle is a dropdown of presets:
 
 The dropdown also lists the Critic, Editor, Skeptic and Summarizer roles, made for Flow chains (§7). Each preset comes with a system prompt tailored to its purpose. Switching presets mid-conversation changes the prompt for the next turn.
 
+### Ask first, or Full access
+
+The menu beside the preset in the chat bar says whether the agent asks before
+it acts. It is on **Ask first** until you change it.
+
+- **Ask first** — the agent asks as described under *Safety* below. Reading and
+  searching never ask: that includes shell lines that only read inside the
+  workspace, such as `cd src && grep -rn x . | head`, which then run without
+  the ability to write files or use the network.
+- **Full access: this project** (for the workspace you chose) or **everywhere**
+  — commands, code, tests, builds, file changes, installs, web pages, web apps
+  on this Mac, MCP tools and subagents run without asking. The agent still asks
+  before it:
+  - **deletes for good**, for example `rm`, `git clean` or `git reset --hard`.
+    Its own `delete_path` tool moves things to the Trash instead and does not
+    ask;
+  - **sends something out in your name**: messages and mail, `git push`,
+    publishing a package, writing to GitHub, or sending data to another site;
+  - **spends money**, for example a payment or creating paid cloud resources;
+  - **clicks or types in other apps**.
+
+> **The risk of Full access:** a web page or a file can trick a model into
+> running something harmful. Froglips judges a call by what it can see: the
+> command, the code, the request, or the name of an MCP tool. It cannot see what
+> a program or script does once it runs, so one of those could delete or send
+> something without a question. Use it for work you could restore, and keep
+> backups.
+
+Turning it on shows this risk and asks you to confirm. It stays on, also after a
+restart, until you change it back; a change takes effect at once, also in a run
+that is going. While it is on the menu is highlighted. What stays the same: the
+shell sandbox and the protected files, a project policy's own deny rules, the
+audit log (which marks these calls *full access*), **Undo** for file changes,
+and **Stop**. Flows and messages from outside do not get it: they follow their
+own settings.
+
 ### Safety
+
+With **Full access** off:
 
 - Every `run_shell`, `write_file`, `edit_file`, `multi_edit`, `make_dir`, `move_path`, `copy_path`, `delete_path`, `applescript_run`, `clipboard_set`, `open_app`, `git_commit`, `kill_process`, `agent_undo`, and `spawn_subagent` call asks for your approval unless an advance approval you chose covers it (**Approve all this session**, **Allow remaining routine actions for this task**, a policy entry, or a Flow card's auto-approve box). An `http_request` carrying a request body asks every time in chat too, even when you've approved a session. No advance approval covers `delete_path`, `kill_process`, `agent_undo` or `clipboard_set`: they ask every time, and an auto-approved Flow card refuses the first three.
 - The confirm dialog shows a `destructive` / `privileged` / `pipe-from-network` badge for risky patterns (e.g. `rm -rf /`, `sudo`, `curl … | sh`), and `outside tool` for a tool of an MCP server, which Froglips cannot check.
