@@ -3,7 +3,8 @@ import { stripHiddenChars } from "./hidden-text";
 import { fenceUntrustedData } from "./agent-loop/untrusted-fence";
 import { api } from "./tauri-api";
 import { admitOllamaCloudChat } from "./inference-gate";
-import { isOllamaCloudTag } from "./model-locality";
+import { runContextTokens } from "./model-context-lookup";
+import { isOllamaCloudModel, isOllamaCloudTag } from "./model-locality";
 import { logDiag } from "./diagnostics";
 import { withTimeout as withTimeoutBase } from "./signal-utils";
 import type { Memory, MemoryMode, MemoryScope, RagHit } from "../types";
@@ -636,7 +637,13 @@ export async function extractFacts(
       body: JSON.stringify({
         model,
         stream: false,
-        options: { temperature: 0.2 },
+        // Without the chat's window, Ollama would load the model again.
+        options: {
+          temperature: 0.2,
+          ...(!isOllamaCloudModel(model) && {
+            num_ctx: await runContextTokens(model, "ollama"),
+          }),
+        },
         messages: [
           {
             role: "system",

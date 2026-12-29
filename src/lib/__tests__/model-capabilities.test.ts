@@ -107,10 +107,12 @@ describe("classifyToolFitness", () => {
 
 describe("formatContextTokens", () => {
   it("renders k / M markers for common windows", () => {
-    expect(formatContextTokens(8192)).toBe("8k");
-    expect(formatContextTokens(32_768)).toBe("33k");
-    expect(formatContextTokens(128_000)).toBe("128k");
-    expect(formatContextTokens(256_000)).toBe("256k");
+    expect(formatContextTokens(8192)).toBe("8K");
+    expect(formatContextTokens(32_768)).toBe("32K");
+    expect(formatContextTokens(128_000)).toBe("128K");
+    expect(formatContextTokens(256_000)).toBe("256K");
+    expect(formatContextTokens(65_536)).toBe("64K");
+    expect(formatContextTokens(1_048_576)).toBe("1M");
     expect(formatContextTokens(1_000_000)).toBe("1M");
     expect(formatContextTokens(2_000_000)).toBe("2M");
   });

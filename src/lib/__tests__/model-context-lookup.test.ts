@@ -1,16 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { api } = vi.hoisted(() => ({
-  api: { modelMetadata: vi.fn(), settingsGet: vi.fn() },
+  api: { modelMetadata: vi.fn(), settingsGet: vi.fn(), ollamaFitWindow: vi.fn() },
 }));
 vi.mock("../tauri-api", () => ({ api }));
 
 import {
   forgetCustomContextLengths,
   prefetchContextLength,
-  resolveContextTokens,
+  defaultWindowTokens,
+  firstAnswerMs,
+  fitOllamaWindow,
+  modelDetails,
   runContextTokens,
+  windowTokens,
 } from "../model-context-lookup";
+import { ollamaThink, setModelOptions, withModelOptions } from "../model-options";
 
 const reports = (n: number | null) =>
   api.modelMetadata.mockResolvedValue({
@@ -21,6 +26,7 @@ const reports = (n: number | null) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setModelOptions(null);
   api.settingsGet.mockResolvedValue({
     custom_backends: [
       { id: "groq", base_url: "https://api.groq.com/openai", model: "x-9" },
@@ -62,9 +68,7 @@ describe("runContextTokens", () => {
     await runContextTokens("big:cloud", "ollama");
     await runContextTokens("big:cloud", "ollama");
     expect(api.modelMetadata).toHaveBeenCalledTimes(1);
-    expect(resolveContextTokens("big:cloud", { backend: "ollama" })).toBe(
-      200_000,
-    );
+    expect(modelDetails("big:cloud", "ollama")?.max).toBe(200_000);
   });
 });
 
@@ -82,5 +86,81 @@ describe("what is remembered", () => {
     reports(16_000);
     forgetCustomContextLengths();
     expect(await prefetchContextLength("edited", { backend: "custom" })).toBe(16_000);
+  });
+});
+
+describe("the size the user chose", () => {
+  const M = 1_048_576;
+  const choose = (key: string, context_tokens: number) =>
+    setModelOptions({ [key]: { context_tokens } });
+
+  it("is used up to what the model can hold, here and hosted", async () => {
+    reports(M);
+    choose("ollama:muse", M);
+    expect(await runContextTokens("muse", "ollama")).toBe(M);
+    choose("ollama:muse", 4 * M);
+    expect(await runContextTokens("muse", "ollama")).toBe(M);
+    expect(await runContextTokens("another", "ollama")).toBe(65_536);
+    choose("openrouter:a/large", 524_288);
+    expect(await runContextTokens("a/large", "openrouter")).toBe(524_288);
+  });
+
+  it("may pass a smaller size set in the model file", async () => {
+    api.modelMetadata.mockResolvedValue({ context_length: 8_192, max_context: 262_144 });
+    expect(await runContextTokens("filed", "ollama")).toBe(8_192);
+    choose("ollama:filed", 131_072);
+    expect(await runContextTokens("filed", "ollama")).toBe(131_072);
+  });
+
+  it("is the number the meter shows", async () => {
+    reports(M);
+    for (const [model, backend] of [
+      ["shown", "ollama"],
+      ["shown:cloud", "ollama"],
+      ["org/shown", "mlx"],
+      ["a/shown", "openrouter"],
+    ] as const) {
+      setModelOptions(null);
+      const run = await runContextTokens(model, backend);
+      expect(windowTokens(model, backend), model).toBe(run);
+      choose(`${backend}:${model}`, 262_144);
+      expect(await runContextTokens(model, backend)).toBe(262_144);
+      expect(windowTokens(model, backend), model).toBe(262_144);
+      expect(defaultWindowTokens(model, backend), model).toBe(run);
+    }
+  });
+
+  it("asks Ollama to let go of a copy that does not fit, and never fails a run", async () => {
+    await fitOllamaWindow("muse", 262_144);
+    expect(api.ollamaFitWindow).toHaveBeenCalledWith("muse", 262_144, false);
+    api.ollamaFitWindow.mockClear();
+    await fitOllamaWindow("kimi:cloud", 262_144);
+    await fitOllamaWindow("muse", undefined);
+    expect(api.ollamaFitWindow).not.toHaveBeenCalled();
+    api.ollamaFitWindow.mockRejectedValueOnce("busy");
+    await expect(fitOllamaWindow("muse", 1)).resolves.toBeUndefined();
+  });
+
+  it("waits longer for a longer conversation", () => {
+    expect(firstAnswerMs(0)).toBe(300_000);
+    // 512K tokens at 718 a second take 12 minutes.
+    expect(firstAnswerMs(524_288 * 4)).toBeGreaterThan(12 * 60_000);
+  });
+});
+
+describe("the options of a model", () => {
+  it("keep one entry per model, none for the defaults", () => {
+    const one = withModelOptions(null, "ollama", "muse", { context_tokens: 262_144 });
+    const both = withModelOptions(one, "ollama", "muse", { thinking: "low" });
+    expect(both).toEqual({ "ollama:muse": { context_tokens: 262_144, thinking: "low" } });
+    const other = withModelOptions(both, "mlx", "x", { thinking: "off" });
+    expect(withModelOptions(other, "mlx", "x", { thinking: null })).toEqual(both);
+  });
+
+  it("send a thinking level only when one was chosen", () => {
+    expect(ollamaThink("muse")).toBeUndefined();
+    setModelOptions({ "ollama:muse": { thinking: "low" }, "ollama:b": { thinking: "off" } });
+    expect(ollamaThink("muse")).toBe("low");
+    expect(ollamaThink("b")).toBe(false);
   });
 });

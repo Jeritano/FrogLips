@@ -6,7 +6,8 @@ import { test, expect, setMockHandler, tauriInvocations } from "./fixtures/tauri
  * to its end. Opening the window must not scroll it by itself.
  */
 
-const LONG_COMMAND = `${"echo step\n".repeat(60)}echo last-step\n`;
+// One long word, too: nothing in the request may make the body wider than it is.
+const LONG_COMMAND = `${"echo step\n".repeat(60)}echo ${"wide".repeat(120)}\necho last-step\n`;
 
 test("approval opens at the top and Allow waits for the person to scroll", async ({ page }) => {
   let turn = 0;
@@ -60,9 +61,11 @@ test("approval opens at the top and Allow waits for the person to scroll", async
   const opened = await body.evaluate((el) => ({
     top: el.scrollTop,
     overflows: el.scrollHeight > el.clientHeight + 4,
+    sideways: getComputedStyle(el).overflowX,
   }));
   expect(opened.overflows).toBe(true);
   expect(opened.top).toBe(0);
+  expect(opened.sideways).toBe("hidden");
   await expect(deny).toBeFocused();
   await expect(allow).toBeDisabled();
   await expect(page.getByTestId("agent-confirm-hold")).toContainText("Scroll to the end");

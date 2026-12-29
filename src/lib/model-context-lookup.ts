@@ -1,6 +1,8 @@
 import type { ServerStatus } from "../types";
 import { modelContextTokens } from "./agent-loop/context-manager";
 import { isCloudModel, isOllamaCloudModel } from "./model-locality";
+import { logDiag } from "./diagnostics";
+import { modelKey, modelOptions } from "./model-options";
 import { api } from "./tauri-api";
 
 /**
@@ -10,11 +12,27 @@ import { api } from "./tauri-api";
  * the fallback.
  */
 
-/** Cache: `${backend}:${modelId}` -> reported tokens. */
-const cache = new Map<string, number>();
+/** What a backend says about a model. */
+export interface ModelDetails {
+  /** Tokens it runs with unless told otherwise. */
+  context: number;
+  /** The most tokens it can hold. */
+  max: number;
+  /** It can think before it answers. */
+  thinks: boolean;
+  /** The thinking levels it offers, weakest first; "off" when it lists that. */
+  levels: string[];
+  /** The level it uses by itself, when it says so. */
+  level: string | null;
+}
+
+/** Cache: `${backend}:${modelId}` -> what the backend said. */
+const cache = new Map<string, ModelDetails>();
 /** Models whose backend gave no size -> when to ask again. */
 const unknownUntil = new Map<string, number>();
 const UNKNOWN_TTL_MS = 5 * 60_000;
+/** Ollama says nothing until it runs, which is soon after the app starts. */
+const OLLAMA_UNKNOWN_TTL_MS = 3_000;
 
 /** Custom entries are keyed by the backend's id, whose model can be edited. */
 export function forgetCustomContextLengths(): void {
@@ -23,20 +41,12 @@ export function forgetCustomContextLengths(): void {
   }
 }
 
-function key(model: string, backend: string): string {
-  return `${backend}:${model}`;
-}
-
-/** The reported size if it is known already, else the heuristic. For render. */
-export function resolveContextTokens(
-  model: string | null | undefined,
-  status: Pick<ServerStatus, "backend"> | null,
-): number {
-  if (!model) return modelContextTokens(model);
-  return (
-    reportedContextTokens(model, status?.backend ?? "") ??
-    modelContextTokens(model)
-  );
+/** What the backend said about a model, if it was asked. For render. */
+export function modelDetails(
+  model: string,
+  backend: string,
+): ModelDetails | undefined {
+  return cache.get(modelKey(backend, model));
 }
 
 /** The size a backend reported, if it was asked and said one. */
@@ -44,7 +54,7 @@ export function reportedContextTokens(
   model: string,
   backend: string,
 ): number | undefined {
-  return cache.get(key(model, backend));
+  return modelDetails(model, backend)?.context;
 }
 
 /** Ask the backend; null when it does not say. An answer is kept; "no size"
@@ -54,29 +64,83 @@ export async function prefetchContextLength(
   status: Pick<ServerStatus, "backend"> | null,
 ): Promise<number | null> {
   if (!model || !status?.backend) return null;
-  const k = key(model, status.backend);
+  const k = modelKey(status.backend, model);
   const known = cache.get(k);
-  if (known) return known;
+  if (known) return known.context;
   if (Date.now() < (unknownUntil.get(k) ?? 0)) return null;
   try {
-    const n = (await api.modelMetadata(model, status.backend))?.context_length;
+    const said = await api.modelMetadata(model, status.backend);
+    const n = said?.context_length;
     if (typeof n !== "number" || n <= 0) {
-      unknownUntil.set(k, Date.now() + UNKNOWN_TTL_MS);
+      const wait =
+        status.backend === "ollama" ? OLLAMA_UNKNOWN_TTL_MS : UNKNOWN_TTL_MS;
+      unknownUntil.set(k, Date.now() + wait);
       return null;
     }
-    cache.set(k, n);
+    cache.set(k, {
+      context: n,
+      max: Math.max(n, said.max_context ?? 0),
+      thinks: said.thinks === true,
+      levels: said.thinking_levels ?? [],
+      level: said.thinking_default ?? null,
+    });
     return n;
   } catch {
     return null;
   }
 }
 
-/** A larger window would take too much of this Mac's memory. */
-const LOCAL_CEILING = 65_536;
+/** The size a model on this Mac gets unless the user chose one: a larger one
+ *  takes more memory, and longer to read. */
+const LOCAL_DEFAULT = 65_536;
 /** Each turn sends the conversation again, and hosted models charge for it. */
-const HOSTED_CEILING = 131_072;
+const HOSTED_DEFAULT = 131_072;
 /** A hosted model whose server gives no size; few are smaller. */
 const HOSTED_UNKNOWN = 32_768;
+
+/** Does it run on somebody else's machine? A model Ollama has not described
+ *  yet counts as one on this Mac, which gets the smaller size. */
+export const isHosted = (model: string, backend: string) =>
+  backend === "openrouter" ||
+  (backend === "ollama" && isOllamaCloudModel(model)) ||
+  (backend === "custom" && isCloudModel(backend, model));
+
+/** The size when the user chose none. `name` is the model's name when `model`
+ *  is the id of a custom server. */
+function defaultWindow(
+  model: string,
+  backend: string,
+  name: string | null | undefined = model,
+): number {
+  const reported = reportedContextTokens(model, backend);
+  const hosted = isHosted(model, backend);
+  return Math.min(
+    reported ?? Math.max(modelContextTokens(name), hosted ? HOSTED_UNKNOWN : 0),
+    hosted || backend === "custom" ? HOSTED_DEFAULT : LOCAL_DEFAULT,
+  );
+}
+
+/** The user's own size, never more than the model can hold. */
+function chosenWindow(model: string, backend: string): number | undefined {
+  const chosen = modelOptions(backend, model).context_tokens;
+  if (!chosen) return undefined;
+  return Math.min(chosen, modelDetails(model, backend)?.max ?? chosen);
+}
+
+/** The size a run with this model gets, as far as it is known now: the same
+ *  number as {@link runContextTokens}. For render. */
+export function windowTokens(
+  model: string | null | undefined,
+  backend: string | null | undefined,
+): number {
+  if (!model) return modelContextTokens(model);
+  const on = backend || "ollama";
+  return chosenWindow(model, on) ?? defaultWindow(model, on);
+}
+
+/** The size the model gets while the user has chosen none. */
+export const defaultWindowTokens = (model: string, backend: string) =>
+  defaultWindow(model, backend);
 
 /**
  * The window one run works with: its messages are fitted into it, and for a
@@ -91,27 +155,47 @@ export async function runContextTokens(
   const reported = await prefetchContextLength(model, {
     backend: on as ServerStatus["backend"],
   });
-  if (on === "openrouter" || (on === "ollama" && isOllamaCloudModel(model))) {
-    return Math.min(
-      reported ?? Math.max(modelContextTokens(model), HOSTED_UNKNOWN),
-      HOSTED_CEILING,
-    );
-  }
-  if (on === "custom") {
+  const chosen = chosenWindow(model, on);
+  if (chosen) return chosen;
+  if (on === "custom" && !reported) {
     // `model` is the backend's id; its settings name the model.
-    const name = reported
-      ? null
-      : (await api.settingsGet().catch(() => null))?.custom_backends?.find(
-          (b) => b.id === model,
-        )?.model;
-    const guess = Math.max(
-      modelContextTokens(name),
-      isCloudModel(on, model) ? HOSTED_UNKNOWN : 0,
-    );
-    return Math.min(reported ?? guess, HOSTED_CEILING);
+    const servers = (await api.settingsGet().catch(() => null))?.custom_backends;
+    return defaultWindow(model, on, servers?.find((b) => b.id === model)?.model);
   }
-  if (on === "ollama") {
-    return Math.min(reported ?? modelContextTokens(model), LOCAL_CEILING);
+  if (!reported && (on === "mlx" || on === "native")) return undefined;
+  return defaultWindow(model, on);
+}
+
+/** Tokens a second a slow Mac still reads. */
+const SLOWEST_READING = 150;
+
+/** How long to wait for the first sign of an answer to a request of this many
+ *  characters: loading the model, and reading everything it was sent. */
+export function firstAnswerMs(chars: number): number {
+  return 300_000 + (chars / 4 / SLOWEST_READING) * 1000;
+}
+
+/**
+ * Before a request with `tokens` as its window: some Ollama models keep the
+ * window they were loaded with whatever a request says, and would drop the
+ * start of a longer conversation. This unloads such a copy, so that the request
+ * loads the model again with the window it needs. `exact` also lets go of a
+ * larger window, to give its memory back.
+ */
+export async function fitOllamaWindow(
+  model: string,
+  tokens: number | undefined,
+  exact = false,
+): Promise<void> {
+  if (!tokens || isOllamaCloudModel(model)) return;
+  try {
+    await api.ollamaFitWindow(model, tokens, exact);
+  } catch (e) {
+    logDiag({
+      level: "warn",
+      source: "model",
+      message: "Could not check the context size the model is loaded with",
+      detail: e,
+    });
   }
-  return reported == null ? undefined : Math.min(reported, LOCAL_CEILING);
 }

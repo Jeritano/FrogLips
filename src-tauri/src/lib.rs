@@ -704,6 +704,7 @@ pub fn run() {
             commands::updater::app_update_install,
             commands::models::list_all_models,
             commands::models::model_metadata,
+            commands::models::ollama_fit_window,
             commands::models::pull_ollama_model,
             commands::models::pull_hf_model,
             commands::models::model_download_active,

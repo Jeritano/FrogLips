@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Message, ServerStatus } from "../types";
 import { estimateMessagesTokens } from "../lib/agent-loop/context-manager";
-import { usableWindow } from "../lib/auto-continue";
-import { prefetchContextLength } from "../lib/model-context-lookup";
+import { useSettingsFieldOptional } from "../contexts/SettingsContext";
+import { formatContextTokens } from "../lib/model-capabilities";
+import { prefetchContextLength, windowTokens } from "../lib/model-context-lookup";
 
 interface Props {
   /** Current conversation messages. */
@@ -45,20 +46,22 @@ export function ContextMeter({ messages, model, status }: Props) {
     };
   }, [model, status]);
 
+  // The user's size for this model, which `windowTokens` reads by itself.
+  const chosen = useSettingsFieldOptional((s) => s?.model_options);
+
   const { used, total, pct } = useMemo(() => {
-    const t = usableWindow(model, status);
+    const t = windowTokens(model, status?.backend);
     const u = estimateMessagesTokens(messages);
-    // When `usableWindow` returns 0 (unknown backend),
-    // u/t produces NaN → CSS renders "NaN%" width which collapses the bar
+    // At a window of 0, u/t produces NaN → CSS renders "NaN%" width which collapses the bar
     // and surfaces as a console warning. Clamp the denominator.
     const pct =
       t > 0 ? Math.min(100, Math.max(0, Math.round((u / t) * 100))) : 0;
     return { used: u, total: t, pct };
     // lookupTick is in the dep array even though it's not read directly:
-    // it forces a memo re-run when prefetch lands so usableWindow
+    // it forces a memo re-run when prefetch lands so windowTokens
     // returns the authoritative value from the module-state cache.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, model, status, lookupTick]);
+  }, [messages, model, status, lookupTick, chosen]);
 
   // Without a model there is no window to measure against.
   if (messages.length === 0 || !model) return null;
@@ -76,7 +79,7 @@ export function ContextMeter({ messages, model, status }: Props) {
         <div className="context-meter-fill" style={{ width: `${pct}%` }} />
       </div>
       <span className="context-meter-label">
-        {fmt(used)} / {fmt(total)}
+        {fmt(used)} / {formatContextTokens(total)}
       </span>
     </div>
   );

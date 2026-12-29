@@ -114,17 +114,18 @@ export function classifyToolFitness(
 /* ── Compact context-window label ───────────────────────────────────────────
  *
  * Render a resolved context-window token count as a short human marker for the
- * picker ("8k", "32k", "128k", "1M"). Mirrors the buckets the agent-loop
- * budgeter uses; purely cosmetic so it rounds aggressively.
+ * picker ("8K", "32K", "128K", "1M"). Sizes come in steps of 1,024 or of 1,000,
+ * and each is shown as people name it: 65,536 and 64,000 are both "64K".
  */
 export function formatContextTokens(tokens: number | null | undefined): string {
   if (!tokens || tokens <= 0) return "";
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
+  const step = tokens % 1000 !== 0 && tokens % 1024 === 0 ? 1024 : 1000;
+  if (tokens >= step * step) {
+    const m = tokens / (step * step);
     return `${m >= 10 ? Math.round(m) : Number(m.toFixed(1))}M`;
   }
-  const k = Math.round(tokens / 1000);
-  return k > 0 ? `${k}k` : `${tokens}`;
+  const k = Math.round(tokens / step);
+  return k > 0 ? `${k}K` : `${tokens}`;
 }
 
 /** Per-message attachment caps. UX bound — not a backend limit. */

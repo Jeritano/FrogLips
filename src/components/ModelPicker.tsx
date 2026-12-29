@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ModelOptionsPicker } from "./ModelOptionsPicker";
 import { useModelLocality } from "../hooks/useModelLocality";
 import { formatSizeParen as formatSize } from "../lib/format";
 import { api } from "../lib/tauri-api";
@@ -696,6 +697,16 @@ export function ModelPicker({
             <option value="__browse__">⬇ Browse &amp; download models…</option>
           </optgroup>
         </select>
+        {selected && (
+          <ModelOptionsPicker
+            backend={selected.backend}
+            model={selected.id}
+            running={status?.running && status.ready}
+          />
+        )}
+        {selectedCustom && (
+          <ModelOptionsPicker backend="custom" model={selectedCustom.id} />
+        )}
 
         {status?.running ? (
           <button onClick={stop} disabled={busy}>

@@ -70,6 +70,13 @@ pub async fn model_metadata(
     blocking(move || Ok(models::model_metadata(&model, &backend))).await
 }
 
+/// See [`models::ollama_fit_window`].
+#[tauri::command]
+pub async fn ollama_fit_window(model: String, tokens: u64, exact: bool) -> Result<(), String> {
+    validate_ollama_name(&model)?;
+    blocking(move || models::ollama_fit_window(&model, tokens, exact)).await
+}
+
 #[tauri::command]
 pub async fn delete_ollama_model(name: String) -> Result<(), String> {
     validate_ollama_name(&name)?;

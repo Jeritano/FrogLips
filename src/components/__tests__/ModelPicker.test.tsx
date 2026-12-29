@@ -24,6 +24,8 @@ vi.mock("../../hooks/useTauriEvent", () => ({
 }));
 vi.mock("../../contexts/SettingsContext", () => ({
   useSettingsField: (pick: (s: unknown) => unknown) => pick(m.settings),
+  useSettingsFieldOptional: (pick: (s: unknown) => unknown) => pick(m.settings),
+  useUpdateSettingsOptional: () => async () => m.settings,
 }));
 vi.mock("../../hooks/useHardwareProfile", () => ({
   useHardwareProfile: () => ({ headroomFor: () => null, profile: null }),

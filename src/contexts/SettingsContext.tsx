@@ -14,6 +14,7 @@ import {
   registerCustomBackendHosts,
 } from "../lib/inference-gate";
 import { forgetCustomContextLengths } from "../lib/model-context-lookup";
+import { setModelOptions } from "../lib/model-options";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { logDiag } from "../lib/diagnostics";
 import { migrateLegacyMcpCache } from "../lib/mcp-servers";
@@ -61,6 +62,7 @@ interface SettingsStore {
 
 /** Hand a fresh blob to the modules that keep state derived from it. */
 function applyToModules(s: AppSettings): void {
+  setModelOptions(s.model_options);
   // The inference gate's custom-backend host registry, so it can gate localhost
   // endpoints (and bypass remote ones) without base_url at every call site.
   registerCustomBackendHosts(s.custom_backends);
@@ -112,8 +114,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     try {
       const s = await api.settingsGet();
-      store.set(s);
       applyToModules(s);
+      store.set(s);
       return s;
     } catch (err) {
       logDiag({
@@ -132,8 +134,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       // see the new value without waiting for the event, then let the
       // `settings-changed` round-trip reconcile (idempotent re-fetch).
       const merged = await api.settingsSet(patch);
-      store.set(merged);
       applyToModules(merged);
+      store.set(merged);
       return merged;
     },
     [store],

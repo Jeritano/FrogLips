@@ -3,7 +3,7 @@ import { streamChat } from "./mlx-client";
 import { streamNativeChat } from "./native-client";
 import { logDiag } from "./diagnostics";
 import { estimateMessagesTokens } from "./agent-loop/context-manager";
-import { resolveContextTokens } from "./model-context-lookup";
+import { fitOllamaWindow, runContextTokens, windowTokens } from "./model-context-lookup";
 import { isCloudModel, isOllamaCloudModel } from "./model-locality";
 import { admitOllamaCloudChat } from "./inference-gate";
 import { fenceUntrustedData, stripRoleFraming } from "./agent-loop/untrusted-fence";
@@ -36,27 +36,9 @@ export function usageFraction(
   model: string | null,
   status: ServerStatus | null = null,
 ): number {
-  const total = usableWindow(model, status);
+  const total = windowTokens(model, status?.backend);
   if (total <= 0) return 0;
   return estimateMessagesTokens(messages) / total;
-}
-
-/** Tokens of the window a chat really gets: a model on this Mac runs with a
- *  capped window, however large it can be. */
-export function usableWindow(
-  model: string | null,
-  status: ServerStatus | null = null,
-): number {
-  const total = resolveContextTokens(model, status);
-  const backend = status?.backend;
-  if (
-    backend &&
-    ROLLOVER_BACKENDS.has(backend) &&
-    !(backend === "ollama" && isOllamaCloudModel(model))
-  ) {
-    return Math.min(total, LOCAL_WINDOW_CEILING);
-  }
-  return total;
 }
 
 /** True when context use has hit `threshold` and the conv should roll over. */
@@ -80,8 +62,6 @@ export const MAX_SUMMARY_CHARS = 4000;
 
 /** Tokens the summary call may generate. */
 const SUMMARY_MAX_TOKENS = 700;
-/** Largest window a local model is run with (see `runContextTokens`). */
-const LOCAL_WINDOW_CEILING = 65_536;
 
 const SUMMARY_SYSTEM_PROMPT =
   "You are summarizing a chat so it can continue in a new thread without losing context. " +
@@ -157,13 +137,12 @@ export async function summarizeConversation(
     // Local models get an explicit window and output cap so the daemon does
     // not silently cut the head of the prompt; the cloud passthrough rejects
     // an options payload, so it gets none.
+    const window = await runContextTokens(status.model ?? "", "ollama");
+    if (status.model) await fitOllamaWindow(status.model, window);
     const options = isOllamaCloudModel(status.model)
       ? undefined
       : {
-          num_ctx: Math.min(
-            LOCAL_WINDOW_CEILING,
-            resolveContextTokens(status.model, status),
-          ),
+          num_ctx: window,
           num_predict: SUMMARY_MAX_TOKENS,
         };
     const res = await fetch(`http://${status.host}:${status.port}/api/chat`, {

@@ -173,6 +173,7 @@ commands.allow = [
   "mlx_probe",
   "model_download_active",
   "model_metadata",
+  "ollama_fit_window",
   "model_perf_record",
   "model_perf_summary",
   "modelscope_image",

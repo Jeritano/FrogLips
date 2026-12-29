@@ -12,6 +12,8 @@
  */
 
 import { isOllamaCloudModel } from "../model-locality";
+import { fitOllamaWindow } from "../model-context-lookup";
+import { ollamaThink } from "../model-options";
 import type { Message } from "../../types";
 import type { AgentBackend, AgentRunOptions } from "./types";
 import { localAgentMaxTokens, resolveAgentChatConfig } from "./types";
@@ -157,6 +159,7 @@ export async function streamAgentChat(
       // reloads the model whenever num_ctx changes between requests.
       const numCtx = opts.contextTokens ?? cfg.context_size;
       if (numCtx != null) ollamaOptions.num_ctx = numCtx;
+      await fitOllamaWindow(opts.model, numCtx ?? undefined);
     }
     // Same trick on the top-level body: a cloud passthrough that sees
     // `tools: []` for a model that doesn't support tools also barfs
@@ -180,6 +183,9 @@ export async function streamAgentChat(
     if (Array.isArray(tools) && tools.length > 0) {
       body.tools = tools;
     }
+    // Only when the user chose a level.
+    const think = ollamaThink(opts.model);
+    if (think !== undefined) body.think = think;
     return await streamOllamaChat(
       `${OLLAMA_BASE}/api/chat`,
       body,

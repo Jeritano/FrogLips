@@ -131,6 +131,7 @@ commands.allow = [
   "mlx_endpoint",
   "model_download_active",
   "model_metadata",
+  "ollama_fit_window",
   "model_perf_record",
   "modelscope_image",
   "modelscope_search",

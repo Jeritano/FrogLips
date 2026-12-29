@@ -13,6 +13,8 @@ import type {
 import type { ChatParams } from "./agent-loop/types";
 import { resolveAgentChatConfig } from "./agent-loop/types";
 import { toOpenAiMessages } from "./openai-messages";
+import { firstAnswerMs } from "./model-context-lookup";
+import { ollamaThink } from "./model-options";
 import { withInactivityTimeout } from "./signal-utils";
 import { iterLines, readLines } from "./stream-lines";
 import { api } from "./tauri-api";
@@ -40,7 +42,7 @@ export interface ChatChunk {
 // on a dead Ollama / MLX daemon. Streaming itself isn't bounded; tokens
 // arriving keeps the connection alive. Bumped from 30s → 5min because
 // huge models (60+ GB) take minutes to cold-load before MLX sends headers.
-const STREAM_CONNECT_TIMEOUT_MS = 300_000;
+// A long conversation gets more: see `firstAnswerMs`.
 // Mid-stream inactivity cap. Once headers arrive, abort if NO token arrives for
 // this long — a stalled MLX server (no server-side cancel exists) would
 // otherwise wedge the agent loop until the user hits Stop. Generous enough that
@@ -130,6 +132,11 @@ export async function* streamChat(
   if (status.backend === "ollama" && !isOllamaCloudModel(status.model)) {
     body.keep_alive = "5m";
   }
+  if (status.backend === "ollama" && status.model) {
+    // Only when the user chose a level; this endpoint's name for it.
+    const think = ollamaThink(status.model);
+    if (think !== undefined) body.reasoning_effort = think || "none";
+  }
 
   // Inactivity watchdog: a generous first-byte/cold-load window, then a
   // shorter per-token idle cap (re-armed on every chunk). Aborts a stalled
@@ -139,17 +146,19 @@ export async function* streamChat(
     STREAM_IDLE_TIMEOUT_MS,
     "MLX stream stalled",
   );
-  to.kick(STREAM_CONNECT_TIMEOUT_MS);
+  const payload = JSON.stringify(body);
+  const answerMs = firstAnswerMs(payload.length);
+  to.kick(answerMs);
   try {
     const { url, headers } = await chatTarget(status, to.signal);
     const res = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: payload,
       signal: to.signal,
     });
     // Headers arrived — switch from the cold-load window to the idle cadence.
-    to.kick();
+    to.kick(answerMs); // it may still be reading; each line re-arms the idle cap
 
     if (!res.ok || !res.body) {
       const txt = await res.text().catch(() => "");
@@ -253,16 +262,18 @@ export async function streamMlxAgentChat(
     tools.length > 0 ? TOOL_STREAM_IDLE_TIMEOUT_MS : STREAM_IDLE_TIMEOUT_MS,
     "MLX stream stalled",
   );
-  to.kick(STREAM_CONNECT_TIMEOUT_MS);
+  const payload = JSON.stringify(body);
+  const answerMs = firstAnswerMs(payload.length);
+  to.kick(answerMs);
   try {
     const { url, headers } = await chatTarget(status, to.signal);
     const res = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: payload,
       signal: to.signal,
     });
-    to.kick(); // headers arrived → idle cadence
+    to.kick(answerMs); // it may still be reading; each line re-arms the idle cap
 
     if (!res.ok || !res.body) {
       const txt = await res.text().catch(() => "");

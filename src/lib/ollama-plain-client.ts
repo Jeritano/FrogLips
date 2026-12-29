@@ -4,6 +4,8 @@ import type { ChatChunk, ReplyUsage } from "./mlx-client";
 import { toOllamaMessages } from "./agent-loop/ollama-client";
 import { withInactivityTimeout } from "./signal-utils";
 import { admitOllamaCloudChat } from "./inference-gate";
+import { firstAnswerMs, fitOllamaWindow } from "./model-context-lookup";
+import { ollamaThink } from "./model-options";
 
 /*
  * Plain-chat client for LOCAL Ollama via the native /api/chat endpoint.
@@ -21,7 +23,6 @@ import { admitOllamaCloudChat } from "./inference-gate";
  * passthrough rejects bodies with extra top-level fields. The caller gates.
  */
 
-const STREAM_CONNECT_TIMEOUT_MS = 300_000; // cold model load can take minutes
 const STREAM_IDLE_TIMEOUT_MS = 120_000;
 
 export interface OllamaPlainOpts {
@@ -62,18 +63,23 @@ export async function* streamOllamaPlain(
     options,
   };
   if (opts.keepAlive) body.keep_alive = opts.keepAlive;
+  // Only when the user chose a level.
+  const think = ollamaThink(model);
+  if (think !== undefined) body.think = think;
+  await fitOllamaWindow(model, opts.numCtx);
+  const payload = JSON.stringify(body);
 
   const to = withInactivityTimeout(
     opts.signal,
     STREAM_IDLE_TIMEOUT_MS,
     "Ollama stream stalled",
   );
-  to.kick(STREAM_CONNECT_TIMEOUT_MS);
+  to.kick(firstAnswerMs(payload.length));
   try {
     const res = await fetch(`http://${host}:${port}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: payload,
       signal: to.signal,
     });
     to.kick();

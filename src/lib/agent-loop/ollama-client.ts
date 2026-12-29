@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Message, ToolCall } from "../../types";
 import { withInactivityTimeout } from "../signal-utils";
 import { readLines } from "../stream-lines";
+import { firstAnswerMs } from "../model-context-lookup";
 import {
   finalizeToolCalls,
   mergeToolCallChunk,
@@ -15,8 +16,8 @@ export const RETRY_BACKOFF_MS = 500;
 
 // First-byte / cold-start window. A cloud route (qwen3-coder:480b-cloud, …) can
 // queue + spin up a huge remote MoE before the first token; a local heavy model
-// cold-loads off disk. Generous so neither is killed before it starts emitting.
-const OLLAMA_CONNECT_TIMEOUT_MS = 300_000;
+// cold-loads off disk, then reads the whole conversation. `firstAnswerMs` is
+// generous so neither is killed before it starts emitting.
 // Between-token idle cap, RE-ARMED on every received line. Replaces the old flat
 // 120s TOTAL-request timeout, which aborted a long-but-actively-streaming reply
 // mid-flight ("AbortError: Fetch is aborted") — exactly what a 480B cloud model
@@ -169,16 +170,18 @@ export async function streamOllamaChat(
   const idleMs = offersTools
     ? OLLAMA_TOOL_IDLE_TIMEOUT_MS
     : OLLAMA_IDLE_TIMEOUT_MS;
-  const firstTokenMs = Math.max(OLLAMA_CONNECT_TIMEOUT_MS, idleMs);
+  const payload = JSON.stringify({ ...(body as object), stream: true });
+  const connectMs = firstAnswerMs(payload.length);
+  const firstTokenMs = Math.max(connectMs, idleMs);
   const to = withInactivityTimeout(signal, idleMs, "Ollama stream stalled");
   // Until the daemon answers at all, the cold-start window applies.
-  to.kick(OLLAMA_CONNECT_TIMEOUT_MS);
+  to.kick(connectMs);
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     // Caller decides keep_alive (agent-chat.ts gates it to LOCAL models — the
     // cloud passthrough 400s on extra top-level fields).
-    body: JSON.stringify({ ...(body as object), stream: true }),
+    body: payload,
     signal: to.signal,
   });
   // Bug fix (low/bug): headers can flush on request-accept while a queued cloud

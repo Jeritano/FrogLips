@@ -416,6 +416,14 @@ export interface MaintenanceReport {
 export interface ModelMetadata {
   /** Real context window in tokens, or null when unknown. */
   context_length: number | null;
+  /** The most tokens the model can hold, when `context_length` is less. */
+  max_context?: number | null;
+  /** Ollama only: the model can think before it answers. */
+  thinks?: boolean | null;
+  /** The thinking levels it offers, weakest first; "off" when it lists that. */
+  thinking_levels?: string[];
+  /** The level it uses by itself. */
+  thinking_default?: string | null;
   /** Whether the model accepts images, or null when undeterminable. */
   vision: boolean | null;
   /** Ollama only: whether the model runs on a remote host; null = unknown. */
@@ -461,6 +469,9 @@ export const api = {
    */
   modelMetadata: (model: string, backend: string) =>
     invoke<ModelMetadata>("model_metadata", { model, backend }),
+  /** See `fitOllamaWindow`. */
+  ollamaFitWindow: (model: string, tokens: number, exact: boolean) =>
+    invoke<void>("ollama_fit_window", { model, tokens, exact }),
   startServer: (model: string, backend: string) =>
     invoke<ServerStatus>("start_server", { model, backend }),
   stopServer: () => invoke<void>("stop_server"),

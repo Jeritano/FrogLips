@@ -26,7 +26,12 @@ import { streamChat } from "./mlx-client";
 import { streamNativeChat } from "./native-client";
 import { embed, embedModelName } from "./memory-client";
 import { logDiag } from "./diagnostics";
-import { isCloudModel, mayRunOnThisMac } from "./model-locality";
+import {
+  isCloudModel,
+  isOllamaCloudModel,
+  mayRunOnThisMac,
+} from "./model-locality";
+import { runContextTokens } from "./model-context-lookup";
 import { admitOllamaCloudChat } from "./inference-gate";
 import { splitUserText } from "./agent-loop/outside-text";
 
@@ -674,7 +679,14 @@ function makeClassifier(
             messages: [{ role: "user", content: prompt }],
             stream: false,
             think: false,
-            options: { num_predict: 128, temperature: 0 },
+            // Without the chat's window, Ollama would load the model again.
+            options: {
+              num_predict: 128,
+              temperature: 0,
+              ...(!isOllamaCloudModel(status.model) && {
+                num_ctx: await runContextTokens(status.model ?? "", "ollama"),
+              }),
+            },
           }),
           signal,
         });

@@ -403,9 +403,11 @@ pub struct ModelMetadata {
     pub max_context: Option<u64>,
     /// Ollama only: the model can think before it answers.
     pub thinks: Option<bool>,
-    /// Ollama only: the thinking levels the model offers, weakest first; empty
-    /// when it can only think or not.
+    /// Ollama only: the thinking levels the model offers, weakest first ("off"
+    /// when it lists that too); empty when it can only think or not.
     pub thinking_levels: Vec<String>,
+    /// Ollama only: the level the model uses by itself.
+    pub thinking_default: Option<String>,
     /// Whether the model accepts images, when the backend declares it
     /// (Ollama capabilities array contains "vision", or the HF config has a
     /// vision sub-config / multimodal model_type). None = couldn't determine.
@@ -463,6 +465,95 @@ pub fn model_metadata(model: &str, backend: &str) -> ModelMetadata {
 /// `model_info` is the architectural window; a Modelfile `num_ctx` parameter
 /// (if present) is what the model is actually RUN with, so it wins. The
 /// top-level `capabilities` array carries "vision" for multimodal models.
+fn thinking_choices(said: &serde_json::Value) -> (Vec<String>, Option<String>) {
+    let level = |v: &serde_json::Value| match v {
+        serde_json::Value::Bool(false) => Some("off".to_string()),
+        v => v.as_str().map(str::to_string),
+    };
+    let levels = said
+        .get("values")
+        .and_then(|v| v.as_array())
+        .map(|v| v.iter().filter_map(level).collect())
+        .unwrap_or_default();
+    (levels, said.get("default").and_then(level))
+}
+
+/// Make sure Ollama has not kept `model` loaded with a window smaller than
+/// `tokens` (or, with `exact`, another one): its MLX runner keeps the window it
+/// was started with, whatever a request asks for. Unloads such a copy, which
+/// waits for the answers it is still writing, so the next request loads the
+/// model as it needs it.
+pub fn ollama_fit_window(model: &str, tokens: u64, exact: bool) -> Result<()> {
+    fit_window_at(
+        OLLAMA_API_BASE,
+        model,
+        tokens,
+        exact,
+        std::time::Duration::from_secs(120),
+    )
+}
+
+fn fit_window_at(
+    base: &str,
+    model: &str,
+    tokens: u64,
+    exact: bool,
+    patience: std::time::Duration,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+    #[derive(serde::Deserialize)]
+    struct Loaded {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        context_length: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Running {
+        #[serde(default)]
+        models: Vec<Loaded>,
+    }
+
+    let client = crate::net::loopback_blocking_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let window = || -> Result<Option<u64>> {
+        let resp = client
+            .get(format!("{base}/api/ps"))
+            .send()?
+            .error_for_status()?;
+        let running: Running = crate::net::read_json_capped_blocking(resp, OLLAMA_MAX_BODY)?;
+        let tagged = |name: &str| match name.rsplit('/').next() {
+            Some(last) if !last.contains(':') => format!("{name}:latest"),
+            _ => name.to_string(),
+        };
+        Ok(running
+            .models
+            .iter()
+            .find(|m| tagged(&m.name) == tagged(model))
+            .map(|m| m.context_length)
+            // An older Ollama does not say.
+            .filter(|n| *n > 0))
+    };
+    let misfit = |n: u64| n < tokens || (exact && n != tokens);
+    if !window()?.is_some_and(misfit) {
+        return Ok(());
+    }
+    client
+        .post(format!("{base}/api/generate"))
+        .json(&serde_json::json!({ "model": model, "keep_alive": 0 }))
+        .send()?
+        .error_for_status()?;
+    let started = Instant::now();
+    while window()?.is_some_and(misfit) {
+        if started.elapsed() > patience {
+            anyhow::bail!("Ollama is still using {model} with another context size");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
     use std::time::Duration;
 
@@ -522,15 +613,10 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         .capabilities
         .as_ref()
         .map(|caps| caps.iter().any(|c| c.eq_ignore_ascii_case("thinking")));
-    let thinking_levels = parsed
+    let (thinking_levels, thinking_default) = parsed
         .thinking
         .as_ref()
-        .and_then(|t| t.get("values")?.as_array())
-        .map(|v| {
-            v.iter()
-                .filter_map(|l| l.as_str().map(str::to_string))
-                .collect()
-        })
+        .map(thinking_choices)
         .unwrap_or_default();
     let vision = parsed
         .capabilities
@@ -546,6 +632,7 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         max_context,
         thinks,
         thinking_levels,
+        thinking_default,
         vision,
         remote: Some(remote),
         source: "ollama".into(),
@@ -818,6 +905,79 @@ fn dir_size(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers `/api/ps` with each window in turn (0 = nothing loaded) and
+    /// counts the unloads.
+    fn stand_in_ollama(
+        windows: Vec<u64>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let unloads = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = unloads.clone();
+        std::thread::spawn(move || {
+            let mut windows = windows.into_iter();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let body = if buf[..n].starts_with(b"GET /api/ps") {
+                    match windows.next() {
+                        None | Some(0) => r#"{"models":[]}"#.to_string(),
+                        Some(w) => format!(
+                            r#"{{"models":[{{"name":"other:latest","context_length":1}},{{"name":"m:latest","context_length":{w}}}]}}"#
+                        ),
+                    }
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    "{}".to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, unloads)
+    }
+
+    #[test]
+    fn a_model_loaded_with_too_small_a_window_is_let_go() {
+        use std::sync::atomic::Ordering;
+        let patience = std::time::Duration::from_millis(300);
+        for (windows, exact, unloads, ok) in [
+            (vec![0], false, 0, true),
+            (vec![65_536], false, 0, true),
+            (vec![262_144], false, 0, true),
+            (vec![262_144, 262_144, 0], true, 1, true),
+            (vec![8_192, 8_192, 0], false, 1, true),
+            // Loaded again at the right size by another request.
+            (vec![8_192, 65_536], false, 1, true),
+            (vec![8_192; 50], false, 1, false),
+        ] {
+            let case = format!("{windows:?} exact {exact}");
+            let (base, count) = stand_in_ollama(windows);
+            let done = fit_window_at(&base, "m", 65_536, exact, patience);
+            assert_eq!(done.is_ok(), ok, "{case}: {done:?}");
+            assert_eq!(count.load(Ordering::SeqCst), unloads, "{case}");
+        }
+    }
+
+    #[test]
+    fn thinking_choices_are_read_as_ollama_gives_them() {
+        let read = |v| thinking_choices(&v);
+        assert_eq!(
+            read(serde_json::json!({"values": [false, "low", "max"], "default": "max"})),
+            (
+                vec!["off".into(), "low".into(), "max".into()],
+                Some("max".into())
+            )
+        );
+        assert_eq!(read(serde_json::json!(true)), (vec![], None));
+    }
 
     #[test]
     fn a_snapshot_link_to_a_blob_is_not_counted_twice() {
