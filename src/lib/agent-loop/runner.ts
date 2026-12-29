@@ -37,6 +37,7 @@ import {
 import {
   coveredByAdvanceApproval,
   isRepoLocalPolicy,
+  isRoutineReading,
   mayChangeProjectFiles,
   policyDecisionFor,
   rememberableCommand,
@@ -59,6 +60,7 @@ import {
   withSavedSwitches,
 } from "./permissions";
 import { buildSystemPrompt } from "./system-prompt";
+import { fullAccessStop } from "./full-access";
 import { classifyToolFitness } from "../model-capabilities";
 import {
   fileSizedBlocks,
@@ -757,6 +759,16 @@ export async function runAgentLoop(
   }
 }
 
+/** Does this shell command only read in the workspace? A failed check asks. */
+async function readsOnly(args: Record<string, unknown>): Promise<boolean> {
+  try {
+    const cwd = args.cwd ? String(args.cwd) : undefined;
+    return (await api.agentShellReadsOnly(String(args.command ?? ""), cwd)) === true;
+  } catch {
+    return false;
+  }
+}
+
 async function runLeasedAgentLoop(
   given: AgentRunOptions,
 ): Promise<string | null> {
@@ -867,9 +879,10 @@ async function runLeasedAgentLoop(
       signal,
       { approve: false, reason: "aborted" },
     );
+  const hasFullAccess = () => opts.fullAccess?.() === true;
   const egress = new EgressGuard(
     egressState,
-    opts.egressPolicy,
+    () => (hasFullAccess() ? { mode: "allow" } : opts.egressPolicy),
     requestConfirmation,
   );
 
@@ -1164,6 +1177,7 @@ async function runLeasedAgentLoop(
       permissions.flowRun,
       permissions.noPersonToAsk,
       opts.requestText ?? request?.content ?? "",
+      hasFullAccess(),
     ),
   };
   msgs.unshift(sysMsg);
@@ -2055,6 +2069,7 @@ async function runLeasedAgentLoop(
         // audit row so we can later distinguish auto/session/user approvals.
         let auditApproval: AuditApproval = "auto";
         let personApproved = false;
+        let runsReadOnly = false;
 
         // Refuse this call and move on to the next one.
         const refuse = (kind: string, message: string, auditKind = kind) =>
@@ -2086,6 +2101,12 @@ async function runLeasedAgentLoop(
         // built-in DANGEROUS_TOOLS list, so they are named explicitly. A call
         // only a person may allow asks even when its tool usually does not.
         const personOnly = personOnlyReason(fnName, args) != null;
+        // With Full access on, everything runs but the calls named by
+        // `fullAccessStop`; a dry run changes nothing either way.
+        const full = hasFullAccess();
+        const stop =
+          full && !dryRun ? await fullAccessStop(fnName, args) : null;
+        const free = full && stop == null;
         let risk: Risk = "normal";
         let needsConfirm = false;
         if (DANGEROUS_TOOLS.has(fnName) || isMcp || personOnly) {
@@ -2110,7 +2131,13 @@ async function runLeasedAgentLoop(
           }
           // A tool whose effect outlasts the run asks a person every time:
           // neither helper lets a policy or advance approval cover it.
-          if (
+          if (free) {
+            // The user's standing choice is their own answer to this call.
+            auditApproval = "full_access";
+            personApproved = true;
+          } else if (stop != null) {
+            needsConfirm = true;
+          } else if (
             policyVerdict === "auto" ||
             coveredByAdvanceApproval(
               fnName,
@@ -2130,6 +2157,11 @@ async function runLeasedAgentLoop(
             )
           ) {
             auditApproval = "session_allowed";
+          } else if (fnName === "run_shell" && risk === "normal" && !personOnly) {
+            // Reading and searching never ask.
+            const routine = isRoutineReading(args, workspaceRoot);
+            runsReadOnly = !routine && (await readsOnly(args));
+            needsConfirm = !routine && !runsReadOnly;
           } else {
             needsConfirm = true;
           }
@@ -2153,7 +2185,12 @@ async function runLeasedAgentLoop(
               ? await requestConfirmation(fnName, args, risk, {
                   egress: site.target,
                 })
-              : await requestConfirmation(fnName, args, risk);
+              : await requestConfirmation(
+                  fnName,
+                  args,
+                  risk,
+                  stop ? { fullAccessStop: stop } : undefined,
+                );
           if (!decision.approve) {
             // Three deny paths the audit log must distinguish:
             //   - human clicked Deny       → reason: "user_deny"
@@ -2211,7 +2248,8 @@ async function runLeasedAgentLoop(
         // callback (an unattended Flow card) does not.
         if (
           !dryRun &&
-          !personApproved &&
+          (!personApproved || free) &&
+          !runsReadOnly &&
           mayChangeProjectFiles(fnName, args, workspaceRoot, isMcp)
         ) {
           noteUnaskedChange(workspaceRoot);
@@ -2329,6 +2367,8 @@ async function runLeasedAgentLoop(
                   shellTrackKey: signal,
                   signal,
                   personApproved,
+                  fullAccess: free,
+                  readOnly: runsReadOnly,
                   // Surfaced for tools that tag their output to a conversation.
                   // The runner already carries the active conversation id in
                   // opts; pass it down unmodified.

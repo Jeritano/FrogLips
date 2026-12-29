@@ -424,6 +424,11 @@ fn settings_summary_for_bundle(s: &settings::Settings) -> serde_json::Value {
         "simple_mode": s.simple_mode,
         "computer_use_enabled": s.computer_use_enabled,
         "disabled_tools": s.disabled_tools,
+        "agent_full_access": s.agent_full_access.as_ref().map(|f| json!({
+            "everywhere": f.everywhere,
+            "projects": f.projects.len(),
+        })),
+        "model_options": s.model_options.as_ref().map(|m| m.len()),
         "maintenance": s.maintenance,
         "hardware_profile": s.hardware_profile,
         "workspace_root_set": s.workspace_root.as_deref().is_some_and(|w| !w.trim().is_empty()),
@@ -745,6 +750,32 @@ fn validate_settings_patch(
         }
     }
 
+    if let Some(full) = &probe.agent_full_access {
+        if full.projects.len() > 500 {
+            return Err("agent_full_access: too many projects (max 500)".into());
+        }
+        let folder = |p: &String| p.starts_with('/') && p.len() <= 4096 && !p.contains('\0');
+        if !full.projects.iter().all(folder) {
+            return Err("agent_full_access: each project must be a full folder path".into());
+        }
+    }
+    if let Some(models) = &probe.model_options {
+        if models.len() > 2000 {
+            return Err("model_options: too many models (max 2000)".into());
+        }
+        for (name, m) in models {
+            let size_ok = m
+                .context_tokens
+                .is_none_or(|n| (1024..=16_777_216).contains(&n));
+            let level_ok = m.thinking.as_deref().is_none_or(|t| {
+                !t.is_empty() && t.len() <= 20 && t.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+            if name.is_empty() || name.len() > 1024 || !size_ok || !level_ok {
+                return Err(format!("model_options: invalid entry for '{name}'"));
+            }
+        }
+    }
+
     if let Some(up) = patch.get("user_profile") {
         if !up.is_null() {
             let o = up.as_object().ok_or("user_profile must be an object")?;
@@ -974,7 +1005,7 @@ fn validate_settings_patch(
 
 /// Settings a window other than the main one may change: view preferences
 /// only. Everything else (servers, keys, backends, tools) is set from main.
-const SECONDARY_WINDOW_SETTINGS: &[&str] = &["hardware_profile", "simple_mode"];
+const SECONDARY_WINDOW_SETTINGS: &[&str] = &["hardware_profile", "model_options", "simple_mode"];
 
 /// Refuses a patch from a non-main window that touches any other setting.
 fn check_window_may_set(
@@ -1512,6 +1543,7 @@ mod multi_window_tests {
             "custom_backends",
             "saved_apis",
             "computer_use_enabled",
+            "agent_full_access",
             "web_proxy",
         ] {
             let err = check_window_may_set(

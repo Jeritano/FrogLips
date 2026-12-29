@@ -492,6 +492,10 @@ export interface AppSettings {
    *  disabled; an explicit per-machine opt-in on top of the per-call
    *  confirmation modal and macOS Accessibility permission. */
   computer_use_enabled?: boolean | null;
+  /** Where the agent has Full access. Absent = it asks everywhere. */
+  agent_full_access?: AgentFullAccess | null;
+  /** Choices per model, by "<backend>:<model>". */
+  model_options?: Record<string, ModelOptions> | null;
   /** Messaging gateway config (run the agent over chat platforms; v1 Telegram).
    *  Bot token lives in the Keychain, never here — this holds only the enable
    *  flag + allowed-sender allowlist. Absent (legacy/fresh) → gateway off. */
@@ -502,6 +506,22 @@ export interface AppSettings {
   web_proxy?: string | null;
   /** The proxy URL the user confirmed cannot reach their local network. */
   web_proxy_confirmed?: string | null;
+}
+
+/** Where the agent works without asking, except before deleting for good,
+ *  sending something out or spending money. Set only by the user. */
+export interface AgentFullAccess {
+  everywhere?: boolean;
+  /** Project folders it is on for. */
+  projects?: string[];
+}
+
+/** The user's choices for one model. */
+export interface ModelOptions {
+  /** Context size in tokens; absent = the app's default for the model. */
+  context_tokens?: number | null;
+  /** "off" or a level the model offers; absent = the model's own default. */
+  thinking?: string | null;
 }
 
 /** Per-channel messaging gateway config. Secrets (tokens/passwords) live in the
@@ -745,6 +765,9 @@ export interface ShellOpts {
   asked?: boolean;
   /** Set only when a person approved that this exact call may use Ollama's API. */
   use_ollama?: boolean;
+  /** Nobody was asked, because the command only reads: it runs unable to write,
+   *  use the network or read more than the read tools. */
+  read_only?: boolean;
 }
 
 export type MemoryScope = "global" | "project" | "conversation";
@@ -782,6 +805,7 @@ export type AuditApproval =
   | "auto"
   | "user_allowed"
   | "session_allowed"
+  | "full_access"
   | "denied";
 export type AuditOutcome =
   | "ok"

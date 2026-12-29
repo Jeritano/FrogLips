@@ -30,6 +30,7 @@ const REFRESH_INTERVAL_MS = 30_000;
 const APPROVAL_COLORS: Record<string, string> = {
   auto: "#71717a",
   session_allowed: "#22c55e",
+  full_access: "#f59e0b",
   user_allowed: "#6366f1",
   denied: "#ef4444",
   dry_run: "#6cb6ff",

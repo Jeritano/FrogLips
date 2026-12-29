@@ -552,6 +552,41 @@ mod backend {
         })
     }
 
+    pub async fn click_stop(selector: String) -> Result<Option<&'static str>, String> {
+        on_page(|page| {
+            Box::pin(async move {
+                let address = page.url().await.ok().flatten().unwrap_or_default();
+                let local = url::Url::parse(&address).is_ok_and(|u| {
+                    matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                });
+                if local {
+                    return Ok(None);
+                }
+                let el = find(page, &selector).await?;
+                let seen = el
+                    .call_js_fn(
+                        "function() { const b = this.closest('button, input, a, [role=button], \
+                         summary, label') || this; const sends = !!b.form && \
+                         (b.type === 'submit' || b.type === 'image'); return JSON.stringify([\
+                         [b.innerText, b.value, b.ariaLabel, b.title].filter(Boolean).join(' ')\
+                         .slice(0, 300), sends]); }",
+                        false,
+                    )
+                    .await
+                    .map_err(|e| err_string(ToolError::io(format!("read: {e}"))))?;
+                let text = seen
+                    .result
+                    .value
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let (label, submits): (String, bool) = text
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .ok_or_else(|| err_string(ToolError::io("the button could not be read")))?;
+                Ok(crate::agent::full_access::click_stop(&label, submits))
+            })
+        })
+        .await
+    }
+
     pub async fn fill(
         selector: String,
         value: String,
@@ -671,6 +706,9 @@ mod backend {
     pub async fn click(_selector: String, _stay_on_host: bool) -> Result<BrowserOkResult, String> {
         disabled()
     }
+    pub async fn click_stop(_selector: String) -> Result<Option<&'static str>, String> {
+        disabled()
+    }
     pub async fn fill(
         _selector: String,
         _value: String,
@@ -694,7 +732,7 @@ mod backend {
 }
 
 pub use backend::{
-    click, close, fill, get_text, navigate, navigate_local_app, screenshot, shutdown,
+    click, click_stop, close, fill, get_text, navigate, navigate_local_app, screenshot, shutdown,
 };
 
 #[cfg(test)]

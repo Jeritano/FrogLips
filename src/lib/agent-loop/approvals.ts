@@ -309,6 +309,19 @@ export function coveredByAdvanceApproval(
   return given.trustRun === true;
 }
 
+/** True for one plain reading command inside the project ("git status"): the
+ *  native side limits it to what the read tools may read, so it never asks. */
+export function isRoutineReading(
+  args: Record<string, unknown>,
+  workspaceRoot: string | null,
+): boolean {
+  if (args.cwd != null && !cwdStaysInProject(String(args.cwd), workspaceRoot)) {
+    return false;
+  }
+  const routine = routineCommand(String(args.command ?? ""), workspaceRoot);
+  return routine != null && !routine.runsProjectCode;
+}
+
 /**
  * What "also approve … this session" would remember for this call, or null
  * when the command has to be confirmed every time.

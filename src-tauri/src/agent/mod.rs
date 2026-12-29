@@ -19,6 +19,7 @@ pub mod extras;
 pub mod format;
 pub mod fs;
 pub mod fs_watcher;
+pub mod full_access;
 pub mod git;
 pub mod injection_scan;
 pub(crate) mod safe_io;
@@ -45,8 +46,8 @@ pub use workspace::{
 };
 
 pub use shell::{
-    cancel_shell, classify_shell_risk, kill_running_children, run_code, run_shell, ShellOpts,
-    ShellResult,
+    cancel_shell, classify_shell_risk, kill_running_children, run_code, run_shell,
+    shell_reads_only, ShellOpts, ShellResult,
 };
 
 pub use web::{

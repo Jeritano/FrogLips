@@ -90,6 +90,10 @@ pub struct ShellOpts {
     /// Ollama's API: the sandbox then leaves Ollama's port open.
     #[serde(default)]
     pub use_ollama: Option<bool>,
+    /// The line only reads, so nobody was asked: it runs unable to write, use
+    /// the network or read more than the read tools (see [`reading_line`]).
+    #[serde(default)]
+    pub read_only: Option<bool>,
     /// A background task: it runs until it ends, is cancelled or the app
     /// quits, up to [`BACKGROUND_TIMEOUT_SECS`]. Never read from a request.
     #[serde(skip)]
@@ -382,6 +386,18 @@ pub async fn run_shell(
     let asked = opts.asked == Some(true);
     let plain = super::git::plain_words(&command);
     let reader = match &plain {
+        _ if opts.read_only == Some(true) => {
+            let here = cwd_path.clone().unwrap_or_else(|| PathBuf::from("/"));
+            let programs = reading_line(&command, &here).filter(|_| sandboxed);
+            let programs = programs.ok_or_else(|| {
+                err_string(ToolError::PermissionDenied {
+                    message: "this command does more than read files in the workspace, so it \
+                              was not run without asking"
+                        .into(),
+                })
+            })?;
+            Some(Reader::Line { programs })
+        }
         Some(_) if read_only_git => (!asked).then_some(Reader::Git),
         Some(words) if is_reading_program(&words[0].text) => Some(Reader::Plain {
             program: words[0].text.clone(),
@@ -435,6 +451,9 @@ pub async fn run_shell(
             Some(Reader::Plain { program, .. }) if sandboxed => {
                 own_search_settings(program, env_pairs.as_deref(), &mut cmd)
             }
+            Some(Reader::Line { programs }) => programs
+                .iter()
+                .find_map(|p| own_search_settings(p, env_pairs.as_deref(), &mut cmd)),
             _ => None,
         };
 
@@ -927,6 +946,214 @@ pub(super) enum Reader {
     Plain { program: String, named: Named },
     /// A reading git command, which has to open git's own config files.
     Git,
+    /// A line of several reading commands and the programs it names (see
+    /// [`reading_line`]).
+    Line { programs: Vec<String> },
+}
+
+/// Programs that only read or print, besides [`READING_PROGRAMS`]. What one of
+/// them could still do (`awk` starts programs, `sed` writes files) the rules of
+/// [`only_reading_rules`] refuse.
+const LINE_READERS: &[&str] = &[
+    "[", "awk", "basename", "cd", "column", "comm", "date", "df", "dirname", "du", "echo", "expr",
+    "false", "file", "fold", "git", "jq", "md5", "paste", "printf", "readlink", "realpath", "rev",
+    "sed", "seq", "shasum", "test", "tr", "tree", "true", "type", "uname", "which",
+];
+
+/// Whether `command`, run in `cwd` (the default folder without one), may run
+/// without asking because it only reads (see [`reading_line`]).
+pub fn shell_reads_only(command: &str, cwd: Option<&str>) -> bool {
+    let here = match cwd {
+        Some(c) => validate_for_read(c).ok(),
+        None => shell_default_cwd().ok().flatten(),
+    };
+    sandbox_active() && here.is_some_and(|h| reading_line(command, &h).is_some())
+}
+
+/// Whether `line` sends output to a file: a `>` outside quotes.
+fn redirects_output(line: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') | None if c == '\\' => {
+                chars.next();
+            }
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '>' => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// The programs on `line` when every command on it only reads or prints and
+/// names nothing outside the workspace, so it may run without asking, held to
+/// that by [`only_reading_rules`]; None when a person has to be asked.
+pub(super) fn reading_line(line: &str, cwd: &Path) -> Option<Vec<String>> {
+    let within = super::workspace::boundary_root()?;
+    reading_line_in(line, cwd, &within)
+}
+
+fn reading_line_in(line: &str, cwd: &Path, within: &Path) -> Option<Vec<String>> {
+    if line.len() > MAX_COMMAND_BYTES || line.contains(['\0', '\r']) {
+        return None;
+    }
+    let mut line = line.to_string();
+    for quiet in [
+        "2>&1",
+        "2>/dev/null",
+        "&>/dev/null",
+        ">/dev/null",
+        "2> /dev/null",
+    ] {
+        line = line.replace(quiet, " ");
+    }
+    if redirects_output(&line) || line.contains("<<") {
+        return None;
+    }
+    let commands = simple_commands(&line);
+    if commands.is_empty() {
+        return None;
+    }
+    let mut programs = Vec::new();
+    for c in &commands {
+        if c.words[0] == "command" && matches!(c.words.get(1), Some(o) if o == "-v" || o == "-V") {
+            continue;
+        }
+        let (first, args) = unwrapped(&c.words).split_first()?;
+        // A value set for one command (`A=b cmd`) may steer the program.
+        if c.words
+            .iter()
+            .take_while(|w| *w != first)
+            .any(|w| w.contains('='))
+        {
+            return None;
+        }
+        if !(LINE_READERS.contains(&first.as_str()) || READING_PROGRAMS.contains(&first.as_str())) {
+            return None;
+        }
+        if !only_reads_with(first, args)
+            || !args.iter().all(|w| stays_within(first, w, cwd, within))
+        {
+            return None;
+        }
+        programs.push(first.clone());
+    }
+    programs.sort();
+    programs.dedup();
+    Some(programs)
+}
+
+/// Whether `program` only reads when given `args`.
+fn only_reads_with(program: &str, args: &[String]) -> bool {
+    let short = |ch: char| {
+        args.iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(ch))
+    };
+    let long = |p: &str| args.iter().any(|a| a.starts_with(p));
+    match program {
+        "sed" => !short('i') && !long("--in-place"),
+        "sort" | "tree" => !short('o') && !long("--output"),
+        "tail" => !short('f') && !short('F') && !long("--follow"),
+        "find" => ![
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ]
+        .iter()
+        .any(|o| args.iter().any(|a| a == o)),
+        "git" => {
+            let Some((sub, rest)) = args.split_first() else {
+                return false;
+            };
+            // Text of files as they were may hold what the read tools refuse,
+            // so only the lines that name files and changes are read unasked.
+            let names_only = [
+                "--stat",
+                "--shortstat",
+                "--numstat",
+                "--name-only",
+                "--name-status",
+            ]
+            .iter()
+            .any(|o| rest.iter().any(|a| a.starts_with(o)));
+            let patch = short('p')
+                || short('u')
+                || short('G')
+                || short('L')
+                || ["--patch", "--output", "--ext", "--textconv", "--cc"]
+                    .iter()
+                    .any(|p| long(p));
+            let options_only = rest.iter().all(|a| a.starts_with('-'));
+            match sub.as_str() {
+                "status" => !short('v') && !long("--verbose"),
+                "log" | "shortlog" => !patch,
+                "diff" | "show" => names_only && !patch,
+                "ls-files" | "rev-parse" | "describe" => true,
+                "branch" | "tag" | "remote" => {
+                    options_only
+                        && rest.iter().all(|a| {
+                            matches!(
+                                a.as_str(),
+                                "-a" | "-r"
+                                    | "-v"
+                                    | "-vv"
+                                    | "-l"
+                                    | "--all"
+                                    | "--remotes"
+                                    | "--list"
+                                    | "--show-current"
+                                    | "--verbose"
+                            )
+                        })
+                }
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// False when `word`, given to `program`, may name a place outside `within`:
+/// the person is asked about such a line.
+fn stays_within(program: &str, word: &str, cwd: &Path, within: &Path) -> bool {
+    let mut after = word.split('$').skip(1);
+    let variable =
+        after.any(|r| r.starts_with(|c: char| c == '{' || c == '_' || c.is_alphabetic()));
+    if variable && !matches!(program, "awk" | "jq") {
+        return false;
+    }
+    path_words(std::iter::once(word)).into_iter().all(|w| {
+        if w.starts_with('~') {
+            return false;
+        }
+        let p = cwd.join(w);
+        // Search text such as "/api/users" names nothing.
+        match std::fs::canonicalize(&p) {
+            Ok(real) => both_spellings(within).iter().any(|b| real.starts_with(b)),
+            Err(_) => true,
+        }
+    })
+}
+
+/// Seatbelt rules for a line nobody was asked about: nothing is written but
+/// the command's own temporary files (`own`), nothing uses the network, and no
+/// other process gets a signal. They come last, so nothing opens these again.
+fn only_reading_rules(own: Option<&Path>) -> String {
+    let mut r = String::from("(deny file-write* (require-not (require-any\n");
+    for dev in ["/dev/null", "/dev/tty", "/dev/dtracehelper"] {
+        r.push_str(&format!("  (literal {})\n", sbpl_quote(dev)));
+    }
+    if let Some(o) = own {
+        r.push_str(&format!(
+            "  (subpath {})\n",
+            sbpl_quote(&o.to_string_lossy())
+        ));
+    }
+    r.push_str(")))\n(deny network*)\n(deny signal (target others))\n");
+    r
 }
 
 /// Paths a plain reading command the user approved names itself, where they
@@ -1255,7 +1482,7 @@ fn program_file(program: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Seatbelt rules for a plain reading command whose home is `home` (with
-/// protected rows `rows`), whose program is the file `program` (when found),
+/// protected rows `rows`), whose programs are the files `programs`,
 /// run with its own temporary
 /// folder `own`: held to `within` (see [`workspace_read_rules`]), not in the
 /// settings area unless `chosen` (the workspace) is there, and nothing the
@@ -1269,11 +1496,11 @@ fn plain_reader_rules(
     rows: &ProtectedRows,
     within: Option<&Path>,
     chosen: Option<&Path>,
-    program: Option<&Path>,
+    programs: &[PathBuf],
     own: Option<&Path>,
     named: &Named,
 ) -> String {
-    let program: Vec<PathBuf> = program.map(both_spellings).unwrap_or_default();
+    let program: Vec<PathBuf> = programs.iter().flat_map(|p| both_spellings(p)).collect();
     let readable: Vec<PathBuf> = program
         .iter()
         .cloned()
@@ -1298,19 +1525,35 @@ fn current_reader_rules(
     cwd: &Path,
     own: Option<&Path>,
 ) -> String {
+    let held = |programs: &[String], named: &Named| {
+        let within = super::workspace::boundary_root();
+        let chosen = super::workspace::chosen_root().ok().flatten();
+        let files: Vec<PathBuf> = programs
+            .iter()
+            .filter_map(|p| program_file(p, cwd))
+            .collect();
+        plain_reader_rules(
+            home,
+            rows,
+            within.as_deref(),
+            chosen.as_deref(),
+            &files,
+            own,
+            named,
+        )
+    };
     match reader {
-        Reader::Plain { program, named } => {
-            let within = super::workspace::boundary_root();
-            let chosen = super::workspace::chosen_root().ok().flatten();
-            plain_reader_rules(
-                home,
-                rows,
-                within.as_deref(),
-                chosen.as_deref(),
-                program_file(program, cwd).as_deref(),
-                own,
-                named,
-            )
+        Reader::Plain { program, named } => held(std::slice::from_ref(program), named),
+        Reader::Line { programs } => {
+            let mut r = held(programs, &Named::default());
+            if programs.iter().any(|p| p == "git") {
+                let own_config: Vec<PathBuf> = super::git::user_config_files()
+                    .iter()
+                    .flat_map(|k| both_spellings(k))
+                    .collect();
+                r.push_str(&read_rule("allow", "literal", &own_config));
+            }
+            r
         }
         Reader::Git => reader_rules(home, rows, false, None, &super::git::user_config_files()),
     }
@@ -2108,14 +2351,18 @@ fn reading_command(argv: &[&str], reader: &Reader, cwd: &Path) -> tokio::process
         // One set of rows for the reading rules and the cage rules.
         let rows = ProtectedRows::for_home(Some(&home));
         let reads = current_reader_rules(&home, &rows, reader, cwd, own);
-        Some(child_profile_reading(
+        let mut profile = child_profile_reading(
             &rows,
             true,
             crate::net::proxy_url().as_deref(),
             own,
             &reads,
             false,
-        ))
+        );
+        if matches!(reader, Reader::Line { .. }) {
+            profile.push_str(&only_reading_rules(own));
+        }
+        Some(profile)
     })
 }
 
@@ -2446,15 +2693,15 @@ async fn capped_output_into(
 }
 
 /// One simple command inside a shell line.
-struct Simple {
+pub(super) struct Simple {
     /// The command reads the previous one's output through a pipe.
     piped: bool,
-    words: Vec<String>,
+    pub(super) words: Vec<String>,
 }
 
 /// Split a shell line into its simple commands, dropping quotes. Substitutions
 /// count as commands of their own. Approximate on purpose: used for warnings.
-fn simple_commands(line: &str) -> Vec<Simple> {
+pub(super) fn simple_commands(line: &str) -> Vec<Simple> {
     let mut out: Vec<Simple> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -2512,7 +2759,7 @@ fn simple_commands(line: &str) -> Vec<Simple> {
 }
 
 /// Drop what only wraps the real command: `FOO=1`, `env -i`, `nohup`, `xargs`.
-fn unwrapped(words: &[String]) -> &[String] {
+pub(super) fn unwrapped(words: &[String]) -> &[String] {
     let mut rest = words;
     while let Some(first) = rest.first() {
         let wrapper = matches!(
@@ -2655,7 +2902,7 @@ fn structural_risk(line: &str, depth: u8) -> &'static str {
 
 /// Whether every command on the line only reads or prints: nothing on it runs
 /// a word it is given or writes to a file.
-fn only_reads(line: &str) -> bool {
+pub(super) fn only_reads(line: &str) -> bool {
     const READERS: &[&str] = &[
         "cat", "cd", "echo", "egrep", "fgrep", "file", "git", "grep", "head", "ls", "printf", "rg",
         "stat", "tail", "type", "wc", "which",
@@ -3068,7 +3315,18 @@ mod tests {
         named: &Named,
     ) -> String {
         let rows = ProtectedRows::for_home(Some(home));
-        let reads = plain_reader_rules(home, &rows, Some(within), chosen, program, None, named);
+        let reads = plain_reader_rules(
+            home,
+            &rows,
+            Some(within),
+            chosen,
+            &program
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            None,
+            named,
+        );
         compose_profile(&reads, &cage_for_tests(home))
     }
 
@@ -3379,7 +3637,7 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
             &rows,
             Some(ws),
             Some(ws),
-            program.as_deref(),
+            &program.into_iter().collect::<Vec<_>>(),
             None,
             &named,
         );
@@ -3578,7 +3836,7 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
                 &ProtectedRows::for_home(Some(&home)),
                 Some(&ws),
                 None,
-                Some(&rg),
+                std::slice::from_ref(&rg),
                 Some(&own),
                 &Named::default(),
             ),
@@ -3701,6 +3959,102 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
             w.contains("UNTRUSTED CONTENT"),
             "injection in command output must be DATA-fenced, got: {w}"
         );
+    }
+
+    #[test]
+    fn lines_that_only_read_are_told_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(t.path()).unwrap().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.ts"), "x").unwrap();
+        std::fs::write(ws.join("../secret"), "x").unwrap();
+        std::os::unix::fs::symlink("../secret", ws.join("link")).unwrap();
+        let reads = |c: &str| reading_line_in(c, &ws, &ws).is_some();
+        for c in [
+            "ls -la && cat src/a.ts",
+            "grep -rn 'foo => bar' src | head -20",
+            "rg -n '/api/users' src 2>/dev/null | wc -l",
+            "find . -name '*.ts' | xargs grep -l x | sort | uniq -c",
+            "cd src && ls; pwd",
+            "cat src/a.ts | awk '{print $1}' | sed 's/a/b/'",
+            "echo \"== files ==\"; ls; git status --short; git log --oneline -5",
+            "git diff --stat | tail -1",
+            "command -v node; which npm",
+            "[ -f src/a.ts ] && echo yes || echo no",
+            "head -n 5 src/a.ts",
+        ] {
+            assert!(reads(c), "{c}");
+        }
+        for c in [
+            "",
+            "ls > out.txt",
+            "cat src/a.ts >> b",
+            "cat <<EOF\nx\nEOF",
+            "sed -i '' 's/a/b/' src/a.ts",
+            "sort -o a a",
+            "find . -delete",
+            "find . -exec cat {} +",
+            "cat ../secret",
+            "cat link",
+            "cat ~/.zshrc",
+            "cat \"$HOME/x\"",
+            "cat /etc/hosts",
+            "ls && npm test",
+            "ls; rm a",
+            "echo $(rm a)",
+            "git diff | cat",
+            "git log -p | cat",
+            "git show HEAD:.env | cat",
+            "git branch new; ls",
+            "git -C .. status; ls",
+            "PATH=. ls; ls",
+            "python3 -c 1; ls",
+            "curl https://example.com | head",
+            "tail -f src/a.ts; ls",
+        ] {
+            assert!(!reads(c), "{c}");
+        }
+    }
+
+    /// Whatever a line turns out to do, the rules hold it to reading.
+    #[test]
+    fn lines_nobody_was_asked_about_can_only_read() {
+        let (_t, home) = dummy_home();
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "first words").unwrap();
+        std::fs::write(ws.join(".env"), "env-secret-3").unwrap();
+        std::fs::write(home.join("other.txt"), "outside words").unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let reads = plain_reader_rules(
+            &home,
+            &rows,
+            Some(&ws),
+            Some(&ws),
+            &[],
+            None,
+            &Named::default(),
+        );
+        let mut profile = compose_profile(&reads, &cage_for_tests(&home));
+        profile.push_str(&only_reading_rules(None));
+        let script = r#"cd "$1" || exit
+cat a.txt | awk '{print $1 "-awk"}'
+awk 'BEGIN{system("echo made > made.txt")}' 2>&1
+echo made > made2.txt; rm a.txt 2>&1; mv a.txt b.txt 2>&1
+cat .env ../other.txt 2>&1
+/usr/bin/nc -w 1 -z 127.0.0.1 9 2>&1; kill -0 1 2>&1
+grep words a.txt 2>/dev/null"#;
+        let Some(out) = run_caged(&profile, script, &ws) else {
+            return;
+        };
+        assert!(out.contains("first-awk"), "{out}");
+        assert!(out.contains("first words"), "{out}");
+        assert!(
+            !out.contains("env-secret-3") && !out.contains("outside words"),
+            "{out}"
+        );
+        assert!(ws.join("a.txt").exists() && !ws.join("b.txt").exists());
+        assert!(!ws.join("made.txt").exists() && !ws.join("made2.txt").exists());
     }
 
     #[test]

@@ -320,6 +320,60 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
     })
 }
 
+/// Put a file, link or folder in the Trash, where the person can get it back
+/// after the app has quit too. A folder that is not empty needs
+/// `recursive=true`, as for [`delete_path`].
+pub async fn trash_path(path: String, recursive: bool) -> Result<DeleteResult, String> {
+    let resolved =
+        validate_for_removal(&path).map_err(|e| ok_err("invalid_argument", e.to_string()))?;
+    let target = resolved.clone();
+    let was_dir = tokio::task::spawn_blocking(move || {
+        let meta =
+            std::fs::symlink_metadata(&target).map_err(|e| ok_err("not_found", e.to_string()))?;
+        if meta.is_dir() && !recursive {
+            let mut entries =
+                std::fs::read_dir(&target).map_err(|e| ok_err("io", e.to_string()))?;
+            if entries.next().is_some() {
+                return Err(ok_err(
+                    "invalid_argument",
+                    "the folder is not empty; pass recursive=true to remove it with what is in it",
+                ));
+            }
+        }
+        move_to_trash(&target)?;
+        Ok::<bool, String>(meta.is_dir())
+    })
+    .await
+    .map_err(|e| ok_err("io", e.to_string()))??;
+    Ok(DeleteResult {
+        path: resolved.to_string_lossy().into_owned(),
+        was_dir,
+        undo: false,
+        undo_note: Some(
+            "it is in the Trash, where the user can put it back; agent_undo does not cover it"
+                .into(),
+        ),
+    })
+}
+
+/// Move the entry at `path` to the Trash of its disk.
+fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let failed = |why: String| {
+        ok_err(
+            "trash_failed",
+            format!("it could not be moved to the Trash, so nothing was removed: {why}"),
+        )
+    };
+    let text = path
+        .to_str()
+        .ok_or_else(|| failed("its name is not plain text".into()))?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(text));
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|e| failed(e.localizedDescription().to_string()))
+}
+
 #[derive(Serialize)]
 pub struct MakeDirResult {
     pub path: String,

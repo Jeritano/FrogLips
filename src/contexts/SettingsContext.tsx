@@ -299,6 +299,20 @@ export function useUpdateSettings(): (
   return useSettingsContext().updateSettings;
 }
 
+/** Provider-optional {@link useUpdateSettings}: without a provider the patch
+ *  still goes to Rust. */
+export function useUpdateSettingsOptional(): (
+  patch: Partial<AppSettings>,
+) => Promise<AppSettings> {
+  return useContext(SettingsContext)?.updateSettings ?? api.settingsSet;
+}
+
+/** Provider-optional reader of the blob as it is right now. */
+export function useSettingsNow(): () => AppSettings | null {
+  const ctx = useContext(SettingsContext);
+  return useCallback(() => ctx?.store.get() ?? null, [ctx]);
+}
+
 /**
  * A stable, empty store used by `useSettingsFieldOptional` when there is NO
  * `<SettingsProvider>` above the caller. It never notifies and always reports a

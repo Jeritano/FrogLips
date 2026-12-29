@@ -723,6 +723,10 @@ export interface ExecuteToolOptions {
    * (not a remembered, routine, trusted-run or unattended approval).
    */
   personApproved?: boolean;
+  /** The call runs because the user has Full access on. */
+  fullAccess?: boolean;
+  /** A shell command nobody was asked about, because it only reads. */
+  readOnly?: boolean;
   /**
    * Active conversation id, forwarded to tools that need to tag their persisted
    * output back to a chat. `null`/absent = cross-conversation / global scope.

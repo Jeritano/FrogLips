@@ -1114,6 +1114,13 @@ button.cancel {
   cursor: not-allowed;
 }
 
+.agent-preset-select.agent-access-full {
+  background: var(--warn-bg);
+  color: var(--warn-fg, var(--warn));
+  border-color: var(--warn);
+  font-weight: 600;
+}
+
 .agent-status-pill {
   font-size: 11px;
   padding: 2px 7px;

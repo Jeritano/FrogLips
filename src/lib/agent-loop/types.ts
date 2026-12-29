@@ -7,6 +7,7 @@ import type {
 } from "../../types";
 import type { CheckpointTurn } from "../tauri-api";
 import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
+import type { StopReason } from "./full-access";
 import type { ScratchpadRun } from "../workflow/scratchpad";
 
 /** A message the user sent to a running agent, with what it held that the
@@ -142,6 +143,8 @@ export interface ConfirmContext {
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;
+  /** Why this asks although the user has Full access on. */
+  fullAccessStop?: StopReason;
   /** The run that asks. */
   origin?: RunOrigin;
   /** Aborts when that run stops; the request is then withdrawn. */
@@ -260,6 +263,12 @@ export interface AgentRunOptions {
    * Absent = described as "an agent run".
    */
   origin?: RunOrigin;
+  /**
+   * The user's Full access choice, read again for every call so switching it
+   * takes effect at once. While true, only the calls full-access.ts names ask.
+   * Set by interactive chat alone; subagents inherit it.
+   */
+  fullAccess?: () => boolean;
   /** Internal: depth counter for spawn_subagent recursion guard. */
   _subagentDepth?: number;
   /**

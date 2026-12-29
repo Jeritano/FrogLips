@@ -319,7 +319,7 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'delete_path' routes to api.agentDeletePath", async () => {
     await executeTool("delete_path", { path: "/tmp/x", recursive: true });
-    expect(api.agentDeletePath).toHaveBeenCalledWith("/tmp/x", true);
+    expect(api.agentDeletePath).toHaveBeenCalledWith("/tmp/x", true, false);
   });
 
   it("'write_file' routes to api.agentWriteFile with path + content", async () => {

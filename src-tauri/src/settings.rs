@@ -9,6 +9,28 @@ pub struct WindowGeometry {
     pub y: Option<f64>,
 }
 
+/// See [`Settings::agent_full_access`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AgentFullAccess {
+    /// In every project, and without one.
+    pub everywhere: bool,
+    /// The project folders it is on for.
+    pub projects: Vec<String>,
+}
+
+/// See [`Settings::model_options`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ModelOptions {
+    /// Context size in tokens; absent = the app's default for the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// "off" or a level the model offers; absent = the model's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -114,6 +136,12 @@ pub struct Settings {
     /// top of the per-call confirmation modal and macOS Accessibility TCC. Rides
     /// settings.json via serde(default); no DB migration.
     pub computer_use_enabled: Option<bool>,
+    /// Where the agent works without asking, except before deleting for good,
+    /// sending something out or spending money. Set only by the user, in the
+    /// main window; absent = it asks everywhere.
+    pub agent_full_access: Option<AgentFullAccess>,
+    /// The user's choices per model, by "<backend>:<model>".
+    pub model_options: Option<std::collections::BTreeMap<String, ModelOptions>>,
     /// HIGH-2 (2026-05-29): forward-compatibility capture. Any top-level key
     /// this build doesn't recognise (because it was written by a NEWER build)
     /// is parked here and re-serialized verbatim on save, so opening an old

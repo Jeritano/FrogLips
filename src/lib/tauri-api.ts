@@ -176,6 +176,10 @@ export interface ApprovalPayload {
   new_env?: boolean;
   /** Content of each file, bound when `new_env` is set. */
   contents?: string[];
+  /** Shell: nobody was asked, because the command only reads. */
+  read_only?: boolean;
+  /** Deletes: the file goes to the Trash. */
+  to_trash?: boolean;
 }
 
 /**
@@ -868,6 +872,7 @@ export const api = {
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
         asked: opts?.asked === true || undefined,
         use_ollama: opts?.use_ollama === true || undefined,
+        read_only: opts?.read_only === true || undefined,
       }),
     }),
   agentCancelShell: (opId: string) =>
@@ -1001,7 +1006,8 @@ export const api = {
       overwrite: overwrite ?? null,
       approval: await mintApproval("agent_copy_path", { from, to }),
     }),
-  agentDeletePath: async (path: string, recursive?: boolean) =>
+  // `toTrash`: move it to the Trash instead of deleting it for good.
+  agentDeletePath: async (path: string, recursive?: boolean, toTrash = false) =>
     invoke<{
       path: string;
       was_dir: boolean;
@@ -1010,7 +1016,11 @@ export const api = {
     }>("agent_delete_path", {
       path,
       recursive: recursive ?? null,
-      approval: await mintApproval("agent_delete_path", { path }),
+      toTrash: toTrash || null,
+      approval: await mintApproval("agent_delete_path", {
+        path,
+        to_trash: toTrash || undefined,
+      }),
     }),
   agentMakeDir: async (path: string) =>
     invoke<{ path: string; created: boolean }>("agent_make_dir", {
@@ -1428,6 +1438,16 @@ export const api = {
     invoke<string>("agent_classify_shell", { command }),
   agentClassifyApplescript: (script: string) =>
     invoke<string>("agent_classify_applescript", { script }),
+  /** Why a call asks although Full access is on; null when it runs. */
+  agentFullAccessStop: (kind: string, text: string, language?: string) =>
+    invoke<string | null>("agent_full_access_stop", {
+      kind,
+      text,
+      language: language ?? null,
+    }),
+  /** Whether a command only reads in the workspace (see ShellOpts.read_only). */
+  agentShellReadsOnly: (command: string, cwd?: string) =>
+    invoke<boolean>("agent_shell_reads_only", { command, cwd: cwd ?? null }),
   agentClassifyHttp: (method: string, hasAuth: boolean) =>
     invoke<string>("agent_classify_http", { method, hasAuth }),
   agentSetWorkspace: (path: string | null) =>

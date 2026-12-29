@@ -82,7 +82,8 @@ import {
 import type { AgentSettings } from "./useAgentSettings";
 import { useEvent } from "./useEvent";
 import { unsavedCodeNote, type UnsavedCode } from "../lib/unsaved-code";
-import { useSettingsReader } from "../contexts/SettingsContext";
+import { useSettingsNow, useSettingsReader } from "../contexts/SettingsContext";
+import { fullAccessOn } from "../lib/agent-loop/full-access";
 import { allowlistFromSelection } from "../lib/agent-loop/allowlist";
 
 /** What a send to a cloud model carries, for the confirmation copy. */
@@ -288,6 +289,7 @@ export interface ChatSend {
  */
 export function useChatSend(config: ChatSendConfig): ChatSend {
   const readSettings = useSettingsReader();
+  const settingsNow = useSettingsNow();
   const abortRef = useRef<AbortController | null>(null);
   // Per-conversation sticky route id (anti-thrash: bias the classifier toward
   // the route already in use so it doesn't flip models turn-to-turn).
@@ -1035,6 +1037,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
             toolAllowlist: effectiveAllowlist,
             approveAllShell: agent.approveAllShell,
             approveAllWrite: agent.approveAllWrite,
+            fullAccess: () =>
+              fullAccessOn(settingsNow()?.agent_full_access, workspaceRoot),
             dryRun: effectiveDryRun,
             // Interactive chat is the one caller that offers imported skills.
             injectSkills: true,

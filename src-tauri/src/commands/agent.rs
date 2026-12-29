@@ -54,6 +54,10 @@ pub struct ApprovalPayload {
     pub asked: Option<bool>,
     /// Shell and code: the person approved that this call may use Ollama's API.
     pub use_ollama: Option<bool>,
+    /// Shell: nobody was asked, because the command only reads.
+    pub read_only: Option<bool>,
+    /// Deletes: the file goes to the Trash.
+    pub to_trash: Option<bool>,
     /// Page loads: the person approved this address of a web app on this Mac.
     pub local_app: Option<bool>,
     /// File writes: the person approved creating the `.env` files among them.
@@ -130,9 +134,16 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         | "agent_edit_file"
         | "agent_multi_edit"
         | "agent_make_dir"
-        | "agent_delete_path"
         | "agent_open_path_in_editor"
         | "agent_format_code" => Some(write_binding("path", p)),
+        // A token for moving to the Trash can't be spent on a real delete.
+        "agent_delete_path" => {
+            let mut pairs = vec![("path", p.path.as_deref().unwrap_or(""))];
+            if p.to_trash == Some(true) {
+                pairs.push(("to_trash", "1"));
+            }
+            Some(sha256_hex(&kv(&pairs)))
+        }
         // Multi-file write: bound to the EXACT set of paths the user confirmed.
         // The `paths` value is the file paths joined by '\n', sorted — so a
         // token approved for one scaffold can't be reused for a different set
@@ -343,6 +354,9 @@ fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
     if p.use_ollama == Some(true) {
         pairs.push(("use_ollama", "1"));
     }
+    if p.read_only == Some(true) {
+        pairs.push(("read_only", "1"));
+    }
     sha256_hex(&kv(&pairs))
 }
 
@@ -454,6 +468,7 @@ pub async fn agent_run_shell(
             unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
             asked: opts.as_ref().and_then(|o| o.asked),
             use_ollama: opts.as_ref().and_then(|o| o.use_ollama),
+            read_only: opts.as_ref().and_then(|o| o.read_only),
             ..Default::default()
         },
     )?;
@@ -1467,6 +1482,31 @@ pub fn agent_classify_applescript(script: String) -> String {
     agent::classify_applescript_risk(&script).to_string()
 }
 
+/// Why a call asks although the user has Full access on: "delete", "message",
+/// "money" or "screen"; None when it runs without asking.
+#[tauri::command]
+pub async fn agent_full_access_stop(
+    kind: String,
+    text: String,
+    language: Option<String>,
+) -> Result<Option<&'static str>, String> {
+    use agent::full_access as fa;
+    match kind.as_str() {
+        "command" => Ok(fa::command_stop(&text)),
+        "code" => Ok(fa::code_stop(language.as_deref().unwrap_or(""), &text)),
+        "applescript" => Ok(fa::applescript_stop(&text)),
+        "browser-click" => agent::browser::click_stop(text).await,
+        _ => Err(format!("unknown kind: {kind}")),
+    }
+}
+
+/// Whether a command only reads in the workspace, so it may run without
+/// asking with `read_only` set in its options.
+#[tauri::command(async)]
+pub fn agent_shell_reads_only(command: String, cwd: Option<String>) -> bool {
+    agent::shell_reads_only(&command, cwd.as_deref())
+}
+
 #[tauri::command]
 pub fn agent_classify_http(method: String, has_auth: bool) -> String {
     agent::classify_http_risk(&method, has_auth).to_string()
@@ -1744,6 +1784,7 @@ pub async fn agent_copy_path(
 pub async fn agent_delete_path(
     path: String,
     recursive: Option<bool>,
+    to_trash: Option<bool>,
     approval: String,
 ) -> Result<agent::extras::DeleteResult, String> {
     verify_bound(
@@ -1751,10 +1792,15 @@ pub async fn agent_delete_path(
         &approval,
         ApprovalPayload {
             path: Some(path.clone()),
+            to_trash,
             ..Default::default()
         },
     )?;
-    agent::extras::delete_path(path, recursive.unwrap_or(false)).await
+    let recursive = recursive.unwrap_or(false);
+    if to_trash == Some(true) {
+        return agent::extras::trash_path(path, recursive).await;
+    }
+    agent::extras::delete_path(path, recursive).await
 }
 
 #[tauri::command]

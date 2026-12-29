@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { History, Settings, RotateCcw } from "lucide-react";
+import { AccessPicker } from "./AccessPicker";
 import { ExportMenu } from "./ExportMenu";
 import { api } from "../lib/tauri-api";
 import { classifyToolFitness } from "../lib/model-capabilities";
@@ -482,6 +483,7 @@ export function AgentToolbar(props: Props) {
           ))}
         </select>
       )}
+      {agentMode && <AccessPicker workspaceRoot={workspaceRoot} />}
       {agentMode && (
         <button
           data-testid="agent-settings-gear"

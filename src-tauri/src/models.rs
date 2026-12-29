@@ -398,6 +398,14 @@ pub struct ModelMetadata {
     /// True context window in tokens (Ollama `/api/show` arch context_length,
     /// or HF `config.json` `max_position_embeddings`), or None if unknown.
     pub context_length: Option<u64>,
+    /// The most tokens the model itself can hold, when a model file sets a
+    /// smaller `context_length`.
+    pub max_context: Option<u64>,
+    /// Ollama only: the model can think before it answers.
+    pub thinks: Option<bool>,
+    /// Ollama only: the thinking levels the model offers, weakest first; empty
+    /// when it can only think or not.
+    pub thinking_levels: Vec<String>,
     /// Whether the model accepts images, when the backend declares it
     /// (Ollama capabilities array contains "vision", or the HF config has a
     /// vision sub-config / multimodal model_type). None = couldn't determine.
@@ -470,6 +478,8 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         remote_host: Option<String>,
         #[serde(default)]
         remote_model: Option<String>,
+        #[serde(default)]
+        thinking: Option<serde_json::Value>,
     }
 
     let client = crate::net::loopback_blocking_client_builder()
@@ -501,19 +511,27 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
             }
         }
     }
-    if context_length.is_none() {
-        for (k, v) in &parsed.model_info {
-            if k.ends_with(".context_length") {
-                if let Some(n) = v.as_u64() {
-                    if n > 0 {
-                        context_length = Some(n);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let max_context = parsed
+        .model_info
+        .iter()
+        .filter(|(k, _)| k.ends_with(".context_length"))
+        .find_map(|(_, v)| v.as_u64().filter(|n| *n > 0));
+    let context_length = context_length.or(max_context);
 
+    let thinks = parsed
+        .capabilities
+        .as_ref()
+        .map(|caps| caps.iter().any(|c| c.eq_ignore_ascii_case("thinking")));
+    let thinking_levels = parsed
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("values")?.as_array())
+        .map(|v| {
+            v.iter()
+                .filter_map(|l| l.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let vision = parsed
         .capabilities
         .map(|caps| caps.iter().any(|c| c.eq_ignore_ascii_case("vision")));
@@ -525,6 +543,9 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
         );
     Some(ModelMetadata {
         context_length,
+        max_context,
+        thinks,
+        thinking_levels,
         vision,
         remote: Some(remote),
         source: "ollama".into(),
@@ -586,9 +607,10 @@ fn metadata_from_hf_config(config: &serde_json::Map<String, serde_json::Value>) 
 
     ModelMetadata {
         context_length,
+        max_context: context_length,
         vision,
-        remote: None,
         source: String::new(), // set by caller (mlx-config / native-config)
+        ..ModelMetadata::default()
     }
 }
 

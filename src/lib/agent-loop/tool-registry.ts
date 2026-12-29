@@ -694,12 +694,14 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // others read only what the file tools may read.
         const asked = options.personApproved === true || undefined;
         const useOllama = (asked && args.use_ollama === true) || undefined;
+        const readOnly = (!asked && options.readOnly === true) || undefined;
         const shellOpts =
-          cwd || timeoutSecs !== undefined || asked
+          cwd || timeoutSecs !== undefined || asked || readOnly
             ? {
                 cwd,
                 timeout_secs: timeoutSecs,
                 asked,
+                ...(readOnly && { read_only: true }),
                 ...(useOllama && { use_ollama: true }),
               }
             : undefined;
@@ -3285,10 +3287,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
+        // With Full access nobody is asked first, so it stays recoverable.
         const r = await api.agentDeletePath(
           String(args.path ?? ""),
           typeof args.recursive === "boolean" ? args.recursive : undefined,
+          options.fullAccess === true,
         );
         return JSON.stringify({ ok: true, ...r });
       },

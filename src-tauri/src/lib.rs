@@ -772,6 +772,8 @@ pub fn run() {
             commands::agent::agent_classify_shell,
             commands::agent::agent_classify_applescript,
             commands::agent::agent_classify_http,
+            commands::agent::agent_full_access_stop,
+            commands::agent::agent_shell_reads_only,
             commands::agent::agent_set_workspace,
             commands::agent::agent_get_workspace,
             commands::agent::agent_workspace_status,

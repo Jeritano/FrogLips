@@ -154,6 +154,7 @@ pub fn create(
 
         // Background tasks have no one to ask, so they never run unsandboxed.
         let opts = ShellOpts {
+            read_only: None,
             cwd: cwd_for_task,
             env: None,
             timeout_secs: None,

@@ -189,6 +189,9 @@ function buildSubOpts(
     // require fresh confirmation rather than inherit the parent's grants.
     approveAllShell: false,
     approveAllWrite: false,
+    // Full access is the user's own standing choice for the whole project, and
+    // the calls it leaves out ask here too.
+    fullAccess: parent.fullAccess,
     dryRun: parent.dryRun,
     approvedShellPrefixes: [],
     // I2: don't inherit the parent's "remember this shell prefix" callback — a

@@ -455,9 +455,14 @@ export class EgressGuard {
 
   constructor(
     readonly state: EgressState,
-    readonly policy: EgressPolicy | undefined,
+    /** The rule in force; a function when the user can change it mid-run. */
+    private readonly rule: EgressPolicy | undefined | (() => EgressPolicy | undefined),
     private readonly confirm: AgentRunOptions["requestConfirmation"],
   ) {}
+
+  get policy(): EgressPolicy | undefined {
+    return typeof this.rule === "function" ? this.rule() : this.rule;
+  }
 
   /**
    * True when a request to a host nobody cleared would need an answer, so a

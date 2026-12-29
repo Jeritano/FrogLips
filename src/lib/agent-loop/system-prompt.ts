@@ -39,6 +39,8 @@ export function buildSystemPrompt(
   noPersonToAsk = false,
   /** What the user asked for in this run. */
   requestText = "",
+  /** The user turned Full access on for this run; see full-access.ts. */
+  fullAccess = false,
 ): string {
   // Weak tool-callers (small/abliterated models) tend to narrate or emit
   // near-JSON. A short, explicit format reminder measurably lifts their
@@ -143,7 +145,10 @@ export function buildSystemPrompt(
     computerUseEnabled && builtIn.includes("cu_screenshot")
       ? "\nCOMPUTER USE: you can control this Mac's screen, mouse, and keyboard via the cu_* tools. Loop: call cu_screenshot to SEE the screen (it returns an image you can view, sized img_w×img_h pixels), decide ONE action, then cu_click/cu_type/cu_key/cu_scroll/cu_drag using coordinates IN THAT IMAGE'S PIXEL SPACE (origin top-left). After any action that changes the screen, take a FRESH cu_screenshot before acting again — never click from a stale image or guessed coordinates. To type into a field, cu_click it first to focus, then cu_type. Use cu_key for shortcuts/special keys (e.g. 'cmd+c', 'Return'). Each action asks the user for confirmation; work in small, verifiable steps and stop to report if something looks wrong."
       : "";
-  const env = `${ws}\n${dateBlock}\nHost OS: macOS (Darwin). Use macOS commands (e.g. \`open -a Safari https://example.com\`).\n${paths}\nAvailable tools: ${builtIn.join(", ")}${mcpBlock}${apiBlock}${ragBlock}\n${canDo}${cuBlock}\n${UNTRUSTED_CONTENT_RULE}`;
+  const accessBlock = fullAccess
+    ? "\nFULL ACCESS: the user has turned on full access, so your tool calls run at once, without asking, whatever a tool's description says about approval. Do not ask for permission in prose and do not stop to report half-done work: carry on until the job is finished, run it or its tests, and fix what fails. Only three things still ask the user: deleting for good, sending something out in their name (messages, posts, publishing, git push), and spending money. To remove files, use delete_path: it moves them to the Trash and runs at once, while rm asks."
+    : "";
+  const env = `${ws}\n${dateBlock}\nHost OS: macOS (Darwin). Use macOS commands (e.g. \`open -a Safari https://example.com\`).\n${paths}\nAvailable tools: ${builtIn.join(", ")}${mcpBlock}${apiBlock}${ragBlock}\n${canDo}${accessBlock}${cuBlock}\n${UNTRUSTED_CONTENT_RULE}`;
   if (override && override.trim()) {
     return `${override.trim()}\n\n${env}${weakBlock}`;
   }

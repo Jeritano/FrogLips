@@ -14,6 +14,7 @@ import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
 import { personOnlyReason } from "../lib/agent-loop/person-only";
+import { STOP_TEXT } from "../lib/agent-loop/full-access";
 import {
   approvalView,
   countHidden,
@@ -349,6 +350,11 @@ export function ToolApprovalDialog({
         </>
       }
     >
+      {context?.fullAccessStop && (
+        <div className="agent-confirm-note" data-testid="agent-confirm-full-access">
+          {STOP_TEXT[context.fullAccessStop]}
+        </div>
+      )}
       {risk === "destructive" && (
         <>
           <div className="agent-risk-warning">
