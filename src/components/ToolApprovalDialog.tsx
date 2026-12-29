@@ -32,40 +32,26 @@ export const APPROVAL_ARM_MS = 700;
  *  as plain text, so a large write cannot stall the window. */
 export const DIFF_COLOR_MAX = 64_000;
 
-/** Content past a box's edge by no more than this (pixels) counts as shown. */
+/** Content past a box's bottom by no more than this (pixels) counts as shown. */
 const EDGE_SLACK = 4;
 
 const SCROLLS = new Set(["auto", "scroll", "overlay"]);
 
-/** A box the user can scroll, and the directions its content runs past. */
-export interface ScrollBox {
-  el: HTMLElement;
-  down: boolean;
-  across: boolean;
-}
-
-/** Every box in `root`, `root` included, that the user can scroll and whose
- *  content runs past its bottom or right edge. */
-function scrollBoxes(root: HTMLElement): ScrollBox[] {
-  const out: ScrollBox[] = [];
-  for (const el of [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))]) {
-    const tall = el.scrollHeight > el.clientHeight + EDGE_SLACK;
-    const wide = el.scrollWidth > el.clientWidth + EDGE_SLACK;
-    if (!tall && !wide) continue;
-    const style = getComputedStyle(el);
-    const down = tall && SCROLLS.has(style.overflowY);
-    const across = wide && SCROLLS.has(style.overflowX);
-    if (down || across) out.push({ el, down, across });
-  }
-  return out;
-}
-
-/** True when the end of the box, in every direction it scrolls, is in view. */
-function endInView({ el, down, across }: ScrollBox): boolean {
-  return (
-    (!down || el.scrollTop + el.clientHeight >= el.scrollHeight - EDGE_SLACK) &&
-    (!across || el.scrollLeft + el.clientWidth >= el.scrollWidth - EDGE_SLACK)
+/** Every box in `root`, `root` included, that the user can scroll down.
+ *  Width never counts: all text in the window wraps, and a box a few pixels
+ *  too wide (its own scroll bar can cause that) has no visible way to be
+ *  scrolled sideways, which would leave Allow inactive for good. */
+function scrollBoxes(root: HTMLElement): HTMLElement[] {
+  return [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))].filter(
+    (el) =>
+      el.scrollHeight > el.clientHeight + EDGE_SLACK &&
+      SCROLLS.has(getComputedStyle(el).overflowY),
   );
+}
+
+/** True when the last line of the box is in view. */
+function endInView(el: HTMLElement): boolean {
+  return el.scrollTop + el.clientHeight >= el.scrollHeight - EDGE_SLACK;
 }
 
 /** Input that shows the person moved the content themselves: a wheel or
@@ -82,15 +68,15 @@ const PERSON_INPUT = ["wheel", "touchstart", "touchmove", "keydown", "pointerdow
  */
 function useUnreadContent(bodyRef: RefObject<HTMLDivElement | null>): boolean {
   const [unread, setUnread] = useState(false);
-  const boxes = useRef<ScrollBox[]>([]);
+  const boxes = useRef<HTMLElement[]>([]);
   const seen = useRef(new WeakSet<HTMLElement>());
   const personMoved = useRef(false);
 
   const recheck = useCallback(() => {
     let left = 0;
-    for (const box of boxes.current) {
-      if (seen.current.has(box.el)) continue;
-      if (personMoved.current && endInView(box)) seen.current.add(box.el);
+    for (const el of boxes.current) {
+      if (seen.current.has(el)) continue;
+      if (personMoved.current && endInView(el)) seen.current.add(el);
       else left += 1;
     }
     setUnread(left > 0);

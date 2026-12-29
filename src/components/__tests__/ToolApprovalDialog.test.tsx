@@ -551,6 +551,45 @@ describe("ToolApprovalDialog scrolling", () => {
     vi.unstubAllGlobals();
   });
 
+  it("enables Allow at the bottom although the content is a few pixels too wide", () => {
+    // Seen in the released app: the scroll bar took 8 px of the body, the
+    // command box stayed 8 px wider than what was left, and nobody could see
+    // that a sideways scroll was wanted.
+    styles.push(addStyle(".agent-confirm-body { overflow: auto; }"));
+    fakeLayout((el) =>
+      el.classList.contains("agent-confirm-body")
+        ? { scrollHeight: 635, clientHeight: 615, scrollWidth: 378, clientWidth: 370 }
+        : undefined,
+    );
+    const { queue } = mount();
+    act(() => void queue().request("run_shell", { command: LONG_SCRIPT }, "normal"));
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    expect(allow().disabled).toBe(true);
+    scrollTo(q(".agent-confirm-body")!, 20);
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("never asks for scrolling when only the width runs over", () => {
+    styles.push(addStyle(".agent-confirm-body { overflow: auto; }"));
+    fakeLayout((el) =>
+      el.classList.contains("agent-confirm-body")
+        ? { scrollHeight: 300, clientHeight: 300, scrollWidth: 900, clientWidth: 370 }
+        : undefined,
+    );
+    const { queue } = mount();
+    act(() => void queue().request("run_shell", { command: "ls" }, "normal"));
+    act(() => vi.advanceTimersByTime(APPROVAL_ARM_MS));
+    expect(allow().disabled).toBe(false);
+  });
+
+  it("keeps the body from scrolling sideways, with room for its scroll bar", () => {
+    const css = readFileSync("src/styles/panels.css", "utf8");
+    const rule = /\.agent-confirm-body \{([^}]*)\}/.exec(css)![1];
+    expect(rule).toMatch(/overflow-x: hidden;/);
+    expect(rule).toMatch(/overflow-y: auto;/);
+    expect(rule).toMatch(/scrollbar-gutter: stable;/);
+  });
+
   it("does not count a scroll the page made by itself", () => {
     styles.push(addStyle(".agent-confirm-body { overflow-y: auto; }"));
     fakeLayout((el) =>

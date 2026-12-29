@@ -1298,7 +1298,11 @@ button.cancel {
 .agent-confirm-body {
   flex: 1 1 auto;
   min-height: 0;
+  /* Up and down only, with room kept for the scroll bar, so it never covers
+     the text or makes the content too wide. */
+  overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
