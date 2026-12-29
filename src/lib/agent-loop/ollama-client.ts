@@ -147,6 +147,11 @@ export function toOllamaMessages(msgs: Message[]) {
 
 /* ── Streaming chat ── */
 
+/** Ollama ends the reply with an error when it cannot read a tool call the
+ *  model wrote. That is the model's slip, which it can put right, and no fault
+ *  of the connection. */
+const UNREADABLE_CALL = /\bpars(?:e|ing)\b[^\n]{0,80}\bcall\b/i;
+
 /**
  * Stream an Ollama /api/chat call. Parses NDJSON lines; fires `onContentChunk`
  * for each non-empty content delta, accumulates tool_calls (merging chunks by
@@ -193,6 +198,9 @@ export async function streamOllamaChat(
   if (!res.ok) {
     to.clear();
     const errText = await res.text().catch(() => "");
+    if (UNREADABLE_CALL.test(errText)) {
+      return { content: "", tool_calls: [], unreadableCall: errText };
+    }
     // Cloud routing (kimi-k2.6:cloud, deepseek-v4-pro:cloud, …) re-validates
     // the body strictly and returns 400 with cryptic JSON-shape errors. Note
     // what was sent (fields, roles, sizes) alongside the error. Routes through the Rust
@@ -332,16 +340,23 @@ export async function streamOllamaChat(
   } finally {
     to.clear();
   }
-  if (streamError !== undefined) throw new Error(`Ollama: ${streamError}`);
+  const unreadableCall =
+    streamError !== undefined && UNREADABLE_CALL.test(streamError)
+      ? streamError
+      : undefined;
+  if (streamError !== undefined && unreadableCall === undefined) {
+    throw new Error(`Ollama: ${streamError}`);
+  }
   // Close a reasoning-only span (model emitted thinking but no content) so the
   // live bubble's `<think>` sentinel is always balanced.
   if (thinkingOpen) onContentChunk("</think>");
 
   return {
     content,
-    tool_calls: finalizeToolCalls(toolAcc),
+    tool_calls: unreadableCall ? [] : finalizeToolCalls(toolAcc),
     prompt_eval_count: promptTok,
     eval_count: evalTok,
     truncated,
+    ...(unreadableCall && { unreadableCall }),
   };
 }

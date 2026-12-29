@@ -16,6 +16,9 @@ export interface StreamChatResult {
   /** The reply stopped at the length limit. A tool call cut off this way is
    *  missing from `tool_calls`, and usually from `content` too. */
   truncated?: boolean;
+  /** The model wrote a tool call its server could not read: what the server
+   *  said about it. Nothing of the call is in `tool_calls`. */
+  unreadableCall?: string;
 }
 
 /** An in-flight tool call being assembled from streamed chunks. */

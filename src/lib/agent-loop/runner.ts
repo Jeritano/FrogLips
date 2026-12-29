@@ -90,7 +90,7 @@ import {
 } from "./runner-helpers";
 import { api, type CheckpointTurn } from "../tauri-api";
 import { logDiag } from "../diagnostics";
-import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
+import { sanitizePromptLine, stripHiddenChars, stripRoleFraming } from "./untrusted-fence";
 import { modelSeesPictures, takePicture, takesPicture } from "./pictures";
 import { WireMessages } from "./wire-messages";
 import {
@@ -481,6 +481,8 @@ const MAX_NARRATION_NUDGES = 2;
 // at the length limit before it said or did anything. Both usually mean a tool
 // call the backend dropped: malformed JSON, or cut off halfway.
 const MAX_EMPTY_REPLY_RETRIES = 2;
+/** Tries, in a row, to get a tool call the model's server can read. */
+const MAX_UNREADABLE_CALL_RETRIES = 3;
 // A reply cut off at the limit has already taken a minute or more; one more try.
 const MAX_CUT_REPLY_RETRIES = 1;
 
@@ -1304,6 +1306,7 @@ async function runLeasedAgentLoop(
   // toolCalls.length === 0 branch).
   let narrationNudges = 0;
   let emptyReplies = 0;
+  let unreadableCalls = 0;
   // The model has called a tool that is not known to be read-only. If that was
   // denied or failed, a reminder to write the file would argue with the user.
   let triedToAct = false;
@@ -1455,6 +1458,7 @@ async function runLeasedAgentLoop(
         prompt_eval_count?: number;
         eval_count?: number;
         truncated?: boolean;
+        unreadableCall?: string;
       };
       // Streaming contract: in-flight text
       // travels ONLY through `onAssistantDelta`; `onUpdate` fires on structural
@@ -1515,6 +1519,38 @@ async function runLeasedAgentLoop(
       }
       const preludeText = result.content;
       codeBlockOnly = false;
+
+      // The model's server could not read the tool call it wrote. Nothing ran,
+      // so say what was wrong and let it try again.
+      if (result.unreadableCall) {
+        if (++unreadableCalls > MAX_UNREADABLE_CALL_RETRIES) {
+          throw new Error(
+            `The model wrote ${unreadableCalls} tool calls in a row that could not be read (${result.unreadableCall.slice(0, 200)})`,
+          );
+        }
+        metrics.retries++;
+        if (preludeText.trim()) {
+          msgs.push({
+            _tmpKey: makeTmpKey(),
+            conversation_id: opts.conversationId,
+            role: "assistant",
+            content: preludeText,
+          });
+        }
+        msgs.push({
+          _tmpKey: makeTmpKey(),
+          conversation_id: opts.conversationId,
+          role: "system",
+          content:
+            `[agent-loop] Your last tool call could not be read, so nothing happened: ${stripRoleFraming(result.unreadableCall.slice(0, 200))}. ` +
+            "Make the call again with every argument complete. To write files, call write_file once per file; " +
+            "write a long file in parts (write_file for the first part, then edit_file to add the rest).",
+        });
+        onUpdate([...msgs]);
+        onStatusChange("thinking");
+        continue;
+      }
+      unreadableCalls = 0;
 
       // The user named a new file and the reply holds its whole contents, but
       // the model did not (or could not) call write_file: make the call for it.
