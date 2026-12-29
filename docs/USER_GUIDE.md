@@ -103,7 +103,8 @@ Compare, the Table and Flows. It takes effect with your next message.
 - **Thinking** — how long a reasoning model thinks before it answers: **Off**,
   or the levels the model offers, with **Full** as its highest. Less is faster.
   Shown for Ollama models that report that they can think; a cloud model has
-  **Off** only when it lists it.
+  **Off** only when it lists it. Some models still think for a moment with
+  **Off**.
 
 ## 5. Memory system
 
