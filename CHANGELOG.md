@@ -30,6 +30,8 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ### Fixed
 
+- **A tool call the model wrote wrongly ended the whole run.** The model is now
+  told what was wrong and tries again.
 - **The Allow button could stay locked** in an approval window whose text was
   wider than the window.
 - The context meter showed a cloud model's maximum instead of the size in use.

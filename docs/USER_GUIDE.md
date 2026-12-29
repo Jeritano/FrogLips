@@ -340,7 +340,7 @@ it acts. It is on **Ask first** until you change it.
   before it:
   - **deletes for good**, for example `rm`, `git clean` or `git reset --hard`.
     Its own `delete_path` tool moves things to the Trash instead and does not
-    ask;
+    ask, and the model is pointed to that first; you are asked if it insists;
   - **sends something out in your name**: messages and mail, `git push`,
     publishing a package, writing to GitHub, or sending data to another site;
   - **spends money**, for example a payment or creating paid cloud resources;

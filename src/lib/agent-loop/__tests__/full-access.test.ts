@@ -122,6 +122,7 @@ describe("Full access on", () => {
     const { asked } = await run(
       [
         ["run_shell", { command: "rm -rf build" }],
+        ["run_shell", { command: "rm -rf build" }],
         ["http_request", { url: "https://example.com/in", method: "POST", body: "x" }],
       ],
       on,
@@ -131,6 +132,20 @@ describe("Full access on", () => {
       ["http_request", "message"],
     ]);
     expect(native.agentHttpRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("first points a deleting command to the Trash", async () => {
+    const { asked, last } = await run(
+      [
+        ["run_shell", { command: "rm -f data.json" }],
+        ["delete_path", { path: "/p/data.json" }],
+      ],
+      on,
+    );
+    expect(asked).toEqual([]);
+    expect(native.agentRunShell).not.toHaveBeenCalled();
+    expect(native.agentDeletePath).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(last)).toContain("deletes_for_good");
   });
 
   it("asks when the check fails", async () => {

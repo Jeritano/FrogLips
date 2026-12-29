@@ -45,7 +45,8 @@ test("Full access runs a job without asking, with the size and thinking chosen",
   page,
 }) => {
   const sent: { think?: unknown; options?: { num_ctx?: number } }[] = [];
-  const commands = ["npm test", "rm -rf build"];
+  // The first try at deleting is pointed to the Trash; insisting asks.
+  const commands = ["npm test", "rm -rf build", "rm -rf build"];
   await page.route("**/api/chat", async (route) => {
     sent.push(route.request().postDataJSON());
     const command = commands[sent.length - 1];

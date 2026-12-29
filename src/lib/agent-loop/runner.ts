@@ -1307,6 +1307,8 @@ async function runLeasedAgentLoop(
   let narrationNudges = 0;
   let emptyReplies = 0;
   let unreadableCalls = 0;
+  /** Calls sent back once because the Trash may do instead (Full access). */
+  const offeredTrash = new Map<string, "offered" | "asked">();
   // The model has called a tool that is not known to be read-only. If that was
   // denied or failed, a reminder to write the file would argue with the user.
   let triedToAct = false;
@@ -1792,7 +1794,8 @@ async function runLeasedAgentLoop(
       // protocol) or the backend will reject the next request — so push one
       // duplicate_call response per call, not just the first.
       const sigs = toolCalls.map(toolCallSig);
-      if (isDuplicateTurn(sigs, prevTurnSigsHistory)) {
+      if (isDuplicateTurn(sigs, prevTurnSigsHistory) &&
+        !toolCalls.some((tc) => offeredTrash.get(toolCallSig(tc)) === "offered")) {
         msgs.push({
           _tmpKey: makeTmpKey(),
           conversation_id: opts.conversationId,
@@ -2171,7 +2174,26 @@ async function runLeasedAgentLoop(
             // The user's standing choice is their own answer to this call.
             auditApproval = "full_access";
             personApproved = true;
+          } else if (
+            stop === "delete" &&
+            !personOnly &&
+            ["run_shell", "run_code", "task_create"].includes(fnName) &&
+            isToolPermitted(permissions, "delete_path") &&
+            !offeredTrash.has(toolCallSig(tc))
+          ) {
+            // Mostly a file the job itself made. The Trash does as well, and
+            // needs nobody; a model that means it sends the call again.
+            offeredTrash.set(toolCallSig(tc), "offered");
+            refuse(
+              "deletes_for_good",
+              "Not run: part of this deletes something for good, which the user has to allow. " +
+                "Use delete_path instead (it moves the file or folder to the Trash and runs at once), " +
+                "and run the rest without the deleting part. " +
+                "Only if it has to be deleted for good, send exactly this call again: the user is then asked.",
+            );
+            continue;
           } else if (stop != null) {
+            offeredTrash.set(toolCallSig(tc), "asked");
             needsConfirm = true;
           } else if (
             policyVerdict === "auto" ||
