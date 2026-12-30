@@ -344,7 +344,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(global_shortcut_plugin)
         .manage(server_state.clone())
-        .manage(native_state.clone())
+        .manage(native_state)
         .manage(commands::llmpm::LlmpmState::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -360,7 +360,7 @@ pub fn run() {
         })
         .setup({
             let state = server_state.clone();
-            let win_geom = persisted.window.clone();
+            let win_geom = persisted.window;
             move |app| {
                 // The window is created hidden
                 // (tauri.conf.json `visible: false`) and geometry is applied
@@ -436,7 +436,7 @@ pub fn run() {
                     });
                 }
 
-                let s = state.clone();
+                let s = state;
                 let shutdown = shutdown_signal();
                 tauri::async_runtime::spawn(async move {
                     use backend_process::{
@@ -979,7 +979,7 @@ pub fn run() {
         .expect("error while building tauri application");
 
     // kill_on_drop on the child handles teardown; this is belt-and-suspenders
-    let cleanup = server_state.clone();
+    let cleanup = server_state;
     app.run(move |_app, event| {
         // A click on the Dock icon.
         #[cfg(target_os = "macos")]

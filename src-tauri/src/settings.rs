@@ -1947,14 +1947,14 @@ mod tests {
             assert_eq!(s0.setup_complete, None);
 
             // Flip to true, persist, reload — must come back true.
-            let mut s = s0.clone();
+            let mut s = s0;
             s.setup_complete = Some(true);
             save(&s).expect("save 1");
             let s1 = load();
             assert_eq!(s1.setup_complete, Some(true));
 
             // Flip back to false (the "re-run wizard" code path) — same.
-            let mut s = s1.clone();
+            let mut s = s1;
             s.setup_complete = Some(false);
             save(&s).expect("save 2");
             let s2 = load();
@@ -2095,7 +2095,7 @@ mod tests {
             assert!(!raw.contains("sk-secret-value"), "secret leaked to disk");
 
             // redacted() never exposes the plaintext.
-            let r = redacted(s.clone());
+            let r = redacted(s);
             let key = r.custom_backends.unwrap()[0].api_key.clone().unwrap();
             assert_ne!(key, "sk-secret-value");
         });
@@ -2241,7 +2241,7 @@ mod tests {
             };
             save(&s).expect("save");
             // Same endpoint + marker: the key stays.
-            let mut same = s.clone();
+            let mut same = s;
             same.custom_backends.as_mut().unwrap()[0].api_key = Some(REDACTED_MARKER.into());
             save(&same).expect("save same");
             assert_eq!(keychain_get("bind1").as_deref(), Some("sk-bound-key"));
@@ -2275,7 +2275,7 @@ mod tests {
             save(&s).expect("save");
             // A second entry with the same id ahead of the original: the key is
             // dropped, not kept for either.
-            let mut twin = s.clone();
+            let mut twin = s;
             twin.custom_backends = Some(vec![
                 backend("dup1", "https://other.example", Some(REDACTED_MARKER)),
                 backend("dup1", "https://api.good.example/v1", Some(REDACTED_MARKER)),
@@ -2413,7 +2413,7 @@ mod tests {
             // Simulate a failed read on the next load: the in-memory value is
             // blank, but the account is known to be unreadable.
             mark_unreadable("unread1", "simulated");
-            let mut blank = s.clone();
+            let mut blank = s;
             blank.custom_backends.as_mut().unwrap()[0].api_key = None;
             assert_eq!(
                 redacted(blank.clone()).custom_backends.unwrap()[0]
@@ -2493,7 +2493,7 @@ mod tests {
             save(&s).expect("save");
             mark_unreadable("salv1", "simulated");
             std::fs::remove_file(dir.join("settings.json")).unwrap();
-            let mut blank = s.clone();
+            let mut blank = s;
             blank.custom_backends.as_mut().unwrap()[0].api_key = None;
             save_inner_with(&blank, Some(blank.clone())).expect("salvage save");
             assert_eq!(keychain_get("salv1").as_deref(), Some("kc"));

@@ -1575,7 +1575,7 @@ mod tests {
         assert_eq!(landing_refusal(&wins, own, true, window, at(other)), None);
         assert_eq!(landing_refusal(&wins, own, true, window, None), None);
         // An overlay drawn over the bar does not make it usable.
-        let covered = [win(5, 1000, 0.0, 0.0, 200.0, 200.0), bar.clone()];
+        let covered = [win(5, 1000, 0.0, 0.0, 200.0, 200.0), bar];
         assert!(on_menu_bar(&covered, own, title, None));
         // No menu bar on screen (hidden): accessibility decides.
         let hidden = [win(other, 0, 0.0, 0.0, 1728.0, 1117.0)];

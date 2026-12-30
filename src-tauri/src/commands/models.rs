@@ -1061,7 +1061,7 @@ mod tests {
             assert_eq!(got.as_deref(), Ok("/hub/models--a--b/snapshots/abc"));
         }
         // A pull in flight leaves partial files: never read or fetched.
-        let got = pick_native_source("a/b", Ok(()), dir.clone(), true, None, false);
+        let got = pick_native_source("a/b", Ok(()), dir, true, None, false);
         assert!(got.unwrap_err().contains("still downloading"));
         // A hold stops the engine's own download, whatever the proxy says.
         for complete in [Ok(()), failed()] {

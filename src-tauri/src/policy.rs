@@ -610,7 +610,7 @@ mod tests {
             p.denied_write_paths.as_deref(),
             Some(["deploy/".to_string()].as_slice())
         );
-        let above = p.inherited_from.clone().unwrap();
+        let above = p.inherited_from.unwrap();
         assert_eq!(above.len(), 1, "{above:?}");
         assert!(!above[0].starts_with(&*mid.to_string_lossy()));
         assert!(above[0].starts_with(&*root.to_string_lossy()));

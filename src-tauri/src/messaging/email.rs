@@ -1508,7 +1508,7 @@ mod tests {
         assert!(note(&at(&two_to, Some(SENT))).contains("more than one To"));
         let no_date = mail("To: bot@example.net\r\n", "", "not a date");
         assert!(note(&at(&no_date, Some(SENT))).contains("Date"));
-        let no_id = String::from_utf8(ok.clone())
+        let no_id = String::from_utf8(ok)
             .unwrap()
             .replace("Message-ID: <m1@example.org>\r\n", "");
         assert!(note(&at(no_id.as_bytes(), Some(SENT))).contains("Message-ID"));

@@ -1261,7 +1261,7 @@ mod tests {
         std::fs::remove_dir_all(root.join("gone")).unwrap();
         let failing = FolderSnapshot {
             files: vec![file("b.txt", "old b"), file("nowhere/d.txt", "d")],
-            ..snap.clone()
+            ..snap
         };
         assert!(failing.restore(&root, true).is_err());
         assert!(!root.join("b.txt").exists());

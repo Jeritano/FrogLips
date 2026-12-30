@@ -1399,7 +1399,7 @@ mod tests {
         let chosen = venv(&root.join("tools/llmpm-env"), &base);
         let folders = runtime_folders_with(Some(&home), std::slice::from_ref(&chosen));
         for want in [
-            chosen.clone(),
+            chosen,
             root.join("tools/llmpm-env"),
             root.join("pythons/3.99"),
         ] {

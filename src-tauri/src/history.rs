@@ -5064,7 +5064,7 @@ mod tests {
         assert_eq!(visible[0].role, "user");
 
         // Extending the run (a later iteration) replaces the prior shadow.
-        let mut more = turns.clone();
+        let mut more = turns;
         more.push(CheckpointTurn {
             turn_index: 2,
             role: "assistant".into(),

@@ -1007,10 +1007,7 @@ mod tests {
                     "copy",
                     block_on(copy_path(s(&src), hook.clone(), false)).err(),
                 ),
-                (
-                    "move",
-                    block_on(move_path(s(&src), hook.clone(), false)).err(),
-                ),
+                ("move", block_on(move_path(s(&src), hook, false)).err()),
                 ("mkdir", block_on(make_dir(s(&git.join("info")))).err()),
                 (
                     "delete",

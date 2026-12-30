@@ -279,7 +279,7 @@ pub async fn watch_path(
     // Per-watch debounce map: path -> (last_ts_ms, last_kind).
     let last_seen: Arc<Mutex<HashMap<String, (u64, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let last_seen_for_cb = last_seen.clone();
+    let last_seen_for_cb = last_seen;
 
     let cb_handler = move |res: notify::Result<NotifyEvent>| {
         let Ok(event) = res else { return };

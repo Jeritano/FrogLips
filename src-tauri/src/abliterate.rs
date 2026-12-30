@@ -300,7 +300,7 @@ async fn run(app: &tauri::AppHandle, source: &str, bits: Option<u8>) -> Result<O
     })
     .await?;
     copy.publish(&hub, &plan.target)?;
-    Ok(copy.outcome.clone())
+    Ok(copy.outcome)
 }
 
 /// A finished copy in its own folder; dropping it removes the folder unless it

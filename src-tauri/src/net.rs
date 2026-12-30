@@ -633,7 +633,7 @@ pub fn proxy_env() -> Vec<(&'static str, String)> {
             ("HTTP_PROXY", url.clone()),
             ("all_proxy", url.clone()),
             ("https_proxy", url.clone()),
-            ("http_proxy", url.clone()),
+            ("http_proxy", url),
             // Never send loopback through the proxy (local backends/daemon).
             ("NO_PROXY", NO_PROXY_HOSTS.to_string()),
             ("no_proxy", NO_PROXY_HOSTS.to_string()),

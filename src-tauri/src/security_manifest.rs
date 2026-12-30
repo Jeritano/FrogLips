@@ -2677,7 +2677,7 @@ impl ProtectedRows {
         // pattern already covers.
         prune_covered(&mut write, &startup_code);
         prune_covered(&mut sandbox_deny, &[]);
-        let settings_areas = rows_and_real_locations(later.settings_areas.clone(), &mut links);
+        let settings_areas = rows_and_real_locations(later.settings_areas, &mut links);
         ProtectedRows {
             settings_areas,
             read,

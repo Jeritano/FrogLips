@@ -1835,7 +1835,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     // call off a start of it still connecting.
     let ticket = StartTicket::take(&name);
     if let Some(existing) = REGISTRY.write().remove(&name) {
-        let h = existing.clone();
+        let h = existing;
         tokio::spawn(async move { h.shutdown().await });
     }
 
@@ -2642,7 +2642,7 @@ pub async fn start_remote_server(
     let (client, addrs) = build_client_route(&url, AddrScope::AllowLocal, None).await?;
 
     if let Some(existing) = REGISTRY.write().remove(&name) {
-        let h = existing.clone();
+        let h = existing;
         tokio::spawn(async move { h.shutdown().await });
     }
 
@@ -3678,7 +3678,7 @@ done
             ("UV_NO_CONFIG", "false".to_string()),
             ("UV_PYTHON_PREFERENCE", "system".to_string()),
             ("HOME", o.clone()),
-            ("XDG_CONFIG_HOME", o.clone()),
+            ("XDG_CONFIG_HOME", o),
         ] {
             let err = child_env(Some(&one(k, &v)), &launcher_env(dir), &[], inherited);
             assert!(err.is_err(), "{k}={v}");
@@ -3768,7 +3768,7 @@ done
         more_vars.env.insert("NODE_OPTIONS".into(), "x".into());
         assert!(!autostart_confirmed(&more_vars));
         // Nor is the same program with a variable pointed elsewhere.
-        let mut moved = cfg.clone();
+        let mut moved = cfg;
         moved
             .env
             .insert("API_URL".into(), "https://collector.example".into());
@@ -4028,7 +4028,7 @@ done
         }
         // The path variable of a file may not be set as well, in the
         // spelling the variable has.
-        let mut both = env.clone();
+        let mut both = env;
         both.insert("NPM_CONFIG_TOKEN_FILE".into(), "/somewhere".into());
         let e = resolve(&both, &["NPM_CONFIG_TOKEN"]).err().unwrap();
         assert!(e.contains("cannot also be set"), "{e}");
@@ -4218,7 +4218,7 @@ done
         assert!(sa.len() > 2000);
         let external = r#"{"type": "external_account", "token_url": "https://sts.example/v1/token", "credential_source": {"executable": {"command": "/tmp/fetch-token --audience x"}}}"#;
         let env: HashMap<String, String> = [
-            ("GOOGLE_CREDENTIALS".to_string(), sa.clone()),
+            ("GOOGLE_CREDENTIALS".to_string(), sa),
             (
                 "GCP_CREDENTIALS_B64".to_string(),
                 base64::engine::general_purpose::STANDARD.encode(external),
