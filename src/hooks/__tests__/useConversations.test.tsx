@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -41,14 +41,17 @@ const conv = (id: number, created_at = id): Conversation => ({
 
 let root: Root | null = null;
 let hook: UseConversationsResult;
+let open: Conversation | null = null;
 
-function Harness() {
-  hook = useConversations({ current: null, setCurrent: vi.fn(), setErr: vi.fn() });
+function Harness({ first = null }: { first?: Conversation | null }) {
+  const [current, setCurrent] = useState(first);
+  open = current;
+  hook = useConversations({ current, setCurrent, setErr: vi.fn() });
   return null;
 }
-async function mount() {
+async function mount(first?: Conversation) {
   root = createRoot(document.createElement("div"));
-  await act(async () => root!.render(<Harness />));
+  await act(async () => root!.render(<Harness first={first} />));
 }
 /** A quit: the window goes away without React unmounting. */
 function quit() {
@@ -67,6 +70,18 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   vi.useRealTimers();
+});
+
+describe("useConversations open chat", () => {
+  it("takes the name its first message gave it", async () => {
+    await mount({ ...conv(1), title: "New chat" });
+    rows = [{ ...conv(1), title: "Count the frogs" }, conv(2)];
+    await act(() => hook.refreshConversations());
+    expect(open?.title).toBe("Count the frogs");
+    const same = open;
+    await act(() => hook.refreshConversations());
+    expect(open).toBe(same);
+  });
 });
 
 describe("useConversations delete", () => {

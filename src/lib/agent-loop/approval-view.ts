@@ -160,7 +160,7 @@ function entryFlags(v: unknown, shown: DiffShown): ApprovalField[] {
       out.push({
         key: `${shown.key}.${i}.${k}`,
         label: `${labelOf(k)} (${entries.noun} ${i + 1})`,
-        value: String(f),
+        value: yesOrNo(f),
         block: false,
       });
     }
@@ -173,6 +173,10 @@ const RUNS_IN_FOLDER = new Set(["run_shell", "task_create", "run_code"]);
 
 /** Fields always shown as a block, however short. */
 const BLOCK_KEYS = new Set(["command", "code", "script", "body", "content", "prompt"]);
+
+function yesOrNo(v: boolean): string {
+  return v ? "Yes" : "No";
+}
 
 function asText(v: unknown): string {
   if (typeof v === "string") return v;
@@ -237,7 +241,9 @@ export function approvalFields(
     });
   }
   for (const key of keys) {
-    const value = asText(args[key]);
+    const arg = args[key];
+    // A choice of the app's own tools reads as an answer to its label.
+    const value = declared && typeof arg === "boolean" ? yesOrNo(arg) : asText(arg);
     out.push({
       key,
       label: labelOf(key),

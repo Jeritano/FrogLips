@@ -222,7 +222,15 @@ export function useConversations(opts: {
 
   async function refreshConversations() {
     try {
-      setConversations(await api.listConversations());
+      const list = await api.listConversations();
+      setConversations(list);
+      // The first message names a new chat; the open one takes that name too.
+      setCurrent((prev) => {
+        const title = list.find((c) => c.id === prev?.id)?.title;
+        return prev && title !== undefined && title !== prev.title
+          ? { ...prev, title }
+          : prev;
+      });
     } catch (err) {
       logDiag({
         level: "warn",

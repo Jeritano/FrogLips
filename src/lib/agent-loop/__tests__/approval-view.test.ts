@@ -43,6 +43,13 @@ describe("approvalFields", () => {
     expect(f.map((x) => x.key)).not.toContain("title");
   });
 
+  it("answers a built-in tool's choices with Yes or No, and leaves an MCP call's as sent", () => {
+    const shown = (name: string, args: Record<string, unknown>) =>
+      approvalFields(name, args).map((f) => f.value);
+    expect(shown("run_shell", { command: "ls", cwd: "/w", use_mac: true })).toContain("Yes");
+    expect(shown("mcp__s__t", { force: false })).toEqual(["false"]);
+  });
+
   it("lists every argument of an MCP call", () => {
     const f = approvalFields("mcp__notes__create", {
       path: "todo.md",
@@ -106,7 +113,7 @@ describe("approvalFields", () => {
       new_string: "return false;",
       replace_all: true,
     });
-    expect(value(single, "replace_all")).toBe("true");
+    expect(value(single, "replace_all")).toBe("Yes");
     const multi = approvalFields("multi_edit", {
       path: "src/a.rs",
       edits: [
@@ -116,14 +123,14 @@ describe("approvalFields", () => {
     });
     expect(multi.map((f) => f.key)).toEqual(["path", "edits.1.replace_all"]);
     const flag = multi.find((f) => f.key === "edits.1.replace_all")!;
-    expect(flag.value).toBe("true");
+    expect(flag.value).toBe("Yes");
     expect(flag.label).toBe("Replace every match (edit 2)");
     // The same flag after normalization, spelled as text by the model.
     const n = normalizeToolArgs("multi_edit", {
       path: "src/a.rs",
       edits: [{ old_string: "x", new_string: "y", replace_all: "true" }],
     });
-    expect(n.ok && value(approvalFields("multi_edit", n.args), "edits.0.replace_all")).toBe("true");
+    expect(n.ok && value(approvalFields("multi_edit", n.args), "edits.0.replace_all")).toBe("Yes");
   });
 
   it("lists the raw entries when an entry holds a field the diff does not render", () => {

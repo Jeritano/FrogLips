@@ -2455,6 +2455,7 @@ pub fn update_conversation_params(id: i64, params: Option<&str>) -> Result<()> {
 /// Placeholder title assigned to freshly created conversations. The frontend
 /// "+ New chat" path inserts a conversation with exactly this title; auto-
 /// titling only fires while the title is still empty or this placeholder.
+/// `NEW_CHAT_TITLE` in src/lib/chat-title.ts is the same.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
 
 /// Soft target length for an auto-derived conversation title.

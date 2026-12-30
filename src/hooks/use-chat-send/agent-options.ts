@@ -10,6 +10,7 @@ import {
   mergeResumeSettings,
   type ResumeMerge,
 } from "../../lib/run-settings";
+import { chatName } from "../../lib/chat-title";
 import type { AppSettings, Message } from "../../types";
 import type { AgentSettings } from "../useAgentSettings";
 import type { ChatNumbers, CurrentSend, ResumedRun } from "./types";
@@ -77,7 +78,7 @@ export function agentRunOptions(
     requestText: send.text,
     conversationId: send.conv.id,
     // Named on this run's approvals and questions.
-    origin: { kind: "chat", label: send.conv.title },
+    origin: { kind: "chat", label: chatName(send.conv.title, send.text) },
     // Past tool calls are given as history only, never run again.
     ...(o.resume ? { resumeFromTurns: o.resume.turns } : {}),
     workspaceRoot,

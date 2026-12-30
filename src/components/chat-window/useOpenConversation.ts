@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { useEvent } from "../../hooks/useEvent";
+import { NEW_CHAT_TITLE } from "../../lib/chat-title";
 import { serializeConversationParams } from "../../lib/conversation-params";
 import { logDiag } from "../../lib/diagnostics";
 import { api } from "../../lib/tauri-api";
@@ -79,12 +80,19 @@ export function useOpenConversation({
     };
   }, [conversation?.id]);
 
+  // A new name reaches what the next message is sent with.
+  useEffect(() => {
+    if (conversation && convRef.current?.id === conversation.id) {
+      convRef.current = { ...convRef.current, title: conversation.title };
+    }
+  }, [conversation?.id, conversation?.title]);
+
   /** The open chat, created now if there is none. */
   const ensureConversation = useEvent(async (): Promise<Conversation> => {
     if (convRef.current) return convRef.current;
     if (creatingRef.current) return creatingRef.current;
     const promise = (async () => {
-      const title = "New chat";
+      const title = NEW_CHAT_TITLE;
       const id = await api.createConversation(title, model);
       const c: Conversation = {
         id,
