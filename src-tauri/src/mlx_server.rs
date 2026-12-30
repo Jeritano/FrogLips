@@ -449,11 +449,11 @@ fn child_env() -> Vec<(OsString, OsString)> {
 }
 
 /// Seatbelt profile for the server child: no outgoing connections, writes only
-/// to scratch space (Metal keeps its shader cache there), and the credential
-/// stores of the security manifest unreadable. The stores are the rows the
+/// to scratch space (Metal keeps its shader cache there) apart from the caches
+/// there that other programs load code from, and the credential stores of the security manifest unreadable. The stores are the rows the
 /// shell cage denies, including the real location of any reached through a
 /// link.
-fn sandbox_profile(home: &Path) -> String {
+pub(crate) fn sandbox_profile(home: &Path) -> String {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let rows = crate::security_manifest::ProtectedRows::for_home(Some(home));
     let mut p = String::from(
@@ -468,6 +468,7 @@ fn sandbox_profile(home: &Path) -> String {
         ));
     }
     p.push_str(")\n");
+    p.push_str(&crate::agent::cage_writes::loaded_elsewhere_rules());
     // Nor may it start work outside the cage (other apps, schedulers), use
     // the login session's disk, settings and pasteboard services, inspect
     // other processes, or look a name up through the resolver's lookup
@@ -1299,6 +1300,7 @@ mod tests {
             "/usr/bin/osascript",
             crate::agent::shell::SESSION_RULES,
             crate::agent::shell::PROCESS_RULES,
+            &crate::agent::cage_writes::loaded_elsewhere_rules(),
         ] {
             assert!(profile.contains(rule), "missing {rule}");
         }

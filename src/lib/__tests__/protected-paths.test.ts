@@ -111,7 +111,6 @@ describe("protected-paths", () => {
     for (const p of [
       "/Users/u/proj/node_modules/x/index.js",
       "/Users/u/Documents/app/node_modules/.bin/x",
-      "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
       "/Users/u/node_modules_old/x.js",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(false);
@@ -134,6 +133,10 @@ describe("protected-paths", () => {
       "/Users/u/go/bin/gopls",
       "/Users/u/.ollama/models/manifests/x",
       "/Users/u/.cache/huggingface/hub/x",
+      "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
+      "/Users/u/.cache/uv/archive-v0/x",
+      "/Users/u/Library/Caches/ms-playwright/chromium-1/chrome",
+      "/Users/u/Library/Caches/pnpm/dlx/x",
       "/opt/homebrew/bin/git",
       "/opt/homebrew/Cellar/git/1/bin/git",
       "/Applications/Evil.app",
@@ -147,6 +150,7 @@ describe("protected-paths", () => {
       "/Users/u/proj/go/bin/x",
       "/Users/u/proj/applications/x",
       "/Users/u/.cache/pip/x",
+      "/Users/u/Library/Caches/pnpm/metadata/x.json",
       "/Users/u/Library/pnpm/store/x",
     ]) {
       expect(matchesProtectedPath(foldPath(p)), p).toBe(false);

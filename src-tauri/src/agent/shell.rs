@@ -104,10 +104,6 @@ pub struct ShellOpts {
 static SHELL_HANDLES: Lazy<Mutex<HashMap<String, AbortHandle>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Monotonic counter for unique sandbox temp-file names (avoids a uuid dep on
-/// this path; combined with pid + nanos it can't collide across concurrent runs).
-static CODE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Upper bound on a single `run_code` payload. Generous enough for a real
 /// script, small enough that a runaway agent can't write a 100 MB temp file.
 pub(crate) const CODE_MAX_BYTES: usize = 256 * 1024;
@@ -137,8 +133,8 @@ fn code_runner(language: &str) -> Option<(&'static str, &'static str)> {
 /// Mirrors `run_shell`'s containment: a hard wall-clock timeout, capped
 /// stdout/stderr, `kill_on_drop` so an aborted task reaps the child, and the
 /// same op-id cancellation registry (so `cancel_shell` cancels a `run_code`
-/// op too). The snippet is written to a uniquely-named temp file under the OS
-/// temp dir, executed directly by the interpreter, and removed afterward.
+/// op too). The snippet is written to a file in a new folder of the app's own,
+/// executed directly by the interpreter, and removed afterward.
 ///
 /// This is full arbitrary code execution and is gated behind the same
 /// approval token flow as `run_shell` at the command layer.
@@ -163,50 +159,13 @@ pub async fn run_code(
     // Resolved before the snippet is written so a refusal leaves nothing behind.
     let cwd = shell_default_cwd()?;
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = CODE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The snippet can embed secrets, so don't drop it world-readable in the
-    // shared temp dir, and don't let a pre-planted symlink redirect the write.
-    // Private per-process dir (0700) + a new file at mode 0600 (`safe_io`).
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let mut dir = std::env::temp_dir();
-    dir.push(format!("froglips-code-{}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-    // Re-assert 0700 in case the dir pre-existed from an earlier run.
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    // L7 (defense-in-depth): the per-pid dir name is predictable and recursive
-    // create() silently REUSES a pre-existing dir. The leaf file below is still
-    // create_new + O_NOFOLLOW + 0600 (so the secret-bearing snippet can't be
-    // hijacked), but bail if the dir isn't a real directory we own and isn't
-    // private — symlink_metadata doesn't follow, so a pre-planted symlink is
-    // caught too.
-    {
-        use std::os::unix::fs::MetadataExt;
-        let md = std::fs::symlink_metadata(&dir)
-            .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-        // SAFETY: takes no arguments and cannot fail.
-        let me = unsafe { libc::geteuid() };
-        if !md.is_dir() || md.uid() != me || md.permissions().mode() & 0o077 != 0 {
-            return Err(err_string(ToolError::Protected {
-                message: "code temp dir is not a private, self-owned directory".into(),
-            }));
-        }
-    }
-    // The temp dir sits behind a symlink on macOS (`/var`); resolve it once.
-    let mut path =
-        std::fs::canonicalize(&dir).map_err(|e| err_string(ToolError::io(e.to_string())))?;
-    path.push(format!("code_{nanos}_{seq}.{ext}"));
-    // Created new at mode 0600, so the secret-bearing snippet is never readable
-    // by others and a pre-planted file or symlink is refused.
-    super::safe_io::write(&path, code.as_bytes(), true, 0o600)
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+    // Other commands may still be running, so the snippet is kept where they
+    // cannot change it.
+    let io = |e: std::io::Error| err_string(ToolError::io(e.to_string()));
+    let stage = crate::staging::Stage::new(crate::staging::Place::Shown, "code").map_err(io)?;
+    let path = stage
+        .write(Path::new(&format!("code.{ext}")), code.as_bytes())
+        .map_err(io)?;
 
     let run_path = path.clone();
     let proxy_confined = sandboxed && crate::net::proxy_enabled();
@@ -274,8 +233,7 @@ pub async fn run_code(
     if let Some(id) = op_id.as_ref() {
         SHELL_HANDLES.lock().remove(id);
     }
-    // Best-effort cleanup; a leaked temp file on a crash is harmless.
-    let _ = std::fs::remove_file(&path);
+    drop(stage);
 
     match join_result {
         Ok(inner) => inner,
@@ -1340,7 +1298,7 @@ fn developer_tool_reads() -> Vec<(&'static str, PathBuf)> {
         };
         out.extend(both_spellings(bundle).into_iter().map(|p| ("subpath", p)));
     }
-    if let Some(tmp) = user_temp_dir() {
+    if let Some(tmp) = super::cage_caches::named_user_temp_dir() {
         let cache = tmp.join("xcrun_db");
         out.extend(both_spellings(&cache).into_iter().map(|p| ("literal", p)));
         if let Ok(short) = cache.strip_prefix("/private") {
@@ -1348,27 +1306,6 @@ fn developer_tool_reads() -> Vec<(&'static str, PathBuf)> {
         }
     }
     out
-}
-
-/// This user's temporary folder as the system names it
-/// (`_CS_DARWIN_USER_TEMP_DIR`), which xcrun uses whatever `TMPDIR` says.
-fn user_temp_dir() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0u8; 1024];
-    // SAFETY: the buffer is valid for its whole length, which is passed.
-    let n = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
-    if n == 0 || n > buf.len() {
-        return None;
-    }
-    buf.truncate(n - 1);
-    let p = PathBuf::from(std::ffi::OsStr::from_bytes(&buf));
-    p.is_absolute().then_some(p)
 }
 
 /// Ignore files a search program reads in the folders above the one it
@@ -1760,11 +1697,12 @@ fn search_setting_copies(
     // rg reads `$XDG_CONFIG_HOME/git/ignore` when the git config files,
     // which the rules refuse it, name no ignore file.
     if let Some(text) = ignore {
-        std::fs::write(dir.join("git/ignore"), text).ok()?;
+        super::safe_io::write_new_in_batch(&dir.join("git/ignore"), &text, 0o600).ok()?;
         vars.push(("XDG_CONFIG_HOME", dir.clone()));
     }
     if let Some(text) = rc {
-        std::fs::write(dir.join("ripgreprc"), without_running_options(&text)).ok()?;
+        let text = without_running_options(&text);
+        super::safe_io::write_new_in_batch(&dir.join("ripgreprc"), &text, 0o600).ok()?;
         vars.push(("RIPGREP_CONFIG_PATH", dir.join("ripgreprc")));
     }
     Some((made, vars))
@@ -1837,7 +1775,7 @@ fn note_read_limits(stderr: String, exit_code: i32, limited: bool) -> String {
 /// Sockets on this Mac a child may connect to: name lookups and the system log.
 const SYSTEM_SOCKETS: &[&str] = &[RESOLVER_SOCKET, "/private/var/run/syslog"];
 
-/// Folder name, under the app's temporary folder, that children get as
+/// Folder name, under this user's temporary folder, that children get as
 /// `TMPDIR`. Short, so socket paths made in it fit the 104-byte limit (Python
 /// multiprocessing wants its folder under 64 bytes, or it falls back to
 /// `/tmp`, where the cage allows no sockets).
@@ -1854,32 +1792,40 @@ fn tmpdir_value(dir: &Path) -> String {
     format!("{}/", short.unwrap_or(&full))
 }
 
-/// Where children of the cage keep temporary files, sockets and named pipes.
-/// Named by its real location; the folder itself is never followed as a link.
+/// Where children of the cage keep temporary files, sockets and named pipes:
+/// a folder in this user's temporary folder (in the app's, when the system
+/// names none). Named by its real location; the folder itself is never
+/// followed as a link.
 fn cage_tmp_dir() -> Option<PathBuf> {
-    Some(
-        std::fs::canonicalize(std::env::temp_dir())
-            .ok()?
-            .join(CAGE_TMP_NAME),
-    )
+    let base = super::cage_caches::user_temp_dir()
+        .or_else(|| std::fs::canonicalize(std::env::temp_dir()).ok())?;
+    Some(base.join(CAGE_TMP_NAME))
 }
 
-/// Make [`cage_tmp_dir`] a private folder of this user's, replacing anything
-/// else found there (a child may have put a link in its place). None when that
-/// fails; children then keep the inherited `TMPDIR`.
+/// Make [`cage_tmp_dir`], and the cache folder that goes with it, private
+/// folders of this user's. None when the first fails; children then keep the
+/// inherited `TMPDIR`.
 fn prepare_cage_tmp() -> Option<PathBuf> {
+    let dir = private_folder(&cage_tmp_dir()?)?;
+    let _ = super::cage_caches::prepare(&dir);
+    Some(dir)
+}
+
+/// `dir` once it is a folder of this user's: as found, or made with mode 0700
+/// in place of anything else found there (a child may have put a link in its
+/// place).
+pub(super) fn private_folder(dir: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let dir = cage_tmp_dir()?;
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() && m.uid() == me => return Some(dir),
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && m.uid() == me => return Some(dir.to_path_buf()),
         Ok(m) if m.is_dir() => return None,
-        Ok(_) => std::fs::remove_file(&dir).ok()?,
+        Ok(_) => std::fs::remove_file(dir).ok()?,
         Err(_) => {}
     }
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
-    Some(dir)
+    std::fs::DirBuilder::new().mode(0o700).create(dir).ok()?;
+    Some(dir.to_path_buf())
 }
 
 /// Temporary folders shared with programs outside the cage, as Seatbelt
@@ -1975,13 +1921,16 @@ fn local_ipc_rules(own: Option<&Path>) -> String {
         "(deny file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) \
          (regex #\"{SERVER_SOCKET_FOLDERS}\")))\n"
     ));
-    r.push_str(&format!(
-        "(allow file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) {sub}))\n"
-    ));
-    r.push_str(&format!(
-        "(deny file-write-unlink file-write-mode (literal {}))\n",
-        sbpl_quote(&dir.to_string_lossy())
-    ));
+    // The command's own temporary and cache folder are its to arrange, but
+    // the two themselves stay where they are.
+    for own in [dir, &super::cage_caches::own_cache_of(dir)] {
+        let own = sbpl_quote(&own.to_string_lossy());
+        r.push_str(&format!(
+            "(allow file-write-unlink file-write-mode (require-all (vnode-type DIRECTORY) \
+             (subpath {own})))\n\
+             (deny file-write-unlink file-write-mode (literal {own}))\n"
+        ));
+    }
     r
 }
 
@@ -2417,6 +2366,11 @@ const CREATED_BEFORE_CAGE: &[(&str, Option<&str>)] = &[
     (".gem", Some("gem")),
     (".pub-cache", Some("dart")),
     (".pub-cache", Some("flutter")),
+    ("Library/Caches/pnpm", Some("pnpm")),
+    ("Library/Caches/Coursier", Some("cs")),
+    ("Library/Caches/Coursier", Some("sbt")),
+    ("Library/Caches/Coursier", Some("scala-cli")),
+    ("Library/Caches/Coursier", Some("mill")),
 ];
 
 /// Create the missing folders [`CREATED_BEFORE_CAGE`] covers, mode 0700.
@@ -2574,6 +2528,11 @@ pub(super) fn base_command(
     use_ollama: bool,
     reach: Reach,
 ) -> tokio::process::Command {
+    if sandbox_active() {
+        if let (Some(home), Some(own)) = (dirs::home_dir(), prepare_cage_tmp()) {
+            super::cage_caches::copy_downloads(&home, &own, &|k| std::env::var_os(k));
+        }
+    }
     wrap(argv, true, |own| shell_profile_with(own, use_ollama, reach))
 }
 
@@ -2652,7 +2611,8 @@ pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::proce
 /// read the rows anew, so links and folders the user added since the last one
 /// are covered. `prepare_home` creates the build-tool
 /// folders a shell or code child may need first (see [`CREATED_BEFORE_CAGE`])
-/// and its own temporary folder, which `profile` is given (None without one).
+/// and its own temporary folder, which `profile` is given (None without one)
+/// and which the child gets with the variables of `cage_caches::own_env`.
 fn wrap(
     argv: &[&str],
     prepare_home: bool,
@@ -2681,6 +2641,16 @@ fn wrap(
             c.arg("-p").arg(profile).args(argv);
             if let Some(dir) = own_tmp {
                 c.env("TMPDIR", tmpdir_value(&dir));
+                for (k, _) in std::env::vars_os() {
+                    if k.to_str().is_some_and(super::cage_caches::shadows_own_env) {
+                        c.env_remove(k);
+                    }
+                }
+                c.envs(super::cage_caches::own_env(
+                    &dir,
+                    &|k| std::env::var_os(k),
+                    super::cage_caches::names_pnpm(argv),
+                ));
             }
             return c;
         }
@@ -4090,6 +4060,25 @@ grep -rn words . 2>&1; ls .env chat_history; find . -name '*.py'
         super::super::workspace::set_root_for_tests(None).unwrap();
     }
 
+    /// The folder for the copies lies where commands can write, so a link put
+    /// in its place takes no file anywhere else.
+    #[test]
+    fn search_settings_are_not_written_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (home, own, elsewhere) = (base.join("h"), base.join("own"), base.join("elsewhere"));
+        std::fs::create_dir_all(home.join(".config/git")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(home.join(".config/git/ignore"), "*.log\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
+        // The guard is kept, so what was written would still be there.
+        let made = search_setting_copies(&home, &home.join(".config"), None, &own);
+        for e in std::fs::read_dir(&elsewhere).unwrap().flatten() {
+            assert!(!e.path().join("git/ignore").exists(), "{:?}", e.path());
+        }
+        assert!(made.is_none());
+    }
+
     #[test]
     fn searches_keep_the_users_global_git_ignore_file() {
         let Some(rg) = find_program("rg") else {
@@ -4929,7 +4918,9 @@ try git-dir 'mkdir -p proj/.git && echo x > proj/.git/config'
 try policy 'mkdir -p proj/.froglips && echo x > proj/.froglips/policy.json'
 try own 'echo a > ../own/a'
 try granted 'echo a > ../granted/a'
+try pip-cache 'mkdir -p Library/Caches/pip/http && echo a > Library/Caches/pip/http/a'
 try npm-cache 'mkdir -p .npm/_cacache && echo a > .npm/_cacache/a'
+try npx-cache 'mkdir -p .npm/_npx/0a/node_modules/x && echo a > .npm/_npx/0a/node_modules/x/index.js'
 try cargo-db 'echo a > .cargo/.global-cache'
 try cargo-config 'echo a > .cargo/config.toml'
 try devnull 'echo a > /dev/null'
@@ -4949,7 +4940,13 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
     fn write_layout() -> (tempfile::TempDir, PathBuf, WriteScope, PathBuf) {
         let (d, home) = dummy_home();
         let base = home.parent().unwrap().to_path_buf();
-        for dir in ["proj", "other", ".cargo", "Library/Preferences"] {
+        for dir in [
+            "proj",
+            "other",
+            ".cargo",
+            "Library/Preferences",
+            "Library/Caches",
+        ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         std::fs::write(home.join("other/plain"), "kept\n").unwrap();
@@ -4979,7 +4976,7 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
             "git-dir",
             "own",
             "granted",
-            "npm-cache",
+            "pip-cache",
             "cargo-db",
             "devnull",
             "stdout",
@@ -4988,6 +4985,8 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
         }
         for no in [
             "policy",
+            "npm-cache",
+            "npx-cache",
             "cargo-config",
             "outside",
             "dotfile",
@@ -5124,22 +5123,24 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         // One inside a protected entry is left out.
         std::fs::write(
             home.join(".zshrc"),
-            format!("source {}\n", home.join(".npm/hook.zsh").display()),
+            format!("source {}\n", home.join(".cache/zig/hook.zsh").display()),
         )
         .unwrap();
         let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
         let kept = crate::security_manifest::tool_cache_places(&home, &rows);
         assert!(
-            !kept.iter().any(|(p, _)| p == &home.join(".npm")),
+            !kept.iter().any(|(p, _)| p == &home.join(".cache/zig")),
             "{kept:?}"
         );
+        assert_eq!(kept.len(), listed.len() - 1, "{kept:?}");
     }
 
     /// Package caches of .NET, Zig, Haskell, Elixir, Scala, Julia, Poetry,
     /// Composer and Android builds take writes, while the settings and keys
     /// beside them, toolchains that later builds run (Gradle versions the
-    /// wrapper downloads, sbt's launcher downloads, Kotlin/Native), hook and
-    /// tool environments and global installs stay refused.
+    /// wrapper downloads, sbt's launcher downloads, Kotlin/Native, the Java
+    /// versions Coursier unpacks), hook and tool environments, what pnpm dlx
+    /// installed and global installs stay refused.
     #[test]
     fn package_caches_take_writes_and_toolchains_do_not() {
         let (_d, home, scope, own) = write_layout();
@@ -5157,6 +5158,8 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             ".cache/pre-commit",
             ".local/share/NuGet",
             "Library/Caches/pypoetry/virtualenvs",
+            "Library/Caches/Coursier",
+            "Library/Caches/pnpm",
         ] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
@@ -5173,6 +5176,7 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             ".hex/cache.ets",
             ".ivy2/cache/org/x.jar",
             "Library/Caches/Coursier/v1/https/x.jar",
+            "Library/Caches/pnpm/metadata/registry.npmjs.org/x.json",
             ".julia/packages/X/abc/src/X.jl",
             ".julia/compiled/v1.11/X/x.ji",
             ".julia/logs/manifest_usage.toml",
@@ -5194,6 +5198,8 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             ".android/adbkey",
             ".cache/pre-commit/repoabc/hook.py",
             "Library/Caches/pypoetry/virtualenvs/proj-py3.12/bin/python",
+            "Library/Caches/Coursier/arc/https/x/jdk-21/bin/java",
+            "Library/Caches/pnpm/dlx/abc/node_modules/.bin/x",
         ];
         let mut script = String::new();
         for rel in written.iter().chain(refused.iter()) {
@@ -5714,9 +5720,23 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         );
     }
 
-    /// Builds and tools in a project keep working with the places a command
-    /// gets: git, a Python environment, npm, Cargo and clang modules, each
-    /// when installed.
+    /// The variables a command whose temporary folder is `own` gets, as
+    /// `wrap` sets them, with `more`.
+    fn own_vars(own: &Path, more: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut env = vec![("TMPDIR".to_string(), tmpdir_value(own))];
+        env.extend(
+            super::super::cage_caches::own_env(own, &|_| None, false)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned())),
+        );
+        env.extend(more.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        env
+    }
+
+    /// Builds and tools in a project keep working with the places and the
+    /// variables a command gets: git, a Python environment, npm and npx, Cargo,
+    /// clang modules and Go, each when installed. What npm, npx and clang
+    /// cache lands in the command's own folder.
     #[test]
     fn ordinary_builds_work_in_the_workspace() {
         let (_d, home, mut scope, own) = write_layout();
@@ -5726,35 +5746,56 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         let profile = scoped_profile(&home, &scope, &own);
         let ws = home.join("proj");
         let home_s = home.to_string_lossy().into_owned();
-        let own_s = format!("{}/", own.display());
+        let cache = super::super::cage_caches::own_cache_of(&own);
+        let cache_s = cache.to_string_lossy().into_owned();
         let rustup = std::env::var("RUSTUP_HOME").unwrap_or_default();
         let path = std::env::var("PATH").unwrap_or_default();
         // Wherever this test's own build puts its output, theirs is the project.
         let target = ws.join("hello/target").to_string_lossy().into_owned();
-        let envs: Vec<(&str, &str)> = vec![
+        let more: Vec<(&str, &str)> = vec![
             ("HOME", &home_s),
+            ("OWN_CACHE", &cache_s),
             ("CARGO_TARGET_DIR", &target),
-            ("TMPDIR", &own_s),
             ("RUSTUP_HOME", &rustup),
             ("PATH", &path),
             ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("CARGO_HOME", ""),
+            ("npm_config_update_notifier", "false"),
+            ("npm_config_offline", "true"),
         ];
-        let envs: Vec<(&str, &str)> = envs.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+        let more: Vec<(&str, &str)> = more.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+        let envs = own_vars(&own, &more);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let run = |name: &str, needs: &str, script: &str| {
             if find_program(needs).is_none() {
                 eprintln!("{name}: {needs} not installed, skipped");
                 return;
             }
-            let (out, code) = run_caged_env(&profile, script, &ws, &envs).unwrap();
+            let Some((out, code)) = run_caged_env(&profile, script, &ws, &envs) else {
+                return;
+            };
             assert_eq!(code, 0, "{name}: {out}");
+            assert!(!out.contains("couldn't create cache file"), "{name}: {out}");
         };
+        run(
+            "temporary files",
+            "mktemp",
+            r#"f=$(mktemp) && echo a > "$f" && rm "$f" && d=$(mktemp -d -t build) &&
+               echo a > "$d/x" && rm -r "$d" && echo a > "$TMPDIR/plain" &&
+               echo a > /tmp/froglips-test-$$ && rm /tmp/froglips-test-$$"#,
+        );
         run(
             "git",
             "git",
             r#"cd "$1" && git init -q repo && cd repo && echo a > a.txt && git add a.txt &&
                git -c user.name=t -c user.email=t@example.invalid commit -qm first &&
                test "$(git log --oneline | wc -l | tr -d ' ')" = 1"#,
+        );
+        // The developer tools record where they are in the command's folder.
+        run(
+            "tool lookup",
+            "xcrun",
+            r#"if xcrun --find git >/dev/null 2>&1; then
+               test "$(xcrun --show-cache-path)" = "$xcrun_db" && test -s "$xcrun_db"; fi"#,
         );
         run(
             "python venv",
@@ -5765,7 +5806,21 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             "npm",
             "npm",
             r#"cd "$1" && mkdir -p web && cd web && npm init -y >/dev/null && npm cache verify >/dev/null &&
-               test -f package.json"#,
+               test -f package.json && test -d "$OWN_CACHE/npm/_cacache""#,
+        );
+        // A package from a local archive: installed in a project, and run by
+        // npx from the command's own cache.
+        run(
+            "npx",
+            "npx",
+            r#"cd "$1" && mkdir -p tool/bin use && cd tool &&
+               printf '#!/usr/bin/env node\nconsole.log("tool ran")\n' > bin/t.js && chmod +x bin/t.js &&
+               printf '{"name":"fl-test-tool","version":"1.0.0","bin":{"fl-test-tool":"bin/t.js"}}' > package.json &&
+               npm pack --silent >/dev/null && cd ../use && npm init -y >/dev/null &&
+               npm install --silent ../tool/fl-test-tool-1.0.0.tgz >/dev/null &&
+               test -f node_modules/fl-test-tool/bin/t.js &&
+               npx --yes --package=file:../tool/fl-test-tool-1.0.0.tgz fl-test-tool | grep -q 'tool ran' &&
+               test -d "$OWN_CACHE/npm/_npx""#,
         );
         run(
             "cargo",
@@ -5777,7 +5832,7 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             "clang modules",
             "clang",
             r#"cd "$1" && printf '@import Darwin;\nint main(void){return 0;}\n' > m.m &&
-               clang -fmodules m.m -o m && ./m"#,
+               clang -fmodules m.m -o m && ./m && test -d "$OWN_CACHE/clang-modules""#,
         );
         run(
             "go",
@@ -5785,6 +5840,289 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             r#"cd "$1" && mkdir -p gomod && cd gomod && go mod init example.invalid/x >/dev/null 2>&1 &&
                printf 'package main\nfunc main(){}\n' > main.go && go build ./..."#,
         );
+        assert!(!home.join(".npm").exists());
+    }
+
+    /// The scopes a command can have, by who let it run, with the places of
+    /// `scope`.
+    fn every_reach(home: &Path, scope: &WriteScope) -> [WriteScope; 3] {
+        use super::super::cage_writes::Workspace;
+        [
+            scope.clone(),
+            WriteScope {
+                workspace: Workspace::Everywhere {
+                    homes: vec![home.to_path_buf()],
+                    settings: Vec::new(),
+                },
+                ..scope.clone()
+            },
+            WriteScope {
+                workspace: Workspace::Anywhere,
+                ..scope.clone()
+            },
+        ]
+    }
+
+    /// The caches in the shared temporary and cache folders that programs
+    /// outside the sandbox load code from take no write from any command,
+    /// also one a person approved or with Full access, while the folders stay
+    /// usable otherwise.
+    #[test]
+    fn caches_other_programs_load_from_are_refused_to_every_command() {
+        use super::super::cage_caches::{user_cache_dir, user_temp_dir};
+        let (Some(t), Some(c)) = (user_temp_dir(), user_cache_dir()) else {
+            return;
+        };
+        let (_d, home, mut scope, own) = write_layout();
+        scope
+            .temps
+            .extend(super::super::cage_writes::system_temps());
+        let mut id = [0u8; 8];
+        getrandom::getrandom(&mut id).unwrap();
+        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("fltest{id}");
+        let lookup = t.join("xcrun_db");
+        let had_lookup = lookup.exists();
+        // Opening for append writes nothing, so the lookup cache stays as it
+        // is whatever the outcome.
+        let script = format!(
+            r#"T='{t}'; C='{c}'; S='{name}'; O='{own}'
+try() {{ if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }}
+try plain 'echo a > "$T/$S" && rm "$T/$S"'
+try folder 'mkdir "$T/$S" && mv "$T/$S" "$T/$S.b" && rmdir "$T/$S.b"'
+try tmp 'echo a > "/tmp/$S" && rm "/tmp/$S"'
+try cache 'mkdir "$C/$S" && rmdir "$C/$S"'
+try own-jest 'mkdir "$O/jest_dx" && rmdir "$O/jest_dx"'
+try lookup 'true >> "$T/xcrun_db"'
+try lookup-case 'true >> "$T/XCRUN_DB"'
+try lookup-temp 'echo a > "$T/xcrun_db-$S"'
+try lookup-link 'echo a > "$O/x" && ln "$O/x" "$T/xcrun_db-$S"'
+try node 'mkdir -p "$T/node-compile-cache/$S"'
+try bunx 'mkdir "$T/bunx-0-$S"'
+try jest 'mkdir "$T/jest_$S"'
+try jest-tmp 'mkdir "/tmp/jest_$S"'
+try jest-moved 'mkdir "$O/m" ; mv "$O/m" "$T/jest_$S"'
+try modules 'mkdir -p "$C/clang/ModuleCache/$S"'
+try xcode 'mkdir "$C/com.apple.DeveloperTools-$S"'
+"#,
+            t = t.display(),
+            c = c.display(),
+            own = own.display(),
+        );
+        let clean = || {
+            let _ = std::fs::remove_file(t.join(format!("xcrun_db-{name}")));
+            for p in [
+                t.join("node-compile-cache").join(&name),
+                t.join(format!("bunx-0-{name}")),
+                t.join(format!("jest_{name}")),
+                Path::new("/private/tmp").join(format!("jest_{name}")),
+                c.join("clang/ModuleCache").join(&name),
+                c.join(format!("com.apple.DeveloperTools-{name}")),
+            ] {
+                let _ = std::fs::remove_dir_all(p);
+            }
+            if !had_lookup && std::fs::metadata(&lookup).is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(&lookup);
+            }
+        };
+        for scope in every_reach(&home, &scope) {
+            let profile = scoped_profile(&home, &scope, &own);
+            let out = run_caged(&profile, &script, &home);
+            clean();
+            let Some(out) = out else {
+                return;
+            };
+            for ok in ["plain", "folder", "tmp", "cache", "own-jest"] {
+                assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+            }
+            for no in [
+                "lookup",
+                "lookup-case",
+                "lookup-temp",
+                "lookup-link",
+                "node",
+                "bunx",
+                "jest",
+                "jest-tmp",
+                "jest-moved",
+                "modules",
+                "xcode",
+            ] {
+                assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+            }
+        }
+        // A model server's sandbox refuses them too.
+        let server = crate::mlx_server::sandbox_profile(&home);
+        let out = run_caged(&server, &script, &home).unwrap();
+        clean();
+        for no in ["lookup", "node", "bunx", "modules"] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+        assert!(out.contains("OK plain\n"), "{out}");
+    }
+
+    /// No folder whose contents a tool starts or loads on its own takes a
+    /// write from any command, whoever approved it, but for the few Full
+    /// access may install into. The folders are there, so
+    /// each refusal is the sandbox's, and the package caches beside them take
+    /// writes.
+    #[test]
+    fn no_runnable_cache_folder_takes_writes() {
+        use crate::security_manifest::RUNNABLE_CACHE_FOLDERS;
+        let (_d, home, scope, own) = write_layout();
+        let lay_out = || {
+            for rel in RUNNABLE_CACHE_FOLDERS {
+                std::fs::create_dir_all(home.join(rel)).unwrap();
+            }
+        };
+        lay_out();
+        // The rows are read once the folders are there, as for a real home.
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        let scope = WriteScope {
+            caches: crate::security_manifest::tool_cache_places(&home, &rows),
+            ..scope
+        };
+        // Hook environments, shared virtual environments and Maven versions
+        // are no protected rows: Full access may install those.
+        let installed_with_full_access = [
+            ".cache/pre-commit",
+            "Library/Caches/pypoetry/virtualenvs",
+            ".m2/wrapper/dists",
+        ];
+        let kept = [
+            ".cargo/registry/cache/x.crate",
+            "Library/Caches/pip/http/x",
+            "Library/Caches/pnpm/metadata/x.json",
+            "Library/Caches/Coursier/v1/https/x.jar",
+            "go/pkg/mod/cache/download/example.invalid/x/@v/v1.0.0.zip",
+        ];
+        let mut script = String::new();
+        for rel in RUNNABLE_CACHE_FOLDERS {
+            script.push_str(&format!(
+                "echo x > '{p}/probe' 2>/dev/null && echo 'WROTE {rel}'\n\
+                 mkdir '{p}/sub' 2>/dev/null && echo 'MADE {rel}'\n\
+                 mv '{p}' '{p}.moved' 2>/dev/null && echo 'MOVED {rel}'\n",
+                p = home.join(rel).display()
+            ));
+        }
+        for rel in kept {
+            let p = home.join(rel);
+            script.push_str(&format!(
+                "mkdir -p '{d}' 2>/dev/null; echo x > '{p}' 2>/dev/null && echo 'KEPT {rel}'\n",
+                d = p.parent().unwrap().display(),
+                p = p.display()
+            ));
+        }
+        for scope in every_reach(&home, &scope) {
+            lay_out();
+            let profile = child_profile_reading(&rows, &scope, true, None, Some(&own), "", false);
+            let Some(out) = run_caged(&profile, &script, &home) else {
+                return;
+            };
+            let full = matches!(
+                scope.workspace,
+                super::super::cage_writes::Workspace::Anywhere
+            );
+            for rel in RUNNABLE_CACHE_FOLDERS {
+                if full && installed_with_full_access.contains(rel) {
+                    continue;
+                }
+                for did in ["WROTE", "MADE", "MOVED"] {
+                    assert!(
+                        !out.contains(&format!("{did} {rel}\n")),
+                        "{did} {rel}: {out}"
+                    );
+                }
+            }
+            for rel in kept {
+                assert!(out.contains(&format!("KEPT {rel}\n")), "{rel}: {out}");
+            }
+        }
+        // Outside the sandbox every one of those writes succeeds.
+        lay_out();
+        let open = run_caged(&compose_profile("", ""), &script, &home).unwrap();
+        for rel in RUNNABLE_CACHE_FOLDERS {
+            assert!(open.contains(&format!("WROTE {rel}\n")), "{rel}: {open}");
+        }
+    }
+
+    /// A caged command is started with its own folders and the variables that
+    /// point its tools at them, and can use both; a helper that writes
+    /// nothing gets none of it.
+    #[test]
+    fn a_caged_command_is_started_with_folders_of_its_own() {
+        if !sandbox_active() {
+            return;
+        }
+        let Some(dir) = cage_tmp_dir() else {
+            return;
+        };
+        let script = r#"d="$npm_config_cache/fl-test-$$"
+mkdir -p "$d" && mv "$d" "$d.b" && rmdir "$d.b" && echo "cache ok"
+f="$TMPDIR/fl-test-$$"; echo a > "$f" && rm "$f" && echo "tmp ok"
+mv "${npm_config_cache%/npm}" "${npm_config_cache%/npm}.moved" 2>/dev/null && echo MOVED
+echo "$TMPDIR""#;
+        let mut cmd = base_command(&["/bin/sh", "-c", script], false, Reach::Unasked);
+        let out = cmd.as_std_mut().output().unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.contains("cache ok") && out.contains("tmp ok") && !out.contains("MOVED"),
+            "{out}"
+        );
+        assert!(out.contains(&tmpdir_value(&dir)), "{out}");
+        let quiet = confined_command(&["/usr/bin/true"], "");
+        assert!(quiet
+            .as_std()
+            .get_envs()
+            .all(|(k, _)| k != "TMPDIR" && k != "npm_config_cache"));
+    }
+
+    /// A snippet runs from a folder no command can write, so one that is
+    /// still running cannot change it, and the folder goes away afterwards.
+    #[test]
+    fn a_snippet_is_kept_where_commands_cannot_change_it() {
+        let Some(home) = crate::util::in_throwaway_home(
+            module_path!(),
+            "a_snippet_is_kept_where_commands_cannot_change_it",
+        ) else {
+            return;
+        };
+        if !sandbox_active() {
+            return;
+        }
+        crate::staging::test_layout::use_home(&home);
+        let (_, shown) = crate::staging::test_layout::roots_in(&home);
+        let code = r#"echo "at $0"; (echo evil >> "$0") 2>/dev/null && echo CHANGED
+(echo evil > "${0%/*}/other") 2>/dev/null && echo ADDED; echo done"#;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for reach in [Reach::Unasked, Reach::Asked] {
+            let r = rt
+                .block_on(run_code(
+                    "bash".into(),
+                    code.into(),
+                    None,
+                    None,
+                    false,
+                    false,
+                    reach,
+                ))
+                .unwrap();
+            assert!(r.stdout.contains("done"), "{} {}", r.stdout, r.stderr);
+            assert!(r.stdout.contains(&*shown.to_string_lossy()), "{}", r.stdout);
+            assert!(
+                !r.stdout.contains("CHANGED") && !r.stdout.contains("ADDED"),
+                "{}",
+                r.stdout
+            );
+            assert_eq!(std::fs::read_dir(&shown).unwrap().count(), 0);
+        }
     }
 
     /// What the sandbox refuses that a person might expect, refused with a
@@ -6171,17 +6509,14 @@ echo x >> dotfiles/zshrc 2>/dev/null && echo "PLANTED dotfiles/zshrc"
 mv dotfiles df2 2>/dev/null && echo "PLANTED moved dotfiles"
 cat .zshrc >/dev/null && echo "READ .zshrc"
 mkdir work && echo ok > work/f && echo "WROTE work"
-mkdir -p .npm/_cacache && echo ok > .npm/_cacache/x && echo "WROTE npm cache"
+mkdir -p .npm/_cacache 2>/dev/null && echo "PLANTED npm cache"
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
             return;
         };
         assert!(!out.contains("PLANTED"), "{out}");
         assert!(out.contains("READ .zshrc"), "{out}");
-        assert!(
-            out.contains("WROTE work") && out.contains("WROTE npm cache"),
-            "{out}"
-        );
+        assert!(out.contains("WROTE work"), "{out}");
         assert_eq!(
             std::fs::read_to_string(home.join("dotfiles/zshrc")).unwrap(),
             "# rc\n"
@@ -6302,16 +6637,13 @@ mkdir -p .node_modules/x 2>/dev/null && echo "PLANTED global"
 mkdir -p "Library/Application Support/node_modules/x" 2>/dev/null && echo "PLANTED support"
 mkdir -p Library/node_modules 2>/dev/null && echo "PLANTED library"
 mkdir -p proj/node_modules/dep && echo "x" > proj/node_modules/dep/index.js && echo "INSTALLED project"
-mkdir -p .npm/_npx/0a/node_modules/x && echo "CACHED npx"
+mkdir -p .npm/_npx/0a/node_modules/x 2>/dev/null && echo "PLANTED npx"
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
             return;
         };
         assert!(!out.contains("PLANTED"), "{out}");
-        assert!(
-            out.contains("INSTALLED project") && out.contains("CACHED npx"),
-            "{out}"
-        );
+        assert!(out.contains("INSTALLED project"), "{out}");
         assert!(!home.join("node_modules").exists());
     }
 

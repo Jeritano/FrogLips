@@ -1508,7 +1508,7 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Where the package launchers a local server starts through (npx, uvx,
-/// bunx, deno) keep the packages they fetch and run: a folder inside the
+/// bunx, deno, go run, pipx, dnx) keep the packages they fetch and run: a folder inside the
 /// app's own data folder, which the agent sandbox cannot write, so nothing a
 /// sandboxed command does can change what a server runs. Test builds use a
 /// folder inside the per-process test state folder instead, so the test
@@ -1545,7 +1545,9 @@ fn prepare_launchers_dir() -> std::result::Result<std::path::PathBuf, String> {
 /// Settings for the package launchers, under `dir` ([`launchers_dir`]): no
 /// configuration the sandbox could change, packages fetched into and run
 /// from `dir` only (no global installs, no Python found elsewhere on the
-/// Mac, whose own files the sandbox could change).
+/// Mac, whose own files the sandbox could change). Browsers that Playwright
+/// and Puppeteer servers start stay where they are in home, which the sandbox
+/// cannot write.
 fn launcher_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
     let at = |sub: &str| dir.join(sub).to_string_lossy().into_owned();
     vec![
@@ -1561,6 +1563,10 @@ fn launcher_env(dir: &std::path::Path) -> Vec<(&'static str, String)> {
         ("BUN_INSTALL_GLOBAL_DIR", at("bun-global")),
         ("BUN_TMPDIR", at("bun-tmp")),
         ("DENO_DIR", at("deno")),
+        ("GOCACHE", at("go-build")),
+        ("GOMODCACHE", at("go-mod")),
+        ("PIP_CACHE_DIR", at("pip")),
+        ("NUGET_PACKAGES", at("nuget")),
     ]
 }
 
@@ -3540,6 +3546,10 @@ done
             "BUN_INSTALL_GLOBAL_DIR",
             "BUN_TMPDIR",
             "DENO_DIR",
+            "GOCACHE",
+            "GOMODCACHE",
+            "PIP_CACHE_DIR",
+            "NUGET_PACKAGES",
         ] {
             under(k);
         }
@@ -3563,6 +3573,13 @@ done
         // The folder is one the agent sandbox and the file tools cannot write.
         let rows = crate::security_manifest::ProtectedRows::for_home(Some(Path::new("/Users/u")));
         assert!(rows.blocks_write(&dir.join("npm/_npx/0a1b/node_modules/pkg/index.js")));
+        // So are the browsers a server starts from home.
+        for browser in [
+            "Library/Caches/ms-playwright/chromium-1/chrome",
+            ".cache/puppeteer/chrome/mac_arm-131/chrome",
+        ] {
+            assert!(rows.blocks_write(&Path::new("/Users/u").join(browser)));
+        }
         assert!(names_same("Npm_Config_Prefix", "NPM_CONFIG_PREFIX"));
         assert!(!names_same("openssl_conf", "OPENSSL_CONF"));
     }

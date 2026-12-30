@@ -11,6 +11,7 @@
 
 pub mod browser;
 pub(crate) mod cage;
+pub(crate) mod cage_caches;
 pub mod cage_writes;
 pub mod code;
 // Gated macOS desktop "Computer Use" driver. macOS-only (CGEvent); the
