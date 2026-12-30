@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A release branch lets a commit pass these checks before it reaches main
+    # (docs/RELEASE_PROCESS.md).
+    branches: [main, "release/**"]
   pull_request:
     branches: [main]
 
@@ -65,7 +67,7 @@ jobs:
 
       - name: cargo clippy
         working-directory: src-tauri
-        run: cargo clippy --no-default-features -- -D warnings
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
 
       - name: cargo test
         working-directory: src-tauri
@@ -102,7 +104,7 @@ jobs:
 
       - name: cargo clippy (release features)
         working-directory: src-tauri
-        run: cargo clippy --features native-mistralrs,browser-automation -- -D warnings
+        run: cargo clippy --features native-mistralrs,browser-automation --all-targets -- -D warnings
 
       - name: cargo test (release features)
         working-directory: src-tauri

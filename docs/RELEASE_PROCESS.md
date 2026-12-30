@@ -125,7 +125,15 @@ mv "$S/SHA256SUMS.sig" "$S/SHA256SUMS.minisig"
 # 3. Tag the commit that was built (committed before `npm run release`)
 git status --porcelain   # must print nothing
 git tag -a v${VERSION} -m "v${VERSION} — <summary>"
+#    CI has to be green for this commit before it goes to main. A push to a
+#    release/ branch runs the same checks, and their result belongs to the
+#    commit, so main accepts it even when a check is required there.
+git push origin HEAD:refs/heads/release/v${VERSION}
+sleep 15   # until GitHub has started the run
+gh run watch --exit-status "$(gh run list --workflow ci.yml \
+  --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId -q '.[0].databaseId')"
 git push origin main v${VERSION}
+git push origin --delete release/v${VERSION}
 
 # 4. Create the GitHub release with all six assets. The release body is this
 #    version's CHANGELOG.md section, the same slice the manual release
@@ -459,6 +467,7 @@ The archive that the `url` in `latest.json` points to does not verify with the `
 - [ ] Everything committed (`git status --porcelain` prints nothing)
 - [ ] `npm run release` completes cleanly (including "Updater signature carries version")
 - [ ] App launches and version shows correctly in `About Froglips`
+- [ ] CI green for the built commit on its `release/` branch
 - [ ] Git tag created on the built commit and pushed
 - [ ] GitHub release created with all six assets
 - [ ] In-app "Check for updates" finds and installs the release from the previous version

@@ -51,6 +51,10 @@ allow = [
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
+# Licenses allowed for one crate only.
+# NCSA (University of Illinois): permissive, OSI approved. libfuzzer-sys comes in
+# through mistralrs-core > image > ravif > rav1e, and only as a build dependency.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [bans]
 multiple-versions = "warn"
