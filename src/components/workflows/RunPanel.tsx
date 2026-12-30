@@ -340,10 +340,8 @@ const RunPanelRow = memo(
 /**
  * Side panel: live per-card status and output.
  *
- * Run/Stop has moved into the global top-bar (next to the theme toggle) so
- * the workflow header stays at parity with chat's ModelPicker — see
- * WorkflowsPage.editorHeader. This panel is now read-only status PLUS recovery
- * + inspection affordances:
+ * Run/Stop sits in the global top bar (see FlowEditorHeader). This panel is
+ * read-only status PLUS recovery + inspection affordances:
  *   - the running card auto-scrolls into view as the run advances, so a long
  *     chain doesn't bury the active step below the fold;
  *   - a failed card's row is clickable (focus its canvas node) and offers a
