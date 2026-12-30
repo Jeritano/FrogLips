@@ -84,16 +84,16 @@ export async function chooseTarget(
 
   // Ollama loads on demand and custom/openrouter are remote, so those swap
   // freely. mlx/native cannot change models without loading one first, so they
-  // count only when they match the active model.
+  // count only when that engine runs that model now (both can list the same one).
   const loadFree =
     decision.backend === "ollama" ||
     decision.backend === "custom" ||
     decision.backend === "openrouter";
   await resolveModelLocality(decision.backend, decision.model);
   const routeIsCloud = isCloudModel(decision.backend, decision.model);
-  let honor = loadFree || decision.model === status.model;
   const sameTarget =
     decision.model === status.model && decision.backend === active.backend;
+  let honor = loadFree || sameTarget;
   if (honor && routeIsCloud && activeMayBeLocal && !sameTarget) {
     // A conversation that may have stayed on this Mac moves to the cloud only
     // after the user agrees, once per conversation and model.

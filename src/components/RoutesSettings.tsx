@@ -125,7 +125,7 @@ export function RoutesSettings({
     api
       .listAllModels()
       .then((m) => {
-        if (!cancelled) setModels([...m.mlx, ...m.ollama]);
+        if (!cancelled) setModels([...m.mlx, ...m.ollama, ...(m.native ?? [])]);
       })
       .catch(() => {
         /* dropdowns fall back to a free-text pin */
@@ -387,7 +387,7 @@ export function RoutesSettings({
                         value={`${m.backend}::${m.id}`}
                       >
                         {isCloudModel(m.backend, m.id) ? "☁ " : ""}
-                        {m.id} ({m.backend}
+                        {m.id} ({m.backend === "native" ? "built-in engine" : m.backend}
                         {modelPlaceTag(m.backend, m.id)
                           ? `, ${modelPlaceTag(m.backend, m.id)}`
                           : ""}

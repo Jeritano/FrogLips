@@ -163,6 +163,23 @@ describe("RoutesSettings", () => {
     ).toBe("fix this\n");
   });
 
+  it("offers the built-in engine's models", async () => {
+    mocks.api.listAllModels.mockResolvedValueOnce({
+      mlx: [{ id: "org/both", backend: "mlx" }],
+      ollama: [],
+      native: [{ id: "org/both", backend: "native" }],
+    } as never);
+    createConfig("A", [route]);
+    await render(<RoutesSettings status={null} />);
+    const select = box.querySelector(".route-model-select") as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual([
+      "",
+      "mlx::org/both",
+      "native::org/both",
+    ]);
+    expect(select.options[2].textContent).toContain("built-in engine");
+  });
+
   it("asks twice before deleting a configuration or a route", async () => {
     createConfig("A", [route]);
     await render(<RoutesSettings status={null} />);

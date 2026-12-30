@@ -50,6 +50,7 @@ vi.mock("../../lib/ollama-plain-client", () => ({
 }));
 vi.mock("../../lib/native-client", () => ({
   streamNativeChat: async function* () {
+    calls.push({ kind: "native", model: "", history: [] });
     yield { delta: "", done: true };
   },
 }));
@@ -265,6 +266,17 @@ describe("useChatSend cloud gating", () => {
     expect(calls).toHaveLength(0);
     expect(setErr).toHaveBeenCalledWith(expect.stringContaining("Not sent"));
     expect(setErr).toHaveBeenCalledWith(expect.stringContaining("runs in the cloud"));
+  });
+
+  it("answers on the engine that has the model loaded when a route names another", async () => {
+    decision = { ...route("org/both"), backend: "mlx" };
+    await render(
+      makeConfig({ status: { ...LOCAL, backend: "native", model: "org/both" } }),
+    );
+    await act(async () => {
+      await captured!.send("hi");
+    });
+    expect(calls.map((c) => c.kind)).toEqual(["native"]);
   });
 
   it("an unplaced active model is described as unconfirmed, not as cloud", async () => {
