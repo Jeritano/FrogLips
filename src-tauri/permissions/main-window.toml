@@ -21,6 +21,7 @@ commands.allow = [
   "agent_browser_fill",
   "agent_browser_get_text",
   "agent_browser_navigate",
+  "agent_browser_page",
   "agent_browser_screenshot",
   "agent_call_api",
   "agent_cancel_shell",

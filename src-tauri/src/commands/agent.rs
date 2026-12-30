@@ -266,13 +266,14 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // click/fill/screenshot/get_text/close is now bound to its target
         // selector + value where applicable so the user explicitly
         // approves each on-page action, not just the navigation.
-        "agent_browser_click" => Some(sha256_hex(&kv(&[(
-            "selector",
-            p.text.as_deref().unwrap_or(""),
-        )]))),
+        "agent_browser_click" => Some(sha256_hex(&kv(&[
+            ("selector", p.text.as_deref().unwrap_or("")),
+            ("page", p.url.as_deref().unwrap_or("")),
+        ]))),
         "agent_browser_fill" => Some(sha256_hex(&kv(&[
             ("selector", p.text.as_deref().unwrap_or("")),
             ("value", p.body.as_deref().unwrap_or("")),
+            ("page", p.url.as_deref().unwrap_or("")),
         ]))),
         "agent_browser_get_text" => Some(sha256_hex(&kv(&[(
             "selector",
@@ -1396,11 +1397,19 @@ pub async fn agent_browser_navigate(
 // consent — fill the password field, click "Authorize", or screenshot the
 // logged-in account. Each interactive action is now bound to its target
 // selector + value where applicable so the user explicitly approves
-// each on-page action.
+// each on-page action. A click and typed text also name the page they are
+// for, and nothing happens when the tab has moved to another site since.
+
+/// The address of the page open in the browser tool; None when none is.
+#[tauri::command]
+pub async fn agent_browser_page() -> Option<String> {
+    agent::browser::open_page().await
+}
 
 #[tauri::command]
 pub async fn agent_browser_click(
     selector: String,
+    page: String,
     approval: String,
     stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
@@ -1409,16 +1418,18 @@ pub async fn agent_browser_click(
         &approval,
         ApprovalPayload {
             text: Some(selector.clone()),
+            url: Some(page.clone()),
             ..Default::default()
         },
     )?;
-    agent::browser::click(selector, stay_on_host.unwrap_or(false)).await
+    agent::browser::click(selector, page, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]
 pub async fn agent_browser_fill(
     selector: String,
     value: String,
+    page: String,
     approval: String,
     stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
@@ -1428,10 +1439,11 @@ pub async fn agent_browser_fill(
         ApprovalPayload {
             text: Some(selector.clone()),
             body: Some(value.clone()),
+            url: Some(page.clone()),
             ..Default::default()
         },
     )?;
-    agent::browser::fill(selector, value, stay_on_host.unwrap_or(false)).await
+    agent::browser::fill(selector, value, page, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]

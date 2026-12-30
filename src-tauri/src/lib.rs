@@ -842,6 +842,7 @@ pub fn run() {
             commands::agent::agent_find_references,
             commands::agent::agent_format_code,
             commands::agent::agent_browser_navigate,
+            commands::agent::agent_browser_page,
             commands::agent::agent_browser_click,
             commands::agent::agent_browser_fill,
             commands::agent::agent_browser_screenshot,

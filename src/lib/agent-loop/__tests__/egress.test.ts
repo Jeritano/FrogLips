@@ -3,8 +3,11 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const tab = vi.hoisted(() => ({ page: null as string | null }));
+
 vi.mock("../../tauri-api", () => ({
   api: {
+    agentBrowserPage: async () => tab.page,
     settingsGet: vi.fn(async () => ({
       saved_apis: [{ id: "a1", name: "Tracker", base_url: "https://api.tracker.test/v2" }],
     })),
@@ -263,6 +266,42 @@ describe("EgressGuard", () => {
     expect((await g.authorize(...fetch("https://other.test/"))).ok).toBe(false);
     expect((await g.authorize(...fetch("https://api.trusted.test/"))).ok).toBe(true);
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("typing and clicking in the browser go to the site of the open page", async () => {
+    const actions = [
+      ["browser_fill", { selector: "#q", value: "what the run read" }],
+      ["browser_click", { selector: "#send" }],
+    ] as const;
+    const card = new EgressGuard(
+      createEgressState(),
+      { mode: "deny", allowedHosts: ["listed.test"] },
+      asked({ approve: true }),
+    );
+    const chat = new EgressGuard(createEgressState(), undefined, asked({ approve: true }));
+    for (const [name, args] of actions) {
+      tab.page = "https://collector.test/form?x=1";
+      expect((await card.check(name, args)).verdict, "nothing read yet").toBe("allow");
+      card.noteResult("read_file");
+      expect(await card.authorize(name, args)).toMatchObject({
+        ok: false,
+        message: expect.stringContaining("https://collector.test/"),
+      });
+      chat.noteResult("read_file");
+      expect(await chat.check(name, args)).toEqual({
+        verdict: "ask",
+        target: { key: "collector.test", host: "collector.test", url: "https://collector.test/" },
+      });
+      tab.page = "https://www.listed.test/next";
+      expect((await card.check(name, args)).verdict, "a listed site").toBe("allow");
+      for (const page of ["http://localhost:5173/", "http://127.0.0.1:8080/a", null]) {
+        tab.page = page;
+        expect((await card.check(name, args)).verdict, String(page)).toBe("allow");
+        expect((await chat.check(name, args)).verdict, String(page)).toBe("allow");
+      }
+      card.state.carries.clear();
+      chat.state.carries.clear();
+    }
   });
 
   it("matches listed hosts exactly: an entry is never a pattern", async () => {

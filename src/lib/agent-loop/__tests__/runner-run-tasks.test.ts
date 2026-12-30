@@ -1,5 +1,5 @@
-// Background tasks a run starts with nobody to approve them stop when the run
-// ends; one a person approved in the dialog keeps running.
+// Background tasks a Flow or remote run starts with nobody to approve them stop
+// when the run ends; one a person approved in the dialog keeps running.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -109,6 +109,16 @@ describe("background tasks of a run", () => {
       }),
     );
     expect(m.taskCancel).toHaveBeenCalledWith("task_7");
+  });
+
+  it("stop with a Flow run someone can answer in, also one its helper started", async () => {
+    const flow = { kind: "flow", label: "Card" } as const;
+    for (const origin of [flow, { kind: "subagent", parent: flow } as const]) {
+      m.taskCancel.mockClear();
+      backend([start(), final("ok")]);
+      await runAgentLoop(opts(answer({ approve: true }), { origin }));
+      expect(m.taskCancel).toHaveBeenCalledWith("task_7");
+    }
   });
 
   it("keep running after a chat, and after a person approved them", async () => {

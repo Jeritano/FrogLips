@@ -29,6 +29,7 @@ import { TOOLS } from "./tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { lookUpComputerUseTarget } from "./computer-targets";
 import { lookUpUndoTarget } from "./undo-target";
+import { ACTS_ON_PAGE, pageFor } from "./browser-page";
 import { RunTasks, tasksEndWithRun } from "./run-tasks";
 import {
   COMPUTER_USE_TOOLS,
@@ -1247,6 +1248,10 @@ async function runLeasedAgentLoop(
   // working (with this run's approvals) after it; only this run may join them.
   const helperScope = new AbortController();
   const stopHelpers = () => helperScope.abort();
+  // Background tasks nobody approves in the dialog, and the browser tool's
+  // page, stop with a Flow or remote run. A Flow's cards and every helper use
+  // the ones of the run they belong to.
+  const runTasks = opts.runTasks ?? new RunTasks(tasksEndWithRun(opts));
   if (signal.aborted) helperScope.abort();
   else signal.addEventListener("abort", stopHelpers, { once: true });
   const childOpts = (): AgentRunOptions => ({
@@ -1258,10 +1263,9 @@ async function runLeasedAgentLoop(
     computerUseEnabled: switches.computerUseEnabled,
     projectPolicy,
     egressState,
+    runTasks,
   });
 
-  // Background tasks this run starts with nobody to approve them stop with it.
-  const runTasks = new RunTasks(tasksEndWithRun(opts));
   // Wrap the rest of the run in a try/finally so the session-metrics row is
   // written exactly once regardless of how we exit (completion, abort,
   // exception, or iteration-cap).
@@ -2278,11 +2282,23 @@ async function runLeasedAgentLoop(
           undo = found.target;
         }
 
+        // A click or typed text: the page it is for is named before anyone is
+        // asked, and nothing happens on another site.
+        let page: string | undefined;
+        if (!dryRun && ACTS_ON_PAGE.has(fnName)) {
+          page = await pageFor({}).catch(() => "");
+          if (!page) {
+            refuse("no_page", "No page is open. Open one with browser_navigate first.");
+            continue;
+          }
+        }
+
         if (needsConfirm || site.verdict === "ask") {
           const context: ConfirmContext = {
             ...(site.verdict === "ask" ? { egress: site.target } : {}),
             ...(computerUse ? { computerUse } : {}),
             ...(undo ? { undo } : {}),
+            ...(page ? { page } : {}),
             ...(stop ? { fullAccessStop: stop } : {}),
           };
           const decision: ConfirmDecision =
@@ -2459,38 +2475,37 @@ async function runLeasedAgentLoop(
               // returns control to the loop promptly instead of blocking on the
               // tool's own timeout. `signal` is also passed into executeTool so
               // backend-cancellable long-running tools can terminate their op.
-              result = await abortableToolResult(
-                executeTool(fnName, args, {
-                  dryRun,
-                  shellTrackKey: signal,
-                  signal,
-                  personApproved,
-                  fullAccess: free,
-                  runHasFullAccess: full,
-                  readOnly: runsReadOnly,
-                  // Surfaced for tools that tag their output to a conversation.
-                  // The runner already carries the active conversation id in
-                  // opts; pass it down unmodified.
-                  conversationId: opts.conversationId,
-                  // Project scope for the memory tools (remember/recall).
-                  workspaceRoot,
-                  // Thread the parent workflow_runs.id (if any) so that nested
-                  // tools that emit their own audit rows (today: the skill
-                  // invocation start/end markers) can correlate back to the
-                  // run that produced them.
-                  workflowRunId: opts.workflowRunId ?? null,
-                  permissions,
-                  egress,
-                  origin: opts.origin,
-                  // Run target, for the cloud-sharing checks in memory/RAG tools.
-                  backend: opts.backend ?? "ollama",
-                  model: opts.model,
-                  computerUse,
-                  undo,
-                }),
+              const call = executeTool(fnName, args, {
+                dryRun,
+                shellTrackKey: signal,
                 signal,
-              );
-              runTasks.note(fnName, personApproved, result);
+                personApproved,
+                fullAccess: free,
+                runHasFullAccess: full,
+                readOnly: runsReadOnly,
+                // Surfaced for tools that tag their output to a conversation.
+                // The runner already carries the active conversation id in
+                // opts; pass it down unmodified.
+                conversationId: opts.conversationId,
+                // Project scope for the memory tools (remember/recall).
+                workspaceRoot,
+                // Thread the parent workflow_runs.id (if any) so that nested
+                // tools that emit their own audit rows (today: the skill
+                // invocation start/end markers) can correlate back to the
+                // run that produced them.
+                workflowRunId: opts.workflowRunId ?? null,
+                permissions,
+                egress,
+                origin: opts.origin,
+                // Run target, for the cloud-sharing checks in memory/RAG tools.
+                backend: opts.backend ?? "ollama",
+                model: opts.model,
+                computerUse,
+                undo,
+                page,
+              });
+              if (!dryRun) runTasks.watch(fnName, personApproved, call);
+              result = await abortableToolResult(call, signal);
               // A skill with declared allowed tools narrows the run's gate,
               // intersected with the existing grant, whether it was loaded
               // directly or by a replayed workflow skill. Skill meta-tools
@@ -2844,6 +2859,6 @@ async function runLeasedAgentLoop(
     if (!opts.egressState) {
       rememberConversationContent(opts.conversationId, msgs, egressState);
     }
-    await runTasks.stopAll();
+    if (!opts.runTasks) await runTasks.stopAll();
   }
 }

@@ -16,6 +16,7 @@ import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
 import { personOnlyReason } from "../lib/agent-loop/person-only";
 import { STOP_TEXT } from "../lib/agent-loop/full-access";
 import { describeUndo } from "../lib/agent-loop/undo-target";
+import { shownPage } from "../lib/agent-loop/browser-page";
 import {
   approvalView,
   countHidden,
@@ -283,6 +284,7 @@ export function ToolApprovalDialog({
   const { toolName, args, risk, context } = request;
   const egress = context?.egress;
   const undoTarget = context?.undo;
+  const page = context?.page != null ? shownPage(context.page) : null;
   const [destructiveAck, setDestructiveAck] = useState(false);
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [trustRun, setTrustRun] = useState(false);
@@ -324,9 +326,10 @@ export function ToolApprovalDialog({
       view.fields.reduce((n, f) => n + countHidden(f.value), 0) +
       (view.diff ? countHidden(view.diff) : 0) +
       (egress ? countHidden(egress.url) : 0) +
-      (undoTarget ? countHidden(describeUndo(undoTarget)) : 0);
+      (undoTarget ? countHidden(describeUndo(undoTarget)) : 0) +
+      (page ? countHidden(page) : 0);
     return { ...view, hidden };
-  }, [toolName, args, workspaceRoot, egress, undoTarget]);
+  }, [toolName, args, workspaceRoot, egress, undoTarget, page]);
   const runChoices = context?.offersRunChoices !== false;
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
@@ -524,7 +527,23 @@ export function ToolApprovalDialog({
           )}
         </div>
       )}
-      {egress && (
+      {page != null && (
+        <div className="agent-confirm-note" data-testid="agent-confirm-page">
+          {toolName === "browser_fill" ? "Types into" : "Clicks on"} the page open in
+          the agent&apos;s browser:{" "}
+          <code>
+            <Revealed text={page} />
+          </code>
+        </div>
+      )}
+      {egress && page != null && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-egress">
+          The page belongs to {egress.host} and can send what is typed or clicked to
+          that site. The task has already read files, results, answers or other
+          content, which the text may repeat.
+        </div>
+      )}
+      {egress && page == null && (
         <div className="agent-risk-warning" data-testid="agent-confirm-egress">
           This would contact {egress.host} after the task has read files, results,
           answers or other content. The full address below, and any headers or

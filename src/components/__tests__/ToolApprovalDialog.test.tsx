@@ -90,6 +90,25 @@ describe("ToolApprovalDialog", () => {
     expect(q('[data-testid="agent-confirm-field-cwd"]')!.textContent).toBe("/w");
   });
 
+  it("names the page a click or typed text lands on, and its site when the task has read things", () => {
+    const { queue } = mount();
+    const page = `https://a.test/form#${"x".repeat(5000)}`;
+    const args = { selector: "#q", value: "v" };
+    act(() => void queue().request("browser_fill", args, "privileged", { page }));
+    const shown = q('[data-testid="agent-confirm-page"]')!.textContent!;
+    expect(shown).toContain("Types into the page open in the agent's browser: https://a.test/form#");
+    expect(shown.length).toBeLessThan(500);
+    expect(q('[data-testid="agent-confirm-egress"]')).toBeNull();
+    act(() => root.unmount());
+    root = createRoot(host);
+    const again = mount();
+    const egress = { key: "a.test", host: "a.test", url: "https://a.test/" };
+    act(() => void again.queue().request("browser_click", { selector: "b" }, "privileged", { page, egress }));
+    expect(q('[data-testid="agent-confirm-page"]')!.textContent).toContain("Clicks on");
+    expect(q('[data-testid="agent-confirm-egress"]')!.textContent).toContain("The page belongs to a.test");
+    expect(q('[data-testid="agent-confirm-allow-host"]')).not.toBeNull();
+  });
+
   it("makes hidden characters visible and warns about them", () => {
     const { queue } = mount();
     act(() => void queue().request("run_shell", { command: "ls\u202Etxt.exe" }, "normal"));

@@ -769,6 +769,9 @@ export interface ExecuteToolOptions {
   /** For `agent_undo`: the entry the approval named; nothing else is
    *  reverted. */
   undo?: UndoTarget;
+  /** For a click or typed text in the browser tool: the address of the page
+   *  the approval named. */
+  page?: string;
 }
 
 /** Result of a call made after its run was stopped: it did not run. */
