@@ -1589,7 +1589,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "macOS",
     schema: {
       description:
-        "Capture the screen via macOS `screencapture -x`. Without out_path it saves in the user's private temporary folder. Returns the file path.",
+        "Capture the screen via macOS `screencapture -x`. With out_path (a file in the workspace) the image is saved there. Without out_path it is kept for an hour in Froglips' own folder, which commands and the file tools cannot read, so pass out_path whenever the image is needed afterwards. Returns the file path.",
       parameters: {
         type: "object",
         properties: { out_path: { type: "string" } },

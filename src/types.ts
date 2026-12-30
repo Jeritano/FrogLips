@@ -313,6 +313,8 @@ export interface PdfResult {
 export interface ScreenshotResult {
   path: string;
   bytes: number;
+  /** Set when the image was kept in the app's own folder (no out_path). */
+  note?: string;
 }
 
 /** Result of a Computer-Use screenshot: a downscaled base64 PNG the vision

@@ -1775,6 +1775,45 @@ pub fn tool_cache_places(home: &Path, rows: &ProtectedRows) -> Vec<(PathBuf, boo
         .collect()
 }
 
+/// Folders in or beside the tool caches, relative to home, whose contents a
+/// tool starts or loads on its own without checking them again: packages a
+/// launcher installed, downloaded browsers, apps and toolchains, tool and
+/// hook environments, and a tool's own compiled code. Caged children write in
+/// none of them, whatever the `toolCaches` list says (the tests here and in
+/// `agent::shell` check each one against the list and in a real sandbox).
+#[cfg(test)]
+pub(crate) const RUNNABLE_CACHE_FOLDERS: &[&str] = &[
+    ".npm/_npx",
+    "Library/Caches/pnpm/dlx",
+    ".cache/uv/environments-v2",
+    "Library/Caches/deno/npm",
+    "Library/Caches/deno/gen",
+    "Library/Caches/Homebrew/bootsnap",
+    "Library/Caches/ms-playwright",
+    ".cache/puppeteer",
+    "Library/Caches/Cypress",
+    "Library/Caches/electron",
+    "Library/Caches/electron-builder",
+    "Library/Caches/Coursier/arc",
+    "Library/Caches/Coursier/jvm",
+    ".gradle/wrapper/dists",
+    "go/pkg/mod/golang.org/toolchain@v0.0.1-go1.24.0.darwin-arm64",
+    "go/pkg/mod/cache/download/golang.org/toolchain",
+    ".sbt/boot",
+    ".konan",
+    ".bun/install/global",
+    ".bun/bin",
+    ".cache/pre-commit",
+    ".cache/node/corepack",
+    "Library/Caches/pypoetry/virtualenvs",
+    ".local/share/uv/tools",
+    ".local/pipx",
+    ".pub-cache/bin",
+    ".cargo/bin",
+    ".rustup/toolchains",
+    ".m2/wrapper/dists",
+];
+
 /// The folder the user chose for the agent to work in, when it is a
 /// project: not home or a folder above it, and not in home's hidden folders
 /// or `~/Library`, where tools keep what they run.
@@ -3099,6 +3138,45 @@ mod tests {
         assert!(!moved.blocks_write(Path::new("/srv/pyuser/notes.txt")));
     }
 
+    /// No tool cache is, lies in or opens up one of the folders whose
+    /// contents a tool starts or loads on its own, and the caches builds fill
+    /// are still there.
+    #[test]
+    fn no_tool_cache_holds_what_runs_on_its_own() {
+        let home = Path::new("/Users/u");
+        let rows = ProtectedRows::for_home_with_env(Some(home), &|_| None);
+        let kept = tool_cache_places(home, &rows);
+        let written = |p: &Path| {
+            kept.iter().any(|(c, file)| match file {
+                true => p == c,
+                false => path_under(p, c),
+            }) && !rows.cage_blocks_write(p)
+        };
+        for rel in RUNNABLE_CACHE_FOLDERS {
+            let folder = home.join(rel);
+            for p in [folder.clone(), folder.join("pkg/bin/tool")] {
+                assert!(!written(&p), "{rel}: {}", p.display());
+            }
+            for c in &manifest().cage_writes.tool_caches {
+                assert!(
+                    !path_under(&home.join(&c.path), &folder),
+                    "{rel}: {}",
+                    c.path
+                );
+            }
+        }
+        for rel in [
+            ".cargo/registry/src/x/lib.rs",
+            "Library/Caches/pip/http/x",
+            "Library/Caches/go-build/ab/x",
+            "Library/Caches/pnpm/metadata/x.json",
+            "Library/Caches/Coursier/v1/https/x.jar",
+            "Library/Caches/node-gyp/22.0.0/include/node/node.h",
+        ] {
+            assert!(written(&home.join(rel)), "{rel}");
+        }
+    }
+
     /// The folders Node falls back to for a missing package are protected in
     /// home and above the app's own folder, not in projects.
     #[test]
@@ -3118,7 +3196,6 @@ mod tests {
         for p in [
             "/Users/u/proj/node_modules/x/index.js",
             "/Users/u/Documents/app/node_modules/.bin/x",
-            "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
             "/Users/u/node_modules_old/x.js",
         ] {
             assert!(!w(p), "{p}");
@@ -3269,6 +3346,9 @@ mod tests {
             "/Users/u/.deno/bin/x",
             "/Users/u/miniconda3/bin/conda",
             "/Users/u/Library/pnpm/x",
+            // Caches a launcher runs packages from.
+            "/Users/u/.npm/_npx/0a/node_modules/x/index.js",
+            "/Users/u/Library/Caches/pnpm/dlx/x",
             // Program folders and apps.
             "/opt/homebrew/bin/git",
             "/opt/homebrew/sbin/x",
@@ -3318,7 +3398,6 @@ mod tests {
             "/Users/u/.m2/repository/x.jar",
             "/Users/u/.cache/pip/x",
             "/Users/u/.cache/huggingface/xet/x",
-            "/Users/u/.npm/_cacache/x",
             "/Users/u/go/pkg/mod/github.com/a/b@v1/x.go",
             "/Users/u/Library/pnpm/store/v3/x",
             "/Users/u/.volta/cache/x",

@@ -845,8 +845,9 @@ pub async fn agent_screenshot(
     approval: String,
 ) -> Result<agent::ScreenshotResult, String> {
     // Approval gate (sec review H4): a screenshot can expose any window the
-    // user has open — bank, password manager, IDE, Slack — and the captured
-    // bytes are then readable via `agent_read_file`. Always require explicit
+    // user has open — bank, password manager, IDE, Slack — and with a path
+    // the captured bytes are then readable via `agent_read_file` (without
+    // one they are kept where the agent cannot read). Always require explicit
     // confirmation, bound to the output path so a token for `~/x.png` can't
     // silently be reused for `~/Documents/secrets.png`.
     verify_bound(

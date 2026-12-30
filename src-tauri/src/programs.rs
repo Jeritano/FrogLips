@@ -1237,8 +1237,8 @@ mod tests {
         }
         // So are the other tools uv keeps: the links in ~/.local/bin run them.
         assert!(rows.blocks_write(&home.join(".local/share/uv/tools/ruff/x.pth")));
-        // uv's cache stays writable.
-        assert!(!rows.blocks_write(&home.join(".cache/uv/archive-v0/x.py")));
+        // So is uv's cache, whose environments uvx starts again.
+        assert!(rows.blocks_write(&home.join(".cache/uv/archive-v0/x.py")));
         // The environment's base Python does not read the user's own packages.
         assert!(
             !code_folders(&env.join("bin/hf"), Some(&home)).contains(&home.join("Library/Python"))

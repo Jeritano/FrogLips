@@ -1,13 +1,16 @@
 //! Where sandboxed children may write. Every write is refused except in the
 //! workspace, the command's own and the system's temporary folders, the
 //! devices programs write to, the manifest's tool caches and the folders the
-//! person added under Agent settings. The protected-path rules that follow in
-//! the profile still refuse their rows inside any of these.
+//! person added under Agent settings. The caches in the shared temporary and
+//! cache folders that programs outside the sandbox load code from are refused
+//! wherever writes go otherwise ([`LOADED_FROM_TEMP`]), and so are the
+//! protected rows, whose rules follow in the profile.
 
 use std::path::{Path, PathBuf};
 
 use crate::security_manifest::{cage_write_refusal, path_under, ProtectedRows};
 
+use super::cage_caches::{user_cache_dir, user_temp_dir};
 use super::shell::{sbpl_quote, sbpl_regex_any_case, sbpl_regex_path};
 
 /// Devices programs write to: the null and random devices, the controlling
@@ -179,37 +182,108 @@ pub(crate) struct WriteScope {
 }
 
 /// The temporary folders tools use whatever `TMPDIR` says: `/tmp`,
-/// `/var/tmp` and this user's temporary and cache folders (the cache folder
-/// holds compilers' module caches).
+/// `/var/tmp` and this user's temporary and cache folders.
 pub(crate) fn system_temps() -> Vec<PathBuf> {
     let mut out = vec![
         PathBuf::from("/private/tmp"),
         PathBuf::from("/private/var/tmp"),
     ];
-    for name in [
-        libc::_CS_DARWIN_USER_TEMP_DIR,
-        libc::_CS_DARWIN_USER_CACHE_DIR,
-    ] {
-        if let Some(p) = confstr_path(name).and_then(|p| std::fs::canonicalize(p).ok()) {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+    for p in [user_temp_dir(), user_cache_dir()].into_iter().flatten() {
+        if !out.contains(&p) {
+            out.push(p);
         }
     }
     out
 }
 
-fn confstr_path(name: libc::c_int) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0u8; 1024];
-    // SAFETY: the buffer is valid for its whole length, which is passed.
-    let n = unsafe { libc::confstr(name, buf.as_mut_ptr().cast(), buf.len()) };
-    if n == 0 || n > buf.len() {
-        return None;
-    }
-    buf.truncate(n - 1);
-    let p = PathBuf::from(std::ffi::OsStr::from_bytes(&buf));
-    p.is_absolute().then_some(p)
+/// Entries of the shared temporary folders (`/tmp`, `/var/tmp`, this user's)
+/// that programs outside the sandbox load code from without checking it, `*`
+/// for any characters. Commands never write them, whoever approved the
+/// command; the same tools inside the sandbox use the command's own temporary
+/// folder.
+const LOADED_FROM_TEMP: &[&str] = &[
+    // The program each developer tool in /usr/bin (git, make, clang) starts.
+    "xcrun_db*",
+    // Compiled code Node loads in place of a script's source.
+    "node-compile-cache",
+    "v8-compile-cache*",
+    // Scripts as test runners, bundlers and loaders rewrote them.
+    "jiti",
+    "node-jiti",
+    "tsx-*",
+    "ts-node*",
+    "ts-jest",
+    "jest_*",
+    "metro-*",
+    "haste-map-*",
+    "playwright-transform-cache*",
+    // Packages bunx installed and runs again.
+    "bunx-*",
+];
+
+/// The same for this user's cache folder: the modules Clang and Swift
+/// compiled, and the plug-ins and build steps Xcode's tools recorded.
+const LOADED_FROM_CACHE: &[&str] = &["clang", "org.llvm.clang*", "com.apple.DeveloperTools*"];
+
+/// [`LOADED_FROM_TEMP`] and [`LOADED_FROM_CACHE`] with everything inside
+/// them, as regexes of real paths, in any letter case.
+fn loaded_elsewhere() -> [String; 2] {
+    let names = |globs: &[&str]| -> String {
+        globs
+            .iter()
+            .map(|g| {
+                g.split('*')
+                    .map(sbpl_regex_any_case)
+                    .collect::<Vec<_>>()
+                    .join("[^/]*")
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    [
+        format!(
+            "^/private/((var/)?tmp|var/folders/[^/]+/[^/]+/T)/({})(/|$)",
+            names(LOADED_FROM_TEMP)
+        ),
+        format!(
+            "^/private/var/folders/[^/]+/[^/]+/C/({})(/|$)",
+            names(LOADED_FROM_CACHE)
+        ),
+    ]
+}
+
+/// The rules that refuse writing [`loaded_elsewhere`]. They come after every
+/// allowed place.
+pub(crate) fn loaded_elsewhere_rules() -> String {
+    let items: Vec<String> = loaded_elsewhere()
+        .iter()
+        .map(|re| format!("(regex #\"{re}\")"))
+        .collect();
+    format!("(deny file-write*\n  {})\n", items.join("\n  "))
+}
+
+/// Whether `p` is, or is inside, an entry of [`loaded_elsewhere`].
+fn is_loaded_elsewhere(p: &Path) -> bool {
+    static ENTRIES: once_cell::sync::Lazy<Vec<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        loaded_elsewhere()
+            .iter()
+            .filter_map(|re| regex::Regex::new(re).ok())
+            .collect()
+    });
+    let real = real_path(p);
+    let real = real.to_string_lossy();
+    ENTRIES.iter().any(|re| re.is_match(&real))
+}
+
+/// `p` where it really is, as far as it exists (a refused path often names
+/// `/var/...`, which is `/private/var/...`).
+fn real_path(p: &Path) -> PathBuf {
+    p.ancestors()
+        .find_map(|a| {
+            let rest = p.strip_prefix(a).ok()?;
+            Some(std::fs::canonicalize(a).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| p.to_path_buf())
 }
 
 /// `home` as spelled and where it really is.
@@ -286,14 +360,15 @@ impl WriteScope {
     }
 
     /// The Seatbelt rules: refuse every write (for a command a person
-    /// approved, only those in home's settings area), then allow these places.
-    /// None for [`Workspace::Anywhere`]. Rules
-    /// that come later in the profile (protected rows, named pipes and
+    /// approved, only those in home's settings area; none with
+    /// [`Workspace::Anywhere`]), then allow these places, then refuse what
+    /// programs outside the sandbox load from the shared temporary folders.
+    /// Rules that come later in the profile (protected rows, named pipes and
     /// sockets) still refuse what they name inside them.
     pub(crate) fn rules(&self) -> String {
         let mut r = String::new();
         match &self.workspace {
-            Workspace::Anywhere => return r,
+            Workspace::Anywhere => return loaded_elsewhere_rules(),
             Workspace::Everywhere { homes, settings } => {
                 r.push_str(&home_wide_rules(homes, settings));
             }
@@ -325,12 +400,16 @@ impl WriteScope {
             r.push_str(&format!("  {it}\n"));
         }
         r.push_str(")\n");
+        r.push_str(&loaded_elsewhere_rules());
         r
     }
 
     /// Whether a write to `p` falls in one of the places, before the
     /// protected rows (for the note on a refused write).
     fn allows(&self, p: &Path) -> bool {
+        if is_loaded_elsewhere(p) {
+            return false;
+        }
         let workspace = match &self.workspace {
             Workspace::None(_) => false,
             Workspace::Folder(w) => path_under(p, w),
@@ -591,6 +670,20 @@ fn explain(
              own terminal."
         ));
     }
+    if let Some(var) = home.and_then(|h| super::cage_caches::tool_var_for(p, h)) {
+        return Some(format!(
+            "{shown} is in a cache that programs outside the sandbox run code from, so commands \
+             never change it. They get one of their own, named by {var}: keep that variable as \
+             it is set, or run the command in your own terminal."
+        ));
+    }
+    if is_loaded_elsewhere(p) {
+        return Some(format!(
+            "{shown} is a cache that programs outside the sandbox load code from, so commands \
+             never change it. Each command has a temporary folder of its own in TMPDIR: keep that \
+             variable as it is set, or run the command in your own terminal."
+        ));
+    }
     if rows.cage_blocks_write(p) {
         return Some(format!(
             "{shown} is protected: programs outside the sandbox later run or load it, so \
@@ -802,7 +895,12 @@ mod tests {
         assert!(!asked.rules().contains("(deny file-write*)"));
         let full = WriteScope::current(Some(&home), &rows, None, Reach::Full);
         assert!(full.allows(Path::new("/Users/someone/.config/tool/settings.toml")));
-        assert_eq!(full.rules(), "");
+        // Nothing is refused but the caches other programs load code from.
+        assert_eq!(full.rules(), loaded_elsewhere_rules());
+        for scope in [&asked, &full] {
+            assert!(!scope.allows(Path::new("/private/tmp/jest_0/x")));
+            assert!(scope.allows(Path::new("/private/tmp/jester/x")));
+        }
         let unasked = WriteScope::current(Some(&home), &rows, None, Reach::Unasked);
         assert!(unasked.rules().starts_with("(deny file-write*)"));
         assert!(!unasked.allows(Path::new("/Volumes/Data/out.bin")));
@@ -1221,7 +1319,7 @@ mod tests {
             workspace: Workspace::Folder(PathBuf::from("/w/proj")),
             temps: vec![PathBuf::from("/t")],
             caches: vec![
-                (PathBuf::from("/h/.npm"), false),
+                (PathBuf::from("/h/.cache/pip"), false),
                 (PathBuf::from("/h/.cargo/.global-cache"), true),
             ],
             grants: vec![PathBuf::from("/g")],
@@ -1231,7 +1329,7 @@ mod tests {
         for want in [
             "(subpath \"/w/proj\")",
             "(subpath \"/t\")",
-            "(subpath \"/h/.npm\")",
+            "(subpath \"/h/.cache/pip\")",
             "(literal \"/h/.cargo/.global-cache\")",
             "(subpath \"/g\")",
             "(literal \"/dev/null\")",

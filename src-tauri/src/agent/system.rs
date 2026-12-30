@@ -819,58 +819,48 @@ fn is_open_target_allowed(canon: &std::path::Path) -> bool {
 pub struct ScreenshotResult {
     pub path: String,
     pub bytes: u64,
+    /// What to know about where the image is, when it was not saved to a
+    /// path the caller gave.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-/// Delete `froglips-screenshot-*.png` files in `dir` older than one hour so
-/// repeated default-destination screenshots don't accumulate in the temp dir
-/// indefinitely. Best-effort: any IO error is ignored.
-async fn gc_old_screenshots(dir: &std::path::Path) {
-    let max_age = std::time::Duration::from_secs(3600);
-    let now = std::time::SystemTime::now();
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.starts_with("froglips-screenshot-") && name.ends_with(".png")) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata().await {
-            if let Ok(modified) = meta.modified() {
-                if now
-                    .duration_since(modified)
-                    .map(|a| a > max_age)
-                    .unwrap_or(false)
-                {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
-                }
-            }
-        }
-    }
-}
+pub(super) const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
+/// The largest capture that is read back.
+const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;
+/// The folder in the app's state folder that keeps captures taken without a
+/// path to save them to. Sandboxed commands and the file tools cannot read it.
+const KEPT_CAPTURES: &str = "screenshots";
+/// How long such a capture is kept.
+const KEPT_CAPTURE_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+const CAPTURE_PREFIX: &str = "froglips-screenshot-";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, String> {
-    let io = |e: std::io::Error| err_string(super::fs::classify_io(&e));
-    #[cfg(target_os = "macos")]
-    super::computer::check_screen_permission().map_err(|e| err_string(ToolError::io(e)))?;
-    // `screencapture` opens its output path itself, following links. Let it
-    // write into the private temp dir and copy the image to a chosen path.
-    let dest = match out_path {
-        Some(p) => Some(validate_for_write(&p).map_err(err_string)?),
-        None => None,
-    };
-    let dir = std::env::temp_dir();
-    // GC stale screenshots before writing a fresh one.
-    gc_old_screenshots(&dir).await;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let shot = dir.join(format!("froglips-screenshot-{stamp}.png"));
+const KEPT_NOTE: &str = "Kept for an hour in Froglips' own folder, which commands and the file \
+tools cannot read. To use the image, take the screenshot again with out_path set to a file in \
+the workspace.";
 
-    // screencapture: -x silent, -t png. No -i (interactive) so it can't hang.
-    let status = tokio::process::Command::new("/usr/sbin/screencapture")
+/// Capture the main display as a PNG with `program` (`screencapture`),
+/// scaled down so its longer edge is at most `max_edge` pixels when given.
+/// `program` opens its output path itself and follows links, so the image is
+/// made in a new folder of the app's own that sandboxed commands can neither
+/// read nor write, read back once as a regular file and removed. The error
+/// is a plain sentence.
+pub(super) async fn capture_png(
+    program: &std::path::Path,
+    max_edge: Option<u32>,
+) -> Result<Vec<u8>, String> {
+    use crate::staging::{Place, Stage};
+    let blocking = |e: tokio::task::JoinError| e.to_string();
+    let stage = tokio::task::spawn_blocking(|| Stage::new(Place::Private, "capture"))
+        .await
+        .map_err(blocking)?
+        .map_err(|e| format!("no folder for the capture: {e}"))?;
+    let name = std::path::Path::new("screen.png");
+    let shot = stage.path().join(name);
+
+    // -x silent, -t png. No -i (interactive), so it never waits for a selection.
+    let status = tokio::process::Command::new(program)
         .arg("-x")
         .arg("-t")
         .arg("png")
@@ -878,36 +868,129 @@ pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, St
         .kill_on_drop(true)
         .status()
         .await
-        .map_err(|e| err_string(ToolError::io(e.to_string())))?;
+        .map_err(|e| format!("screencapture failed: {e}"))?;
     if !status.success() {
-        return Err(err_string(ToolError::io(format!(
-            "screencapture exited {status}"
-        ))));
+        return Err(format!("screencapture exited {status}"));
     }
-    let (path, bytes) = match dest {
-        None => {
-            let len = tokio::fs::metadata(&shot).await.map(|m| m.len());
-            (shot, len.unwrap_or(0))
-        }
-        Some(dest) => {
-            let target = dest.clone();
-            let copied = tokio::task::spawn_blocking(move || {
-                let image = std::fs::read(&shot);
-                let _ = std::fs::remove_file(&shot);
-                let image = image?;
-                super::snapshot::capture(&target, "screenshot");
-                super::safe_io::write(&target, &image, false, 0o666)?;
-                Ok(image.len() as u64)
-            })
-            .await
-            .map_err(|e| err_string(ToolError::io(e.to_string())))?
-            .map_err(io)?;
-            (dest, copied)
-        }
+    if let Some(edge) = max_edge {
+        // Best effort: without sips the capture keeps its full size.
+        let _ = tokio::process::Command::new("/usr/bin/sips")
+            .arg("-Z")
+            .arg(edge.to_string())
+            .arg(&shot)
+            .kill_on_drop(true)
+            .status()
+            .await;
+    }
+    let image = tokio::task::spawn_blocking(move || stage.read(name, MAX_CAPTURE_BYTES))
+        .await
+        .map_err(blocking)?
+        .map_err(|e| format!("the capture could not be read: {e}"))?;
+    if !image.starts_with(PNG_SIGNATURE) {
+        return Err("the capture is not a PNG image".to_string());
+    }
+    Ok(image)
+}
+
+/// Whether `name` is a capture kept by [`keep_capture`].
+fn is_kept_capture(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with(CAPTURE_PREFIX) && n.ends_with(".png"))
+}
+
+/// Remove the kept captures in `dir` older than `max_age`. Best effort.
+fn remove_old_captures(dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !is_kept_capture(&entry.file_name()) {
+            continue;
+        }
+        // The entry's own age: a link is not followed.
+        let old = std::fs::symlink_metadata(entry.path())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Keep `image` in the app's own folder and return where it is.
+fn keep_capture(image: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let dir = crate::staging::private_folder(KEPT_CAPTURES)?;
+    remove_old_captures(&dir, KEPT_CAPTURE_AGE);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut tag = [0u8; 4];
+    getrandom::getrandom(&mut tag).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("{CAPTURE_PREFIX}{stamp}-{tag}.png"));
+    super::safe_io::write(&path, image, true, 0o600)?;
+    Ok(path)
+}
+
+/// When the app starts: remove kept captures past their hour, and captures
+/// an earlier version left in the temporary folder, where sandboxed commands
+/// can read them.
+pub fn sweep_captures_at_start() {
+    if let Ok(dir) = crate::staging::private_folder_path(KEPT_CAPTURES) {
+        remove_old_captures(&dir, KEPT_CAPTURE_AGE);
+    }
+    remove_old_captures(&std::env::temp_dir(), std::time::Duration::ZERO);
+}
+
+pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, String> {
+    #[cfg(target_os = "macos")]
+    super::computer::check_screen_permission().map_err(|e| err_string(ToolError::io(e)))?;
+    screenshot_with(std::path::Path::new(SCREENCAPTURE), out_path).await
+}
+
+async fn screenshot_with(
+    program: &std::path::Path,
+    out_path: Option<String>,
+) -> Result<ScreenshotResult, String> {
+    // Checked before anything is captured.
+    let dest = match out_path {
+        Some(p) => Some(validate_for_write(&p).map_err(err_string)?),
+        None => None,
+    };
+    let image = capture_png(program, None)
+        .await
+        .map_err(|e| err_string(ToolError::io(e)))?;
+    save_capture(image, dest).await
+}
+
+/// Write a capture to `dest` the way the file tools write. With no `dest` it
+/// is kept in the app's own folder instead.
+async fn save_capture(
+    image: Vec<u8>,
+    dest: Option<std::path::PathBuf>,
+) -> Result<ScreenshotResult, String> {
+    let io = |e: std::io::Error| err_string(super::fs::classify_io(&e));
+    let bytes = image.len() as u64;
+    let note = dest.is_none().then(|| KEPT_NOTE.to_string());
+    let path = tokio::task::spawn_blocking(move || match dest {
+        Some(target) => {
+            super::snapshot::capture(&target, "screenshot");
+            super::safe_io::write(&target, &image, false, 0o666)?;
+            Ok(target)
+        }
+        None => keep_capture(&image),
+    })
+    .await
+    .map_err(|e| err_string(ToolError::io(e.to_string())))?
+    .map_err(io)?;
     Ok(ScreenshotResult {
         path: path.to_string_lossy().into_owned(),
         bytes,
+        note,
     })
 }
 
@@ -916,6 +999,148 @@ pub async fn screenshot(out_path: Option<String>) -> Result<ScreenshotResult, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// Stand-in for `screencapture`: a script given `-x -t png <path>`, with
+    /// the path in `$out`.
+    fn fake_capture(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("fake-screencapture");
+        std::fs::write(&p, format!("#!/bin/sh\nout=\"$4\"\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Writes a small PNG-shaped file to `$out`.
+    const WRITE_PNG: &str = r#"printf '\211PNG\r\n\032\npixels' > "$out""#;
+
+    fn png() -> Vec<u8> {
+        [PNG_SIGNATURE, b"pixels"].concat()
+    }
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(t.path()).unwrap();
+        (t, dir)
+    }
+
+    /// The capture program is pointed at a new folder inside the app's own
+    /// staging folder, never the temporary folder, and the folder is gone
+    /// once the image is read.
+    #[tokio::test]
+    async fn a_capture_is_made_in_the_apps_own_folder_and_removed() {
+        let (_t, dir) = temp();
+        let record = dir.join("asked");
+        let tool = fake_capture(
+            &dir,
+            &format!("echo \"$out\" > '{}'\n{WRITE_PNG}", record.display()),
+        );
+        let image = capture_png(&tool, None).await.unwrap();
+        assert_eq!(image, png());
+        let asked = PathBuf::from(std::fs::read_to_string(&record).unwrap().trim());
+        let folder = asked.parent().unwrap();
+        let staging = crate::staging::private_folder("staging").unwrap();
+        assert_eq!(folder.parent(), Some(staging.as_path()), "{asked:?}");
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.contains("-capture-"), "{name}");
+        assert!(!folder.exists());
+    }
+
+    /// Whatever is put where the capture should be, only a regular file that
+    /// is a PNG image is read back: a link to another file is not followed.
+    #[tokio::test]
+    async fn only_a_real_image_is_read_back() {
+        let (_t, dir) = temp();
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "dummy-secret-text").unwrap();
+        let link_to_text = format!("ln -s '{}' \"$out\"", secret.display());
+        let image = dir.join("other.png");
+        std::fs::write(&image, png()).unwrap();
+        let link_to_image = format!("ln -s '{}' \"$out\"", image.display());
+        for (body, says) in [
+            (link_to_text.as_str(), "could not be read"),
+            (link_to_image.as_str(), "could not be read"),
+            ("mkdir \"$out\"", "could not be read"),
+            ("printf 'dummy-secret-text' > \"$out\"", "not a PNG image"),
+            ("exit 0", "could not be read"),
+            ("exit 3", "screencapture exited"),
+        ] {
+            let tool = fake_capture(&dir, body);
+            let err = capture_png(&tool, None).await.unwrap_err();
+            assert!(err.contains(says), "{body}: {err}");
+            assert!(!err.contains("dummy-secret-text"), "{body}: {err}");
+        }
+    }
+
+    /// With no path to save to, the image is kept in the app's own folder,
+    /// readable by this user only, and the result says so; kept images past
+    /// their hour are removed.
+    #[tokio::test]
+    async fn a_capture_without_a_path_is_kept_in_the_apps_own_folder() {
+        let kept = crate::staging::private_folder(KEPT_CAPTURES).unwrap();
+        let old = kept.join(format!("{CAPTURE_PREFIX}1-old.png"));
+        let other = kept.join("notes.txt");
+        for p in [&old, &other] {
+            std::fs::write(p, "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - 2 * KEPT_CAPTURE_AGE)
+                .unwrap();
+        }
+        let (_t, dir) = temp();
+        let tool = fake_capture(&dir, WRITE_PNG);
+        let r = screenshot_with(&tool, None).await.unwrap();
+        let path = PathBuf::from(&r.path);
+        assert_eq!(path.parent(), Some(kept.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), png());
+        assert_eq!(r.bytes, png().len() as u64);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(r.note.is_some_and(|n| n.contains("cannot read")));
+        assert!(!old.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// With a checked path, the image is written there and nothing is kept.
+    #[test]
+    fn a_capture_with_a_path_is_written_there() {
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        let (_t, dir) = temp();
+        let dest = dir.join("shot.png");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let r = rt
+            .block_on(save_capture(png(), Some(dest.clone())))
+            .unwrap();
+        assert_eq!(r.path, dest.to_string_lossy());
+        assert!(r.note.is_none());
+        assert_eq!(std::fs::read(&dest).unwrap(), png());
+        // A link where the image should go is not written through.
+        let target = dir.join("target");
+        std::fs::write(&target, "kept").unwrap();
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(rt.block_on(save_capture(png(), Some(link))).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    }
+
+    #[test]
+    fn captures_left_in_a_temporary_folder_are_removed_whatever_their_age() {
+        let (_t, dir) = temp();
+        let left = dir.join(format!("{CAPTURE_PREFIX}1766000000000.png"));
+        let other = dir.join("froglips-screenshot.txt");
+        std::fs::write(&left, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        remove_old_captures(&dir, std::time::Duration::ZERO);
+        assert!(!left.exists());
+        assert!(other.exists());
+    }
 
     /// A secret a password manager marked as private is refused, an ordinary
     /// copy is not. Uses a private pasteboard, never the user's clipboard.
