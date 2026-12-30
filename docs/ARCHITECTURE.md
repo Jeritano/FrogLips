@@ -55,7 +55,11 @@ The main process is `tokio` based throughout the Rust side. React state lives in
 
 ### `lib.rs`
 
-Entry point. Holds `run()` / `setup()` and a few small helpers (the shutdown signal, the PATH used for GUI launches) — wires plugins (opener, updater, process, dialog, global shortcut), builds the tray menu, registers the `generate_handler!` command list, manages the `ServerHandle` (shared `Arc<ServerState>`), the native handle and the llmpm state, initializes PATH for GUI launches, and restores the persisted workspace root before showing the window. The command bodies live in `commands/`.
+Entry point. `run()` wires the plugins (opener, updater, process, dialog, global shortcut), registers the `generate_handler!` command list, manages the `ServerHandle` (shared `Arc<ServerState>`), the native handle and the llmpm state, and ends everything the app started when it quits. A few small helpers live here too: the shutdown signal and the PATH used for GUI launches. The command bodies live in `commands/`.
+
+### `startup.rs`
+
+What happens once at launch: `restore_settings` puts the saved settings in force before anything is sent (proxy, ports held back from the sandbox, write folders), `restore_workspace` opens the saved folder, `start_mcp_servers` starts the configured servers side by side, and `set_up` shows the main window where it was, starts the schedulers, the shortcut and the menu bar icon, and runs `ServerWatch`, which starts a crashed or unresponsive MLX server again a few times and then gives up.
 
 ### `commands/`
 
@@ -119,9 +123,9 @@ Data durability and portability: an online SQLite backup command, a versioned JS
 
 Embedding cache (`RwLock<Option<HashMap<i64, Vec<f32>>>>` with double-checked lock). Vector search uses the `vec0` KNN index when it is usable for the query's dimension, otherwise a linear cosine scan over the cache. `find_duplicate` uses `vec0` the same way, or falls back to the active cache plus a pending-DB scan. Dimension consistency guard rejects mixed-dim embeddings (otherwise dot products would silently underflow).
 
-### `rag.rs` / `embedder.rs`
+### `rag.rs` / `rag/ingest.rs` / `embedder.rs`
 
-Project RAG — local-folder ingestion plus search, surfaced to the agent as `search_project_knowledge`. `rag.rs` owns the corpus tables, chunking (structure-aware, with overlap), the ingest pipeline (per-corpus lock; unchanged files take a copy-forward fast path so re-indexing is cheap), and the staleness check that backs the **Stale** badge in the UI.
+Project RAG — local-folder ingestion plus search, surfaced to the agent as `search_project_knowledge`. `rag.rs` owns the corpus tables, chunking (structure-aware, with overlap), search, and the staleness check that backs the **Stale** badge in the UI. `rag/ingest.rs` indexes a folder: one ingest per corpus at a time, unchanged files carry their chunks over so indexing again is cheap, and the new generation replaces the old one in a single transaction.
 
 **Embedder (`embedder.rs`).** The text vectorizer is pluggable, and each corpus records which embedder produced its vectors (`rag_corpora.embedder`) so a query is always embedded with the *same* embedder as the corpus it searches — vectors of different models or dimensions are never cross-scored. The order is:
 

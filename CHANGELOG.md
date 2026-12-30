@@ -77,7 +77,7 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 - The Table page drops old messages and never lists another table's results.
 - A delete button you clicked once is no longer still armed when you come back to
   its page.
-- A document collection indexed again no longer keeps its "changed" mark, and the
+- A document collection indexed again no longer keeps its **Stale** mark, and the
   search box no longer offers a deleted collection.
 - A scheduled workflow run that was due just as the app quit is made up for at
   the next start instead of being lost.
