@@ -46,6 +46,7 @@ describe("HuggingFaceLibraryView", () => {
       onStop: vi.fn(),
       onRequestRemove: vi.fn(),
       onOpenHf: vi.fn(),
+      onAbliterate: vi.fn(),
       pulling: null,
       pullProgress: null,
       done: new Set(),

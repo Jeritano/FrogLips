@@ -55,6 +55,23 @@ selector at the top switches between views:
 | **ModelScope** | Live search of the ModelScope registry. |
 | **llmpm** | Locally-served models managed by the `llmpm` process manager. |
 
+**Remove refusals** makes a copy of a Hugging Face model that no longer turns
+requests down (this is also called *abliterating* a model). The button is on
+installed Hugging Face models, and in the Hugging Face search on text models
+that are not GGUF files. Froglips compares how the model reacts to requests
+models usually refuse and to ordinary ones, finds the one direction inside the
+model that means "I refuse", and takes it out of the model's weights. Nothing is
+sent anywhere, and the original model stays as it is. The window shows
+ready-made copies from Hugging Face when there are any, the size to make (full,
+8-bit or 4-bit) and why a copy can't be made, for example when the model does
+not fit in memory. The work goes on when you close the library; the row at its
+top shows the progress and a **Stop** button, and at the end how many of 16 test
+requests the model refused before and how many the copy refuses. The copy is
+listed as `froglips-local/<name>-abliterated` and runs like any other MLX model.
+It needs `mlx-lm`, as MLX models do, and a model type whose parts Froglips knows;
+it says so when it does not. The result differs per model, so try the copy
+before you rely on it.
+
 A model or file that is downloading has a **Stop** button. A whole-model or
 Ollama download may take up to 24 hours; a single file has no overall limit and
 fails after two minutes without any data.

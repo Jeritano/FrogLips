@@ -1,3 +1,4 @@
+mod abliterate;
 mod agent;
 mod agent_audit;
 mod approval;
@@ -205,6 +206,7 @@ pub fn run() {
     // Sandboxed processes an earlier run of the app left when it crashed.
     std::thread::spawn(agent::cage::stop_orphans_at_start);
     std::thread::spawn(mcp::secret_files::sweep_left_over);
+    std::thread::spawn(abliterate::sweep_left_over);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
@@ -729,6 +731,10 @@ pub fn run() {
             commands::models::model_download_active,
             commands::models::ollama_search,
             commands::models::stop_download,
+            commands::abliterate::abliterate_plan,
+            commands::abliterate::abliterate_start,
+            commands::abliterate::abliterate_status,
+            commands::abliterate::abliterate_stop,
             commands::models::ollama_tags,
             commands::models::delete_ollama_model,
             commands::models::delete_mlx_model,

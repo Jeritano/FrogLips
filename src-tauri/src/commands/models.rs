@@ -86,6 +86,9 @@ pub async fn delete_ollama_model(name: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn delete_mlx_model(repo_id: String) -> Result<(), String> {
     validate_hf_repo(&repo_id)?;
+    if crate::abliterate::in_use(&repo_id) {
+        return Err("a copy of this model is being made; wait for it or stop it first".into());
+    }
     blocking(move || models::delete_mlx_model(&repo_id)).await
 }
 
@@ -559,7 +562,7 @@ async fn run_ollama_signin() -> Result<(), String> {
 /// Download whatever is missing of `repo_id`, so it can be loaded without the
 /// network. Does nothing when the files are here, or while another download of
 /// the same repo runs (starting the model reports that one).
-pub(super) async fn complete_hf_download(repo_id: &str) -> Result<(), String> {
+pub(crate) async fn complete_hf_download(repo_id: &str) -> Result<(), String> {
     validate_hf_repo(repo_id)?;
     if crate::download_registry::is_active(repo_id)
         || crate::mlx_server::looks_complete(&models::hf_hub_dir(), repo_id)

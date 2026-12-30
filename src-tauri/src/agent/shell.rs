@@ -2115,7 +2115,7 @@ fn note_model_server_refusal(
 }
 
 /// Quote a path for a Seatbelt string literal.
-pub(super) fn sbpl_quote(s: &str) -> String {
+pub(crate) fn sbpl_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 

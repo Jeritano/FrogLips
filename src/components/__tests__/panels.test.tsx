@@ -352,6 +352,7 @@ describe("InstalledModelsTab", () => {
         query=""
         requestRemove={() => {}}
         requestRemoveGguf={() => {}}
+        onAbliterate={() => {}}
         onRetry={() => {}}
         scanning={scanning}
       />

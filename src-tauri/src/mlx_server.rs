@@ -30,9 +30,42 @@ exec(compile(_boot['source'], '<froglips-guard>', 'exec'), {'__name__': '__main_
 
 /// `python` set up to run a guard handed over by [`spawn_guarded`].
 pub(crate) fn guarded_command(python: &Path) -> Command {
-    let mut cmd = server_command(python);
+    guarded(server_command(python))
+}
+
+/// [`guarded_command`] that may also write in `dir`.
+pub(crate) fn guarded_command_writing(python: &Path, dir: &Path) -> Command {
+    guarded(server_command_with(python, &writable(dir)))
+}
+
+fn writable(dir: &Path) -> String {
+    let dir = crate::agent::shell::sbpl_quote(&dir.to_string_lossy());
+    format!("(allow file-write* (subpath {dir}))\n")
+}
+
+fn guarded(mut cmd: Command) -> Command {
     cmd.args(["-E", "-u", "-c", BOOT]);
     cmd
+}
+
+/// The part of the guard every program that opens a model starts with: the
+/// channel to the app, and only installed Python runs.
+pub(crate) fn guard_rules() -> &'static str {
+    GUARD.split(GUARD_SERVES).next().unwrap_or(GUARD)
+}
+
+/// First line of the guard's part for the server only.
+const GUARD_SERVES: &str = "# ── Only the started model loads";
+
+/// The Python that has mlx-lm.
+pub(crate) fn installed_python() -> Result<PathBuf> {
+    python_for(&server_script()?)
+}
+
+/// [`installed_python`], once the model may be loaded.
+pub(crate) fn model_python(hub: &Path, model: &str) -> Result<PathBuf> {
+    check_model(hub, model)?;
+    installed_python()
 }
 
 /// A model server child. Dropping it stops the server and every process that
@@ -510,9 +543,15 @@ pub(crate) fn active_sandbox() -> Option<&'static str> {
 /// app. Under the sandbox every process of it carries a mark of its own, so
 /// all of them are stopped with it ([`ServerChild`], [`Leftovers`]).
 pub(crate) fn server_command(program: &Path) -> Command {
+    server_command_with(program, "")
+}
+
+/// [`server_command`] with `rules` after those of its sandbox.
+fn server_command_with(program: &Path, rules: &str) -> Command {
     let mut cmd = match active_sandbox() {
         Some(profile) => {
-            let profile = crate::agent::cage::CageMark::new().mark_profile(profile);
+            let profile = format!("{profile}{rules}");
+            let profile = crate::agent::cage::CageMark::new().mark_profile(&profile);
             let mut c = Command::new(crate::agent::shell::SANDBOX_EXEC);
             c.arg("-p").arg(profile).arg(program);
             c
@@ -878,6 +917,30 @@ mod tests {
     use super::*;
     use reqwest::{Method, StatusCode};
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    /// A program that makes a model writes in its own folder and nowhere else.
+    #[tokio::test]
+    async fn only_the_folder_of_a_new_model_can_be_written() {
+        if active_sandbox().is_none() {
+            return;
+        }
+        // Not under the scratch folders, which every server may write.
+        let here = std::env::current_exe().unwrap();
+        let root = tempfile::tempdir_in(here.parent().unwrap()).unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (new, other) = (root.join("new model \"x\""), root.join("other"));
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let rule = writable(&new);
+        for (dir, written) in [(&new, true), (&other, false)] {
+            let file = dir.join("f");
+            let _ = server_command_with(Path::new("/usr/bin/touch"), &rule)
+                .arg(&file)
+                .status()
+                .await;
+            assert_eq!(file.exists(), written, "{}", file.display());
+        }
+    }
 
     #[test]
     fn the_server_stays_offline_with_or_without_a_proxy() {

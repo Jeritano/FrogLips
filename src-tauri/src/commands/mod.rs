@@ -6,6 +6,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::sync::Arc;
 
+pub mod abliterate;
 pub mod agent;
 pub mod claude_skills;
 pub mod data;

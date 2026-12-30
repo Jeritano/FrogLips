@@ -6,6 +6,26 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+### Added
+
+- **Remove refusals.** The model library can make a copy of a Hugging Face model
+  that no longer turns requests down ("abliteration"). It runs on this Mac, leaves
+  the original alone, and shows how many test requests the model refused before
+  and how many the copy refuses.
+
+### Changed
+
+- Commands in the sandbox start about 0.2 seconds sooner.
+
+### Fixed
+
+- A scheduled workflow run that was due just as the app quit is made up for at
+  the next start instead of being lost.
+- When one person sends two emails, each answer goes to its own email.
+- An email inside another email is never opened, however it is nested.
+- Two messages in a row from you no longer break MLX and built-in models that
+  expect a question and an answer in turns.
+
 ### Internal
 
 - Clippy now refuses `unwrap()` and `expect()` outside tests, and `unsafe`

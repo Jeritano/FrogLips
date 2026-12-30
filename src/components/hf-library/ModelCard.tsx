@@ -22,6 +22,8 @@ interface Props {
   onStop: (id: string) => void;
   onOpenHf: (id: string) => void;
   onRemove: (id: string) => void;
+  /** Make a copy of the model without its refusals. */
+  onAbliterate: (id: string) => void;
   /** Search for smaller versions made from this model. */
   onFindVersions: (id: string) => void;
   confirmDelete: string | null;
@@ -125,6 +127,16 @@ export const ModelCard = memo(function ModelCard(props: Props) {
             onClick={() => props.onFindVersions(m.id)}
           >
             Find versions
+          </button>
+        )}
+        {!isGguf && pipeline === "text-generation" && (
+          <button
+            type="button"
+            className="hfl-btn"
+            title="Make a copy that no longer turns requests down"
+            onClick={() => props.onAbliterate(m.id)}
+          >
+            Remove refusals
           </button>
         )}
         {isGguf && (

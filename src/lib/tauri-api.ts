@@ -63,6 +63,35 @@ export interface OllamaServiceStatus {
   cloud_bypass: string | null;
 }
 
+/** Mirrors `Plan` in `src-tauri/src/abliterate.rs`. */
+export interface AbliteratePlan {
+  target: string;
+  downloaded: boolean;
+  size: number | null;
+  free: number | null;
+  memory: number | null;
+  packed: boolean;
+  problem: string | null;
+}
+
+/** Mirrors `JobStatus` in `src-tauri/src/abliterate.rs`. */
+export interface AbliterateJob {
+  running: boolean;
+  source: string;
+  target: string;
+  step: string;
+  done: number;
+  total: number;
+  outcome: {
+    asked: number;
+    refusedBefore: number;
+    refusedAfter: number;
+    ordinaryRefused: number;
+    change: number | null;
+  } | null;
+  error: string | null;
+}
+
 /** What to look for on Hugging Face. Mirrors `HfModelQuery` in
  *  `src-tauri/src/commands/huggingface.rs`. */
 export interface HfModelQuery {
@@ -566,6 +595,15 @@ export const api = {
   /** End a running download: the Ollama name, the Hugging Face repo, or
    *  `repo/file` for one GGUF file. */
   stopDownload: (id: string) => invoke<boolean>("stop_download", { id }),
+  /** What making a copy without refusals needs, and why it can't be made.
+   *  `size` is what the model weighs on Hugging Face, for one not here yet. */
+  abliteratePlan: (source: string, bits: 4 | 8 | null, size: number | null) =>
+    invoke<AbliteratePlan>("abliterate_plan", { source, bits, size }),
+  /** Returns at once; follow the job with `useAbliterateJob`. */
+  abliterateStart: (source: string, bits: 4 | 8 | null) =>
+    invoke<void>("abliterate_start", { source, bits }),
+  abliterateStatus: () => invoke<AbliterateJob | null>("abliterate_status"),
+  abliterateStop: () => invoke<boolean>("abliterate_stop"),
   /** One page of ollama.com's model search. */
   ollamaSearch: (query: {
     search?: string;

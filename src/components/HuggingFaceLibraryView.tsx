@@ -67,6 +67,8 @@ export interface HuggingFaceLibraryViewProps {
   onStop: (id: string) => void;
   onRequestRemove: (id: string) => void;
   onOpenHf: (id: string) => void;
+  /** Make a copy of the model without its refusals. */
+  onAbliterate: (id: string) => void;
   pulling: string | null;
   pullProgress: OllamaPullProgress | null;
   done: Set<string>;
@@ -322,6 +324,7 @@ export function HuggingFaceLibraryView(props: HuggingFaceLibraryViewProps) {
                 onPull={props.onPull}
                 onStop={props.onStop}
                 onOpenHf={props.onOpenHf}
+                onAbliterate={props.onAbliterate}
                 onRemove={props.onRequestRemove}
                 onFindVersions={findVersions}
                 confirmDelete={props.confirmDelete}

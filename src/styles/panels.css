@@ -688,6 +688,57 @@ button.cancel {
   color: var(--text);
 }
 
+/* A copy of a model being made, and how it came out. */
+.mb-job {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.mb-job-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mb-job-text strong {
+  color: var(--text);
+}
+.mb-job .mb-pull-track {
+  margin-top: 6px;
+}
+
+.mb-abl {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.mb-abl p {
+  margin: 0 0 8px;
+}
+.mb-abl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+}
+.mb-abl-sizes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+.mb-abl-facts {
+  color: var(--text-muted);
+}
+
 .mb-spinner {
   width: 12px;
   height: 12px;

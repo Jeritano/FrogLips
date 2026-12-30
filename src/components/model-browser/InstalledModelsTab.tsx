@@ -26,6 +26,8 @@ interface Props {
   query: string;
   requestRemove: (id: string, backend: "ollama" | "mlx") => void;
   requestRemoveGguf: (repo: string, filename: string) => void;
+  /** Make a copy of this Hugging Face model without its refusals. */
+  onAbliterate: (id: string) => void;
   /** Re-runs the installed-model + GGUF scans. */
   onRetry: () => void;
   /** True while a scan is running and there is nothing to show yet. */
@@ -44,6 +46,7 @@ export function InstalledModelsTab({
   query,
   requestRemove,
   requestRemoveGguf,
+  onAbliterate,
   onRetry,
   scanning = false,
 }: Props) {
@@ -180,6 +183,14 @@ export function InstalledModelsTab({
               </div>
               <div className="mb-card-actions">
                 <span className="mb-card-size">{fmtBytes(m.size_bytes)}</span>
+                <button
+                  type="button"
+                  className="mb-pull-btn"
+                  onClick={() => onAbliterate(m.id)}
+                  title="Make a copy that no longer turns requests down"
+                >
+                  Remove refusals
+                </button>
                 <button
                   className="mb-delete-btn"
                   onClick={() => requestRemove(m.id, "mlx")}

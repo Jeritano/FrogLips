@@ -19,6 +19,9 @@ import type {
 } from "../types";
 import { OllamaLibraryView } from "./OllamaLibraryView";
 import { InstalledModelsTab } from "./model-browser/InstalledModelsTab";
+import { AbliterateDialog } from "./model-browser/AbliterateDialog";
+import { AbliterateJobRow } from "./model-browser/AbliterateJobRow";
+import { useAbliterateJob } from "../lib/abliterate";
 import { CatalogTab } from "./model-browser/CatalogTab";
 import type { CatalogEntry } from "./model-browser/catalog";
 import { OpenRouterBrowserTab } from "./model-browser/OpenRouterBrowserTab";
@@ -947,9 +950,22 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
     }
   }
 
+  /** Hugging Face model to make a copy of without its refusals. */
+  const [abliterating, setAbliterating] = useState<string | null>(null);
+  const copy = useAbliterateJob();
+  const copyReady = copy?.outcome ? copy.target : null;
+
   useEffect(() => {
     refreshInstalled();
   }, []);
+
+  // A finished copy is a new model.
+  useEffect(() => {
+    if (!copyReady) return;
+    void refreshInstalled();
+    onPulled();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [copyReady]);
 
   const installedOllamaIds = useMemo(
     () => new Set(installedOllama.map((m) => m.id)),
@@ -1266,6 +1282,15 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
           </select>
         </div>
 
+        <AbliterateJobRow />
+        {abliterating && (
+          <AbliterateDialog
+            source={abliterating}
+            onClose={() => setAbliterating(null)}
+            onPull={hf.pull}
+          />
+        )}
+
         {/* List */}
         <div className={`mb-list ${tab === "hf" ? "mb-list-hfl" : ""}`}>
           {tab === "installed" && (
@@ -1282,6 +1307,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
               query={query}
               requestRemove={requestRemove}
               requestRemoveGguf={requestRemoveGguf}
+              onAbliterate={setAbliterating}
               onRetry={() => {
                 void refreshInstalled();
                 void refreshGgufInstalled();
@@ -1340,6 +1366,7 @@ export function ModelBrowser({ onClose, onPulled, onSelectOpenRouter }: Props) {
                 onStop={hf.stop}
                 onRequestRemove={hf.remove}
                 onOpenHf={hf.open}
+                onAbliterate={setAbliterating}
                 pulling={pulling}
                 pullProgress={ollamaProgress}
                 done={done}

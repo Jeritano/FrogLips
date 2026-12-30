@@ -45,6 +45,7 @@ Froglips ships its own **native backend** — an in-process engine (`mistralrs` 
 - **Data backup**: online SQLite backup, versioned JSON export (conversations + messages + memory), and additive import
 - **Diagnostics**: local crash logging (`~/.local-llm-app/crash.log`), a daily-rolling app log (`~/.local-llm-app/app.<date>.log`), a crash-log viewer, and an export-diagnostics-bundle command — all on-disk, no telemetry
 - **Model library**: live Hugging Face and Ollama search with the sites' own filters, every version of a model, inline pull/stop/delete, dedicated *Installed* tab w/ sizes + total disk usage
+- **Remove refusals**: make a copy of a Hugging Face model that no longer turns requests down (abliteration), on your Mac, with a test before and after
 - **Auto-updater**: minisign-signed updates from GitHub Releases. A background check is on by default (Settings toggle to turn it off) and never installs on its own; **Update & restart** on its notice, or **Check for updates** in Settings, downloads and installs a newer version
 - **Keyboard shortcuts**: Cmd+N (new chat), Cmd+L (model library), Cmd+K (command palette), Cmd+F (find in conversation), Cmd+, (settings) — press **?** anywhere outside a text field for the shortcuts cheatsheet
 - macOS-native bits: tray icon, file drag-drop, voice input
