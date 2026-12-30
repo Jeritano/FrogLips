@@ -110,7 +110,7 @@ interface WorkflowRunControlCtx {
    * card (this method) and re-run-FROM-a-card (`startCardId`, surfaced as
    * RunPanel's "Re-run from here" for done/failed cards). Re-running a single
    * card in isolation is also available from the canvas node's Run button
-   * (WorkflowsPage `runSingleCard`).
+   * (`runCard` in useStartRun).
    */
   stopCard(cardId: string): void;
   clearSummary(): void;

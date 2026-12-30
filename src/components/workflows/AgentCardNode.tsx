@@ -140,7 +140,12 @@ function AgentCardNodeImpl({ data }: NodeProps) {
         <button
           type="button"
           className="wf-node-btn wf-node-btn-danger"
-          onClick={d.onDelete}
+          // Kept from the canvas: a click on a node also selects it, which
+          // writes the cards back as they were before the delete.
+          onClick={(e) => {
+            e.stopPropagation();
+            d.onDelete();
+          }}
           title="Delete card"
           aria-label="Delete card"
         >
