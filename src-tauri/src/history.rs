@@ -2386,15 +2386,8 @@ fn make_snippet(content: &str, needle: &str) -> String {
 /// conversation (the most recent matching message), newest conversation first.
 /// Matching uses SQL `LIKE` with `%`/`_` escaped so the query matches literally.
 ///
-/// Perf (low): the leading-wildcard `LIKE '%…%'` cannot use any B-tree index,
-/// so this is O(total message bytes) — an unavoidable full scan of
-/// `messages.content` plus the `MAX(id) … GROUP BY conversation_id` aggregate.
-/// It is intentionally NOT routed through the faster `search_messages_fts`
-/// (messages_fts, v18): FTS5 porter stemming changes substring/sub-token match
-/// semantics, so swapping it in would silently regress what the debounced
-/// sidebar filter finds. The cost is bounded in practice (single-user desktop
-/// DB, 220ms debounce, min 2 chars); revisit only if one user's history grows
-/// to tens of thousands of messages.
+/// `LIKE '%…%'` reads every message: about 0.1 s for 25,000 long ones. The
+/// full-text index (`search_messages_fts`) would not find parts of words.
 pub fn search_messages(query: &str) -> Result<Vec<MessageSearchHit>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {

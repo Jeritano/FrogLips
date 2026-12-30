@@ -24,6 +24,7 @@ pub mod fs_watcher;
 pub mod full_access;
 pub mod git;
 pub mod injection_scan;
+mod rule_lists;
 pub(crate) mod safe_io;
 pub mod shell;
 pub mod snapshot;

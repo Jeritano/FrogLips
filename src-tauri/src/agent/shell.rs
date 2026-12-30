@@ -2676,7 +2676,7 @@ fn wrap(
         if let Some(profile) = profile(own_tmp.as_deref()) {
             // Every process of the command carries its mark, so all of them
             // are stopped when it ends (see `cage::stop_command`).
-            let profile = CageMark::new().mark_profile(&profile);
+            let profile = CageMark::new().mark_profile(&super::rule_lists::compact(&profile));
             let mut c = tokio::process::Command::new(SANDBOX_EXEC);
             c.arg("-p").arg(profile).args(argv);
             if let Some(dir) = own_tmp {
