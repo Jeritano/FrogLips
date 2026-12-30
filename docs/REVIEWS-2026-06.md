@@ -1,7 +1,7 @@
 # Code reviews of June 2026
 
-One page in place of five documents written between 12 and 17 June 2026, when
-Froglips went from 0.13.11 to 0.14.16. The originals are in the
+One page in place of five documents written between 11 and 17 June 2026, when
+Froglips went from 0.12.0 to 0.14.16. The originals are in the
 [project's history](https://github.com/Jeritano/FrogLips/tree/5317eb4e2025147a924c2b6206c87d79fe1525a3/docs).
 This page says what each review found, what was done, and what is still as it
 was. Everything under "Still true" was checked against the
