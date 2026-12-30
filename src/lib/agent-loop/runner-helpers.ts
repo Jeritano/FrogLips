@@ -1,13 +1,9 @@
 import type { ToolResult } from "./types";
 
 /**
- * Pure, side-effect-free helpers extracted verbatim from `runner.ts`. These are
- * the genuinely standalone pieces of the agent loop — signature/dedup math, the
- * stall predicate, the bounded-concurrency runner, the tmp-key minter, and the
- * narration-preamble heuristic — with no dependency on the loop's mutable state,
- * IPC, or the gate sequence. Moving them out shrinks `runner.ts` without
- * touching the loop body, streaming consumption, abort handling, or tool-call
- * pairing. Behavior is identical; the loop imports each symbol back unchanged.
+ * Pure helpers of the agent loop: comparing turns by their calls, the stall
+ * predicate, bounded concurrency, message keys, and telling an announcement
+ * from an answer. None of them depends on the state of a run, IPC or the gates.
  */
 
 // Stall detection: if agent reads the same path > this many times in

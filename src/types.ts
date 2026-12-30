@@ -320,7 +320,7 @@ export interface ScreenshotResult {
 /** Result of a Computer-Use screenshot: a downscaled base64 PNG the vision
  *  model receives, plus the geometry the action tools use to map image-pixel
  *  coordinates to display points. `image_b64` is stripped before the tool body
- *  reaches the model (re-attached as an image) — see runner.ts. */
+ *  reaches the model (re-attached as an image) — see runner/run-tool.ts. */
 export interface CuScreenshotResult {
   ok: boolean;
   path: string;

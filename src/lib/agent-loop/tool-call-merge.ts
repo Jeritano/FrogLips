@@ -261,7 +261,7 @@ export function finalizeToolCalls(acc: PartialToolCall[]): ToolCall[] {
     //      gets reflected back as the same opaque 400. Replace any id with
     //      disallowed characters with a fresh `call_<8>`. The matching
     //      `role:"tool"` result message is pushed *after* this finalize
-    //      step (in `runner.pushToolResult`), copying `tc.id` directly —
+    //      step (in `Transcript.addToolResult`), copying `tc.id` directly —
     //      so the sanitized id round-trips on both sides.
     const SAFE_ID = /^[A-Za-z0-9_-]+$/;
     // Use crypto.randomUUID like the other id

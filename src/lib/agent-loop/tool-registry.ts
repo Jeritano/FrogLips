@@ -104,7 +104,7 @@ export type DryRunMode = "preview" | "run" | "suppress";
 
 /** How executeTool invokes the tool. "api"/"client" both run via handler.run;
  *  "runner-special" tools (spawn_subagent/await_subagents/list_subagents) are
- *  handled in runner.ts and fall through executeTool's unknown_tool path. */
+ *  handled in runner/run-tool.ts and fall through executeTool's unknown_tool path. */
 export type HandlerKind = "api" | "client" | "runner-special";
 
 /** Payload field-source map for the Rust approval token binding (mirrors the

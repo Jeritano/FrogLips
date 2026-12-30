@@ -882,7 +882,7 @@ Empty `allowedTools` adds no limit of its own: chat then uses the agent allowlis
 
 ## Tunables
 
-`src/lib/agent-loop/` (`ollama-client.ts`, `runner.ts`, `runner-helpers.ts`, `dispatch.ts`, `subagent.ts`) and `src/lib/workflow/runner.ts`:
+`src/lib/agent-loop/` (`ollama-client.ts`, `runner/`, `runner-helpers.ts`, `dispatch.ts`, `subagent.ts`) and `src/lib/workflow/runner.ts`:
 
 | Constant | Default | What |
 |---|---|---|

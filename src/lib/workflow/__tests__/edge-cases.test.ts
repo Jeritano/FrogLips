@@ -964,7 +964,7 @@ describe("runner — buildCardOptions paths", () => {
     );
     // Under the unified policy `unattended` short-circuits to approve
     // for every tool; the per-card allowlist is enforced by the agent
-    // loop BEFORE the confirmation gate is hit (see runner.ts:716).
+    // loop BEFORE the confirmation gate is hit (see passGates in agent-loop/runner/tool-gates.ts).
     const decision = await gate!("write_file", {}, "normal");
     expect(decision.approve).toBe(true);
     // callerGate is never reached under unattended.
