@@ -13,7 +13,10 @@ export function useChannelSave(
 ) {
   const settings = useSettings();
   const updateSettings = useUpdateSettings();
-  const [hasToken, setHasToken] = useState(false);
+  // The channel whose secret is known to be saved. The answer for the selected
+  // one may still be on its way, and then it is not claimed.
+  const [savedFor, setSavedFor] = useState<string | null>(null);
+  const hasToken = savedFor === selected;
   // Tagged with its channel: a check can finish after another one is selected.
   const [validate, setValidate] = useState<{
     channel: string;
@@ -30,9 +33,12 @@ export function useChannelSave(
 
   useEffect(() => {
     let alive = true;
-    void api.messagingHasToken(selected).then((has) => {
-      if (alive) setHasToken(has);
-    });
+    void api
+      .messagingHasToken(selected)
+      .catch(() => false)
+      .then((has) => {
+        if (alive) setSavedFor(has ? selected : null);
+      });
     return () => {
       alive = false;
     };
@@ -58,7 +64,7 @@ export function useChannelSave(
       if (newSecret) {
         await api.messagingSetToken(selected, newSecret);
         if (selectedRef.current === selected) {
-          setHasToken(true);
+          setSavedFor(selected);
           setSecret("");
         }
       }

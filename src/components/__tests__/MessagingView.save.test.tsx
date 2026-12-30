@@ -146,6 +146,59 @@ describe("MessagingView channels", () => {
   });
 });
 
+describe("MessagingView saved secret", () => {
+  const secret = () => ({
+    note: box.textContent!.includes("(a secret is saved)"),
+    placeholder: byId("messaging-token-input").placeholder,
+    pill: pills()[1],
+    canEnable: !byId("messaging-enable").disabled,
+  });
+  const SAVED = {
+    note: true,
+    placeholder: "•••••••••• (saved)",
+    pill: "Ready",
+    canEnable: true,
+  };
+  const NONE = {
+    note: false,
+    placeholder: "Paste secret",
+    pill: "Needs setup",
+    canEnable: false,
+  };
+  beforeEach(() => {
+    const one = { allowed_user_ids: ["1"] };
+    m.settings = { messaging: { telegram: one, matrix: one } };
+  });
+
+  it("is never the one of the channel shown before", async () => {
+    await draw();
+    expect(secret()).toEqual(SAVED);
+    let answer!: (has: boolean) => void;
+    m.api.messagingHasToken.mockReturnValueOnce(
+      new Promise((r) => (answer = r)),
+    );
+    await pick("matrix");
+    expect(secret()).toEqual(NONE);
+    await act(async () => answer(true));
+    expect(secret()).toEqual(SAVED);
+  });
+
+  it("is not claimed when it could not be looked up", async () => {
+    await draw();
+    m.api.messagingHasToken.mockRejectedValue("keychain locked");
+    await pick("matrix");
+    expect(secret()).toEqual(NONE);
+    m.api.messagingHasToken.mockResolvedValue(true);
+    await pick("telegram");
+    expect(secret()).toEqual(SAVED);
+    // The same channel, asked again after a settings change.
+    m.api.messagingHasToken.mockRejectedValue("keychain locked");
+    m.settings = { messaging: { ...(m.settings.messaging as object) } };
+    await draw();
+    expect(secret()).toEqual(NONE);
+  });
+});
+
 describe("MessagingView saving", () => {
   it("saves the secret apart from the settings and restarts an enabled channel", async () => {
     m.settings = {
