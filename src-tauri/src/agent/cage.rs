@@ -131,6 +131,36 @@ fn carries(pid: libc::pid_t, name: &str) -> bool {
     check(name) == Some(true) && check(MARK_PROBE) == Some(false)
 }
 
+/// The name the profile of a model server refuses besides its marks, which
+/// tells its processes from an agent command's.
+const MARK_SERVER: &str = "com.joseph.froglips.cage.server";
+
+/// The profile rule that marks a model server's processes.
+pub(crate) fn server_rule() -> String {
+    format!("(deny mach-lookup (global-name \"{MARK_SERVER}\"))\n")
+}
+
+/// Whether `pid` runs in the sandbox of an agent command or a model server.
+pub(crate) fn is_caged(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| carries(p, MARK_ALL))
+}
+
+/// Whether `pid` belongs to a model server this app started.
+pub(crate) fn is_model_server(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| ours(p) && carries(p, MARK_SERVER))
+}
+
+/// Whether `pid` belongs to a command, background task or other caged child
+/// this app started for the agent, and not to a model server.
+pub(crate) fn is_agents_own(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| ours(p) && !carries(p, MARK_SERVER))
+}
+
+/// Whether `pid` runs in a sandbox this running copy of the app made.
+fn ours(pid: libc::pid_t) -> bool {
+    carries(pid, &app_mark(std::process::id()))
+}
+
 /// Every process id on this Mac but this one.
 fn all_pids() -> Vec<libc::pid_t> {
     // SAFETY: a null buffer asks for the count only.
@@ -297,7 +327,6 @@ extern "C" {
 
 /// The process `pid` that macOS holds responsible for `pid` (whose privacy
 /// permissions it uses).
-#[cfg(test)]
 pub(crate) fn responsible_pid(pid: libc::pid_t) -> libc::pid_t {
     extern "C" {
         fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
@@ -766,6 +795,49 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("HOME="), "{text}");
+    }
+
+    /// Command services of automation tools and editors are refused to a caged
+    /// process, and the services builds, signing and test tools use are not.
+    #[test]
+    fn command_services_of_other_programs_are_refused() {
+        if !sandbox_exec() {
+            return;
+        }
+        let profile = format!(
+            "(version 1)(allow default)\n{}",
+            super::super::shell::SESSION_RULES
+        );
+        let mut child = std::process::Command::new(super::super::shell::SANDBOX_EXEC)
+            .args(["-p", &profile, "/bin/sleep", "20"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let pid = child.id() as libc::pid_t;
+        let refused = |name: &str| carries(pid, name);
+        let commands = [
+            "Hammerspoon",
+            "Mjolnir",
+            "git.felix.sketchybar",
+            "/Applications/MacVim.app/Contents.VIM",
+            "/applications/macvim.app.vim",
+        ]
+        .map(refused);
+        let ordinary = [
+            "com.apple.SecurityServer",
+            "com.apple.trustd.agent",
+            "com.apple.FSEvents",
+            "com.apple.CoreSimulator.CoreSimulatorService",
+            "com.apple.dt.xcodebuild",
+            "org.chromium.Chromium.MachPortRendezvousServer.1",
+            "org.mozilla.machname.1",
+            "com.example.tests",
+        ]
+        .map(refused);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(commands, [true; 5]);
+        assert_eq!(ordinary, [false; 8]);
     }
 
     /// Marks are unique and name the app's process.
