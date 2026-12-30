@@ -119,6 +119,8 @@ const OTHER: Conversation = { ...CONV, id: 8, title: "Eight" };
 
 let chat: ChatSend;
 let root: Root;
+/** Draw again, with some of the settings changed. */
+let redraw: (over?: Partial<ChatSendConfig>) => Promise<void>;
 /** What the chat window would show, kept as the setters are called. */
 let screen: {
   messages: Message[];
@@ -162,12 +164,14 @@ async function mount(over: Partial<ChatSendConfig> = {}) {
     onSteeringUnused: vi.fn(),
     ...over,
   };
-  function Probe() {
-    chat = useChatSend(config);
+  function Probe({ now }: { now: ChatSendConfig }) {
+    chat = useChatSend(now);
     return null;
   }
   root = createRoot(document.createElement("div"));
-  await act(async () => root.render(<Probe />));
+  redraw = (changed) =>
+    act(async () => root.render(<Probe now={{ ...config, ...changed }} />));
+  await redraw();
   return config;
 }
 
@@ -207,6 +211,18 @@ beforeEach(() => {
   convRef = { current: CONV };
 });
 afterEach(() => act(() => root.unmount()));
+
+describe("the callbacks", () => {
+  it("stay the same from one draw to the next, and use the latest settings", async () => {
+    await mount({ status: null });
+    const before = { ...chat };
+    await redraw({ status: { ...LOCAL, model: "other:7b" } });
+    for (const [name, fn] of Object.entries(before))
+      expect(chat[name as keyof ChatSend], name).toBe(fn);
+    await act(async () => void (await before.send("hi")));
+    expect(h.sent.map((s) => s.model)).toEqual(["other:7b"]);
+  });
+});
 
 describe("a plain reply", () => {
   it("is saved in its own chat, and shown nowhere else, when the user opens another chat", async () => {
