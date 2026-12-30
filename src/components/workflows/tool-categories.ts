@@ -6,8 +6,8 @@
  *
  * Design contract:
  *   - `TOOL_CATEGORIES` is the single source of truth for groupings.
- *     Adding a tool to ALL_TOOLS in CardForm.tsx WITHOUT also placing
- *     it under a category here is a soft failure: the tool surfaces in
+ *     Adding a tool to ALL_TOOLS in card-form/all-tools.ts WITHOUT also
+ *     placing it under a category here is a soft failure: the tool surfaces in
  *     the auto-generated "Other" bucket at the bottom of the picker
  *     instead of disappearing. Dev console warns so the contributor
  *     sees the categorize-me reminder.
