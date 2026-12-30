@@ -565,6 +565,16 @@ describe("saving the open flow", () => {
     expect(saves()).toHaveLength(1);
     expect(savedGraph(2).cards.map((c) => c.id)).toEqual(["c"]);
   });
+
+  it("deletes a card together with its connections", async () => {
+    await click(button("Delete card", node("Card b")));
+    expect(all(".wf-node-name").map((n) => n.textContent)).toEqual(["Card a"]);
+    await wait(600);
+    expect(savedGraph(1)).toEqual({
+      cards: [expect.objectContaining({ id: "a" })],
+      edges: [],
+    });
+  });
 });
 
 describe("the card editor", () => {
