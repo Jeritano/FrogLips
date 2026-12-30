@@ -365,6 +365,16 @@ describe("command palette", () => {
     expect(h.mounts.library).toBe(1);
   });
 
+  it("switches the theme each time it is asked to", async () => {
+    await mountApp();
+    const theme = () => document.documentElement.dataset.theme;
+    expect(theme()).toBe("dark");
+    await command("Toggle light/dark theme");
+    expect(theme()).toBe("light");
+    await command("Toggle light/dark theme");
+    expect(theme()).toBe("dark");
+  });
+
   it("shows the cheatsheet, the tour and the wizard", async () => {
     await mountApp();
     await command("Keyboard shortcuts");

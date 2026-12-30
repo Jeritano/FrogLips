@@ -32,6 +32,7 @@ import { Kbd } from "./components/ui";
 import { SettingsProvider } from "./contexts/SettingsContext";
 import { useAppearance } from "./hooks/useAppearance";
 import { useConversations } from "./hooks/useConversations";
+import { useEvent } from "./hooks/useEvent";
 import { useMessagingGateway } from "./hooks/useMessagingGateway";
 import { usePlatformChrome } from "./hooks/usePlatformChrome";
 import { useWindowGeometry } from "./hooks/useWindowGeometry";
@@ -128,13 +129,15 @@ function App() {
   });
   useAppEvents({ setView, conversationsRef, openChat });
 
+  // Reads the theme shown now; the commands below are made once.
+  const toggleTheme = useEvent(appearance.toggleTheme);
   const actions = useMemo(
     () =>
       paletteActions({
         setView,
         openWindow: windows.open,
         newChat,
-        toggleTheme: appearance.toggleTheme,
+        toggleTheme,
         focusModelPicker: () => inModelPicker("focus-model", (el) => el.focus()),
         openModelLibrary,
         showWizard: () => setWizardOpen(true),
