@@ -1,4 +1,5 @@
 import { useMemo, useRef } from "react";
+import { useCodeBlockButtons } from "../hooks/useCodeBlockButtons";
 import type { AgentStatus } from "../lib/agent-loop";
 import type { Message } from "../types";
 import { AgentWorkingRow } from "./message-list/AgentWorkingRow";
@@ -7,8 +8,8 @@ import { MessageHistory } from "./message-list/MessageHistory";
 import { ModelDivider } from "./message-list/ModelDivider";
 import { latestPlan, PlanChecklist } from "./message-list/PlanChecklist";
 import { StreamingMessage } from "./message-list/StreamingMessage";
-import { useCodeBlockButtons } from "./message-list/useCodeBlockButtons";
 import { useFind } from "./message-list/useFind";
+import { useKeepWrapped } from "./message-list/useKeepWrapped";
 import { useStickToBottom } from "./message-list/useStickToBottom";
 // The colors of highlighted code, as CSS variables that follow the theme.
 import "../styles/syntax.css";
@@ -60,7 +61,8 @@ export function MessageList({
   onFork,
 }: Props) {
   const listRef = useRef<HTMLDivElement>(null);
-  const onListClick = useCodeBlockButtons(workspaceRoot);
+  const onWrap = useKeepWrapped({ listRef, messages, conversationId });
+  const onListClick = useCodeBlockButtons(workspaceRoot, onWrap);
   const { showJump, jumpToLatest, stopFollowing } = useStickToBottom({
     listRef,
     visible,

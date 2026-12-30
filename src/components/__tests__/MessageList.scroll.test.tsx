@@ -184,6 +184,53 @@ describe("MessageList: the buttons on a code block", () => {
     expect(pressed()).toEqual([true, false]);
   });
 
+  describe("when the finished reply takes the place of the one being written", () => {
+    const code = "```\nlet a = 1;\n```";
+    const reply = `First:\n\n${code}\n\nThen:\n\n\`\`\`\nlet b;\n\`\`\`\n\nDone.`;
+    const question = said(1, "user", "write it");
+    const written = async () => {
+      await render({ messages: [question], streaming: reply });
+      expect(wrapped()).toEqual([false, false]);
+      await clickWrap(1);
+    };
+
+    it("keep lines wrapped, also when it is saved a moment later", async () => {
+      await written();
+      await render({ messages: [question] });
+      expect(blocks()).toHaveLength(0);
+      const messages = [question, said(2, "assistant", reply)];
+      await render({ messages });
+      expect(wrapped()).toEqual([false, true]);
+      expect(pressed()).toEqual([false, true]);
+      // Unwrapped by hand, it stays that way with the next message.
+      await clickWrap(1);
+      await render({ messages: [...messages, said(3, "user", "thanks")] });
+      expect(wrapped()).toEqual([false, false]);
+    });
+
+    it("keep lines wrapped when both happen at once", async () => {
+      await written();
+      await render({ messages: [question, said(2, "assistant", reply)] });
+      expect(wrapped()).toEqual([false, true]);
+    });
+
+    it("do not wrap a block that was unwrapped again", async () => {
+      await written();
+      await clickWrap(1);
+      await render({ messages: [question, said(2, "assistant", reply)] });
+      expect(wrapped()).toEqual([false, false]);
+    });
+
+    it("do not wrap the same code in another chat", async () => {
+      await written();
+      await render({
+        conversationId: 2,
+        messages: [question, said(9, "assistant", reply)],
+      });
+      expect(wrapped()).toEqual([false, false]);
+    });
+  });
+
   it("do not wrap other code that takes the place of a wrapped block", async () => {
     await render({ streaming: "```\nlet a = 1;\n```\n\n" });
     await clickWrap(0);

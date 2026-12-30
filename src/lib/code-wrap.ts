@@ -30,9 +30,9 @@ export function wrappedCode(root: Element): Map<number, string> | null {
 }
 
 /** Wraps the same blocks after `root` was drawn again. A place that holds
- *  other code now is left alone. */
-export function wrapAgain(root: Element, wrapped: Map<number, string>): void {
-  codeBlocks(root).forEach((block, i) => {
-    if (wrapped.get(i) === codeOf(block)) setWrapped(block, true);
-  });
+ *  other code now is left alone. Returns whether it wrapped any. */
+export function wrapAgain(root: Element, wrapped: Map<number, string>): boolean {
+  const same = codeBlocks(root).filter((b, i) => wrapped.get(i) === codeOf(b));
+  for (const block of same) setWrapped(block, true);
+  return same.length > 0;
 }
