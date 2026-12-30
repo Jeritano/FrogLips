@@ -4,6 +4,8 @@ const { api } = vi.hoisted(() => ({
   api: {
     ollamaFitWindow: vi.fn(async () => {}),
     ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     settingsGet: vi.fn(async () => ({})),
     modelMetadata: vi.fn(async () => ({ context_length: 1_048_576 })),
   },

@@ -14,6 +14,8 @@ import type { Message, MemoryScope } from "../types";
 import type { AgentStatus } from "../lib/agent-loop";
 import { saveMemory } from "../lib/memory-client";
 import { logDiag } from "../lib/diagnostics";
+import { copyShownText, shownText } from "../lib/copy-text";
+import { ShownText } from "./ShownText";
 import { getReplyStat, subscribeReplyStats } from "../lib/reply-stats";
 import { containsUserCode } from "../lib/markdown";
 import { newStreamScan, splitStreaming } from "../lib/streaming-split";
@@ -99,7 +101,9 @@ function ThinkingDisclosure({
       <summary className="thinking-summary">
         {open ? "Thinking…" : "Thought for a moment"}
       </summary>
-      <div className="thinking-body">{thought}</div>
+      <div className="thinking-body">
+        <ShownText text={thought} />
+      </div>
     </details>
   );
 }
@@ -193,7 +197,9 @@ function PlanChecklist({ plan }: { plan: PlanStep[] }) {
                   ? "◐"
                   : "○"}
             </span>
-            <span className="plan-step-text">{s.step}</span>
+            <span className="plan-step-text">
+              <ShownText text={s.step} />
+            </span>
           </li>
         ))}
       </ul>
@@ -229,17 +235,10 @@ function UserContent({ content }: { content: string }) {
   return containsUserCode(content) ? (
     <UserMarkdown className="content markdown user-code" text={content} />
   ) : (
-    <div className="content">{content}</div>
+    <div className="content">
+      <ShownText text={content} />
+    </div>
   );
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function MessageActions({
@@ -263,7 +262,7 @@ function MessageActions({
         className="msg-action"
         title="Copy message text"
         onClick={async () => {
-          const ok = await copyText(answerText(msg));
+          const ok = await copyShownText(answerText(msg));
           if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1200);
@@ -599,7 +598,7 @@ const StreamingMessage = memo(function StreamingMessage({
               <LiveMarkdown key={i} className="streaming-prefix" text={part} />
             ),
         )}
-        {tail}
+        <ShownText text={tail} />
         <span className="cursor">▍</span>
       </div>
     </div>
@@ -1069,7 +1068,7 @@ export function MessageList({
         try {
           const dest = await saveTextFile(
             name,
-            code.textContent ?? "",
+            shownText(code.textContent ?? ""),
             workspaceRootRef.current,
           );
           if (dest) flash("Saved", `Saved to ${dest}`);
@@ -1083,7 +1082,7 @@ export function MessageList({
       if (!(btn instanceof HTMLElement)) return;
       const code = btn.closest(".code-block")?.querySelector("pre code");
       if (!code) return;
-      const ok = await copyText(code.textContent ?? "");
+      const ok = await copyShownText(code.textContent ?? "");
       if (!ok) return;
       btn.classList.add("copied");
       btn.textContent = "Copied";

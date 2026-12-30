@@ -158,6 +158,11 @@ export async function installTauriMock(page: Page, opts: MockOptions = {}) {
             return "normal";
           case "agent_classify_http":
             return "normal";
+          // Folders commands may write to: the backend always answers a list.
+          case "agent_write_folders_list":
+          case "agent_write_folders_add":
+          case "agent_write_folders_remove":
+            return [];
 
           /* — MCP — */
           case "mcp_list_servers":

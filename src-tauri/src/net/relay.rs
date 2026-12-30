@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-use super::{proxy_label, route_public, route_to, Reach, Route};
+use super::{proxy_label, route_public, Route};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,9 +22,12 @@ const MAX_TUNNELS: usize = 64;
 const MAX_PROXY_REPLY: usize = 8 * 1024;
 
 /// A TCP connection to `host:port` within `reach`: to the checked address, or
-/// through the proxy while one is set. Loopback is always direct.
-pub async fn connect_tcp(host: &str, port: u16, reach: Reach) -> Result<TcpStream, String> {
-    let route = route_to(host, port, reach)
+/// through the proxy while one is set. Loopback is always direct. Callers that
+/// check where a route lands first use [`super::route_to`] and
+/// [`connect_route`].
+#[cfg(test)]
+pub async fn connect_tcp(host: &str, port: u16, reach: super::Reach) -> Result<TcpStream, String> {
+    let route = super::route_to(host, port, reach)
         .await
         .map_err(|e| e.to_string())?;
     connect_route(host, port, &route).await
@@ -57,8 +60,8 @@ enum Target<'a> {
     Name(&'a str, u16),
 }
 
-/// Connect the way `route` allows: its addresses only, and never around the
-/// proxy it was checked with.
+/// Connect the way `route` (from [`super::route_to`]) allows: its addresses only,
+/// and never around the proxy it was checked with.
 pub(crate) async fn connect_route(
     host: &str,
     port: u16,
@@ -460,7 +463,7 @@ async fn read_connect(s: &mut TcpStream) -> std::io::Result<Option<(String, u16)
 
 #[cfg(test)]
 mod tests {
-    use super::super::{set_confirmed_proxy, set_proxy};
+    use super::super::{set_confirmed_proxy, set_proxy, Reach};
     use super::*;
     use std::sync::Mutex;
 

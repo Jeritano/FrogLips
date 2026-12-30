@@ -19,6 +19,8 @@ const m = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     // The daemon reports the test model as running on this Mac.
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentReadFile: m.readFile,
@@ -189,7 +191,7 @@ describe("arguments outside the schema", () => {
     const [name, args] = confirm.mock.calls[0] as [string, Record<string, unknown>];
     expect(name).toBe("task_create");
     expect(args).toEqual({ command: "make all" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined, true);
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined, true, false, false);
   });
 
   it("declared arguments pass unchanged", async () => {
@@ -200,7 +202,7 @@ describe("arguments outside the schema", () => {
     const confirm = allow();
     await runAgentLoop(opts("build", confirm));
     expect(confirm.mock.calls[0][1]).toEqual({ command: "make all", cwd: "/w" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w", true);
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w", true, false, false);
   });
 });
 

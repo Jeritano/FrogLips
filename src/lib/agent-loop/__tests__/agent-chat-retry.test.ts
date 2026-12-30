@@ -9,12 +9,15 @@ import { streamCustomAgentChat } from "../../custom-client";
 // retry tests above (which stub `fetch`) never exercise it. Mock the client so
 // we can feed the EXACT Rust-formatted 5xx string and assert the retry fires.
 // No proxy set: Ollama Cloud chats go ahead (see inference-gate.ts).
+const listener = vi.hoisted(() => vi.fn(async (): Promise<void> => undefined));
 vi.mock("../../tauri-api", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../tauri-api")>();
   return {
     ...real,
     api: {
       ...real.api,
+      // The program on Ollama's port passes the native check.
+      ollamaListenerCheck: listener,
       ollamaServiceStatus: vi.fn(async () => ({ held: null, cloud_bypass: null })),
       mlxEndpoint: vi.fn(async () => ({ base_url: "http://127.0.0.1:9", token: "t" })),
     },
@@ -61,7 +64,11 @@ function baseOpts(): AgentRunOptions {
 const MSGS: Message[] = [{ conversation_id: 1, role: "user", content: "hi" }];
 
 describe("streamAgentChat — retry / backoff predicate", () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => {
+    vi.useFakeTimers();
+    listener.mockReset();
+    listener.mockResolvedValue(undefined);
+  });
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -135,6 +142,87 @@ describe("streamAgentChat — retry / backoff predicate", () => {
 
     expect(result.content).toBe("connected");
     expect(retries).toBe(1);
+  });
+
+  it("checks who listens on Ollama's port before every attempt, retries included", async () => {
+    const SANDBOXED =
+      "Not sent to Ollama: the program listening on 127.0.0.1:11434 runs inside a macOS sandbox";
+    // The first check passes; the port then changes hands.
+    let checks = 0;
+    listener.mockImplementation(async () => {
+      checks++;
+      if (checks > 2) throw { notListening: false, message: SANDBOXED };
+    });
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err = await runWithTimers(
+      streamAgentChat(
+        baseOpts(),
+        MSGS,
+        [],
+        new AbortController().signal,
+        () => {},
+        () => {},
+      ),
+    ).catch((e) => e);
+
+    expect(err.message).toBe(SANDBOXED);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends nothing for a run stopped while the port is checked", async () => {
+    const stop = new AbortController();
+    let checks = 0;
+    listener.mockImplementation(async () => {
+      checks++;
+      // The check right before the request: the run is stopped meanwhile.
+      if (checks === 2) stop.abort();
+    });
+    const fetchMock = vi.fn(async () => ndjsonResponse("late"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err = await runWithTimers(
+      streamAgentChat(baseOpts(), MSGS, [], stop.signal, () => {}, () => {}),
+    ).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err.message)).toMatch(/aborted/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("retries while nothing listens on Ollama's port, checking it each time", async () => {
+    const QUIET = "Not sent to Ollama: nothing is listening on 127.0.0.1:11434";
+    let checks = 0;
+    listener.mockImplementation(async () => {
+      checks++;
+      // Nothing there on the first attempt; Ollama is back for the second.
+      if (checks === 1) throw { notListening: true, message: QUIET };
+    });
+    const fetchMock = vi.fn(async () => ndjsonResponse("back"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    let retries = 0;
+    const result = await runWithTimers(
+      streamAgentChat(
+        baseOpts(),
+        MSGS,
+        [],
+        new AbortController().signal,
+        () => {},
+        () => {
+          retries++;
+        },
+      ),
+    );
+
+    expect(result.content).toBe("back");
+    expect(retries).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Checked before the slot and again right before the request is sent.
+    expect(checks).toBe(3);
   });
 
   it("does NOT retry a 4xx error — propagates immediately", async () => {

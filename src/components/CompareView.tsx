@@ -10,6 +10,7 @@ import {
 } from "../hooks/useCompare";
 import type { AllModels, Message, ServerStatus } from "../types";
 import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
+import { ShownText } from "./ShownText";
 
 /** Earlier chat turns Compare may include: typed and replied text only. Tool
  *  results and the agent's tool calls (with their arguments) are dropped, so
@@ -355,10 +356,12 @@ function CompareColumnCard({ col }: { col: CompareColumn }) {
       </div>
       <div className="compare-col-body">
         {col.state === "error" ? (
-          <div className="compare-col-error">{col.error}</div>
+          <div className="compare-col-error">
+            <ShownText text={col.error ?? ""} />
+          </div>
         ) : (
           <div className="compare-col-text">
-            {col.text}
+            <ShownText text={col.text} />
             {col.state === "streaming" && (
               <span className="compare-caret" aria-hidden="true" />
             )}

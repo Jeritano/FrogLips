@@ -20,7 +20,6 @@ import {
   Shuffle,
   ChevronDown,
   ChevronRight,
-  ArrowDown,
   X,
   BookOpen,
   Play,
@@ -59,6 +58,9 @@ import {
   serializeConversationParams,
 } from "../lib/conversation-params";
 import { logDiag } from "../lib/diagnostics";
+import { shownText } from "../lib/copy-text";
+import { CitationConfirmDialog } from "./CitationConfirmDialog";
+import { RecallList } from "./RecallList";
 import { useAgentSettings } from "../hooks/useAgentSettings";
 import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useApprovalQueue } from "../hooks/useApprovalQueue";
@@ -882,7 +884,7 @@ export function ChatWindow({
     try {
       const dest = await saveTextFile(
         unsavedCode.filename,
-        unsavedCode.code,
+        shownText(unsavedCode.code),
         workspaceRoot,
       );
       if (dest)
@@ -1313,41 +1315,12 @@ export function ChatWindow({
               )}
             </button>
             {recallOpen && (
-              <ul className="recall-list" data-testid="recall-list">
-                {recalled.map((m) => (
-                  <li
-                    key={m.id}
-                    className="recall-list-item"
-                    data-testid={`recall-item-${m.id}`}
-                  >
-                    <span className="recall-item-text">{m.content}</span>
-                    <span className="recall-item-actions">
-                      <button
-                        type="button"
-                        className="recall-item-btn"
-                        disabled={recallBusy === m.id}
-                        title="Demote this memory one scope (it likely shouldn't have surfaced here)"
-                        aria-label="Demote recalled memory"
-                        data-testid={`recall-demote-${m.id}`}
-                        onClick={() => void recallDemote(m)}
-                      >
-                        <ArrowDown size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="recall-item-btn recall-item-delete"
-                        disabled={recallBusy === m.id}
-                        title="Delete this memory"
-                        aria-label="Delete recalled memory"
-                        data-testid={`recall-delete-${m.id}`}
-                        onClick={() => void recallDelete(m)}
-                      >
-                        <X size={13} />
-                      </button>
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <RecallList
+                memories={recalled}
+                busyId={recallBusy}
+                onDemote={(m) => void recallDemote(m)}
+                onDelete={(m) => void recallDelete(m)}
+              />
             )}
           </div>
         )}
@@ -1663,7 +1636,7 @@ export function ChatWindow({
             // Activate → dump the reply into the clipboard as a starting point.
             // Strict v1.3: no auto-resubmit, no conversation creation.
             try {
-              navigator.clipboard.writeText(quickToast.reply).catch((err) =>
+              navigator.clipboard.writeText(shownText(quickToast.reply)).catch((err) =>
                 logDiag({
                   level: "info",
                   source: "chat-window",
@@ -1823,58 +1796,11 @@ export function ChatWindow({
       {/* Citation open confirmation — shows the real file (links followed) so
           the user sees exactly which file an untrusted model is asking to open. */}
       {active && citation.citationConfirm && (
-        <ConfirmDialog
-          ariaLabel="Open file in editor"
-          data-testid="citation-confirm-modal"
-          onDismiss={citation.dismissConfirm}
-          title="Open file in editor?"
-          actions={
-            <>
-              <button
-                className="agent-confirm-deny"
-                onClick={citation.dismissConfirm}
-              >
-                Cancel
-              </button>
-              <button
-                data-testid="citation-confirm-allow"
-                className="agent-confirm-allow"
-                onClick={citation.confirmOpen}
-              >
-                Open
-              </button>
-            </>
-          }
-        >
-          <div
-            style={{
-              padding: "8px 0",
-              fontSize: 12,
-              color: "var(--text-muted)",
-            }}
-          >
-            This citation was written by the model. This file will open in an
-            external editor:
-          </div>
-          <pre
-            className="agent-confirm-args"
-            data-testid="citation-confirm-path"
-          >
-            {citation.citationConfirm.resolved}
-            {citation.citationConfirm.line
-              ? `:${citation.citationConfirm.line}`
-              : ""}
-          </pre>
-          {citation.citationConfirm.linkedFrom && (
-            <div
-              data-testid="citation-confirm-link"
-              style={{ fontSize: 12, color: "var(--text-muted)" }}
-            >
-              The citation named {citation.citationConfirm.linkedFrom}, which is
-              a link to this file.
-            </div>
-          )}
-        </ConfirmDialog>
+        <CitationConfirmDialog
+          confirm={citation.citationConfirm}
+          onCancel={citation.dismissConfirm}
+          onOpen={citation.confirmOpen}
+        />
       )}
 
       {/* Tool confirmation modal */}

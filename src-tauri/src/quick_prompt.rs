@@ -329,6 +329,10 @@ async fn stream_ollama(
     model: String,
     prompt: String,
 ) -> Result<String> {
+    // Only to the Ollama Froglips trusts.
+    crate::backend_process::verify_ollama_listener()
+        .await
+        .map_err(|e| anyhow!(e))?;
     // An Ollama Cloud model is answered by ollama.com through the service,
     // which may not use the proxy. Nobody can be asked from here.
     crate::backend_process::check_ollama_cloud_route(&model).await?;

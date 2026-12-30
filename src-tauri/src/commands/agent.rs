@@ -54,6 +54,8 @@ pub struct ApprovalPayload {
     pub asked: Option<bool>,
     /// Shell and code: the person approved that this call may use Ollama's API.
     pub use_ollama: Option<bool>,
+    /// Shell, code and background tasks: the run has Full access.
+    pub full_access: Option<bool>,
     /// Shell: nobody was asked, because the command only reads.
     pub read_only: Option<bool>,
     /// Deletes: the file goes to the Trash.
@@ -354,6 +356,9 @@ fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
     if p.use_ollama == Some(true) {
         pairs.push(("use_ollama", "1"));
     }
+    if p.full_access == Some(true) {
+        pairs.push(("full_access", "1"));
+    }
     if p.read_only == Some(true) {
         pairs.push(("read_only", "1"));
     }
@@ -468,6 +473,7 @@ pub async fn agent_run_shell(
             unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
             asked: opts.as_ref().and_then(|o| o.asked),
             use_ollama: opts.as_ref().and_then(|o| o.use_ollama),
+            full_access: opts.as_ref().and_then(|o| o.full_access),
             read_only: opts.as_ref().and_then(|o| o.read_only),
             ..Default::default()
         },
@@ -486,16 +492,72 @@ pub fn agent_sandbox_status() -> agent::shell::SandboxStatus {
     agent::shell::sandbox_status()
 }
 
+/// The folders the person added that commands may write to.
+#[tauri::command]
+pub fn agent_write_folders_list() -> Vec<agent::cage_writes::WriteFolder> {
+    agent::cage_writes::write_folders()
+}
+
+/// Ask the person to pick a folder commands may write to, in the native
+/// folder picker (the only way one is added), and add it. Unchanged when
+/// they cancel.
+#[tauri::command]
+pub async fn agent_write_folders_add(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<Vec<agent::cage_writes::WriteFolder>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if webview.label() != "main" {
+        return Err(
+            "Folders commands may write to are added from the main Froglips window.".into(),
+        );
+    }
+    // Desktop input the agent asks for is refused while the picker is open.
+    let picked = crate::mcp::confirm::while_shown(async move {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .file()
+            .set_title("Choose a folder commands may write to")
+            .pick_folder(move |picked| {
+                let _ = tx.send(picked);
+            });
+        rx.await.ok().flatten()
+    })
+    .await;
+    let Some(picked) = picked else {
+        return Ok(agent::cage_writes::write_folders());
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("the chosen folder can't be used: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || agent::cage_writes::add_write_folder(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Stop letting commands write to `path`.
+#[tauri::command]
+pub fn agent_write_folders_remove(
+    path: String,
+    webview: tauri::Webview,
+) -> Result<Vec<agent::cage_writes::WriteFolder>, String> {
+    if webview.label() != "main" {
+        return Err(
+            "Folders commands may write to are changed from the main Froglips window.".into(),
+        );
+    }
+    agent::cage_writes::remove_write_folder(&path)
+}
+
 #[tauri::command]
 pub async fn agent_run_code(
     language: String,
     code: String,
-    timeout_secs: Option<u64>,
+    opts: Option<agent::ShellOpts>,
     op_id: Option<String>,
     approval: String,
-    allow_unsandboxed: Option<bool>,
-    use_ollama: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
+    let opts = opts.unwrap_or_default();
     // Bound to the exact language + code so a token approved for one snippet
     // can't be reused to run a different one within the TTL. Same containment
     // posture as agent_run_shell (this is arbitrary code execution).
@@ -505,18 +567,21 @@ pub async fn agent_run_code(
         ApprovalPayload {
             command: Some(code.clone()),
             text: Some(language.clone()),
-            unsandboxed: allow_unsandboxed,
-            use_ollama,
+            unsandboxed: opts.allow_unsandboxed,
+            use_ollama: opts.use_ollama,
+            asked: opts.asked,
+            full_access: opts.full_access,
             ..Default::default()
         },
     )?;
     agent::run_code(
         language,
         code,
-        timeout_secs,
+        opts.timeout_secs,
         op_id,
-        allow_unsandboxed == Some(true),
-        use_ollama == Some(true),
+        opts.allow_unsandboxed == Some(true),
+        opts.use_ollama == Some(true),
+        agent::Reach::of(opts.asked == Some(true), opts.full_access == Some(true)),
     )
     .await
 }
@@ -935,19 +1000,80 @@ pub async fn agent_cu_scroll(
     }
 }
 
+/// Brings app `pid` to the front on the main thread, where AppKit expects it.
+#[cfg(target_os = "macos")]
+fn bring_front(app: &tauri::AppHandle) -> impl FnOnce(i32) + '_ {
+    move |pid| {
+        let _ = app.run_on_main_thread(move || agent::computer::activate(pid));
+    }
+}
+
+/// Types `text` into app `target`, the app the approval named; the binding
+/// covers both.
 #[tauri::command]
-pub async fn agent_cu_type(text: String, approval: String) -> Result<serde_json::Value, String> {
+pub async fn agent_cu_type(
+    app: tauri::AppHandle,
+    text: String,
+    target: i32,
+    approval: String,
+) -> Result<serde_json::Value, String> {
     verify_bound(
         "agent_cu_type",
         &approval,
         ApprovalPayload {
-            text: Some(text.clone()),
+            text: Some(format!("{target}|{text}")),
             ..Default::default()
         },
     )?;
     #[cfg(target_os = "macos")]
     {
-        cu_act(move || agent::computer::type_text(&text)).await
+        cu_act(move || agent::computer::type_text(&text, target, bring_front(&app))).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, target);
+        Err("computer use is macOS-only".into())
+    }
+}
+
+/// Presses `keys` in app `target`, the app the approval named; the binding
+/// covers both.
+#[tauri::command]
+pub async fn agent_cu_key(
+    app: tauri::AppHandle,
+    keys: String,
+    target: i32,
+    approval: String,
+) -> Result<serde_json::Value, String> {
+    verify_bound(
+        "agent_cu_key",
+        &approval,
+        ApprovalPayload {
+            text: Some(format!("{target}|{keys}")),
+            ..Default::default()
+        },
+    )?;
+    #[cfg(target_os = "macos")]
+    {
+        cu_act(move || agent::computer::key(&keys, target, bring_front(&app))).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, target);
+        Err("computer use is macOS-only".into())
+    }
+}
+
+/// Read-only: the app typing and keys would go to (the one whose window is in
+/// front of all others apart from Froglips'), for the approval to name.
+#[tauri::command]
+pub async fn agent_cu_input_target() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = tokio::task::spawn_blocking(agent::computer::input_target)
+            .await
+            .map_err(|e| format!("input target task failed: {e}"))??;
+        serde_json::to_value(app).map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -955,22 +1081,26 @@ pub async fn agent_cu_type(text: String, approval: String) -> Result<serde_json:
     }
 }
 
+/// Read-only: which app a click at each screenshot point reaches, for the
+/// approval to name; refused like the action when input may not be posted, a
+/// point is on a Froglips window or element, or on the menu bar's app menus.
+/// With `drag`, the two points are a drag's ends and its whole path is checked.
 #[tauri::command]
-pub async fn agent_cu_key(keys: String, approval: String) -> Result<serde_json::Value, String> {
-    verify_bound(
-        "agent_cu_key",
-        &approval,
-        ApprovalPayload {
-            text: Some(keys.clone()),
-            ..Default::default()
-        },
-    )?;
+pub async fn agent_cu_point_owners(
+    points: Vec<(i64, i64)>,
+    drag: Option<bool>,
+) -> Result<Vec<String>, String> {
     #[cfg(target_os = "macos")]
     {
-        cu_act(move || agent::computer::key(&keys)).await
+        let pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
+        let drag = drag == Some(true);
+        tokio::task::spawn_blocking(move || agent::computer::point_owners(&pts, drag))
+            .await
+            .map_err(|e| format!("point lookup task failed: {e}"))?
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (points, drag);
         Err("computer use is macOS-only".into())
     }
 }
@@ -1112,21 +1242,24 @@ pub async fn agent_applescript_run(
     script: String,
     approval: String,
     allow_unsandboxed: Option<bool>,
+    asked: Option<bool>,
+    full_access: Option<bool>,
 ) -> Result<agent::ShellResult, String> {
-    // Sec re-review H-1: applescript_run is strictly more powerful than
-    // run_shell (it can `do shell script` AND drive any scriptable app),
-    // so it absolutely needs payload binding. Was previously the only
-    // dangerous IPC still on the legacy bareword approval path.
+    // Bound to the script: it can do all a shell command can, and drive any
+    // scriptable app.
     verify_bound(
         "agent_applescript_run",
         &approval,
         ApprovalPayload {
             script: Some(script.clone()),
             unsandboxed: allow_unsandboxed,
+            asked,
+            full_access,
             ..Default::default()
         },
     )?;
-    agent::applescript_run(script, allow_unsandboxed == Some(true)).await
+    let reach = agent::Reach::of(asked == Some(true), full_access == Some(true));
+    agent::applescript_run(script, allow_unsandboxed == Some(true), reach).await
 }
 
 #[tauri::command]
@@ -1396,9 +1529,9 @@ pub fn task_create(
     asked: Option<bool>,
     approval: String,
     use_ollama: Option<bool>,
+    full_access: Option<bool>,
 ) -> Result<task_queue::TaskInfo, String> {
-    // SEC-HIGH (2026-05-30): task_create runs the command through `sh -c`
-    // exactly like agent_run_shell, so it MUST share the same command-bound
+    // task_create runs the command through `sh -c` exactly like agent_run_shell, so it MUST share the same command-bound
     // approval gate. Without it a prompt-injected model could background-spawn
     // arbitrary shell, bypassing the shell-approval mechanism entirely.
     // Bound to the SHA-256 of the exact command string (same shape as
@@ -1410,10 +1543,17 @@ pub fn task_create(
             command: Some(command.clone()),
             asked,
             use_ollama,
+            full_access,
             ..Default::default()
         },
     )?;
-    task_queue::create(command, cwd, asked == Some(true), use_ollama == Some(true))
+    task_queue::create(
+        command,
+        cwd,
+        asked == Some(true),
+        use_ollama == Some(true),
+        full_access == Some(true),
+    )
 }
 
 #[tauri::command]
@@ -1633,7 +1773,7 @@ pub async fn rag_ingest_folder(
     if root.trim().is_empty() {
         return Err("root must not be empty".into());
     }
-    // SEC-MED F2 (2026-05-30): confine the ingest root to the workspace and
+    // Confine the ingest root to the workspace and
     // refuse protected roots so the agent can't index credential/system dirs
     // (~/.ssh, ~/.aws, the Keychain dir) and exfiltrate them via rag_search.
     // The per-file walk additionally skips protected paths (see rag.rs).
@@ -1875,13 +2015,17 @@ pub async fn agent_list_undo() -> Result<Vec<agent::snapshot::UndoEntry>, String
 }
 
 #[tauri::command]
-pub async fn agent_undo_last(approval: String) -> Result<agent::snapshot::UndoResult, String> {
+pub async fn agent_undo_last(
+    approval: String,
+    expected: u64,
+) -> Result<agent::snapshot::UndoResult, String> {
     // Undo touches the filesystem so we route it through the dangerous-tool
     // gate. The frontend mints the token after a confirmation modal. Bound
     // to a synthetic "undo_last" marker so a token from another family
-    // can't be replayed here.
+    // can't be replayed here. Only the entry the confirmation showed
+    // (`expected`, from `agent_list_undo`) is reverted.
     verify_bound("agent_undo_last", &approval, ApprovalPayload::default())?;
-    tokio::task::spawn_blocking(agent::snapshot::undo_last)
+    tokio::task::spawn_blocking(move || agent::snapshot::undo_newest(expected))
         .await
         .map_err(|e| e.to_string())?
 }

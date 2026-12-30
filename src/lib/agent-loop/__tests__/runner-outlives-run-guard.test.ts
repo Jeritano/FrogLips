@@ -15,6 +15,8 @@ const { writeMock, clipboardMock } = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentWriteFile: writeMock,
     agentClipboardSet: clipboardMock,

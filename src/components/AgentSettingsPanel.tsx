@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from "react";
 import { McpSettings } from "./McpSettings";
 import { CustomBackendsSettings } from "./CustomBackendsSettings";
 import { ErrorBar } from "./ErrorBar";
+import { WriteFoldersRow } from "./WriteFoldersRow";
 import {
   useSettingsField,
   useUpdateSettings,
@@ -244,6 +245,7 @@ export function AgentSettingsPanel({
         message={workspaceErr}
         onDismiss={onDismissWorkspaceErr ?? (() => undefined)}
       />
+      <WriteFoldersRow />
       {showAdvanced && (
         <div className="agent-settings-row">
           <span className="agent-settings-label">
@@ -310,9 +312,9 @@ export function AgentSettingsPanel({
           <span className="agent-settings-hint">
             Off by default. Mouse and keyboard actions need macOS
             Accessibility, and screenshots need Screen Recording (System
-            Settings → Privacy &amp; Security). Each Computer Use click, drag,
-            scroll, typing or key-press action asks for confirmation, each
-            time. Screenshots go to the
+            Settings → Privacy &amp; Security). Each Computer Use screenshot,
+            click, drag, scroll, typing or key-press action asks for
+            confirmation, each time. Screenshots go to the
             model you are using: with a cloud model (Ollama Cloud, OpenRouter,
             a remote custom backend) each one is sent to that provider. macOS
             keeps the Accessibility and Screen Recording permissions until you

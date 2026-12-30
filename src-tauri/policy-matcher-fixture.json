@@ -1,5 +1,5 @@
 {
-  "_comment": "Cross-language parity fixture for the policy glob matcher (security-manifest dedup, Step 5). policy.rs matches_pattern and runner.ts matchesPolicyPattern are intentionally TWIN CODE (not merged) — this fixture is the contract that keeps them in lockstep. Both the Rust test (policy.rs) and the TS test (security-manifest-snapshot.test.ts) load THIS file and assert the verdict. Add a case once; both languages must agree.",
+  "_comment": "Cross-language parity fixture for the policy glob matcher (security-manifest dedup, Step 5). policy.rs matches_pattern and runner.ts matchesPolicyPattern are intentionally TWIN CODE (not merged) — this fixture is the contract that keeps them in lockstep. Both the Rust test (policy.rs) and the TS test (security-manifest-snapshot.test.ts) load THIS file and assert the verdict. Add a case once; both languages must agree. `expect` holds for deny and allow rules alike; a case with `deny` and `allow` holds one verdict for each (deny rules compare names as macOS does, allow rules fold ASCII case only).",
   "cases": [
     { "path": "anything", "pattern": "*", "expect": true },
     { "path": "", "pattern": "", "expect": false },
@@ -21,6 +21,15 @@
     { "path": ".env", "pattern": ".env", "expect": true },
     { "path": "path/to/.env", "pattern": ".env", "expect": true },
     { "path": ".ENV", "pattern": ".env", "expect": true },
-    { "path": "path/to/.Env", "pattern": ".env", "expect": true }
+    { "path": "path/to/.Env", "pattern": ".env", "expect": true },
+    { "path": "Ma\u212Aefile", "pattern": "Makefile", "deny": true, "allow": false },
+    { "path": "proj/\u017Fecrets/a", "pattern": "secrets/", "deny": true, "allow": false },
+    { "path": "con\uFB01g/prod.yml", "pattern": "config/", "deny": true, "allow": false },
+    { "path": "pa\u00DF", "pattern": "pass", "deny": true, "allow": false },
+    { "path": "PA\u1E9E", "pattern": "pass", "deny": true, "allow": false },
+    { "path": "caf\u00E9.txt", "pattern": "cafe\u0301.txt", "deny": true, "allow": false },
+    { "path": "notes/x.\u212AEY", "pattern": "*.key", "deny": true, "allow": false },
+    { "path": "Ma\u212Aefile", "pattern": "Makefile2", "expect": false },
+    { "path": "\u017Fecretsx/a", "pattern": "secrets/", "expect": false }
   ]
 }

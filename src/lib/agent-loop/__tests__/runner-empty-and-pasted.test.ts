@@ -10,6 +10,8 @@ const writeMock = vi.hoisted(() => vi.fn(async () => undefined));
 const existsMock = vi.hoisted(() => vi.fn(async () => ({ exists: false })));
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     agentWriteFile: writeMock,
     agentFileExists: existsMock,
     settingsGet: vi.fn(async () => ({ saved_apis: [] })),

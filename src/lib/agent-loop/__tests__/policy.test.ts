@@ -19,6 +19,8 @@ describe("normalizePolicyPath (L2 — TS/Rust parity)", () => {
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The program on Ollama's port passes the native check.
+      ollamaListenerCheck: vi.fn(async () => undefined),
       // The daemon reports the test model as running on this Mac.
       modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
       agentRunShell: vi.fn(async () => ({
@@ -189,6 +191,42 @@ describe("policyDecisionFor", () => {
     // A true sibling sharing a prefix is NOT denied.
     expect(
       policyDecisionFor(policy, "write_file", { path: "public/index.html" }),
+    ).toBe("needs-confirm");
+  });
+
+  it("denies a new name spelled with characters macOS reads as a denied one", () => {
+    const policy: ProjectPolicy = {
+      allowed_write_paths: ["Makefile", "secrets/", "config/"],
+      denied_write_paths: ["Makefile", "secrets/", "config/", "pass"],
+    };
+    for (const path of [
+      "Ma\u212Aefile",
+      "/w/proj/\u017Fecrets/a",
+      "con\uFB01g/prod.yml",
+      "pa\u00DF",
+    ]) {
+      expect(policyDecisionFor(policy, "write_file", { path }, "normal", "/w/proj"), path).toBe(
+        "denied",
+      );
+      expect(policyDecisionFor(policy, "make_dir", { path }, "normal", "/w/proj"), path).toBe(
+        "denied",
+      );
+    }
+    // Removing a folder that holds a denied entry spelled another way.
+    const nested: ProjectPolicy = { denied_write_paths: ["\u017Frc/secrets/"] };
+    expect(
+      policyDecisionFor(nested, "delete_path", { path: "SRC", recursive: true }, "normal", "/w"),
+    ).toBe("denied");
+    // A fold never widens an allow rule: the lookalike is not auto-approved.
+    const allowOnly: ProjectPolicy = {
+      allowed_write_paths: ["Makefile"],
+      source_path: "/Users/u/.config/froglips/policy.json",
+    };
+    expect(policyDecisionFor(allowOnly, "write_file", { path: "Makefile" }, "normal", "/w")).toBe(
+      "auto",
+    );
+    expect(
+      policyDecisionFor(allowOnly, "write_file", { path: "Ma\u212Aefile" }, "normal", "/w"),
     ).toBe("needs-confirm");
   });
 

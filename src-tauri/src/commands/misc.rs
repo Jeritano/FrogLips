@@ -145,9 +145,9 @@ pub fn reveal_log_dir(app: tauri::AppHandle) -> Result<(), String> {
 ///   * the joined path is canonicalized and must stay UNDER the canonical
 ///     corpus root (defeats `..` traversal and symlink escape); and
 ///   * a path that canonicalizes into a protected/credential location
-///     (`~/.ssh`, the Keychain dir, …) is refused via `is_protected_read_path`,
-///     matching the ingest-time confinement so an indexed-then-moved symlink
-///     can't be reopened into a protected file; and
+///     (`~/.ssh`, the Keychain dir, …), or that search withholds, is
+///     refused via `rag::withheld`, matching the ingest-time confinement so
+///     an indexed-then-moved symlink can't be reopened into a protected file; and
 ///   * the real file must be a regular file of a type RAG ingests.
 ///
 /// Byte-range jump (`RagHit.start_byte`) is NOT honored: there is no portable
@@ -187,8 +187,9 @@ pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), S
             anyhow::bail!("resolved path escapes the corpus root");
         }
         // Never reopen into a protected/credential location even if a
-        // workspace-internal symlink canonicalized there.
-        if crate::agent::is_protected_read_path(&target) {
+        // workspace-internal symlink canonicalized there, nor a file search
+        // withholds.
+        if crate::rag::withheld(&root_canon, &target) {
             anyhow::bail!("path is in a protected location");
         }
         let regular = std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file());
@@ -335,7 +336,7 @@ fn settings_summary_for_bundle(s: &settings::Settings) -> serde_json::Value {
         .map(|p| match url::Url::parse(p.trim()) {
             Ok(u) => {
                 let host = u.host_str().unwrap_or("");
-                let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                let loopback = crate::net::is_loopback_host(host);
                 json!({
                     "scheme": u.scheme(),
                     "loopback": loopback,
@@ -1003,6 +1004,22 @@ fn validate_settings_patch(
     Ok(())
 }
 
+/// Refuses a settings patch that changes the folders commands may write to:
+/// only the native folder picker adds one (`agent_write_folders_add`).
+fn write_folders_kept(
+    before: &Option<Vec<String>>,
+    after: &Option<Vec<String>>,
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    Err(
+        "Folders commands may write to are added with the Add folder button in Agent \
+         settings, which asks you to pick the folder."
+            .into(),
+    )
+}
+
 /// Settings a window other than the main one may change: view preferences
 /// only. Everything else (servers, keys, backends, tools) is set from main.
 const SECONDARY_WINDOW_SETTINGS: &[&str] = &["hardware_profile", "model_options", "simple_mode"];
@@ -1046,8 +1063,9 @@ pub fn settings_set(
     // write can't clobber this one (lost update). MED (2026-05-29).
     let _guard = settings::lock_for_update();
     let proxy_before = crate::net::proxy_url();
-    let mut current = serde_json::to_value(settings::load_for_update().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let stored = settings::load_for_update().map_err(|e| e.to_string())?;
+    let write_folders = stored.agent_write_folders.clone();
+    let mut current = serde_json::to_value(stored).map_err(|e| e.to_string())?;
     if let Some(c) = current.as_object_mut() {
         for (k, v) in patch_obj {
             c.insert(k.clone(), v.clone());
@@ -1055,6 +1073,7 @@ pub fn settings_set(
     }
     let mut updated: settings::Settings =
         serde_json::from_value(current).map_err(|e| e.to_string())?;
+    write_folders_kept(&write_folders, &updated.agent_write_folders)?;
     // Only a patch that names the proxy changes it; other saves keep it.
     if patch_obj.contains_key("web_proxy") {
         crate::net::set_proxy(updated.web_proxy.clone());
@@ -1311,6 +1330,21 @@ fn open_conversation_window_impl<R: tauri::Runtime>(
         .build()
         .map_err(|e| e.to_string())?;
     Ok(label)
+}
+
+#[cfg(test)]
+mod write_folder_patch_tests {
+    use super::write_folders_kept;
+
+    #[test]
+    fn a_settings_patch_cannot_add_or_change_a_write_folder() {
+        let one = Some(vec!["/Users/x/work".to_string()]);
+        assert!(write_folders_kept(&None, &None).is_ok());
+        assert!(write_folders_kept(&one, &one).is_ok());
+        assert!(write_folders_kept(&None, &one).is_err());
+        assert!(write_folders_kept(&one, &Some(vec!["/".to_string()])).is_err());
+        assert!(write_folders_kept(&one, &None).is_err());
+    }
 }
 
 #[cfg(test)]

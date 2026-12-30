@@ -57,6 +57,9 @@ const MAIN_ONLY: &[&str] = &[
     "app_update_install",
     // Writes to any path the save dialog returns, with no tool approval.
     "roundtable_save_file",
+    // What commands may write to is chosen in Settings only.
+    "agent_write_folders_add",
+    "agent_write_folders_remove",
 ];
 
 #[test]

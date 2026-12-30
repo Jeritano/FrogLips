@@ -1,9 +1,6 @@
 import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { registerRemoteOllamaModels } from "./model-locality";
-import {
-  UNKNOWN_PROVENANCE,
-  parseProvenance,
-} from "./agent-loop/outside-text";
+import { storedProvenance } from "./agent-loop/outside-text";
 
 /** Message for a command this window is not allowed to call. */
 export const MAIN_WINDOW_ONLY =
@@ -170,6 +167,8 @@ export interface ApprovalPayload {
   asked?: boolean;
   /** Shell and code: the person approved that this call may use Ollama's API. */
   use_ollama?: boolean;
+  /** Shell, code and background tasks: the run has Full access. */
+  full_access?: boolean;
   /** Page loads: the person approved this address of a web app on this Mac. */
   local_app?: boolean;
   /** File writes: the person approved creating the `.env` files among them. */
@@ -315,6 +314,7 @@ import type {
   RagIngestReport,
   ReadResult,
   ScreenshotResult,
+  CuInputApp,
   CuScreenshotResult,
   GatewayStatus,
   SearchResult,
@@ -324,8 +324,10 @@ import type {
   ServerStatus,
   LlmpmServeStatus,
   ShellOpts,
+  WriteReach,
   SandboxStatus,
   ShellResult,
+  WriteFolder,
   SystemInfo,
   SkillFull,
   SkillSummary,
@@ -695,10 +697,10 @@ export const api = {
           /* drop */
         }
       }
-      if (typeof rawRecord === "string" && rawRecord.length > 0) {
-        // A record that cannot be read names no sites.
-        out.provenance = parseProvenance(rawRecord) ?? UNKNOWN_PROVENANCE;
-      }
+      // A record that cannot be read names no sites; a reply without a usable
+      // one counts as written from outside content.
+      const record = storedProvenance(m.role, rawRecord);
+      if (record) out.provenance = record;
       return out;
     });
   },
@@ -883,6 +885,7 @@ export const api = {
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
         asked: opts?.asked === true || undefined,
         use_ollama: opts?.use_ollama === true || undefined,
+        full_access: opts?.full_access === true || undefined,
         read_only: opts?.read_only === true || undefined,
       }),
     }),
@@ -890,6 +893,15 @@ export const api = {
     invoke<void>("agent_cancel_shell", { opId }),
   /** Whether the shell sandbox is in force, and why not when it is off. */
   agentSandboxStatus: () => invoke<SandboxStatus>("agent_sandbox_status"),
+  /** The folders the person added that sandboxed commands may write to. */
+  agentWriteFoldersList: () =>
+    invoke<WriteFolder[]>("agent_write_folders_list"),
+  /** Opens the native folder picker; the folder the person picks is added
+   *  when commands may write there. Unchanged when they cancel. */
+  agentWriteFoldersAdd: () =>
+    invoke<WriteFolder[]>("agent_write_folders_add"),
+  agentWriteFoldersRemove: (path: string) =>
+    invoke<WriteFolder[]>("agent_write_folders_remove", { path }),
   agentRunCode: async (
     language: string,
     code: string,
@@ -897,20 +909,27 @@ export const api = {
     opId?: string,
     allowUnsandboxed?: boolean,
     useOllama?: boolean,
+    reach: WriteReach = {},
   ) =>
     invoke<ShellResult>("agent_run_code", {
       language,
       code,
-      timeoutSecs: timeoutSecs ?? null,
+      opts: {
+        timeout_secs: timeoutSecs,
+        allow_unsandboxed: allowUnsandboxed,
+        use_ollama: useOllama === true || undefined,
+        asked: reach.asked === true || undefined,
+        full_access: reach.fullAccess === true || undefined,
+      } satisfies ShellOpts,
       opId: opId ?? null,
-      allowUnsandboxed: allowUnsandboxed ?? null,
-      useOllama: useOllama === true || null,
       // Approval bound to language+code (same fields the Rust side hashes).
       approval: await mintApproval("agent_run_code", {
         command: code,
         text: language,
         unsandboxed: allowUnsandboxed === true || undefined,
         use_ollama: useOllama === true || undefined,
+        asked: reach.asked === true || undefined,
+        full_access: reach.fullAccess === true || undefined,
       }),
     }),
   // `newEnv`: a person approved creating this `.env` file with this content.
@@ -1071,6 +1090,8 @@ export const api = {
   agentListUndo: () =>
     invoke<
       Array<{
+        /** What `agentUndoLast` is given to revert this entry. */
+        id: number;
         path: string;
         kind: string;
         taken_at_ms: number;
@@ -1080,7 +1101,9 @@ export const api = {
         moved_from?: string;
       }>
     >("agent_list_undo"),
-  agentUndoLast: async () =>
+  /** Revert the newest undo entry when it is `expected` (an id from
+   *  `agentListUndo`); refused when a newer change was recorded since. */
+  agentUndoLast: async (expected: number) =>
     invoke<{
       path: string;
       kind: string;
@@ -1091,7 +1114,10 @@ export const api = {
       moved_from?: string;
       /** What the undo could not do, when it did only part of the change back. */
       note?: string;
-    }>("agent_undo_last", { approval: await mintApproval("agent_undo_last") }),
+    }>("agent_undo_last", {
+      approval: await mintApproval("agent_undo_last"),
+      expected,
+    }),
   agentGitStatus: (path?: string) =>
     invoke<GitResult>("agent_git_status", { path: path ?? null }),
   agentGitDiff: (path?: string, staged?: boolean) =>
@@ -1205,18 +1231,33 @@ export const api = {
       }),
     });
   },
-  agentCuType: async (text: string) =>
+  /** Type into app `target` (the pid the approval named); the token binds both. */
+  agentCuType: async (text: string, target: number) =>
     invoke<unknown>("agent_cu_type", {
       text,
-      approval: await mintApproval("agent_cu_type", { text }),
+      target,
+      approval: await mintApproval("agent_cu_type", { text: `${target}|${text}` }),
     }),
-  agentCuKey: async (keys: string) =>
+  /** Press keys in app `target` (the pid the approval named); the token binds both. */
+  agentCuKey: async (keys: string, target: number) =>
     invoke<unknown>("agent_cu_key", {
       keys,
-      approval: await mintApproval("agent_cu_key", { text: keys }),
+      target,
+      approval: await mintApproval("agent_cu_key", { text: `${target}|${keys}` }),
     }),
   agentCuCursorPosition: () =>
     invoke<unknown>("agent_cu_cursor_position"),
+  /** Read-only: the app typing and keys would go to, for the approval to name.
+   *  Rejects with the reason when there is none. */
+  agentCuInputTarget: () => invoke<CuInputApp>("agent_cu_input_target"),
+  /** Read-only: the app a click at each screenshot point reaches. Rejects
+   *  when input may not be sent or a Froglips window that does not step
+   *  aside is the front one at a point; with `drag`, the two points are a drag's ends and its whole path is checked. */
+  agentCuPointOwners: (points: [number, number][], drag = false) =>
+    invoke<string[]>("agent_cu_point_owners", {
+      points: points.map(([x, y]) => [Math.round(x), Math.round(y)]),
+      drag,
+    }),
 
   /* ── Messaging gateway (run the agent over chat platforms; v1 Telegram) ──
    * Bot token stored Keychain-side via messagingSetToken; the renderer never
@@ -1234,10 +1275,16 @@ export const api = {
   messagingStop: (channel: string) =>
     invoke<void>("messaging_stop", { channel }),
   messagingStatus: () => invoke<GatewayStatus[]>("messaging_status"),
-  /** `sender` is the allowed user whose message opened the conversation; the
-   *  reply is refused if that sender or the channel was removed meanwhile. */
-  messagingSend: (channel: string, target: string, sender: string, text: string) =>
-    invoke<void>("messaging_send", { channel, target, sender, text }),
+  /** Answers the inbound message `replyTo` from `sender`; the reply is
+   *  refused if that sender or the channel was removed meanwhile, or the
+   *  message no longer qualifies for an answer there. */
+  messagingSend: (
+    channel: string,
+    target: string,
+    sender: string,
+    replyTo: string,
+    text: string,
+  ) => invoke<void>("messaging_send", { channel, target, sender, replyTo, text }),
 
   agentClipboardGet: async () =>
     invoke<string>("agent_clipboard_get", {
@@ -1285,14 +1332,22 @@ export const api = {
       line: line ?? null,
       approval: await mintApproval("agent_open_path_in_editor", { path }),
     }),
-  agentApplescriptRun: async (script: string, allowUnsandboxed?: boolean) =>
+  agentApplescriptRun: async (
+    script: string,
+    allowUnsandboxed?: boolean,
+    reach: WriteReach = {},
+  ) =>
     invoke<ShellResult>("agent_applescript_run", {
       script,
       allowUnsandboxed: allowUnsandboxed ?? null,
+      asked: reach.asked === true || null,
+      fullAccess: reach.fullAccess === true || null,
       // Payload-bind the script body.
       approval: await mintApproval("agent_applescript_run", {
         script,
         unsandboxed: allowUnsandboxed === true || undefined,
+        asked: reach.asked === true || undefined,
+        full_access: reach.fullAccess === true || undefined,
       }),
     }),
   agentCallApi: async (input: {
@@ -1413,21 +1468,25 @@ export const api = {
   // through the same command-bound approval gate.
   // `asked`: a person approved this exact command in the dialog (bound into
   // the token, as for agent_run_shell). `useOllama`: and that it may use Ollama.
+  // `fullAccess`: the run has Full access.
   taskCreate: async (
     command: string,
     cwd?: string,
     asked?: boolean,
     useOllama?: boolean,
+    fullAccess?: boolean,
   ) =>
     invoke<TaskInfo>("task_create", {
       command,
       cwd: cwd ?? null,
       asked: asked === true || null,
       useOllama: useOllama === true || null,
+      fullAccess: fullAccess === true || null,
       approval: await mintApproval("task_create", {
         command,
         asked: asked === true || undefined,
         use_ollama: useOllama === true || undefined,
+        full_access: fullAccess === true || undefined,
       }),
     }),
   taskStatus: (id: string) => invoke<TaskInfo>("task_status", { id }),
@@ -1506,6 +1565,9 @@ export const api = {
   ollamaStatus: () => invoke<"running" | "stopped" | "absent">("ollama_status"),
   ollamaServiceStatus: () =>
     invoke<OllamaServiceStatus>("ollama_service_status"),
+  /** Rejects with the reason when the program on Ollama's port is not the
+   *  Ollama Froglips trusts; resolves when it is or when nothing listens. */
+  ollamaListenerCheck: () => invoke<void>("ollama_listener_check"),
 
   // MCP (Model Context Protocol)
   mcpStartServer: async (
@@ -1513,6 +1575,7 @@ export const api = {
     command: string,
     args?: string[],
     env?: Record<string, string>,
+    envFiles?: string[],
   ) => {
     // mcp_start_server spawns an arbitrary subprocess with
     // arbitrary args + env — full user-level RCE if abused. Bind the
@@ -1532,6 +1595,7 @@ export const api = {
       command,
       args: args ?? null,
       env: env ?? null,
+      envFiles: envFiles && envFiles.length > 0 ? envFiles : null,
       approval,
     });
   },

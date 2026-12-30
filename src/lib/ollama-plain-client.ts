@@ -45,7 +45,9 @@ export async function* streamOllamaPlain(
   messages: Message[],
   opts: OllamaPlainOpts = {},
 ): AsyncGenerator<ChatChunk> {
-  // Ollama Cloud models while a proxy is set: see inference-gate.ts.
+  await fitOllamaWindow(model, opts.numCtx);
+  // The program on Ollama's port, and Ollama Cloud models while a proxy is
+  // set: see inference-gate.ts. After the wait above, right before the request.
   await admitOllamaCloudChat(model, {
     askPerson: opts.askPerson,
     signal: opts.signal,
@@ -66,7 +68,6 @@ export async function* streamOllamaPlain(
   // Only when the user chose a level.
   const think = ollamaThink(model);
   if (think !== undefined) body.think = think;
-  await fitOllamaWindow(model, opts.numCtx);
   const payload = JSON.stringify(body);
 
   const to = withInactivityTimeout(

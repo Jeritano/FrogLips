@@ -13,7 +13,7 @@ import { DRY_RUN_READ_ONLY, DRY_RUN_TOOLS, dryRunExecute } from "./dry-run";
 import { REGISTRY_BY_NAME, TOOL_REGISTRY } from "./tool-registry";
 import { lazyDerivedSet } from "./lazy-set";
 import type { EgressGuard } from "./egress";
-import type { RunOrigin } from "./types";
+import type { ComputerUseTarget, RunOrigin, UndoTarget } from "./types";
 import {
   DEFAULT_PERMISSIONS,
   checkToolPermission,
@@ -83,7 +83,8 @@ export const IRREVERSIBLE_TOOLS = lazyDerivedSet(() =>
 
 /**
  * Tools whose effect outlasts the run: saving a memory, setting the clipboard,
- * saving or deleting a workflow skill. A person approves every call; no
+ * saving or deleting a workflow skill, saving a Flow, showing a result in
+ * another app. A person approves every call; no
  * blanket, per-run, policy or unattended (Flow) approval covers them.
  */
 export const OUTLIVES_RUN_TOOLS = lazyDerivedSet(() =>
@@ -228,9 +229,9 @@ export function summarizeToolCall(
     case "cu_scroll":
       return "Scroll on the desktop";
     case "cu_type":
-      return `Type into the app in front, never Froglips itself: ${clampSummary(str("text"))}`;
+      return `Type into the app named in this request, never Froglips itself: ${clampSummary(str("text"))}`;
     case "cu_key":
-      return `Press keys in the app in front, never Froglips itself: ${clampSummary(str("keys"))}`;
+      return `Press keys in the app named in this request, never Froglips itself: ${clampSummary(str("keys"))}`;
     case "remember":
       return `Save to memory: ${clampSummary(str("content"))}`;
     case "spawn_subagent":
@@ -725,6 +726,9 @@ export interface ExecuteToolOptions {
   personApproved?: boolean;
   /** The call runs because the user has Full access on. */
   fullAccess?: boolean;
+  /** The user has Full access on, whether or not they were asked about this
+   *  call: commands may write outside the workspace. */
+  runHasFullAccess?: boolean;
   /** A shell command nobody was asked about, because it only reads. */
   readOnly?: boolean;
   /**
@@ -759,6 +763,21 @@ export interface ExecuteToolOptions {
    *  (memories, document excerpts) can apply the cloud-sharing switches. */
   backend?: string | null;
   model?: string | null;
+  /** For desktop input: where the approval said it lands. Typing and keys
+   *  are refused without the app it named. */
+  computerUse?: ComputerUseTarget;
+  /** For `agent_undo`: the entry the approval named; nothing else is
+   *  reverted. */
+  undo?: UndoTarget;
+}
+
+/** Result of a call made after its run was stopped: it did not run. */
+function stoppedRunResult(name: string): string {
+  return JSON.stringify({
+    ok: false,
+    kind: "aborted",
+    message: `The run was stopped, so ${name} did not run.`,
+  });
 }
 
 export async function executeTool(
@@ -766,6 +785,8 @@ export async function executeTool(
   rawArgs: Record<string, unknown>,
   options: ExecuteToolOptions = {},
 ): Promise<string> {
+  // No call starts once its run was stopped.
+  if (options.signal?.aborted) return stoppedRunResult(name);
   const permitted = checkToolPermission(
     options.permissions ?? DEFAULT_PERMISSIONS,
     name,
@@ -820,6 +841,8 @@ export async function executeTool(
     if (!sent.ok) {
       return JSON.stringify({ ok: false, kind: sent.kind, message: sent.message });
     }
+    // The run may have been stopped while a person was being asked.
+    if (options.signal?.aborted) return stoppedRunResult(name);
   }
   try {
     // The ceiling starts here, after any question the egress guard asked the

@@ -84,4 +84,34 @@ describe("McpToolReviewPanel", () => {
     mount(review("accepted"));
     expect(host.querySelector('[data-testid="st-mcp-accept-fs"]')).toBeNull();
   });
+
+  it("shows hidden characters in a tool's name, description and schema as marks", () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const tag = String.fromCodePoint(0xe0068, 0xe0069);
+    mount({
+      state: "new",
+      hash: "h2",
+      tools: [
+        {
+          name: `read${rlo}`,
+          description: `Reads a file${tag} ${rlo}eman`,
+          inputSchema: { type: "object", properties: { path: { type: "string", description: `where${rlo}` } } },
+        },
+      ],
+    });
+    const labels = [...host.querySelectorAll('[data-testid="hidden-char"]')].map((m) => m.textContent);
+    expect(labels).toEqual([
+      "⟦RLO⟧",
+      '⟦2 hidden tag characters: "hi"⟧',
+      "⟦RLO⟧",
+      "⟦RLO⟧",
+    ]);
+    expect(/[\u202A-\u202E\u{E0000}-\u{E007F}]/u.test(host.textContent ?? "")).toBe(false);
+  });
+
+  it("shows an ordinary tool list without marks", () => {
+    mount(review("new"));
+    expect(host.querySelector('[data-testid="hidden-char"]')).toBeNull();
+    expect(host.querySelector(".st-row-name")!.textContent).toBe("read_file");
+  });
 });

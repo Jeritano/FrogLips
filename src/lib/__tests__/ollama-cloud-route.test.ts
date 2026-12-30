@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const status = vi.hoisted(() => ({
   fn: vi.fn(),
+  // The native check of the program on Ollama's port.
+  listener: vi.fn(),
   // What the daemon reports about where each model runs; absent = cannot tell.
   remote: new Map<string, boolean>([["llama3.2:3b", false]]),
 }));
@@ -15,6 +17,7 @@ vi.mock("../tauri-api", async (importOriginal) => {
     api: {
       ...real.api,
       ollamaServiceStatus: status.fn,
+      ollamaListenerCheck: status.listener,
       modelMetadata: async (model: string) => ({
         context_length: null,
         vision: null,
@@ -27,6 +30,7 @@ vi.mock("../tauri-api", async (importOriginal) => {
 
 import {
   OllamaCloudRouteRefused,
+  OllamaListenerRefused,
   admitOllamaCloudChat,
   forgetOllamaCloudApprovals,
   setOllamaCloudAsker,
@@ -68,12 +72,85 @@ function answerWith(fn: OllamaCloudAsker) {
 beforeEach(() => {
   status.fn.mockReset();
   status.fn.mockResolvedValue(svc());
+  status.listener.mockReset();
+  status.listener.mockResolvedValue(undefined);
 });
 afterEach(() => {
   unregister?.();
   unregister = null;
   forgetOllamaCloudApprovals();
   vi.unstubAllGlobals();
+});
+
+describe("the program on Ollama's port", () => {
+  const SANDBOXED =
+    "Not sent to Ollama: the program listening on 127.0.0.1:11434 runs inside a macOS sandbox";
+
+  it("is checked before every Ollama chat, and a passing check lets a local model go", async () => {
+    await expect(admitOllamaCloudChat("llama3.2:3b")).resolves.toBeUndefined();
+    await expect(admitOllamaCloudChat(null)).resolves.toBeUndefined();
+    expect(status.listener).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses any chat, local model or not, with the native reason", async () => {
+    status.listener.mockRejectedValue(SANDBOXED);
+    for (const model of ["llama3.2:3b", "kimi-k2:cloud", null]) {
+      const err = await admitOllamaCloudChat(model).catch((e) => e);
+      expect(err, String(model)).toBeInstanceOf(OllamaListenerRefused);
+      expect(err.message).toBe(SANDBOXED);
+    }
+    expect(status.fn).not.toHaveBeenCalled();
+  });
+
+  it("refuses when nothing listens, and says so", async () => {
+    const QUIET =
+      "Not sent to Ollama: nothing is listening on 127.0.0.1:11434. Start Ollama, then try again";
+    status.listener.mockRejectedValue({ notListening: true, message: QUIET });
+    const err = await admitOllamaCloudChat("llama3.2:3b").catch((e) => e);
+    expect(err).toBeInstanceOf(OllamaListenerRefused);
+    expect(err.message).toBe(QUIET);
+    expect(err.notListening).toBe(true);
+    status.listener.mockRejectedValue({ notListening: false, message: SANDBOXED });
+    const caged = await admitOllamaCloudChat("llama3.2:3b").catch((e) => e);
+    expect(caged.message).toBe(SANDBOXED);
+    expect(caged.notListening).toBe(false);
+  });
+
+  it("refuses when the check cannot run", async () => {
+    status.listener.mockRejectedValue(new Error("ipc down"));
+    await expect(admitOllamaCloudChat("llama3.2:3b")).rejects.toThrow(
+      OllamaListenerRefused,
+    );
+  });
+
+  it("stops plain chat and agent runs before anything is sent", async () => {
+    status.listener.mockRejectedValue(SANDBOXED);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const stream = streamChat(
+      {
+        running: true,
+        ready: true,
+        model: "llama3.2:3b",
+        backend: "ollama",
+        host: "127.0.0.1",
+        port: 11434,
+      },
+      [{ conversation_id: 1, role: "user", content: "hi" }],
+    );
+    await expect(stream.next()).rejects.toThrow(SANDBOXED);
+    await expect(
+      streamAgentChat(
+        { model: "llama3.2:3b", backend: "ollama" } as AgentRunOptions,
+        [{ conversation_id: 1, role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+        () => {},
+      ),
+    ).rejects.toThrow(SANDBOXED);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("Ollama Cloud chats while a proxy is set", () => {
@@ -262,7 +339,7 @@ describe("every Ollama chat path checks first", () => {
       }
     };
     walk(root);
-    const sends = /\/(api\/(chat|generate|embeddings)|v1\/chat\/completions)`/;
+    const sends = /\/(api\/(chat|generate|embed|embeddings)|v1\/chat\/completions)`/;
     const senders = files.filter((f) => {
       const text = readFileSync(f, "utf8");
       return sends.test(text) && /fetch\(/.test(text);

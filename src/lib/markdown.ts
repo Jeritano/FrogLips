@@ -11,6 +11,15 @@ import plaintext from "highlight.js/lib/languages/plaintext";
 import createDOMPurify from "dompurify";
 import { ownValue } from "./own-key";
 import { extensionForLang } from "./unsaved-code";
+import {
+  countHiddenChars,
+  hasDirectionChars,
+  hasHiddenChars,
+  revealHiddenChars,
+  stripDirectionChars,
+  type RevealScope,
+} from "./hidden-text";
+import { CODE_MARK_TITLE, HIDDEN_MARK_CLASS, TEXT_MARK_TITLE } from "./copy-text";
 // KaTeX (the ~260 KB typesetter + its ~270 KB of bundled fonts/CSS) is loaded
 // LAZILY — see the "Lazy KaTeX" section below. A static `import katex from
 // "katex"` here would drag the whole library + stylesheet into the synchronous
@@ -599,6 +608,91 @@ export function chipifyCitations(root: HTMLElement | DocumentFragment): void {
   }
 }
 
+/* ── Hidden characters in code and text ─────────────────────────────────── */
+//
+// Code is what people copy and run, so in code blocks and inline code every
+// character the shared hidden-text rule removes (bidi controls, zero-width,
+// tag and control characters) is taken out of the text and shown in its place
+// as a mark drawn by CSS from `data-hidden`. In the rest of a message the
+// characters that change the order text is drawn in get the same marks, so
+// prose is drawn in the order it is stored. Marks are not text, so what is
+// shown is what Copy, Save and a selection take, in that order.
+
+/** Text nodes under `node`, in document order. */
+function textNodesUnder(node: Node, out: Text[] = []): Text[] {
+  for (const child of Array.from(node.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) out.push(child as Text);
+    else if (child.nodeType === Node.ELEMENT_NODE) textNodesUnder(child, out);
+  }
+  return out;
+}
+
+/** Swap `node` for its text with the characters `scope` covers as marks. */
+function markHiddenIn(node: Text, scope: RevealScope, title: string): void {
+  const doc = node.ownerDocument ?? document;
+  const frag = doc.createDocumentFragment();
+  for (const part of revealHiddenChars(node.nodeValue ?? "", scope)) {
+    if (!part.hidden) {
+      frag.appendChild(doc.createTextNode(part.text));
+      continue;
+    }
+    const mark = doc.createElement("span");
+    mark.className = HIDDEN_MARK_CLASS;
+    mark.setAttribute("data-hidden", part.text);
+    mark.setAttribute("title", title);
+    frag.appendChild(mark);
+  }
+  node.parentNode?.replaceChild(frag, node);
+}
+
+/**
+ * Replace hidden characters in every `code` element under `root` with marks,
+ * and note on each `code` how many it held (`data-hidden-chars`).
+ *
+ * Exported for unit tests — production code should use `renderMarkdown`.
+ */
+export function revealHiddenInCode(root: HTMLElement | DocumentFragment): void {
+  for (const code of Array.from(root.querySelectorAll("code"))) {
+    let count = 0;
+    for (const node of textNodesUnder(code)) {
+      const text = node.nodeValue ?? "";
+      if (!hasHiddenChars(text)) continue;
+      count += countHiddenChars(text);
+      markHiddenIn(node, "all", CODE_MARK_TITLE);
+    }
+    if (count > 0) code.setAttribute("data-hidden-chars", String(count));
+  }
+}
+
+/**
+ * Replace the characters that change the order text is drawn in with marks,
+ * in every text node under `root` outside `pre` and `code`.
+ *
+ * Exported for unit tests — production code should use `renderMarkdown`.
+ */
+export function revealDirectionInText(root: HTMLElement | DocumentFragment): void {
+  const nodes: Text[] = [];
+  collectTextNodes(root, nodes);
+  for (const node of nodes) {
+    if (hasDirectionChars(node.nodeValue ?? "")) markHiddenIn(node, "direction", TEXT_MARK_TITLE);
+  }
+}
+
+/** `text` escaped as HTML, with the characters `scope` covers shown as the
+ *  same marks. */
+function revealedHtml(text: string, scope: RevealScope = "all"): string {
+  const any = scope === "all" ? hasHiddenChars(text) : hasDirectionChars(text);
+  if (!any) return escapeHtml(text);
+  const title = scope === "all" ? CODE_MARK_TITLE : TEXT_MARK_TITLE;
+  return revealHiddenChars(text, scope)
+    .map((p) =>
+      p.hidden
+        ? `<span class="${HIDDEN_MARK_CLASS}" data-hidden="${escapeHtml(p.text).replace(/"/g, "&quot;")}" title="${title}"></span>`
+        : escapeHtml(p.text),
+    )
+    .join("");
+}
+
 /* ── Code-block header post-processor ───────────────────────────────────── */
 //
 // Runs AFTER DOMPurify, same as chipifyCitations. Wraps each fenced
@@ -635,6 +729,15 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     const label = doc.createElement("span");
     label.className = "code-lang";
     label.textContent = lang;
+    // Code that held hidden characters says so in its header.
+    const hidden = Number(code.getAttribute("data-hidden-chars") ?? 0);
+    const badge = hidden > 0 ? doc.createElement("span") : null;
+    if (badge) {
+      badge.className = "code-hidden-badge";
+      badge.textContent = `${hidden} hidden character${hidden === 1 ? "" : "s"}`;
+      badge.title =
+        "This code held characters that do not show or that change the order text is drawn in. Each is shown as a mark and left out when you copy or save the code.";
+    }
     // Button group: soft-wrap toggle, Save, Copy. All handled by the
     // delegated listener in MessageList — no inline handlers.
     const actions = doc.createElement("span");
@@ -661,6 +764,7 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
     actions.appendChild(dlBtn);
     actions.appendChild(btn);
     header.appendChild(label);
+    if (badge) header.appendChild(badge);
     header.appendChild(actions);
     pre.replaceWith(wrapper);
     wrapper.appendChild(header);
@@ -874,7 +978,10 @@ function texWithinBounds(
 }
 
 const katexCache = new Map<string, string>();
-function renderTex(tex: string, display: boolean): string {
+/** Typeset `source`. The result holds none of the characters that reorder
+ *  text, whether the source holds them or a command such as \char builds them. */
+function renderTex(source: string, display: boolean): string {
+  const tex = stripDirectionChars(source);
   const key = (display ? "D:" : "I:") + tex;
   const hit = katexCache.get(key);
   if (hit !== undefined) return hit;
@@ -903,7 +1010,7 @@ function renderTex(tex: string, display: boolean): string {
     html = texPlaceholder(tex, display);
   } else {
     try {
-      html = katexMod.renderToString(tex, settings);
+      html = stripDirectionChars(katexMod.renderToString(tex, settings));
     } catch {
       // Non-parse failures (e.g. stack exhaustion) fall back to raw TeX.
       html = texPlaceholder(tex, display);
@@ -1328,7 +1435,7 @@ function tooComplexForMarkdown(text: string): boolean {
 
 /** Escaped plain-text rendering used when markdown cannot be rendered. */
 function plainTextHtml(md: string): string {
-  return `<pre class="md-plain-fallback">${escapeHtml(md)}</pre>`;
+  return `<pre class="md-plain-fallback">${revealedHtml(md)}</pre>`;
 }
 
 interface PreparedMarkdown {
@@ -1380,6 +1487,8 @@ function renderPrepared({ text, segments }: PreparedMarkdown): string {
   const container = document.createElement("div");
   container.innerHTML = sanitized;
   chipifyCitations(container);
+  revealHiddenInCode(container);
+  revealDirectionInText(container);
   wrapCodeBlocks(container);
   renderMathPlaceholders(container, segments);
   return container.innerHTML;
@@ -1439,11 +1548,11 @@ function renderUserProse(text: string): string {
   USER_INLINE_CODE_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = USER_INLINE_CODE_RE.exec(text)) !== null) {
-    if (m.index > last) out += escapeHtml(text.slice(last, m.index));
-    out += "<code>" + escapeHtml(m[2]) + "</code>";
+    if (m.index > last) out += revealedHtml(text.slice(last, m.index), "direction");
+    out += "<code>" + revealedHtml(m[2]) + "</code>";
     last = m.index + m[0].length;
   }
-  if (last < text.length) out += escapeHtml(text.slice(last));
+  if (last < text.length) out += revealedHtml(text.slice(last), "direction");
   return out;
 }
 

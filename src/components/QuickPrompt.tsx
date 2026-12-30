@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { logDiag } from "../lib/diagnostics";
+import { shownText } from "../lib/copy-text";
+import { VisibleText } from "./VisibleText";
 
 /**
  * Menu-bar quick prompt. Strict ephemeral — no persistence, no history.
@@ -147,7 +149,7 @@ export function QuickPrompt() {
 
   async function copyReply() {
     try {
-      await navigator.clipboard.writeText(reply);
+      await navigator.clipboard.writeText(shownText(reply));
     } catch {
       /* best effort */
     }
@@ -157,7 +159,7 @@ export function QuickPrompt() {
     // Strict v1.3: no auto-message-creation. The main window toasts via
     // `quick-prompt-completed`; here the reply is copied and ours hides.
     try {
-      await navigator.clipboard.writeText(reply);
+      await navigator.clipboard.writeText(shownText(reply));
     } catch (err) {
       logDiag({
         level: "info",
@@ -218,7 +220,7 @@ export function QuickPrompt() {
             <div className="quick-error">{err}</div>
           ) : (
             <pre className="quick-reply-text">
-              {reply || (phase === "streaming" ? "…" : "(empty)")}
+              {reply ? <VisibleText text={reply} /> : phase === "streaming" ? "…" : "(empty)"}
             </pre>
           )}
           {(phase === "done" || phase === "error") && (

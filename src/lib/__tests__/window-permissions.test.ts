@@ -32,6 +32,8 @@ const MAIN_ONLY = new Set([
   "app_update_install",
   // Writes to any path the save dialog returns, with no tool approval.
   "roundtable_save_file",
+  "agent_write_folders_add",
+  "agent_write_folders_remove",
 ]);
 
 function resolveImport(from: string, spec: string): string | null {

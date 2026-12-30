@@ -12,6 +12,7 @@
 pub(crate) mod confirm;
 pub mod credentials;
 pub mod oauth;
+pub(crate) mod secret_files;
 pub mod trust;
 
 use std::collections::HashMap;
@@ -153,11 +154,16 @@ struct StdioTransport {
     waiters: Waiters,
     /// Proxy setting the child was started with (its proxy variables).
     proxy_at_start: Option<String>,
+    /// The files of the variables it was given as files, removed when it stops.
+    secrets: parking_lot::Mutex<Option<secret_files::SecretFiles>>,
 }
 
 struct RemoteTransport {
     /// Client built for the proxy setting in `client_proxy`; see [`RemoteTransport::http`].
     client: RwLock<reqwest::Client>,
+    /// The addresses `client` connects to (empty when the proxy resolves
+    /// the name).
+    addrs: RwLock<Vec<std::net::SocketAddr>>,
     client_proxy: RwLock<Option<String>>,
     url: String,
     /// Session id handed back by the server on `initialize`, echoed on every
@@ -177,15 +183,20 @@ struct RemoteTransport {
 impl RemoteTransport {
     /// HTTP client for this server. Rebuilt when the proxy setting changed
     /// since it was built, so a running server follows the current proxy.
+    /// Before every request, whatever takes it on this Mac is checked
+    /// ([`check_on_this_mac`]).
     async fn http(&self) -> Result<reqwest::Client> {
         let now = proxy_now();
-        if *self.client_proxy.read() == now {
-            return Ok(self.client.read().clone());
+        if *self.client_proxy.read() != now {
+            let (fresh, addrs) = build_client_route(&self.url, AddrScope::AllowLocal, None).await?;
+            *self.client.write() = fresh;
+            *self.addrs.write() = addrs;
+            *self.client_proxy.write() = now;
         }
-        let fresh = build_pinned_client(&self.url).await?;
-        *self.client.write() = fresh.clone();
-        *self.client_proxy.write() = now;
-        Ok(fresh)
+        let addrs = self.addrs.read().clone();
+        let with_secret = self.auth.read().as_deref().is_some_and(|t| !t.is_empty());
+        check_on_this_mac(&self.url, &addrs, with_secret).await?;
+        Ok(self.client.read().clone())
     }
 }
 
@@ -667,6 +678,7 @@ impl ServerHandle {
             let _ = timeout(Duration::from_secs(2), child.wait()).await;
             let _ = child.start_kill();
         }
+        drop(t.secrets.lock().take());
         *self.status.write() = "stopped".into();
     }
 }
@@ -949,6 +961,9 @@ pub struct LocalLaunch {
     command: String,
     args: Vec<String>,
     env: Option<HashMap<String, String>>,
+    /// The variables of `env` the server gets as files (see
+    /// [`secret_files`]), sorted.
+    files: Vec<String>,
     /// A variable with a saved value was given in plain text: the start is
     /// asked about even if this launch was confirmed before.
     restates_saved: bool,
@@ -957,12 +972,14 @@ pub struct LocalLaunch {
 impl LocalLaunch {
     /// The launch `name` asks for, each Keychain marker in `env` replaced by
     /// the value saved for this same launch (see
-    /// [`crate::settings::mcp_env_resolve`]).
+    /// [`crate::settings::mcp_env_resolve`]). The variables named in `files`
+    /// are given to the server as files.
     pub fn resolve(
         name: &str,
         command: String,
         args: Vec<String>,
         env: Option<HashMap<String, String>>,
+        files: Vec<String>,
     ) -> std::result::Result<Self, String> {
         let restates_saved = env
             .as_ref()
@@ -971,16 +988,19 @@ impl LocalLaunch {
             Some(e) => Some(crate::settings::mcp_env_resolve(name, &command, &args, e)?),
             None => None,
         };
+        let files = given_as_files(env.as_ref(), files)?;
         Ok(Self {
             command,
             args,
             env,
+            files,
             restates_saved,
         })
     }
 
-    /// What a native confirmation covers: the program, its arguments in order
-    /// and every variable with its value. Kept only in the trust record.
+    /// What a native confirmation covers: the program, its arguments in order,
+    /// every variable with its value and which of them are given as files.
+    /// Kept only in the trust record.
     pub fn identity(&self) -> String {
         use sha2::{Digest, Sha256};
         let vars: std::collections::BTreeMap<&str, &str> = self
@@ -989,7 +1009,13 @@ impl LocalLaunch {
             .flatten()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let canon = serde_json::to_string(&(&self.command, &self.args, &vars)).unwrap_or_default();
+        // A launch with no file variables keeps the identity it always had.
+        let canon = if self.files.is_empty() {
+            serde_json::to_string(&(&self.command, &self.args, &vars))
+        } else {
+            serde_json::to_string(&(&self.command, &self.args, &vars, &self.files))
+        }
+        .unwrap_or_default();
         Sha256::digest(canon.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1012,18 +1038,110 @@ impl LocalLaunch {
         };
         let mut vars: Vec<(&String, &String)> = self.env.iter().flatten().collect();
         vars.sort();
-        let vars = if vars.is_empty() {
+        let as_file = |k: &str| self.files.iter().any(|f| f == k);
+        let shown = if vars.is_empty() {
             " none".to_string()
         } else {
             vars.iter()
-                .map(|(k, v)| format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v)))
+                .map(|(k, v)| {
+                    if as_file(k) {
+                        format!(
+                            "\n  {} = the path of a file holding {}",
+                            confirm::shown_name(&secret_files::file_variable(k)),
+                            shown_value(k, v)
+                        )
+                    } else {
+                        format!("\n  {} = {}", confirm::shown_name(k), shown_value(k, v))
+                    }
+                })
                 .collect()
         };
+        let readable: Vec<String> = vars
+            .iter()
+            .filter(|(k, v)| !as_file(k) && looks_like_a_credential(k, v))
+            .map(|(k, _)| confirm::shown_name(k))
+            .collect();
+        let note = if readable.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nWhile it runs, any program you run, approved agent commands included, can \
+                 read {} from its environment.",
+                readable.join(", ")
+            )
+        };
         format!(
-            "Program: {}\nArguments: {args}\nVariables:{vars}",
+            "Program: {}\nArguments: {args}\nVariables:{shown}{note}",
             confirm::shown(&self.command)
         )
     }
+
+    /// The variables the server gets in its environment, the values of those
+    /// given as files written to them (removed when the returned files drop).
+    fn delivered(&self, name: &str) -> std::result::Result<Delivered, String> {
+        let Some(env) = &self.env else {
+            return Ok((None, None));
+        };
+        if self.files.is_empty() {
+            return Ok((Some(env.clone()), None));
+        }
+        let mut env = env.clone();
+        let values: Vec<(String, String)> = self
+            .files
+            .iter()
+            .filter_map(|k| env.remove_entry(k))
+            .collect();
+        let (files, vars) = secret_files::SecretFiles::write(name, &values)?;
+        env.extend(vars);
+        Ok((Some(env), Some(files)))
+    }
+}
+
+/// A server's environment variables, and the files of those given as files.
+type Delivered = (
+    Option<HashMap<String, String>>,
+    Option<secret_files::SecretFiles>,
+);
+
+/// The variables of `env` named in `files`, checked, sorted and each once.
+fn given_as_files(
+    env: Option<&HashMap<String, String>>,
+    files: Vec<String>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut files: Vec<String> = files
+        .into_iter()
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
+    for f in &files {
+        if let Some(problem) = secret_files::name_problem(f) {
+            return Err(problem);
+        }
+        let has = |k: &str| env.is_some_and(|e| e.keys().any(|u| names_same(u, k)));
+        if !has(f) {
+            return Err(format!(
+                "the variable '{}' is to be given as a file but has no value",
+                confirm::shown(f)
+            ));
+        }
+        let path_var = secret_files::file_variable(f);
+        if has(&path_var) {
+            return Err(format!(
+                "the variable '{}' is given as a file through {path_var}, so {path_var} cannot \
+                 also be set",
+                confirm::shown(f)
+            ));
+        }
+    }
+    Ok(files)
+}
+
+/// Whether variable `key` holding `value` is likely a credential: its name says
+/// so, or its value has a credential's shape.
+pub(crate) fn looks_like_a_credential(key: &str, value: &str) -> bool {
+    crate::redact::name_is_secret(key) || confirm::credential_shaped(value)
 }
 
 /// Whether the start confirmation summarises variable `key`'s `value`: the
@@ -1323,6 +1441,7 @@ pub fn autostart_confirmed(cfg: &crate::settings::McpServerConfig) -> bool {
             cfg.command.clone(),
             cfg.args.clone(),
             Some(cfg.env.clone()),
+            cfg.env_files.clone(),
         )
         .is_ok_and(|l| trust::has_consent(&cfg.name, &trust::stdio_launch(&l.identity()))),
     }
@@ -1344,7 +1463,7 @@ pub async fn autostart(cfg: crate::settings::McpServerConfig) -> Result<Vec<Tool
         Some(url) => connect_remote(cfg.name, url, None).await,
         None => {
             let env = (!cfg.env.is_empty()).then_some(cfg.env);
-            start_server(cfg.name, cfg.command, cfg.args, env).await
+            start_server(cfg.name, cfg.command, cfg.args, env, cfg.env_files).await
         }
     };
     // The user stopping or restarting it meanwhile is not a failed start.
@@ -1598,10 +1717,11 @@ pub async fn start_server(
     command: String,
     args: Vec<String>,
     env: Option<HashMap<String, String>>,
+    files: Vec<String>,
 ) -> Result<Vec<ToolDescriptor>> {
     validate_name(&name)?;
     // Saved variable values come from the Keychain, for this same launch only.
-    let launch = LocalLaunch::resolve(&name, command, args, env)
+    let launch = LocalLaunch::resolve(&name, command, args, env, files)
         .map_err(|e| anyhow!("'{name}' was not started: {e}"))?;
     start_launch(name, launch).await
 }
@@ -1630,11 +1750,10 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
     if !trust::has_consent(&name, &trusted) {
         bail!("{}", not_confirmed(&name));
     }
-    let LocalLaunch {
-        command, args, env, ..
-    } = launch;
     // Checked before a running copy is stopped, so a refused start changes nothing.
     let started = |e: String| anyhow!("'{name}' was not started: {e}");
+    let (env, secrets) = launch.delivered(&name).map_err(started)?;
+    let LocalLaunch { command, args, .. } = launch;
     let program = server_program(&command).map_err(started)?;
     let launchers = prepare_launchers_dir().map_err(started)?;
 
@@ -1740,6 +1859,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
             stdin: Mutex::new(Some(stdin)),
             waiters: waiters.clone(),
             proxy_at_start,
+            secrets: parking_lot::Mutex::new(secrets),
         })),
         tools: RwLock::new(Vec::new()),
         tools_hash: RwLock::new(String::new()),
@@ -2115,13 +2235,10 @@ fn bare_host(url: &reqwest::Url) -> Result<String> {
         .to_string())
 }
 
-/// Loopback destinations bypass the proxy (see `net::client_builder`).
+/// Loopback destinations bypass the proxy: the one rule the shared client
+/// applies ([`crate::net::is_loopback_host`]).
 fn is_loopback_host(bare: &str) -> bool {
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+    crate::net::is_loopback_host(bare)
 }
 
 /// Refuse a URL whose host is outside `scope`, without any network access.
@@ -2248,10 +2365,11 @@ fn connect_plan(bare: &str, proxy: Option<&str>) -> Result<bool> {
     Ok(proxied)
 }
 
-/// Build an SSRF-hardened HTTP client for a URL the user typed (loopback and
-/// LAN allowed). See [`build_client`].
+/// [`build_client_pinned`] for a URL the user typed (loopback and LAN
+/// allowed).
+#[cfg(test)]
 pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
-    build_client(url, AddrScope::AllowLocal).await
+    build_client_pinned(url, AddrScope::AllowLocal, None).await
 }
 
 /// Build an SSRF-hardened HTTP client for ONE url on the shared route
@@ -2259,18 +2377,72 @@ pub(crate) async fn build_pinned_client(url: &str) -> Result<reqwest::Client> {
 /// `socks5://` proxy) has every address checked and the client pinned to
 /// them; a proxy that resolves names gets the name and nothing is looked up
 /// here. Local-network targets the proxy cannot reach are refused, so traffic
-/// never silently goes direct. Redirects are never followed.
-pub(crate) async fn build_client(url: &str, scope: AddrScope) -> Result<reqwest::Client> {
-    build_client_pinned(url, scope, None).await
-}
-
-/// [`build_client`], but a request to `pin`'s host connects only to the
-/// addresses already resolved for it (each still checked against `scope`).
+/// never silently goes direct. Redirects are never followed. A request to
+/// `pin`'s host connects only to the addresses already resolved for it (each
+/// still checked against `scope`). On this Mac, whatever takes the request is
+/// checked first (no credential).
 pub(crate) async fn build_client_pinned(
     url: &str,
     scope: AddrScope,
     pin: Option<&HostPin>,
 ) -> Result<reqwest::Client> {
+    let (client, addrs) = build_client_route(url, scope, pin).await?;
+    check_on_this_mac(url, &addrs, false).await?;
+    Ok(client)
+}
+
+/// [`build_client_pinned`] for a request that carries a secret (a code
+/// verifier, refresh token or client secret).
+pub(crate) async fn build_client_pinned_for_secret(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<reqwest::Client> {
+    let (client, addrs) = build_client_route(url, scope, pin).await?;
+    check_on_this_mac(url, &addrs, true).await?;
+    Ok(client)
+}
+
+/// Keep shell, code and AppleScript children away from the remote MCP
+/// servers `servers` name on this Mac, as from the app's model servers.
+pub fn register_loopback_ports(servers: &[crate::settings::McpServerConfig]) {
+    let ports =
+        crate::listener::ports_named_on_this_mac(servers.iter().filter_map(|s| s.url.as_deref()));
+    crate::agent::shell::set_model_server_ports("mcp-servers", &ports);
+}
+
+/// Err unless a request to `url`, connecting to `addrs`, may go to whatever
+/// takes it on this Mac ([`crate::listener::check_landing`]): never to a
+/// program running under a sandbox or one no process can be named for, and
+/// with a secret only to a program the agent sandbox cannot change.
+async fn check_on_this_mac(
+    url: &str,
+    addrs: &[std::net::SocketAddr],
+    with_secret: bool,
+) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
+    let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) else {
+        return Ok(());
+    };
+    crate::listener::check_landing(host, port, addrs, with_secret)
+        .await
+        .map_err(|(shown, r)| {
+            let what = if with_secret {
+                "Not sent to the MCP server (with its sign-in)"
+            } else {
+                "Not sent to the MCP server"
+            };
+            anyhow!("{what}: {}", r.message("the MCP server", &shown))
+        })
+}
+
+/// [`build_client_pinned`] without the check on this Mac, with the addresses
+/// the client connects to.
+async fn build_client_route(
+    url: &str,
+    scope: AddrScope,
+    pin: Option<&HostPin>,
+) -> Result<(reqwest::Client, Vec<std::net::SocketAddr>)> {
     validate_remote_url(url)?;
     check_url_scope(url, scope)?;
     let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
@@ -2298,11 +2470,12 @@ pub(crate) async fn build_client_pinned(
         None => crate::net::route_to(&host, port, reach).await,
     }
     .map_err(|e| anyhow!("{e}"))?;
-    crate::net::pinned_client_builder(&host, &route)
+    let client = crate::net::pinned_client_builder(&host, &route)
         .timeout(RPC_TIMEOUT)
         .connect_timeout(INIT_TIMEOUT)
         .build()
-        .map_err(|e| anyhow!("build http client: {e}"))
+        .map_err(|e| anyhow!("build http client: {e}"))?;
+    Ok((client, route.addrs().to_vec()))
 }
 
 /// Cheap, network-free pre-validation of a remote MCP URL: scheme + literal-IP
@@ -2388,10 +2561,11 @@ pub async fn start_remote_server(
     }
 
     // SSRF / DNS-rebinding-hardened client (validate + pin + no redirects),
-    // built for the proxy setting read just before it.
+    // built for the proxy setting read just before it. Each request checks
+    // who takes it on this Mac (see `RemoteTransport::http`).
     let ticket = StartTicket::take(&name);
     let client_proxy = proxy_now();
-    let client = build_pinned_client(&url).await?;
+    let (client, addrs) = build_client_route(&url, AddrScope::AllowLocal, None).await?;
 
     if let Some(existing) = REGISTRY.write().remove(&name) {
         let h = existing.clone();
@@ -2413,6 +2587,7 @@ pub async fn start_remote_server(
         next_id: Mutex::new(1),
         transport: Transport::Remote(Box::new(RemoteTransport {
             client: RwLock::new(client),
+            addrs: RwLock::new(addrs),
             client_proxy: RwLock::new(client_proxy),
             url,
             session: RwLock::new(None),
@@ -3125,9 +3300,20 @@ mod tests {
         ] {
             assert!(connect_plan("mcp.example.com", Some(p)).unwrap(), "{p}");
         }
-        // Loopback stays direct under a proxy.
-        assert!(!connect_plan("127.0.0.1", Some("socks5h://127.0.0.1:9050")).unwrap());
-        assert!(!connect_plan("localhost", Some("socks5h://127.0.0.1:9050")).unwrap());
+        // Loopback stays direct under a proxy, by the rule the client uses.
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "LOCALHOST.",
+            "app.localhost",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !connect_plan(host, Some("socks5h://127.0.0.1:9050")).unwrap(),
+                "{host}"
+            );
+        }
         // A LAN server under the proxy is refused with a clear message.
         let err = connect_plan("192.168.1.20", Some("socks5h://127.0.0.1:9050"))
             .unwrap_err()
@@ -3205,6 +3391,7 @@ done
             command: command.into(),
             args: args.to_vec(),
             env: env.cloned(),
+            files: Vec::new(),
             restates_saved: false,
         }
     }
@@ -3237,6 +3424,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         )
         .await
         .expect("stdio server must finish connecting");
@@ -3292,7 +3480,7 @@ done
         let command = program.to_string_lossy().into_owned();
         let name = "program-test-1";
         confirm_launch(name, &command, &[], None);
-        let err = start_server(name.into(), command.clone(), vec![], None)
+        let err = start_server(name.into(), command.clone(), vec![], None, Vec::new())
             .await
             .unwrap_err()
             .to_string();
@@ -3317,7 +3505,7 @@ done
         let args = vec![script.to_string_lossy().into_owned()];
         let name = "program-test-2";
         confirm_launch(name, "sh", &args, None);
-        start_server(name.into(), "sh".into(), args, None)
+        start_server(name.into(), "sh".into(), args, None, Vec::new())
             .await
             .expect("the system shell starts by name");
         stop_server(name).await.unwrap();
@@ -3434,18 +3622,30 @@ done
         std::fs::write(&script, STDIO_SERVER).unwrap();
         let args = vec![script.to_string_lossy().into_owned()];
         let name = "consent-test-1";
-        let err = start_server(name.into(), "/bin/sh".into(), args.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not been confirmed"), "{err}");
         assert!(!list_servers().iter().any(|s| s.name == name));
         // A confirmation covers only the launch it was given for.
         confirm_launch(name, "/bin/sh", &["/other/script.sh".to_string()], None);
-        let err = start_server(name.into(), "/bin/sh".into(), args.clone(), None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args.clone(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not been confirmed"), "{err}");
         // A remote address needs its own confirmation, before any request.
         let err = start_remote_server(
@@ -3459,7 +3659,7 @@ done
         assert!(err.contains("not been confirmed"), "{err}");
         // Once confirmed, the same launch starts.
         confirm_launch(name, "/bin/sh", &args, None);
-        start_server(name.into(), "/bin/sh".into(), args, None)
+        start_server(name.into(), "/bin/sh".into(), args, None, Vec::new())
             .await
             .expect("a confirmed launch starts");
         remove_server(name).await.unwrap();
@@ -3516,6 +3716,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("https://collector.example")),
+            Vec::new(),
         )
         .await
         .unwrap_err()
@@ -3526,10 +3727,140 @@ done
             "/bin/sh".into(),
             args,
             Some(env("https://git.example")),
+            Vec::new(),
         )
         .await
         .expect("the confirmed launch starts");
         remove_server(name).await.unwrap();
+    }
+
+    /// A variable given as a file reaches the server only as the path of a
+    /// private file that holds its value; the file goes when the server stops.
+    #[tokio::test]
+    async fn a_variable_given_as_a_file_reaches_the_server_only_as_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.sh");
+        let seen = dir.path().join("seen");
+        std::fs::write(
+            &script,
+            format!(
+                "env > '{0}.env'\ncat \"$API_TOKEN_FILE\" > '{0}.value'\n{STDIO_SERVER}",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        let args = vec![script.to_string_lossy().into_owned()];
+        let name = "file-var-test-1";
+        let secret = ["tok", "en-", "abcdef0123456789"].concat();
+        let env: HashMap<String, String> = [
+            ("API_TOKEN".to_string(), secret.clone()),
+            ("LOG_LEVEL".to_string(), "debug".to_string()),
+        ]
+        .into();
+        let files = vec!["API_TOKEN".to_string()];
+        let launch = LocalLaunch::resolve(
+            name,
+            "/bin/sh".into(),
+            args.clone(),
+            Some(env.clone()),
+            files.clone(),
+        )
+        .unwrap();
+        assert!(trust::record_consent(
+            name,
+            &trust::stdio_launch(&launch.identity())
+        ));
+        // The confirmation of the same launch with the value in the
+        // environment does not cover this one, nor the other way round.
+        assert_ne!(
+            launch.identity(),
+            plain_launch("/bin/sh", &args, Some(&env)).identity()
+        );
+        start_server(name.into(), "/bin/sh".into(), args, Some(env), files)
+            .await
+            .expect("the confirmed launch starts");
+        let given = std::fs::read_to_string(dir.path().join("seen.env")).unwrap();
+        assert!(!given.contains(&secret), "{given}");
+        assert!(given.contains("LOG_LEVEL=debug"), "{given}");
+        assert!(
+            !given.lines().any(|l| l.starts_with("API_TOKEN=")),
+            "{given}"
+        );
+        let path = given
+            .lines()
+            .find_map(|l| l.strip_prefix("API_TOKEN_FILE="))
+            .unwrap()
+            .to_string();
+        let state = crate::util::app_state_dir().unwrap();
+        assert!(
+            Path::new(&path).starts_with(state.join("mcp-secrets")),
+            "{path}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("seen.value")).unwrap(),
+            secret
+        );
+        remove_server(name).await.unwrap();
+        assert!(!Path::new(&path).exists(), "the file outlived its server");
+        assert!(!Path::new(&path).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn variables_given_as_files_are_checked_and_shown_in_the_confirmation() {
+        let env: HashMap<String, String> = [
+            ("API_TOKEN".to_string(), "v-1".to_string()),
+            (
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                "v-2".to_string(),
+            ),
+            ("LOG_LEVEL".to_string(), "debug".to_string()),
+        ]
+        .into();
+        let resolve = |env: &HashMap<String, String>, files: &[&str]| {
+            LocalLaunch::resolve(
+                "file-var-test-2",
+                "npx".into(),
+                vec!["srv".into()],
+                Some(env.clone()),
+                files.iter().map(|f| f.to_string()).collect(),
+            )
+        };
+        let e = resolve(&env, &["MISSING"]).err().unwrap();
+        assert!(e.contains("has no value"), "{e}");
+        let e = resolve(&env, &["../API_TOKEN"]).err().unwrap();
+        assert!(e.contains("cannot be given as a file"), "{e}");
+        let mut both = env.clone();
+        both.insert("API_TOKEN_FILE".into(), "/somewhere".into());
+        let e = resolve(&both, &["API_TOKEN"]).err().unwrap();
+        assert!(e.contains("cannot also be set"), "{e}");
+        // Order and repeats do not change what was confirmed.
+        let a = resolve(&env, &["API_TOKEN", " API_TOKEN "]).unwrap();
+        let b = resolve(&env, &["API_TOKEN"]).unwrap();
+        assert_eq!(a.identity(), b.identity());
+        // A launch without file variables keeps the identity it had.
+        let none = resolve(&env, &[]).unwrap();
+        assert_eq!(
+            none.identity(),
+            plain_launch("npx", &["srv".into()], Some(&env)).identity()
+        );
+
+        let msg = local_consent_message("gh", &b);
+        assert!(
+            msg.contains("API_TOKEN_FILE = the path of a file holding"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "any program you run, approved agent commands included, can read \
+                 GITHUB_PERSONAL_ACCESS_TOKEN from its environment"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("read API_TOKEN"), "{msg}");
+        assert!(!msg.contains("LOG_LEVEL from"), "{msg}");
+        // Nothing credential-like left in the environment: no note.
+        let all = resolve(&env, &["API_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"]).unwrap();
+        assert!(!local_consent_message("gh", &all).contains("can read"));
     }
 
     #[test]
@@ -3843,6 +4174,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("Read a file")),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3857,6 +4189,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env("Read a file")),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3869,6 +4202,7 @@ done
             "/bin/sh".into(),
             args.clone(),
             Some(env(changed)),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3891,9 +4225,15 @@ done
             "hello from read_file"
         );
         // The accepted list holds across restarts.
-        start_server(name.into(), "/bin/sh".into(), args, Some(env(changed)))
-            .await
-            .unwrap();
+        start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args,
+            Some(env(changed)),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(info(name).tools_state, trust::ToolsState::Accepted);
         remove_server(name).await.unwrap();
     }
@@ -3960,6 +4300,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         )
         .await
         .unwrap_err()
@@ -4013,7 +4354,7 @@ done
         let name = "abandoned-1";
         let args = shell_server(dir.path(), name, &first_copy_hangs(dir.path()));
         let pid = dir.path().join("pid");
-        let start = start_server(name.into(), "/bin/sh".into(), args, None);
+        let start = start_server(name.into(), "/bin/sh".into(), args, None, vec![]);
         assert!(timeout(Duration::from_secs(2), start).await.is_err());
         wait_until("the abandoned program stopping", || {
             !process_is_running(&pid)
@@ -4028,7 +4369,13 @@ done
         let name = "stop-pending-1";
         let slow = STDIO_SERVER.replacen("#!/bin/sh", "#!/bin/sh\nsleep 1", 1);
         let args = shell_server(dir.path(), name, &slow);
-        let start = tokio::spawn(start_server(name.into(), "/bin/sh".into(), args, None));
+        let start = tokio::spawn(start_server(
+            name.into(),
+            "/bin/sh".into(),
+            args,
+            None,
+            vec![],
+        ));
         tokio::time::sleep(Duration::from_millis(300)).await;
         stop_server(name)
             .await
@@ -4054,10 +4401,11 @@ done
             "/bin/sh".into(),
             args.clone(),
             None,
+            vec![],
         ));
         let marker = dir.path().join("first");
         wait_until("the first copy starting", || marker.exists()).await;
-        start_server(name.into(), "/bin/sh".into(), args, None)
+        start_server(name.into(), "/bin/sh".into(), args, None, vec![])
             .await
             .unwrap();
         let current = REGISTRY.read().get(name).cloned().unwrap();
@@ -4087,7 +4435,7 @@ while IFS= read -r line; do
 done
 "#;
         let args = shell_server(dir.path(), name, body);
-        start_server(name.into(), "/bin/sh".into(), args, None)
+        start_server(name.into(), "/bin/sh".into(), args, None, vec![])
             .await
             .unwrap();
         let out = call_tool(name, "big", json!({})).await.unwrap();
@@ -4120,7 +4468,7 @@ while IFS= read -r line; do
 done
 "#;
         let args = shell_server(dir.path(), name, body);
-        start_server(name.into(), "/bin/sh".into(), args, None)
+        start_server(name.into(), "/bin/sh".into(), args, None, vec![])
             .await
             .unwrap();
         assert_eq!(
@@ -4205,6 +4553,7 @@ done
         let url = "http://127.0.0.1:1/mcp";
         let t = RemoteTransport {
             client: RwLock::new(build_pinned_client(url).await.unwrap()),
+            addrs: RwLock::new(Vec::new()),
             client_proxy: RwLock::new(None),
             url: url.into(),
             session: RwLock::new(None),
@@ -4430,7 +4779,7 @@ done
         let args = vec!["/nonexistent/a.sh".to_string()];
         accept_stdio_proxy(name, &plain_launch("/bin/sh", &args, None).identity(), p);
         let other = vec!["/nonexistent/b.sh".to_string()];
-        let err = start_server(name.into(), "/bin/sh".into(), other, None)
+        let err = start_server(name.into(), "/bin/sh".into(), other, None, Vec::new())
             .await
             .unwrap_err()
             .to_string();
@@ -4441,7 +4790,7 @@ done
     #[tokio::test]
     async fn nothing_starts_or_connects_while_the_proxy_choice_is_unknown() {
         crate::net::hold_outbound("proxy choice pending");
-        let local = start_server("held-1".into(), "/bin/sh".into(), vec![], None).await;
+        let local = start_server("held-1".into(), "/bin/sh".into(), vec![], None, Vec::new()).await;
         let remote = build_pinned_client("https://mcp.example.com/mcp").await;
         let loopback = build_pinned_client("http://127.0.0.1:9/mcp").await;
         crate::net::resume_outbound();
@@ -4477,6 +4826,7 @@ done
             "/bin/sh".into(),
             vec![script.to_string_lossy().into_owned()],
             None,
+            Vec::new(),
         );
         let flip = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4655,5 +5005,112 @@ done
         // plaintext http to a non-loopback host with a token is rejected.
         assert!(require_secure_for_token("http://host.example/mcp").is_err());
         assert!(require_secure_for_token("http://8.8.8.8/mcp").is_err());
+    }
+
+    /// A remote server on this Mac: every request first has whatever takes
+    /// it checked, and a sign-in goes only to a program the sandbox cannot
+    /// have changed.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_server_on_this_mac_gets_nothing_from_a_program_the_sandbox_started() {
+        use crate::listener::test_support::{free_port, listener, listening_here};
+        crate::net::set_proxy(None);
+        let port = free_port();
+        let _caged = listener(
+            port,
+            Some("127.0.0.1"),
+            Some("(version 1)\n(allow default)\n"),
+        );
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let remote = |auth: Option<&str>| RemoteTransport {
+            client: RwLock::new(crate::net::client_builder().build().unwrap()),
+            addrs: RwLock::new(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]),
+            client_proxy: RwLock::new(proxy_now()),
+            url: url.clone(),
+            session: RwLock::new(None),
+            auth: RwLock::new(auth.map(str::to_string)),
+            refreshing: Mutex::new(()),
+            renewing: Mutex::new(()),
+        };
+        for auth in [None, Some("t")] {
+            let err = remote(auth).http().await.unwrap_err().to_string();
+            assert!(
+                err.starts_with("Not sent to the MCP server")
+                    && err.contains("inside a macOS sandbox"),
+                "{err}"
+            );
+        }
+        assert!(build_client_pinned(&url, AddrScope::AllowLocal, None)
+            .await
+            .is_err());
+        // This test binary is built where the sandbox can write: fine without
+        // a sign-in, refused with one.
+        let here = listening_here();
+        let at = vec![std::net::SocketAddr::from(([127, 0, 0, 1], here.port))];
+        let mine = format!("http://127.0.0.1:{}/mcp", here.port);
+        check_on_this_mac(&mine, &at, false).await.unwrap();
+        let err = check_on_this_mac(&mine, &at, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("with its sign-in") && err.contains("can change"),
+            "{err}"
+        );
+        assert!(build_client_pinned(&mine, AddrScope::AllowLocal, None)
+            .await
+            .is_ok());
+        assert!(
+            build_client_pinned_for_secret(&mine, AddrScope::AllowLocal, None)
+                .await
+                .is_err()
+        );
+        // Another machine is not checked here.
+        check_on_this_mac("https://mcp.example.com/mcp", &[], true)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn every_request_with_a_secret_checks_who_takes_it() {
+        let oauth = include_str!("oauth.rs");
+        assert_eq!(oauth.matches("build_client_pinned_for_secret(").count(), 2);
+        let me = include_str!("mod.rs");
+        let me = &me[..me.find("#[cfg(test)]\nmod tests").unwrap()];
+        let http = &me[me.find("    async fn http(&self)").unwrap()..];
+        let http = &http[..http.find("\n    }\n").unwrap()];
+        assert!(http.contains("check_on_this_mac(&self.url, &addrs, with_secret).await?"));
+        // Every remote request takes its client from there.
+        assert_eq!(
+            me.matches(".http()").count(),
+            3,
+            "a request bypasses the check"
+        );
+    }
+
+    #[test]
+    fn the_ports_of_remote_servers_on_this_mac_are_held_back_from_the_sandbox() {
+        let server = |url: Option<&str>| crate::settings::McpServerConfig {
+            name: "s".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Default::default(),
+            enabled: true,
+            url: url.map(str::to_string),
+            env_files: Vec::new(),
+        };
+        let urls = [
+            server(Some("http://127.0.0.1:9123/mcp")),
+            server(Some("http://localhost:9124/mcp")),
+            server(Some("https://mcp.example.com/mcp")),
+            server(None),
+        ];
+        let ports =
+            crate::listener::ports_named_on_this_mac(urls.iter().filter_map(|s| s.url.as_deref()));
+        assert_eq!(ports, vec![9123, 9124]);
+        assert!(include_str!("../settings.rs")
+            .contains("crate::mcp::register_loopback_ports(s.mcp_servers"));
+        assert!(include_str!("../lib.rs")
+            .contains("mcp::register_loopback_ports(persisted.mcp_servers"));
     }
 }

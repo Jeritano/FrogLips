@@ -141,13 +141,17 @@ pub async fn mlx_probe() -> bool {
         return false;
     };
     // Under the model server's own sandbox and offline environment.
-    let fut = crate::mlx_server::server_command(&program)
-        .arg("--help")
+    let mut cmd = crate::mlx_server::server_command(&program);
+    cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status();
+        .kill_on_drop(true);
+    let _leftovers = crate::mlx_server::Leftovers::of(&cmd);
+    if crate::mlx_server::start_alone(&mut cmd).is_err() {
+        return false;
+    }
+    let fut = cmd.status();
     match tokio::time::timeout(MLX_PROBE_TIMEOUT, fut).await {
         Ok(Ok(status)) => status.success(),
         _ => false,
@@ -166,6 +170,15 @@ async fn ollama_probe() -> bool {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }
+}
+
+/// Ok only when the program on Ollama's port may be sent a person's text
+/// (see `backend_process::verify_ollama_listener`); otherwise why not, and
+/// whether nothing listens there at all. The window calls this right before
+/// every request to Ollama that carries one.
+#[tauri::command]
+pub async fn ollama_listener_check() -> Result<(), crate::backend_process::OllamaRefusal> {
+    crate::backend_process::ollama_listener_verdict().await
 }
 
 /// Tri-state Ollama detection for the setup wizard: distinguishes a RUNNING

@@ -980,12 +980,15 @@ export function CardForm({
               the network (MCP tools aside). That check knows only some
               patterns, so other commands and code the card&apos;s tools
               allow, file deletes included, run without asking. The tools
-              that save a memory (<code>remember</code>), set the
-              clipboard (<code>clipboard_set</code>) or save or delete a skill
-              ask you about every call in a run you start, checked or not, and
-              are refused in scheduled runs. Unchecked: a run you start asks
-              you once, before it begins, to allow the other tools that need
-              approval for that run; scheduled runs refuse them.
+              that keep something after the run, saving a memory
+              (<code>remember</code>), setting the clipboard
+              (<code>clipboard_set</code>), showing you a result
+              (<code>open_result</code>), saving or deleting a skill and
+              saving a Flow (<code>create_flow</code>), ask you about every
+              call in a run you start, checked or not, and are refused in
+              scheduled runs. Unchecked: a run you start asks you once,
+              before it begins, to allow the other tools that need approval
+              for that run; scheduled runs refuse them.
             </p>
             {draft.needsReview !== true && (
               <CardApprovals
@@ -1450,12 +1453,12 @@ function TestCardSection({
         </small>
         {err && (
           <p className="wf-field-error" role="alert" data-testid="wf-test-error">
-            {err}
+            <VisibleText text={err} />
           </p>
         )}
         {(running || output || done) && (
           <pre className="wf-run-output" data-testid="wf-test-output">
-            {output || (running ? "Running…" : "(no output)")}
+            {output ? <VisibleText text={output} /> : running ? "Running…" : "(no output)"}
           </pre>
         )}
       </div>
@@ -2461,7 +2464,7 @@ function BranchPromptsInput({
 
 /** How a Flow handles a tool whose effect outlasts the run. */
 const NEEDS_PERSON_HINT =
-  "Keeps something after the run (a memory, the clipboard or a saved skill), " +
+  "Keeps something after the run (a memory, the clipboard, an opened result, a saved skill or a saved Flow), " +
   "so you approve every call yourself: a run you start asks you, with or " +
   "without auto-approve, and a scheduled run does not offer it.";
 

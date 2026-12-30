@@ -17,6 +17,7 @@ mod fixed;
 mod gguf;
 mod health;
 mod history;
+mod listener;
 mod logging;
 mod maintenance;
 mod mcp;
@@ -172,6 +173,14 @@ pub fn run() {
         .filter(|p| p.exists())
         .map(std::fs::read_to_string);
     let persisted = settings::load();
+    // The sandbox keeps away from the model servers saved backends name here.
+    custom_backend::register_loopback_ports(
+        persisted.custom_backends.as_deref().unwrap_or_default(),
+    );
+    mcp::register_loopback_ports(persisted.mcp_servers.as_deref().unwrap_or_default());
+    messaging::register_local_server_ports(&persisted.messaging);
+    #[cfg(feature = "browser-automation")]
+    agent::browser::reserve_devtools_port();
     // Apply the outbound proxy (if configured) before any HTTP client is built,
     // so every outbound request from this launch goes through it.
     net::set_proxy(persisted.web_proxy.clone());
@@ -191,6 +200,11 @@ pub fn run() {
     }
     // The Ollama service an earlier launch started may have another proxy.
     backend_process::ollama_check_at_launch();
+    // Folders the person added that sandboxed commands may write to.
+    agent::cage_writes::set_granted(persisted.agent_write_folders.as_deref().unwrap_or_default());
+    // Sandboxed processes an earlier run of the app left when it crashed.
+    std::thread::spawn(agent::cage::stop_orphans_at_start);
+    std::thread::spawn(mcp::secret_files::sweep_left_over);
     if let Some(ws) = persisted.workspace_root.clone() {
         match agent::restore_workspace_root(&ws) {
             Ok(resolved) => {
@@ -400,7 +414,7 @@ pub fn run() {
                 );
                 maintenance::light_boot_pass();
 
-                // LOW (2026-05-30): sweep abandoned `*.gguf.part` files left by
+                // Sweep abandoned `*.gguf.part` files left by
                 // interrupted GGUF downloads. No download is in flight in a
                 // fresh process, so any partial is orphaned. Off the first-
                 // paint path.
@@ -767,6 +781,9 @@ pub fn run() {
             commands::agent::mint_tool_approval,
             commands::agent::agent_run_shell,
             commands::agent::agent_sandbox_status,
+            commands::agent::agent_write_folders_list,
+            commands::agent::agent_write_folders_add,
+            commands::agent::agent_write_folders_remove,
             commands::agent::agent_run_code,
             commands::agent::agent_write_file,
             commands::agent::agent_write_files,
@@ -808,6 +825,8 @@ pub fn run() {
             commands::agent::agent_cu_type,
             commands::agent::agent_cu_key,
             commands::agent::agent_cu_cursor_position,
+            commands::agent::agent_cu_input_target,
+            commands::agent::agent_cu_point_owners,
             commands::agent::agent_clipboard_get,
             commands::agent::agent_clipboard_set,
             commands::agent::agent_open_app,
@@ -848,6 +867,7 @@ pub fn run() {
             commands::misc::setup_complete_get,
             commands::misc::setup_complete_set,
             commands::server::mlx_probe,
+            commands::server::ollama_listener_check,
             commands::server::ollama_status,
             commands::server::ollama_service_status,
             commands::models::native_supported,
@@ -985,6 +1005,8 @@ pub fn run() {
                 .await;
             });
             agent::fs_watcher::shutdown_all();
+            // Every sandboxed process this app started, detached ones too.
+            agent::cage::stop_all_at_exit();
             agent::kill_running_children();
         }
     });

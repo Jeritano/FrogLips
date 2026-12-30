@@ -18,13 +18,20 @@ import type {
 import type {
   AgentMetrics,
   AgentRunOptions,
+  ComputerUseTarget,
+  ConfirmContext,
   ConfirmDecision,
   Risk,
   ToolResult,
+  UndoTarget,
 } from "./types";
 import { TOOLS } from "./tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
+import { lookUpComputerUseTarget } from "./computer-targets";
+import { lookUpUndoTarget } from "./undo-target";
+import { RunTasks, tasksEndWithRun } from "./run-tasks";
 import {
+  COMPUTER_USE_TOOLS,
   DANGEROUS_TOOLS,
   classifyToolRisk,
   executeTool,
@@ -338,7 +345,11 @@ interface SkillContext {
 async function injectClaudeSkillsContext(
   msgs: Message[],
   conversationId: number,
-  { catalog, scratchpad }: { catalog: boolean; scratchpad: boolean },
+  {
+    catalog,
+    scratchpad,
+    pinnedBodies,
+  }: { catalog: boolean; scratchpad: boolean; pinnedBodies: boolean },
 ): Promise<SkillContext> {
   let enabled: Awaited<ReturnType<typeof api.claudeSkillList>>;
   try {
@@ -359,9 +370,11 @@ async function injectClaudeSkillsContext(
   // Union of the tool limits declared by injected pinned skills (null = none).
   let pinnedLimit: string[] | null = null;
 
-  const pinned = enabled.filter((s) => s.pinned);
+  // Pinned bodies go only to runs that ask for them; elsewhere a pinned
+  // skill is listed with the rest.
+  const pinned = pinnedBodies ? enabled.filter((s) => s.pinned) : [];
   // The list of other skills only helps a run that may load them.
-  const nonPinned = catalog ? enabled.filter((s) => !s.pinned) : [];
+  const nonPinned = catalog ? enabled.filter((s) => !pinned.includes(s)) : [];
 
   // Insert position: directly after the main system prompt that the
   // caller just unshifted. Using `splice` instead of `unshift` keeps the
@@ -464,7 +477,7 @@ const DENY_MESSAGE_BY_REASON: Record<string, string> = {
     "that need approval only when its \"Auto-approve\" box is ticked, and refuses " +
     "some even then, such as irreversible tools.",
   needs_person:
-    "Not run: a person must approve each such call (saving a memory or skill, the " +
+    "Not run: a person must approve each such call (saving a memory, skill or Flow, the " +
     "clipboard, opening a result, a new .env file, a web app on this Mac, or a program " +
     "that uses Ollama), and nobody answered for this run. " +
     "Do not retry it; report what it would have done instead.",
@@ -1200,13 +1213,15 @@ async function runLeasedAgentLoop(
   // is preserved. Failures here are non-fatal — a Rust IPC outage at
   // chat start logs a diag and the loop runs without skills.
   // Only callers that opt in (interactive chat, flow cards that list
-  // load_claude_skill) get skill context; remote and sub-runs do not.
+  // load_claude_skill) get skill context; remote and sub-runs do not. Pinned
+  // skills' full text goes only to interactive chat.
   // Imported skill text was written by whoever made the skill: the run holds
   // outside content from its first request on.
   const skillContext: SkillContext = opts.injectSkills
     ? await injectClaudeSkillsContext(msgs, opts.conversationId, {
         catalog: isToolPermitted(permissions, "load_claude_skill"),
         scratchpad: isToolPermitted(permissions, "workflow_set"),
+        pinnedBodies: opts.pinnedSkills === true,
       })
     : { injected: false, pinnedLimit: null };
   if (skillContext.injected) {
@@ -1245,6 +1260,8 @@ async function runLeasedAgentLoop(
     egressState,
   });
 
+  // Background tasks this run starts with nobody to approve them stop with it.
+  const runTasks = new RunTasks(tasksEndWithRun(opts));
   // Wrap the rest of the run in a try/finally so the session-metrics row is
   // written exactly once regardless of how we exit (completion, abort,
   // exception, or iteration-cap).
@@ -2237,18 +2254,41 @@ async function runLeasedAgentLoop(
           continue;
         }
 
+        // Desktop input: where it lands is named before anyone is asked, and
+        // input that would land on Froglips itself is refused.
+        let computerUse: ComputerUseTarget | undefined;
+        if (!dryRun && COMPUTER_USE_TOOLS.has(fnName)) {
+          const found = await lookUpComputerUseTarget(fnName, args);
+          if (!found.ok) {
+            refuse("computer_use", found.message);
+            continue;
+          }
+          computerUse = found.target;
+        }
+
+        // Undo: the change it reverts is named before anyone is asked, and
+        // only that change is reverted.
+        let undo: UndoTarget | undefined;
+        if (!dryRun && fnName === "agent_undo") {
+          const found = await lookUpUndoTarget();
+          if (!found.ok) {
+            refuse("undo_failed", found.message);
+            continue;
+          }
+          undo = found.target;
+        }
+
         if (needsConfirm || site.verdict === "ask") {
+          const context: ConfirmContext = {
+            ...(site.verdict === "ask" ? { egress: site.target } : {}),
+            ...(computerUse ? { computerUse } : {}),
+            ...(undo ? { undo } : {}),
+            ...(stop ? { fullAccessStop: stop } : {}),
+          };
           const decision: ConfirmDecision =
-            site.verdict === "ask"
-              ? await requestConfirmation(fnName, args, risk, {
-                  egress: site.target,
-                })
-              : await requestConfirmation(
-                  fnName,
-                  args,
-                  risk,
-                  stop ? { fullAccessStop: stop } : undefined,
-                );
+            Object.keys(context).length > 0
+              ? await requestConfirmation(fnName, args, risk, context)
+              : await requestConfirmation(fnName, args, risk);
           if (!decision.approve) {
             // Three deny paths the audit log must distinguish:
             //   - human clicked Deny       → reason: "user_deny"
@@ -2426,6 +2466,7 @@ async function runLeasedAgentLoop(
                   signal,
                   personApproved,
                   fullAccess: free,
+                  runHasFullAccess: full,
                   readOnly: runsReadOnly,
                   // Surfaced for tools that tag their output to a conversation.
                   // The runner already carries the active conversation id in
@@ -2444,9 +2485,12 @@ async function runLeasedAgentLoop(
                   // Run target, for the cloud-sharing checks in memory/RAG tools.
                   backend: opts.backend ?? "ollama",
                   model: opts.model,
+                  computerUse,
+                  undo,
                 }),
                 signal,
               );
+              runTasks.note(fnName, personApproved, result);
               // A skill with declared allowed tools narrows the run's gate,
               // intersected with the existing grant, whether it was loaded
               // directly or by a replayed workflow skill. Skill meta-tools
@@ -2800,5 +2844,6 @@ async function runLeasedAgentLoop(
     if (!opts.egressState) {
       rememberConversationContent(opts.conversationId, msgs, egressState);
     }
+    await runTasks.stopAll();
   }
 }

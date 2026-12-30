@@ -191,7 +191,7 @@ export interface RunWorkflowOptions extends RunScope {
   /**
    * Ask the person who started the run about one call of a tool only a person
    * may approve (OUTLIVES_RUN_TOOLS: a memory, the clipboard, a saved or
-   * deleted workflow skill). Only an explicit Allow runs the call, and the
+   * deleted workflow skill, a saved Flow). Only an explicit Allow runs the call, and the
    * answer covers that call alone. Absent (scheduled runs), those tools are not
    * offered to the cards and a call to one is refused.
    */

@@ -49,7 +49,7 @@ async fn fetch_me(base: &str, token: &str) -> Result<Value, String> {
     if token.trim().is_empty() {
         return Err("no token stored".into());
     }
-    let client = super::transport::http_client(15)?;
+    let client = super::transport::server_client(base, 15).await?;
     let resp = client
         .get(format!("{base}/api/v4/users/me"))
         .bearer_auth(token)
@@ -306,7 +306,7 @@ pub(crate) fn send_payload(target: &str, part: &str) -> Value {
 
 pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
     let base = server_base(fields)?;
-    let client = super::transport::http_client(30)?;
+    let client = super::transport::server_client(&base, 30).await?;
     let url = format!("{base}/api/v4/posts");
     for part in chunk(text, MAX_CHARS) {
         let resp = client
@@ -367,6 +367,27 @@ mod tests {
         let m = read_posted(&posted(p, "D", None), "bot", "frog").unwrap();
         assert!(m.is_direct);
         assert_eq!(m.text, "hello");
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_redirect_posts_or_lookups_elsewhere() {
+        use crate::net::test_support::{response, FakeServer};
+        let inside = FakeServer::start(|_| response("200 OK", b"{}")).await;
+        let to = format!("http://127.0.0.1:{}/hook", inside.port);
+        // A 307 would send the same body on to the new address.
+        let server = FakeServer::start(move |_| {
+            response(&format!("307 Temporary Redirect\r\nLocation: {to}"), b"")
+        })
+        .await;
+        let fields = json!({ "server_url": format!("http://127.0.0.1:{}", server.port) });
+        let _here = crate::listener::test_support::stand_in(server.port);
+        let refused = crate::messaging::transport::REDIRECT_REFUSED;
+        let e = send("t", &fields, "c1", "hello").await.unwrap_err();
+        assert!(e.contains(refused), "{e}");
+        let e = validate("t", &fields).await.unwrap_err();
+        assert!(e.contains(refused), "{e}");
+        assert_eq!(server.requests().len(), 2);
+        assert!(inside.requests().is_empty());
     }
 
     #[test]

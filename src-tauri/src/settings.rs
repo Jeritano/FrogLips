@@ -91,6 +91,10 @@ pub struct Settings {
     /// User-registered APIs the agent can call by name via `call_api`. Keys
     /// live in the Keychain (account "api:{id}"); never in chat.
     pub saved_apis: Option<Vec<SavedApi>>,
+    /// Folders the person added under Agent settings that the shell sandbox
+    /// lets commands write to, as full real paths. Only the native folder
+    /// picker adds one (`agent_write_folders_add`); a settings patch cannot.
+    pub agent_write_folders: Option<Vec<String>>,
     /// Max agent tool-turns per run. `None` → the runner default (80). The
     /// frontend clamps to [5, 400]. Raise for long multi-file builds.
     pub agent_max_iterations: Option<i64>,
@@ -435,6 +439,10 @@ pub struct McpServerConfig {
     /// native start fills in.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// The variables of `env` given to the server as files: it gets each one's
+    /// path in `<NAME>_FILE` instead of the value (see `mcp::secret_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: Vec<String>,
     /// Whether this server should be auto-started when the app launches.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1788,6 +1796,11 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
     }
     let text = serde_json::to_string_pretty(&on_disk).unwrap_or_else(|_| "{}".to_string());
     atomic_write(&p, text.as_bytes())?;
+    crate::custom_backend::register_loopback_ports(
+        s.custom_backends.as_deref().unwrap_or_default(),
+    );
+    crate::mcp::register_loopback_ports(s.mcp_servers.as_deref().unwrap_or_default());
+    crate::messaging::register_local_server_ports(&s.messaging);
     Ok(SaveOutcome { dropped, mcp_env })
 }
 
@@ -2543,6 +2556,7 @@ mod tests {
                 .collect(),
             enabled: true,
             url: None,
+            env_files: Vec::new(),
         }
     }
 

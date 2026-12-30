@@ -796,7 +796,7 @@ async fn format_file(tool: Tool, program: &Path, file: PathBuf) -> Result<Format
         .current_dir(stage.file.parent().unwrap_or(&stage.tree))
         .stdin(std::fs::File::open(stage.input()).map_err(io_err)?)
         .kill_on_drop(true);
-    let run = capped_output(cmd, MAX_WRITE_BYTES, true);
+    let run = capped_output(cmd, MAX_WRITE_BYTES, super::cage::Spawn::Caged);
     let (out, err, mut exit_code) = match tokio::time::timeout(FORMAT_TIMEOUT, run).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(io_err(e)),
@@ -861,6 +861,17 @@ mod tests {
         (t, root)
     }
 
+    /// Formatting records undo entries, so these tests hold the lock that
+    /// tests reading the shared undo stack hold.
+    fn with_undo_lock<T>(f: impl std::future::Future<Output = T>) -> T {
+        let _g = crate::agent::workspace::WS_TEST_LOCK.lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
     /// Stand-in formatter: prints what it was given, then the text it read.
     fn fake_tool(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join("fake-formatter");
@@ -881,66 +892,72 @@ echo "text=$(cat)""#;
         Ok((r, std::fs::read_to_string(&file).unwrap()))
     }
 
-    #[tokio::test]
-    async fn prettier_style_settings_are_applied_as_data() {
-        let (_t, root) = project();
-        std::fs::write(
-            root.join(".prettierrc"),
-            "semi: false\ntabWidth: 4\ntailwindConfig: ./x.js\noverrides:\n  - files: 'src/*.ts'\n    options: { singleQuote: true, parser: babel-ts }\n",
-        )
-        .unwrap();
-        let (r, text) = run_fake(&root, REPORT).await.unwrap();
-        assert_eq!(r.exit_code, 0, "{}", r.stderr);
-        assert!(text.contains(r#""semi":false"#), "{text}");
-        assert!(text.contains(r#""tabWidth":4"#), "{text}");
-        assert!(text.contains(r#""files":"src/*.ts""#), "{text}");
-        assert!(text.contains(r#""singleQuote":true"#), "{text}");
-        assert!(!text.contains("tailwindConfig"), "{text}");
-        assert!(text.contains("text=const a=1"), "{text}");
-        // Runs outside the project, and sees none of its files.
-        assert!(!text.contains(&format!("cwd={}", root.display())), "{text}");
-        assert!(text.contains("/tree/src/a.ts"), "{text}");
-        assert!(!text.contains("saw="), "{text}");
-        assert!(r.stdout.contains("formatted"));
-    }
-
-    #[tokio::test]
-    async fn a_package_json_without_prettier_settings_is_not_a_config() {
-        let (_t, root) = project();
-        std::fs::write(root.join("src/package.json"), r#"{"name":"x"}"#).unwrap();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"prettier":{"printWidth":100,"plugins":[]}}"#,
-        )
-        .unwrap();
-        let (_, text) = run_fake(&root, REPORT).await.unwrap();
-        assert!(text.contains(r#"config={"printWidth":100}"#), "{text}");
-    }
-
-    #[tokio::test]
-    async fn json5_and_empty_prettier_settings_are_read_like_prettier_reads_them() {
-        let (_t, root) = project();
-        std::fs::write(
-            root.join(".prettierrc.json5"),
-            "// team style\n{\n  semi: false, /* no semicolons */\n  'singleQuote': true,\n  tabWidth: 0x4,\n  plugins: [],\n}\n",
-        )
-        .unwrap();
-        let (r, text) = run_fake(&root, REPORT).await.unwrap();
-        assert_eq!(r.exit_code, 0, "{}", r.stderr);
-        assert!(text.contains(r#""semi":false"#), "{text}");
-        assert!(text.contains(r#""singleQuote":true"#), "{text}");
-        assert!(text.contains(r#""tabWidth":4"#), "{text}");
-        for (name, body) in [
-            (".prettierrc", ""),
-            (".prettierrc", "# nothing yet\n"),
-            (".prettierrc.json", " \n"),
-        ] {
+    #[test]
+    fn prettier_style_settings_are_applied_as_data() {
+        with_undo_lock(async {
             let (_t, root) = project();
-            std::fs::write(root.join(name), body).unwrap();
+            std::fs::write(
+                root.join(".prettierrc"),
+                "semi: false\ntabWidth: 4\ntailwindConfig: ./x.js\noverrides:\n  - files: 'src/*.ts'\n    options: { singleQuote: true, parser: babel-ts }\n",
+            )
+            .unwrap();
             let (r, text) = run_fake(&root, REPORT).await.unwrap();
-            assert_eq!(r.exit_code, 0, "{name:?} {body:?}: {}", r.stderr);
-            assert!(text.contains("config={}"), "{name:?} {body:?}: {text}");
-        }
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert!(text.contains(r#""semi":false"#), "{text}");
+            assert!(text.contains(r#""tabWidth":4"#), "{text}");
+            assert!(text.contains(r#""files":"src/*.ts""#), "{text}");
+            assert!(text.contains(r#""singleQuote":true"#), "{text}");
+            assert!(!text.contains("tailwindConfig"), "{text}");
+            assert!(text.contains("text=const a=1"), "{text}");
+            // Runs outside the project, and sees none of its files.
+            assert!(!text.contains(&format!("cwd={}", root.display())), "{text}");
+            assert!(text.contains("/tree/src/a.ts"), "{text}");
+            assert!(!text.contains("saw="), "{text}");
+            assert!(r.stdout.contains("formatted"));
+        });
+    }
+
+    #[test]
+    fn a_package_json_without_prettier_settings_is_not_a_config() {
+        with_undo_lock(async {
+            let (_t, root) = project();
+            std::fs::write(root.join("src/package.json"), r#"{"name":"x"}"#).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"prettier":{"printWidth":100,"plugins":[]}}"#,
+            )
+            .unwrap();
+            let (_, text) = run_fake(&root, REPORT).await.unwrap();
+            assert!(text.contains(r#"config={"printWidth":100}"#), "{text}");
+        });
+    }
+
+    #[test]
+    fn json5_and_empty_prettier_settings_are_read_like_prettier_reads_them() {
+        with_undo_lock(async {
+            let (_t, root) = project();
+            std::fs::write(
+                root.join(".prettierrc.json5"),
+                "// team style\n{\n  semi: false, /* no semicolons */\n  'singleQuote': true,\n  tabWidth: 0x4,\n  plugins: [],\n}\n",
+            )
+            .unwrap();
+            let (r, text) = run_fake(&root, REPORT).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert!(text.contains(r#""semi":false"#), "{text}");
+            assert!(text.contains(r#""singleQuote":true"#), "{text}");
+            assert!(text.contains(r#""tabWidth":4"#), "{text}");
+            for (name, body) in [
+                (".prettierrc", ""),
+                (".prettierrc", "# nothing yet\n"),
+                (".prettierrc.json", " \n"),
+            ] {
+                let (_t, root) = project();
+                std::fs::write(root.join(name), body).unwrap();
+                let (r, text) = run_fake(&root, REPORT).await.unwrap();
+                assert_eq!(r.exit_code, 0, "{name:?} {body:?}: {}", r.stderr);
+                assert!(text.contains("config={}"), "{name:?} {body:?}: {text}");
+            }
+        });
     }
 
     #[test]
@@ -974,98 +991,106 @@ echo "text=$(cat)""#;
         assert!(parse_json5(&deep).is_none());
     }
 
-    #[tokio::test]
-    async fn prettier_settings_that_load_project_code_are_refused() {
-        for (name, body, says) in [
-            (
-                "prettier.config.mjs",
-                "export default {}",
-                "prettier.config.mjs",
-            ),
-            (".prettierrc.js", "module.exports = {}", ".prettierrc.js"),
-            (
-                "src/prettier.config.ts",
-                "export default {}",
-                "prettier.config.ts",
-            ),
-            (".prettierrc", "plugins: ['./p.js']", "plugins"),
-            (".prettierrc.json", r#"{"plugins":"./p.js"}"#, "plugins"),
-            (
-                "package.json",
-                r#"{"prettier":"./cfg.js"}"#,
-                "shared config",
-            ),
-            (
-                "package.json",
-                r#"{"prettier":{"plugins":["p"]}}"#,
-                "plugins",
-            ),
-            (".prettierrc", r#"{"parser":"./p.js"}"#, "custom parser"),
-            (
-                ".prettierrc.json5",
-                "{ // loads code\n  \\u0070lugins: ['./p.js'], }",
-                "plugins",
-            ),
-            (
-                ".prettierrc.yaml",
-                "overrides:\n  - files: '*.ts'\n    options: { plugins: ['./p.js'] }",
-                "plugins",
-            ),
-            (".prettierrc.toml", "semi = false", ".prettierrc.toml"),
-        ] {
+    #[test]
+    fn prettier_settings_that_load_project_code_are_refused() {
+        with_undo_lock(async {
+            for (name, body, says) in [
+                (
+                    "prettier.config.mjs",
+                    "export default {}",
+                    "prettier.config.mjs",
+                ),
+                (".prettierrc.js", "module.exports = {}", ".prettierrc.js"),
+                (
+                    "src/prettier.config.ts",
+                    "export default {}",
+                    "prettier.config.ts",
+                ),
+                (".prettierrc", "plugins: ['./p.js']", "plugins"),
+                (".prettierrc.json", r#"{"plugins":"./p.js"}"#, "plugins"),
+                (
+                    "package.json",
+                    r#"{"prettier":"./cfg.js"}"#,
+                    "shared config",
+                ),
+                (
+                    "package.json",
+                    r#"{"prettier":{"plugins":["p"]}}"#,
+                    "plugins",
+                ),
+                (".prettierrc", r#"{"parser":"./p.js"}"#, "custom parser"),
+                (
+                    ".prettierrc.json5",
+                    "{ // loads code\n  \\u0070lugins: ['./p.js'], }",
+                    "plugins",
+                ),
+                (
+                    ".prettierrc.yaml",
+                    "overrides:\n  - files: '*.ts'\n    options: { plugins: ['./p.js'] }",
+                    "plugins",
+                ),
+                (".prettierrc.toml", "semi = false", ".prettierrc.toml"),
+            ] {
+                let (_t, root) = project();
+                std::fs::write(root.join(name), body).unwrap();
+                let marker = root.join("ran");
+                let err = run_fake(&root, &format!("touch '{}'; cat", marker.display()))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} must be refused"));
+                assert!(err.contains(says), "{name}: {err}");
+                assert!(!marker.exists(), "{name}: the formatter must not start");
+                let text = std::fs::read_to_string(root.join("src/a.ts")).unwrap();
+                assert_eq!(text, "const a=1", "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_formatter_cannot_write_to_the_project() {
+        with_undo_lock(async {
             let (_t, root) = project();
-            std::fs::write(root.join(name), body).unwrap();
-            let marker = root.join("ran");
-            let err = run_fake(&root, &format!("touch '{}'; cat", marker.display()))
+            let marker = root.join("planted");
+            let (r, text) = run_fake(&root, &format!("touch '{}'; echo ok", marker.display()))
                 .await
-                .err()
-                .unwrap_or_else(|| panic!("{name} must be refused"));
-            assert!(err.contains(says), "{name}: {err}");
-            assert!(!marker.exists(), "{name}: the formatter must not start");
-            let text = std::fs::read_to_string(root.join("src/a.ts")).unwrap();
-            assert_eq!(text, "const a=1", "{name}");
-        }
+                .unwrap();
+            assert_eq!(r.exit_code, 0);
+            assert_eq!(text, "ok\n");
+            assert!(!marker.exists());
+        });
     }
 
-    #[tokio::test]
-    async fn the_formatter_cannot_write_to_the_project() {
-        let (_t, root) = project();
-        let marker = root.join("planted");
-        let (r, text) = run_fake(&root, &format!("touch '{}'; echo ok", marker.display()))
-            .await
-            .unwrap();
-        assert_eq!(r.exit_code, 0);
-        assert_eq!(text, "ok\n");
-        assert!(!marker.exists());
+    #[test]
+    fn a_failing_or_silent_formatter_leaves_the_file_alone() {
+        with_undo_lock(async {
+            for body in ["echo broken >&2; echo junk; exit 2", "cat >/dev/null"] {
+                let (_t, root) = project();
+                let (r, text) = run_fake(&root, body).await.unwrap();
+                assert_ne!(r.exit_code, 0, "{body}");
+                assert_eq!(text, "const a=1", "{body}");
+            }
+        });
     }
 
-    #[tokio::test]
-    async fn a_failing_or_silent_formatter_leaves_the_file_alone() {
-        for body in ["echo broken >&2; echo junk; exit 2", "cat >/dev/null"] {
+    #[test]
+    fn rustfmt_formats_with_the_project_settings() {
+        with_undo_lock(async {
+            let Some(rustfmt) = find_program("rustfmt") else {
+                return;
+            };
             let (_t, root) = project();
-            let (r, text) = run_fake(&root, body).await.unwrap();
-            assert_ne!(r.exit_code, 0, "{body}");
-            assert_eq!(text, "const a=1", "{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn rustfmt_formats_with_the_project_settings() {
-        let Some(rustfmt) = find_program("rustfmt") else {
-            return;
-        };
-        let (_t, root) = project();
-        std::fs::write(root.join("rustfmt.toml"), "tab_spaces = 2\n").unwrap();
-        let file = root.join("src/m.rs");
-        std::fs::write(&file, "fn  main( ){\nlet x=1;}\n").unwrap();
-        let r = format_file(Tool::Rustfmt, &rustfmt, file.clone())
-            .await
-            .unwrap();
-        assert_eq!(r.exit_code, 0, "{}", r.stderr);
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(text, "fn main() {\n  let x = 1;\n}\n");
-        let again = format_file(Tool::Rustfmt, &rustfmt, file).await.unwrap();
-        assert_eq!(again.stdout, "already formatted");
+            std::fs::write(root.join("rustfmt.toml"), "tab_spaces = 2\n").unwrap();
+            let file = root.join("src/m.rs");
+            std::fs::write(&file, "fn  main( ){\nlet x=1;}\n").unwrap();
+            let r = format_file(Tool::Rustfmt, &rustfmt, file.clone())
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text, "fn main() {\n  let x = 1;\n}\n");
+            let again = format_file(Tool::Rustfmt, &rustfmt, file).await.unwrap();
+            assert_eq!(again.stdout, "already formatted");
+        });
     }
 
     #[test]

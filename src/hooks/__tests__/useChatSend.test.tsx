@@ -144,11 +144,14 @@ describe("useChatSend", () => {
     // user turn + assistant turn both persisted.
     // The user turn is saved with its record of pasted text (none here).
     expect(addMessage).toHaveBeenCalledWith(7, "user", "hi", null, undefined, {});
+    // The reply is saved with its record: nothing outside in its context.
     expect(addMessage).toHaveBeenCalledWith(
       7,
       "assistant",
       "hello world",
       "test-model",
+      null,
+      {},
     );
     // assistant message appended to state.
     const appended = setMessages.mock.calls.some(([arg]) => {
@@ -159,5 +162,30 @@ describe("useChatSend", () => {
       );
     });
     expect(appended).toBe(true);
+  });
+
+  it("saves a reply written from outside content with a record that says so", async () => {
+    const earlier: Message[] = [
+      {
+        id: 1,
+        conversation_id: 7,
+        role: "user",
+        content: "what is this?",
+        images: [{ base64: "AAAA", mime: "image/png", size_bytes: 3 }],
+      },
+      { id: 2, conversation_id: 7, role: "assistant", content: "a chart", provenance: {} },
+    ];
+    await render(makeConfig({ messages: earlier }));
+    await act(async () => {
+      await captured!.send("and the title?");
+    });
+    expect(addMessage).toHaveBeenCalledWith(
+      7,
+      "assistant",
+      "hello world",
+      "test-model",
+      null,
+      { outsideContext: true },
+    );
   });
 });

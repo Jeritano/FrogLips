@@ -12,6 +12,8 @@ const { writeMock } = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     // The daemon reports the test model as running on this Mac.
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentWriteFile: writeMock,
@@ -69,6 +71,10 @@ describe("tools whose effect outlasts the run", () => {
         [
           call("r", "remember", { content: "a fact" }),
           call("c", "clipboard_set", { text: "echo hi" }),
+          call("f", "create_flow", {
+            name: "Daily check",
+            steps: [{ title: "Read", role: "researcher", instructions: "read notes" }],
+          }),
         ],
         // The trusted run still covers an ordinary write.
         [call("w2", "write_file", { path: "notes2.txt", content: "b" })],
@@ -92,10 +98,10 @@ describe("tools whose effect outlasts the run", () => {
       },
       signal: new AbortController().signal,
     });
-    expect(asked).toEqual(["write_file", "remember", "clipboard_set"]);
+    expect(asked).toEqual(["write_file", "remember", "clipboard_set", "create_flow"]);
     expect(writeMock).toHaveBeenCalledTimes(2);
-    const denied = last.filter((m) => m.tool_call_id === "r" || m.tool_call_id === "c");
-    expect(denied).toHaveLength(2);
+    const denied = last.filter((m) => ["r", "c", "f"].includes(m.tool_call_id ?? ""));
+    expect(denied).toHaveLength(3);
     for (const m of denied) expect(m.content).toContain("permission_denied");
   });
 });

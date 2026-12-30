@@ -18,6 +18,7 @@ import {
   canReachWeb,
   hasSiteChoice,
   hostsNamedIn,
+  inexactHostsInPrompt,
   needsAnySite,
   needsPersonTools,
   reachesNetworkDirectly,
@@ -105,6 +106,7 @@ function WebAccess({
   const direct = reachesNetworkDirectly(card, presets);
   const mustAllow = needsAnySite(card, presets);
   const hosts = hostsNamedIn(card.prompt);
+  const inexact = inexactHostsInPrompt(card.prompt);
   return (
     <div data-testid="wf-egress">
       <Line>
@@ -139,6 +141,11 @@ function WebAccess({
                 ? `Unticked: once it has read local data, a web page or another card's text, it only contacts these sites, taken from its instructions: ${hosts.join(", ")}.`
                 : "Unticked: once it has read local data, a web page or another card's text, its requests are refused, because its instructions name no site."}
           </p>
+          {!mustAllow && inexact.length > 0 && (
+            <p className="wf-field-hint" data-testid="wf-egress-inexact">
+              {`These addresses in its instructions name no exact site, so they do not count: ${inexact.join(", ")}.`}
+            </p>
+          )}
         </>
       )}
     </div>

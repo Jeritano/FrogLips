@@ -667,6 +667,10 @@ function makeClassifier(
   return async (prompt: string): Promise<string> => {
     // Ollama (and the default/unknown backend) → native /api/chat, thinking off.
     if (!status.backend || status.backend === "ollama") {
+      // Without the chat's window, Ollama would load the model again.
+      const window = isOllamaCloudModel(status.model)
+        ? undefined
+        : await runContextTokens(status.model ?? "", "ollama");
       // Classifying sends the message to the active model: an Ollama Cloud
       // model while a proxy is set needs the same clearance as the chat.
       await admitOllamaCloudChat(status.model, { askPerson: true, signal });
@@ -679,13 +683,10 @@ function makeClassifier(
             messages: [{ role: "user", content: prompt }],
             stream: false,
             think: false,
-            // Without the chat's window, Ollama would load the model again.
             options: {
               num_predict: 128,
               temperature: 0,
-              ...(!isOllamaCloudModel(status.model) && {
-                num_ctx: await runContextTokens(status.model ?? "", "ollama"),
-              }),
+              ...(window !== undefined && { num_ctx: window }),
             },
           }),
           signal,

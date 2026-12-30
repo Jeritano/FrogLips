@@ -9,8 +9,9 @@ import type { Message, ServerStatus } from "../../types";
 
 const run = vi.fn(async () => undefined);
 const abort = vi.fn();
+const shown = vi.hoisted(() => ({ columns: [] as unknown[] }));
 vi.mock("../../hooks/useCompare", () => ({
-  useCompare: () => ({ columns: [], running: false, run, abort }),
+  useCompare: () => ({ columns: shown.columns, running: false, run, abort }),
 }));
 vi.mock("../../contexts/SettingsContext", () => ({
   useSettingsField: () => [],
@@ -132,6 +133,36 @@ describe("CompareView", () => {
     ]);
     expect(ctx.some((m) => m.tool_calls || m.tool_call_id)).toBe(false);
     expect(JSON.stringify(ctx)).not.toContain("secret");
+  });
+
+  it("shows characters that reorder a column's text or error as marks", async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const pdf = String.fromCodePoint(0x202c);
+    shown.columns = [
+      { key: "a", label: "A", model: "m", backend: "ollama", state: "done", text: `run ${rlo}hs.x${pdf} now` },
+      { key: "b", label: "B", model: "m", backend: "ollama", state: "error", text: "", error: `bad ${rlo}gnirts` },
+    ];
+    const { el, root } = await mount();
+    const cols = [...el.querySelectorAll('[data-testid="compare-col"]')];
+    expect(cols).toHaveLength(2);
+    expect(cols[0].querySelector(".compare-col-text")!.textContent).toBe("run hs.x now");
+    expect(cols[1].querySelector(".compare-col-error")!.textContent).toBe("bad gnirts");
+    const marks = [...el.querySelectorAll(".hidden-char-mark")].map((m) => m.getAttribute("data-hidden"));
+    expect(marks).toEqual(["⟦RLO⟧", "⟦PDF⟧", "⟦RLO⟧"]);
+    expect(/[\u202A-\u202E\u2066-\u2069]/.test(el.textContent ?? "")).toBe(false);
+    shown.columns = [];
+    act(() => root.unmount());
+  });
+
+  it("draws ordinary column text as it is", async () => {
+    shown.columns = [
+      { key: "a", label: "A", model: "m", backend: "ollama", state: "done", text: "plain answer" },
+    ];
+    const { el, root } = await mount();
+    expect(el.querySelector(".compare-col-text")!.textContent).toBe("plain answer");
+    expect(el.querySelector(".hidden-char-mark")).toBeNull();
+    shown.columns = [];
+    act(() => root.unmount());
   });
 });
 

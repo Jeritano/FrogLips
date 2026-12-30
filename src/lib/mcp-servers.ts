@@ -214,7 +214,40 @@ export async function startMcpConfig(
 ): Promise<McpToolDescriptor[]> {
   if (isPlaceholder(cfg)) throw new Error(NOT_LOADED);
   if (cfg.url) return api.mcpStartRemoteServer(cfg.name, cfg.url);
-  return api.mcpStartServer(cfg.name, cfg.command, cfg.args, cfg.env);
+  return api.mcpStartServer(
+    cfg.name,
+    cfg.command,
+    cfg.args,
+    cfg.env,
+    cfg.env_files,
+  );
+}
+
+/** The variable names typed for "give as files": split at commas and
+ *  spaces, each once, in the order typed. */
+export function parseFileVariables(text: string): string[] {
+  const names = text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return [...new Set(names)];
+}
+
+/** The variables a local server still gets in its environment, sorted.
+ *  Every saved value is a Keychain value; while the server runs, other
+ *  programs of the user can read all of them. */
+export function variablesInEnvironment(cfg: McpServerConfig): string[] {
+  if (cfg.url) return [];
+  const files = new Set(cfg.env_files ?? []);
+  return Object.keys(cfg.env ?? {})
+    .filter((k) => !files.has(k))
+    .sort();
+}
+
+/** The line shown with a local server whose variables are in its
+ *  environment. */
+export function environmentNote(names: string[]): string {
+  return `While it runs, any program you run, approved agent commands included, can read ${names.join(", ")} from its environment. A server that reads a NAME_FILE variable can get a value as a file instead.`;
 }
 
 /**

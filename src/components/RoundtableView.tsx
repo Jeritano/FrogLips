@@ -22,6 +22,8 @@ import { EmptyState } from "./EmptyState";
 import { Markdown } from "./Markdown";
 import { CollapsibleSidebar } from "./CollapsibleSidebar";
 import { api } from "../lib/tauri-api";
+import { shownText } from "../lib/copy-text";
+import { ShownText } from "./ShownText";
 import { Button, Input, Spinner, Badge } from "./ui";
 import { usePersistedState } from "../hooks/usePersistedState";
 import { useTwoClickConfirm } from "../lib/use-two-click-confirm";
@@ -74,7 +76,7 @@ const RtTurnBubble = memo(function RtTurnBubble({ turn: t }: { turn: Turn }) {
       </div>
       {t.status === "streaming" ? (
         <div className="rt-bubble-body rt-streaming">
-          {t.text}
+          <ShownText text={t.text} />
           <span className="rt-cursor">▍</span>
         </div>
       ) : (
@@ -1444,7 +1446,7 @@ export function RoundtableView() {
       .map((t) => `**${t.speaker}:** ${t.text}`)
       .join("\n\n");
     void navigator.clipboard.writeText(
-      `# Roundtable — ${run.config?.topic ?? ""}\n\n${md}`,
+      shownText(`# Roundtable — ${run.config?.topic ?? ""}\n\n${md}`),
     );
   }, [run.turns, run.config]);
 

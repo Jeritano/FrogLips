@@ -8,7 +8,7 @@
  * channel or its group answers off or removes a sender.
  */
 
-import type { MessagingConfig } from "../types";
+import type { Message, MessagingConfig } from "../types";
 
 /** One accepted inbound message (mirrors the Rust `Inbound` event). */
 export interface Inbound {
@@ -19,6 +19,9 @@ export interface Inbound {
   text: string;
   /** False for a group room, where everyone in the room reads the reply. */
   isDirect: boolean;
+  /** The id a reply to this message names; the reply is held to this
+   *  message's kind (direct or group). */
+  replyTo: string;
 }
 
 /** Most messages waiting for a run at once; newer ones are dropped. */
@@ -70,4 +73,31 @@ export function pruneQueue(
   messaging: MessagingConfig | null | undefined,
 ): Inbound[] {
   return queue.filter((m) => stillAllowed(messaging, m));
+}
+
+/** A remote conversation's rolling history, its latest message and everyone
+ *  who has written in it since it began. */
+export interface RemoteHistory {
+  owner: Inbound;
+  senders: ReadonlySet<string>;
+  msgs: Message[];
+}
+
+/** The history a message joins. A direct conversation belongs to its sender
+ *  alone and a group room's to the room, so neither is given to another
+ *  audience (a Matrix room can turn from one into the other, and be private
+ *  with different people over time). Ids may hold any character, so the parts
+ *  are encoded rather than joined. */
+export function historyKey(m: Inbound): string {
+  return JSON.stringify(
+    m.isDirect ? [m.channel, m.target, "direct", m.sender] : [m.channel, m.target, "group"],
+  );
+}
+
+/** True while every sender who wrote in `h` may still be answered there. */
+export function historyStillAllowed(
+  messaging: MessagingConfig | null | undefined,
+  h: RemoteHistory,
+): boolean {
+  return [...h.senders].every((sender) => stillAllowed(messaging, { ...h.owner, sender }));
 }

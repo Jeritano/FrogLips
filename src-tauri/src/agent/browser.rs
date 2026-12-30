@@ -136,6 +136,19 @@ fn chrome_network_args(relay_port: u16) -> Vec<String> {
     ]
 }
 
+/// The port Chrome's DevTools endpoint listens on, on 127.0.0.1. Fixed, so
+/// it is held back from every shell, code and AppleScript child from the
+/// app's start, also from one started before Chrome.
+#[cfg(feature = "browser-automation")]
+pub const DEVTOOLS_PORT: u16 = 41923;
+
+/// Hold Chrome's DevTools port back from shell, code and AppleScript
+/// children; called at the app's start and before every launch.
+#[cfg(feature = "browser-automation")]
+pub fn reserve_devtools_port() {
+    crate::agent::shell::set_model_server_port("browser", Some(DEVTOOLS_PORT));
+}
+
 #[cfg(feature = "browser-automation")]
 mod backend {
     use super::*;
@@ -284,6 +297,66 @@ mod backend {
         session.nav_guard.abort();
     }
 
+    /// The Chrome settings every session starts from: certificate errors stop
+    /// the load, DevTools listens on [`DEVTOOLS_PORT`], and the profile (with
+    /// the file naming that port) is in `profile`, which the agent sandbox can
+    /// neither read nor write.
+    pub(super) fn config_builder(
+        profile: &std::path::Path,
+    ) -> chromiumoxide::browser::BrowserConfigBuilder {
+        BrowserConfig::builder()
+            .respect_https_errors()
+            .port(DEVTOOLS_PORT)
+            .user_data_dir(profile)
+            .request_timeout(Duration::from_secs(30))
+    }
+
+    /// Where Chrome's DevTools endpoint must listen.
+    fn devtools_addr() -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], DEVTOOLS_PORT))
+    }
+
+    /// Err, naming what holds it, unless Chrome can listen on
+    /// [`devtools_addr`] (binding beside a listener on every address, as
+    /// Chrome does).
+    pub(super) fn devtools_port_free() -> Result<(), String> {
+        let at = devtools_addr();
+        let Err(e) = std::net::TcpListener::bind(at) else {
+            return Ok(());
+        };
+        let who = crate::listener::listening_pids(DEVTOOLS_PORT)
+            .into_iter()
+            .filter_map(crate::listener::identity)
+            .map(|h| format!("{} (process {})", h.exe.display(), h.pid))
+            .collect::<Vec<_>>();
+        let who = if who.is_empty() {
+            format!("a program Froglips cannot name holds it ({e})")
+        } else {
+            format!("{} holds it", who.join(", "))
+        };
+        Err(err_string(ToolError::io(format!(
+            "Chrome was not started: the browser tool's DevTools address {at} is in use, and \
+             {who}. Quit that program (a Chrome left from an earlier session can be quit \
+             too), then try again"
+        ))))
+    }
+
+    /// The private Chrome profile, in the app's state folder. Without one,
+    /// Chrome does not start.
+    fn profile_dir() -> Result<std::path::PathBuf, String> {
+        crate::util::app_state_dir()
+            .map(|d| d.join("browser-profile"))
+            .map_err(|e| err_string(ToolError::io(format!("browser profile: {e}"))))
+    }
+
+    /// The address of the DevTools endpoint at `ws`, a
+    /// `ws://127.0.0.1:PORT/...` address.
+    pub(super) fn devtools_at(ws: &str) -> Option<std::net::SocketAddr> {
+        let url = url::Url::parse(ws).ok()?;
+        let ip = url.host_str()?.trim_matches(['[', ']']).parse().ok()?;
+        Some(std::net::SocketAddr::new(ip, url.port()?))
+    }
+
     /// Lock the session, starting Chrome again unless it still runs under
     /// the current proxy setting and may reach exactly `app_port` of this Mac.
     /// A new one also has none of the old one's open connections.
@@ -302,10 +375,14 @@ mod backend {
         }
         crate::net::check_tunnel_proxy()
             .map_err(|e| err_string(ToolError::invalid(format!("browser tool: {e}"))))?;
+        // Shell, code and AppleScript children may not reach the DevTools
+        // port, which is fixed so that holds for children started earlier.
+        reserve_devtools_port();
+        devtools_port_free()?;
         let relay = crate::net::Relay::start(super::super::web::web_port_allowed, app_port)
             .await
             .map_err(|e| err_string(ToolError::io(format!("browser relay: {e}"))))?;
-        let mut builder = BrowserConfig::builder().request_timeout(Duration::from_secs(30));
+        let mut builder = config_builder(&profile_dir()?);
         for arg in chrome_network_args(relay.port()) {
             builder = builder.arg(arg);
         }
@@ -317,6 +394,19 @@ mod backend {
                 "could not launch Chrome (is it installed and on PATH?): {e}"
             )))
         })?;
+        // Only on the address held back from the sandbox's children.
+        let at = devtools_at(browser.websocket_address());
+        if at != Some(devtools_addr()) {
+            let mut browser = browser;
+            let _ = browser.close().await;
+            let _ = browser.wait().await;
+            return Err(err_string(ToolError::io(format!(
+                "Chrome's DevTools endpoint is not on {} (it reported {}), so Chrome was \
+                 closed. Quit any program using that port, then try again",
+                devtools_addr(),
+                browser.websocket_address()
+            ))));
+        }
         let task = tokio::spawn(async move {
             while let Some(ev) = handler.next().await {
                 // Swallow handler errors — they'd otherwise spam the log
@@ -325,10 +415,16 @@ mod backend {
                 let _ = ev;
             }
         });
-        let page = browser
-            .new_page("about:blank")
-            .await
-            .map_err(|e| err_string(ToolError::io(format!("new page: {e}"))))?;
+        let page = match browser.new_page("about:blank").await {
+            Ok(p) => p,
+            Err(e) => {
+                let mut browser = browser;
+                let _ = browser.close().await;
+                let _ = browser.wait().await;
+                task.abort();
+                return Err(err_string(ToolError::io(format!("new page: {e}"))));
+            }
+        };
         let nav_guard = match install_nav_guard(&page).await {
             Ok(t) => t,
             Err(e) => {
@@ -684,6 +780,14 @@ mod backend {
             close_session(&mut session).await;
         }
     }
+
+    /// The open session's DevTools address and profile folder.
+    #[cfg(test)]
+    pub(super) async fn open_session() -> Option<(std::net::SocketAddr, std::path::PathBuf)> {
+        let guard = SESSION.lock().await;
+        let at = devtools_at(guard.as_ref()?.browser.websocket_address())?;
+        Some((at, profile_dir().ok()?))
+    }
 }
 
 #[cfg(not(feature = "browser-automation"))]
@@ -985,6 +1089,224 @@ mod tests {
             Some("https://other.invalid/x")
         );
         assert!(format!("{still:?}").contains("second page"), "{still:?}");
+    }
+
+    #[cfg(feature = "browser-automation")]
+    #[test]
+    fn chrome_checks_certificates_and_keeps_its_profile_private() {
+        let profile = std::path::Path::new("/private/var/empty/profile");
+        let config = super::backend::config_builder(profile).build().unwrap();
+        let shown = format!("{config:?}");
+        assert!(shown.contains("ignore_https_errors: false"), "{shown}");
+        assert!(shown.contains("/private/var/empty/profile"), "{shown}");
+        assert!(
+            shown.contains(&format!("port: {DEVTOOLS_PORT},")),
+            "{shown}"
+        );
+        // In the app's state folder, which the agent sandbox may not open.
+        let src = include_str!("browser.rs");
+        assert!(src.contains(".map(|d| d.join(\"browser-profile\"))"));
+        assert!(src.contains("config_builder(&profile_dir()?)"));
+        assert_eq!(
+            super::backend::devtools_at("ws://127.0.0.1:56933/devtools/browser/x"),
+            Some("127.0.0.1:56933".parse().unwrap())
+        );
+        assert_eq!(
+            super::backend::devtools_at("ws://[::1]:56933/devtools/browser/x"),
+            Some("[::1]:56933".parse().unwrap())
+        );
+        assert_eq!(super::backend::devtools_at("not a url"), None);
+        // Held back from the sandbox's children from the app's start.
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("agent::browser::reserve_devtools_port();"));
+    }
+
+    /// While the DevTools address is taken, Chrome is not started, and the
+    /// message names what holds it.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn chrome_is_not_started_while_its_devtools_port_is_taken() {
+        let _one = BROWSER_TESTS.lock().await;
+        let _ = close().await;
+        let Ok(taken) = std::net::TcpListener::bind(("127.0.0.1", DEVTOOLS_PORT)) else {
+            eprintln!("skipping: the DevTools port is in use");
+            return;
+        };
+        let err = navigate("data:text/html,<title>t</title>".into(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("127.0.0.1:{DEVTOOLS_PORT} is in use"))
+                && err.contains(&format!("(process {})", std::process::id())),
+            "{err}"
+        );
+        assert!(super::backend::open_session().await.is_none());
+        drop(taken);
+        assert_eq!(super::backend::devtools_port_free(), Ok(()));
+    }
+
+    /// Shell and code children cannot reach Chrome's DevTools port, also one
+    /// started before Chrome.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn caged_children_cannot_reach_chromes_devtools_port() {
+        let _one = BROWSER_TESTS.lock().await;
+        if which_chrome().is_none() || !std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            eprintln!("skipping: no chrome/chromium binary or sandbox-exec");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(home.path()).unwrap();
+        let curl = |port: u16, profile: Option<&str>| {
+            let url = format!("http://127.0.0.1:{port}/json/version");
+            let mut cmd = match profile {
+                Some(p) => {
+                    let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+                    c.args(["-p", p, "/usr/bin/curl"]);
+                    c
+                }
+                None => std::process::Command::new("/usr/bin/curl"),
+            };
+            let out = cmd
+                .args(["-s", "-m", "3", "--noproxy", "*", &url])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // As at the app's start: a child started now, before Chrome.
+        reserve_devtools_port();
+        let earlier = crate::agent::shell::child_profile_for_tests(&home);
+        let res = navigate("data:text/html,<title>t</title>".into(), false).await;
+        let open = super::backend::open_session().await;
+        let profile = crate::agent::shell::child_profile_for_tests(&home);
+        let port = |at: &(std::net::SocketAddr, _)| at.0.port();
+        let outside = open.as_ref().map(|at| curl(port(at), None));
+        let inside = open.as_ref().map(|at| curl(port(at), Some(&profile)));
+        let before = open.as_ref().map(|at| curl(port(at), Some(&earlier)));
+        let _ = close().await;
+        res.expect("navigate should succeed for data: URL");
+        let (at, dir) = open.expect("a session is open");
+        assert_eq!(
+            at,
+            std::net::SocketAddr::from(([127, 0, 0, 1], DEVTOOLS_PORT))
+        );
+        // The profile, and any port file Chrome writes, are in the private
+        // folder; the port itself is fixed and held back anyway.
+        assert!(dir.ends_with("browser-profile"), "{dir:?}");
+        assert!(outside.unwrap().contains("webSocketDebuggerUrl"));
+        assert_eq!(inside.unwrap(), "");
+        assert_eq!(before.unwrap(), "");
+        let rule = format!("(remote ip \"*:{DEVTOOLS_PORT}\")");
+        assert!(earlier.contains(&rule), "{earlier}");
+        // Closed: the port stays held back, for the next session.
+        let after = crate::agent::shell::child_profile_for_tests(&home);
+        assert!(after.contains(&rule), "{after}");
+    }
+
+    /// A page served with a certificate no authority signed does not load in
+    /// the browser tool's Chrome (it would with chromiumoxide's default).
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn chrome_refuses_a_self_signed_certificate() {
+        use chromiumoxide::browser::Browser;
+        use futures_util::StreamExt;
+        let _one = BROWSER_TESTS.lock().await;
+        let Some(chrome) = which_chrome() else {
+            eprintln!("skipping: no chrome/chromium binary on PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        let made = std::process::Command::new("/usr/bin/openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            ])
+            .args(["-subj", "/CN=127.0.0.1", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: openssl could not make a certificate");
+            return;
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _server = Kill(
+            std::process::Command::new("/usr/bin/openssl")
+                .args(["s_server", "-quiet", "-www", "-accept", &port.to_string()])
+                .arg("-cert")
+                .arg(&cert)
+                .arg("-key")
+                .arg(&key)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let url = format!("https://127.0.0.1:{port}/");
+        // What the page shows in a Chrome started from `builder`.
+        let load = |builder: chromiumoxide::browser::BrowserConfigBuilder| {
+            let url = url.clone();
+            async move {
+                let config = builder.build().unwrap();
+                let (mut browser, mut handler) = Browser::launch(config).await.unwrap();
+                let pump = tokio::spawn(async move { while handler.next().await.is_some() {} });
+                let page = browser.new_page("about:blank").await.unwrap();
+                let went = page.goto(url).await.map(|_| ()).map_err(|e| e.to_string());
+                let text = page
+                    .evaluate("document.body ? document.body.innerText : ''")
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value::<String>().ok())
+                    .unwrap_or_default();
+                let _ = browser.close().await;
+                let _ = browser.wait().await;
+                pump.abort();
+                (went, text)
+            }
+        };
+        let ours = tempfile::tempdir().unwrap();
+        // Any free DevTools port: only the certificate setting is tested here.
+        let (went, text) = load(
+            super::backend::config_builder(ours.path())
+                .port(0)
+                .chrome_executable(&chrome),
+        )
+        .await;
+        let err = went.expect_err("a self-signed page must not load");
+        assert!(err.contains("CERT"), "{err}");
+        assert!(!text.contains("s_server"), "{text}");
+        // The same server is reachable when certificate errors are ignored, so
+        // the refusal above is the certificate check.
+        let open = tempfile::tempdir().unwrap();
+        let (went, text) = load(
+            chromiumoxide::browser::BrowserConfig::builder()
+                .user_data_dir(open.path())
+                .chrome_executable(&chrome),
+        )
+        .await;
+        assert!(went.is_ok(), "{went:?}");
+        assert!(text.contains("s_server"), "{text}");
     }
 
     /// A page that moves itself to another site while the session is held is

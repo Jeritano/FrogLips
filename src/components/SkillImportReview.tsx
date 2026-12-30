@@ -166,7 +166,7 @@ export function SkillImportReview({
               <div className="cs-body-meta-note">
                 {existing
                   ? existing.pinned
-                    ? "This skill is pinned: the new text below will be added to every interactive agent run and to every Flow card whose tools include load_claude_skill."
+                    ? "This skill is pinned: the new text below will be added to every agent run you start in chat."
                     : "The stored copy will be replaced; its on/off and pin settings are kept."
                   : "New skills start turned off. Turn it on in the list when you are ready to use it."}
               </div>

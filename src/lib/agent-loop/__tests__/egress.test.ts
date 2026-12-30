@@ -256,13 +256,52 @@ describe("EgressGuard", () => {
     const confirm = asked({ approve: true, reason: "user_allow" });
     const g = new EgressGuard(
       createEgressState(),
-      { mode: "deny", allowedHosts: ["*.trusted.test"] },
+      { mode: "deny", allowedHosts: ["api.trusted.test"] },
       confirm,
     );
     g.noteResult("read_file");
     expect((await g.authorize(...fetch("https://other.test/"))).ok).toBe(false);
     expect((await g.authorize(...fetch("https://api.trusted.test/"))).ok).toBe(true);
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("matches listed hosts exactly: an entry is never a pattern", async () => {
+    const g = new EgressGuard(
+      createEgressState(),
+      { mode: "deny", allowedHosts: ["*.trusted.test", "*.com", "*", "www.listed.test"] },
+      asked({ approve: true, reason: "user_allow" }),
+    );
+    g.noteResult("read_file");
+    for (const url of [
+      "https://api.trusted.test/",
+      "https://trusted.test/",
+      "https://any.com/",
+      "https://sub.www.listed.test/",
+    ]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(false);
+    }
+    expect((await g.authorize(...fetch("https://listed.test/"))).ok).toBe(true);
+  });
+
+  it("counts spellings of the listed host that name the same site, and no sub-domain", async () => {
+    const g = new EgressGuard(
+      createEgressState(),
+      { mode: "deny", allowedHosts: ["docs.example.com"] },
+      asked({ approve: true, reason: "user_allow" }),
+    );
+    g.noteResult("read_file");
+    const fullWidth = "\uFF44\uFF4F\uFF43\uFF53.example.com";
+    for (const url of [
+      "https://DOCS.Example.com/",
+      "https://docs.example.com./",
+      "https://www.docs.example.com/",
+      `https://${fullWidth}/`,
+    ]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(true);
+    }
+    for (const url of ["https://api.docs.example.com/", "https://example.com/"]) {
+      expect((await g.authorize(...fetch(url))).ok, url).toBe(false);
+    }
   });
 
   it("subagents share what the run has read", async () => {

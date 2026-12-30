@@ -181,9 +181,10 @@ export interface ToolDescriptor {
   writeTool: boolean;
   /** Membership in IRREVERSIBLE_TOOLS — never eligible for blanket approval. */
   irreversible: boolean;
-  /** Membership in OUTLIVES_RUN_TOOLS: what the call saves outlasts the run
-   *  (a memory, the clipboard, a saved workflow skill), so a person approves
-   *  every call and no blanket, per-run or unattended approval covers it. */
+  /** Membership in OUTLIVES_RUN_TOOLS: what the call saves or opens outlasts
+   *  the run (a memory, the clipboard, a saved workflow skill, a saved Flow, a
+   *  result shown in another app), so a person approves every call and no
+   *  blanket, per-run or unattended approval covers it. */
   outlivesRun?: true;
   /** Flow / picker curation flags (mirror create-flow.ts + tool-categories.ts;
    *  asserted, not regenerated). */
@@ -240,6 +241,16 @@ function refuseSkillStep(
   }
   const permitted = checkToolPermission(permissions, tool);
   return permitted.ok ? null : permitted;
+}
+
+/** Typing and keys go only to the app their approval named; without one,
+ *  nothing is sent. */
+function noInputApp(tool: string): string {
+  return JSON.stringify({
+    ok: false,
+    kind: "computer_use",
+    message: `${tool} was refused: no app to send it to was named in its approval, so nothing was sent.`,
+  });
 }
 
 /**
@@ -631,7 +642,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. Requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only.",
+        "Execute a shell command via sh -c. Optional cwd + per-call timeout. Default timeout 30s; pass timeout_secs (clamped 1-600) for slow builds, test suites, or downloads. Requires user approval. Returns stdout, stderr, exit_code, duration_ms, timed_out. Do NOT use run_shell to write or create files — use write_file / write_files / edit_file. run_shell is for builds, tests, git, and other CLI tasks only. It runs in the shell sandbox. Startup files, programs on the user's PATH and private data (keys, passwords) stay protected. A command the user approved may write anywhere else apart from tool and app settings in the home folder (hidden entries, ~/Library); one approved automatically, or in a scheduled, unattended or remote run, writes only in the workspace, temporary folders, package caches and folders the user added in Agent settings; with full access on only the protected places are refused. A refused write says why and what the user can do. Every process a command starts, background ones included, stops when the command ends; use task_create for a server that has to keep running.",
       parameters: {
         type: "object",
         properties: {
@@ -695,14 +706,16 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const asked = options.personApproved === true || undefined;
         const useOllama = (asked && args.use_ollama === true) || undefined;
         const readOnly = (!asked && options.readOnly === true) || undefined;
+        const fullAccess = options.runHasFullAccess === true;
         const shellOpts =
-          cwd || timeoutSecs !== undefined || asked || readOnly
+          cwd || timeoutSecs !== undefined || asked || readOnly || fullAccess
             ? {
                 cwd,
                 timeout_secs: timeoutSecs,
                 asked,
                 ...(readOnly && { read_only: true }),
                 ...(useOllama && { use_ollama: true }),
+                ...(fullAccess && { full_access: true }),
               }
             : undefined;
         const opId = `shell-${crypto.randomUUID()}`;
@@ -736,7 +749,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). Requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`.",
+        "Run a snippet of code in a throwaway interpreter and capture its output. Supported languages: python, node (javascript), bash, sh, ruby. The code is written to a temp file and executed directly (no shell re-parsing). Default timeout 30s; pass timeout_secs (clamped 1-600). Requires user approval — this is arbitrary code execution. Returns stdout, stderr, exit_code, duration_ms, timed_out. Prefer this over run_shell for multi-line logic, data processing, or math beyond `calculate`. Runs in the same sandbox as run_shell: it writes only in the workspace, temporary folders, package caches and folders the user added.",
       parameters: {
         type: "object",
         properties: {
@@ -796,11 +809,16 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const key = options.shellTrackKey ?? null;
         setActiveShell(key, opId);
         try {
-          const useOllama =
-            options.personApproved === true && args.use_ollama === true;
-          const r = useOllama
-            ? await api.agentRunCode(language, code, timeoutSecs, opId, undefined, true)
-            : await api.agentRunCode(language, code, timeoutSecs, opId);
+          const asked = options.personApproved === true;
+          const r = await api.agentRunCode(
+            language,
+            code,
+            timeoutSecs,
+            opId,
+            undefined,
+            asked && args.use_ollama === true,
+            { asked, fullAccess: options.runHasFullAccess === true },
+          );
           return JSON.stringify(r);
         } finally {
           clearActiveShell(key, opId);
@@ -994,7 +1012,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, scatters files OUTSIDE the workspace (shell isn't confined), and forces a separate approval per file. Write text content to a file, creating parents. Requires user approval. Prefer edit_file for changes to existing files. A .env settings file can be created where there is none; an existing one is never read or changed.",
+        "PREFERRED tool for creating or overwriting a file. Pass the full content directly. Do NOT write files with run_shell (no `cat`/heredocs/`echo >`/`tee`/redirection, no generated scripts) — that hits the shell command-length limit, skips the file tools' checks and undo, can land files outside the workspace (in temporary folders and other places the shell sandbox allows), and forces a separate approval per file. Write text content to a file, creating parents. Requires user approval. Prefer edit_file for changes to existing files. A .env settings file can be created where there is none; an existing one is never read or changed.",
       parameters: {
         type: "object",
         properties: {
@@ -1837,8 +1855,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentApplescriptRun(String(args.script ?? ""));
+      run: async (args, options) => {
+        const r = await api.agentApplescriptRun(
+          String(args.script ?? ""),
+          undefined,
+          {
+            asked: options.personApproved === true,
+            fullAccess: options.runHasFullAccess === true,
+          },
+        );
         return JSON.stringify(r);
       },
     },
@@ -1881,7 +1906,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly.",
+        "COMPUTER USE: click at image-pixel coordinates (x,y) from the most recent cu_screenshot. button: left|right|middle (default left). count: 1 or 2 (double-click). Take a cu_screenshot first so coordinates map correctly. Froglips steps aside for the app behind it first; a point where a Froglips window is still the front one is refused, and so is the menu bar's app menus while Froglips itself is in front.",
       parameters: {
         type: "object",
         properties: {
@@ -1958,7 +1983,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space.",
+        "COMPUTER USE: press at (x1,y1) and drag to (x2,y2), then release — for selecting text, moving items, or sliders. All coordinates in the most recent cu_screenshot's pixel space. Froglips steps aside for the app behind it first; a drag is refused when a Froglips window is still the front one anywhere on its path, or when it starts or ends on the menu bar's app menus while Froglips itself is in front.",
       parameters: {
         type: "object",
         properties: {
@@ -2042,7 +2067,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: type a string of text into the currently focused field. Click the field first (cu_click) to focus it. For shortcuts and special keys use cu_key instead.",
+        "COMPUTER USE: type a string of text into the focused field of the app whose window is in front of the others (Froglips itself is skipped and never typed into). That app is brought to the front first and named in the approval. Click the field first (cu_click) to focus it. For shortcuts and special keys use cu_key instead.",
       parameters: {
         type: "object",
         properties: { text: { type: "string" } },
@@ -2056,15 +2081,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_type",
-    approval: { rustCommand: "agent_cu_type", payload: { text: "text" } },
+    approval: { rustCommand: "agent_cu_type", payload: { text: "target|text" } },
     writeTool: false,
     irreversible: false,
     flow: {},
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentCuType(String(args.text ?? ""));
+      run: async (args, options) => {
+        const app = options.computerUse?.app;
+        if (!app) return noInputApp("cu_type");
+        const r = await api.agentCuType(String(args.text ?? ""), app.pid);
         return JSON.stringify(r);
       },
     },
@@ -2074,7 +2101,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Computer Use",
     schema: {
       description:
-        "COMPUTER USE: press a key or shortcut. Use '+' to combine modifiers (cmd, shift, ctrl, opt/alt, fn) with a key, e.g. 'cmd+c', 'cmd+shift+t', 'Return', 'Escape', 'Tab', 'up'/'down'/'left'/'right', 'f5'.",
+        "COMPUTER USE: press a key or shortcut in the app whose window is in front of the others (Froglips itself is skipped and never receives keys); that app is brought to the front first and named in the approval. Keys reach that app only, so system-wide shortcuts (switching apps, Spotlight) do not work. Use '+' to combine modifiers (cmd, shift, ctrl, opt/alt, fn) with a key, e.g. 'cmd+c', 'cmd+shift+t', 'Return', 'Escape', 'Tab', 'up'/'down'/'left'/'right', 'f5'.",
       parameters: {
         type: "object",
         properties: { keys: { type: "string", description: "e.g. 'cmd+c' or 'Return'." } },
@@ -2088,15 +2115,17 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     dryRun: "suppress",
     cacheableRead: false,
     rustCommand: "agent_cu_key",
-    approval: { rustCommand: "agent_cu_key", payload: { text: "keys" } },
+    approval: { rustCommand: "agent_cu_key", payload: { text: "target|keys" } },
     writeTool: false,
     irreversible: false,
     flow: {},
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
-        const r = await api.agentCuKey(String(args.keys ?? ""));
+      run: async (args, options) => {
+        const app = options.computerUse?.app;
+        if (!app) return noInputApp("cu_key");
+        const r = await api.agentCuKey(String(args.keys ?? ""), app.pid);
         return JSON.stringify(r);
       },
     },
@@ -2394,7 +2423,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background, such as a development server or a long build. Returns a task_id immediately. It keeps running until it ends, you stop it with task_cancel, the user quits the app, or 12 hours pass. task_status says whether it is running and gives its output once it has ended; to read output while it runs (for example the address a server prints), send it to a file in the project (`npm run dev > dev.log 2>&1`) and read that file. task_list shows all tasks.",
+        "Start a long-running shell command in the background, such as a development server or a long build. Returns a task_id immediately. It runs in the shell sandbox like run_shell. task_status says whether it is running and gives its output once it has ended; to read output while it runs (for example the address a server prints), send it to a file in the project (`npm run dev > dev.log 2>&1`) and read that file. task_list shows all tasks and task_cancel stops one. When the user approved it in the approval dialog, or full access is on, it and what it starts keep running until the command ends or is cancelled; otherwise (approved automatically, or in a scheduled, unattended or remote run) it stops after 10 minutes, and in a scheduled, unattended or remote run also when that run ends. It always stops when Froglips quits.",
       parameters: {
         type: "object",
         properties: {
@@ -2431,12 +2460,14 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const cwd = args.cwd ? String(args.cwd) : undefined;
         // As for run_shell: a command a person approved in the dialog may
         // read what it names.
-        const r =
-          options.personApproved === true
-            ? args.use_ollama === true
-              ? await api.taskCreate(command, cwd, true, true)
-              : await api.taskCreate(command, cwd, true)
-            : await api.taskCreate(command, cwd);
+        const asked = options.personApproved === true;
+        const r = await api.taskCreate(
+          command,
+          cwd,
+          asked,
+          asked && args.use_ollama === true,
+          options.runHasFullAccess === true,
+        );
         return JSON.stringify(r);
       },
     },
@@ -3160,7 +3191,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Filesystem",
     schema: {
       description:
-        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot. Requires user approval. Cheaper than run_shell mv.",
+        "Move or rename a file or directory within the workspace. A symlink is moved as the link itself. Refuses to clobber an existing destination unless overwrite=true. agent_undo moves it back and puts back a file (up to 4 MiB) or empty folder it replaced; the result's `undo_note` says when it cannot, and undo refuses the move back if a protected location would by then sit inside it. Requires user approval. Cheaper than run_shell mv.",
       parameters: {
         type: "object",
         properties: {
@@ -3535,9 +3566,19 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async () => {
+      run: async (_args, options) => {
+        // Only the change the approval named is reverted.
+        const shown = options.undo;
+        if (!shown) {
+          return JSON.stringify({
+            ok: false,
+            kind: "undo_failed",
+            message:
+              "agent_undo reverts only the change its approval named, and none was named. Nothing was undone.",
+          });
+        }
         try {
-          const r = await api.agentUndoLast();
+          const r = await api.agentUndoLast(shown.id);
           return JSON.stringify({ ok: true, ...r });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -3662,7 +3703,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     },
     sideEffect: "write",
     dangerous: true,
-    risk: "normal",
+    risk: "privileged",
     contentOrigin: "none",
     dryRun: "suppress",
     cacheableRead: false,
@@ -3670,6 +3711,8 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     approval: null,
     writeTool: false,
     irreversible: false,
+    // The saved Flow stays in the Flows view after the run.
+    outlivesRun: true,
     flow: {},
     scope: "chat",
     handler: {
@@ -4219,11 +4262,16 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     handler: {
       kind: "client",
       run: async (args, options) => {
-        const { snapshot } = await import("../workflow/scratchpad");
+        const { snapshot, isActiveRun } = await import("../workflow/scratchpad");
         const snap = snapshot();
         if (!snap) {
           return JSON.stringify({ ok: false, kind: "not_in_workflow" });
         }
+        // The replay ends with its run: no step starts once the run was
+        // stopped or its Flow run is over.
+        const runEnded = () =>
+          options.signal?.aborted === true ||
+          !isActiveRun(options.permissions?.flowRun);
         const skillName = String(args.name ?? "");
         if (!skillName) {
           return JSON.stringify({
@@ -4307,6 +4355,15 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // An approval of the replay is not one of its steps.
         let stepOptions: ExecuteToolOptions = { ...options, personApproved: false };
         for (let i = 0; i < steps.length; i++) {
+          if (runEnded()) {
+            stepResults.push({
+              step_index: i,
+              ok: false,
+              kind: "aborted",
+              message: "The run stopped, so the rest of the skill did not run.",
+            });
+            break;
+          }
           const step = steps[i];
           if (
             !step ||

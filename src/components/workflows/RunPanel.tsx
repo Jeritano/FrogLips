@@ -12,6 +12,8 @@ import {
 import type { CardRunState } from "./AgentCardNode";
 import type { WorkspaceStatus } from "../../lib/tauri-api";
 import { workspaceUnavailableReason } from "../../lib/run-lease";
+import { shownText } from "../../lib/copy-text";
+import { VisibleText } from "../VisibleText";
 import type { WorkflowNodeType } from "../../types";
 
 export interface CardRunInfo {
@@ -175,7 +177,7 @@ const RunPanelRow = memo(
     const copyOutput = () => {
       const text = c.result || c.output || c.error || "";
       if (!text) return;
-      void navigator.clipboard?.writeText(text).then(
+      void navigator.clipboard?.writeText(shownText(text)).then(
         () => {
           setCopied(true);
           if (copyTimer.current) clearTimeout(copyTimer.current);
@@ -281,10 +283,14 @@ const RunPanelRow = memo(
             className={`wf-run-output${expanded ? " wf-run-output-expanded" : ""}`}
             data-testid={`wf-run-output-${c.id}`}
           >
-            {expanded && c.result ? c.result : c.output}
+            <VisibleText text={expanded && c.result ? c.result : c.output} />
           </pre>
         )}
-        {c.error && <pre className="wf-run-output wf-run-error">{c.error}</pre>}
+        {c.error && (
+          <pre className="wf-run-output wf-run-error">
+            <VisibleText text={c.error} />
+          </pre>
+        )}
         {isRunning && (
           <button
             type="button"

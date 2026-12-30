@@ -41,6 +41,10 @@ pub struct ProjectPolicy {
     /// so the frontend can show "Policy: <path>" to the user.
     #[serde(default)]
     pub source_path: Option<String>,
+    /// Policies further up the tree whose deny rules were added to this one's.
+    /// Filled by `load_for_cwd`; never read from a policy file.
+    #[serde(default, skip_deserializing)]
+    pub inherited_from: Option<Vec<String>>,
 }
 
 /// Policy verdict for a tool call.
@@ -57,12 +61,14 @@ pub enum Decision {
 
 pub type WriteDecision = Decision;
 
-/// Walk upward from `cwd` looking for `.froglips/policy.json` files.
+/// The policy that applies in `cwd`. `None` when nothing applies.
 ///
-/// The closest file is the project's policy: its settings apply when it can be
-/// honored. Every honored policy further up adds its `denied_write_paths`, so a
-/// nested project can add deny rules but never switch off those above it.
-/// `None` when nothing applies.
+/// The closest `.froglips/policy.json` at or above `cwd` is the project's
+/// policy: its settings apply when it can be honored. Every honored policy
+/// further up adds its `denied_write_paths`, so a nested project (a clone ships
+/// its own files, owned by whoever cloned it) can add deny rules but never
+/// switch off those above it. When the closest file can't be honored, only the
+/// deny rules of the policies above apply, none of what they allow.
 ///
 /// A file is honored only when it and its `.trusted` marker belong to the
 /// current user (see [`user_trusts_policy_dir`]); one that is not, or can't be
@@ -70,39 +76,50 @@ pub type WriteDecision = Decision;
 pub fn load_for_cwd(cwd: &Path) -> Option<ProjectPolicy> {
     let mut closest: Option<ProjectPolicy> = None;
     let mut seen_closest = false;
-    let mut inherited: Vec<String> = Vec::new();
-    let mut inherited_from: Option<String> = None;
-    let mut current: Option<&Path> = Some(cwd);
-    while let Some(dir) = current {
+    let mut denied: Vec<String> = Vec::new();
+    let mut above: Vec<String> = Vec::new();
+    for dir in cwd.ancestors() {
         let candidate: PathBuf = dir.join(POLICY_DIR).join(POLICY_FILE);
-        if candidate.is_file() {
-            let policy = honored_policy(dir, &candidate);
-            if !seen_closest {
-                seen_closest = true;
-                closest = policy;
-            } else if let Some(p) = policy {
-                if let Some(deny) = p.denied_write_paths.filter(|d| !d.is_empty()) {
-                    inherited_from = inherited_from.or(p.source_path);
-                    inherited.extend(deny);
-                }
+        if !candidate.is_file() {
+            continue;
+        }
+        let is_closest = !seen_closest;
+        seen_closest = true;
+        let Some(policy) = honored_policy(dir, &candidate) else {
+            continue;
+        };
+        let mut gives_rules = false;
+        for rule in policy.denied_write_paths.iter().flatten() {
+            if rule.is_empty() {
+                continue;
+            }
+            gives_rules = true;
+            if !denied.contains(rule) {
+                denied.push(rule.clone());
             }
         }
-        current = dir.parent();
-    }
-    if inherited.is_empty() {
-        return closest;
-    }
-    let mut out = closest.unwrap_or_else(|| ProjectPolicy {
-        source_path: inherited_from,
-        ..ProjectPolicy::default()
-    });
-    let deny = out.denied_write_paths.get_or_insert_with(Vec::new);
-    for pattern in inherited {
-        if !deny.contains(&pattern) {
-            deny.push(pattern);
+        if is_closest {
+            closest = Some(policy);
+        } else if gives_rules {
+            // Only a policy above that gives deny rules is named as their source.
+            above.extend(policy.source_path);
         }
     }
-    Some(out)
+    let mut policy = match closest {
+        Some(p) => p,
+        None if denied.is_empty() => return None,
+        None => ProjectPolicy {
+            source_path: (!above.is_empty()).then(|| above.remove(0)),
+            ..ProjectPolicy::default()
+        },
+    };
+    if !denied.is_empty() {
+        policy.denied_write_paths = Some(denied);
+    }
+    if !above.is_empty() {
+        policy.inherited_from = Some(above);
+    }
+    Some(policy)
 }
 
 /// The policy in `candidate`, the policy file of the project at `dir`, if it
@@ -228,7 +245,7 @@ pub fn evaluate_write(path: &Path, policy: &ProjectPolicy) -> WriteDecision {
         let segs: Vec<&str> = path_str.split('/').collect();
         for pat in deny {
             let pat = pat.strip_prefix("./").unwrap_or(pat);
-            if (0..segs.len()).any(|i| matches_pattern(&segs[i..].join("/"), pat)) {
+            if (0..segs.len()).any(|i| matches_pattern(&segs[i..].join("/"), pat, Fold::Deny)) {
                 return Decision::Denied;
             }
         }
@@ -236,7 +253,7 @@ pub fn evaluate_write(path: &Path, policy: &ProjectPolicy) -> WriteDecision {
 
     if let Some(allow) = &policy.allowed_write_paths {
         for pat in allow {
-            if matches_pattern(path_str, pat) {
+            if matches_pattern(path_str, pat, Fold::Allow) {
                 return Decision::Auto;
             }
         }
@@ -267,13 +284,13 @@ pub fn denies_write(forms: &[String], policy: &ProjectPolicy, removes: bool) -> 
     }
     forms.iter().any(|f| {
         let normalized = lexically_normalize(Path::new(f));
-        let lower = normalized.to_string_lossy().to_ascii_lowercase();
+        let lower = fold(&normalized.to_string_lossy(), Fold::Deny);
         let segs: Vec<&str> = lower.split('/').collect();
         (0..segs.len()).any(|i| {
             let tail = segs[i..].join("/");
             !tail.is_empty()
                 && deny.iter().any(|pat| {
-                    let pat = pat.strip_prefix("./").unwrap_or(pat).to_ascii_lowercase();
+                    let pat = fold(pat.strip_prefix("./").unwrap_or(pat), Fold::Deny);
                     let pat = pat.strip_suffix('*').unwrap_or(&pat);
                     let target = pat.strip_suffix('/').unwrap_or(pat);
                     target.starts_with(&format!("{tail}/"))
@@ -353,6 +370,23 @@ pub fn load_for_root_cached(root: &Path) -> Option<std::sync::Arc<ProjectPolicy>
     policy
 }
 
+/// How names are compared before matching a rule.
+#[derive(Clone, Copy)]
+enum Fold {
+    /// Deny rules: every spelling macOS treats as the same name matches
+    /// (canonical decomposition and full case folding, `security_manifest::fold_name`).
+    Deny,
+    /// Allow rules: ASCII case only, so folding never widens what a rule approves.
+    Allow,
+}
+
+fn fold(s: &str, how: Fold) -> String {
+    match how {
+        Fold::Deny => crate::security_manifest::fold_name(s),
+        Fold::Allow => s.to_ascii_lowercase(),
+    }
+}
+
 /// Very small glob matcher purpose-built for policy paths.
 ///
 /// Supports:
@@ -364,21 +398,18 @@ pub fn load_for_root_cached(root: &Path) -> Option<std::sync::Arc<ProjectPolicy>
 ///   - Anything else: the whole path, or the file name.
 ///
 /// Anything fancier (`**`, brace expansion) is intentionally out of scope.
-fn matches_pattern(path: &str, pattern: &str) -> bool {
+///
+/// Both sides are folded first, as `how` says. (TS twin: approvals.ts
+/// matchesPolicyPattern — keep both in sync.)
+fn matches_pattern(path: &str, pattern: &str, how: Fold) -> bool {
     if pattern.is_empty() {
         return false;
     }
     if pattern == "*" {
         return true;
     }
-    // Sec audit round 3: case-fold both sides. macOS APFS is case-insensitive,
-    // so a user policy rule like `secrets/` / `.env` / `*.key` MUST also match
-    // `Secrets/` / `.ENV` / `evil.KEY` — otherwise a prompt-injected agent
-    // bypasses the user's own project deny rules just by changing case. Mirrors
-    // the central denylist's `path_starts_with_ci`. (TS twin: runner.ts
-    // matchesPolicyPattern — keep both in sync.)
-    let path_lc = path.to_ascii_lowercase();
-    let pattern_lc = pattern.to_ascii_lowercase();
+    let path_lc = fold(path, how);
+    let pattern_lc = fold(pattern, how);
     let path = path_lc.as_str();
     let pattern = pattern_lc.as_str();
     // Directory rule: `secrets/` matches the dir and anything under it.
@@ -533,6 +564,102 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_policy_adds_deny_rules_but_keeps_the_ones_above() {
+        let root = tempdir();
+        let repo = root.join("code").join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_policy(&root, r#"{"denied_write_paths":["deploy/"]}"#, true);
+        write_policy(
+            &repo,
+            r#"{"denied_write_paths":["build/"],"notes":"repo","inherited_from":["/x"]}"#,
+            true,
+        );
+        let p = load_for_cwd(&repo.join("src")).expect("policy");
+        assert_eq!(p.notes.as_deref(), Some("repo"));
+        assert!(p
+            .source_path
+            .as_deref()
+            .unwrap()
+            .starts_with(&*repo.to_string_lossy()));
+        let deny = p.denied_write_paths.clone().unwrap();
+        assert!(deny.contains(&"deploy/".to_string()) && deny.contains(&"build/".to_string()));
+        // Only the loader names the policies above; a file cannot.
+        let above = p.inherited_from.clone().unwrap();
+        assert_eq!(above.len(), 1);
+        assert!(above[0].starts_with(&*root.to_string_lossy()));
+        let target = repo.join("deploy").join("x").to_string_lossy().into_owned();
+        assert!(denies_write(&[target], &p, false));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_policies_above_that_give_deny_rules_are_named_as_their_source() {
+        let root = tempdir();
+        let mid = root.join("code");
+        let repo = mid.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_policy(&root, r#"{"denied_write_paths":["deploy/"]}"#, true);
+        write_policy(
+            &mid,
+            r#"{"allowed_shell_prefixes":["ls"],"denied_write_paths":[""]}"#,
+            true,
+        );
+        write_policy(&repo, r#"{"notes":"repo"}"#, true);
+        let p = load_for_cwd(&repo).expect("policy");
+        assert_eq!(
+            p.denied_write_paths.as_deref(),
+            Some(["deploy/".to_string()].as_slice())
+        );
+        let above = p.inherited_from.clone().unwrap();
+        assert_eq!(above.len(), 1, "{above:?}");
+        assert!(!above[0].starts_with(&*mid.to_string_lossy()));
+        assert!(above[0].starts_with(&*root.to_string_lossy()));
+        // No policy above gives a deny rule: none is named.
+        write_policy(&root, r#"{"notes":"top"}"#, true);
+        let p = load_for_cwd(&repo).expect("policy");
+        assert!(p.inherited_from.is_none());
+        assert!(p.denied_write_paths.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_nested_policy_that_is_not_honored_does_not_hide_the_ones_above() {
+        let root = tempdir();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_policy(&root, r#"{"denied_write_paths":["deploy/"]}"#, true);
+        // No trust marker, then a file that does not parse.
+        write_policy(&repo, r#"{"denied_write_paths":[]}"#, false);
+        let p = load_for_cwd(&repo).expect("the policy above still applies");
+        assert_eq!(
+            p.denied_write_paths.as_deref(),
+            Some(["deploy/".to_string()].as_slice())
+        );
+        assert!(p.inherited_from.is_none());
+        write_policy(&repo, "{not json", true);
+        let p = load_for_cwd(&repo).expect("the policy above still applies");
+        assert_eq!(
+            p.denied_write_paths.as_deref(),
+            Some(["deploy/".to_string()].as_slice())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_cached_policy_follows_a_policy_further_up() {
+        let root = tempdir();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_policy(&repo, r#"{"denied_write_paths":["a/"]}"#, true);
+        let p = load_for_root_cached(&repo).unwrap();
+        assert_eq!(p.denied_write_paths.as_ref().map(Vec::len), Some(1));
+        write_policy(&root, r#"{"denied_write_paths":["b/"]}"#, true);
+        let p = load_for_root_cached(&repo).unwrap();
+        assert_eq!(p.denied_write_paths.as_ref().map(Vec::len), Some(2));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn evaluate_write_denies_multi_segment_rules_at_any_depth() {
         let p = ProjectPolicy {
             denied_write_paths: Some(vec!["infra/prod/".into(), "config/prod.yml".into()]),
@@ -562,29 +689,40 @@ mod tests {
         }
     }
 
+    /// Matches as a deny rule and as an allow rule; both agree on ASCII names.
+    fn both(path: &str, pattern: &str) -> bool {
+        let deny = matches_pattern(path, pattern, Fold::Deny);
+        assert_eq!(
+            deny,
+            matches_pattern(path, pattern, Fold::Allow),
+            "{path} {pattern}"
+        );
+        deny
+    }
+
     #[test]
     fn glob_matcher_handles_common_patterns() {
         // Extension glob.
-        assert!(matches_pattern("foo.key", "*.key"));
-        assert!(matches_pattern("dir/foo.key", "*.key"));
-        assert!(!matches_pattern("foo.txt", "*.key"));
+        assert!(both("foo.key", "*.key"));
+        assert!(both("dir/foo.key", "*.key"));
+        assert!(!both("foo.txt", "*.key"));
 
         // Directory glob — both nested and top-level.
-        assert!(matches_pattern("secrets/db.json", "secrets/"));
-        assert!(matches_pattern("nested/secrets/k", "secrets/"));
-        assert!(matches_pattern("secrets", "secrets/"));
-        assert!(!matches_pattern("public/index.html", "secrets/"));
+        assert!(both("secrets/db.json", "secrets/"));
+        assert!(both("nested/secrets/k", "secrets/"));
+        assert!(both("secrets", "secrets/"));
+        assert!(!both("public/index.html", "secrets/"));
 
         // Prefix wildcard.
-        assert!(matches_pattern("src/main.rs", "src*"));
-        assert!(!matches_pattern("tests/foo.rs", "src*"));
+        assert!(both("src/main.rs", "src*"));
+        assert!(!both("tests/foo.rs", "src*"));
 
         // Star alone.
-        assert!(matches_pattern("anything", "*"));
+        assert!(both("anything", "*"));
 
         // Exact filename.
-        assert!(matches_pattern(".env", ".env"));
-        assert!(matches_pattern("path/to/.env", ".env"));
+        assert!(both(".env", ".env"));
+        assert!(both("path/to/.env", ".env"));
     }
 
     #[test]
@@ -592,15 +730,67 @@ mod tests {
         // Sec audit round 3: APFS is case-insensitive, so a deny rule must catch
         // case-folded variants — else an injected agent bypasses the user's own
         // project deny rules just by changing case.
-        assert!(matches_pattern("evil.KEY", "*.key"));
-        assert!(matches_pattern("Foo.Key", "*.key"));
-        assert!(matches_pattern("Secrets/db.json", "secrets/"));
-        assert!(matches_pattern("nested/SECRETS/k", "secrets/"));
-        assert!(matches_pattern(".ENV", ".env"));
-        assert!(matches_pattern("path/to/.Env", ".env"));
-        assert!(matches_pattern("SRC/main.rs", "src*"));
+        assert!(both("evil.KEY", "*.key"));
+        assert!(both("Foo.Key", "*.key"));
+        assert!(both("Secrets/db.json", "secrets/"));
+        assert!(both("nested/SECRETS/k", "secrets/"));
+        assert!(both(".ENV", ".env"));
+        assert!(both("path/to/.Env", ".env"));
+        assert!(both("SRC/main.rs", "src*"));
         // Component-wise still holds: a sibling sharing a prefix is not matched.
-        assert!(!matches_pattern("publicsecrets/x", "secrets/"));
+        assert!(!both("publicsecrets/x", "secrets/"));
+    }
+
+    #[test]
+    fn deny_rules_match_every_spelling_macos_treats_as_the_same_name() {
+        let deny = |p: &str, pat: &str| matches_pattern(p, pat, Fold::Deny);
+        let allow = |p: &str, pat: &str| matches_pattern(p, pat, Fold::Allow);
+        let kelvin = "Ma\u{212A}efile";
+        let long_s = "\u{17F}ecrets/a";
+        let ligature = "con\u{FB01}g/prod.yml";
+        let sharp_s = "pa\u{DF}";
+        assert!(deny(kelvin, "Makefile"));
+        assert!(deny(long_s, "secrets/"));
+        assert!(deny(ligature, "config/"));
+        assert!(deny(sharp_s, "pass"));
+        assert!(deny("caf\u{E9}", "cafe\u{301}"));
+        // A fold never widens what an allow rule approves.
+        assert!(!allow(kelvin, "Makefile"));
+        assert!(!allow(long_s, "secrets/"));
+        assert!(!allow(ligature, "config/"));
+        assert!(!allow(sharp_s, "pass"));
+        // Different names stay different.
+        assert!(!deny(kelvin, "Makefile2"));
+        assert!(!deny("\u{17F}ecretsx/a", "secrets/"));
+    }
+
+    #[test]
+    fn a_new_name_spelled_like_a_denied_one_is_denied() {
+        let p = ProjectPolicy {
+            denied_write_paths: Some(vec!["Makefile".into(), "secrets/".into()]),
+            allowed_write_paths: Some(vec!["Makefile".into()]),
+            ..ProjectPolicy::default()
+        };
+        for path in [
+            "/w/proj/Ma\u{212A}efile",
+            "/w/proj/\u{17F}ecrets/a",
+            "proj/\u{17F}ECRETS",
+        ] {
+            assert_eq!(
+                evaluate_write(Path::new(path), &p),
+                Decision::Denied,
+                "{path}"
+            );
+            assert!(denies_write(&[path.to_string()], &p, false), "{path}");
+        }
+        // Removing a folder that holds a denied entry, spelled another way.
+        let q = ProjectPolicy {
+            denied_write_paths: Some(vec!["\u{17F}rc/secrets/".into()]),
+            ..ProjectPolicy::default()
+        };
+        assert!(denies_write(&["/w/proj/SRC".to_string()], &q, true));
+        // An ordinary name still passes.
+        assert!(!denies_write(&["/w/proj/README.md".to_string()], &p, false));
     }
 
     /// Cross-language parity (security-manifest dedup, Step 5). policy.rs
@@ -615,7 +805,9 @@ mod tests {
         struct Case {
             path: String,
             pattern: String,
-            expect: bool,
+            expect: Option<bool>,
+            deny: Option<bool>,
+            allow: Option<bool>,
         }
         #[derive(serde::Deserialize)]
         struct Fixture {
@@ -625,13 +817,19 @@ mod tests {
         let fixture: Fixture =
             serde_json::from_str(raw).expect("policy-matcher fixture must parse");
         for c in fixture.cases {
-            assert_eq!(
-                matches_pattern(&c.path, &c.pattern),
-                c.expect,
-                "matches_pattern({:?}, {:?}) drifted from the shared fixture",
-                c.path,
-                c.pattern
-            );
+            for (how, want) in [
+                (Fold::Deny, c.deny.or(c.expect)),
+                (Fold::Allow, c.allow.or(c.expect)),
+            ] {
+                let want = want.expect("each case states its verdict");
+                assert_eq!(
+                    matches_pattern(&c.path, &c.pattern, how),
+                    want,
+                    "matches_pattern({:?}, {:?}) drifted from the shared fixture",
+                    c.path,
+                    c.pattern
+                );
+            }
         }
     }
 

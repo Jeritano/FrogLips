@@ -6,6 +6,7 @@ import type { SkillSummary } from "../../types";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { EmptyState } from "../EmptyState";
 import { ErrorBar } from "../ErrorBar";
+import { VisibleText } from "../VisibleText";
 import { useModalA11y } from "../../lib/use-modal-a11y";
 import { isBackdropClick } from "../../lib/backdrop";
 import { shortAge } from "../../lib/format";
@@ -261,7 +262,9 @@ function SkillsTable({ skills, onViewSteps, onDelete, loading }: TableProps) {
                 {s.name}
               </td>
               <td className="skills-cell-desc">
-                <span className="skills-cell-desc-clamp">{s.description}</span>
+                <span className="skills-cell-desc-clamp">
+                  <VisibleText text={s.description} />
+                </span>
               </td>
               <td className="skills-cell-num">{s.invocation_count}</td>
               <td className="skills-cell-time">
@@ -335,7 +338,7 @@ function StepsViewer({
           </button>
         </header>
         <pre className="skills-steps-pre" data-testid="skills-steps-body">
-          {body}
+          <VisibleText text={body} />
         </pre>
       </div>
     </div>

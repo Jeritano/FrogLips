@@ -43,6 +43,14 @@ interface Props {
   onCloseExportMenu: () => void;
 }
 
+/** An undo entry the button may name (from `agent_list_undo`). */
+type UndoTop = {
+  id: number;
+  path: string;
+  kind: string;
+  moved_from?: string;
+};
+
 /**
  * Chat toolbar: export menu, tools/params toggles, the agent-mode switch with
  * preset selector + settings gear, live status/metrics, and — when agent mode
@@ -59,9 +67,6 @@ interface Props {
  * here. The Rust IPC's approval token is still required; this is the
  * human-facing gate.
  */
-type UndoTop = { path: string; kind: string; taken_at_ms: number };
-const undoKey = (e: UndoTop) => `${e.taken_at_ms}:${e.kind}:${e.path}`;
-
 function AgentUndoButton({ activity }: { activity: string }) {
   const [topEntry, setTopEntry] = useState<UndoTop | null>(null);
   const [busy, setBusy] = useState(false);
@@ -163,14 +168,19 @@ function AgentUndoButton({ activity }: { activity: string }) {
     );
   }
   const base = topEntry.path.split("/").pop() ?? topEntry.path;
-  // Armed for this entry only: a newer change on top disarms the button.
-  const key = undoKey(topEntry);
+  // Armed for the entry the button names: a newer change on top disarms it,
+  // and the native side reverts that entry or nothing.
+  const shownId = topEntry.id;
+  const key = String(shownId);
   const armed = confirmer.armed === key;
-  // Undo takes no target, so read the list again and go on only if the entry
-  // named on the button is still the one that would be reverted.
+  const what = topEntry.moved_from
+    ? `${topEntry.kind} (move ${topEntry.path} back to ${topEntry.moved_from})`
+    : `${topEntry.kind} of ${topEntry.path}`;
+  // Read the list again first, so the button never arms or acts for an entry
+  // it was not showing.
   const ifStillTop = async (go: () => void) => {
     const top = await refresh();
-    if (top && undoKey(top) === key) go();
+    if (top?.id === shownId) go();
   };
   return (
     <>
@@ -178,9 +188,7 @@ function AgentUndoButton({ activity }: { activity: string }) {
         type="button"
         className={`agent-settings-btn${armed ? " armed" : ""}`}
         title={
-          armed
-            ? `Click again to revert ${topEntry.kind} of ${topEntry.path}`
-            : `Revert ${topEntry.kind} of ${topEntry.path}`
+          armed ? `Click again to revert ${what}` : `Revert ${what}`
         }
         data-testid="agent-undo-btn"
         disabled={busy}
@@ -190,7 +198,7 @@ function AgentUndoButton({ activity }: { activity: string }) {
           const revert = async () => {
             setBusy(true);
             try {
-              const done = await api.agentUndoLast();
+              const done = await api.agentUndoLast(shownId);
               if (done?.note) setPartly(done.note);
             } catch (err) {
               // The reason says whether the entry stays for another try.
@@ -533,8 +541,10 @@ export function AgentToolbar(props: Props) {
           className="agent-status-pill policy-pill"
           data-testid="agent-policy-chip"
           title={`Project policy active${projectPolicy.source_path ? ` (${projectPolicy.source_path})` : ""}${
-            projectPolicy.notes ? `\n\n${projectPolicy.notes}` : ""
-          }`}
+            projectPolicy.inherited_from?.length
+              ? `\nDeny rules also from: ${projectPolicy.inherited_from.join(", ")}`
+              : ""
+          }${projectPolicy.notes ? `\n\n${projectPolicy.notes}` : ""}`}
         >
           Policy: project
           {projectPolicy.notes

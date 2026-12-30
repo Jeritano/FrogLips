@@ -12,7 +12,10 @@ import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { TOOL_REGISTRY } from "../agent-loop/tool-registry";
 import type { AgentRunOptions } from "../agent-loop/types";
 import { intersectAllowlists as intersectRunAllowlists } from "../agent-loop/allowlist";
-import { hostsNamedIn as hostsNamedByUser } from "../agent-loop/egress";
+import {
+  hostsNamedIn as hostsNamedByUser,
+  inexactHostsNamedIn,
+} from "../agent-loop/egress";
 import { FlowBlockedError } from "./review";
 import { stripHiddenChars } from "../hidden-text";
 
@@ -199,6 +202,12 @@ export function assertAnySiteAllowed(
  *  from the text the run sends: without hidden characters. */
 export function hostsNamedIn(text: string): string[] {
   return hostsNamedByUser(stripHiddenChars(text), true);
+}
+
+/** Addresses in the card's prompt that name no exact site (such as a
+ *  wildcard), read the same way; the card may not contact them. */
+export function inexactHostsInPrompt(text: string): string[] {
+  return inexactHostsNamedIn(stripHiddenChars(text));
 }
 
 /**

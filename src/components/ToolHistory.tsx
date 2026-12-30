@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Wrench, X } from "lucide-react";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { EmptyState } from "./EmptyState";
+import { VisibleText } from "./VisibleText";
 import type { Message } from "../types";
 
 interface Props {
@@ -138,7 +139,9 @@ export function ToolHistory({ messages, onClose }: Props) {
           return (
             <div key={`${p.id}-${i}`} className="tool-history-item">
               <div className="tool-history-call-header">
-                <span className="tool-history-name">{p.name}</span>
+                <span className="tool-history-name">
+                  <VisibleText text={p.name} />
+                </span>
                 <span
                   className={`tool-history-status ${
                     p.ok === null ? "pending" : p.ok ? "ok" : "err"
@@ -163,11 +166,13 @@ export function ToolHistory({ messages, onClose }: Props) {
               </div>
               {argsExpanded && (
                 <pre className="tool-history-args">
-                  {JSON.stringify(p.args, null, 2)}
+                  <VisibleText text={JSON.stringify(p.args, null, 2) ?? ""} />
                 </pre>
               )}
               {resExpanded && (
-                <pre className="tool-history-result">{p.result}</pre>
+                <pre className="tool-history-result">
+                  <VisibleText text={p.result ?? ""} />
+                </pre>
               )}
             </div>
           );

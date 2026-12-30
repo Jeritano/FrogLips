@@ -13,6 +13,7 @@ pub async fn mcp_start_server(
     command: String,
     args: Option<Vec<String>>,
     env: Option<std::collections::HashMap<String, String>>,
+    env_files: Option<Vec<String>>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
     // Approval gate (sec review S-C1): spawning an MCP server is arbitrary
@@ -40,7 +41,8 @@ pub async fn mcp_start_server(
     // autostart start it later. What runs is exactly what was confirmed.
     crate::net::check_not_held().map_err(|e| format!("'{name}' was not started: {e}"))?;
     mcp::validate_name(&name).map_err(|e| format!("{e:#}"))?;
-    let launch = mcp::LocalLaunch::resolve(&name, command, args_vec, Some(env_map))
+    let files = env_files.unwrap_or_default();
+    let launch = mcp::LocalLaunch::resolve(&name, command, args_vec, Some(env_map), files)
         .map_err(|e| format!("'{name}' was not started: {e}"))?;
     mcp::confirm_local_start(&app, &name, &launch).await?;
     mcp::start_launch(name, launch)
@@ -233,8 +235,18 @@ pub struct McpRegistryPage {
 }
 
 const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers";
+/// The registry's host; its client is redirected only there.
+const REGISTRY_HOST: &str = "registry.modelcontextprotocol.io";
 const REGISTRY_PAGE: usize = 60;
 const REGISTRY_BODY_CAP: usize = 4 * 1024 * 1024;
+
+fn registry_client() -> Result<reqwest::Client, String> {
+    crate::net::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(crate::net::redirects_within(|h| h == REGISTRY_HOST))
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
 
 /// Search the official MCP registry. The registry does the searching, so every
 /// listed server can be found; each is given in its latest version.
@@ -254,10 +266,7 @@ pub async fn mcp_registry_search(
             }
         }
     }
-    let resp = crate::net::client_builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?
+    let resp = registry_client()?
         .get(url)
         .send()
         .await
@@ -427,5 +436,22 @@ mod tests {
         .unwrap();
         assert_eq!(e.transport, "package");
         assert_eq!(e.remote_url, None);
+    }
+
+    /// The registry client follows a redirect only to the registry, never to
+    /// another server, here one on this Mac.
+    #[tokio::test]
+    async fn the_registry_client_is_redirected_only_to_the_registry() {
+        use crate::net::test_support::{response, FakeServer};
+        let target = FakeServer::start(|_| response("200 OK", b"[]")).await;
+        let to = format!("http://127.0.0.1:{}/servers", target.port);
+        let origin =
+            FakeServer::start(move |_| response(&format!("302 Found\r\nLocation: {to}"), b""))
+                .await;
+        let start = format!("http://127.0.0.1:{}/v0/servers", origin.port);
+        assert!(registry_client().unwrap().get(&start).send().await.is_err());
+        assert!(target.requests().is_empty());
+        let host = url::Url::parse(REGISTRY_URL).unwrap();
+        assert_eq!(host.host_str(), Some(REGISTRY_HOST));
     }
 }

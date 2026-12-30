@@ -5,7 +5,10 @@ import { createRoot, type Root } from "react-dom/client";
 // AgentToolbar's undo button hits the agent-undo IPC on mount; stub the two
 // calls it uses so the component renders without a Tauri runtime.
 const { agentListUndoMock, agentUndoLastMock } = vi.hoisted(() => ({
-  agentListUndoMock: vi.fn(async () => [] as { path: string; kind: string }[]),
+  agentListUndoMock: vi.fn(
+    async () =>
+      [] as { id: number; path: string; kind: string; moved_from?: string }[],
+  ),
   agentUndoLastMock: vi.fn(async (): Promise<unknown> => undefined),
 }));
 vi.mock("../../lib/tauri-api", () => ({
@@ -291,9 +294,25 @@ describe("AgentToolbar undo button", () => {
     agentListUndoMock.mockReset();
     agentUndoLastMock.mockReset();
     agentListUndoMock.mockResolvedValue([
-      { path: "/work/proj", kind: "delete_path" },
+      { id: 41, path: "/work/proj", kind: "delete_path" },
     ]);
     globalThis.localStorage?.setItem("agent.coachSeen", "true");
+  });
+
+  it("reverts only the entry it names, and says where a move goes back to", async () => {
+    agentListUndoMock.mockResolvedValue([
+      { id: 9, path: "/work/b.txt", kind: "move_path", moved_from: "/work/a.txt" },
+    ]);
+    agentUndoLastMock.mockResolvedValue({ path: "/work/b.txt" });
+    const { container } = await mount(makeProps());
+    const btn = container.querySelector(
+      '[data-testid="agent-undo-btn"]',
+    ) as HTMLElement;
+    expect(btn.getAttribute("title")).toBe(
+      "Revert move_path (move /work/b.txt back to /work/a.txt)",
+    );
+    await clickTwice(container);
+    expect(agentUndoLastMock).toHaveBeenCalledWith(9);
   });
 
   afterEach(() => {
@@ -380,12 +399,12 @@ describe("AgentToolbar undo after a newer change", () => {
     document.body.appendChild(box);
     const root = createRoot(box);
     agentUndoLastMock.mockClear();
-    agentListUndoMock.mockResolvedValue([{ path: "/w/a.txt", kind: "write" }]);
+    agentListUndoMock.mockResolvedValue([{ id: 1, path: "/w/a.txt", kind: "write" }]);
     await act(async () => root.render(<AgentToolbar {...makeProps()} />));
     const btn = () =>
       box.querySelector('[data-testid="agent-undo-btn"]') as HTMLButtonElement;
     expect(btn().textContent).toContain("a.txt");
-    agentListUndoMock.mockResolvedValue([{ path: "/w/b.txt", kind: "write" }]);
+    agentListUndoMock.mockResolvedValue([{ id: 2, path: "/w/b.txt", kind: "write" }]);
     await act(async () => btn().click());
     expect(btn().textContent).toContain("Undo b.txt");
     await act(async () => btn().click());
@@ -393,7 +412,7 @@ describe("AgentToolbar undo after a newer change", () => {
     expect(agentUndoLastMock).not.toHaveBeenCalled();
 
     // A run moving on re-reads the list without waiting for the timer.
-    agentListUndoMock.mockResolvedValue([{ path: "/w/c.txt", kind: "write" }]);
+    agentListUndoMock.mockResolvedValue([{ id: 3, path: "/w/c.txt", kind: "write" }]);
     await act(async () =>
       root.render(
         <AgentToolbar {...makeProps({ agentStatus: "done" as AgentStatus })} />,

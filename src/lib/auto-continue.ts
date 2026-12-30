@@ -131,14 +131,15 @@ export async function summarizeConversation(
   ];
 
   if (status.backend === "ollama") {
-    // Summarizing is started by the person in this window; an Ollama Cloud
-    // model while a proxy is set needs the same clearance as the chat.
-    await admitOllamaCloudChat(status.model, { askPerson: true, signal });
     // Local models get an explicit window and output cap so the daemon does
     // not silently cut the head of the prompt; the cloud passthrough rejects
     // an options payload, so it gets none.
     const window = await runContextTokens(status.model ?? "", "ollama");
     if (status.model) await fitOllamaWindow(status.model, window);
+    // Summarizing is started by the person in this window; an Ollama Cloud
+    // model while a proxy is set needs the same clearance as the chat. After
+    // the waits above, right before the request.
+    await admitOllamaCloudChat(status.model, { askPerson: true, signal });
     const options = isOllamaCloudModel(status.model)
       ? undefined
       : {

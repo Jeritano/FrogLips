@@ -1546,8 +1546,8 @@ mod tests {
     }
 
     /// A program counts as out of the sandbox's reach only where the sandbox
-    /// itself denies writes; a `.git` folder, which only the file tools
-    /// refuse, does not.
+    /// itself denies writes (a project's `.froglips` folder is one); a `.git`
+    /// folder, which only the file tools refuse, does not.
     #[test]
     fn only_what_the_sandbox_denies_makes_a_program_trusted() {
         let t = tempfile::tempdir().unwrap();
@@ -1562,7 +1562,8 @@ mod tests {
         let rows = rows_for(&home);
         assert!(rows.blocks_write(&in_git) && rows.blocks_write(&in_froglips));
         assert!(!trusted_in(&in_git, Some(&home), &rows));
-        assert!(!trusted_in(&in_froglips, Some(&home), &rows));
+        assert!(rows.cage_blocks_write(&in_froglips));
+        assert!(trusted_in(&in_froglips, Some(&home), &rows));
         assert!(!out_of_sandbox_reach(&root.join("p/.git")));
         assert!(trusted_in(&guarded, Some(&home), &rows));
     }
@@ -1651,7 +1652,6 @@ mod tests {
             ("PATH", format!("{o}/not/made/yet")),
             // What only the file tools refuse is still writable in the cage.
             ("PATH", format!("{o}/p/.git:/usr/bin")),
-            ("PATH", format!("{o}/p/.froglips")),
             ("NODE_OPTIONS", format!("--require={o}/p/.git/x.js")),
             ("NODE_OPTIONS", format!("--require={o}/p/.env.cjs")),
             ("NODE_OPTIONS", format!("--require={o}/p/x.p12")),
@@ -1703,6 +1703,11 @@ mod tests {
         ] {
             assert!(launch_env_problem(k, &v).is_some(), "{k}={v}");
         }
+        // A project's `.froglips` folder is write-denied in the cage too.
+        assert_eq!(
+            launch_env_problem("PATH", &format!("{o}/p/.froglips")),
+            None
+        );
         let home = dirs::home_dir().unwrap();
         let h = |rel: &str| home.join(rel).to_string_lossy().into_owned();
         for (k, v) in [

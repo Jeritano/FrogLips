@@ -2,12 +2,12 @@
 //! the checks on where a request may go.
 //!
 //! Clients that leave this Mac are built here ([`client_builder`],
-//! [`SharedClient`], [`pinned_client`]), raw connections come from
-//! [`connect_tcp`], and programs that cannot check their own connections go
-//! through a [`Relay`]. One `web_proxy` setting then routes web tools, the
-//! browser tool, cloud model APIs and custom backends, model catalogs, the chat
-//! connectors and the updater through a proxy, typically Tor's SOCKS port
-//! (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
+//! [`SharedClient`], [`pinned_client`]), raw connections are made the way a
+//! checked [`Route`] allows ([`connect_route`]), and programs that cannot
+//! check their own connections go through a [`Relay`]. One `web_proxy`
+//! setting then routes web tools, the browser tool, cloud model APIs and
+//! custom backends, model catalogs, the chat connectors and the updater
+//! through a proxy, typically Tor's SOCKS port (`socks5h://127.0.0.1:9050`). Clients for this Mac only come from
 //! [`loopback_client_builder`]. A test at the bottom of this file fails if
 //! code elsewhere opens connections of its own, except the files it lists.
 //!
@@ -176,7 +176,8 @@ fn update_route<T>(f: impl FnOnce(&mut ProxyState) -> T) -> T {
     out
 }
 
-/// Loopback hosts that must never be proxied — the local inference backends.
+/// Hosts the child processes the app starts must not send through the proxy:
+/// the local inference backends.
 const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1,0.0.0.0";
 
 /// Validate a proxy URL before storing it. Accepts socks5h/socks5/http/https
@@ -279,15 +280,20 @@ fn proxy_label(url: &str) -> String {
     }
 }
 
-/// The `reqwest::Proxy` for `url`, with loopback bypass. A URL that cannot be
-/// used becomes a proxy nothing listens on, so requests fail instead of
-/// connecting directly. Loopback destinations keep working either way.
-#[allow(clippy::expect_used, reason = "DEAD_PROXY is part of the source")]
+/// The `reqwest::Proxy` for `url`. A request to a host [`is_loopback_host`]
+/// accepts, the rule that also lets a key go over plain http, goes direct and
+/// stays on this Mac; every other request goes to the proxy. A URL that cannot
+/// be used becomes a proxy nothing listens on, so requests fail instead of
+/// connecting directly.
 fn proxy_for(url: &str) -> reqwest::Proxy {
-    reqwest::Proxy::all(url)
-        .or_else(|_| reqwest::Proxy::all(DEAD_PROXY))
-        .expect("the fallback proxy URL is valid")
-        .no_proxy(reqwest::NoProxy::from_string(NO_PROXY_HOSTS))
+    let target = if reqwest::Proxy::all(url).is_ok() {
+        url.to_string()
+    } else {
+        DEAD_PROXY.to_string()
+    };
+    reqwest::Proxy::custom(move |dst| {
+        (!dst.host_str().is_some_and(is_loopback_host)).then(|| target.clone())
+    })
 }
 
 /// Nothing listens here.
@@ -313,14 +319,19 @@ fn client_builder_via(proxy: Option<&str>) -> reqwest::ClientBuilder {
 }
 
 /// Client for servers on this Mac only. Never uses a proxy, including one from
-/// the environment, because these requests must not leave the machine.
+/// the environment, because these requests must not leave the machine, and
+/// follows a redirect only to the server it asked ([`redirects_same_origin`]).
 pub fn loopback_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy()
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(redirects_same_origin())
 }
 
 /// Blocking variant of [`loopback_client_builder`].
 pub fn loopback_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().no_proxy()
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(redirects_same_origin())
 }
 
 /// A long-lived client that is rebuilt when the proxy setting changes.
@@ -378,6 +389,14 @@ pub struct Route {
     /// The only addresses the client may connect to. Empty means the proxy
     /// resolves the name, and nothing was looked up here.
     addrs: Vec<SocketAddr>,
+}
+
+impl Route {
+    /// The only addresses a client on this route connects to (directly, or
+    /// through the proxy); empty when the proxy resolves the name.
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
 }
 
 /// Check that `host` is within `reach` and decide how to connect to it.
@@ -562,6 +581,22 @@ pub fn redirects_within(allowed: fn(&str) -> bool) -> reqwest::redirect::Policy 
             attempt.follow()
         } else {
             attempt.error("redirect to another site")
+        }
+    })
+}
+
+/// Follow up to three redirects that stay on the first request's scheme, host
+/// and port; a redirect anywhere else is an error, so no request or body is
+/// passed on to another server.
+pub fn redirects_same_origin() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let home = attempt.previous().first().cloned();
+        if attempt.previous().len() > 3 {
+            attempt.error("too many redirects")
+        } else if home.is_some_and(|h| same_origin(&h, attempt.url())) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to another server")
         }
     })
 }
@@ -903,6 +938,51 @@ mod tests {
         }
     }
 
+    /// A local server's redirect is followed on the same server only; one to
+    /// another server, also on this Mac, gets neither the request nor its body.
+    #[tokio::test]
+    async fn local_clients_follow_redirects_on_the_same_server_only() {
+        use test_support::{response, FakeServer};
+        let other = FakeServer::start(|_| response("200 OK", b"elsewhere")).await;
+        let to_other = format!("http://127.0.0.1:{}/took", other.port);
+        let server = FakeServer::start(move |req| {
+            if req.starts_with("POST /away ") {
+                response(
+                    &format!("307 Temporary Redirect\r\nLocation: {to_other}"),
+                    b"",
+                )
+            } else if req.starts_with("POST /moved ") {
+                response("307 Temporary Redirect\r\nLocation: /here", b"")
+            } else {
+                response("200 OK", b"here")
+            }
+        })
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let client = loopback_client_builder().build().unwrap();
+        let moved = client
+            .post(format!("{base}/moved"))
+            .body("chat")
+            .send()
+            .await;
+        assert_eq!(moved.unwrap().text().await.unwrap(), "here");
+        assert!(client
+            .post(format!("{base}/away"))
+            .body("chat")
+            .send()
+            .await
+            .is_err());
+        let blocking = format!("{base}/away");
+        let refused = tokio::task::spawn_blocking(move || {
+            let client = loopback_blocking_client_builder().build().unwrap();
+            client.post(blocking).body("chat").send().is_err()
+        })
+        .await
+        .unwrap();
+        assert!(refused);
+        assert!(other.requests().is_empty(), "{:?}", other.requests());
+    }
+
     #[tokio::test]
     async fn a_hold_stops_everything_but_loopback_until_resumed() {
         use test_support::{response, FakeServer};
@@ -960,6 +1040,68 @@ mod tests {
         assert!(!ok("http://192.168.1.5:8080"));
     }
 
+    /// Every address a key may reach over plain http is reached without the
+    /// proxy, so the key never leaves this Mac; any other goes to the proxy.
+    #[tokio::test]
+    async fn a_key_over_plain_http_never_goes_to_the_proxy() {
+        use test_support::{response, FakeServer};
+        let site = FakeServer::start(|_| response("200 OK", b"here")).await;
+        let proxy = FakeServer::as_proxy(|_| response("200 OK", b"proxy")).await;
+        let client = client_builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let port = site.port;
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "localhost.",
+            "LocalHost",
+            "app.localhost",
+            "127.0.0.2",
+            "127.1.2.3",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[0:0:0:0:0:ffff:7f00:1]",
+        ] {
+            let url = url::Url::parse(&format!("http://{host}:{port}/k")).unwrap();
+            assert!(key_may_travel(&url), "{host}");
+            if let Ok(r) = client.get(url).send().await {
+                assert_eq!(r.text().await.unwrap(), "here", "{host}");
+            }
+            assert!(proxy.requests().is_empty(), "{host} went to the proxy");
+        }
+        for host in ["api.example.com", "192.168.1.5", "10.0.0.1", "[fe80::1]"] {
+            let url = url::Url::parse(&format!("http://{host}:{port}/k")).unwrap();
+            assert!(!key_may_travel(&url), "{host}");
+            let r = client.get(url).send().await.unwrap();
+            assert_eq!(r.text().await.unwrap(), "proxy", "{host}");
+        }
+        assert_eq!(proxy.requests().len(), 4);
+        assert!(site.requests().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_proxy_address_sends_nothing_direct() {
+        use test_support::{response, FakeServer};
+        let site = FakeServer::start(|_| response("200 OK", b"here")).await;
+        set_proxy(Some("socks5h://".into()));
+        set_confirmed_proxy(Some("socks5h://".into()));
+        let client = client_builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let away = format!("http://site.example:{}/", site.port);
+        assert!(client.get(away).send().await.is_err());
+        let here = format!("http://localhost:{}/", site.port);
+        assert_eq!(
+            client.get(here).send().await.unwrap().text().await.unwrap(),
+            "here"
+        );
+        set_proxy(None);
+        set_confirmed_proxy(None);
+    }
+
     #[test]
     fn origins_compare_scheme_host_and_port() {
         let same = |a: &str, b: &str| {
@@ -980,6 +1122,11 @@ mod tests {
             "probes of the local Ollama service",
         ),
         (
+            "src/listener.rs",
+            "TcpStream::connect_timeout(",
+            "whether a port of this Mac's loopback answers",
+        ),
+        (
             "src/mcp/mod.rs",
             ".to_socket_addrs()",
             "MCP address checks, only when no proxy looks names up",
@@ -987,7 +1134,7 @@ mod tests {
         (
             "src/messaging/email.rs",
             "async_imap::Client::new(tls)",
-            "an IMAP session over a stream from connect_tcp",
+            "an IMAP session over a stream from transport::dial",
         ),
     ];
 

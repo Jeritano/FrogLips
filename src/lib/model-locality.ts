@@ -69,6 +69,25 @@ export function classifyHostReach(
 }
 
 /**
+ * True for a `localhost` name or a loopback address, given a URL hostname
+ * (brackets allowed): the rule the app uses for letting a stored key go over
+ * plain http.
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname
+    .toLowerCase()
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .replace(/\.+$/, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1") return true;
+  const v4 = h.match(/^(?:::ffff:)?(\d{1,3})\.\d{1,3}\.\d{1,3}\.\d{1,3}$/);
+  if (v4) return Number(v4[1]) === 127;
+  // An IPv4-mapped address, as URL parsing writes it (::ffff:7f00:1).
+  const mapped = h.match(/^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/);
+  return mapped !== null && parseInt(mapped[1], 16) >> 8 === 127;
+}
+
+/**
  * Inference-gate view of a host: "local" for anything on this Mac or the
  * private network (protect local hardware), else "remote"; null if unparseable.
  */

@@ -47,6 +47,8 @@ const { auditMock, metricsMock, listDirMock, webSearchMock, readMock, writeMock 
 vi.mock("../../tauri-api", () => {
   return {
     api: {
+      // The program on Ollama's port passes the native check.
+      ollamaListenerCheck: vi.fn(async () => undefined),
       agentListDir: listDirMock,
       agentReadFile: readMock,
       agentWriteFile: writeMock,

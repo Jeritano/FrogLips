@@ -206,6 +206,24 @@ export const UNKNOWN_PROVENANCE: MessageProvenance = Object.freeze({
   allOutside: true,
 });
 
+/** Record for a stored reply saved without a usable one (by an older version):
+ *  its context cannot be shown to have held only what the user typed. */
+export const UNKNOWN_REPLY_PROVENANCE: MessageProvenance = Object.freeze({
+  outsideContext: true,
+});
+
+/** The record a stored row of `role` is judged by: the one saved with it, or
+ *  the unknown record when it has none that can be read. A user row saved
+ *  without one keeps none. */
+export function storedProvenance(
+  role: string,
+  raw: unknown,
+): MessageProvenance | undefined {
+  const unknown = role === "assistant" ? UNKNOWN_REPLY_PROVENANCE : UNKNOWN_PROVENANCE;
+  if (typeof raw === "string" && raw.length > 0) return parseProvenance(raw) ?? unknown;
+  return role === "assistant" ? UNKNOWN_REPLY_PROVENANCE : undefined;
+}
+
 /** A stored record read back from the database, or null when it is unusable. */
 export function parseProvenance(raw: unknown): MessageProvenance | null {
   let v: unknown = raw;
@@ -226,6 +244,7 @@ export function parseProvenance(raw: unknown): MessageProvenance | null {
     ...(o.imported === true ? { imported: true } : {}),
     ...(o.allOutside === true ? { allOutside: true } : {}),
     ...(hosts.length > 0 ? { outsideHosts: hosts } : {}),
+    ...(o.outsideContext === true ? { outsideContext: true } : {}),
   };
 }
 

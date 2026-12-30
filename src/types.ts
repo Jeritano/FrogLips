@@ -183,8 +183,9 @@ export interface Message {
   tool_name?: string;
   /** Image attachments (vision-capable models only). Persisted as JSON. */
   images?: ChatImage[];
-  /** User messages: what in the text the user did not type. Persisted as JSON.
-   *  Rows imported from a backup carry one whatever their role. */
+  /** User messages: what in the text the user did not type. Assistant
+   *  messages: whether the reply's context held outside content. Persisted as
+   *  JSON. Rows imported from a backup carry one whatever their role. */
   provenance?: MessageProvenance;
 }
 
@@ -199,6 +200,10 @@ export interface MessageProvenance {
   outsideHosts?: string[];
   /** No site in the message counts as named (too many to list, or unknown). */
   allOutside?: boolean;
+  /** Assistant messages: the context the reply was written from held content
+   *  the user did not type (tool output, files, pages, document excerpts), so
+   *  the reply may repeat it. */
+  outsideContext?: boolean;
 }
 
 export interface DirEntry {
@@ -324,6 +329,13 @@ export interface CuScreenshotResult {
   point_h: number;
   image_b64: string;
   mime: string;
+}
+
+/** The app Computer Use typing and keys go to, as an approval names it. */
+export interface CuInputApp {
+  pid: number;
+  name: string;
+  bundle_id: string | null;
 }
 
 export interface HttpReqInput {
@@ -633,6 +645,10 @@ export interface McpServerConfig {
    *  arguments and other variables start. A new value is sent in plaintext
    *  once, then stored; changing one variable drops the saved others. */
   env?: Record<string, string>;
+  /** Variables of `env` the server gets as files: each one's value is
+   *  written to a private file and the server gets its path in
+   *  `<NAME>_FILE` instead of the value. */
+  env_files?: string[];
   enabled?: boolean;
   /** Remote (streamable-HTTP) endpoint. When set, this is a remote server and
    *  command/args/env are ignored; the token lives in the Keychain. */
@@ -722,6 +738,13 @@ export interface SandboxStatus {
   reason: string | null;
 }
 
+/** A folder the person added that sandboxed commands may write to. */
+export interface WriteFolder {
+  path: string;
+  /** Why commands may not write there now (it became protected), if so. */
+  refused: string | null;
+}
+
 export interface EditResult {
   replacements: number;
   new_size: number;
@@ -750,6 +773,14 @@ export interface SearchResult {
   truncated_scan: boolean;
 }
 
+/** Who let a command run, which decides how far its writes go: a person who
+ *  approved exactly this one, or Full access. Neither: the workspace,
+ *  temporary folders, package caches and folders the person added. */
+export interface WriteReach {
+  asked?: boolean;
+  fullAccess?: boolean;
+}
+
 export interface ShellOpts {
   cwd?: string;
   env?: [string, string][];
@@ -765,6 +796,8 @@ export interface ShellOpts {
   asked?: boolean;
   /** Set only when a person approved that this exact call may use Ollama's API. */
   use_ollama?: boolean;
+  /** The run has Full access: writes are refused only in protected places. */
+  full_access?: boolean;
   /** Nobody was asked, because the command only reads: it runs unable to write,
    *  use the network or read more than the read tools. */
   read_only?: boolean;
@@ -797,6 +830,8 @@ export interface ProjectPolicy {
   auto_approve_dangerous_tools?: string[] | null;
   notes?: string | null;
   source_path?: string | null;
+  /** Policies further up the tree whose deny rules also apply here. */
+  inherited_from?: string[] | null;
 }
 
 /* ── Agent audit log ── */
@@ -1702,7 +1737,8 @@ export interface SkillFull extends SkillSummary {
  *
  * `enabled` controls whether the chat agent can see the skill (new imports
  * start disabled); `pinned` puts the skill's whole body into the context of
- * every interactive agent run and applies its declared tool limit there.
+ * every agent run started in chat and applies its declared tool limit there;
+ * other runs that may load skills list it like any other.
  */
 export interface ClaudeSkillSummary {
   id: number;

@@ -35,6 +35,8 @@ const m = vi.hoisted(() => ({
 
 vi.mock("../../tauri-api", () => ({
   api: {
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
     // The daemon reports the test model as running on this Mac.
     modelMetadata: async () => ({ context_length: null, vision: null, remote: false, source: "ollama" }),
     agentReadFile: m.readFile,
@@ -213,11 +215,11 @@ describe("shell commands a person was asked about", () => {
     m.taskCreate.mockClear();
     backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
     await runAgentLoop(opts("start it", answer({ approve: true, reason: "user_allow" })));
-    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true);
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true, false, false);
     m.taskCreate.mockClear();
     backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
     await runAgentLoop(opts("start it", answer({ approve: true })));
-    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined);
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, false, false, false);
   });
 });
 

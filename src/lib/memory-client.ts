@@ -629,6 +629,10 @@ export async function extractFacts(
   const exchange = extractorExchange(userMsg, assistantMsg);
   const to = withTimeout(signal, MEMORY_FETCH_TIMEOUT_MS);
   try {
+    // Without the chat's window, Ollama would load the model again.
+    const window = isOllamaCloudModel(model)
+      ? undefined
+      : await runContextTokens(model, "ollama");
     // Runs after the turn, unattended: see inference-gate.ts.
     await admitOllamaCloudChat(model, { signal });
     const res = await fetch(`${OLLAMA_BASE}/api/chat`, {
@@ -637,12 +641,9 @@ export async function extractFacts(
       body: JSON.stringify({
         model,
         stream: false,
-        // Without the chat's window, Ollama would load the model again.
         options: {
           temperature: 0.2,
-          ...(!isOllamaCloudModel(model) && {
-            num_ctx: await runContextTokens(model, "ollama"),
-          }),
+          ...(window !== undefined && { num_ctx: window }),
         },
         messages: [
           {

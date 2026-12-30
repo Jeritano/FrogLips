@@ -4,7 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 
 const status = vi.hoisted(() => ({ fn: vi.fn() }));
 vi.mock("../../lib/tauri-api", () => ({
-  api: { ollamaServiceStatus: status.fn },
+  api: {
+    ollamaServiceStatus: status.fn,
+    // The program on Ollama's port passes the native check.
+    ollamaListenerCheck: vi.fn(async () => undefined),
+  },
 }));
 
 (

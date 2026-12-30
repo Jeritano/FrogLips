@@ -1,4 +1,5 @@
 import type {
+  CuInputApp,
   McpServerConfig,
   Message,
   MessageProvenance,
@@ -140,6 +141,10 @@ export interface RunOrigin {
 export interface ConfirmContext {
   /** Set when the call would contact a site the user did not name. */
   egress?: EgressTarget;
+  /** For desktop input: where it lands, as the approval names it. */
+  computerUse?: ComputerUseTarget;
+  /** For `agent_undo`: the change it reverts, as the approval names it. */
+  undo?: UndoTarget;
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;
@@ -149,6 +154,30 @@ export interface ConfirmContext {
   origin?: RunOrigin;
   /** Aborts when that run stops; the request is then withdrawn. */
   signal?: AbortSignal;
+}
+
+/** The undo entry an `agent_undo` approval names: the newest one when the
+ *  approval was asked. Only that entry is reverted. */
+export interface UndoTarget {
+  id: number;
+  path: string;
+  kind: string;
+  /** A move: the entry goes back here. */
+  moved_from?: string;
+  /** The change made the file, so undo deletes it. */
+  was_absent: boolean;
+  /** Undo recreates a deleted folder, or writes back what a delete removed
+   *  from it. */
+  folder: boolean;
+}
+
+/**
+ * Where a Computer Use action lands. `app` is set for typing and keys: they go
+ * to that app only. `points` names the app in front at each pointer point.
+ */
+export interface ComputerUseTarget {
+  app?: CuInputApp;
+  points?: { x: number; y: number; owner: string }[];
 }
 
 export interface AgentRunOptions {
@@ -377,11 +406,17 @@ export interface AgentRunOptions {
    */
   workspacePinned?: boolean;
   /**
-   * Offer the user's enabled Claude Skills (catalog + pinned bodies) in this
-   * run's context. Default false: only interactive chat sets it; flow cards set
-   * it when their allowlist includes load_claude_skill; remote runs never do.
+   * Offer the user's enabled Claude Skills in this run's context. Default
+   * false: only interactive chat sets it; flow cards set it when their
+   * allowlist includes load_claude_skill; remote runs never do.
    */
   injectSkills?: boolean;
+  /**
+   * With `injectSkills`, also put the full text of pinned skills in the
+   * context and apply their tool limits. Only interactive chat sets it; in
+   * other runs pinned skills are listed with the rest and load on demand.
+   */
+  pinnedSkills?: boolean;
 }
 
 /**

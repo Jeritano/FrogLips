@@ -2,7 +2,13 @@
  * given in advance, for normal-risk calls only. */
 
 import type { ProjectPolicy } from "../../types";
-import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS, SHELL_TOOL } from "./dispatch";
+import { foldPath } from "../protected-paths";
+import {
+  CU_SCREENSHOT_TOOL,
+  IRREVERSIBLE_TOOLS,
+  OUTLIVES_RUN_TOOLS,
+  SHELL_TOOL,
+} from "./dispatch";
 import {
   approvedByList,
   cwdStaysInProject,
@@ -29,25 +35,49 @@ const RUNS_ARBITRARY_CODE = new Set([
   "open_app",
 ]);
 
-/** ASCII-only lower-casing, the same folding the native matcher uses. */
+/**
+ * Tools that capture the screen. Every capture asks: no policy entry, session
+ * switch or per-run approval covers them.
+ */
+const CAPTURES_SCREEN = new Set([CU_SCREENSHOT_TOOL, "screenshot"]);
+
+/** ASCII-only lower-casing, for allow rules (a fold never widens an approval). */
 const asciiLower = (s: string) =>
   s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 /**
+ * How a rule compares names: `deny` the way macOS does (canonical
+ * decomposition and full case folding, `foldPath`), `allow` by ASCII case
+ * only. Same as `Fold` in src-tauri/src/policy.rs.
+ */
+export type PolicyFold = "deny" | "allow";
+
+const FOLDS: Record<PolicyFold, (s: string) => string> = {
+  deny: foldPath,
+  allow: asciiLower,
+};
+
+/**
  * Match one policy path pattern against one form of a path. Keep in step with
  * `matches_pattern` in src-tauri/src/policy.rs. Case is ignored because macOS
- * file names ignore it.
+ * file names ignore it; a deny rule also matches every other spelling macOS
+ * treats as the same name.
  *
  *   `dir/`     that folder and everything under it
  *   `*.ext`    file-name suffix
  *   `a/b*`     prefix
  *   `name`     the whole path, or the file name
  */
-export function matchesPolicyPattern(path: string, pattern: string): boolean {
+export function matchesPolicyPattern(
+  path: string,
+  pattern: string,
+  how: PolicyFold = "allow",
+): boolean {
   if (!pattern) return false;
   if (pattern === "*") return true;
-  path = asciiLower(path);
-  pattern = asciiLower(pattern);
+  const fold = FOLDS[how];
+  path = fold(path);
+  pattern = fold(pattern);
   if (pattern.endsWith("/")) {
     const dir = pattern.slice(0, -1);
     if (!dir) return true;
@@ -116,14 +146,14 @@ function deniedByPattern(
   removes: boolean,
 ): boolean {
   const pat = pattern.replace(/^\.\//, "");
-  const target = asciiLower(pat).replace(/\/?\*?$/, "");
+  const target = foldPath(pat).replace(/\/?\*?$/, "");
   return forms.some((f) => {
     const segs = f.split("/");
     return segs.some((_, i) => {
       const tail = segs.slice(i).join("/");
       return (
-        matchesPolicyPattern(tail, pat) ||
-        (removes && tail !== "" && target.startsWith(`${asciiLower(tail)}/`))
+        matchesPolicyPattern(tail, pat, "deny") ||
+        (removes && tail !== "" && target.startsWith(`${foldPath(tail)}/`))
       );
     });
   });
@@ -208,7 +238,9 @@ export function policyDecisionFor(
       ? "auto"
       : "needs-confirm";
   }
-  if (RUNS_ARBITRARY_CODE.has(fnName)) return "needs-confirm";
+  if (RUNS_ARBITRARY_CODE.has(fnName) || CAPTURES_SCREEN.has(fnName)) {
+    return "needs-confirm";
+  }
   if (policy.auto_approve_dangerous_tools?.includes(fnName)) return "auto";
   const allow = policy.allowed_write_paths ?? [];
   if (
@@ -272,8 +304,8 @@ export function mayChangeProjectFiles(
 
 /**
  * True when an advance approval covers this call. Irreversible tools, tools
- * whose effect outlasts the run and anything above normal risk are never
- * covered.
+ * whose effect outlasts the run, screen captures and anything above normal
+ * risk are never covered.
  */
 export function coveredByAdvanceApproval(
   fnName: string,
@@ -304,7 +336,7 @@ export function coveredByAdvanceApproval(
       (given.trustRun === true && !routine.runsProjectCode)
     );
   }
-  if (RUNS_ARBITRARY_CODE.has(fnName)) return false;
+  if (RUNS_ARBITRARY_CODE.has(fnName) || CAPTURES_SCREEN.has(fnName)) return false;
   if (given.approveAllWrite && isFileTool(fnName)) return true;
   return given.trustRun === true;
 }
