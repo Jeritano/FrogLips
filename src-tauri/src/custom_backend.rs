@@ -1440,8 +1440,8 @@ mod tests {
         assert_eq!(code.matches(".bearer_auth(").count(), senders.len());
         let settings = include_str!("settings.rs");
         assert!(settings.contains("crate::custom_backend::register_loopback_ports("));
-        let lib = include_str!("lib.rs");
-        assert!(lib.contains("custom_backend::register_loopback_ports("));
+        let startup = include_str!("startup.rs");
+        assert!(startup.contains("custom_backend::register_loopback_ports("));
     }
 
     #[cfg(target_os = "macos")]

@@ -1368,8 +1368,8 @@ mod tests {
         let misc = include_str!("commands/misc.rs");
         assert!(body(misc, "pub fn settings_set(").contains(hook));
         assert!(body(misc, "pub fn web_proxy_resume(").contains(hook));
-        let lib = include_str!("lib.rs");
-        assert!(lib.contains("backend_process::ollama_check_at_launch();"));
+        let startup = include_str!("startup.rs");
+        assert!(startup.contains("backend_process::ollama_check_at_launch();"));
         let models = include_str!("commands/models.rs");
         let pull = body(models, "pub async fn pull_ollama_model(");
         assert!(pull.contains("crate::backend_process::ensure_ollama_service().await?;"));
