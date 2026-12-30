@@ -1259,7 +1259,15 @@ mod tests {
         );
         assert!(super::backend::open_session().await.is_none());
         drop(taken);
-        assert_eq!(super::backend::devtools_port_free(), Ok(()));
+        // A program another test started meanwhile can hold a copy of the
+        // listener until it ends.
+        for _ in 0..100 {
+            if super::backend::devtools_port_free().is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{:?}", super::backend::devtools_port_free());
     }
 
     /// Shell and code children cannot reach Chrome's DevTools port, also one

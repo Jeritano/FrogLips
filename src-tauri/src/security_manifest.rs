@@ -1963,6 +1963,7 @@ const LINK_SCAN_DEPTH: usize = 2;
 /// are looked at.
 const LINK_SCAN_PER_FOLDER: usize = 1024;
 const LINK_SCAN_MAX: usize = 40_000;
+const LINK_SCAN_THREADS: usize = 8;
 
 /// Folders outside home that every user and program shares.
 const SHARED_SYSTEM_FOLDERS: &[&str] = &[
@@ -2056,36 +2057,50 @@ struct LinkScan<'a> {
     rows: &'a ProtectedRows,
     /// The write and `sandboxDeny` rows of `rows`.
     row_set: RowSet,
-    project: Option<PathBuf>,
-    budget: usize,
-    /// Folders known to be, or not to be, links.
-    linked: std::collections::HashMap<PathBuf, bool>,
-    targets: Vec<PathBuf>,
-    passed: Vec<PathBuf>,
+    project: Option<&'a Path>,
 }
 
+/// One folder to scan, with everything below it that is protected with it.
+struct ScanRoot {
+    dir: PathBuf,
+    /// The protected folder it belongs to.
+    base: PathBuf,
+    /// The shells search it for programs.
+    program: bool,
+}
+
+/// What a scan found.
+#[derive(Default)]
+struct Links {
+    /// Where the links lead, and the code of programs.
+    targets: Vec<PathBuf>,
+    /// The links on the way.
+    passed: Vec<PathBuf>,
+    /// How many entries were looked at.
+    seen: usize,
+}
+
+/// Folders known to be, or not to be, links.
+type Linked = std::collections::HashMap<PathBuf, bool>;
+
 impl<'a> LinkScan<'a> {
-    fn new(home: Option<&'a Path>, rows: &'a ProtectedRows, project: Option<&Path>) -> Self {
+    fn new(home: Option<&'a Path>, rows: &'a ProtectedRows, project: Option<&'a Path>) -> Self {
         LinkScan {
             home,
             rows,
             row_set: RowSet::of(rows.write.iter().chain(&rows.sandbox_deny)),
-            project: project.map(Path::to_path_buf),
-            budget: LINK_SCAN_MAX,
-            linked: Default::default(),
-            targets: Vec::new(),
-            passed: Vec::new(),
+            project,
         }
     }
 
     /// True when a folder between `base` and `p` (both lexical) is a link,
     /// so `p` may lead elsewhere.
-    fn has_link_above(&mut self, p: &Path, base: &Path) -> bool {
+    fn has_link_above(linked: &mut Linked, p: &Path, base: &Path) -> bool {
         for a in p.ancestors().skip(1) {
             if !a.starts_with(base) || a == base {
                 return false;
             }
-            let link = *self.linked.entry(a.to_path_buf()).or_insert_with(|| {
+            let link = *linked.entry(a.to_path_buf()).or_insert_with(|| {
                 std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
             });
             if link {
@@ -2099,7 +2114,18 @@ impl<'a> LinkScan<'a> {
     /// folder and the folders the patterns cover. Only program folders in
     /// home have their programs' code looked up: the shared prefixes are
     /// protected whole, with the code their programs load.
-    fn run(&mut self, programs: &[PathBuf]) {
+    ///
+    /// This runs before every command, and a package manager's folders hold
+    /// thousands of links, so several threads share the folders. The result
+    /// is the same whichever thread is faster.
+    fn run(&self, programs: &[PathBuf]) -> Links {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(LINK_SCAN_THREADS);
+        self.run_on(threads, programs)
+    }
+
+    fn run_on(&self, threads: usize, programs: &[PathBuf]) -> Links {
         let home = self.home;
         let is_program = |d: &Path| {
             home.is_some_and(|h| d.starts_with(h))
@@ -2107,10 +2133,14 @@ impl<'a> LinkScan<'a> {
                     || d.file_name()
                         .is_some_and(|n| ["bin", "sbin", "shims"].contains(&&*n.to_string_lossy())))
         };
-        let mut roots: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        let mut roots: Vec<ScanRoot> = Vec::new();
         for r in self.rows.write.iter().chain(&self.rows.sandbox_deny) {
             if std::fs::symlink_metadata(r).is_ok_and(|m| m.is_dir()) {
-                roots.push((r.clone(), r.clone(), is_program(r)));
+                roots.push(ScanRoot {
+                    dir: r.clone(),
+                    base: r.clone(),
+                    program: is_program(r),
+                });
             }
         }
         for pat in &self.rows.startup_code {
@@ -2126,94 +2156,135 @@ impl<'a> LinkScan<'a> {
                 for e in rd.flatten().take(LINK_SCAN_PER_FOLDER) {
                     let p = e.path();
                     if pat.covers(&p) && e.file_type().is_ok_and(|t| t.is_dir()) {
-                        let program = is_program(&p);
-                        roots.push((p, base.clone(), program));
+                        roots.push(ScanRoot {
+                            program: is_program(&p),
+                            dir: p,
+                            base: base.clone(),
+                        });
                     }
                 }
             }
         }
-        // Program folders first, so the budget covers them; each folder once.
-        roots.sort_by_key(|(_, _, program)| !*program);
-        let mut done = std::collections::HashSet::new();
-        for (root, base, program) in roots {
-            if self.budget == 0 {
+        // Program folders first, so the limit covers them; each folder once.
+        roots.sort_by_key(|r| !r.program);
+        let mut known = std::collections::HashSet::new();
+        roots.retain(|r| known.insert(r.dir.clone()));
+
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let looked_at = AtomicUsize::new(0);
+        let work = || {
+            let mut linked = Linked::new();
+            let mut mine = Vec::new();
+            while looked_at.load(Relaxed) < LINK_SCAN_MAX {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(root) = roots.get(i) else {
+                    break;
+                };
+                let found = self.scan(root, &mut linked);
+                looked_at.fetch_add(found.seen, Relaxed);
+                mine.push((i, found));
+            }
+            mine
+        };
+        let mut found: Vec<(usize, Links)> = std::thread::scope(|s| {
+            let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+            let mut all = work();
+            for t in others {
+                all.extend(t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+            all
+        });
+        found.sort_by_key(|(i, _)| *i);
+        // Folders are handed out in order, so the ones up to the limit are
+        // always all here; what a faster thread did beyond it is left out.
+        let mut out = Links::default();
+        for (_, one) in found {
+            if out.seen >= LINK_SCAN_MAX {
                 break;
             }
-            if done.insert(root.clone()) {
-                self.scan(&root, &base, program);
+            out.seen += one.seen;
+            for t in one.targets {
+                push_new(&mut out.targets, t);
+            }
+            for l in one.passed {
+                push_new(&mut out.passed, l);
             }
         }
+        out
     }
 
-    fn scan(&mut self, root: &Path, base: &Path, program: bool) {
-        let mut todo = vec![(root.to_path_buf(), 0usize)];
-        let mut seen = 0usize;
+    fn scan(&self, root: &ScanRoot, linked: &mut Linked) -> Links {
+        let mut out = Links::default();
+        let mut todo = vec![(root.dir.clone(), 0usize)];
         while let Some((dir, depth)) = todo.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for e in rd.flatten() {
-                if self.budget == 0 || seen >= LINK_SCAN_PER_FOLDER {
-                    return;
+                if out.seen >= LINK_SCAN_PER_FOLDER {
+                    return out;
                 }
-                self.budget -= 1;
-                seen += 1;
+                out.seen += 1;
                 let Ok(kind) = e.file_type() else {
                     continue;
                 };
                 let p = e.path();
                 if kind.is_symlink() {
-                    self.follow(&p, base, program);
-                } else if program && kind.is_file() {
-                    self.code_of(&p);
-                } else if kind.is_dir() && !program && depth + 1 < LINK_SCAN_DEPTH {
+                    self.follow(&p, root, linked, &mut out);
+                } else if root.program && kind.is_file() {
+                    self.code_of(&p, &mut out);
+                } else if kind.is_dir() && !root.program && depth + 1 < LINK_SCAN_DEPTH {
                     todo.push((p, depth + 1));
                 }
             }
         }
+        out
     }
 
-    /// The link `p` in a protected folder whose base is `base`.
-    fn follow(&mut self, p: &Path, base: &Path, program: bool) {
+    /// The link `p` in the protected folder `root`.
+    fn follow(&self, p: &Path, root: &ScanRoot, linked: &mut Linked, out: &mut Links) {
         // One step that stays inside the protected folder needs no more.
         if let Ok(to) = std::fs::read_link(p) {
             let lexical = lexical_path(&p.parent().unwrap_or(p).join(&to));
-            if lexical.starts_with(base) && !self.has_link_above(&lexical, base) {
+            if lexical.starts_with(&root.base)
+                && !Self::has_link_above(linked, &lexical, &root.base)
+            {
                 return;
             }
         }
         let (real, passed) = link_chain(p);
         for l in passed {
             if l != p && !self.is_protected(&l) {
-                push_new(&mut self.passed, l);
+                push_new(&mut out.passed, l);
             }
         }
-        self.keep(real.clone());
-        if program {
+        self.keep(real.clone(), out);
+        if root.program {
             if let Some(dir) = real.parent().filter(|d| in_tool_area(d, self.home)) {
-                self.keep(dir.to_path_buf());
+                self.keep(dir.to_path_buf(), out);
             }
-            self.code_of(p);
+            self.code_of(p, out);
         }
     }
 
     /// The code the program at `p` runs, where it lies in a tool's folders.
-    fn code_of(&mut self, p: &Path) {
+    fn code_of(&self, p: &Path, out: &mut Links) {
         for f in crate::programs::code_folders(p, self.home) {
             if in_tool_area(&f, self.home) {
-                self.keep(f);
+                self.keep(f, out);
             }
         }
     }
 
-    fn keep(&mut self, p: PathBuf) {
-        let in_project = self.project.as_deref().is_some_and(|r| path_under(&p, r));
+    fn keep(&self, p: PathBuf, out: &mut Links) {
+        let in_project = self.project.is_some_and(|r| path_under(&p, r));
         if !in_project
             && !too_wide_to_lock(&p, self.home)
             && !self.is_protected(&p)
             && user_can_change(&p)
         {
-            push_new(&mut self.targets, p);
+            push_new(&mut out.targets, p);
         }
     }
 
@@ -2593,9 +2664,9 @@ impl ProtectedRows {
             startup_code: startup_code.clone(),
             ..Default::default()
         };
-        let mut scan = LinkScan::new(home, &partial, project);
-        scan.run(&later.program_dirs);
-        let (targets, passed) = (scan.targets, scan.passed);
+        let Links {
+            targets, passed, ..
+        } = LinkScan::new(home, &partial, project).run(&later.program_dirs);
         for t in rows_and_real_locations(targets, &mut links) {
             push_new(&mut write, t);
         }
@@ -3250,6 +3321,40 @@ mod tests {
             "keys.json",
         ] {
             assert!(!hit(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_link_scan_finds_the_same_on_one_thread_and_on_many() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(t.path()).unwrap();
+        let mut rows = ProtectedRows::default();
+        for f in 0..60 {
+            let dir = home.join(format!(".tool{f}/plugins"));
+            std::fs::create_dir_all(dir.join("inner")).unwrap();
+            for l in 0..5 {
+                let to = home.join(format!(".store/{}", (f * 7 + l) % 90));
+                std::fs::create_dir_all(&to).unwrap();
+                symlink(&to, dir.join(format!("l{l}"))).unwrap();
+                symlink(
+                    home.join(format!(".tool{f}/plugins/l{l}")),
+                    dir.join(format!("inner/m{l}")),
+                )
+                .unwrap();
+            }
+            rows.write.push(dir);
+        }
+        let scan = LinkScan::new(Some(&home), &rows, None);
+        let one = scan.run_on(1, &[]);
+        assert_eq!(one.targets.len(), 90);
+        assert!(one.seen > 600);
+        for _ in 0..5 {
+            let many = scan.run_on(8, &[]);
+            assert_eq!(
+                (&many.targets, &many.passed, many.seen),
+                (&one.targets, &one.passed, one.seen)
+            );
         }
     }
 
