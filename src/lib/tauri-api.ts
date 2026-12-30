@@ -213,6 +213,7 @@ export interface ApprovalPayload {
   asked?: boolean;
   /** Shell and code: the person approved that this call may use Ollama's API. */
   use_ollama?: boolean;
+  use_mac?: boolean;
   /** Shell, code and background tasks: the run has Full access. */
   full_access?: boolean;
   /** Page loads: the person approved this address of a web app on this Mac. */
@@ -372,6 +373,7 @@ import type {
   LlmpmServeStatus,
   ShellOpts,
   WriteReach,
+  Granted,
   SandboxStatus,
   ShellResult,
   WriteFolder,
@@ -941,6 +943,7 @@ export const api = {
         unsandboxed: opts?.allow_unsandboxed === true || undefined,
         asked: opts?.asked === true || undefined,
         use_ollama: opts?.use_ollama === true || undefined,
+        use_mac: opts?.use_mac === true || undefined,
         full_access: opts?.full_access === true || undefined,
         read_only: opts?.read_only === true || undefined,
       }),
@@ -964,7 +967,7 @@ export const api = {
     timeoutSecs?: number,
     opId?: string,
     allowUnsandboxed?: boolean,
-    useOllama?: boolean,
+    granted: Granted = {},
     reach: WriteReach = {},
   ) =>
     invoke<ShellResult>("agent_run_code", {
@@ -973,7 +976,8 @@ export const api = {
       opts: {
         timeout_secs: timeoutSecs,
         allow_unsandboxed: allowUnsandboxed,
-        use_ollama: useOllama === true || undefined,
+        use_ollama: granted.ollama === true || undefined,
+        use_mac: granted.mac === true || undefined,
         asked: reach.asked === true || undefined,
         full_access: reach.fullAccess === true || undefined,
       } satisfies ShellOpts,
@@ -983,7 +987,8 @@ export const api = {
         command: code,
         text: language,
         unsandboxed: allowUnsandboxed === true || undefined,
-        use_ollama: useOllama === true || undefined,
+        use_ollama: granted.ollama === true || undefined,
+        use_mac: granted.mac === true || undefined,
         asked: reach.asked === true || undefined,
         full_access: reach.fullAccess === true || undefined,
       }),
@@ -1551,25 +1556,27 @@ export const api = {
   // Task queue. task_create runs `sh -c` like agent_run_shell, so it goes
   // through the same command-bound approval gate.
   // `asked`: a person approved this exact command in the dialog (bound into
-  // the token, as for agent_run_shell). `useOllama`: and that it may use Ollama.
+  // the token, as for agent_run_shell). `granted`: what they let it use besides.
   // `fullAccess`: the run has Full access.
   taskCreate: async (
     command: string,
     cwd?: string,
     asked?: boolean,
-    useOllama?: boolean,
+    granted: Granted = {},
     fullAccess?: boolean,
   ) =>
     invoke<TaskInfo>("task_create", {
       command,
       cwd: cwd ?? null,
       asked: asked === true || null,
-      useOllama: useOllama === true || null,
+      useOllama: granted.ollama === true || null,
+      useMac: granted.mac === true || null,
       fullAccess: fullAccess === true || null,
       approval: await mintApproval("task_create", {
         command,
         asked: asked === true || undefined,
-        use_ollama: useOllama === true || undefined,
+        use_ollama: granted.ollama === true || undefined,
+        use_mac: granted.mac === true || undefined,
         full_access: fullAccess === true || undefined,
       }),
     }),

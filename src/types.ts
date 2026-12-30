@@ -783,6 +783,14 @@ export interface SearchResult {
   truncated_scan: boolean;
 }
 
+/** What a person let one call use besides what every command may, each named
+ *  in the approval dialog. */
+export interface Granted {
+  ollama?: boolean;
+  /** Disks, the clipboard and app settings. */
+  mac?: boolean;
+}
+
 /** Who let a command run, which decides how far its writes go: a person who
  *  approved exactly this one, or Full access. Neither: the workspace,
  *  temporary folders, package caches and folders the person added. */
@@ -806,6 +814,8 @@ export interface ShellOpts {
   asked?: boolean;
   /** Set only when a person approved that this exact call may use Ollama's API. */
   use_ollama?: boolean;
+  /** A person let this call use disks, the clipboard and app settings. */
+  use_mac?: boolean;
   /** The run has Full access: writes are refused only in protected places. */
   full_access?: boolean;
   /** Nobody was asked, because the command only reads: it runs unable to write,

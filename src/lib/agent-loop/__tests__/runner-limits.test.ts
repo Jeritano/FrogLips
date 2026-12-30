@@ -62,6 +62,9 @@ import { runAgentLoop } from "../runner";
 import { clearPastes, recordPaste } from "../pasted-text";
 import type { AgentRunOptions, ConfirmDecision } from "../types";
 
+/** The person let the call use nothing besides what every command may. */
+const NOTHING_MORE = { ollama: false, mac: false };
+
 function toolCall(id: string, name: string, args: object) {
   return {
     message: {
@@ -215,11 +218,11 @@ describe("shell commands a person was asked about", () => {
     m.taskCreate.mockClear();
     backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
     await runAgentLoop(opts("start it", answer({ approve: true, reason: "user_allow" })));
-    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true, false, false);
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, true, NOTHING_MORE, false);
     m.taskCreate.mockClear();
     backend([toolCall("t1", "task_create", { command: "cat notes.md" }), final("ok")]);
     await runAgentLoop(opts("start it", answer({ approve: true })));
-    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, false, false, false);
+    expect(m.taskCreate).toHaveBeenCalledWith("cat notes.md", undefined, false, NOTHING_MORE, false);
   });
 });
 

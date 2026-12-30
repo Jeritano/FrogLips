@@ -495,12 +495,14 @@ const REFUSED_PROGRAMS: &[(&[&str], &str)] = &[
     (
         &["/usr/bin/pbcopy", "/usr/bin/pbpaste"],
         "the sandbox refuses using the clipboard from commands. Use the clipboard_get and \
-         clipboard_set tools, which ask you first, or run it in your own terminal.",
+         clipboard_set tools, or run the command again with use_mac: true; the user is asked \
+         each time.",
     ),
 ];
 
 const MOUNT_NOTE: &str = "the sandbox refuses attaching, mounting, unmounting and ejecting \
-     disks, images and network shares. Do it in your own terminal.";
+     disks, images and network shares unless the user allows it for this command: run it again \
+     with use_mac: true; the user is asked each time.";
 
 /// Words in a line of output that report a refused mount, unmount or disk
 /// service, as `hdiutil` and `diskutil` print them, and how the lines of
@@ -824,8 +826,10 @@ fn note_with(
     let low = stderr.to_ascii_lowercase();
     if low.contains("could not write domain") || low.contains("failed to write domain") {
         notes.push(
-            "the sandbox refuses changing app and system settings (defaults, preferences). \
-             Change them in your own terminal."
+            "the sandbox refuses changing app and system settings (defaults, preferences) unless \
+             the user allows it for this command: run it again with use_mac: true; the user is \
+             asked each time. Settings that start programs, such as a terminal's, are changed \
+             only in the user's own terminal."
                 .into(),
         );
     }
@@ -1070,7 +1074,7 @@ mod tests {
             "dial unix {}: connect: operation not permitted",
             sock.display()
         );
-        let n = note_with(line.clone(), &scope, Some(&home), &rows);
+        let n = note_with(line, &scope, Some(&home), &rows);
         assert!(n.contains("local sockets"), "{n}");
         assert!(!n.contains("writing"), "{n}");
         // A plain file at a path is still a refused write.
@@ -1221,12 +1225,12 @@ mod tests {
     /// Every program the notes call refused is refused by the profile.
     #[test]
     fn refused_programs_are_the_profiles() {
-        use super::super::shell::{ESCAPE_RULES, SESSION_RULES};
+        use super::super::shell::{ESCAPE_RULES, MAC_RULES};
         for (names, _) in REFUSED_PROGRAMS {
             for n in *names {
                 let lit = format!("(literal \"{n}\")");
                 assert!(
-                    ESCAPE_RULES.contains(&lit) || SESSION_RULES.contains(&lit),
+                    ESCAPE_RULES.contains(&lit) || MAC_RULES.contains(&lit),
                     "{n}"
                 );
             }
@@ -1298,7 +1302,7 @@ mod tests {
         let refused = format!("sh: {}: Operation not permitted", rc.display());
         super::super::workspace::set_root_for_tests(Some(ws.to_string_lossy().into())).unwrap();
         let scope = WriteScope::current(Some(&home), &rows, None, Reach::Unasked);
-        assert_eq!(scope.workspace, Workspace::Folder(ws.clone()));
+        assert_eq!(scope.workspace, Workspace::Folder(ws));
         let n = note_with(refused.clone(), &scope, Some(&home), &rows);
         assert!(n.contains("is protected"), "{n}");
         assert!(!n.contains("workspace is not writable"), "{n}");

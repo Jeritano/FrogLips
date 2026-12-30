@@ -107,6 +107,9 @@ vi.mock("../../tauri-api", () => ({
 import { api } from "../../tauri-api";
 import { DANGEROUS_TOOLS, WRITE_TOOLS, executeTool } from "../dispatch";
 
+/** The person let the call use nothing besides what every command may. */
+const NOTHING_MORE = { ollama: false, mac: false };
+
 describe("DANGEROUS_TOOLS gate completeness (sec audit round 4)", () => {
   // These three mutate host state (format_code rewrites a file in place,
   // screenshot writes a PNG of the screen, show_notification posts a toast) and
@@ -307,7 +310,7 @@ describe("executeTool: arm routing (sample one per category)", () => {
 
   it("'task_create' routes to api.taskCreate", async () => {
     await executeTool("task_create", { command: "echo hi" });
-    expect(api.taskCreate).toHaveBeenCalledWith("echo hi", undefined, false, false, false);
+    expect(api.taskCreate).toHaveBeenCalledWith("echo hi", undefined, false, NOTHING_MORE, false);
   });
 
   it("'list_undo' routes to api.agentListUndo", async () => {

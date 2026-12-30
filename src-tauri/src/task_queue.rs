@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-use crate::agent::shell::{run_shell_in_background, SHELL_TIMEOUT_MAX_SECS};
+use crate::agent::shell::{run_shell_in_background, Granted, SHELL_TIMEOUT_MAX_SECS};
 use crate::agent::{ShellOpts, ShellResult};
 
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
@@ -100,25 +100,25 @@ fn task_limit(asked: bool) -> Option<u64> {
 
 /// Start `command` in the background in `cwd`. `asked` is set only when a
 /// person approved this exact command in the approval dialog (see
-/// [`ShellOpts::asked`]), `use_ollama` only when they approved that too. A
+/// [`ShellOpts::asked`]), `granted` what they let it use besides. A
 /// task a person approved runs until it ends or is cancelled, any other for
 /// at most [`UNASKED_TASK_LIMIT_SECS`].
 pub fn create(
     command: String,
     cwd: Option<String>,
     asked: bool,
-    use_ollama: bool,
+    granted: Granted,
     full_access: bool,
 ) -> Result<TaskInfo, String> {
     let limit = task_limit(asked || full_access);
-    create_with_limit(command, cwd, asked, use_ollama, full_access, limit)
+    create_with_limit(command, cwd, asked, granted, full_access, limit)
 }
 
 fn create_with_limit(
     command: String,
     cwd: Option<String>,
     asked: bool,
-    use_ollama: bool,
+    granted: Granted,
     full_access: bool,
     limit: Option<u64>,
 ) -> Result<TaskInfo, String> {
@@ -172,7 +172,7 @@ fn create_with_limit(
                 "task queue full ({MAX_CONCURRENT_TASKS} active) — cancel finished ones first"
             ));
         }
-        map.insert(id.clone(), entry.clone());
+        map.insert(id, entry.clone());
     }
     let info = entry.lock().info.clone();
     drop(tauri::async_runtime::spawn(async move {
@@ -188,7 +188,8 @@ fn create_with_limit(
             timeout_secs: None,
             allow_unsandboxed: None,
             asked: asked.then_some(true),
-            use_ollama: use_ollama.then_some(true),
+            use_ollama: granted.ollama.then_some(true),
+            use_mac: granted.mac.then_some(true),
         };
         // It runs until its command ends, is cancelled or reaches `limit`,
         // and stops when the app quits.
@@ -421,7 +422,7 @@ mod tests {
             script,
             Some(ws.to_string_lossy().into()),
             true,
-            false,
+            Granted::default(),
             false,
         )
         .unwrap();
@@ -483,7 +484,7 @@ mod tests {
             script,
             Some(ws.to_string_lossy().into()),
             false,
-            false,
+            Granted::default(),
             false,
             Some(2),
         )

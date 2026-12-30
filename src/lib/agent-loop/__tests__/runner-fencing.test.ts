@@ -40,6 +40,9 @@ import { runAgentLoop } from "../runner";
 import type { AgentRunOptions, ConfirmDecision } from "../types";
 import type { Message } from "../../../types";
 
+/** The person let the call use nothing besides what every command may. */
+const NOTHING_MORE = { ollama: false, mac: false };
+
 type Sent = { role: string; content: string; tool_name?: string }[];
 
 function toolCall(id: string, name: string, args: object) {
@@ -191,7 +194,7 @@ describe("arguments outside the schema", () => {
     const [name, args] = confirm.mock.calls[0] as [string, Record<string, unknown>];
     expect(name).toBe("task_create");
     expect(args).toEqual({ command: "make all" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined, true, false, false);
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", undefined, true, NOTHING_MORE, false);
   });
 
   it("declared arguments pass unchanged", async () => {
@@ -202,7 +205,7 @@ describe("arguments outside the schema", () => {
     const confirm = allow();
     await runAgentLoop(opts("build", confirm));
     expect(confirm.mock.calls[0][1]).toEqual({ command: "make all", cwd: "/w" });
-    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w", true, false, false);
+    expect(m.taskCreate).toHaveBeenCalledWith("make all", "/w", true, NOTHING_MORE, false);
   });
 });
 

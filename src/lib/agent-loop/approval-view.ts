@@ -76,6 +76,7 @@ const LABELS: Readonly<Record<string, string>> = {
   script: "Script",
   timeout_secs: "Time limit (seconds)",
   use_ollama: "May use your Ollama models",
+  use_mac: "May use disks, the clipboard and app settings",
   url: "Address",
   method: "Method",
   headers: "Headers",

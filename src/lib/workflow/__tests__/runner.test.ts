@@ -357,6 +357,7 @@ describe("runWorkflow — unattended opt-in", () => {
       ["web_fetch", { url: "http://localhost:3000/" }],
       ["browser_navigate", { url: "http://127.0.0.1:5173/" }],
       ["run_shell", { command: "python chat.py", use_ollama: true }],
+      ["run_shell", { command: "hdiutil create a.dmg", use_mac: true }],
       ["run_code", { language: "python", code: "x", use_ollama: true }],
       ["task_create", { command: "npm run dev", use_ollama: true }],
       ["write_file", { path: "app/.env", content: "A=1" }],

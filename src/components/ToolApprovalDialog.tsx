@@ -13,7 +13,7 @@ import type { ConfirmDecision } from "../lib/agent-loop/types";
 import { rememberableCommand } from "../lib/agent-loop/approvals";
 import { summarizeToolCall } from "../lib/agent-loop/dispatch";
 import { isMcpToolName } from "../lib/agent-loop/mcp-tools";
-import { personOnlyReason } from "../lib/agent-loop/person-only";
+import { personOnlyReasons } from "../lib/agent-loop/person-only";
 import { STOP_TEXT } from "../lib/agent-loop/full-access";
 import { describeUndo } from "../lib/agent-loop/undo-target";
 import { shownPage } from "../lib/agent-loop/browser-page";
@@ -347,7 +347,7 @@ export function ToolApprovalDialog({
   const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
   const finding = app?.state === "finding";
   const desktop = context?.computerUse;
-  const personOnly = personOnlyReason(toolName, args);
+  const personOnly = personOnlyReasons(toolName, args);
   // Every MCP call has the highest risk, because a server describes its own
   // tools. The window says that nobody checked it, not that it destroys things.
   const outside = isMcpToolName(toolName);
@@ -581,24 +581,31 @@ export function ToolApprovalDialog({
           removed, not what it points to, and undo cannot put it back.
         </div>
       )}
-      {personOnly === "env-file" && (
+      {personOnly.includes("env-file") && (
         <div className="agent-risk-warning" data-testid="agent-confirm-env">
           Creates a new settings file (.env). One that is already there is never
           replaced, and the agent cannot read this one back. Programs run in that
           folder may load these values, so check each one.
         </div>
       )}
-      {personOnly === "local-app" && (
+      {personOnly.includes("local-app") && (
         <div className="agent-risk-warning" data-testid="agent-confirm-local-app">
           Opens a page from a program running on this Mac, and the agent sees what
           it shows. Allow it only if you know what runs at this address.
         </div>
       )}
-      {personOnly === "ollama" && (
+      {personOnly.includes("ollama") && (
         <div className="agent-risk-warning" data-testid="agent-confirm-ollama">
           This program may use your Ollama models. Ollama cannot limit what a
           program does with them: a bad one could also change or delete your
           models.
+        </div>
+      )}
+      {personOnly.includes("mac") && (
+        <div className="agent-risk-warning" data-testid="agent-confirm-mac">
+          This command may attach and change disks, read and set your clipboard, and
+          change app settings. The sandbox cannot limit what it does with them, so a
+          bad one could reach things the sandbox protects.
         </div>
       )}
       {toolName === "open_result" && (

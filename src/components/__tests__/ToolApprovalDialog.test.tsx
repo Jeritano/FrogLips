@@ -415,6 +415,7 @@ describe("ToolApprovalDialog", () => {
     ["write_file", { path: "/w/.env", content: "A=1" }, "env", "never replaced"],
     ["web_fetch", { url: "http://localhost:3000/" }, "local-app", "program running on this Mac"],
     ["task_create", { command: "npm start", use_ollama: true }, "ollama", "change or delete your"],
+    ["run_shell", { command: "npm run dmg", use_mac: true }, "mac", "read and set your clipboard"],
     ["open_result", { path: "/w/index.html" }, "open-result", "normal browser"],
   ])("says what a %s call that reaches further allows", (tool, args, note, says) => {
     const { queue } = mount();
@@ -426,10 +427,18 @@ describe("ToolApprovalDialog", () => {
     expect(q('[data-testid="agent-confirm-allow-host"]')).toBeNull();
   });
 
+  it("names both when a command may use Ollama and the clipboard", () => {
+    const { queue } = mount();
+    const args = { command: "node app.js", use_ollama: true, use_mac: true };
+    act(() => void queue().request("run_shell", args, "privileged"));
+    expect(q('[data-testid="agent-confirm-ollama"]')).not.toBeNull();
+    expect(q('[data-testid="agent-confirm-mac"]')).not.toBeNull();
+  });
+
   it("shows no such note for the plain call", () => {
     const { queue } = mount();
     act(() => void queue().request("run_shell", { command: "ls" }, "normal"));
-    for (const note of ["env", "local-app", "ollama", "open-result"]) {
+    for (const note of ["env", "local-app", "ollama", "mac", "open-result"]) {
       expect(q(`[data-testid="agent-confirm-${note}"]`)).toBeNull();
     }
   });

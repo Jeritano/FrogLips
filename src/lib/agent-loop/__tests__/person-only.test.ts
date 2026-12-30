@@ -37,6 +37,7 @@ vi.mock("../../tauri-api", () => ({
 import { coveredByAdvanceApproval, policyDecisionFor } from "../approvals";
 import { classifyToolRisk, executeTool } from "../dispatch";
 import { createEgressState, EgressGuard, openEgressState } from "../egress";
+import type { Granted, ShellOpts } from "../../../types";
 import { isEnvFileName, localAppUrl, personOnlyReason } from "../person-only";
 import { runAgentLoop } from "../runner";
 import type { ConfirmDecision } from "../types";
@@ -45,9 +46,12 @@ const LOCAL = "http://localhost:3000/";
 const WIDER: [string, Record<string, unknown>][] = [
   ["web_fetch", { url: LOCAL }],
   ["browser_navigate", { url: LOCAL }],
+  ["run_shell", { command: "git status", use_mac: true }],
   ["run_shell", { command: "git status", use_ollama: true }],
   ["run_code", { language: "python", code: "x", use_ollama: true }],
   ["task_create", { command: "npm run dev", use_ollama: true }],
+  ["run_code", { language: "python", code: "x", use_mac: true }],
+  ["task_create", { command: "npm run dmg", use_mac: true }],
   ["write_file", { path: "/p/.env", content: "A=1" }],
   ["write_files", { files: [{ path: "/p/.env", content: "A=1" }] }],
 ];
@@ -118,12 +122,16 @@ describe("what reaches the native side", () => {
     const sent = async (personApproved: boolean) => {
       Object.values(native).forEach((m) => m.mockClear());
       for (const [tool, args] of WIDER) await executeTool(tool, args, { personApproved });
+      const shell = native.agentRunShell.mock.calls.map((c) => c[1] as ShellOpts | undefined);
       return {
         fetch: native.agentWebFetch.mock.calls[0][2] === true,
         browse: native.agentBrowserNavigate.mock.calls[0][2] === true,
-        shell: (native.agentRunShell.mock.calls[0][1] as { use_ollama?: boolean })?.use_ollama === true,
-        code: native.agentRunCode.mock.calls[0][5] === true,
-        task: native.taskCreate.mock.calls[0][3] === true,
+        shell: shell.some((o) => o?.use_ollama === true),
+        shellMac: shell.some((o) => o?.use_mac === true),
+        code: (native.agentRunCode.mock.calls[0][5] as Granted).ollama === true,
+        codeMac: (native.agentRunCode.mock.calls[1][5] as Granted).mac === true,
+        task: (native.taskCreate.mock.calls[0][3] as Granted).ollama === true,
+        taskMac: (native.taskCreate.mock.calls[1][3] as Granted).mac === true,
         file: native.agentWriteFile.mock.calls[0][2] === true,
         files: native.agentWriteFiles.mock.calls[0][1] === true,
       };

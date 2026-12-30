@@ -56,6 +56,9 @@ pub struct ApprovalPayload {
     pub asked: Option<bool>,
     /// Shell and code: the person approved that this call may use Ollama's API.
     pub use_ollama: Option<bool>,
+    /// The same calls: the person approved that this one may use disks, the
+    /// clipboard and app settings.
+    pub use_mac: Option<bool>,
     /// Shell, code and background tasks: the run has Full access.
     pub full_access: Option<bool>,
     /// Shell: nobody was asked, because the command only reads.
@@ -363,6 +366,9 @@ fn code_binding(fields: &[(&str, &str)], p: &ApprovalPayload) -> String {
     if p.use_ollama == Some(true) {
         pairs.push(("use_ollama", "1"));
     }
+    if p.use_mac == Some(true) {
+        pairs.push(("use_mac", "1"));
+    }
     if p.full_access == Some(true) {
         pairs.push(("full_access", "1"));
     }
@@ -480,6 +486,7 @@ pub async fn agent_run_shell(
             unsandboxed: opts.as_ref().and_then(|o| o.allow_unsandboxed),
             asked: opts.as_ref().and_then(|o| o.asked),
             use_ollama: opts.as_ref().and_then(|o| o.use_ollama),
+            use_mac: opts.as_ref().and_then(|o| o.use_mac),
             full_access: opts.as_ref().and_then(|o| o.full_access),
             read_only: opts.as_ref().and_then(|o| o.read_only),
             ..Default::default()
@@ -576,6 +583,7 @@ pub async fn agent_run_code(
             text: Some(language.clone()),
             unsandboxed: opts.allow_unsandboxed,
             use_ollama: opts.use_ollama,
+            use_mac: opts.use_mac,
             asked: opts.asked,
             full_access: opts.full_access,
             ..Default::default()
@@ -587,7 +595,7 @@ pub async fn agent_run_code(
         opts.timeout_secs,
         op_id,
         opts.allow_unsandboxed == Some(true),
-        opts.use_ollama == Some(true),
+        agent::shell::Granted::of(opts.use_ollama, opts.use_mac),
         agent::Reach::of(opts.asked == Some(true), opts.full_access == Some(true)),
     )
     .await
@@ -1548,6 +1556,7 @@ pub fn task_create(
     asked: Option<bool>,
     approval: String,
     use_ollama: Option<bool>,
+    use_mac: Option<bool>,
     full_access: Option<bool>,
 ) -> Result<task_queue::TaskInfo, String> {
     // task_create runs the command through `sh -c` exactly like agent_run_shell, so it MUST share the same command-bound
@@ -1562,6 +1571,7 @@ pub fn task_create(
             command: Some(command.clone()),
             asked,
             use_ollama,
+            use_mac,
             full_access,
             ..Default::default()
         },
@@ -1570,7 +1580,7 @@ pub fn task_create(
         command,
         cwd,
         asked == Some(true),
-        use_ollama == Some(true),
+        agent::shell::Granted::of(use_ollama, use_mac),
         full_access == Some(true),
     )
 }
@@ -2369,6 +2379,10 @@ mod binding_tests {
             use_ollama: Some(true),
             ..plain()
         };
+        let mac = ApprovalPayload {
+            use_mac: Some(true),
+            ..plain()
+        };
         let local = ApprovalPayload {
             local_app: Some(true),
             ..plain()
@@ -2382,6 +2396,9 @@ mod binding_tests {
             ("agent_run_shell", &ollama),
             ("agent_run_code", &ollama),
             ("task_create", &ollama),
+            ("agent_run_shell", &mac),
+            ("agent_run_code", &mac),
+            ("task_create", &mac),
             ("agent_web_fetch", &local),
             ("agent_browser_navigate", &local),
             ("agent_write_file", &env("A=1")),

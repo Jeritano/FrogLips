@@ -93,6 +93,10 @@ pub struct ShellOpts {
     /// Ollama's API: the sandbox then leaves Ollama's port open.
     #[serde(default)]
     pub use_ollama: Option<bool>,
+    /// Set only when a person approved this exact call knowing it may use
+    /// disks, the clipboard and app settings (see [`MAC_RULES`]).
+    #[serde(default)]
+    pub use_mac: Option<bool>,
     /// The run has Full access (see [`Reach::of`]).
     #[serde(default)]
     pub full_access: Option<bool>,
@@ -100,6 +104,25 @@ pub struct ShellOpts {
     /// the network or read more than the read tools (see [`reading_line`]).
     #[serde(default)]
     pub read_only: Option<bool>,
+}
+
+/// What a person let one call use besides what every command may, each named
+/// in the approval dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Granted {
+    /// Ollama's API.
+    pub ollama: bool,
+    /// Disks, the clipboard and app settings.
+    pub mac: bool,
+}
+
+impl Granted {
+    pub fn of(use_ollama: Option<bool>, use_mac: Option<bool>) -> Self {
+        Granted {
+            ollama: use_ollama == Some(true),
+            mac: use_mac == Some(true),
+        }
+    }
 }
 
 static SHELL_HANDLES: Lazy<Mutex<HashMap<String, AbortHandle>>> =
@@ -145,7 +168,7 @@ pub async fn run_code(
     timeout_secs: Option<u64>,
     op_id: Option<String>,
     allow_unsandboxed: bool,
-    use_ollama: bool,
+    granted: Granted,
     reach: Reach,
 ) -> Result<ShellResult, String> {
     if code.is_empty() || code.len() > CODE_MAX_BYTES {
@@ -174,7 +197,7 @@ pub async fn run_code(
         let started = Instant::now();
         // Sandboxed (credential-deny Seatbelt profile) when active — A01/A10.
         let rp = run_path.to_string_lossy().into_owned();
-        let mut cmd = base_command(&[interp, &rp], use_ollama, reach);
+        let mut cmd = base_command(&[interp, &rp], granted, reach);
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -219,7 +242,7 @@ pub async fn run_code(
                     exit_code,
                     sandboxed,
                     &code,
-                    use_ollama,
+                    granted.ollama,
                 ),
                 exit_code,
                 sandboxed,
@@ -313,7 +336,7 @@ async fn run_shell_with(
         ))));
     }
     let opts = opts.unwrap_or_default();
-    let use_ollama = opts.use_ollama == Some(true);
+    let granted = Granted::of(opts.use_ollama, opts.use_mac);
     let sandboxed = require_sandbox(opts.allow_unsandboxed == Some(true))?;
     // Resolve the timeout up front so the value baked into both the future and
     // the diagnostic message agree.
@@ -435,7 +458,7 @@ async fn run_shell_with(
         let argv = ["/bin/sh", "-c", cmd_str.as_str()];
         let mut cmd = match &reader {
             Some(r) => reading_command(&argv, r, &here),
-            None => base_command(&argv, use_ollama, reach),
+            None => base_command(&argv, granted, reach),
         };
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -505,7 +528,7 @@ async fn run_shell_with(
                     exit_code,
                     sandboxed,
                     &command,
-                    use_ollama,
+                    granted.ollama,
                 ),
                 exit_code,
                 sandboxed && !read_limited,
@@ -839,18 +862,22 @@ fn timed_out_result(
 /// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
 /// Returns None when there is no home dir to anchor the paths.
 fn shell_sandbox_profile() -> Option<String> {
-    shell_profile_with(cage_tmp_dir().as_deref(), false, Reach::Unasked)
+    shell_profile_with(
+        cage_tmp_dir().as_deref(),
+        Granted::default(),
+        Reach::Unasked,
+    )
 }
 
-/// The shell profile for a child whose `TMPDIR` is `own`. `use_ollama` leaves
-/// Ollama's port open.
-fn shell_profile_with(own: Option<&Path>, use_ollama: bool, reach: Reach) -> Option<String> {
+/// The shell profile for a child whose `TMPDIR` is `own`, with what `granted`
+/// opens to it.
+fn shell_profile_with(own: Option<&Path>, granted: Granted, reach: Reach) -> Option<String> {
     let home = dirs::home_dir()?;
     let rows = ProtectedRows::for_home(Some(&home));
     let writes = WriteScope::current(Some(&home), &rows, own, reach);
     let proxy = crate::net::proxy_url();
     let mut profile =
-        child_profile_reading(&rows, &writes, true, proxy.as_deref(), own, "", use_ollama);
+        child_profile_reading(&rows, &writes, true, proxy.as_deref(), own, "", granted);
     profile.push_str(&debuggers::rules(&closed_debuggers(reach)));
     Some(profile)
 }
@@ -888,7 +915,15 @@ fn child_profile(
 ) -> String {
     let rows = ProtectedRows::for_home(Some(home));
     let writes = WriteScope::current(Some(home), &rows, own, Reach::Unasked);
-    child_profile_reading(&rows, &writes, block_escape, proxy, own, "", false)
+    child_profile_reading(
+        &rows,
+        &writes,
+        block_escape,
+        proxy,
+        own,
+        "",
+        Granted::default(),
+    )
 }
 
 /// [`child_profile`] for `home` without a proxy, for tests elsewhere.
@@ -907,15 +942,15 @@ fn child_profile_reading(
     proxy: Option<&str>,
     own: Option<&Path>,
     reads: &str,
-    use_ollama: bool,
+    granted: Granted,
 ) -> String {
     let ipc = local_ipc_rules(own);
     let mut p = compose_profile(
         &format!("{}{ipc}{reads}", writes.rules()),
-        &cage_rules(rows, block_escape),
+        &cage_rules(rows, block_escape, granted.mac),
     );
     p.push_str(&proxy_network_rules(proxy));
-    p.push_str(&model_server_rules(&closed_model_ports(use_ollama)));
+    p.push_str(&model_server_rules(&closed_model_ports(granted.ollama)));
     p
 }
 
@@ -2145,25 +2180,20 @@ fn compose_profile(extra: &str, cage_rules: &str) -> String {
 /// Path of the program that applies a profile.
 pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// Services of the login session that act outside the cage: mounting,
-/// unmounting and ejecting disks, images, file systems and network shares
-/// (the mount calls, and every service that mounts where a caller asks: disk
-/// arbitration, disk images, the file-system extension services that mount
-/// FAT, exFAT and FTP volumes in user space, storage management, the
-/// automounter and the network-share helpers; `hdiutil` and `diskutil` are
-/// refused outright so they fail visibly), app and system settings written
-/// for a child by the settings service (it refuses a child that may neither
-/// change settings nor write the settings file, which the write rules
-/// refuse), the pasteboard (`pbcopy` and `pbpaste` refused outright, so they
-/// fail visibly too), registering apps and URL handlers with LaunchServices,
-/// and the command services of automation tools and editors, which run what
-/// any program sends them: Hammerspoon's (`hs.ipc`, also under its older name
-/// Mjolnir), SketchyBar's and MacVim's. Other apps' services stay reachable,
-/// since builds, signing and test tools use many.
-pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
+/// The person's disks, clipboard and settings, which no command uses unless a
+/// person let that call (`use_mac`): attaching, mounting, unmounting and
+/// ejecting disks, images, file systems and network shares (the mount calls,
+/// and every service that mounts where a caller asks: disk arbitration, disk
+/// images, the file-system extension services that mount FAT, exFAT and FTP
+/// volumes in user space, storage management, the automounter and the
+/// network-share helpers; `hdiutil` and `diskutil` are refused outright so
+/// they fail visibly), app and system settings written for a child by the
+/// settings service (it refuses a child that may neither change settings nor
+/// write the settings file, which the write rules refuse), and the pasteboard
+/// (`pbcopy` and `pbpaste` refused outright, so they fail visibly too).
+pub(crate) const MAC_RULES: &str = "(deny file-mount file-unmount)\n\
 (deny user-preference-write)\n\
 (deny mach-lookup\n  (global-name \"com.apple.pasteboard.1\")\n  \
-(global-name \"com.apple.lsd.modifydb\")\n  \
 (global-name-prefix \"com.apple.DiskArbitration\")\n  \
 (global-name \"com.apple.diskarbitrationd\")\n  \
 (global-name-prefix \"com.apple.diskimages\")\n  \
@@ -2176,11 +2206,19 @@ pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (global-name \"com.apple.automountd\")\n  \
 (global-name-prefix \"com.apple.netauth.\")\n  \
 (xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
-(deny mach-lookup\n  (global-name \"Hammerspoon\")\n  (global-name \"Mjolnir\")\n  \
-(global-name-prefix \"git.felix.\")\n  \
-(global-name-regex #\"^/.*[Mm][Aa][Cc][Vv][Ii][Mm]\\.[Aa][Pp][Pp]\"))\n\
 (deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\")\n  \
 (literal \"/usr/bin/pbcopy\")\n  (literal \"/usr/bin/pbpaste\"))\n";
+
+/// Services no command reaches: registering apps and URL handlers with
+/// LaunchServices, and the command services of automation tools and editors,
+/// which run what any program sends them: Hammerspoon's (`hs.ipc`, also under
+/// its older name Mjolnir), SketchyBar's and MacVim's. Other apps' services
+/// stay reachable, since builds, signing and test tools use many.
+pub(crate) const SESSION_RULES: &str = "(deny mach-lookup\n  \
+(global-name \"com.apple.lsd.modifydb\")\n  \
+(global-name \"Hammerspoon\")\n  (global-name \"Mjolnir\")\n  \
+(global-name-prefix \"git.felix.\")\n  \
+(global-name-regex #\"^/.*[Mm][Aa][Cc][Vv][Ii][Mm]\\.[Aa][Pp][Pp]\"))\n";
 
 /// Other processes: a child may inspect, signal and control only the
 /// processes of its own sandbox (itself and what it started), not read
@@ -2467,12 +2505,43 @@ fn prepare_home_for_cage(home: &Path, has_program: &dyn Fn(&str) -> bool) {
     }
 }
 
+/// The settings a child given [`Granted::mac`] still never changes: the ones
+/// in a protected settings file, such as a terminal's start command.
+fn protected_settings_rules(rows: &ProtectedRows) -> String {
+    let mut domains: Vec<&str> = rows
+        .write
+        .iter()
+        .chain(&rows.sandbox_deny)
+        .filter(|r| {
+            r.parent()
+                .is_some_and(|d| d.ends_with("Library/Preferences"))
+        })
+        .filter_map(|r| r.file_name()?.to_str()?.strip_suffix(".plist"))
+        .collect();
+    domains.sort_unstable();
+    domains.dedup();
+    domains
+        .iter()
+        .map(|d| {
+            format!(
+                "(deny user-preference-write (preference-domain {}))\n",
+                sbpl_quote(d)
+            )
+        })
+        .collect()
+}
+
 /// Protected-path rules for `rows`, plus the escape, session and process
-/// rules when `block_escape`.
-fn cage_rules(rows: &ProtectedRows, block_escape: bool) -> String {
+/// rules when `block_escape`, with [`MAC_RULES`] unless `use_mac`.
+fn cage_rules(rows: &ProtectedRows, block_escape: bool, use_mac: bool) -> String {
     let mut r = protected_rules(rows);
     if block_escape {
         r.push_str(ESCAPE_RULES);
+        if use_mac {
+            r.push_str(&protected_settings_rules(rows));
+        } else {
+            r.push_str(MAC_RULES);
+        }
         r.push_str(SESSION_RULES);
         r.push_str(PROCESS_RULES);
     }
@@ -2592,11 +2661,11 @@ fn sandbox_gate(st: SandboxStatus, allow_unsandboxed: bool) -> Result<bool, Stri
 /// Base Command for an inner argv, wrapped in sandbox-exec (the shell profile)
 /// when sandboxing is active, else the argv run directly. Callers that run
 /// arbitrary code check [`require_sandbox`] first.
-/// `use_ollama` leaves Ollama's port open to it, `reach` says how far its
-/// writes go.
+/// `granted` is what a person opened to it, `reach` says how far its writes
+/// go.
 pub(super) fn base_command(
     argv: &[&str],
-    use_ollama: bool,
+    granted: Granted,
     reach: Reach,
 ) -> tokio::process::Command {
     if sandbox_active() {
@@ -2604,7 +2673,7 @@ pub(super) fn base_command(
             super::cage_caches::copy_downloads(&home, &own, &|k| std::env::var_os(k));
         }
     }
-    wrap(argv, true, |own| shell_profile_with(own, use_ollama, reach))
+    wrap(argv, true, |own| shell_profile_with(own, granted, reach))
 }
 
 /// Like [`base_command`] for a reading command run in `cwd`: the shell
@@ -2623,7 +2692,7 @@ fn reading_command(argv: &[&str], reader: &Reader, cwd: &Path) -> tokio::process
             crate::net::proxy_url().as_deref(),
             own,
             &reads,
-            false,
+            Granted::default(),
         );
         if matches!(reader, Reader::Line { .. }) {
             profile.push_str(&only_reading_rules(own));
@@ -2641,8 +2710,15 @@ pub(super) fn app_scripting_command(argv: &[&str], reach: Reach) -> tokio::proce
         let rows = ProtectedRows::for_home(Some(&home));
         let writes = WriteScope::current(Some(&home), &rows, own, reach);
         let proxy = crate::net::proxy_url();
-        let mut profile =
-            child_profile_reading(&rows, &writes, false, proxy.as_deref(), own, "", false);
+        let mut profile = child_profile_reading(
+            &rows,
+            &writes,
+            false,
+            proxy.as_deref(),
+            own,
+            "",
+            Granted::default(),
+        );
         profile.push_str(&debuggers::rules(&closed_debuggers(reach)));
         Some(profile)
     })
@@ -2668,7 +2744,7 @@ pub(super) fn confined_command(argv: &[&str], extra_rules: &str) -> tokio::proce
         };
         Some(compose_profile(
             &format!("{}{extra_rules}", floor.rules()),
-            &cage_rules(&rows, true),
+            &cage_rules(&rows, true, false),
         ))
     })
 }
@@ -4927,7 +5003,7 @@ grep words a.txt 2>/dev/null"#;
     /// places are `scope`, with its own temporary folder `own`.
     fn scoped_profile(home: &Path, scope: &WriteScope, own: &Path) -> String {
         let rows = ProtectedRows::for_home(Some(home));
-        child_profile_reading(&rows, scope, true, None, Some(own), "", false)
+        child_profile_reading(&rows, scope, true, None, Some(own), "", Granted::default())
     }
 
     /// [`run_caged`] with `envs` set for the child, and its exit code.
@@ -5382,6 +5458,73 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         }
         for rel in refused {
             assert!(!out.contains(&format!("WROTE {rel}\n")), "{rel}: {out}");
+        }
+    }
+
+    /// A call a person let use disks, the clipboard and app settings: each
+    /// works, but the settings in a protected file stay as they are.
+    #[test]
+    fn a_person_can_let_a_call_use_disks_the_clipboard_and_settings() {
+        if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
+            return;
+        }
+        let (_d, home, scope, own) = write_layout();
+        let mut id = [0u8; 6];
+        getrandom::getrandom(&mut id).unwrap();
+        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let free = format!("com.froglips.cagetest.{id}.free");
+        let locked = format!("com.froglips.cagetest.{id}.locked");
+        let mut rows = ProtectedRows::for_home_with_env(Some(&home), &|_| None);
+        // The settings service looks at the account's own home.
+        // SAFETY: the entry is read at once, before any other call.
+        let account = unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            std::ffi::CStr::from_ptr((*pw).pw_dir).to_str().unwrap()
+        };
+        let account = Path::new(account);
+        rows.write
+            .push(account.join(format!("Library/Preferences/{locked}.plist")));
+        let mac = Granted {
+            mac: true,
+            ..Default::default()
+        };
+        let scope = WriteScope::current(Some(&home), &rows, Some(&own), Reach::Asked);
+        let profile = child_profile_reading(&rows, &scope, true, None, Some(&own), "", mac);
+        let run = |line: &str| run_caged_env(&profile, line, &home, &[]).unwrap();
+        let (out, code) = run("/usr/bin/pbpaste -pboard ruler >/dev/null");
+        assert_eq!(code, 0, "{out}");
+        let write = |domain: &str| {
+            run(&format!(
+                "/usr/bin/defaults write {domain} probe -string caged"
+            ));
+            let made = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", domain])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            if made {
+                let _ = std::process::Command::new("/usr/bin/defaults")
+                    .args(["delete", domain])
+                    .status();
+            }
+            made
+        };
+        assert!(write(&free));
+        assert!(!write(&locked));
+        // Building a disk image from a folder, as a release build does.
+        let ws = own.join("dmg");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.txt"), "a").unwrap();
+        let (out, code) = run(&format!(
+            "/usr/bin/hdiutil create -quiet -srcfolder '{0}/src' '{0}/a.dmg'",
+            ws.display()
+        ));
+        assert_eq!(code, 0, "{out}");
+        assert!(ws.join("a.dmg").is_file());
+        // Other programs and automation stay out of reach.
+        for refused in ["/usr/bin/osascript -e 1", "/bin/kill -0 1"] {
+            assert_ne!(run(refused).1, 0, "{refused}");
         }
     }
 
@@ -6179,7 +6322,15 @@ try xcode 'mkdir "$C/com.apple.DeveloperTools-$S"'
         }
         for scope in every_reach(&home, &scope) {
             lay_out();
-            let profile = child_profile_reading(&rows, &scope, true, None, Some(&own), "", false);
+            let profile = child_profile_reading(
+                &rows,
+                &scope,
+                true,
+                None,
+                Some(&own),
+                "",
+                Granted::default(),
+            );
             let Some(out) = run_caged(&profile, &script, &home) else {
                 return;
             };
@@ -6226,7 +6377,11 @@ mkdir -p "$d" && mv "$d" "$d.b" && rmdir "$d.b" && echo "cache ok"
 f="$TMPDIR/fl-test-$$"; echo a > "$f" && rm "$f" && echo "tmp ok"
 mv "${npm_config_cache%/npm}" "${npm_config_cache%/npm}.moved" 2>/dev/null && echo MOVED
 echo "$TMPDIR""#;
-        let mut cmd = base_command(&["/bin/sh", "-c", script], false, Reach::Unasked);
+        let mut cmd = base_command(
+            &["/bin/sh", "-c", script],
+            Granted::default(),
+            Reach::Unasked,
+        );
         let out = cmd.as_std_mut().output().unwrap();
         let out = format!(
             "{}{}",
@@ -6274,7 +6429,7 @@ echo "$TMPDIR""#;
                     None,
                     None,
                     false,
-                    false,
+                    Granted::default(),
                     reach,
                 ))
                 .unwrap();
@@ -6420,7 +6575,15 @@ echo "$TMPDIR""#;
         }
         let (_d, home, scope, own) = write_layout();
         let rows = ProtectedRows::for_home(Some(&home));
-        let profile = child_profile_reading(&rows, &scope, false, None, Some(&own), "", false);
+        let profile = child_profile_reading(
+            &rows,
+            &scope,
+            false,
+            None,
+            Some(&own),
+            "",
+            Granted::default(),
+        );
         let proj = home.join("proj");
         let script = format!(
             "/usr/bin/osascript -e 'return 6 * 7' -e '' 2>&1; \
@@ -7357,7 +7520,7 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         }
         let (_d, home, _scope, own) = write_layout();
         let reached = |reach: Reach, debug: u16, app: u16| {
-            let profile = shell_profile_with(Some(&own), false, reach).unwrap();
+            let profile = shell_profile_with(Some(&own), Granted::default(), reach).unwrap();
             let script = format!(
                 "/usr/bin/curl -s -m 5 --noproxy '*' http://127.0.0.1:{debug}/ >/dev/null && echo DEBUGGER\n\
                  /usr/bin/curl -s -m 5 --noproxy '*' http://127.0.0.1:{app}/ >/dev/null && echo APP\n"
@@ -7395,7 +7558,7 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
             return;
         };
         let (_d, home, _scope, own) = write_layout();
-        let profile = shell_profile_with(Some(&own), false, Reach::Asked).unwrap();
+        let profile = shell_profile_with(Some(&own), Granted::default(), Reach::Asked).unwrap();
         let port = free_port();
         let script = format!(
             "'{}' --inspect=127.0.0.1:{port} -e 'setTimeout(() => {{}}, 8000)' & \
@@ -7494,7 +7657,15 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         });
         for reach in [Reach::Unasked, Reach::Asked, Reach::Full] {
             let writes = WriteScope::current(Some(&home), &rows, Some(&own), reach);
-            let profile = child_profile_reading(&rows, &writes, true, None, Some(&own), "", false);
+            let profile = child_profile_reading(
+                &rows,
+                &writes,
+                true,
+                None,
+                Some(&own),
+                "",
+                Granted::default(),
+            );
             for f in folders {
                 let file = home.join(f).join("kernel-1.json");
                 let Some(out) = run_caged(&profile, "cat \"$1\"; ls \"${1%/*}\"", &file) else {
@@ -7507,7 +7678,7 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         if !sandbox_active() {
             return;
         }
-        let cmd = base_command(&["/usr/bin/true"], false, Reach::Asked);
+        let cmd = base_command(&["/usr/bin/true"], Granted::default(), Reach::Asked);
         let set = |name: &str| {
             cmd.as_std()
                 .get_envs()
@@ -7539,8 +7710,27 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         let rows = ProtectedRows::for_home(Some(&home));
         let writes = WriteScope::current(Some(&home), &rows, Some(&own), Reach::Unasked);
         for proxy in [None, Some("socks5h://127.0.0.1:9050")] {
-            let closed = child_profile_reading(&rows, &writes, true, proxy, Some(&own), "", false);
-            let open = child_profile_reading(&rows, &writes, true, proxy, Some(&own), "", true);
+            let closed = child_profile_reading(
+                &rows,
+                &writes,
+                true,
+                proxy,
+                Some(&own),
+                "",
+                Granted::default(),
+            );
+            let open = child_profile_reading(
+                &rows,
+                &writes,
+                true,
+                proxy,
+                Some(&own),
+                "",
+                Granted {
+                    ollama: true,
+                    mac: false,
+                },
+            );
             assert!(closed.contains(&ollama));
             assert!(!open.contains(&ollama));
             assert!(open.contains("(deny network-outbound (remote ip \"*:39417\"))"));
@@ -7840,7 +8030,7 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
         // The child's own temporary folder, given as run_shell gives it.
         let own_dir = tempfile::tempdir().unwrap();
         let own = std::fs::canonicalize(own_dir.path()).unwrap();
-        let profile = shell_profile_with(Some(&own), false, Reach::Unasked).unwrap();
+        let profile = shell_profile_with(Some(&own), Granted::default(), Reach::Unasked).unwrap();
         let tmpdir = tmpdir_value(&own);
         std::fs::write(w.join("README.md"), "project readme\n").unwrap();
         std::fs::write(

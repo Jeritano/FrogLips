@@ -23,6 +23,7 @@
  */
 
 import { api } from "../tauri-api";
+import type { Granted } from "../../types";
 import { logDiag } from "../diagnostics";
 import { serializeWorkflowGraph } from "../../types";
 import {
@@ -85,6 +86,21 @@ function withRedirectNote<T extends { redirect_to?: string }>(
 /** Said with the result of creating a .env file. */
 const NEW_ENV_NOTE =
   "The .env file was created. You cannot read or change it from now on, and agent_undo does not cover it: tell the user about any later change it needs.";
+
+/** `use_mac` of the tools that run programs. */
+const USE_MAC_PARAMETER = {
+  type: "boolean",
+  description:
+    "Set true ONLY when the command itself must use disks or disk images (hdiutil, diskutil, mount), the clipboard (pbcopy, pbpaste) or app settings (defaults write), for example to build a .dmg. The user is asked every time. Without it the sandbox refuses those.",
+} as const;
+
+/** What the person who approved a program's call let it use besides. */
+function grantedByPerson(asked: boolean, args: Record<string, unknown>): Granted {
+  return {
+    ollama: asked && args.use_ollama === true,
+    mac: asked && args.use_mac === true,
+  };
+}
 
 /** Per-tool function-call schema (OpenAI function format payload). */
 
@@ -664,6 +680,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             description:
               "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
           },
+          use_mac: USE_MAC_PARAMETER,
         },
         required: ["command"],
       },
@@ -706,6 +723,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         // others read only what the file tools may read.
         const asked = options.personApproved === true || undefined;
         const useOllama = (asked && args.use_ollama === true) || undefined;
+        const useMac = (asked && args.use_mac === true) || undefined;
         const readOnly = (!asked && options.readOnly === true) || undefined;
         const fullAccess = options.runHasFullAccess === true;
         const shellOpts =
@@ -716,6 +734,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
                 asked,
                 ...(readOnly && { read_only: true }),
                 ...(useOllama && { use_ollama: true }),
+                ...(useMac && { use_mac: true }),
                 ...(fullAccess && { full_access: true }),
               }
             : undefined;
@@ -772,6 +791,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             description:
               "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
           },
+          use_mac: USE_MAC_PARAMETER,
         },
         required: ["language", "code"],
       },
@@ -817,7 +837,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             timeoutSecs,
             opId,
             undefined,
-            asked && args.use_ollama === true,
+            grantedByPerson(asked, args),
             { asked, fullAccess: options.runHasFullAccess === true },
           );
           return JSON.stringify(r);
@@ -2435,6 +2455,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
             description:
               "Set true ONLY when the program itself must talk to the user's Ollama (localhost:11434), for example an app that chats with a local model. The user is asked every time. Without it that port is closed.",
           },
+          use_mac: USE_MAC_PARAMETER,
         },
         required: ["command"],
       },
@@ -2466,7 +2487,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
           command,
           cwd,
           asked,
-          asked && args.use_ollama === true,
+          grantedByPerson(asked, args),
           options.runHasFullAccess === true,
         );
         return JSON.stringify(r);

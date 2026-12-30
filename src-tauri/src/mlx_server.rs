@@ -507,6 +507,7 @@ pub(crate) fn sandbox_profile(home: &Path) -> String {
     // other processes, or look a name up through the resolver's lookup
     // service.
     p.push_str(crate::agent::shell::ESCAPE_RULES);
+    p.push_str(crate::agent::shell::MAC_RULES);
     p.push_str(crate::agent::shell::SESSION_RULES);
     p.push_str(crate::agent::shell::PROCESS_RULES);
     p.push_str(crate::agent::shell::NAME_LOOKUP_SERVICE_RULE);
@@ -1362,6 +1363,7 @@ mod tests {
             "(deny appleevent-send)",
             "(deny lsopen)",
             "/usr/bin/osascript",
+            crate::agent::shell::MAC_RULES,
             crate::agent::shell::SESSION_RULES,
             crate::agent::shell::PROCESS_RULES,
             &crate::agent::cage_writes::loaded_elsewhere_rules(),
