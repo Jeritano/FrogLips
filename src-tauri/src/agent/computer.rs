@@ -93,6 +93,8 @@ const NO_SHOT_MSG: &str =
 /// it is NOT trusted, macOS shows its one-time "open Accessibility settings"
 /// dialog (the only way an app can nudge the user toward the grant).
 pub fn check_permission(prompt: bool) -> bool {
+    // SAFETY: documented Accessibility calls. The dictionary outlives the call,
+    // which only reads it.
     unsafe {
         if !prompt {
             return AXIsProcessTrusted();

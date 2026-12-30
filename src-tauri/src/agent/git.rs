@@ -873,7 +873,7 @@ pub async fn git_log(path: Option<String>, limit: Option<u32>) -> Result<GitResu
 
 pub async fn git_show(reference: String, path: Option<String>) -> Result<GitResult, String> {
     static REF_RE: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9._/-]+$").unwrap());
+        once_cell::sync::Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9._/-]+$"));
     // Reject a leading `-` so a `reference` like `--output=…` can't be parsed
     // by git as an option instead of a revision.
     if reference.is_empty()

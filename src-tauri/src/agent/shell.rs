@@ -192,10 +192,9 @@ pub async fn run_code(
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::symlink_metadata(&dir)
             .map_err(|e| err_string(ToolError::io(e.to_string())))?;
-        if !md.is_dir()
-            || md.uid() != unsafe { libc::geteuid() }
-            || md.permissions().mode() & 0o077 != 0
-        {
+        // SAFETY: takes no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if !md.is_dir() || md.uid() != me || md.permissions().mode() & 0o077 != 0 {
             return Err(err_string(ToolError::Protected {
                 message: "code temp dir is not a private, self-owned directory".into(),
             }));
@@ -1575,6 +1574,7 @@ impl Drop for OwnSettings {
 /// then `$XDG_CONFIG_HOME/git/config`), else `default`. Read as rg reads it:
 /// the first `excludesFile` line, `~/` meaning `home`.
 fn rg_global_ignore(home: &Path, configs: &[Vec<u8>], default: PathBuf) -> PathBuf {
+    #[allow(clippy::expect_used, reason = "the pattern is part of the source")]
     static LINE: Lazy<regex::bytes::Regex> = Lazy::new(|| {
         regex::bytes::Regex::new(r#"(?im-u)^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$"#)
             .expect("valid pattern")
@@ -5477,6 +5477,7 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
             })
             .expect("the child started");
         // Only this test's group: others may run at the same time.
+        // SAFETY: only looks the process up.
         let group = unsafe { libc::getpgid(pid) };
         assert!(RUNNING_GROUPS.lock().contains(&group));
         kill_groups([group].into());
@@ -5489,6 +5490,7 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
         });
         let gone = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));
+            // SAFETY: signal 0 only asks whether the process exists.
             unsafe { libc::kill(pid, 0) != 0 }
         });
         assert!(gone, "the grandchild outlived the app");

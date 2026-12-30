@@ -97,20 +97,18 @@ impl Embedder {
 fn probe_client() -> &'static reqwest::blocking::Client {
     static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        crate::net::loopback_blocking_client_builder()
-            .timeout(PROBE_TIMEOUT)
-            .build()
-            .expect("build probe client")
+        crate::fixed::fixed_blocking_client(
+            crate::net::loopback_blocking_client_builder().timeout(PROBE_TIMEOUT),
+        )
     })
 }
 
 fn embed_client() -> &'static reqwest::blocking::Client {
     static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        crate::net::loopback_blocking_client_builder()
-            .timeout(EMBED_TIMEOUT)
-            .build()
-            .expect("build embed client")
+        crate::fixed::fixed_blocking_client(
+            crate::net::loopback_blocking_client_builder().timeout(EMBED_TIMEOUT),
+        )
     })
 }
 

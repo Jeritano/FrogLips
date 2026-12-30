@@ -553,6 +553,7 @@ pub async fn list_processes(filter: Option<String>) -> Result<ProcessList, Strin
     // L6: filter to the CURRENT uid (matches the doc) instead of `-A` (all
     // users) — on a shared host `-A` disclosed other users' process basenames.
     // RSS is in KiB on macOS.
+    // SAFETY: takes no arguments and cannot fail.
     let uid = unsafe { libc::geteuid() };
     cmd.arg("-U")
         .arg(uid.to_string())

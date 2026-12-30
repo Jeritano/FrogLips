@@ -645,14 +645,12 @@ fn shell_assignments<'a>(text: &'a str, wanted: &[&str]) -> Vec<(&'a str, &'a st
     static SH: OnceLock<regex::Regex> = OnceLock::new();
     static WORDS: OnceLock<regex::Regex> = OnceLock::new();
     let sh = SH.get_or_init(|| {
-        regex::Regex::new(&format!(
+        crate::fixed::fixed_regex!(&format!(
             r#"(?:^|[\s;&|(){{}}])([A-Za-z_][A-Za-z0-9_]*)\+?=({SHELL_WORD})"#
         ))
-        .expect("assignment pattern")
     });
     let words = WORDS.get_or_init(|| {
-        regex::Regex::new(r#"(?:^|[\s;&|(){}])(?:setenv|set(?:\s+-[A-Za-z]+)+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)"#)
-            .expect("set pattern")
+        crate::fixed::fixed_regex!(r#"(?:^|[\s;&|(){}])(?:setenv|set(?:\s+-[A-Za-z]+)+)\s+([A-Za-z_][A-Za-z0-9_]*)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)"#)
     });
     let mut out = Vec::new();
     for line in text.lines().take(20_000) {
@@ -744,10 +742,10 @@ fn shell_words(s: &str) -> Vec<String> {
 /// A `:`-separated list value split into its entries (a `:` inside `${...}`
 /// belongs to the expansion), with double quotes, which only group, removed.
 fn list_entries(raw: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
+    let mut out = Vec::new();
+    let mut cur = String::new();
     let (mut depth, mut single) = (0usize, false);
     for c in raw.chars() {
-        let cur = out.last_mut().expect("one entry");
         match c {
             '\'' => {
                 single = !single;
@@ -762,10 +760,11 @@ fn list_entries(raw: &str) -> Vec<String> {
                 depth = depth.saturating_sub(1);
                 cur.push(c);
             }
-            ':' if depth == 0 && !single => out.push(String::new()),
+            ':' if depth == 0 && !single => out.push(std::mem::take(&mut cur)),
             c => cur.push(c),
         }
     }
+    out.push(cur);
     out.retain(|e| !e.is_empty());
     out
 }
@@ -777,12 +776,10 @@ fn path_list_entries(text: &str) -> Vec<String> {
     static ARRAY: OnceLock<regex::Regex> = OnceLock::new();
     static FISH: OnceLock<regex::Regex> = OnceLock::new();
     let array = ARRAY.get_or_init(|| {
-        regex::Regex::new(r"(?:^|[\s;&|(){}])(?:path|fpath|PATH|FPATH)\+?=\(([^)]*)\)")
-            .expect("array pattern")
+        crate::fixed::fixed_regex!(r"(?:^|[\s;&|(){}])(?:path|fpath|PATH|FPATH)\+?=\(([^)]*)\)")
     });
     let fish = FISH.get_or_init(|| {
-        regex::Regex::new(r"(?:^|[\s;&|(){}])(?:fish_add_path|set(?:\s+-[A-Za-z]+)+\s+(?:PATH|fish_user_paths))((?:[ \t]+[^\s;&|)]+)+)")
-            .expect("fish path pattern")
+        crate::fixed::fixed_regex!(r"(?:^|[\s;&|(){}])(?:fish_add_path|set(?:\s+-[A-Za-z]+)+\s+(?:PATH|fish_user_paths))((?:[ \t]+[^\s;&|)]+)+)")
     });
     let mut out = Vec::new();
     for (_, raw) in shell_assignments(text, PATH_LIST_VARS) {
@@ -808,10 +805,9 @@ fn path_list_entries(text: &str) -> Vec<String> {
 fn source_targets(text: &str) -> Vec<&str> {
     static SOURCE: OnceLock<regex::Regex> = OnceLock::new();
     let re = SOURCE.get_or_init(|| {
-        regex::Regex::new(&format!(
+        crate::fixed::fixed_regex!(&format!(
             r#"(?:^|[;&|(){{}}]|\b(?:then|do|else)\s)\s*(?:builtin\s+|command\s+)?(?:source|\\?\.)\s+({SHELL_WORD})"#
         ))
-        .expect("source pattern")
     });
     text.lines()
         .take(20_000)
@@ -845,8 +841,9 @@ fn joined_lines(text: &str) -> String {
 fn loop_assignments(text: &str) -> Vec<(&str, String)> {
     static LOOP: OnceLock<regex::Regex> = OnceLock::new();
     let re = LOOP.get_or_init(|| {
-        regex::Regex::new(r"(?:^|[\s;&|(){}])for\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\s+in\s+|\()")
-            .expect("loop pattern")
+        crate::fixed::fixed_regex!(
+            r"(?:^|[\s;&|(){}])for\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\s+in\s+|\()"
+        )
     });
     let mut out = Vec::new();
     for line in text.lines().take(20_000) {
@@ -900,8 +897,9 @@ fn without_glob_qualifier(w: &str) -> String {
 fn substituted_sources(text: &str) -> Vec<&str> {
     static SUB: OnceLock<regex::Regex> = OnceLock::new();
     let re = SUB.get_or_init(|| {
-        regex::Regex::new(r#"(?:^|[\s;&|(){}])(?:source|\.|eval)\s+["']?(?:<|\$)\(\s*([^)]*)\)"#)
-            .expect("substitution pattern")
+        crate::fixed::fixed_regex!(
+            r#"(?:^|[\s;&|(){}])(?:source|\.|eval)\s+["']?(?:<|\$)\(\s*([^)]*)\)"#
+        )
     });
     let mut out = Vec::new();
     for line in text.lines().take(20_000) {
@@ -928,10 +926,9 @@ fn substituted_sources(text: &str) -> Vec<&str> {
 fn zstyle_folders(text: &str) -> Vec<&str> {
     static ZSTYLE: OnceLock<regex::Regex> = OnceLock::new();
     let re = ZSTYLE.get_or_init(|| {
-        regex::Regex::new(&format!(
+        crate::fixed::fixed_regex!(&format!(
             r#"(?:^|[\s;&|(){{}}])zstyle\s+(?:-\S+\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+([A-Za-z0-9_-]*(?:dir|home|path)[A-Za-z0-9_-]*)\s+({SHELL_WORD})"#
         ))
-        .expect("zstyle pattern")
     });
     text.lines()
         .take(20_000)
@@ -2481,6 +2478,10 @@ static MANIFEST: OnceLock<SecurityManifest> = OnceLock::new();
 /// The parsed manifest. Parse failure is a developer error (the JSON is a
 /// checked-in literal validated by tests), so we panic-fast at first use rather
 /// than silently degrading the security gates to "allow everything".
+#[allow(
+    clippy::expect_used,
+    reason = "built in and tested; going on without it would allow everything"
+)]
 pub fn manifest() -> &'static SecurityManifest {
     MANIFEST.get_or_init(|| {
         serde_json::from_str(MANIFEST_JSON).expect("security-manifest.json must parse")

@@ -111,8 +111,9 @@ impl NativeRuntime {
         .await
         .map_err(|e| anyhow!("join error: {e}"))??;
 
+        const MAX_RUNNING: NonZeroUsize = NonZeroUsize::new(5).unwrap();
         let scheduler = SchedulerConfig::DefaultScheduler {
-            method: DefaultSchedulerMethod::Fixed(NonZeroUsize::new(5).unwrap()),
+            method: DefaultSchedulerMethod::Fixed(MAX_RUNNING),
         };
         // Prefix cache depth 64 (default 16): agent loops re-send the growing
         // message prefix every tool round and Flows interleave conversations —

@@ -363,13 +363,13 @@ pub fn list(filter: AuditFilter) -> Result<Vec<AuditRow>> {
     );
     let mut clauses: Vec<&'static str> = Vec::new();
     let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if filter.conversation_id.is_some() {
+    if let Some(v) = &filter.conversation_id {
         clauses.push("conversation_id = ?");
-        binds.push(Box::new(filter.conversation_id.clone().unwrap()));
+        binds.push(Box::new(v.clone()));
     }
-    if filter.tool_name.is_some() {
+    if let Some(v) = &filter.tool_name {
         clauses.push("tool_name = ?");
-        binds.push(Box::new(filter.tool_name.clone().unwrap()));
+        binds.push(Box::new(v.clone()));
     }
     if let Some(s) = filter.since_ts {
         clauses.push("ts >= ?");

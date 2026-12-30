@@ -80,7 +80,7 @@ pub struct OllamaQuery {
 
 impl OllamaQuery {
     fn url(&self) -> Result<url::Url, String> {
-        let mut url = url::Url::parse("https://ollama.com/search").expect("valid URL");
+        let mut url = crate::fixed::fixed_url("https://ollama.com/search");
         {
             let mut q = url.query_pairs_mut();
             if self.page > 1 {
@@ -116,7 +116,8 @@ type Cache<T> = Lazy<Mutex<HashMap<String, (Instant, T)>>>;
 static PAGES: Cache<OllamaPage> = Lazy::new(Default::default);
 static TAGS: Cache<Vec<OllamaTag>> = Lazy::new(Default::default);
 
-fn selector(css: &str) -> Selector {
+#[allow(clippy::expect_used, reason = "the selector is part of the source")]
+fn selector(css: &'static str) -> Selector {
     Selector::parse(css).expect("valid selector")
 }
 

@@ -19,7 +19,7 @@ You'll need Node 20.19+ (CI uses Node 22), Rust through rustup
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npx tsc --noEmit
 ```
 

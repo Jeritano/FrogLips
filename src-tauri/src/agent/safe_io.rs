@@ -111,10 +111,12 @@ pub(crate) fn write_new_in_batch(path: &Path, bytes: &[u8], mode: u32) -> Result
     let mut fill = || -> Result<()> {
         f.write_all(bytes)?;
         let fd = f.as_raw_fd();
-        // SAFETY: `fd` is an open file descriptor for the duration of the calls.
-        if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0
-            || unsafe { libc::fsync(fd) } != 0
-        {
+        // SAFETY: `fd` is an open file descriptor for the duration of the call.
+        if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: as above.
+        if unsafe { libc::fsync(fd) } != 0 {
             return Err(Error::last_os_error());
         }
         Ok(())
@@ -194,11 +196,12 @@ fn stat_at(dir: RawFd, name: &CStr) -> Result<Meta> {
 
 fn open_dir_at(dir: RawFd, name: &CStr) -> Result<OwnedFd> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `name` is NUL-terminated; a non-negative result is a fd we own.
+    // SAFETY: `name` is NUL-terminated.
     let fd = unsafe { libc::openat(dir, name.as_ptr(), flags) };
     if fd < 0 {
         return Err(explain(Error::last_os_error()));
     }
+    // SAFETY: `openat` just opened `fd`, and nothing else has it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -509,7 +512,9 @@ mod tests {
         assert!(open_read(&root).is_err(), "directory");
         let fifo = root.join("pipe");
         let c = cstring(fifo.as_os_str()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // SAFETY: `c` is NUL-terminated.
+        let made = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(made, 0);
         assert!(open_read(&fifo).is_err(), "pipe must not block or open");
     }
 

@@ -124,6 +124,7 @@ mod macos {
         if raw.is_null() {
             return None;
         }
+        // SAFETY: not NULL, and owned by us (the Create rule). Its keys are strings.
         let settings: CFDictionary<CFString, CFType> =
             unsafe { CFDictionary::wrap_under_create_rule(raw) };
         describe(|key| {

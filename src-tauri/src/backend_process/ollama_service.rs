@@ -174,9 +174,10 @@ struct Identity {
 #[cfg(target_os = "macos")]
 fn identity(pid: u32) -> Option<Identity> {
     let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
-    // SAFETY: both calls write at most the given sizes into buffers we own.
+    // SAFETY: a plain C struct of numbers and bytes, for which zero is valid.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: writes at most `size` bytes, the size of `info`.
     let n = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -190,6 +191,7 @@ fn identity(pid: u32) -> Option<Identity> {
         return None;
     }
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: writes at most `buf.len()` bytes into `buf`.
     let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if len <= 0 {
         return None;

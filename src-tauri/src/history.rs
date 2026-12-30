@@ -25,6 +25,11 @@ pub(crate) static VEC0_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn register_vec0_once() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
+        type SqliteEntrypoint = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::os::raw::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::os::raw::c_int;
         // SAFETY: `sqlite3_vec_init` is the canonical sqlite-vec entrypoint with
         // the SQLite extension-init ABI. We transmute its fn pointer to the
         // `sqlite3_auto_extension` callback type (the SQLite extension-init
@@ -32,11 +37,6 @@ pub(crate) fn register_vec0_once() {
         // README prescribes. Called once before any connection opens, so there
         // is no concurrent FFI registration. The explicit annotation satisfies
         // clippy::missing_transmute_annotations.
-        type SqliteEntrypoint = unsafe extern "C" fn(
-            *mut rusqlite::ffi::sqlite3,
-            *mut *mut std::os::raw::c_char,
-            *const rusqlite::ffi::sqlite3_api_routines,
-        ) -> std::os::raw::c_int;
         unsafe {
             rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
                 *const (),

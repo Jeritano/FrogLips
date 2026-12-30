@@ -104,6 +104,8 @@ impl<S> Slot<S> {
 /// Release the microphone of a session: tap off, engine stopped.
 fn close_mic(s: &ActiveSession) {
     s.stopping.store(true, Ordering::Release);
+    // SAFETY: the session keeps both objects alive, and both calls are allowed
+    // when the tap is already off or the engine already stopped.
     unsafe {
         s.input.removeTapOnBus(0);
         s.engine.stop();
@@ -210,8 +212,12 @@ fn emit_error(app: &AppHandle, msg: &str) {
 /// Request microphone TCC access. Blocks (bounded) on the user's answer the
 /// first time; instant on every later call.
 fn ensure_mic_access() -> Result<(), String> {
+    // SAFETY: documented AVFoundation calls. The system copies the handler, which
+    // owns the channel it answers on, so a late answer is safe too.
     unsafe {
-        let media = AVMediaTypeAudio.expect("AVMediaTypeAudio static");
+        let Some(media) = AVMediaTypeAudio else {
+            return Err("this Mac has no audio capture".into());
+        };
         match AVCaptureDevice::authorizationStatusForMediaType(media) {
             AVAuthorizationStatus::Authorized => return Ok(()),
             AVAuthorizationStatus::NotDetermined => {}
@@ -238,6 +244,8 @@ fn ensure_mic_access() -> Result<(), String> {
 
 /// Request speech-recognition TCC access (separate service from the mic).
 fn ensure_speech_access() -> Result<(), String> {
+    // SAFETY: documented Speech calls. The system copies the handler, which owns
+    // the channel it answers on, so a late answer is safe too.
     unsafe {
         match SFSpeechRecognizer::authorizationStatus() {
             SFSpeechRecognizerAuthorizationStatus::Authorized => return Ok(()),
@@ -336,6 +344,7 @@ fn server_stop_reason(server: bool) -> Option<String> {
 
 /// True when this Mac can recognise speech without Apple's speech service.
 fn on_device_available() -> bool {
+    // SAFETY: makes a recognizer of its own and reads one of its properties.
     unsafe { SFSpeechRecognizer::new().supportsOnDeviceRecognition() }
 }
 
@@ -411,6 +420,7 @@ fn route_changed() {
     // The reason goes first, so the window shows it rather than a plain end.
     emit_error(&s.app, &why);
     close_mic(&s);
+    // SAFETY: the session keeps the task alive; an ended task ignores this.
     unsafe { s.task.cancel() };
 }
 
@@ -423,6 +433,10 @@ fn start(app: AppHandle, allow_server: bool) -> Result<(), String> {
     ensure_mic_access()?;
     ensure_speech_access()?;
 
+    // SAFETY: documented AVFoundation and Speech calls on objects made here. The
+    // engine and the recognizer copy the two handlers, which own what they use;
+    // the pointers a handler is given are valid while it runs, and those of the
+    // result handler may be nil, which `as_ref` checks.
     unsafe {
         let recognizer = SFSpeechRecognizer::new();
         if !recognizer.isAvailable() {
@@ -563,6 +577,8 @@ fn stop_internal(graceful: bool) {
     };
     drop(slot);
     close_mic(&s);
+    // SAFETY: the session keeps the request and the task alive; ended ones ignore
+    // these calls.
     unsafe {
         if graceful {
             // Let the recognizer flush a final result for audio already

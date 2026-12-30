@@ -156,14 +156,8 @@ async fn run_capped_pull(mut cmd: tokio::process::Command) -> Result<(bool, Stri
 /// segment per line so we surface the "final" progress state and trim out
 /// the noise.
 fn strip_ansi_and_progress(input: &str) -> String {
-    // Drop everything from CSI introducer to a final byte in 0x40-0x7E.
-    let csi = regex::Regex::new(r"\x1b\[[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]")
-        .expect("static CSI regex compiles");
-    // Lone ESC, OSC sequences (BEL- or ST-terminated), and other C1 controls.
-    let osc =
-        regex::Regex::new(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)").expect("static OSC regex compiles");
-    let stripped = csi.replace_all(input, "");
-    let stripped = osc.replace_all(&stripped, "").to_string();
+    let stripped = ANSI_CSI_RE.replace_all(input, "");
+    let stripped = ANSI_OSC_RE.replace_all(&stripped, "").to_string();
 
     // Collapse progress frames to ONE line per logical step.
     //
@@ -188,7 +182,8 @@ fn strip_ansi_and_progress(input: &str) -> String {
         // split apart. The leading marker itself is preserved.
         .replace("pulling ", "\npulling ");
 
-    let digest_re = regex::Regex::new(r"^pulling ([0-9a-f]{8,})").expect("digest regex compiles");
+    static DIGEST_RE: Lazy<regex::Regex> =
+        Lazy::new(|| crate::fixed::fixed_regex!(r"^pulling ([0-9a-f]{8,})"));
     // Ordered de-dup: remember insertion order of keys, map key → latest line.
     let mut order: Vec<String> = Vec::new();
     let mut latest: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -197,7 +192,7 @@ fn strip_ansi_and_progress(input: &str) -> String {
         if line.is_empty() {
             continue;
         }
-        let key = if let Some(c) = digest_re.captures(line) {
+        let key = if let Some(c) = DIGEST_RE.captures(line) {
             // All frames for one layer share the digest key → final wins.
             format!("digest:{}", &c[1])
         } else {
@@ -309,17 +304,16 @@ pub struct OllamaPullProgress {
     pub percent: Option<u8>,
 }
 
-// ANSI/VT100 strip regexes for the live-progress hot path. Compiled once
-// (the frame parser runs many times a second) rather than per call like
-// `strip_ansi_and_progress`.
-static ANSI_CSI_RE: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"\x1b\[[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]").expect("CSI regex compiles")
-});
-static ANSI_OSC_RE: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)").expect("OSC regex compiles")
-});
+// ANSI/VT100 strip regexes, compiled once: the frame parser runs many times a
+// second.
+/// From the CSI introducer to a final byte in 0x40-0x7E.
+static ANSI_CSI_RE: Lazy<regex::Regex> =
+    Lazy::new(|| crate::fixed::fixed_regex!(r"\x1b\[[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]"));
+/// OSC sequences, BEL- or ST-terminated.
+static ANSI_OSC_RE: Lazy<regex::Regex> =
+    Lazy::new(|| crate::fixed::fixed_regex!(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)"));
 static PULL_PERCENT_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"(\d{1,3})%").expect("percent regex compiles"));
+    Lazy::new(|| crate::fixed::fixed_regex!(r"(\d{1,3})%"));
 
 /// Strip CSI + OSC escape sequences out of a single progress frame.
 fn strip_ansi_codes(s: &str) -> String {
@@ -337,10 +331,9 @@ fn parse_pull_percent(line: &str) -> Option<u8> {
 }
 
 static PULL_FRAME_RE: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(
+    crate::fixed::fixed_regex!(
         r"^pulling \w+:\s*(\d{1,3}%)\s*▕[^▏]*▏\s*([\d.]+ [KMGT]?B(?:/[\d.]+ [KMGT]?B)?)(?:\s+([\d.]+ [KMGT]?B/s))?(?:\s+((?:\d+[hms])+))?",
     )
-    .expect("pull frame regex compiles")
 });
 
 /// The text shown for one cleaned frame of `ollama pull`: a line with a drawn

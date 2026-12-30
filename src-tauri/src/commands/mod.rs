@@ -162,9 +162,10 @@ pub(crate) fn check_params(params: Option<&str>) -> Result<(), String> {
 }
 
 /* ── Validators ── */
-static OLLAMA_MODEL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9._:@/-]+$").unwrap());
+static OLLAMA_MODEL_RE: Lazy<Regex> =
+    Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9._:@/-]+$"));
 static HF_REPO_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$").unwrap());
+    Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"));
 
 /// Default IPC error formatter. Uses `format!("{e:#}")` so anyhow's
 /// `.context("...")` chain renders in full at the renderer boundary —
@@ -232,6 +233,9 @@ pub fn validate_hf_repo(id: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod approval_rules_tests;
 
 #[cfg(test)]
 mod provenance_tests {

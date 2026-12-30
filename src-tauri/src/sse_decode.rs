@@ -40,9 +40,7 @@ impl Utf8StreamDecoder {
                 Err(e) => {
                     let valid = e.valid_up_to();
                     if valid > 0 {
-                        out.push_str(
-                            std::str::from_utf8(&self.pending[..valid]).expect("valid prefix"),
-                        );
+                        out.push_str(&String::from_utf8_lossy(&self.pending[..valid]));
                     }
                     match e.error_len() {
                         // Truncated trailing sequence: hold the remainder

@@ -123,10 +123,9 @@ impl MlxEndpoint {
 pub fn loopback_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        crate::net::loopback_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("build loopback http client")
+        crate::fixed::fixed_client(
+            crate::net::loopback_client_builder().redirect(reqwest::redirect::Policy::none()),
+        )
     })
 }
 

@@ -282,6 +282,7 @@ fn proxy_label(url: &str) -> String {
 /// The `reqwest::Proxy` for `url`, with loopback bypass. A URL that cannot be
 /// used becomes a proxy nothing listens on, so requests fail instead of
 /// connecting directly. Loopback destinations keep working either way.
+#[allow(clippy::expect_used, reason = "DEAD_PROXY is part of the source")]
 fn proxy_for(url: &str) -> reqwest::Proxy {
     reqwest::Proxy::all(url)
         .or_else(|_| reqwest::Proxy::all(DEAD_PROXY))

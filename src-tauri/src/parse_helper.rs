@@ -198,11 +198,14 @@ pub fn parse_blocking(job: Job, input: Vec<u8>) -> Result<Parsed, ParseError> {
 
     // The child reads everything before it answers, but a crashed one stops
     // reading, so write from a thread and ignore a closed pipe.
-    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ParseError::Unavailable("no pipe to the reader".into()));
+    };
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
-    let stdout = child.stdout.take().expect("stdout is piped");
     let max_answer = limits.output as u64 + 64 * 1024;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();

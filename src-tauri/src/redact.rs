@@ -44,6 +44,10 @@ static PATTERNS: Lazy<Patterns> = Lazy::new(|| {
         .collect::<Vec<_>>()
         .join("|");
     let body = sp.min_token_body.max(1);
+    #[allow(
+        clippy::expect_used,
+        reason = "fixed patterns, with escaped words from the built-in manifest"
+    )]
     let re = |s: &str| Regex::new(s).expect("redaction pattern must compile");
     Patterns {
         words,

@@ -268,17 +268,17 @@ pub fn now_unix() -> i64 {
 
 static SECRET_PATTERNS: Lazy<Vec<(Regex, &'static str)>> = Lazy::new(|| {
     vec![
-        (Regex::new(r" for url \([^)]*\)").expect("regex"), ""),
+        (crate::fixed::fixed_regex!(r" for url \([^)]*\)"), ""),
         (
-            Regex::new(r"(?i)bot\d{3,}:[A-Za-z0-9_-]{10,}").expect("regex"),
+            crate::fixed::fixed_regex!(r"(?i)bot\d{3,}:[A-Za-z0-9_-]{10,}"),
             "bot<redacted>",
         ),
         (
-            Regex::new(r"xox[a-z]-[A-Za-z0-9-]{8,}").expect("regex"),
+            crate::fixed::fixed_regex!(r"xox[a-z]-[A-Za-z0-9-]{8,}"),
             "<redacted>",
         ),
         (
-            Regex::new(r"xapp-[A-Za-z0-9-]{8,}").expect("regex"),
+            crate::fixed::fixed_regex!(r"xapp-[A-Za-z0-9-]{8,}"),
             "<redacted>",
         ),
     ]

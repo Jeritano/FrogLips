@@ -63,6 +63,13 @@ core-graphics = { version = "0.25", features = ["highsierra"] }
 core-foundation = "0.10"
 
 
+# Outside tests a failure is reported, not a crash. The few places that may stop
+# the app say why (`#[allow(…, reason = …)]`).
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"

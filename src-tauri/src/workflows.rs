@@ -1204,9 +1204,10 @@ fn scheduler_scan(
                 },
             );
         }
-        let entry = cache
-            .get(&row.id)
-            .expect("inserted on miss / present on hit");
+        // Always there: a hit was read from it, a miss was just added.
+        let Some(entry) = cache.get(&row.id) else {
+            continue;
+        };
 
         for (card_id, sched) in &entry.cards {
             let sched = *sched;

@@ -74,7 +74,7 @@ const DETAILS: [&str; 11] = [
 
 impl HfModelQuery {
     fn url(&self) -> url::Url {
-        let mut url = url::Url::parse("https://huggingface.co/api/models").expect("valid URL");
+        let mut url = crate::fixed::fixed_url("https://huggingface.co/api/models");
         {
             let mut q = url.query_pairs_mut();
             if !self.sort.is_empty() {
@@ -103,8 +103,7 @@ impl HfModelQuery {
     /// The website's list, which is the only place that says how many models
     /// match.
     fn count_url(&self) -> url::Url {
-        let mut url = url::Url::parse("https://huggingface.co/models-json?withCount=true")
-            .expect("valid URL");
+        let mut url = crate::fixed::fixed_url("https://huggingface.co/models-json?withCount=true");
         if !self.filter.is_empty() {
             url.query_pairs_mut()
                 .append_pair("other", &self.filter.join(","));
@@ -271,11 +270,18 @@ pub async fn hf_filter_options() -> Result<HfFilterOptions, String> {
             return Ok(o);
         }
     }
-    let at = |path: &str| url::Url::parse(&format!("https://{HOST}{path}")).expect("valid URL");
     let (tags, page) = tokio::join!(
-        async { json::<Value>(get(at("/api/models-tags-by-type")).await?).await },
         async {
-            let resp = get(at("/models")).await?;
+            json::<Value>(
+                get(crate::fixed::fixed_url(
+                    "https://huggingface.co/api/models-tags-by-type",
+                ))
+                .await?,
+            )
+            .await
+        },
+        async {
+            let resp = get(crate::fixed::fixed_url("https://huggingface.co/models")).await?;
             net::read_limited(resp, MAX_BODY)
                 .await
                 .map_err(|e| e.to_string())

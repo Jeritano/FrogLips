@@ -21,11 +21,11 @@ use crate::settings;
 // One client for both MLX and Ollama backends; both are loopback so the
 // connection pool is small and shared safely, and no proxy is involved.
 static QUICK_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    crate::net::loopback_client_builder()
-        .timeout(Duration::from_secs(180))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("build quick-prompt http client")
+    crate::fixed::fixed_client(
+        crate::net::loopback_client_builder()
+            .timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
 });
 
 /// Quick-prompt window logical size. Frameless, always-on-top, centered.

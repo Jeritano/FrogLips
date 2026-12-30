@@ -162,6 +162,7 @@ fn pasteboard_is_private(named: Option<&str>) -> bool {
             }
         };
         let Some(board) = board else { return false };
+        // SAFETY: `types` takes no arguments and returns an array of strings, or nil.
         let types: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![&*board, types] };
         types.is_some_and(|t| {
             t.iter()
@@ -321,6 +322,7 @@ fn text_editor_id() -> String {
     if id.is_null() {
         return "com.apple.TextEdit".into();
     }
+    // SAFETY: not NULL, and owned by us (the Copy rule).
     unsafe { CFString::wrap_under_create_rule(id) }.to_string()
 }
 
@@ -345,6 +347,7 @@ fn browser_id() -> String {
     if id.is_null() {
         return "com.apple.Safari".into();
     }
+    // SAFETY: not NULL, and owned by us (the Copy rule).
     unsafe { CFString::wrap_under_create_rule(id) }.to_string()
 }
 
@@ -425,7 +428,7 @@ async fn app_signer(bundle: &std::path::Path) -> Option<String> {
 /// Refuse a name that is not a plain app name (no paths, no options).
 fn check_app_name(name: &str) -> Result<(), String> {
     static APP_RE: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[A-Za-z0-9 ._-]+$").unwrap());
+        once_cell::sync::Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9 ._-]+$"));
     if name.is_empty() || name.len() > 128 || !APP_RE.is_match(name) {
         return Err(err_string(ToolError::invalid(
             "app name has illegal characters",
@@ -937,6 +940,7 @@ mod tests {
         use objc2::runtime::{AnyObject, Bool};
         use objc2::{class, msg_send};
         use objc2_foundation::{NSArray, NSString};
+        // SAFETY: documented NSPasteboard methods, with the arguments they take.
         let fill = |name: &str, types: &[&str]| unsafe {
             let n = NSString::from_str(name);
             let board: Retained<AnyObject> =
@@ -962,6 +966,7 @@ mod tests {
         let b = fill(&plain, &["public.utf8-plain-text"]);
         assert!(pasteboard_is_private(Some(&secret)));
         assert!(!pasteboard_is_private(Some(&plain)));
+        // SAFETY: takes no arguments; both clipboards are this test's own.
         unsafe {
             let _: () = msg_send![&*a, releaseGlobally];
             let _: () = msg_send![&*b, releaseGlobally];

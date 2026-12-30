@@ -121,13 +121,10 @@ static PATTERNS: Lazy<Vec<Pattern>> = Lazy::new(|| {
     pattern_catalogue()
         .into_iter()
         .map(|(name, pat)| Pattern {
-            // Regex compile failure here is a developer error — every prose
-            // pattern is a literal in this file and every token regex is
-            // `regex::escape`d, so it always compiles. Failing-fast at first use
-            // surfaces a manifest typo in tests / dev rather than silently
-            // swallowing matches.
+            // Every prose pattern is a literal in this file and every token
+            // is `regex::escape`d, so each one compiles.
             name,
-            re: Regex::new(&pat).expect("injection-scan regex must compile"),
+            re: crate::fixed::fixed_regex!(&pat),
         })
         .collect()
 });
@@ -144,6 +141,7 @@ static PATTERNS: Lazy<Vec<Pattern>> = Lazy::new(|| {
 /// this collapses all passes into one; output is byte-for-byte identical
 /// because a pattern absent from the set never has any `find_iter` match
 /// anyway.
+#[allow(clippy::expect_used, reason = "the same patterns as PATTERNS")]
 static PATTERN_SET: Lazy<RegexSet> = Lazy::new(|| {
     RegexSet::new(pattern_catalogue().into_iter().map(|(_, pat)| pat))
         .expect("injection-scan regex set must compile")
@@ -184,8 +182,7 @@ pub(crate) fn normalize_for_scan(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A terminal colour or style sequence.
-static ANSI_STYLE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\x1b\[[0-9;:]*m").expect("ansi regex must compile"));
+static ANSI_STYLE_RE: Lazy<Regex> = Lazy::new(|| crate::fixed::fixed_regex!(r"\x1b\[[0-9;:]*m"));
 
 /// Whether `text` holds invisible characters that ordinary text does not: not a
 /// leading byte order mark, a terminal colour sequence, or a joiner between two
@@ -434,7 +431,7 @@ static FENCE_MARKER_RE: Lazy<Regex> = Lazy::new(|| {
         untrusted = word("UNTRUSTED"),
         content = word("CONTENT"),
     );
-    Regex::new(&pattern).expect("fence-marker regex must compile")
+    crate::fixed::fixed_regex!(&pattern)
 });
 
 /// Defang any BEGIN/END fence marker embedded in untrusted content. Without

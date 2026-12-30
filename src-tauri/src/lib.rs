@@ -13,6 +13,7 @@ mod diagnostics;
 mod dictation;
 mod download_registry;
 mod embedder;
+mod fixed;
 mod gguf;
 mod health;
 mod history;
@@ -312,6 +313,10 @@ pub fn run() {
             .build()
     };
 
+    #[allow(
+        clippy::expect_used,
+        reason = "without its window there is no app to report the error in"
+    )]
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

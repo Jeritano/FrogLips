@@ -131,12 +131,10 @@ fn build_request_body(
     messages: &[ChatMessage],
     params: &CustomChatParams,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "model": model,
-        "stream": true,
-        "messages": messages,
-    });
-    let obj = body.as_object_mut().expect("json object");
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), serde_json::json!(model));
+    obj.insert("stream".into(), serde_json::json!(true));
+    obj.insert("messages".into(), serde_json::json!(messages));
     if let Some(t) = params.temperature {
         obj.insert("temperature".into(), serde_json::json!(t));
     }
@@ -152,7 +150,7 @@ fn build_request_body(
     if let Some(tools) = &params.tools {
         obj.insert("tools".into(), tools.clone());
     }
-    body
+    serde_json::Value::Object(obj)
 }
 
 /// Outcome of feeding one network chunk into the SSE line parser.

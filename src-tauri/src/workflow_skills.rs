@@ -53,7 +53,7 @@ const FORBIDDEN_STEP_TOOLS: &[&str] = &[
     "await_subagents",
 ];
 
-static NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").unwrap());
+static NAME_RE: Lazy<Regex> = Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9_-]+$"));
 
 #[derive(Debug, Serialize)]
 pub struct SkillSummary {

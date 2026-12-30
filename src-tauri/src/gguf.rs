@@ -373,7 +373,7 @@ pub fn delete_file(app_data_dir: &Path, repo: &str, filename: &str) -> Result<()
 /// Using `/resolve/main/` (NOT `/raw/main/`) follows LFS redirects, which
 /// is what we need for >100 MB GGUF blobs.
 fn hf_download_url(repo: &str, filename: &str) -> String {
-    let mut url = url::Url::parse("https://huggingface.co").expect("valid URL");
+    let mut url = crate::fixed::fixed_url("https://huggingface.co");
     if let Ok(mut path) = url.path_segments_mut() {
         path.extend(repo.split('/'))
             .extend(["resolve", "main"])

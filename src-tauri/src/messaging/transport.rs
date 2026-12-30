@@ -25,6 +25,10 @@ pub type WsStream =
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[allow(
+    clippy::expect_used,
+    reason = "the provider and the versions are fixed in the source"
+)]
 static TLS: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

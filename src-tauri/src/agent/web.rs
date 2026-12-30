@@ -347,7 +347,7 @@ async fn html_to_text(html: Vec<u8>) -> String {
 /// Drop markup and decode the few entities that matter for plain text.
 fn strip_tags(s: &str) -> String {
     static TAG_RE: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"<[^>]*>").unwrap());
+        once_cell::sync::Lazy::new(|| crate::fixed::fixed_regex!(r"<[^>]*>"));
     TAG_RE
         .replace_all(s, "")
         .replace("&lt;", "<")
@@ -547,13 +547,12 @@ fn search_hits(
 /// for only up to the next title.
 fn parse_results(text: &str, n: usize) -> Vec<WebSearchHit> {
     static TITLE_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
+        crate::fixed::fixed_regex!(
             r#"(?s)<a\s+rel="nofollow"\s+class="result__a"\s+href="([^"]+)"[^>]*>(.*?)</a>"#,
         )
-        .unwrap()
     });
     static SNIPPET_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r#"(?s)<a\s+class="result__snippet"[^>]*>(.*?)</a>"#).unwrap()
+        crate::fixed::fixed_regex!(r#"(?s)<a\s+class="result__snippet"[^>]*>(.*?)</a>"#)
     });
     fn unwrap_ddg_redirect(href: &str) -> String {
         // DDG returns //duckduckgo.com/l/?uddg=<url>&...

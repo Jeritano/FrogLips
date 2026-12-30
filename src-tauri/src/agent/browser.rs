@@ -426,7 +426,9 @@ mod backend {
         app_port: Option<u16>,
     ) -> Result<BrowserNavigateResult, String> {
         let mut guard = ensure_session(app_port).await?;
-        let session = guard.as_mut().expect("session present after ensure");
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| err_string(ToolError::io("the browser did not start")))?;
         // With `stay_on_host`, the page may not move itself to another site.
         hold_site(stay_on_host.then(|| url.host_str().unwrap_or("").to_string()));
         let loaded = match session.page.goto(url.as_str()).await {

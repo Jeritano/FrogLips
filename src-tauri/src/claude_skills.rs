@@ -78,7 +78,7 @@ pub const MAX_ALLOWED_TOOL_LEN: usize = 128;
 /// for rows imported before the column existed (stored NULL → read as this).
 pub const DEFAULT_CATEGORY: &str = "General";
 
-static NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").unwrap());
+static NAME_RE: Lazy<Regex> = Lazy::new(|| crate::fixed::fixed_regex!(r"^[A-Za-z0-9_-]+$"));
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaudeSkillRow {

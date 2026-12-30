@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Cache: model dir path → (mtime, total size bytes). Avoids walking every
 /// `models--*` directory on each list call. Invalidated by mtime change.
@@ -150,8 +150,6 @@ pub fn list_ollama_models() -> Result<Vec<ModelEntry>> {
 /// on-disk byte size. A short timeout keeps a wedged daemon from stalling the
 /// model-list call (the same budget the old CLI path used).
 fn list_ollama_models_http() -> Result<Vec<ModelEntry>> {
-    use std::time::Duration;
-
     #[derive(serde::Deserialize)]
     struct TagsResponse {
         #[serde(default)]
@@ -301,59 +299,60 @@ pub fn ollama_model_remote(name: &str) -> Option<bool> {
         .or_else(|| stored_ollama_remote(name))
 }
 
-fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
-    // Run `ollama list` with a 5s timeout. The child handle is kept on the
-    // outer thread so we can kill it on timeout — the reader thread then
-    // exits naturally because stdout closes. This prevents zombie ollama
-    // processes and leaked OS threads on a hung daemon.
-    use parking_lot::Mutex as PLMutex;
+/// Run `cmd` for at most `limit` and return how it ended and what it printed.
+fn output_within(
+    cmd: &mut std::process::Command,
+    limit: Duration,
+) -> Result<(std::process::ExitStatus, String)> {
+    use std::io::Read;
     use std::process::Stdio;
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
 
-    let ollama = crate::backend_process::ollama_program()?;
-    let mut spawned = std::process::Command::new(ollama)
-        .arg("list")
+    let deadline = Instant::now() + limit;
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("ollama not found on PATH")?;
+        .context("could not start the program")?;
 
-    // Capture the pid up front so the timeout path can SIGKILL the child WITHOUT
-    // taking the same lock the reader thread holds for the entire duration of
-    // wait(). Locking it here would deadlock: the reader is parked inside
-    // wait() holding the mutex until the daemon exits, so the timeout's kill()
-    // would block on child.lock() and never fire against a genuinely hung
-    // process — defeating the kill-on-timeout design. (low-severity bug fix)
-    let pid = spawned.id();
-    let stdout = spawned.stdout.take();
-    let child = Arc::new(PLMutex::new(spawned));
-    let (tx, rx) = mpsc::channel::<Result<(std::process::ExitStatus, String)>>();
-    let child_for_reader = child.clone();
+    // Read on a thread: a full pipe would keep the program from ending.
+    let stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        use std::io::Read;
         let mut buf = String::new();
         if let Some(mut s) = stdout {
             let _ = s.read_to_string(&mut buf);
         }
-        let status = child_for_reader.lock().wait();
-        let _ = tx.send(status.map(|s| (s, buf)).map_err(|e| e.into()));
+        let _ = tx.send(buf);
     });
 
-    let (exit_status, stdout_buf) = match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(r) => r?,
-        Err(_) => {
-            // Kill the hung child by pid so the reader thread can drain and
-            // exit. We deliberately do NOT take child.lock() here — the reader
-            // may be holding it inside wait() (see comment above). SIGKILL by
-            // pid is safe because the pid is still live (the reader hasn't
-            // reaped it yet); the reader's own wait() then reaps the zombie.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    let timed_out = || anyhow::anyhow!("timed out after {} s", limit.as_secs_f32());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            return Err(anyhow::anyhow!("ollama list timed out after 5s"));
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timed_out());
+            }
         }
     };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let out = rx
+        .recv_timeout(left.max(Duration::from_millis(100)))
+        .map_err(|_| timed_out())?;
+    Ok((status, out))
+}
+
+fn list_ollama_models_cli() -> Result<Vec<ModelEntry>> {
+    let ollama = crate::backend_process::ollama_program()?;
+    let (exit_status, stdout_buf) = output_within(
+        std::process::Command::new(ollama).arg("list"),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| anyhow::anyhow!("ollama list: {e:#}"))?;
     if !exit_status.success() {
         return Err(anyhow::anyhow!("ollama list exited with {exit_status}"));
     }
@@ -555,8 +554,6 @@ fn fit_window_at(
 }
 
 fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
-    use std::time::Duration;
-
     #[derive(serde::Deserialize)]
     struct ShowResponse {
         #[serde(default)]
@@ -905,6 +902,34 @@ fn dir_size(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_hangs_is_stopped() {
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        // More than a pipe holds.
+        let (status, out) = output_within(
+            &mut sh("i=0; while [ $i -lt 3000 ]; do echo 'a line of the list of models'; i=$((i+1)); done; exit 3"),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!((status.code(), out.lines().count()), (Some(3), 3000));
+
+        let start = Instant::now();
+        let e = output_within(&mut sh("exec sleep 30"), Duration::from_millis(200)).unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        // The program ended, but something it started still holds the pipe.
+        assert!(output_within(&mut sh("sleep 5 & exit 0"), Duration::from_millis(200)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(output_within(
+            &mut std::process::Command::new("/nonexistent"),
+            Duration::from_secs(1)
+        )
+        .is_err());
+    }
 
     /// Answers `/api/ps` with each window in turn (0 = nothing loaded) and
     /// counts the unloads.

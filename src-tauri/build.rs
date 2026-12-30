@@ -15,6 +15,10 @@ fn main() {
     // not loaded. Path is relative to the crate root (`src-tauri/`).
     #[cfg(target_os = "macos")]
     {
+        #[allow(
+            clippy::expect_used,
+            reason = "stops the build, and cargo always sets it"
+        )]
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
         let plist_path = format!("{}/Info.plist", manifest_dir);
         println!("cargo:rerun-if-changed={plist_path}");
