@@ -171,9 +171,18 @@ Remote endpoints are **SSRF-guarded and DNS-pinned** on the shared route in `net
 
 ### `ChatWindow.tsx` + `src/hooks/` + extracted components
 
-`ChatWindow.tsx` owns conversation state and coordinates plain streaming vs the agent loop. Parts of it have been moved out:
+`ChatWindow.tsx` joins the pieces of the chat: it holds what several of them share (the open chat, the error bar, whether a reply or run is going on) and lays out the page. Its pieces are in `src/components/chat-window/`, one per concern or region:
 
-- The **send pipeline** moved into a `useChatSend` hook — the whole "persist user message → recall memory → stream or run agent → persist assistant message → extract facts" flow. A `useEvent` hook replaces the old render-time ref-mutation pattern.
+- `useOpenConversation` (the messages, and creating the chat with its first message), `useConversationParams`, `useInterruptedRun` + `ResumeBanner`, `useAgentMode`, `useAgentWorkspace` (folder and project policy), `useAutoRoute`, `useCompareMode`, `useReadyToSend` (starts the model for a message) and `useUpdateNote`.
+- `StreamingMessageList` holds the text of the reply being written, so that the window is drawn again only when a reply starts and ends, not for every token.
+- `RecallPill`, `UnsavedCodeBar`, `RoutingBar`, `RestartNotice`, `SteeringRow` and `QuickReplyToast` around the message box; `CloudSendDialog` and `EditMessageDialog` over it.
+- `click-parts.ts`: the panels only a click opens (agent settings, params, routes, tool history, opening a cited file). They are in chunks of their own, fetched right after the chat is drawn (`lib/lazy-part.tsx`), so a click still opens them at once.
+
+The message box, `ChatInput.tsx`, has its pieces in `src/components/chat-input/`: `useAttachments`, `usePromptMenu`, `useDictation` and `useVisionSupport`.
+
+Other parts are shared or stand on their own:
+
+- The **send pipeline** is in a `useChatSend` hook — the whole "persist user message → recall memory → stream or run agent → persist assistant message → extract facts" flow. A `useEvent` hook replaces the old render-time ref-mutation pattern.
 - Confirmation modals share one `ConfirmDialog`.
 - The agent toolbar, agent settings panel, and export menu are extracted as `AgentToolbar`, `AgentSettingsPanel`, and `ExportMenu` components.
 - `EmptyChatLanding` replaces the blank chat surface with clickable example prompts.
@@ -242,7 +251,7 @@ Embeddings via Ollama (`/api/embeddings`; the model is a setting, `nomic-embed-t
 
 ### `components/MessageList.tsx`
 
-Renders the chat transcript. The wrapper owns the scroll container, the rAF-coalesced autoscroll-to-bottom effect, and the streaming bubble. The persisted-row list and pin state live in a memoized `<MessageHistory>` subtree pulled out of the wrapper so streaming-text re-renders (~60 Hz during a reply) don't walk + diff every row each frame — only the live `<StreamingMessage>` re-renders. `.message-list` declares `contain: layout paint` + `overscroll-behavior: contain`; the scroll listener is registered passively with a rAF-coalesced stick check; autoscroll-to-bottom is throttled to every third rAF tick while streaming. Result: scroll stays responsive against long histories during streaming.
+Renders the chat transcript, from pieces in `src/components/message-list/`. The list itself owns the scroll container, following the newest text (`useStickToBottom`) and Find (`useFind`), and is drawn again for every step of a reply. The persisted-row list and pin state live in a memoized `<MessageHistory>` so streaming-text re-renders (~60 Hz during a reply) don't walk + diff every row each frame — only the live `<StreamingMessage>` re-renders. `.message-list` declares `contain: layout paint` + `overscroll-behavior: contain`; the scroll listener is registered passively with a rAF-coalesced stick check; autoscroll-to-bottom is throttled to every third rAF tick while streaming. Result: scroll stays responsive against long histories during streaming.
 
 `MessageList` also caps initially-rendered rows at the most recent `WINDOW_SIZE = 150` and gates the rest behind an explicit "Show earlier messages" control (the newest messages — the ones that stream and that autoscroll targets — are always fully rendered).
 
