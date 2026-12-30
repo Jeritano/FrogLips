@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ExternalLink, Pin, Tag, Trash2 } from "lucide-react";
+import { useDismiss } from "../hooks/useDismiss";
 import type { UseConversationsResult } from "../hooks/useConversations";
 import { api } from "../lib/tauri-api";
 import type { Conversation } from "../types";
@@ -25,6 +26,7 @@ export function ConversationMenu({
 }) {
   const { conv, x, y } = target;
   const ref = useRef<HTMLDivElement>(null);
+  useDismiss(true, onClose);
   // Opened at the click it could reach past the window's edge: measured once
   // drawn, then moved back in.
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);

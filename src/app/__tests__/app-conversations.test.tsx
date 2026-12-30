@@ -150,6 +150,10 @@ describe("row menu", () => {
       expect(menu()!.style.top).toBe(`${window.innerHeight - 158}px`);
       await rightClick(id("conv-context-backdrop")!);
       expect(menu()).toBeNull();
+
+      await rightClick(rows()[0]);
+      await press("Escape");
+      expect(menu()).toBeNull();
     } finally {
       size.mockRestore();
     }

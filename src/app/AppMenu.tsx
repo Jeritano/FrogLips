@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   BarChart3,
   BookOpen,
@@ -13,8 +13,7 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { logDiag } from "../lib/diagnostics";
-import { api } from "../lib/tauri-api";
+import { useDismiss } from "../hooks/useDismiss";
 import type { WindowId } from "./useAppWindows";
 
 /** The hamburger button and its menu. */
@@ -31,6 +30,11 @@ export function AppMenu({
   onShowWizard: () => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setMenuOpen(false), []);
+  // A click on a button does not focus it in this app's web view, so a blur
+  // alone would not close the menu.
+  useDismiss(menuOpen, close, wrap);
   // The menu closes shortly after the button loses focus; opening it again
   // within that time cancels the pending close.
   const closeTimer = useRef<number | null>(null);
@@ -59,22 +63,8 @@ export function AppMenu({
     </button>
   );
 
-  async function rerunWizard() {
-    try {
-      await api.setupCompleteSet(false);
-    } catch (err) {
-      logDiag({
-        level: "warn",
-        source: "app",
-        message: "setupCompleteSet(false) failed — wizard still opening locally",
-        detail: err,
-      });
-    }
-    onShowWizard();
-  }
-
   return (
-    <div className="topbar-menu-wrap">
+    <div className="topbar-menu-wrap" ref={wrap}>
       <button
         type="button"
         className="topbar-btn topbar-hamburger"
@@ -122,7 +112,7 @@ export function AppMenu({
             "menu-rerun-wizard",
             Compass,
             "Re-run setup wizard",
-            () => void rerunWizard(),
+            onShowWizard,
           )}
         </div>
       )}

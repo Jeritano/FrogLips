@@ -6,6 +6,7 @@ import {
   type ExportMode,
 } from "../lib/export";
 import { saveErrorText, saveTextFile } from "../lib/save-text-file";
+import { useDismiss } from "../hooks/useDismiss";
 import type { Conversation, Message } from "../types";
 
 interface Props {
@@ -38,21 +39,7 @@ export function ExportMenu({
   const [saved, setSaved] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointer = (e: PointerEvent) => {
-      if (!wrap.current?.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("pointerdown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open, onClose]);
+  useDismiss(open, onClose, wrap);
 
   useEffect(() => {
     if (!saved) return;

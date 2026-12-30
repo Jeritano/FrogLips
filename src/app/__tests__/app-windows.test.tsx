@@ -121,6 +121,20 @@ describe("menu", () => {
     expect(menu()).not.toBeNull();
   });
 
+  it("closes on Escape and on a press elsewhere", async () => {
+    await mountApp();
+    await click(hamburger());
+    await press("Escape");
+    expect(menu()).toBeNull();
+    await click(hamburger());
+    const down = (el: Element) =>
+      fire(el, new Event("pointerdown", { bubbles: true }));
+    await down(id("menu-settings")!);
+    expect(menu()).not.toBeNull();
+    await down(document.body);
+    expect(menu()).toBeNull();
+  });
+
   it("goes to Knowledge", async () => {
     await mountApp();
     await click(hamburger());
@@ -130,11 +144,11 @@ describe("menu", () => {
   });
 
   it("runs the setup wizard again", async () => {
-    h.api.setupCompleteSet.mockRejectedValueOnce(new Error("disk full"));
     await mountApp();
     await click(hamburger());
     await click(id("menu-rerun-wizard"));
-    expect(h.api.setupCompleteSet.mock.calls).toEqual([[false]]);
+    // Setup stays done, so quitting halfway does not bring the wizard back.
+    expect(h.api.setupCompleteSet).not.toHaveBeenCalled();
     expect(menu()).toBeNull();
     expect(id("page-wizard")).not.toBeNull();
   });
