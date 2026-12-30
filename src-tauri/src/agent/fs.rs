@@ -306,7 +306,7 @@ fn outside_workspace(p: &Path) -> ToolError {
 /// Validate a directory root for bulk read-ingestion (RAG). Canonicalizes,
 /// requires it to sit inside the workspace, and refuses protected
 /// (credential/system) roots — the same confinement `read_file` enforces.
-/// SEC-MED F2 (2026-05-30): `rag_ingest_folder` previously indexed ANY
+/// `rag_ingest_folder` previously indexed ANY
 /// readable directory (e.g. `~/.ssh`, `~/.aws`), whose contents could then be
 /// exfiltrated through `rag_search`.
 pub fn confine_ingest_root(root: &Path) -> Result<PathBuf, String> {
@@ -1158,7 +1158,7 @@ pub struct DirListing {
     /// be able to `read_file` the exact name afterward — so instead we surface a
     /// DATA-only warning the model sees alongside the listing. `None` (and
     /// omitted from JSON) for the overwhelmingly common clean listing, so benign
-    /// output is byte-identical to before. Sec audit follow-up.
+    /// output is byte-identical to before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub injection_warning: Option<String>,
 }
@@ -1288,7 +1288,7 @@ pub async fn read_file(
     // shrank between stat and read.
     let window_len = (buf.len() as u64).min(want);
     let mut end = start + window_len;
-    // Audit A31: back `end` off to a UTF-8 char boundary when truncating
+    // Back `end` off to a UTF-8 char boundary when truncating
     // mid-file, so a multibyte char straddling the page edge is NOT split into
     // U+FFFD on BOTH this page and the next. A continuation byte is 0b10xxxxxx;
     // walk back past any to land on a char start. (No-op at EOF, where end ==
@@ -1460,7 +1460,7 @@ fn list_entries(dir: &Path) -> std::io::Result<(Vec<DirEntry>, bool)> {
 /// fence the names inline — the agent must be able to `read_file` the exact name
 /// afterward — so we surface this warning alongside the listing instead. `\n`-
 /// join feeds the line-oriented scanner; returns `None` on the clean common
-/// case so benign listings serialize identically. Sec audit follow-up.
+/// case so benign listings serialize identically.
 fn dir_names_injection_warning(entries: &[DirEntry]) -> Option<String> {
     names_injection_warning(
         entries.iter().map(|e| e.name.as_str()),
@@ -1509,8 +1509,8 @@ async fn write_one_confined(
 /// Write to a PathBuf that has ALREADY passed `validate_for_write`. Skips the
 /// gate (caller validated) so `apply_patch` can validate every target up front
 /// in its dry pass and then commit the EXACT canonical paths — no re-resolve,
-/// no read/write-gate divergence, no TOCTOU between validation and write
-/// (audit A35). Does the size cap → undo snapshot → write that
+/// no read/write-gate divergence, no TOCTOU between validation and write.
+/// Does the size cap → undo snapshot → write that
 /// `write_one_confined` does after its own validation. Every tool that replaces
 /// a file's text (`write_*`, `edit_file`, `multi_edit`, `apply_patch`,
 /// `format_code`) ends here.
@@ -1675,7 +1675,7 @@ enum FoundMatches {
     Many { count: usize },
 }
 
-/// Single-pass occurrence scan for `old` in `haystack` (perf, low).
+/// Single-pass occurrence scan for `old` in `haystack`.
 ///
 /// `edit_file`/`multi_edit` previously called `haystack.matches(old).count()`
 /// to validate uniqueness and then `replace`/`replacen` to mutate — two full
@@ -1727,7 +1727,7 @@ pub async fn edit_file(
     let original = String::from_utf8(bytes)
         .map_err(|_| err_string(ToolError::invalid("file is not valid UTF-8 — cannot edit")))?;
     let replace_all = replace_all.unwrap_or(false);
-    // Single-pass locate (perf, low): avoids the prior `matches().count()` +
+    // Single-pass locate: avoids the prior `matches().count()` +
     // `replace`/`replacen` double scan. See `find_matches`.
     let (updated, replacements) = match find_matches(&original, &old_string) {
         FoundMatches::None => {
@@ -1985,7 +1985,7 @@ fn search_file(
     // Clamp a line to a char boundary — raw `String::truncate` at a
     // fixed byte index PANICS mid-codepoint (a multibyte char straddling
     // byte 1024 is common in minified JS / unicode comments), which
-    // would crash the agent_search_files task. MED (2026-05-30). Applied
+    // would crash the agent_search_files task. Applied
     // to match AND context lines alike.
     let clamp_line = |line: &str| -> String {
         let mut s = line.to_string();
@@ -2047,7 +2047,7 @@ pub async fn search_files(
     let matcher = if regex_mode.unwrap_or(false) {
         // The regex crate is linear-time (no catastrophic backtracking), but a
         // small pattern can still compile to a large DFA. Cap the compiled size
-        // so an untrusted pattern can't force a big allocation (sec review 2026-06).
+        // so an untrusted pattern can't force a big allocation.
         match regex::RegexBuilder::new(&pattern)
             .size_limit(2 * 1024 * 1024)
             .dfa_size_limit(2 * 1024 * 1024)
@@ -2099,7 +2099,7 @@ pub async fn search_files(
     })
     .await
     .map_err(|e| err_string(ToolError::io(e.to_string())))??;
-    // Sec re-review M-NEW-5: search hits are primary input back to the
+    // Search hits are primary input back to the
     // agent loop. Files under workspace are theoretically user-owned but
     // `read_file` results are scanned and consistency matters — wrap
     // each hit's text the same way so an attacker-shipped repo's "ignore
@@ -2159,7 +2159,7 @@ pub async fn multi_edit(path: String, edits: Vec<EditOp>) -> Result<MultiEditRes
             ))));
         }
         let all = e.replace_all.unwrap_or(false);
-        // Single-pass locate per edit (perf, low) — was `matches().count()` then
+        // Single-pass locate per edit — was `matches().count()` then
         // `replace`/`replacen`, two scans of the (growing) content per iteration.
         match find_matches(&content, &e.old_string) {
             FoundMatches::None => {
@@ -2532,7 +2532,7 @@ fn without_cr(line: &str) -> &str {
 /// Find where `needle` (the hunk's context+removed lines, in order) matches in
 /// `orig` at or after `from`, at the diff's hinted `expected` position.
 ///
-/// Audit A04: a stale LLM line number used to fall back to a forward scan that
+/// A stale LLM line number used to fall back to a forward scan that
 /// applied the hunk to the FIRST match — on a file with repeated lines that
 /// silently rewrites the wrong region (the per-line drift check can't catch it
 /// because the wrong region matches too). Now: accept the hinted position if it
@@ -2675,7 +2675,7 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
     // ── Dry pass: validate EVERY target (creates included) through the WRITE
     // gate, reject duplicate targets, and compute new content. No writes yet, so
     // a confinement failure or hunk mismatch on file N never leaves files 1..N-1
-    // written (audit A18/A21/A35). ────────────────────────────────────────────
+    // written. ────────────────────────────────────────────
     struct Planned {
         raw_path: String,
         resolved: std::path::PathBuf, // canonical, write-gate-validated
@@ -2705,10 +2705,10 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         }
         let created = fp.old_path == "/dev/null";
         // ONE gate for both read and write — the canonical write target. Avoids
-        // the prior read-gate/write-gate divergence + re-resolve TOCTOU (A35).
+        // the prior read-gate/write-gate divergence + re-resolve TOCTOU.
         let resolved = validate_for_write(&resolve_patch_path(&fp.new_path)).map_err(err_string)?;
         // Reject duplicate targets: two sections for the same file each read the
-        // same original and the second silently clobbered the first (A18).
+        // same original and the second silently clobbered the first.
         let key = resolved
             .components()
             .map(|c| crate::security_manifest::fold_name(&c.as_os_str().to_string_lossy()))
@@ -2721,7 +2721,7 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
         }
         // Read current content from the SAME validated path (skip for new files).
         // Retain the raw bytes (`orig_bytes`) so the commit pass can snapshot from
-        // them rather than re-reading the file (perf, low). Validate UTF-8 once and
+        // them rather than re-reading the file. Validate UTF-8 once and
         // split into lines from that borrow — no extra String allocation.
         let (orig_lines, orig_bytes): (Vec<String>, Option<Vec<u8>>) = if created {
             if std::fs::symlink_metadata(&resolved).is_ok() {
@@ -2785,7 +2785,7 @@ pub async fn apply_patch(diff: String) -> Result<serde_json::Value, String> {
     let mut results: Vec<ApplyPatchFileResult> = Vec::with_capacity(planned.len());
     for p in planned {
         let new_size = p.content.len() as u64;
-        // Snapshot from the bytes the dry pass already read (perf, low) — created
+        // Snapshot from the bytes the dry pass already read — created
         // files pass None so capture() records them as Absent for undo.
         // A created file is written only if it still does not exist.
         write_validated(
@@ -2952,7 +2952,7 @@ mod tests {
     #[test]
     fn parse_unified_diff_keeps_duplicate_sections_for_dedup_check() {
         // Two sections for the same path parse as two FilePatches; apply_patch's
-        // dry pass rejects the duplicate (A18). Here we assert the parser
+        // dry pass rejects the duplicate. Here we assert the parser
         // surfaces both so the dedup guard has something to catch.
         let patches = parse_unified_diff(
             "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+A\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-A\n+B\n",
@@ -3737,7 +3737,7 @@ mod tests {
 
     #[test]
     fn read_gate_blocks_credential_dirs_and_secret_store() {
-        // Regression for the sec-audit gap where the read gate was a subset of
+        // Regression for the gap where the read gate was a subset of
         // the write gate: ~/.aws/*, ~/.gitconfig, ~/.pypirc, and the Froglips
         // secret store were readable by a prompt-injected agent.
         let Some(home) = dirs::home_dir() else { return };
@@ -3766,7 +3766,7 @@ mod tests {
 
     #[test]
     fn read_gate_blocks_case_folded_credential_paths() {
-        // Sec audit round 2: macOS/APFS is case-insensitive but case-preserving,
+        // macOS/APFS is case-insensitive but case-preserving,
         // so canonicalize() keeps the caller's case. A case-sensitive denylist
         // let `~/.SSH/id_ed25519` / `~/.AWS/credentials` / `.ENV` slip through.
         let Some(home) = dirs::home_dir() else { return };

@@ -118,7 +118,7 @@ pub fn install_tls_provider() {
 /// Exponential backoff with jitter for connector reconnect loops. Starts at 1s,
 /// doubles per failure up to a 60s cap, with ±20% jitter so connectors (or
 /// multiple app instances) don't reconnect in lockstep and hammer an endpoint
-/// during an outage (review M2). Call `reset()` after a successful cycle.
+/// during an outage. Call `reset()` after a successful cycle.
 pub struct Backoff {
     attempt: u32,
 }
@@ -198,7 +198,7 @@ pub fn register_local_server_ports(m: &crate::settings::MessagingConfig) {
 /// homeserver, Mattermost server), read with the URL parser the requests use.
 /// A bare host counts as https. Only https, or plain http to this Mac, is
 /// accepted, so the bearer token never travels unencrypted to another
-/// machine (review M7); a user name, password, query or fragment is refused.
+/// machine; a user name, password, query or fragment is refused.
 /// Returns the parsed address with no trailing '/'.
 pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     let t = raw.trim();
@@ -241,8 +241,8 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
 
 /// Fingerprint a channel's effective config (token + allowlist + non-secret
 /// fields + egress proxy) so `start()` can detect that a running channel's
-/// settings changed and respawn it with the new config instead of no-oping
-/// (review M1). The token is SHA-256'd, never retained in the clear. `proxy`
+/// settings changed and respawn it with the new config instead of no-oping.
+/// The token is SHA-256'd, never retained in the clear. `proxy`
 /// is the route the connections will use ([`crate::net::proxy_url`]).
 fn cfg_fingerprint(
     token: &str,
@@ -402,8 +402,8 @@ pub fn accept(ctx: &GwCtx, sender: &str) -> bool {
     let key = format!("{}:{}", ctx.channel, sender);
     let mut r = REG.lock();
     // Bound the map: evict windows older than the rate window so it can't grow
-    // O(every sender ever) over the life of a long-running desktop process
-    // (review H1/H2). Only sweeps when the map is non-trivially large.
+    // O(every sender ever) over the life of a long-running desktop process.
+    // Only sweeps when the map is non-trivially large.
     if r.rate.len() > 256 {
         r.rate
             .retain(|_, (start, _)| now - *start < RATE_WINDOW_SECS);
@@ -748,7 +748,7 @@ pub async fn start(app: AppHandle, channel: &str) -> Result<(), String> {
     let allowed_count = allowed.len();
     let secrets = secret_pieces(&token);
     let fp_for = |proxy: Option<&str>| cfg_fingerprint(&token, &allowed, &fields, proxy);
-    // ATOMIC (review C1/M1): hold the registry lock ONCE across the
+    // ATOMIC: hold the registry lock ONCE across the
     // liveness re-check + status-insert + spawn + handle-insert, so two
     // concurrent start()s (UI double-click) can't both pass the check and
     // orphan a task, and no status() can observe running=true with no task.
@@ -796,7 +796,7 @@ fn install(
             return false; // already running with the same config
         }
         // Config changed (allowlist / token / fields / proxy edited) — abort
-        // the stale task so the new config takes effect (review M1).
+        // the stale task so the new config takes effect.
         if let Some(t) = r.tasks.remove(channel) {
             t.abort();
         }
@@ -891,7 +891,7 @@ where
 
 /// Persist/load a connector's poll cursor (Matrix `since`, Telegram `offset`,
 /// Email UID) so a task restart doesn't replay old history or reset to the
-/// beginning (review M6). Stored next to settings; best-effort (errors ignored).
+/// beginning. Stored next to settings; best-effort (errors ignored).
 pub fn load_cursor(channel: &str) -> Option<String> {
     load_state(channel, "cursor")
 }

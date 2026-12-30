@@ -62,7 +62,7 @@ const REPLY_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// only counts *emitted deltas*; a hostile endpoint that streams megabytes
 /// with no newline would grow the line buffer without bound (the cap is never
 /// consulted because no delta is ever produced). 1 MiB is far past any real
-/// `data:` frame. MED (2026-05-29).
+/// `data:` frame.
 const LINE_BUF_MAX: usize = 1024 * 1024;
 
 /// One message in the OpenAI chat-completions request.
@@ -80,7 +80,7 @@ pub struct ChatMessage {
     /// (from the frontend's toOpenAiMessages). Typed as `Value` so BOTH shapes
     /// deserialize from the IPC payload and forward verbatim into the request
     /// body — a `String` field hard-failed on the array, breaking image messages
-    /// on the cloud agent/tool-call path. (v0.14.0 re-review.)
+    /// on the cloud agent/tool-call path.
     pub content: serde_json::Value,
     /// Assistant turn's tool calls (OpenAI shape). Forwarded verbatim — the
     /// frontend already normalizes `arguments` to a string before sending.
@@ -203,7 +203,7 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
     // (no per-line `to_string`), then drain that prefix in a SINGLE shift. The
     // old `while buf.find('\n') { … buf.drain(..=nl) }` was O(n²) when one
     // network chunk carried many SSE frames (drain memmoves the whole tail per
-    // line). PERF (2026-05-30).
+    // line).
     let Some(last_nl) = buf.rfind('\n') else {
         return StreamProgress {
             deltas,
@@ -280,7 +280,7 @@ fn parse_openai_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
 /// URL is fixed and the single API key lives in the Keychain under this
 /// account, so the user just enters a key once and then picks any model
 /// from the live catalogue (see `list_openrouter_models`). Audit
-/// 2026-05-29: the previous "fill in base_url + model + key per model" form
+/// The previous "fill in base_url + model + key per model" form
 /// was too fiddly for a catalogue service.
 pub const OPENROUTER_ID: &str = "openrouter";
 const OPENROUTER_BASE: &str = "https://openrouter.ai/api";
@@ -507,7 +507,7 @@ pub async fn chat_stream(
     // Register a cancel token so `custom_cancel(op_id)` can stop the SSE
     // stream mid-flight instead of draining the body to the 180s timeout
     // after a user Stop / navigate-away. RAII guard releases on every exit
-    // path including a panic. (2026-05-30)
+    // path including a panic.
     let cancel_guard = crate::stream_cancel::CancelGuard::new(&op_id);
     let res = chat_stream_inner(
         &app,
@@ -627,7 +627,7 @@ async fn chat_stream_inner(
     tokio::pin!(stream);
     // Hoist the per-op event names once — both are invariant for the whole
     // stream. (Were re-formatted via `format!` on every per-token / per-frame
-    // emit.) PERF: IPC coalesce 2026-06-16.
+    // emit.)
     let chunk_event = format!("custom-chunk:{op_id}");
     let toolcall_event = format!("custom-toolcall:{op_id}");
     loop {
@@ -641,7 +641,7 @@ async fn chat_stream_inner(
         };
         let bytes = chunk.context("read chunk")?;
         // Decode incrementally so a codepoint split across network chunks
-        // isn't corrupted into U+FFFD (MED, 2026-05-29).
+        // isn't corrupted into U+FFFD.
         let text = decoder.push(&bytes);
         let progress = parse_openai_chunk(&mut buf, &text);
         // Bound the line buffer: a newline-less flood would otherwise defeat
@@ -656,7 +656,7 @@ async fn chat_stream_inner(
         // Forward each frame's raw OpenAI delta array to the frontend, which
         // merges them via the shared tool-call-merge helpers.
         //
-        // SEC-LOW (2026-06-14): count tool-call bytes against the SAME
+        // Count tool-call bytes against the SAME
         // `REPLY_MAX_BYTES` ceiling as content. The per-line `LINE_BUF_MAX`
         // guard only bounds a single un-terminated line; a hostile/buggy
         // endpoint can stream unlimited newline-terminated `data:` frames each
@@ -679,7 +679,6 @@ async fn chat_stream_inner(
         // instead of one event per token. ORDER is preserved (concat in
         // arrival order) and the body cap is applied to the JOINED string with
         // the same char-boundary-safe truncation as before. PERF: IPC coalesce
-        // 2026-06-16.
         if !progress.deltas.is_empty() {
             any_content = true;
             let joined: String = progress.deltas.concat();
@@ -1666,7 +1665,7 @@ mod tests {
 
     #[test]
     fn tool_call_frame_byte_accounting_matches_serialized_size() {
-        // SEC-LOW (2026-06-14): tool-call frames are counted against
+        // Tool-call frames are counted against
         // REPLY_MAX_BYTES using the serialized JSON length of the forwarded
         // `tool_calls` array. Lock that the size we'd add to `acc_len`
         // (serde_json::to_string(&tc).len()) equals the actual emitted JSON

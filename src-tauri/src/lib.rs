@@ -246,7 +246,7 @@ pub fn run() {
     let configured_mcp = persisted.mcp_servers.clone().unwrap_or_default();
     if !configured_mcp.is_empty() {
         tauri::async_runtime::spawn(async move {
-            // Code review M9: was a sequential `for ... .await`, so a single
+            // Was a sequential `for ... .await`, so a single
             // misconfigured server that blocked in `start_server` (e.g.
             // hung handshake, slow tools/list response) would gate every
             // subsequent server's start. Now: spawn each in its own task
@@ -254,7 +254,7 @@ pub fn run() {
             // Each task is wrapped in a 15-second timeout so a wedged
             // server can't keep its task pinned forever — the autostart
             // pass logs + moves on.
-            // Maturity review P1 #36: cap concurrency at 8. With 50+
+            // Cap concurrency at 8. With 50+
             // configured servers (rare but possible for power users) the
             // prior code would `tokio::spawn` 50 tasks simultaneously —
             // each holding a 15-second timeout — saturating the runtime's
@@ -362,7 +362,7 @@ pub fn run() {
             let state = server_state.clone();
             let win_geom = persisted.window.clone();
             move |app| {
-                // Perf review C7 (2026-06-09): the window is created hidden
+                // The window is created hidden
                 // (tauri.conf.json `visible: false`) and geometry is applied
                 // HERE, before show — the old JS-side restore ran after first
                 // paint, so every cold launch flashed 800×600 at the OS
@@ -409,7 +409,7 @@ pub fn run() {
                 // exit instead of being torn down mid-sleep.
                 workflows::start_scheduler(app.handle().clone(), shutdown_signal());
 
-                // App-lifetime DB/storage maintenance agent (WS4). The scheduler
+                // App-lifetime DB/storage maintenance agent. The scheduler
                 // wakes on a long interval and runs the SAFE phases (caps,
                 // archive-not-delete, reclaim) per the user's policy; it never
                 // VACUUMs (that's the explicit opt-in command only). A light
@@ -678,7 +678,7 @@ pub fn run() {
                     };
                     let sc = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyL);
                     if let Err(e) = app.global_shortcut().register(sc) {
-                        // P1 #34: structured diagnostic instead of stderr.
+                        // Structured diagnostic instead of stderr.
                         diagnostics::warn_with(
                             "quick-prompt",
                             &format!("failed to register Cmd+Shift+L: {e}"),
@@ -868,8 +868,6 @@ pub fn run() {
             commands::agent::task_status,
             commands::agent::task_list,
             commands::agent::task_cancel,
-            // task_prune IPC removed 2026-05-26 SE review — no consumer.
-            // Internal prune runs from task_queue::create (AUTO_PRUNE_AFTER_SECS).
             commands::agent::agent_ask_user,
             commands::agent::agent_ask_user_reply,
             commands::agent::agent_ask_user_cancel,

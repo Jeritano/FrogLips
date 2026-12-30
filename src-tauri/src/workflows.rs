@@ -556,7 +556,7 @@ pub fn delete_workflow(id: i64) -> Result<()> {
 /// Number of historical runs kept per workflow. Anything older is pruned on
 /// each insert. Set above `RUNS_LIMIT` (the read cap) so the recent-runs view
 /// never starves, while keeping the table bounded — a scheduled card on a
-/// 1-minute interval would otherwise add ~1440 rows/day forever. MED.
+/// 1-minute interval would otherwise add ~1440 rows/day forever.
 const RUNS_RETAIN: i64 = 250;
 
 /// Record a workflow run. Returns the new run id. Prunes this workflow's runs

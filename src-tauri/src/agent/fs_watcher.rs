@@ -74,7 +74,6 @@ pub struct WatchEvent {
     /// instead of the ms timestamp fixes silent event loss when >max_events
     /// events share a millisecond and split across the per-call cap boundary
     /// (the old `ev.ts > cutoff` filter dropped the buffered same-ms tail).
-    /// MED (2026-05-30).
     #[serde(skip)]
     pub seq: u64,
 }
@@ -293,7 +292,7 @@ pub async fn watch_path(
             // Defense-in-depth: FSEvents on macOS can over-report events from
             // sibling directories on the same volume in pathological cases.
             // Require the event path to actually be under the watched root.
-            // Use the project-wide case-insensitive comparator (review L4):
+            // Use the project-wide case-insensitive comparator:
             // APFS is case-insensitive and FSEvents can report a casing that
             // differs from the canonical root, which a case-sensitive
             // `starts_with` would wrongly drop.
@@ -430,7 +429,6 @@ pub async fn poll_watch(
 /// filtering on `seq` keeps each same-millisecond event individually
 /// addressable, so a burst that splits across the `cap` boundary can never
 /// silently lose the buffered same-ms tail (the old `ts > cutoff` filter did).
-/// MED (2026-05-30).
 fn take_since(
     ring: &mut std::collections::VecDeque<WatchEvent>,
     cutoff: u64,

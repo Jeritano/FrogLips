@@ -343,7 +343,7 @@ impl ServerHandle {
         // status="stopped" then drains all waiters on EOF; if that happened
         // between the liveness check above and this insert, our waiter lands
         // AFTER the drain and would never be resolved — a full RPC_TIMEOUT
-        // (120s) hang. Re-checking here closes that window. LOW (2026-05-30).
+        // (120s) hang. Re-checking here closes that window.
         if self.status.read().as_str() == "stopped" {
             t.waiters.lock().await.remove(&id);
             return Err(anyhow!(
@@ -581,7 +581,7 @@ impl ServerHandle {
     /// the list the user accepted.
     fn apply_tools(&self, tools_resp: &Value) -> Vec<ToolDescriptor> {
         let name = &self.name;
-        // 2026-05-25 SE review: cap accepted tool count to prevent a hostile
+        // Cap accepted tool count to prevent a hostile
         // (or buggy) MCP server from returning millions of entries and bloating
         // the registry's RwLock for the lifetime of the process. 256 tools per
         // server is generous — the well-known servers (filesystem, github, etc.)
@@ -697,7 +697,7 @@ async fn read_reply(mut resp: reqwest::Response, method: &str, id: u64) -> Resul
         .to_lowercase();
 
     if !status.is_success() {
-        // Sec audit round 4: cap the error body too — `resp.text()` buffers
+        // Cap the error body too — `resp.text()` buffers
         // the whole thing, so a hostile remote returning HTTP 500 with a
         // multi-GB body would OOM us. The success path below is already
         // streaming-capped; this matches it.
@@ -1956,7 +1956,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
         let shutdown = crate::shutdown_signal();
         let stop = stop.clone();
         tokio::spawn(async move {
-            // Bounded per-line read (sec audit 2026-06): `.lines()`/`next_line()`
+            // Bounded per-line read: `.lines()`/`next_line()`
             // grows its buffer unbounded, so a stdio server emitting one huge
             // unterminated line could OOM the app. read_capped_line caps a single
             // line at STDERR_CAP and skips (returns empty for) oversized lines.
@@ -2047,7 +2047,7 @@ pub async fn start_launch(name: String, launch: LocalLaunch) -> Result<Vec<ToolD
                                 // SEND integer ids, but a server that echoes
                                 // them as strings (e.g. "5") would otherwise
                                 // miss correlation and hang the caller the full
-                                // RPC_TIMEOUT. Accept both. LOW (2026-05-30).
+                                // RPC_TIMEOUT. Accept both.
                                 let id_opt = v.get("id").and_then(|x| {
                                     x.as_u64()
                                         .or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()))
@@ -2575,7 +2575,7 @@ pub(crate) fn validate_remote_url(raw: &str) -> Result<()> {
 /// loopback host (local dev server). The bearer is attached on every request
 /// path with no per-request downgrade check, so this is the single gate that
 /// keeps the credential off the wire to a non-loopback host. Mirrors
-/// `oauth.rs::secure_endpoint`. Sec audit (2026-06).
+/// `oauth.rs::secure_endpoint`.
 fn require_secure_for_token(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|e| anyhow!("invalid url: {e}"))?;
     match url.scheme() {
@@ -2623,7 +2623,7 @@ pub async fn start_remote_server(
     // unless the host is loopback (a local dev server). Mirrors the
     // `oauth.rs::secure_endpoint` posture. validate_remote_url itself permits
     // plaintext http to public hosts (legitimate for token-less servers), so
-    // this gate is token-conditional. LOW (security, 2026-06).
+    // this gate is token-conditional.
     if token.as_deref().is_some_and(|t| !t.is_empty()) {
         require_secure_for_token(&url)?;
     }
@@ -2873,7 +2873,7 @@ fn tool_set_hash(tools: &[ToolDescriptor]) -> String {
 ///
 /// We strip the same family of invisible chars the injection scanner does,
 /// length-cap descriptions, and refuse names that don't match a strict
-/// `[A-Za-z0-9_]` pattern. Sec review H8.
+/// `[A-Za-z0-9_]` pattern.
 fn sanitize_mcp_tool_descriptor(mut t: ToolDescriptor) -> Option<ToolDescriptor> {
     const MAX_DESCRIPTION_BYTES: usize = 1024;
     const MAX_NAME_LEN: usize = 64;
@@ -2904,7 +2904,7 @@ fn sanitize_mcp_tool_descriptor(mut t: ToolDescriptor) -> Option<ToolDescriptor>
     {
         return None;
     }
-    // Sec re-review L-NEW-2: input_schema carries nested `description` /
+    // input_schema carries nested `description` /
     // `title` strings (one per property) that flow into the model's tool
     // catalogue alongside the top-level fields. Walk the JSON tree and
     // strip + cap every string value at the same keys.
@@ -3097,7 +3097,7 @@ async fn call_tool_unfenced(server: &str, tool: &str, args_json: Value) -> Resul
                 // reachable for >512 KiB of multibyte text (CJK/emoji). A panic
                 // here unwinds the IPC task and the awaited tool call never
                 // resolves → the agent loop hangs. Mirror the boundary-safe
-                // pattern used elsewhere in this file. MED (2026-05-30).
+                // pattern used elsewhere in this file.
                 let mut cut = MAX_RESULT_BYTES;
                 while cut > 0 && !out.is_char_boundary(cut) {
                     cut -= 1;

@@ -99,7 +99,7 @@ pub fn mint_tool_approval(
 /// SHA-256 hex of a canonical, separator-collision-proof encoding of the
 /// payload fields the tool cares about. Each field is length-prefixed so
 /// a value containing the separator can never collide with a different
-/// field split (sec re-review M-NEW-1).
+/// field split.
 ///
 /// Encoding shape: `&lt;len&gt;:&lt;name&gt;=&lt;value&gt;\x1f` repeated for each field,
 /// where `len` is the byte length of `value`. A field whose value contains
@@ -111,7 +111,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // task_create backgrounds the same `sh -c` execution as
         // agent_run_shell, so it binds to the exact command string too.
         //
-        // INVARIANT (sec audit round 2): `ShellOpts.env` is deliberately NOT in
+        // INVARIANT: `ShellOpts.env` is deliberately NOT in
         // the agent tool schema (src/lib/agent-loop/tools.ts) and is invisible
         // to the confirmation modal, so it is intentionally omitted from this
         // binding. If `env` (or a non-validated `cwd`) is ever exposed to the
@@ -200,8 +200,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
             ("title", p.title.as_deref().unwrap_or("")),
             ("body", p.body.as_deref().unwrap_or("")),
         ]))),
-        // AppleScript — sec re-review H-1: previously unbound. AppleScript
-        // is strictly more powerful than agent_run_shell (it can issue
+        // AppleScript is strictly more powerful than agent_run_shell (it can issue
         // `do shell script` plus drive any scriptable app), so it
         // absolutely needs payload binding.
         "agent_applescript_run" => Some(code_binding(
@@ -268,7 +267,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
                 ("body", p.body.as_deref().unwrap_or("")),
             ])))
         }
-        // Browser per-action — sec re-review H-NEW-2: after navigate the
+        // Browser per-action: after navigate the
         // CDP session was driven without further approval. Each
         // click/fill/screenshot/get_text/close is now bound to its target
         // selector + value where applicable so the user explicitly
@@ -301,7 +300,7 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
             // (`mcp::launch_binding`) sorts before hashing, and serde-JSON
             // round-trips can shuffle key order. Without symmetric sort
             // here, legitimate MCP starts fail with "approval expired"
-            // on roughly half of calls. (Infra audit H1, 2026-05-24.)
+            // on roughly half of calls.
             let env_joined = p
                 .mcp_env_keys
                 .as_deref()
@@ -324,13 +323,13 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // user-confirmation modal already shows the exact args at call time;
         // the IPC gate ensures a leaked token for benign tool X cannot be
         // replayed against dangerous tool Y on the same server within the
-        // 60s TTL. (Audit C2, 2026-05-26.)
+        // 60s TTL.
         "mcp_call_tool" => Some(sha256_hex(&kv(&[
             ("server", p.mcp_server.as_deref().unwrap_or("")),
             ("tool", p.mcp_tool.as_deref().unwrap_or("")),
         ]))),
         // Runtime-state-mutating tools that ARE in the frontend DANGEROUS_TOOLS
-        // set but previously had no Rust-side binding (audit A08/A25/A38) — a
+        // set but previously had no Rust-side binding — a
         // gate that only the renderer enforced. watch_path spawns a persistent
         // OS watcher (bind to the watched path); stop_watch/task_cancel destroy
         // other runtime state by id (bind to that id, carried in `text`).
@@ -395,7 +394,7 @@ fn write_binding(key: &str, p: &ApprovalPayload) -> String {
 /// like `7:command=ls -la\x1f` — the leading `&lt;len&gt;:` makes the boundary
 /// unambiguous regardless of what the value contains.
 ///
-/// Code re-review L-NEW-5: pairs are sorted by key before encoding so the
+/// Pairs are sorted by key before encoding so the
 /// canonical form is independent of caller-side argument order. A future
 /// contributor reordering arms in `binding_for` would otherwise silently
 /// break mint/verify symmetry with no compile-time signal.
@@ -845,7 +844,7 @@ pub async fn agent_screenshot(
     out_path: Option<String>,
     approval: String,
 ) -> Result<agent::ScreenshotResult, String> {
-    // Approval gate (sec review H4): a screenshot can expose any window the
+    // Approval gate: a screenshot can expose any window the
     // user has open — bank, password manager, IDE, Slack — and with a path
     // the captured bytes are then readable via `agent_read_file` (without
     // one they are kept where the agent cannot read). Always require explicit
@@ -1137,7 +1136,7 @@ pub async fn agent_clipboard_get(approval: String) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn agent_clipboard_set(text: String, approval: String) -> Result<(), String> {
-    // Approval gate (sec review S-C2): clipboard hijack attack — a prompt-
+    // Approval gate: clipboard hijack attack — a prompt-
     // injected model can silently overwrite the user's clipboard right
     // before they paste (bank account, password, address). Bind to the
     // exact text the user confirmed so a token for "hello" can't be reused
@@ -1162,7 +1161,7 @@ pub async fn agent_resolve_app(name: String) -> Result<agent::AppTarget, String>
 
 #[tauri::command]
 pub async fn agent_open_app(name: String, approval: String) -> Result<String, String> {
-    // Approval gate (sec review S-C2): launching an arbitrary app is a real
+    // Approval gate: launching an arbitrary app is a real
     // capability — e.g. opening 1Password or System Settings under the
     // user's session. Bind to the app identifier so a token for `Calculator`
     // doesn't silently launch `Terminal`.
@@ -1203,10 +1202,10 @@ pub async fn agent_show_notification(
     body: String,
     approval: String,
 ) -> Result<(), String> {
-    // Approval gate (sec review S-C2): notifications can phish — popping
+    // Approval gate: notifications can phish — popping
     // "macOS Update Available — click here" is a real attack surface. Bind
-    // to title + body as INDEPENDENT fields (sec re-review M-NEW-1 caught
-    // the prior `"${title}\x1f${body}"` collision).
+    // to title + body as INDEPENDENT fields, so `"${title}\x1f${body}"` of two
+    // different pairs never collides.
     verify_bound(
         "agent_show_notification",
         &approval,
@@ -1232,7 +1231,7 @@ pub async fn agent_open_path_in_editor(
     line: Option<u32>,
     approval: String,
 ) -> Result<String, String> {
-    // Approval gate (sec review S-C2): opening a path in an external editor
+    // Approval gate: opening a path in an external editor
     // (`code`, `cursor`, `open`) is a side-effect the user should see. Bind
     // to the path so a token for one file isn't silently reused.
     verify_bound(
@@ -1335,7 +1334,7 @@ pub async fn agent_format_code(
     path: String,
     approval: String,
 ) -> Result<agent::FormatResult, String> {
-    // Path-bound approval gate (sec review L6 + S-C2 family): format_code
+    // Path-bound approval gate: format_code
     // mutates the target file in place by shelling out to the platform
     // formatter (`prettier`, `rustfmt`, etc.). Without a gate it bypasses
     // every other approval the user has on file edits.
@@ -1359,7 +1358,7 @@ pub async fn agent_browser_navigate(
     stay_on_host: Option<bool>,
     local_app: Option<bool>,
 ) -> Result<agent::BrowserNavigateResult, String> {
-    // Approval gate + URL-bound (sec review H3). The web_fetch path enforces
+    // Approval gate + URL-bound. The web_fetch path enforces
     // a private-range / link-local / metadata-IP denylist; the headless
     // browser tool previously bypassed that entirely (it has its own DNS
     // resolution, cookies, JS execution, and supports `file://`, `chrome://`,
@@ -1399,7 +1398,7 @@ pub async fn agent_browser_navigate(
     agent::browser::navigate(url, stay_on_host.unwrap_or(false)).await
 }
 
-// Sec re-review H-NEW-2: previously only browser_navigate was approval-
+// Previously only browser_navigate was approval-
 // gated. After the user approved a navigation to e.g. github.com the
 // model could drive click/fill/get_text/screenshot/close without further
 // consent — fill the password field, click "Authorize", or screenshot the
@@ -1499,7 +1498,7 @@ pub async fn agent_watch_path(
 ) -> Result<agent::fs_watcher::WatchHandle, String> {
     // Path-bound: watch_path spawns a persistent OS filesystem watcher; gate it
     // with a token like every other DANGEROUS tool so the renderer can't start
-    // one without the confirmation modal (audit A08).
+    // one without the confirmation modal.
     verify_bound(
         "agent_watch_path",
         &approval,
@@ -1528,7 +1527,7 @@ pub async fn agent_poll_watch(
 #[tauri::command]
 pub fn agent_stop_watch(id: String, approval: String) -> Result<(), String> {
     // Destroys runtime state (a watcher the user set up) by id — bound to that
-    // id so the gate isn't renderer-only (audit A25).
+    // id so the gate isn't renderer-only.
     verify_bound(
         "agent_stop_watch",
         &approval,
@@ -1589,7 +1588,7 @@ pub fn task_list() -> Vec<task_queue::TaskInfo> {
 #[tauri::command]
 pub fn task_cancel(id: String, approval: String) -> Result<(), String> {
     // Destroys other runtime state (kills an in-flight background task) by id —
-    // bound to that id; sibling task_create is already bound (audit A38).
+    // bound to that id; sibling task_create is already bound.
     verify_bound(
         "task_cancel",
         &approval,
@@ -1600,11 +1599,6 @@ pub fn task_cancel(id: String, approval: String) -> Result<(), String> {
     )?;
     task_queue::cancel(&id)
 }
-
-// task_prune IPC removed 2026-05-26 SE review round 2 — no FE consumer.
-// The opportunistic prune that actually runs lives at
-// task_queue::create (AUTO_PRUNE_AFTER_SECS = 30 min). Re-add only if a
-// user-facing "Clear finished tasks" button materializes.
 
 /* ── ask_user ────────────────────────────────────────────────────────────── */
 
@@ -1722,7 +1716,7 @@ pub fn policy_load(cwd: String) -> Option<policy::ProjectPolicy> {
 //   * `path = None` (no workspace set) does NOT mean "full filesystem". The
 //     authoritative gate `agent::workspace::within_workspace` falls back to
 //     the user's $HOME and confines every read /
-//     write / shell cwd to it (Sec review H2). The protected credential/system
+//     write / shell cwd to it. The protected credential/system
 //     denylist (~/.ssh, ~/.aws, /etc, …) is ALSO enforced inside $HOME. So the
 //     agent's DEFAULT reach is already confined to the home folder; there is no
 //     unconfined / whole-disk mode to opt out of, and never was on this build.
@@ -2190,7 +2184,7 @@ mod binding_tests {
             "agent_call_api",
             "mcp_start_server",
             "mcp_call_tool",
-            // Runtime-state mutators — bindings added in audit A08/A25/A38.
+            // Runtime-state mutators — each one is bound.
             "agent_watch_path",
             "agent_stop_watch",
             "task_cancel",
@@ -2534,7 +2528,7 @@ mod binding_tests {
     }
 
     /// MCP env_keys are sorted on both sides; the binding must be
-    /// invariant under input key order. Infra audit H1 regression test.
+    /// invariant under input key order.
     #[test]
     fn mcp_env_keys_order_invariant() {
         let p_abc = ApprovalPayload {

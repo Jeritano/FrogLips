@@ -58,7 +58,7 @@ pub struct ShellResult {
 }
 
 /// Injection-scan + DATA-fence untrusted command output before it re-enters the
-/// agent loop. Sec audit round 6: stdout/stderr from run_shell/run_code (curl,
+/// agent loop. stdout/stderr from run_shell/run_code (curl,
 /// git clone, cat of an external file, npm view, …) is the LARGEST untrusted-
 /// ingress channel, and like every other ingress (web/MCP/file/git) it must be
 /// fenced so a prompt-injection payload printed by a command can't be read as
@@ -181,7 +181,7 @@ pub async fn run_code(
         if let Some(c) = cwd {
             cmd.current_dir(c);
         }
-        // Minimal env — the snippet runs with no app-env leak (A23).
+        // Minimal env — the snippet runs with no app-env leak.
         harden_env(&mut cmd, None);
         let timeout = std::time::Duration::from_secs(timeout_secs);
         // Both pipes are drained CONCURRENTLY with a hard byte cap, so a child
@@ -443,7 +443,7 @@ async fn run_shell_with(
         if let Some(c) = cwd_path {
             cmd.current_dir(c);
         }
-        // Minimal env (clear + allowlist + user env) — no app-env leak (A23).
+        // Minimal env (clear + allowlist + user env) — no app-env leak.
         harden_env(&mut cmd, env_pairs.as_deref());
         if let Some(o) = &git_overrides {
             super::git::apply_overrides(&mut cmd, o);
@@ -832,8 +832,8 @@ fn timed_out_result(
     }
 }
 
-/// Build the Seatbelt (sandbox-exec) profile for agent shell/code children
-/// (audit A01/A10). `(allow default)` keeps builds, compilers and the network
+/// Build the Seatbelt (sandbox-exec) profile for agent shell/code children.
+/// `(allow default)` keeps builds, compilers and the network
 /// working; on top of it come the local-IPC rules (see [`local_ipc_rules`]),
 /// the protected-path rules (see [`protected_rules`]) and the rules that
 /// stop a child from starting work outside the cage (see [`ESCAPE_RULES`]).
@@ -2796,7 +2796,7 @@ fn sensitive_env_keys() -> &'static [String] {
                     || up.starts_with("GH_")
                     || up.starts_with("ANTHROPIC")
                     || up.starts_with("OPENAI")
-                    // L4: credential-POINTER vars — the value is a path to a
+                    // credential-POINTER vars — the value is a path to a
                     // secret file the Seatbelt deny-set only blocks at its
                     // DEFAULT location. Strip them so a pointer aimed elsewhere
                     // can't smuggle the creds into the cage.
@@ -2943,7 +2943,7 @@ async fn capped_output_into(
     // deadlocks the classic way: a child that fills its stderr pipe buffer
     // (~64 KiB) while we're still blocked reading stdout stops producing
     // stdout, so `read_capped(stdout)` waits for an EOF that never comes and
-    // the child blocks on `write(stderr)`. MED (2026-05-30).
+    // the child blocks on `write(stderr)`.
     let drain_out = async move {
         match stdout {
             Some(s) => read_capped(s, out, keep_reading).await,
@@ -3206,7 +3206,7 @@ pub(super) fn only_reads(line: &str) -> bool {
 /// run unasked: that takes a match in the renderer's list of routine commands.
 pub fn classify_shell_risk(command: &str) -> &'static str {
     let lc = command.to_lowercase();
-    // Code review M8: substring matching missed `rm  -rf  /` (double
+    // Substring matching missed `rm  -rf  /` (double
     // space) and similar whitespace-bypass cases. Normalize whitespace
     // first so the same logical command always matches.
     let normalized: String = {
@@ -4289,7 +4289,7 @@ git diff -- src 2>&1; git diff 2>&1; git log -p 2>&1 | grep -c . >/dev/null; cat
 
     #[test]
     fn fence_output_wraps_injection_but_passes_benign() {
-        // Sec audit round 6: command output is fenced before re-entering the
+        // Command output is fenced before re-entering the
         // loop, but only when an injection pattern is actually present.
         assert_eq!(fence_output(""), "");
         assert_eq!(
@@ -4820,8 +4820,8 @@ grep words a.txt 2>/dev/null"#;
     fn sandbox_denies_absolute_root_credential_stores() {
         // The Seatbelt cage must deny the absolute root secret stores (system
         // Keychain + sudo state) — these were previously reachable from
-        // run_shell because the profile only emitted home-relative denies
-        // (sec review 2026-06). /etc must NOT be denied (builds read it).
+        // run_shell because the profile only emitted home-relative denies.
+        // /etc must NOT be denied (builds read it).
         let abs: std::collections::BTreeSet<&str> = crate::security_manifest::manifest()
             .absolute_sandbox_deny()
             .collect();

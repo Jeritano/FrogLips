@@ -57,7 +57,7 @@ pub async fn applescript_run(
             })
         }
     };
-    // Review 2026-06 (medium/security): osascript output is at least as
+    // Osascript output is at least as
     // untrusted as run_shell/clipboard output — AppleScript can read Mail,
     // Messages, Safari page contents, the clipboard, etc. Fence both channels
     // through the injection scanner before they re-enter the agent loop, exactly
@@ -92,7 +92,7 @@ pub fn classify_applescript_risk(script: &str) -> &'static str {
             // lowercased (Turkish 'İ', …), so slicing the original-case
             // `script` by an `lc` offset can land mid-codepoint and panic. The
             // shell-keyword risk heuristic is case-insensitive, so lowercase is
-            // fine here. MED (2026-05-30).
+            // fine here.
             let tail = &lc[start..];
             if let Some(q1) = tail.find('"') {
                 let after = &tail[q1 + 1..];
@@ -794,14 +794,14 @@ async fn reveal(path: &std::path::Path) -> Result<(), String> {
 /// Whitelist of roots an editor-open is allowed to target. Anything outside
 /// these prefixes (e.g. `/etc`, `/System`) is rejected.
 fn is_open_target_allowed(canon: &std::path::Path) -> bool {
-    // Never open a protected / credential / system file. Sec audit round 3:
+    // Never open a protected / credential / system file:
     // a workspace-internal symlink can canonicalize into `~/.ssh` etc., which
     // `within_workspace` alone would still accept under the default ($HOME)
     // workspace — so consult the (case-insensitive) read gate first.
     if super::fs::is_protected_read_path(canon) {
         return false;
     }
-    // Confine to the agent workspace (defaults to $HOME). Sec audit round 3:
+    // Confine to the agent workspace (defaults to $HOME):
     // previously this allowed ALL of $HOME regardless of the configured
     // workspace, so a narrower project scope didn't apply to editor-open.
     if super::fs::within_workspace(canon) {

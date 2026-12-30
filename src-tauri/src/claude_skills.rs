@@ -607,7 +607,7 @@ pub fn import_from_folder(
 ) -> Result<ClaudeSkillRow> {
     let prepared = prepare_import(folder, expect)?;
     let now = now_unix();
-    // WS3: single-writer gate. The collision read + INSERT/UPDATE run on the
+    // Single-writer gate. The collision read + INSERT/UPDATE run on the
     // one serialized IMMEDIATE transaction; an early `Err` rolls it back.
     crate::history::with_write(|tx| write_import(tx, prepared, overwrite, now))
 }
@@ -814,7 +814,7 @@ pub fn get(name: &str) -> Result<Option<ClaudeSkillRow>> {
 /// exist — still returns Ok (idempotent semantics; the caller typically
 /// reads the latest state right after).
 pub fn set_enabled(name: &str, enabled: bool) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute(
             "UPDATE claude_skills SET enabled = ?1 WHERE name = ?2",
@@ -827,7 +827,7 @@ pub fn set_enabled(name: &str, enabled: bool) -> Result<()> {
 /// Set the `pinned` toggle on a skill. Same idempotent semantics as
 /// `set_enabled`.
 pub fn set_pinned(name: &str, pinned: bool) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute(
             "UPDATE claude_skills SET pinned = ?1 WHERE name = ?2",
