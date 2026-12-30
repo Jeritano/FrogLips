@@ -5086,17 +5086,44 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
         assert!(!open.contains("NO "), "{open}");
     }
 
+    /// A chosen project takes writes, except the files in it that the
+    /// startup and git config files source, run or name by variable,
+    /// however they spell them. An environment only an alias enters, a new
+    /// folder and the tools a build makes there stay writable, and so does
+    /// `/dev/null` when a setting names it.
     #[test]
-    fn without_a_chosen_folder_home_is_writable_but_not_its_settings_area() {
+    fn what_startup_files_name_inside_the_project_stays_refused() {
         let (_d, home) = dummy_home();
-        let own = home.parent().unwrap().join("own");
+        let base = home.parent().unwrap().to_path_buf();
+        let own = base.join("own");
         std::fs::create_dir_all(&own).unwrap();
+        let proj = home.join("work/app");
+        for d in ["src", "env", "tools", "hooks", ".git", ".venv/bin"] {
+            std::fs::create_dir_all(proj.join(d)).unwrap();
+        }
+        std::fs::write(
+            home.join(".zshrc"),
+            "zsh-defer source ~/work/app/env/defer.zsh\n\
+             source ${${(%):-%x}:A:h}/work/app/env/nested.zsh\n\
+             source ~/work/app/env/$HOST.local.zsh\n\
+             export BASH_ENV=~/work/app/env/bash_env.sh\n\
+             export EDITOR=\"$HOME/work/app/tools/edit --wait\"\n\
+             export GIT_CONFIG_GLOBAL=/dev/null\n\
+             export PATH=$HOME/work/$APP/node_modules/.bin:$PATH\n\
+             alias va='source ~/work/app/.venv/bin/activate'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[alias]\n\tx = !sh ~/work/app/hooks/alias.sh\n",
+        )
+        .unwrap();
+        let host = std::process::Command::new("/bin/hostname")
+            .output()
+            .unwrap();
+        let host = String::from_utf8(host.stdout).unwrap();
         let scope = WriteScope {
-            workspace: super::super::cage_writes::Workspace::HomeWide {
-                homes: vec![home.clone()],
-                // XDG_CONFIG_HOME moved to a folder that is not hidden.
-                settings: vec![home.join("cfg")],
-            },
+            workspace: super::super::cage_writes::Workspace::Folder(proj.clone()),
             temps: vec![own.clone()],
             caches: Vec::new(),
             grants: Vec::new(),
@@ -5104,31 +5131,143 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
         let profile = scoped_profile(&home, &scope, &own);
         let script = r#"cd "$1"
 try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
-try project 'mkdir -p work/app && echo a > work/app/x'
-try icloud 'mkdir -p "Library/Mobile Documents/notes" && echo a > "Library/Mobile Documents/notes/x"'
+try source 'echo a > src/main.c'
+try env-notes 'echo a > env/notes.txt'
+try tools-other 'echo a > tools/other'
+try new-folder 'mkdir build && echo a > build/out'
+try venv 'echo a > .venv/bin/activate'
+try node-bin 'mkdir -p node_modules/.bin && echo a > node_modules/.bin/tool'
+try env-file 'echo a > .env'
+try rename 'mv src source && mv source src'
+try devnull 'echo a > /dev/null'
+try deferred 'echo a > env/defer.zsh'
+try nested 'echo a > env/nested.zsh'
+try by-host 'echo a > env/THISHOST.local.zsh'
+try bash-env 'echo a > env/bash_env.sh'
+try editor 'echo a > tools/edit'
+try git-alias 'echo a > hooks/alias.sh'
+"#
+        .replace("THISHOST", host.trim());
+        let Some(out) = run_caged(&profile, &script, &proj) else {
+            return;
+        };
+        for ok in [
+            "source",
+            "env-notes",
+            "tools-other",
+            "new-folder",
+            "venv",
+            "node-bin",
+            "env-file",
+            "rename",
+            "devnull",
+        ] {
+            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+        }
+        for no in [
+            "deferred",
+            "nested",
+            "by-host",
+            "bash-env",
+            "editor",
+            "git-alias",
+        ] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+    }
+
+    /// With no project folder chosen nothing in home is writable: not a
+    /// project in it, a folder a startup file may put on `PATH`, a file it
+    /// may source, a new entry or a settings folder. The temporary folders,
+    /// the tool caches and a folder the person added still are, and reading
+    /// goes on working.
+    #[test]
+    fn without_a_project_folder_nothing_in_home_is_writable() {
+        let (_d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let own = base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        for d in ["work/app", "scripts", "dotfiles/zfunc", "added", ".npm"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("work/app/main.c"), "int x;\n").unwrap();
+        let rows = ProtectedRows::for_home(Some(&home));
+        let scope = WriteScope {
+            workspace: super::super::cage_writes::Workspace::HomeWide,
+            temps: vec![own.clone()],
+            caches: crate::security_manifest::tool_cache_places(&home, &rows),
+            grants: vec![home.join("added")],
+        };
+        let rules = scope.rules();
+        assert!(
+            !rules.contains(&format!(
+                "(subpath {})",
+                sbpl_quote(&home.to_string_lossy())
+            )),
+            "{rules}"
+        );
+        let profile = scoped_profile(&home, &scope, &own);
+        let script = r#"cd "$1"
+try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
+try project 'echo a > work/app/x'
+try project-change 'echo a >> work/app/main.c'
+try path-folder 'echo a > scripts/git'
+try function-folder 'echo a > dotfiles/zfunc/compinit'
+try new-file 'echo a > notes.txt'
+try new-folder 'mkdir newproj'
+try icloud 'mkdir -p "Library/Mobile Documents/notes"'
 try hidden 'echo a > .newrc'
-try hidden-folder 'mkdir .newtool'
-try library 'mkdir -p Library/Foo'
-try LIBRARY 'mkdir -p LIBRARY/Bar'
 try zshrc 'echo a >> .zshrc'
-try launch-agent 'echo a > Library/LaunchAgents/x.plist'
-try moved-config 'mkdir -p cfg/bat && echo a > cfg/bat/config'
-try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
+try read 'cat work/app/main.c'
+try remove 'rm work/app/main.c'
+try move 'mv work/app work/app2'
+try own 'echo a > ../own/a'
+try added 'echo a > added/a'
+try npm-cache 'mkdir -p .npm/_cacache && echo a > .npm/_cacache/a'
+try devnull 'echo a > /dev/null'
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
             return;
         };
-        for ok in ["project", "icloud", "cfg-like"] {
+        for ok in ["read", "own", "added", "npm-cache", "devnull"] {
             assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
         }
         for no in [
+            "project",
+            "project-change",
+            "path-folder",
+            "function-folder",
+            "new-file",
+            "new-folder",
+            "icloud",
             "hidden",
-            "hidden-folder",
-            "library",
-            "LIBRARY",
             "zshrc",
-            "launch-agent",
-            "moved-config",
+            "remove",
+            "move",
+        ] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join("work/app/main.c")).unwrap(),
+            "int x;\n"
+        );
+        assert!(!home.join("scripts/git").exists());
+        // The same attempts with the project chosen as the workspace: the
+        // project takes writes, the rest of home still does not.
+        let chosen = WriteScope {
+            workspace: super::super::cage_writes::Workspace::Folder(home.join("work/app")),
+            ..scope.clone()
+        };
+        let out = run_caged(&scoped_profile(&home, &chosen, &own), script, &home).unwrap();
+        for ok in ["project", "project-change", "read", "own", "added"] {
+            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+        }
+        for no in [
+            "path-folder",
+            "function-folder",
+            "new-file",
+            "new-folder",
+            "zshrc",
         ] {
             assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
         }

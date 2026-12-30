@@ -364,7 +364,7 @@ export function PrivacyPanel({
               data-testid="privacy-sandbox"
             >
               {sandbox.active
-                ? `Shell sandbox: on. Commands and code that run without asking you write only in the workspace, temporary folders, package caches${writeFolders.length > 0 ? ` and ${writeFolders.map((f) => f.path).join(", ")}` : ""} (Agent settings › Folders commands may write to). Ones you allow can write elsewhere too, apart from app settings in your home folder, which only Full access opens. None can change startup files or programs, read your keys and passwords, use the clipboard, mount or eject disks or use Froglips' macOS permissions, and what they start stops when the command ends. It reduces the risk but does not remove it, so approve only commands you trust.`
+                ? `Shell sandbox: on. Commands and code that run without asking you write only in ${workspace ? "the workspace, " : ""}temporary folders, package caches${writeFolders.length > 0 ? ` and ${writeFolders.map((f) => f.path).join(", ")}` : ""} (Agent settings › Folders commands may write to). Ones you allow can write elsewhere too, apart from app settings in your home folder, which only Full access opens. None can change startup files or programs, read your keys and passwords, use the clipboard, mount or eject disks or use Froglips' macOS permissions, and what they start stops when the command ends. It reduces the risk but does not remove it, so approve only commands you trust.`
                 : `Shell sandbox: off${sandbox.reason ? ` (${sandbox.reason})` : ""}. Shell, code and AppleScript tools are refused until it is available again.`}
             </p>
           )}

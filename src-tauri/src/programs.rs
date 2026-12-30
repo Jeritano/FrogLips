@@ -276,15 +276,10 @@ fn fixed_in(dir: &Path, rows: &crate::security_manifest::ProtectedRows) -> bool 
 /// or loads code from, `:`-separated.
 const FOLDER_LIST_VARS: &[&str] = &[
     "PATH",
-    "NODE_PATH",
-    "PYTHONPATH",
     "PYTHONHOME",
     "PYTHONUSERBASE",
-    "RUBYLIB",
     "GEM_PATH",
     "GEM_HOME",
-    "PERL5LIB",
-    "PERLLIB",
     "JULIA_DEPOT_PATH",
     "JULIA_LOAD_PATH",
     "R_LIBS",
@@ -292,64 +287,77 @@ const FOLDER_LIST_VARS: &[&str] = &[
     "R_LIBS_SITE",
 ];
 
+/// The `:`-separated lists of folders an interpreter loads modules from
+/// before its own. The shells' startup files are read for these too.
+pub(crate) const CODE_FOLDER_VARS: &[&str] =
+    &["NODE_PATH", "PYTHONPATH", "RUBYLIB", "PERL5LIB", "PERLLIB"];
+
 /// Further `:`-separated lists of files a program loads code or settings
 /// that name programs from.
 const FILE_LIST_VARS: &[&str] = &["KUBECONFIG", "CLASSPATH"];
 
-/// Variables whose value names a file or folder a shell, interpreter, library
-/// or launcher loads code from, or reads settings from that name programs to
-/// run: start files, git's and the launchers' config, tool and cache folders.
-const STARTUP_FILE_VARS: &[&str] = &[
+/// Variables whose value names one file a shell, interpreter, library or
+/// tool reads when it starts, as code or as settings that name programs to
+/// run. The shells' startup files are read for these too.
+pub(crate) const START_FILE_VARS: &[&str] = &[
     "BASH_ENV",
     "ENV",
     "PYTHONSTARTUP",
-    "PYTHONPYCACHEPREFIX",
+    "INPUTRC",
     "OPENSSL_CONF",
-    "OPENSSL_MODULES",
-    "GIT_EXEC_PATH",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG",
-    "GIT_TEMPLATE_DIR",
-    "DOCKER_CONFIG",
     "AWS_CONFIG_FILE",
-    "CLOUDSDK_CONFIG",
     "GOENV",
     "UV_CONFIG_FILE",
+    "PIP_CONFIG_FILE",
+    "WGETRC",
+    "GEMRC",
+    "BUNDLE_USER_CONFIG",
+    "CONDARC",
+    "R_PROFILE_USER",
+    "R_ENVIRON_USER",
+];
+
+/// Further variables whose value names a file or folder a shell,
+/// interpreter, library or launcher loads code from, or reads settings from
+/// that name programs to run: git's and the launchers' folders, tool and
+/// cache folders.
+const STARTUP_FILE_VARS: &[&str] = &[
+    "PYTHONPYCACHEPREFIX",
+    "OPENSSL_MODULES",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "DOCKER_CONFIG",
+    "CLOUDSDK_CONFIG",
     "UV_TOOL_DIR",
     "UV_TOOL_BIN_DIR",
     "UV_CACHE_DIR",
     "UV_PYTHON_INSTALL_DIR",
     "UV_PYTHON_BIN_DIR",
-    "PIP_CONFIG_FILE",
     "BUN_INSTALL_CACHE_DIR",
     "BUN_INSTALL_GLOBAL_DIR",
     "BUN_INSTALL_BIN",
     "BUN_TMPDIR",
     "DENO_DIR",
     "CURL_HOME",
-    "WGETRC",
-    "INPUTRC",
-    "GEMRC",
-    "BUNDLE_USER_CONFIG",
     "BUNDLE_USER_HOME",
     "BUNDLE_GEMFILE",
     "BUNDLE_PATH",
     "BUNDLE_APP_CONFIG",
-    "CONDARC",
     "CONDA_PREFIX",
     "VIRTUAL_ENV",
     "UV_PROJECT_ENVIRONMENT",
     "PYTHONEXECUTABLE",
     "GIT_DIR",
     "GIT_COMMON_DIR",
-    "R_PROFILE_USER",
-    "R_ENVIRON_USER",
 ];
 
 /// Variables naming a program to run, alone or as the first word of a
-/// command line.
-const PROGRAM_VARS: &[&str] = &[
+/// command line: editors, pagers and git's helpers. The shells' startup files
+/// are read for these too.
+pub(crate) const PROGRAM_VARS: &[&str] = &[
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_ASKPASS",
@@ -361,6 +369,13 @@ const PROGRAM_VARS: &[&str] = &[
     "VISUAL",
     "PAGER",
     "BROWSER",
+    "GIT_PROXY_COMMAND",
+    "GIT_SEQUENCE_EDITOR",
+];
+
+/// Variables naming a program to build with or an interpreter. The shells'
+/// startup files are read for these too.
+pub(crate) const BUILD_PROGRAM_VARS: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -373,14 +388,13 @@ const PROGRAM_VARS: &[&str] = &[
     "CXX",
     "PYTHON",
     "UV_PYTHON",
-    "GIT_PROXY_COMMAND",
-    "GIT_SEQUENCE_EDITOR",
 ];
 
 /// A program variable by pattern: Cargo's per-target runner and linker and
 /// its credential providers.
 fn is_program_var(key: &str) -> bool {
     PROGRAM_VARS.contains(&key)
+        || BUILD_PROGRAM_VARS.contains(&key)
         || (key.starts_with("CARGO_TARGET_")
             && (key.ends_with("_RUNNER") || key.ends_with("_LINKER")))
         || key == "CARGO_HOST_LINKER"
@@ -412,7 +426,7 @@ const SOURCE_VARS: &[&str] = &[
 
 /// Variables holding interpreter or tool options, some of which load code
 /// from a path (`--require /x.js`, `-javaagent:/x.jar`, `-toolexec=/x`).
-const OPTION_VARS: &[&str] = &[
+pub(crate) const OPTION_VARS: &[&str] = &[
     "NODE_OPTIONS",
     "RUBYOPT",
     "PERL5OPT",
@@ -525,7 +539,10 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
     }
     let mut owned: Vec<String> = Vec::new();
     let mut paths: Vec<&str> = Vec::new();
-    if FOLDER_LIST_VARS.contains(&key) || FILE_LIST_VARS.contains(&key) {
+    if FOLDER_LIST_VARS.contains(&key)
+        || CODE_FOLDER_VARS.contains(&key)
+        || FILE_LIST_VARS.contains(&key)
+    {
         for d in value.split(':') {
             if d.is_empty() {
                 return Some(format!(
@@ -538,7 +555,7 @@ pub fn launch_env_problem(key: &str, value: &str) -> Option<String> {
     } else if base {
         // Go reads GOPATH as a list.
         paths.extend(value.split(':').filter(|d| !d.is_empty()));
-    } else if STARTUP_FILE_VARS.contains(&key) {
+    } else if START_FILE_VARS.contains(&key) || STARTUP_FILE_VARS.contains(&key) {
         paths.push(value);
     } else if key == "RUSTUP_TOOLCHAIN" {
         paths.extend(Some(value).filter(|v| v.contains('/')));
@@ -647,7 +664,7 @@ pub(crate) const USER_FOLDERS: &[&str] = &[
 /// git work tree, or one holding such a work tree). Work trees of tools
 /// installed in home's hidden folders or `~/Library` (pyenv, nvm) and the
 /// Homebrew prefix do not count.
-fn unlockable(dir: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn unlockable(dir: &Path, home: Option<&Path>) -> bool {
     if dir.parent().is_none() || home.is_some_and(|h| h.starts_with(dir)) {
         return true;
     }
