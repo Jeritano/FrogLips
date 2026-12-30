@@ -73,10 +73,11 @@ export function agentView(
     cancelTextFrame,
     /** A message landed. */
     showMessages: (msgs: Message[]) => {
-      if (!isShown()) return;
       // Cleared at once, not in the frame: the next turn's first words may
-      // come before it and must not follow the old ones.
+      // come before it and must not follow the old ones. Also while another
+      // chat is open, or they would when the user comes back.
       text = "";
+      if (!isShown()) return;
       pending = msgs;
       if (!messagesFrame) messagesFrame = requestAnimationFrame(drawMessages);
     },

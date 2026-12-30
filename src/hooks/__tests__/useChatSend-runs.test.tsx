@@ -643,6 +643,29 @@ describe("an agent run", () => {
     expect(screen.streaming).toEqual([undefined]);
   });
 
+  it("shows only the words of its current turn when the user comes back to it", async () => {
+    const back = gate();
+    h.run = async (o) => {
+      convRef.current = OTHER;
+      o.onAssistantDelta!("Let me look.");
+      answer(o, "Let me look.");
+      convRef.current = CONV;
+      o.onAssistantDelta!("It says");
+      await back.done;
+      return null;
+    };
+    await agent();
+    let sending!: Promise<unknown>;
+    await act(async () => void (sending = chat.send("hi")));
+    await asked();
+    await wait(40);
+    expect(last(screen.streaming)).toBe("It says");
+    await act(async () => {
+      back.open();
+      await sending;
+    });
+  });
+
   it("keeps a message it could not use in its own chat when another one is open", async () => {
     h.run = async () => {
       expect(chat.injectSteering("  too late ")).toBe(true);
