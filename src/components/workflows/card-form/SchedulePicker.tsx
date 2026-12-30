@@ -65,6 +65,8 @@ export const SchedulePicker = memo(function SchedulePicker({
         ))}
       </div>
 
+      {/* The scheduler is a timer inside the running app (it looks every ~30s),
+          so a 9:00 run does not happen while the app is closed. */}
       {parts.mode !== "manual" && (
         <small className="wf-field-hint">
           Scheduled flows run only while Froglips is open and your Mac is awake —
@@ -178,19 +180,6 @@ export const SchedulePicker = memo(function SchedulePicker({
       {!error && parts.mode !== "manual" && nextFire && (
         <p className="wf-field-hint wf-sched-next" data-testid="wf-sched-next">
           Next run: <strong>{nextFire.toLocaleString()}</strong>
-        </p>
-      )}
-      {/* Scheduled runs are driven by an in-app timer (the Rust scheduler scans
-          every ~30s while the process is alive) — there is no background
-          daemon. Make that limitation explicit on any non-manual schedule so a
-          user doesn't expect a 9am run to fire while the app is closed. */}
-      {parts.mode !== "manual" && (
-        <p
-          className="wf-field-hint wf-sched-warn"
-          data-testid="wf-sched-app-open-warning"
-        >
-          ⚠ Scheduled runs only fire while Froglips is open — they will not run
-          in the background or while the app is quit.
         </p>
       )}
       <small className="wf-field-hint">{SCHEDULE_HINT}</small>

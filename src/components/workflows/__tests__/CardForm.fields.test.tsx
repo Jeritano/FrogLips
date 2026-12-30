@@ -441,6 +441,16 @@ describe("CardForm: schedule", () => {
     );
   });
 
+  it("says once that it runs only while Froglips is open", async () => {
+    await open(card());
+    expect(box.textContent).not.toContain("while Froglips is open");
+    for (const schedule of ["daily 09:00", "every 30m"]) {
+      await open(card({ id: schedule, schedule }));
+      expect(box.textContent!.split("while Froglips is open")).toHaveLength(2);
+    }
+    expect(box.textContent).toContain("your Mac is awake");
+  });
+
   it("says when the card runs next", async () => {
     vi.useFakeTimers({ now: new Date(2027, 0, 4, 10, 0), toFake: ["Date"] });
     await open(card({ schedule: "daily 09:00" }));
