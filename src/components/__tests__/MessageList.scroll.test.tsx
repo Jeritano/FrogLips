@@ -142,6 +142,54 @@ describe("MessageList: the buttons on a code block", () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("let a = 1;"));
     expect(copy.textContent).toBe("Copied");
   });
+
+  const blocks = () => [...box.querySelectorAll<HTMLElement>(".code-block")];
+  const wrapped = () => blocks().map((b) => b.classList.contains("wrap"));
+  const pressed = () =>
+    blocks().map((b) =>
+      b.querySelector(".code-wrap-btn")!.classList.contains("active"),
+    );
+  const clickWrap = (i: number) =>
+    act(async () =>
+      blocks()[i].querySelector<HTMLElement>(".code-wrap-btn")!.click(),
+    );
+  const colored = () => box.querySelector(".hljs-keyword") !== null;
+
+  it("keep lines wrapped when the colors of the code load later", async () => {
+    await render({
+      messages: [
+        said(
+          1,
+          "assistant",
+          "```\nplain\n```\n\n```rust\nfn main() {}\n```\n\n```\nend\n```",
+        ),
+      ],
+    });
+    expect(colored()).toBe(false);
+    await clickWrap(1);
+    for (let i = 0; i < 100 && !colored(); i++) await frame();
+    expect(colored()).toBe(true);
+    expect(wrapped()).toEqual([false, true, false]);
+    expect(pressed()).toEqual([false, true, false]);
+    await clickWrap(1);
+    expect(wrapped()).toEqual([false, false, false]);
+  });
+
+  it("keep lines wrapped while the rest of the reply comes in", async () => {
+    const start = "```\nlet a = 1;\n```\n\n";
+    await render({ streaming: start });
+    await clickWrap(0);
+    await render({ streaming: `${start}Then:\n\n\`\`\`\nlet b;\n\`\`\`\n\n` });
+    expect(wrapped()).toEqual([true, false]);
+    expect(pressed()).toEqual([true, false]);
+  });
+
+  it("do not wrap other code that takes the place of a wrapped block", async () => {
+    await render({ streaming: "```\nlet a = 1;\n```\n\n" });
+    await clickWrap(0);
+    await render({ streaming: "```\nlet b = 2;\n```\n\n" });
+    expect(wrapped()).toEqual([false]);
+  });
 });
 
 describe("MessageList: which model answered", () => {

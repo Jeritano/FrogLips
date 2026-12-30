@@ -497,6 +497,23 @@ describe("Agent mode", () => {
     expect(h.pickFolder).toHaveBeenCalledTimes(1);
   });
 
+  it("stays on after the first run, like after a click on the switch", async () => {
+    h.pickFolder.mockResolvedValue("/Users/me/work");
+    await render({ conversation: chat(1) });
+    await act(async () => {
+      window.dispatchEvent(new Event("chat-window:agent-first-run"));
+    });
+    await until(() => !!h.api.agentSetWorkspace);
+    expect(on()).toBe(true);
+    // Another start of the app.
+    await act(async () => root.unmount());
+    root = createRoot(box);
+    await render();
+    expect(on()).toBe(true);
+    await click(q("agent-toggle"));
+    expect(store.get("chat.agentMode")).toBe("0");
+  });
+
   it("has its settings behind the gear, with the folder and updates", async () => {
     store.set("chat.agentMode", "1");
     h.pickFolder.mockRejectedValue(new Error("no permission"));
@@ -613,6 +630,36 @@ describe("the chat's own notices", () => {
     await act(async () => config().onUnsavedCode!(code));
     await render({ conversation: chat(2) });
     expect(has("unsaved-code-bar")).toBe(false);
+  });
+
+  it("tells only the chat the code is from where it was saved", async () => {
+    const code = (filename: string) => ({
+      message: `${filename} is not saved.`,
+      code: "print(1)",
+      filename,
+    });
+    let saved!: (path: string) => void;
+    const saveLater = () =>
+      h.saveFile.mockReturnValueOnce(new Promise((r) => (saved = r)));
+
+    await render({ conversation: chat(1) });
+    await act(async () => config().onUnsavedCode!(code("a.py")));
+    saveLater();
+    await click(q("unsaved-code-save"));
+    await render({ conversation: chat(2) });
+    await act(async () => saved("/w/a.py"));
+    expect(has("unsaved-code-bar")).toBe(false);
+
+    // Nor does it take the place of what the other chat has to save.
+    await render({ conversation: chat(1) });
+    await act(async () => config().onUnsavedCode!(code("a.py")));
+    saveLater();
+    await click(q("unsaved-code-save"));
+    await render({ conversation: chat(2) });
+    await act(async () => config().onUnsavedCode!(code("b.py")));
+    await act(async () => saved("/w/a.py"));
+    expect(q("unsaved-code-bar")!.textContent).toContain("b.py is not saved.");
+    expect(has("unsaved-code-save")).toBe(true);
   });
 
   it("copies a quick reply when its note is clicked", async () => {
