@@ -1,5 +1,5 @@
 import { headOf } from "./untrusted-fence";
-import { api } from "../tauri-api";
+import { api, type KillTarget } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import type { AuditApproval, AuditOutcome, ToolCall } from "../../types";
 import { dispatchMcpTool, isMcpToolName } from "./mcp-tools";
@@ -182,7 +182,9 @@ export function summarizeToolCall(
       return `Format file: ${str("path") || "(no path)"}`;
     case "kill_process": {
       const sig =
-        typeof args.signal === "string" ? args.signal.toUpperCase() : "TERM";
+        typeof args.signal === "string"
+          ? args.signal.trim().toUpperCase().replace(/^SIG/, "")
+          : "TERM";
       const pid = typeof args.pid === "number" ? args.pid : "?";
       return `Kill process: SIG${sig} → pid ${pid}`;
     }
@@ -769,6 +771,9 @@ export interface ExecuteToolOptions {
   /** For `agent_undo`: the entry the approval named; nothing else is
    *  reverted. */
   undo?: UndoTarget;
+  /** For `kill_process`: the process the approval named; nothing else is
+   *  signalled. */
+  kill?: KillTarget;
 }
 
 /** Result of a call made after its run was stopped: it did not run. */

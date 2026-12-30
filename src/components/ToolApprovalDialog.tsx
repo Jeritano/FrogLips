@@ -283,6 +283,7 @@ export function ToolApprovalDialog({
   const { toolName, args, risk, context } = request;
   const egress = context?.egress;
   const undoTarget = context?.undo;
+  const killTarget = context?.kill;
   const [destructiveAck, setDestructiveAck] = useState(false);
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [trustRun, setTrustRun] = useState(false);
@@ -324,9 +325,12 @@ export function ToolApprovalDialog({
       view.fields.reduce((n, f) => n + countHidden(f.value), 0) +
       (view.diff ? countHidden(view.diff) : 0) +
       (egress ? countHidden(egress.url) : 0) +
-      (undoTarget ? countHidden(describeUndo(undoTarget)) : 0);
+      (undoTarget ? countHidden(describeUndo(undoTarget)) : 0) +
+      (killTarget
+        ? countHidden(`${killTarget.name}${killTarget.path ?? ""}${killTarget.command}`)
+        : 0);
     return { ...view, hidden };
-  }, [toolName, args, workspaceRoot, egress, undoTarget]);
+  }, [toolName, args, workspaceRoot, egress, undoTarget, killTarget]);
   const runChoices = context?.offersRunChoices !== false;
   const routine = runChoices
     ? rememberableCommand(toolName, args, risk, workspaceRoot)
@@ -454,9 +458,40 @@ export function ToolApprovalDialog({
       )}
       {toolName === "kill_process" && (
         <div className="agent-confirm-chip danger" data-testid="agent-confirm-kill">
-          ⚠ Send SIG
-          {typeof args.signal === "string" ? args.signal.toUpperCase() : "TERM"} to
-          pid {typeof args.pid === "number" ? args.pid : "?"} — irreversible
+          {killTarget ? (
+            <>
+              ⚠ Send SIG{killTarget.signal} to{" "}
+              <strong>
+                <Revealed text={killTarget.name} />
+              </strong>{" "}
+              (process {killTarget.pid}) — irreversible. What it has not saved is
+              lost.
+            </>
+          ) : (
+            <>⚠ The process this would signal could not be named</>
+          )}
+        </div>
+      )}
+      {toolName === "kill_process" && killTarget && (
+        <div className="agent-confirm-note" data-testid="agent-confirm-kill-program">
+          {killTarget.path ? (
+            <>
+              Program:{" "}
+              <code>
+                <Revealed text={killTarget.path} />
+              </code>
+            </>
+          ) : (
+            <>Its program file is gone, as after a rebuild</>
+          )}
+          {killTarget.command && (
+            <>
+              . Started as, in its own words:{" "}
+              <code>
+                <Revealed text={killTarget.command} />
+              </code>
+            </>
+          )}
         </div>
       )}
       {toolName === "delete_path" && (

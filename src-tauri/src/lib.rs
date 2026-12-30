@@ -906,6 +906,7 @@ pub fn run() {
             commands::agent::agent_hash_file,
             commands::agent::agent_diff_files,
             commands::agent::agent_list_processes,
+            commands::agent::agent_kill_target,
             commands::agent::agent_kill_process,
             commands::agent::agent_list_undo,
             commands::agent::agent_undo_last,

@@ -3493,7 +3493,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Shell",
     schema: {
       description:
-        "Send a POSIX signal to a process. Default signal TERM; KILL/HUP/INT/QUIT/USR1/USR2 also allowed (other values fall back to TERM). Refuses pid<=1. ALWAYS requires user approval.",
+        "Send a signal to a process, to end it. Default signal TERM; KILL, INT, HUP and QUIT also allowed, and USR1 or USR2 only to a program you started yourself. Refuses pid<=1, Froglips itself and the servers it runs. ALWAYS requires user approval, which names the process.",
       parameters: {
         type: "object",
         properties: {
@@ -3515,7 +3515,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     rustCommand: "agent_kill_process",
     approval: {
       rustCommand: "agent_kill_process",
-      payload: { pid: "pid", signal: "signal" },
+      payload: { pid: "pid", signal: "signal", started: "started" },
     },
     writeTool: false,
     irreversible: true,
@@ -3525,19 +3525,19 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     scope: "chat",
     handler: {
       kind: "api",
-      run: async (args) => {
+      run: async (args, options) => {
+        // Only the process the approval named is signalled.
+        const shown = options.kill;
         const pid = typeof args.pid === "number" ? Math.floor(args.pid) : -1;
-        if (pid < 2) {
+        if (!shown || shown.pid !== pid) {
           return JSON.stringify({
             ok: false,
             kind: "invalid_argument",
-            message: "pid must be >= 2",
+            message:
+              "kill_process signals only the process its approval named, and none was named. Nothing was sent.",
           });
         }
-        const r = await api.agentKillProcess(
-          pid,
-          typeof args.signal === "string" ? args.signal : undefined,
-        );
+        const r = await api.agentKillProcess(shown.pid, shown.signal, shown.started);
         return JSON.stringify({ ok: true, ...r });
       },
     },

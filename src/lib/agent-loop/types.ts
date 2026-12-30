@@ -6,7 +6,7 @@ import type {
   ProjectPolicy,
   ServerStatus,
 } from "../../types";
-import type { CheckpointTurn } from "../tauri-api";
+import type { CheckpointTurn, KillTarget } from "../tauri-api";
 import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
 import type { StopReason } from "./full-access";
 import type { ScratchpadRun } from "../workflow/scratchpad";
@@ -145,6 +145,8 @@ export interface ConfirmContext {
   computerUse?: ComputerUseTarget;
   /** For `agent_undo`: the change it reverts, as the approval names it. */
   undo?: UndoTarget;
+  /** For `kill_process`: the process it signals, as the approval names it. */
+  kill?: KillTarget;
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;

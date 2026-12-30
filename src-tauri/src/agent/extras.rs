@@ -630,57 +630,191 @@ pub async fn list_processes(filter: Option<String>) -> Result<ProcessList, Strin
     })
 }
 
+/// The signals `kill_process` sends. Each ends a program that does not handle
+/// it.
+const KILL_SIGNALS: &[(&str, libc::c_int)] = &[
+    ("TERM", libc::SIGTERM),
+    ("KILL", libc::SIGKILL),
+    ("INT", libc::SIGINT),
+    ("HUP", libc::SIGHUP),
+    ("QUIT", libc::SIGQUIT),
+];
+
+/// Signals whose meaning is the program's own (Node opens its debugger on
+/// USR1), sent only to what the agent itself started.
+const OWN_SIGNALS: &[(&str, libc::c_int)] = &[("USR1", libc::SIGUSR1), ("USR2", libc::SIGUSR2)];
+
+/// Longest command line shown with a process.
+const KILL_COMMAND_MAX: usize = 400;
+
+/// The process a `kill_process` call names, for its approval.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct KillTarget {
+    pub pid: i32,
+    /// The signal that will be sent, without `SIG`.
+    pub signal: String,
+    pub name: String,
+    /// Its program file; none when the file is gone.
+    pub path: Option<String>,
+    /// The command line it was started with, for the person to read. The
+    /// process can have written anything there.
+    pub command: String,
+    /// When it started. With `pid` it names this process and no later one.
+    pub started: String,
+}
+
+/// `signal` (TERM when none), without `SIG` and in capitals, and its number.
+fn kill_signal(signal: Option<&str>) -> Result<(&'static str, libc::c_int), String> {
+    let asked = signal.unwrap_or("TERM").trim().to_ascii_uppercase();
+    let name = asked.strip_prefix("SIG").unwrap_or(&asked);
+    KILL_SIGNALS
+        .iter()
+        .chain(OWN_SIGNALS)
+        .find(|(n, _)| *n == name)
+        .copied()
+        .ok_or_else(|| {
+            ok_err(
+                "invalid_argument",
+                "kill_process sends TERM, KILL, INT, HUP or QUIT (and USR1 or USR2 to a \
+                 program the agent started); nothing was sent",
+            )
+        })
+}
+
+/// True when `pid` is this app or belongs to it: a model server, or a program
+/// it runs outside the agent sandbox (an MCP server, the browser tool's
+/// Chrome, its own web view, and what they started).
+fn is_froglips_own(pid: u32) -> bool {
+    use super::cage;
+    let me = std::process::id();
+    if pid == me || cage::is_model_server(pid) {
+        return true;
+    }
+    if cage::is_caged(pid) {
+        return false;
+    }
+    let lent_to = libc::pid_t::try_from(pid).map(cage::responsible_pid);
+    lent_to.is_ok_and(|p| p == me as libc::pid_t) || descends_from(pid, me)
+}
+
+/// Whether `ancestor` started `pid`, itself or through others still running.
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut at = pid;
+    for _ in 0..64 {
+        match crate::listener::process(at) {
+            Some(p) if p.parent == ancestor => return true,
+            Some(p) if p.parent > 1 => at = p.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The process `pid` that `signal` would go to, or why none may be sent:
+/// shown before anyone approves it, and checked again when it is sent.
+pub fn kill_target(pid: i32, signal: Option<String>) -> Result<KillTarget, String> {
+    let (signal, number) = kill_signal(signal.as_deref())?;
+    let id = u32::try_from(pid)
+        .ok()
+        .filter(|p| *p > 1)
+        .ok_or_else(|| ok_err("invalid_argument", "refusing to signal pid <= 1"))?;
+    let process = crate::listener::process(id).ok_or_else(|| {
+        ok_err(
+            "not_found",
+            format!(
+                "no process of yours has the id {pid} (it may have ended, or belong to the \
+                 system or another account); list_processes shows the running ones"
+            ),
+        )
+    })?;
+    if is_froglips_own(id) {
+        return Err(ok_err(
+            "permission_denied",
+            format!(
+                "process {pid} ({}) is Froglips itself or a program it runs, such as a model \
+                 server, an MCP server or the browser tool's Chrome, so it is not signalled. \
+                 The user can stop an MCP server under Skills & Tools > Toolsets and a model \
+                 server with the app's own model controls",
+                process.name
+            ),
+        ));
+    }
+    if OWN_SIGNALS.iter().any(|(_, n)| *n == number) && !super::cage::is_agents_own(id) {
+        return Err(ok_err(
+            "permission_denied",
+            format!(
+                "SIG{signal} goes only to a program the agent started: in others it can open \
+                 a debugger or change what they do. To stop {} (process {pid}), use TERM; for \
+                 anything else, the user can send it from their own terminal",
+                process.name
+            ),
+        ));
+    }
+    let (args, _) = crate::listener::command_line(id);
+    let line = args.join(" ");
+    let end = super::shell::safe_truncate_idx(&line, KILL_COMMAND_MAX);
+    let command = if end < line.len() {
+        format!("{}…", &line[..end])
+    } else {
+        line
+    };
+    Ok(KillTarget {
+        pid,
+        signal: signal.to_string(),
+        name: process.name,
+        path: process.exe.map(|p| p.to_string_lossy().into_owned()),
+        command,
+        started: format!("{}.{:06}", process.start.0, process.start.1),
+    })
+}
+
 #[derive(Deserialize)]
 pub struct KillRequest {
     pub pid: i32,
-    /// Optional POSIX signal name (TERM, KILL, HUP, INT, etc.). Defaults to
-    /// TERM. KILL is allowed; anything else falls back to TERM.
+    /// One of [`KILL_SIGNALS`] or [`OWN_SIGNALS`]; TERM when none.
     pub signal: Option<String>,
+    /// [`KillTarget::started`] of the process that was approved.
+    pub started: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct KillResult {
     pub pid: i32,
     pub signal: String,
+    pub name: String,
 }
 
-/// Send a signal to a process. Refuses pid 1 (init/launchd) and anything
-/// below 2 to avoid system-wide blast radius. Caller must already hold a
-/// dangerous-tool approval — gate is enforced in the IPC wrapper.
+/// Send a signal to the process that was approved, checked again as
+/// [`kill_target`] does: never to one that took its id since. Caller must
+/// already hold a dangerous-tool approval — gate is enforced in the IPC wrapper.
 pub async fn kill_process(req: KillRequest) -> Result<KillResult, String> {
-    if req.pid <= 1 {
-        return Err(ok_err("invalid_argument", "refusing to signal pid <= 1"));
+    let target = kill_target(req.pid, req.signal)?;
+    if target.started != req.started {
+        return Err(ok_err(
+            "not_found",
+            format!(
+                "the process this was approved for has ended, and {} (process {}) now has its \
+                 id; nothing was sent",
+                target.name, target.pid
+            ),
+        ));
     }
-    let sig = req
-        .signal
-        .as_deref()
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| "TERM".into());
-    let sig_arg = match sig.as_str() {
-        "TERM" | "KILL" | "HUP" | "INT" | "QUIT" | "USR1" | "USR2" => sig.clone(),
-        _ => "TERM".into(),
-    };
-    let mut cmd = tokio::process::Command::new("/bin/kill");
-    cmd.arg(format!("-{sig_arg}"))
-        .arg(req.pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let timeout = Duration::from_secs(5);
-    let fut = capped_output(cmd, 4096, super::cage::Spawn::Direct);
-    let (_out, err, exit) = match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => return Err(ok_err("io", e.to_string())),
-        Err(_) => return Err(ok_err("timeout", "kill timed out after 5s")),
-    };
-    if exit != 0 {
-        let stderr =
-            crate::agent::injection_scan::scan_and_wrap(String::from_utf8_lossy(&err).trim()).0;
-        return Err(ok_err("io", format!("kill exit {exit}: {stderr}")));
+    let (_, number) = kill_signal(Some(&target.signal))?;
+    // SAFETY: a plain signal to one process id above 1, checked just above.
+    if unsafe { libc::kill(target.pid, number) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(ok_err(
+            "io",
+            format!(
+                "SIG{} could not be sent to {} (process {}): {e}",
+                target.signal, target.name, target.pid
+            ),
+        ));
     }
     Ok(KillResult {
-        pid: req.pid,
-        signal: sig_arg,
+        pid: target.pid,
+        signal: target.signal,
+        name: target.name,
     })
 }
 
@@ -1635,19 +1769,121 @@ mod tests {
         assert!(err.to_string().contains("protected"), "{err}");
     }
 
-    #[tokio::test]
-    async fn kill_process_refuses_init() {
-        let r = kill_process(KillRequest {
-            pid: 1,
-            signal: None,
-        })
-        .await;
-        assert!(r.is_err(), "expected pid<=1 rejection");
-        let r0 = kill_process(KillRequest {
-            pid: 0,
-            signal: None,
-        })
-        .await;
-        assert!(r0.is_err(), "expected pid<=1 rejection");
+    /// A child that is nobody's: started through a shell that ended, so it
+    /// does not descend from this process.
+    fn stranger(arg: &str) -> i32 {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("/bin/sleep {arg} >/dev/null 2>&1 & echo $!")])
+            .output()
+            .unwrap();
+        let pid = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        pid
+    }
+
+    fn running(pid: i32) -> bool {
+        crate::listener::process(pid as u32).is_some()
+    }
+
+    #[test]
+    fn a_kill_names_its_target_and_only_known_signals() {
+        for pid in [1, 0, -1, i32::MIN] {
+            let e = kill_target(pid, None).unwrap_err();
+            assert!(e.contains("pid <= 1"), "{pid}: {e}");
+        }
+        let pid = stranger("31");
+        let t = kill_target(pid, Some("sigterm".into())).unwrap();
+        assert_eq!(
+            (t.pid, t.signal.as_str(), t.name.as_str()),
+            (pid, "TERM", "sleep")
+        );
+        assert_eq!(t.path.as_deref(), Some("/bin/sleep"));
+        assert_eq!(t.command, "/bin/sleep 31");
+        assert_eq!(kill_target(pid, None).unwrap().signal, "TERM");
+        // A signal that is not sent is refused, not replaced with TERM.
+        for other in ["CONT", "STOP", "", "9", "SIGSIGTERM", "WINCH"] {
+            let e = kill_target(pid, Some(other.into())).unwrap_err();
+            assert!(e.contains("nothing was sent"), "{other}: {e}");
+        }
+        // Opens the debugger of a running Node: only for the agent's own.
+        for own in ["USR1", "SIGUSR2"] {
+            let e = kill_target(pid, Some(own.into())).unwrap_err();
+            assert!(e.contains("a debugger"), "{own}: {e}");
+        }
+        assert!(running(pid));
+        let send = |started: String| {
+            tauri::async_runtime::block_on(kill_process(KillRequest {
+                pid,
+                signal: None,
+                started,
+            }))
+        };
+        // Approved for a process that had this id before.
+        let e = send("1.000000".into()).unwrap_err();
+        assert!(e.contains("has ended"), "{e}");
+        assert!(running(pid));
+        let sent = send(t.started).unwrap();
+        assert_eq!(
+            (sent.signal.as_str(), sent.name.as_str()),
+            ("TERM", "sleep")
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!running(pid));
+    }
+
+    /// Froglips, and a program it runs outside the sandbox (as an MCP server
+    /// is), with what that one started, are not signalled.
+    #[test]
+    fn a_kill_spares_froglips_and_what_it_runs() {
+        let me = std::process::id() as i32;
+        let e = kill_target(me, Some("KILL".into())).unwrap_err();
+        assert!(e.contains("Froglips itself"), "{e}");
+        let mut server = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let out = server.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line).unwrap();
+        let below: i32 = line.trim().parse().unwrap();
+        for pid in [server.id() as i32, below] {
+            let e = kill_target(pid, None).unwrap_err();
+            assert!(e.contains("MCP server"), "{pid}: {e}");
+        }
+        // SAFETY: SIGKILL to the two processes started above.
+        unsafe { libc::kill(below, libc::SIGKILL) };
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+
+    /// What the agent started in the sandbox takes every signal; a model
+    /// server, which runs in one too, takes none.
+    #[test]
+    fn a_kill_reaches_the_agents_own_programs_but_no_model_server() {
+        use super::super::cage::{server_rule, stop_command, CageMark};
+        if !Path::new("/usr/bin/sandbox-exec").exists() {
+            return;
+        }
+        let start = |extra: &str| {
+            let mark = CageMark::new();
+            let profile = mark.mark_profile(&format!("(version 1)\n(allow default)\n{extra}"));
+            let child = std::process::Command::new(super::super::shell::SANDBOX_EXEC)
+                .args(["-p", &profile, "/bin/sleep", "30"])
+                .spawn()
+                .unwrap();
+            (child, mark)
+        };
+        let (mut own, own_mark) = start("");
+        let (mut server, server_mark) = start(&server_rule());
+        std::thread::sleep(Duration::from_millis(400));
+        let own_target = kill_target(own.id() as i32, Some("USR1".into()));
+        let server_target = kill_target(server.id() as i32, None);
+        stop_command(None, Some(&own_mark));
+        stop_command(None, Some(&server_mark));
+        let _ = (own.wait(), server.wait());
+        assert_eq!(own_target.unwrap().signal, "USR1");
+        let e = server_target.unwrap_err();
+        assert!(e.contains("model server"), "{e}");
     }
 }

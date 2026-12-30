@@ -33,6 +33,8 @@ pub struct ApprovalPayload {
     pub url: Option<String>,
     pub pid: Option<i32>,
     pub signal: Option<String>,
+    /// Kill: when the process the approval named started.
+    pub started: Option<String>,
     pub text: Option<String>,
     pub bundle_id: Option<String>,
     pub script: Option<String>,
@@ -175,7 +177,12 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         "agent_kill_process" => {
             let signal = p.signal.as_deref().unwrap_or("TERM").to_ascii_uppercase();
             let pid_str = p.pid.unwrap_or(-1).to_string();
-            Some(sha256_hex(&kv(&[("pid", &pid_str), ("signal", &signal)])))
+            let started = p.started.as_deref().unwrap_or("");
+            Some(sha256_hex(&kv(&[
+                ("pid", &pid_str),
+                ("signal", &signal),
+                ("started", started),
+            ])))
         }
         // Clipboard write — bound to the exact text the user confirmed.
         "agent_clipboard_set" => Some(sha256_hex(&kv(&[(
@@ -1982,24 +1989,41 @@ pub async fn agent_list_processes(
     agent::extras::list_processes(filter).await
 }
 
+/// Which process `agent_kill_process` would signal and how, for the approval
+/// window, or why it would refuse. Sends nothing.
+#[tauri::command]
+pub async fn agent_kill_target(
+    pid: i32,
+    signal: Option<String>,
+) -> Result<agent::extras::KillTarget, String> {
+    agent::extras::kill_target(pid, signal)
+}
+
 #[tauri::command]
 pub async fn agent_kill_process(
     pid: i32,
     signal: Option<String>,
+    started: String,
     approval: String,
 ) -> Result<agent::extras::KillResult, String> {
-    // (pid, signal)-bound (sec review S-C3): a token approved for "TERM pid
-    // 12345" cannot be reused inside the 60s TTL to kill an arbitrary pid.
+    // Bound to the signal and to one process: its id and when it started, as
+    // `agent_kill_target` reported them for the approval.
     verify_bound(
         "agent_kill_process",
         &approval,
         ApprovalPayload {
             pid: Some(pid),
             signal: signal.clone(),
+            started: Some(started.clone()),
             ..Default::default()
         },
     )?;
-    agent::extras::kill_process(agent::extras::KillRequest { pid, signal }).await
+    agent::extras::kill_process(agent::extras::KillRequest {
+        pid,
+        signal,
+        started,
+    })
+    .await
 }
 
 /* ── snapshot / undo ───────────────────────────────────────────────────────── */
@@ -2217,6 +2241,28 @@ mod binding_tests {
 
     /// Two-pass call with identical payloads must produce byte-identical
     /// fingerprints — guards against accidental clock/random in `kv`.
+    /// An approved kill is for one signal and one process: not for a later
+    /// process that has the same id.
+    #[test]
+    fn a_kill_is_bound_to_the_process_it_named() {
+        let of = |signal: &str, started: &str| {
+            binding_for(
+                "agent_kill_process",
+                &ApprovalPayload {
+                    pid: Some(4321),
+                    signal: Some(signal.into()),
+                    started: Some(started.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let named = of("TERM", "1.000001");
+        assert!(named.is_some());
+        assert_eq!(named, of("TERM", "1.000001"));
+        assert_ne!(named, of("KILL", "1.000001"));
+        assert_ne!(named, of("TERM", "2.000001"));
+    }
+
     #[test]
     fn binding_is_deterministic() {
         let p = ApprovalPayload {

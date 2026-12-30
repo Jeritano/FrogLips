@@ -430,4 +430,22 @@ describe("executeTool: kill_process pid guard", () => {
     expect(parsed.kind).toBe("invalid_argument");
     expect(api.agentKillProcess).not.toHaveBeenCalled();
   });
+
+  it("signals only the process the approval named", async () => {
+    const kill = {
+      pid: 4321,
+      signal: "TERM",
+      name: "node",
+      path: "/opt/homebrew/bin/node",
+      command: "node server.js",
+      started: "1700000000.000001",
+    };
+    for (const options of [{}, { kill: { ...kill, pid: 4322 } }]) {
+      const out = await executeTool("kill_process", { pid: 4321, signal: "KILL" }, options);
+      expect(JSON.parse(out).ok).toBe(false);
+    }
+    expect(api.agentKillProcess).not.toHaveBeenCalled();
+    await executeTool("kill_process", { pid: 4321 }, { kill });
+    expect(api.agentKillProcess).toHaveBeenCalledWith(4321, "TERM", "1700000000.000001");
+  });
 });

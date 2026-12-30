@@ -127,6 +127,21 @@ export function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
+/** The process a `kill_process` approval names. Only that process is signalled,
+ *  never a later one with the same id. */
+export interface KillTarget {
+  pid: number;
+  /** The signal that is sent, without `SIG`. */
+  signal: string;
+  name: string;
+  /** Its program file; null when the file is gone. */
+  path: string | null;
+  /** What it was started with. The process can have written anything there. */
+  command: string;
+  /** When it started. */
+  started: string;
+}
+
 /**
  * Approval-payload shape — mirrors `ApprovalPayload` in
  * `src-tauri/src/commands/agent.rs`. Only the fields a given tool family
@@ -145,6 +160,8 @@ export interface ApprovalPayload {
   url?: string;
   pid?: number;
   signal?: string;
+  /** Kill: when the process the approval named started. */
+  started?: string;
   text?: string;
   bundle_id?: string;
   script?: string;
@@ -1081,11 +1098,18 @@ export const api = {
       }>;
       injection_warning?: string;
     }>("agent_list_processes", { filter: filter ?? null }),
-  agentKillProcess: async (pid: number, signal?: string) =>
-    invoke<{ pid: number; signal: string }>("agent_kill_process", {
+  /** The process and signal `agentKillProcess` would use; rejects when it
+   *  would refuse. Sends nothing. */
+  agentKillTarget: (pid: number, signal?: string) =>
+    invoke<KillTarget>("agent_kill_target", { pid, signal: signal ?? null }),
+  /** Signal process `pid`, the one that started at `started` (from
+   *  `agentKillTarget`) and no later one with its id. */
+  agentKillProcess: async (pid: number, signal: string, started: string) =>
+    invoke<{ pid: number; signal: string; name: string }>("agent_kill_process", {
       pid,
-      signal: signal ?? null,
-      approval: await mintApproval("agent_kill_process", { pid, signal }),
+      signal,
+      started,
+      approval: await mintApproval("agent_kill_process", { pid, signal, started }),
     }),
   agentListUndo: () =>
     invoke<
