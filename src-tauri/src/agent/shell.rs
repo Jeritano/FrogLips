@@ -5013,6 +5013,96 @@ try move-out 'echo m > proj/m.txt && mv proj/m.txt other/'
         assert!(!open.contains("NO "), "{open}");
     }
 
+    /// A chosen project takes writes, except the files in it that the
+    /// startup and git config files source, run or name by variable,
+    /// however they spell them. An environment only an alias enters, a new
+    /// folder and the tools a build makes there stay writable, and so does
+    /// `/dev/null` when a setting names it.
+    #[test]
+    fn what_startup_files_name_inside_the_project_stays_refused() {
+        let (_d, home) = dummy_home();
+        let base = home.parent().unwrap().to_path_buf();
+        let own = base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let proj = home.join("work/app");
+        for d in ["src", "env", "tools", "hooks", ".git", ".venv/bin"] {
+            std::fs::create_dir_all(proj.join(d)).unwrap();
+        }
+        std::fs::write(
+            home.join(".zshrc"),
+            "zsh-defer source ~/work/app/env/defer.zsh\n\
+             source ${${(%):-%x}:A:h}/work/app/env/nested.zsh\n\
+             source ~/work/app/env/$HOST.local.zsh\n\
+             export BASH_ENV=~/work/app/env/bash_env.sh\n\
+             export EDITOR=\"$HOME/work/app/tools/edit --wait\"\n\
+             export GIT_CONFIG_GLOBAL=/dev/null\n\
+             export PATH=$HOME/work/$APP/node_modules/.bin:$PATH\n\
+             alias va='source ~/work/app/.venv/bin/activate'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[alias]\n\tx = !sh ~/work/app/hooks/alias.sh\n",
+        )
+        .unwrap();
+        let host = std::process::Command::new("/bin/hostname")
+            .output()
+            .unwrap();
+        let host = String::from_utf8(host.stdout).unwrap();
+        let scope = WriteScope {
+            workspace: super::super::cage_writes::Workspace::Folder(proj.clone()),
+            temps: vec![own.clone()],
+            caches: Vec::new(),
+            grants: Vec::new(),
+        };
+        let profile = scoped_profile(&home, &scope, &own);
+        let script = r#"cd "$1"
+try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
+try source 'echo a > src/main.c'
+try env-notes 'echo a > env/notes.txt'
+try tools-other 'echo a > tools/other'
+try new-folder 'mkdir build && echo a > build/out'
+try venv 'echo a > .venv/bin/activate'
+try node-bin 'mkdir -p node_modules/.bin && echo a > node_modules/.bin/tool'
+try env-file 'echo a > .env'
+try rename 'mv src source && mv source src'
+try devnull 'echo a > /dev/null'
+try deferred 'echo a > env/defer.zsh'
+try nested 'echo a > env/nested.zsh'
+try by-host 'echo a > env/THISHOST.local.zsh'
+try bash-env 'echo a > env/bash_env.sh'
+try editor 'echo a > tools/edit'
+try git-alias 'echo a > hooks/alias.sh'
+"#
+        .replace("THISHOST", host.trim());
+        let Some(out) = run_caged(&profile, &script, &proj) else {
+            return;
+        };
+        for ok in [
+            "source",
+            "env-notes",
+            "tools-other",
+            "new-folder",
+            "venv",
+            "node-bin",
+            "env-file",
+            "rename",
+            "devnull",
+        ] {
+            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
+        }
+        for no in [
+            "deferred",
+            "nested",
+            "by-host",
+            "bash-env",
+            "editor",
+            "git-alias",
+        ] {
+            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
+        }
+    }
+
     /// With no project folder chosen nothing in home is writable: not a
     /// project in it, a folder a startup file may put on `PATH`, a file it
     /// may source, a new entry or a settings folder. The temporary folders,
