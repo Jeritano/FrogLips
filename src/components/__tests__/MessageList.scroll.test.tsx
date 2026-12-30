@@ -7,6 +7,17 @@ vi.mock("../../lib/tauri-api", () => ({
   api: new Proxy({}, { get: () => async () => undefined }),
 }));
 
+/** The colors for Rust load when a test says so. */
+const rustColors = vi.hoisted(() => {
+  let load = () => {};
+  const loaded = new Promise<void>((done) => (load = done));
+  return { load, loaded };
+});
+vi.mock("highlight.js/lib/languages/rust", async (original) => {
+  await rustColors.loaded;
+  return original();
+});
+
 import { MessageList } from "../MessageList";
 
 (
@@ -167,6 +178,7 @@ describe("MessageList: the buttons on a code block", () => {
     });
     expect(colored()).toBe(false);
     await clickWrap(1);
+    rustColors.load();
     for (let i = 0; i < 100 && !colored(); i++) await frame();
     expect(colored()).toBe(true);
     expect(wrapped()).toEqual([false, true, false]);
