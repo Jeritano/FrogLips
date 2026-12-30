@@ -132,8 +132,8 @@ jobs:
   # gate. The release script runs cargo audit and the production npm audit
   # locally and stops on them.
   supply-chain-advisory:
-    # Nothing here is built for a Mac: the tools read the lock files. GitHub's
-    # Linux machines are always free; its Macs often are not.
+    # Nothing here is built for a Mac: the tools read the lock files. So
+    # the job does not wait for one of GitHub's Macs, which are often all in use.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
