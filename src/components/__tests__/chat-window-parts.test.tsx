@@ -497,6 +497,23 @@ describe("Agent mode", () => {
     expect(h.pickFolder).toHaveBeenCalledTimes(1);
   });
 
+  it("stays on after the first run, like after a click on the switch", async () => {
+    h.pickFolder.mockResolvedValue("/Users/me/work");
+    await render({ conversation: chat(1) });
+    await act(async () => {
+      window.dispatchEvent(new Event("chat-window:agent-first-run"));
+    });
+    await until(() => !!h.api.agentSetWorkspace);
+    expect(on()).toBe(true);
+    // Another start of the app.
+    await act(async () => root.unmount());
+    root = createRoot(box);
+    await render();
+    expect(on()).toBe(true);
+    await click(q("agent-toggle"));
+    expect(store.get("chat.agentMode")).toBe("0");
+  });
+
   it("has its settings behind the gear, with the folder and updates", async () => {
     store.set("chat.agentMode", "1");
     h.pickFolder.mockRejectedValue(new Error("no permission"));

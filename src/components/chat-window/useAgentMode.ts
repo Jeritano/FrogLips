@@ -54,9 +54,10 @@ function useAgentAvailable(status: ServerStatus | null): boolean {
 /**
  * Agent mode, remembered between starts. It is off while the active model
  * cannot use tools, so a send never silently becomes a plain reply, and back
- * on with the next model that can: only the button changes what is remembered.
+ * on with the next model that can: only the button and the setup wizard's
+ * handoff change what is remembered.
  *
- * `onFirstRun` is called once the setup wizard's handoff has switched it on.
+ * `onFirstRun` is called once that handoff has switched it on.
  */
 export function useAgentMode(
   status: ServerStatus | null,
@@ -87,6 +88,7 @@ export function useAgentMode(
   useEffect(() => {
     if (!firstRunArmed || !agentAvailable) return;
     setFirstRunArmed(false);
+    localStorage.setItem("chat.agentMode", "1");
     setAgentMode(true);
     startFirstRun();
   }, [firstRunArmed, agentAvailable, startFirstRun]);
