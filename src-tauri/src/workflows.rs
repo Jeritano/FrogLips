@@ -994,9 +994,65 @@ fn schedule_is_due_with(
     }
 }
 
-/// Tauri event name emitted when a scheduled card is due. Payload shape:
-/// `{ "workflow_id": i64, "card_id": string }`.
+/// Tauri event name emitted when a scheduled card is due. Payload: [`Trigger`].
 pub const TRIGGER_EVENT: &str = "workflow-trigger";
+
+/// A due card the window has been told about.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct Trigger {
+    workflow_id: i64,
+    card_id: String,
+    fired_at: i64,
+}
+
+/// Triggers the window has not taken yet, by card key. A card's fire time goes
+/// to disk only when the window takes its trigger ([`trigger_taken`]), so a run
+/// that was due when the app quit is due again at the next start; until then
+/// every scan sends the trigger again.
+#[derive(Debug, Default)]
+struct Waiting(std::collections::BTreeMap<String, Trigger>);
+
+impl Waiting {
+    fn add(&mut self, key: String, trigger: Trigger) {
+        self.0.insert(key, trigger);
+    }
+
+    /// Ends the wait for a trigger, unless the card came due again since. Gives
+    /// what is to be stored, or None when nothing waited.
+    fn take(
+        &mut self,
+        workflow_id: i64,
+        card_id: &str,
+        fired_at: i64,
+    ) -> Option<(String, i64, i64)> {
+        let key = card_key(workflow_id, card_id);
+        if self.0.get(&key)?.fired_at <= fired_at {
+            self.0.remove(&key);
+        }
+        Some((key, workflow_id, fired_at))
+    }
+}
+
+static WAITING: std::sync::Mutex<Waiting> =
+    std::sync::Mutex::new(Waiting(std::collections::BTreeMap::new()));
+
+fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
+    WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn card_key(workflow_id: i64, card_id: &str) -> String {
+    format!("{workflow_id}:{card_id}")
+}
+
+/// The window has started, or refused, the run of a trigger.
+pub fn trigger_taken(workflow_id: i64, card_id: &str, fired_at: i64) {
+    let row = waiting().take(workflow_id, card_id, fired_at);
+    if let Some(row) = row {
+        warn_if_persist_batch_failed(&[row]);
+    }
+}
 
 /// How often the scheduler scans all workflows for due cards.
 const SCAN_INTERVAL_SECS: u64 = 30;
@@ -1015,7 +1071,7 @@ const IDLE_PRUNE_EVERY_N_SCANS: u64 = 20;
 struct CardStep {
     /// A first fire time to record, so the card is not due for the past.
     seed: Option<i64>,
-    /// Emit the trigger and record the card as fired now.
+    /// Send the trigger and count the card as fired now.
     fire: bool,
 }
 
@@ -1045,7 +1101,7 @@ fn card_step(
     CardStep { seed, fire }
 }
 
-/// The window that starts scheduled runs. Events sent without it are lost.
+/// The window that starts scheduled runs.
 const RUNNER_WINDOW: &str = "main";
 
 /// A workflow's extracted schedule, cached so the hot scan does not re-parse the
@@ -1143,7 +1199,7 @@ fn scheduler_scan(
     // Resolve the machine's local UTC offset once for this scan so `daily
     // HH:MM` cards fire at the user's local wall-clock time, not UTC.
     let tz_offset = local_utc_offset_secs(now);
-    // Batch this tick's seed + fire upserts into one transaction (see
+    // Batch this tick's seeds into one transaction (see
     // `persist_card_last_fired_batch`) instead of an upsert per card.
     let mut pending_persist: Vec<(String, i64, i64)> = Vec::new();
 
@@ -1161,9 +1217,8 @@ fn scheduler_scan(
         // shutdown was requested mid-flight. `start_scheduler` only checks the
         // flag at the loop top and after the `select!`, so without this an
         // in-progress scan over a large workflow set would keep emitting
-        // triggers during teardown. We break (not return) so the cards already
-        // marked fired this tick still get their batched persist below —
-        // otherwise they'd lack a disk record and could re-fire after restart.
+        // triggers during teardown. We break (not return) so the seeds of this
+        // tick still get their batched persist below.
         if crate::is_shutting_down() {
             scan_complete = false;
             break;
@@ -1211,8 +1266,11 @@ fn scheduler_scan(
 
         for (card_id, sched) in &entry.cards {
             let sched = *sched;
-            let key = format!("{}:{}", row.id, card_id);
+            let key = card_key(row.id, card_id);
             seen.insert(key.clone());
+            if edited.contains(card_id) {
+                waiting().0.remove(&key);
+            }
 
             let last = last_fired.get(&key).copied();
             let fresh = last.is_none() || edited.contains(card_id);
@@ -1225,9 +1283,10 @@ fn scheduler_scan(
                 tz_offset,
                 local_wall_to_unix,
             );
-            // Seeds and fires are persisted so a restart does not reset a
-            // window or fire a `daily HH:MM` card twice in a day. If the
-            // write fails the in-memory mark still holds for this process.
+            // Seeds are persisted so a restart does not reset a window; a fire
+            // is persisted when the window takes it, so a restart does not run
+            // a `daily HH:MM` card twice in a day. If a write fails the
+            // in-memory mark still holds for this process.
             if let Some(seed) = step.seed {
                 last_fired.insert(key.clone(), seed);
                 pending_persist.push((key.clone(), row.id, seed));
@@ -1235,27 +1294,17 @@ fn scheduler_scan(
 
             if step.fire {
                 last_fired.insert(key.clone(), now);
-                pending_persist.push((key, row.id, now));
-                // RACE (LOW): `row` is a snapshot from the start of this scan; a
-                // concurrent `delete_workflow` could remove the workflow between
-                // the snapshot and this emit. That is benign — `app.emit`
-                // serializes a JSON payload and never panics on a stale id, and
-                // the frontend `workflow-trigger` handler already no-ops when
-                // the workflow is missing or its graph fails to parse. We
-                // deliberately do NOT re-query existence here: a re-check would
-                // add a DB round-trip on the hot path to close a window that the
-                // frontend already tolerates.
-                let _ = app.emit(
-                    TRIGGER_EVENT,
-                    serde_json::json!({ "workflow_id": row.id, "card_id": card_id }),
-                );
+                let trigger = Trigger {
+                    workflow_id: row.id,
+                    card_id: card_id.clone(),
+                    fired_at: now,
+                };
+                waiting().add(key, trigger);
             }
         }
     }
 
-    // Always flush this tick's seeds + fires, even on an early shutdown break:
-    // cards we already marked fired in-memory must get a disk record or they
-    // could re-fire after restart.
+    // Flushed on an early shutdown break too.
     warn_if_persist_batch_failed(&pending_persist);
 
     // The remaining bookkeeping keys off the fully-populated `seen`/`live_ids`
@@ -1274,6 +1323,19 @@ fn scheduler_scan(
             .cloned(),
     );
 
+    // Every trigger still waiting goes out, new or not: the window may have
+    // been loading when it was sent before. It ignores one it already has.
+    let due: Vec<Trigger> = {
+        let mut waiting = waiting();
+        waiting.0.retain(|key, _| seen.contains(key));
+        waiting.0.values().cloned().collect()
+    };
+    if listening {
+        for trigger in &due {
+            let _ = app.emit(TRIGGER_EVENT, trigger);
+        }
+    }
+
     // Drop cache entries for workflows that no longer exist so the cache can't
     // grow unbounded across a long app session.
     cache.retain(|id, _| live_ids.contains(id));
@@ -1285,7 +1347,7 @@ fn scheduler_scan(
     let cards_disappeared = last_fired.len() != before;
 
     // Prune the persisted table only when something actually changed (a card
-    // fired/was seeded, or the live-card set shrank) or periodically when idle.
+    // was seeded, or the live-card set shrank) or periodically when idle.
     // In steady state this avoids a full-table scan + delete loop every 30s.
     *scans_since_prune += 1;
     let changed = !pending_persist.is_empty() || cards_disappeared;
@@ -2454,6 +2516,27 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(remaining, vec!["1:new".to_string()]);
+    }
+
+    #[test]
+    fn a_trigger_waits_until_the_window_takes_it() {
+        let trigger = |fired_at| Trigger {
+            workflow_id: 1,
+            card_id: "c:1".into(),
+            fired_at,
+        };
+        let mut waiting = Waiting::default();
+        assert_eq!(waiting.take(1, "c:1", 100), None);
+        waiting.add(card_key(1, "c:1"), trigger(100));
+        assert_eq!(
+            waiting.take(1, "c:1", 100),
+            Some(("1:c:1".to_string(), 1, 100))
+        );
+        assert!(waiting.0.is_empty());
+        // Due again before the first was taken: the newer one still waits.
+        waiting.add(card_key(1, "c:1"), trigger(200));
+        assert!(waiting.take(1, "c:1", 100).is_some());
+        assert_eq!(waiting.0.len(), 1);
     }
 
     #[test]

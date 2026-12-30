@@ -2,6 +2,8 @@
 export interface WorkflowTriggerPayload {
   workflow_id: number;
   card_id: string;
+  /** Unix seconds. The scheduler sends a trigger again until it is taken. */
+  fired_at: number;
 }
 
 /** Narrow an arbitrary event payload to a `WorkflowTriggerPayload`. */
@@ -25,5 +27,12 @@ export function parseWorkflowTrigger(
   if (typeof p.card_id !== "string" || p.card_id.length === 0) {
     return null;
   }
-  return { workflow_id: p.workflow_id, card_id: p.card_id };
+  if (typeof p.fired_at !== "number" || !Number.isInteger(p.fired_at)) {
+    return null;
+  }
+  return {
+    workflow_id: p.workflow_id,
+    card_id: p.card_id,
+    fired_at: p.fired_at,
+  };
 }

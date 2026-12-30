@@ -252,6 +252,7 @@ commands.allow = [
   "web_proxy_status",
   "workflow_delete",
   "workflow_get",
+  "workflow_trigger_taken",
   "workflow_list",
   "workflow_run_record",
   "workflow_runs_list",

@@ -1846,6 +1846,8 @@ export const api = {
   workflowList: () => invoke<RawWorkflow[]>("workflow_list"),
   workflowGet: (id: number) =>
     invoke<RawWorkflow | null>("workflow_get", { id }),
+  workflowTriggerTaken: (workflowId: number, cardId: string, firedAt: number) =>
+    invoke<void>("workflow_trigger_taken", { workflowId, cardId, firedAt }),
   workflowSave: (id: number | null, name: string, graphJson: string) =>
     invoke<number>("workflow_save", { id, name, graphJson }),
   workflowDelete: (id: number) => invoke<void>("workflow_delete", { id }),

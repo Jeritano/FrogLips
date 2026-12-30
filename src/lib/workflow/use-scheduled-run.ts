@@ -42,17 +42,43 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
   statusRef.current = status;
   // Flows that came due while another run was going; each starts after it.
   const waiting = useRef<WorkflowTriggerPayload[]>([]);
-  const starting = useRef(false);
+  const starting = useRef<WorkflowTriggerPayload | null>(null);
+  // When each card's last taken trigger fired. The scheduler sends a trigger
+  // until it hears it was taken, so one may arrive again.
+  const taken = useRef(new Map<string, number>());
+
+  /** The run was started or refused: the scheduler may record it. */
+  const take = (trigger: WorkflowTriggerPayload): void => {
+    taken.current.set(cardKey(trigger), trigger.fired_at);
+    api
+      .workflowTriggerTaken(
+        trigger.workflow_id,
+        trigger.card_id,
+        trigger.fired_at,
+      )
+      .catch((err: unknown) =>
+        logDiag({
+          level: "warn",
+          source: "workflow-schedule",
+          message: "could not record a scheduled run",
+          detail: err,
+        }),
+      );
+  };
 
   const startNext = useEvent(async (): Promise<void> => {
-    if (starting.current || run.runningWorkflowId !== null) return;
+    if (starting.current !== null || run.runningWorkflowId !== null) return;
     const trigger = waiting.current.shift();
     if (!trigger) return;
-    starting.current = true;
+    starting.current = trigger;
     let started = false;
     try {
-      started = await startTriggered(trigger);
+      const outcome = await startTriggered(trigger);
+      started = outcome !== "refused";
+      if (outcome === "busy") waiting.current.unshift(trigger);
+      else take(trigger);
     } catch (err) {
+      take(trigger);
       logDiag({
         level: "warn",
         source: "workflow-schedule",
@@ -60,18 +86,21 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
         detail: err,
       });
     } finally {
-      starting.current = false;
+      starting.current = null;
     }
     if (!started) void startNext();
   });
 
-  /** False when this flow cannot run and the next one may go. */
+  /** "refused": this flow cannot run and the next one may go. "busy": another
+   *  run got in first, and this one waits for it to end. */
   const startTriggered = useEvent(
-    async (trigger: WorkflowTriggerPayload): Promise<boolean> => {
+    async (
+      trigger: WorkflowTriggerPayload,
+    ): Promise<"started" | "refused" | "busy"> => {
       // Always derive from the persisted graph, never from any open editor
       // buffer (the triggered flow may not be the one on screen).
       const raw = await api.workflowGet(trigger.workflow_id);
-      if (!raw) return false;
+      if (!raw) return "refused";
       const wf = parseWorkflow(raw);
       // The runner and the run context check all of this again. Doing it here
       // keeps a flow that cannot run from replacing the last run on screen.
@@ -85,7 +114,7 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
           wf.name,
           err instanceof Error ? err.message : String(err),
         );
-        return false;
+        return "refused";
       }
 
       // Model-coverage gate: a card without its own model needs a loaded
@@ -100,7 +129,7 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
           wf.name,
           `${missing.length} card(s) have no model and none is loaded.`,
         );
-        return false;
+        return "refused";
       }
 
       const opts: Omit<RunWorkflowOptions, "signal" | "workflowId"> = {
@@ -123,9 +152,7 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
             signal,
           }),
       });
-      // Another run got in first; this one waits for it to end.
-      if (!accepted) waiting.current.unshift(trigger);
-      return true;
+      return accepted ? "started" : "busy";
     },
   );
 
@@ -135,12 +162,14 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
       (e) => {
         const trigger = parseWorkflowTrigger(e.payload);
         if (!trigger) return;
-        const known = waiting.current.some(
-          (t) =>
-            t.workflow_id === trigger.workflow_id &&
-            t.card_id === trigger.card_id,
+        const key = cardKey(trigger);
+        if ((taken.current.get(key) ?? -Infinity) >= trigger.fired_at) return;
+        const queued = [starting.current, ...waiting.current].find(
+          (t) => t !== null && cardKey(t) === key,
         );
-        if (!known) waiting.current.push(trigger);
+        // One run for a card that came due more than once while it waited.
+        if (queued) queued.fired_at = trigger.fired_at;
+        else waiting.current.push(trigger);
         void startNext();
       },
       [startNext],
@@ -150,6 +179,10 @@ function useScheduledWorkflowTrigger(status: ServerStatus | null): void {
   useEffect(() => {
     if (run.runningWorkflowId === null) void startNext();
   }, [run.runningWorkflowId, startNext]);
+}
+
+function cardKey(trigger: WorkflowTriggerPayload): string {
+  return `${trigger.workflow_id}:${trigger.card_id}`;
 }
 
 /**

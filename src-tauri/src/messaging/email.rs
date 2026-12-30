@@ -21,7 +21,6 @@
 //! as an automatic reply. `ctx.token` / `token` is the account PASSWORD; the
 //! username + host/port config come from `ctx.fields` / `fields`.
 
-use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -45,7 +44,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 use super::mail_auth::{self, AuthVerdict};
-use super::{accept, bump_blocked, emit, set_error, set_username, GwCtx};
+use super::{accept, bump_blocked, emit_mail, set_error, set_username, GwCtx};
 
 /// How long to wait between IMAP polls.
 const POLL_SECS: u64 = 20;
@@ -85,10 +84,6 @@ const MAX_TRIES: u32 = 3;
 
 /// The message currently being retried: (cursor prefix, UID, failed tries).
 static RETRY: Lazy<Mutex<Option<(String, u32, u32)>>> = Lazy::new(|| Mutex::new(None));
-
-/// Reply threading data per sender address (lowercase): (Message-ID, Subject).
-type ReplyCtx = HashMap<String, (Option<String>, String)>;
-static REPLY_CTX: Lazy<Mutex<ReplyCtx>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn field_str(fields: &Value, key: &str) -> Option<String> {
     fields
@@ -598,10 +593,43 @@ fn mime_markers(raw: &[u8]) -> usize {
     count_ci(&lower, b"multipart") + count_ci(&lower, b"message/")
 }
 
+/// Renames the types that make the parser open a mail inside this one, so it
+/// stays a plain attachment. Its text is not read anyway, and the parser copies
+/// the whole rest of the mail for every level it opens. The type is on the
+/// first line of its header, where the parser looks for it.
+fn keep_inner_mail_closed(raw: &mut [u8]) {
+    const NAME: &[u8] = b"content-type";
+    const INNER: [(&[u8], &[u8], &[u8]); 3] = [
+        (b"message", b"rfc822", b"rfc-82"),
+        (b"message", b"global", b"glob-l"),
+        (b"multipart", b"digest", b"dig-st"),
+    ];
+    let find = |hay: &[u8], needle: &[u8]| {
+        hay.windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle))
+    };
+    for line in raw.split_mut(|b| *b == b'\n') {
+        let Some(at) = find(line, NAME) else { continue };
+        let value = &mut line[at + NAME.len()..];
+        for (kind, sub, closed) in INNER {
+            let Some(start) = find(value, kind) else {
+                continue;
+            };
+            let mut from = start + kind.len();
+            while let Some(hit) = find(&value[from..], sub) {
+                let end = from + hit + sub.len();
+                value[from + hit..end].copy_from_slice(closed);
+                from = end;
+            }
+        }
+    }
+}
+
 /// Plain-text body of a raw message. Runs on the parse thread; the parsed
 /// tree is also dropped there.
-fn body_text_of(raw: &[u8]) -> Option<String> {
-    let m = MessageParser::default().parse(raw)?;
+fn body_text_of(raw: &mut [u8]) -> Option<String> {
+    keep_inner_mail_closed(raw);
+    let m = MessageParser::default().parse(&*raw)?;
     let text = m
         .body_text(0)
         .map(|c| c.trim().chars().take(MAX_BODY_CHARS).collect::<String>())
@@ -611,7 +639,7 @@ fn body_text_of(raw: &[u8]) -> Option<String> {
 
 /// Parse a message body on a dedicated large-stack thread with a time budget.
 /// Panics, deep nesting and slow inputs become an error for this message only.
-async fn parse_body(raw: Vec<u8>) -> Result<String, String> {
+async fn parse_body(mut raw: Vec<u8>) -> Result<String, String> {
     if mime_markers(&raw) > MAX_MIME_MARKERS {
         return Err("it has too many MIME parts".into());
     }
@@ -631,7 +659,7 @@ async fn parse_body(raw: Vec<u8>) -> Result<String, String> {
                 }
             }
             let _done = Done;
-            let r = std::panic::catch_unwind(AssertUnwindSafe(|| body_text_of(&raw)));
+            let r = std::panic::catch_unwind(AssertUnwindSafe(|| body_text_of(&mut raw)));
             drop(raw);
             let _ = tx.send(r.map_err(|_| ()));
         });
@@ -766,14 +794,6 @@ fn retry_exhausted(prefix: &str, uid: u32) -> bool {
 
 fn clear_retry() {
     *RETRY.lock() = None;
-}
-
-fn remember_reply(from_lc: &str, message_id: Option<String>, subject: &str) {
-    let mut m = REPLY_CTX.lock();
-    if m.len() > 256 {
-        m.clear();
-    }
-    m.insert(from_lc.to_string(), (message_id, subject.to_string()));
 }
 
 struct Account {
@@ -1059,7 +1079,6 @@ async fn poll_once(
         clear_retry();
         handled.record(&msg.replay_keys, super::now_unix());
         mark_seen(&mut session, uid).await;
-        remember_reply(&msg.from_lc, msg.message_id.clone(), &msg.subject);
         let subject = if msg.subject.is_empty() {
             "(no subject)"
         } else {
@@ -1067,7 +1086,11 @@ async fn poll_once(
         };
         let text = format!("Subject: {subject}\n\n{text}");
         // target == original-case reply address so send() routes the answer back.
-        emit(ctx, &msg.from, &msg.from, &msg.from_name, &text, true);
+        let thread = MailThread {
+            message_id: msg.message_id.clone(),
+            subject: msg.subject.clone(),
+        };
+        emit_mail(ctx, &msg.from, &msg.from_name, &text, thread);
         out.accepted += 1;
     }
 
@@ -1237,7 +1260,20 @@ async fn smtp_deliver(
     Ok(())
 }
 
-pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Result<(), String> {
+/// What a reply needs from the mail it answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MailThread {
+    pub message_id: Option<String>,
+    pub subject: String,
+}
+
+pub(super) async fn send(
+    token: &str,
+    fields: &Value,
+    target: &str,
+    text: &str,
+    thread: &MailThread,
+) -> Result<(), String> {
     let smtp_host = field_str(fields, "smtp_host").ok_or("smtp_host not set")?;
     let smtp_port = field_port(fields, "smtp_port", 465);
     let username = field_str(fields, "username").ok_or("username not set")?;
@@ -1249,16 +1285,11 @@ pub async fn send(token: &str, fields: &Value, target: &str, text: &str) -> Resu
         .parse()
         .map_err(|e| format!("bad recipient {target}: {e}"))?;
 
-    let (orig_id, orig_subject) = REPLY_CTX
-        .lock()
-        .get(&target.to_lowercase())
-        .cloned()
-        .unwrap_or((None, String::new()));
     let email = build_reply(
         from,
         to,
-        &orig_subject,
-        orig_id.as_deref(),
+        &thread.subject,
+        thread.message_id.as_deref(),
         text.to_string(),
     )?;
 
@@ -1771,23 +1802,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deep_nesting_inside_the_cap_is_parsed_off_thread() {
-        // Nesting hidden in an encoded part escapes the marker count; the
-        // large-stack thread still frees it without overflowing.
+    async fn a_mail_inside_this_one_stays_closed() {
         use base64::Engine;
+        use mail_parser::PartType;
+        // Nesting hidden in an encoded part escapes the marker count.
         let mut inner = Vec::new();
-        for _ in 0..20_000 {
+        for _ in 0..50 {
             inner.extend_from_slice(b"Content-Type:message/rfc822\r\n\r\n");
         }
         inner.extend_from_slice(b"Subject: deep\r\n\r\nbottom\r\n");
         let b64 = base64::engine::general_purpose::STANDARD.encode(&inner);
-        let mut raw = b"From: owner@example.org\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
-        for line in b64.as_bytes().chunks(76) {
-            raw.extend_from_slice(line);
-            raw.extend_from_slice(b"\r\n");
+        let mail = |kind: &str| {
+            format!(
+                "From: owner@example.org\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nread this message\r\n\
+                 --b\r\n{kind}\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--b--\r\n"
+            )
+            .into_bytes()
+        };
+        let opened = |raw: &[u8]| {
+            let m = MessageParser::default().parse(raw).unwrap();
+            m.parts
+                .iter()
+                .any(|p| matches!(p.body, PartType::Message(_)))
+        };
+        for kind in [
+            "Content-Type: message/rfc822",
+            "content-type:MESSAGE/RFC822; name=x",
+            "Content-Type : message (a note) / (another) global",
+            "Content-Type: (message) message/rfc822",
+        ] {
+            let mut raw = mail(kind);
+            assert!(opened(&raw), "{kind}");
+            keep_inner_mail_closed(&mut raw);
+            assert!(!opened(&raw), "{kind}");
+            assert_eq!(
+                parse_body(mail(kind)).await.unwrap(),
+                "read this message",
+                "{kind}"
+            );
         }
-        assert!(raw.len() < MAX_MESSAGE_BYTES as usize);
-        assert!(parse_body(raw).await.is_ok());
+        // Every part of a digest is a mail unless it says otherwise.
+        let mut digest = String::from_utf8(mail("X-Part: mail"))
+            .unwrap()
+            .replace("multipart/mixed", "multipart/digest")
+            .into_bytes();
+        assert!(opened(&digest));
+        keep_inner_mail_closed(&mut digest);
+        assert!(!opened(&digest));
+    }
+
+    #[test]
+    fn only_a_type_header_is_changed() {
+        let text =
+            b"Subject: rfc822 digest\r\nContent-Type: text/plain\r\n\r\nA message, global.\r\n";
+        let mut raw = text.to_vec();
+        keep_inner_mail_closed(&mut raw);
+        assert_eq!(raw, text);
     }
 
     #[tokio::test]

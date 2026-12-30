@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
     }) => true,
   ),
   workflowGet: vi.fn(),
+  taken: vi.fn(async (_id: number, _card: string, _at: number) => undefined),
   startServer: vi.fn(async () => undefined),
   workspaceStatus: vi.fn(async () => ({
     workspace_root: "/proj" as string | null,
@@ -38,6 +39,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../../tauri-api", () => ({
   api: {
     workflowGet: h.workflowGet,
+    workflowTriggerTaken: h.taken,
     startServer: h.startServer,
     agentWorkspaceStatus: h.workspaceStatus,
     agentShowNotification: h.notify,
@@ -105,10 +107,10 @@ async function mount() {
   });
 }
 
-async function fireTrigger() {
+async function fireTrigger(fired_at = 100) {
   await act(async () => {
     h.handlers["workflow-trigger"]?.({
-      payload: { workflow_id: 1, card_id: "c1" },
+      payload: { workflow_id: 1, card_id: "c1", fired_at },
     });
   });
   await settle();
@@ -129,6 +131,7 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
   beforeEach(() => {
     for (const k of Object.keys(h.handlers)) delete h.handlers[k];
     h.start.mockClear();
+    h.taken.mockClear();
     h.workflowGet.mockReset();
     h.parseWorkflow.mockReset();
     h.resolveLinearOrder.mockReset();
@@ -184,11 +187,44 @@ describe("ScheduledWorkflowRunner (app-level workflow-trigger listener)", () => 
     expect(h.start).toHaveBeenCalledTimes(1);
   });
 
+  it("tells the scheduler when the run starts, not while it waits", async () => {
+    h.runningWorkflowId = 7;
+    seed([card()]);
+    await mount();
+    await fireTrigger(100);
+    await fireTrigger(130);
+    expect(h.taken).not.toHaveBeenCalled();
+    h.runningWorkflowId = null;
+    await act(async () => {
+      root.render(<ScheduledWorkflowRunner status={STATUS} />);
+    });
+    await settle();
+    expect(h.start).toHaveBeenCalledTimes(1);
+    expect(h.taken.mock.calls).toEqual([[1, "c1", 130]]);
+  });
+
+  it("starts a trigger that is sent again only once", async () => {
+    seed([card()]);
+    await mount();
+    await fireTrigger(100);
+    await fireTrigger(100);
+    expect(h.start).toHaveBeenCalledTimes(1);
+    await fireTrigger(4000);
+    expect(h.start).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells the scheduler about a run it refused", async () => {
+    seed([card({ needsReview: true })]);
+    await mount();
+    await fireTrigger(100);
+    expect(h.taken.mock.calls).toEqual([[1, "c1", 100]]);
+  });
+
   it("refuses a card approved for another folder, and says so once", async () => {
     seed([card({ armedWorkspace: "/other" })]);
     await mount();
-    await fireTrigger();
-    await fireTrigger();
+    await fireTrigger(100);
+    await fireTrigger(200);
     expect(h.start).not.toHaveBeenCalled();
     expect(h.startServer).not.toHaveBeenCalled();
     expect(h.notify).toHaveBeenCalledTimes(1);

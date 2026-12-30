@@ -16,6 +16,21 @@ pub async fn workflow_get(id: i64) -> Result<workflows::Workflow, String> {
     blocking(move || workflows::get_workflow(id)).await
 }
 
+/// The window has started, or refused, the run a `workflow-trigger` event asked
+/// for, so the card's time is recorded and the event is not sent again.
+#[tauri::command]
+pub async fn workflow_trigger_taken(
+    workflow_id: i64,
+    card_id: String,
+    fired_at: i64,
+) -> Result<(), String> {
+    blocking(move || {
+        workflows::trigger_taken(workflow_id, &card_id, fired_at);
+        Ok(())
+    })
+    .await
+}
+
 /// Insert (when `id` is `null`) or update a workflow. `graph_json` must parse
 /// as a `{ cards, edges }` object of the shared shape; malformed input is
 /// rejected. Returns the workflow id.

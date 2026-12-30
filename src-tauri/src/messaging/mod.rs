@@ -104,6 +104,8 @@ struct Opened {
     /// It came as a direct message. False for a group room, where everyone
     /// in the room reads the reply.
     direct: bool,
+    /// For a mail: what the reply is threaded on.
+    mail: Option<email::MailThread>,
 }
 
 /// Install the process-wide rustls provider once, before any networking, so
@@ -511,6 +513,7 @@ fn note_opened(r: &mut Registry, conversation: String, now: i64, is_direct: bool
             conversation,
             at: now,
             direct: is_direct,
+            mail: None,
         },
     );
     id
@@ -558,13 +561,9 @@ pub fn emit(
     text: &str,
     is_direct: bool,
 ) {
-    let event = {
-        let mut r = REG.lock();
-        if let Some(s) = r.status.get_mut(&ctx.channel) {
-            s.messages_accepted += 1;
-        }
+    publish(ctx, |r| {
         open_message(
-            &mut r,
+            r,
             &ctx.channel,
             target,
             sender,
@@ -572,6 +571,36 @@ pub fn emit(
             text,
             is_direct,
         )
+    });
+}
+
+/// [`emit`] for a mail. The reply is threaded on this mail, whatever else its
+/// sender writes meanwhile.
+fn emit_mail(ctx: &GwCtx, from: &str, name: &str, text: &str, thread: email::MailThread) {
+    publish(ctx, |r| open_mail(r, from, name, text, thread));
+}
+
+fn open_mail(
+    r: &mut Registry,
+    from: &str,
+    name: &str,
+    text: &str,
+    thread: email::MailThread,
+) -> Inbound {
+    let event = open_message(r, "email", from, from, name, text, true);
+    if let Some(opened) = r.open.get_mut(&event.reply_to) {
+        opened.mail = Some(thread);
+    }
+    event
+}
+
+fn publish(ctx: &GwCtx, open: impl FnOnce(&mut Registry) -> Inbound) {
+    let event = {
+        let mut r = REG.lock();
+        if let Some(s) = r.status.get_mut(&ctx.channel) {
+            s.messages_accepted += 1;
+        }
+        open(&mut r)
     };
     let _ = ctx.app.emit("messaging://inbound", event);
 }
@@ -1031,7 +1060,10 @@ async fn deliver(
         "discord" => discord::send(token, fields, target, &safe).await,
         "slack" => slack::send(token, fields, target, &safe).await,
         "mattermost" => mattermost::send(token, fields, target, &safe).await,
-        "email" => email::send(token, fields, target, &safe).await,
+        "email" => {
+            let thread = opened.mail.unwrap_or_default();
+            email::send(token, fields, target, &safe, &thread).await
+        }
         other => Err(format!("unknown channel: {other}")),
     };
     res.map_err(|e| scrub(&e, &secret_pieces(token)))
@@ -1361,6 +1393,24 @@ mod tests {
         assert_eq!(v["isDirect"], serde_json::json!(true));
         // Ids are not a counter alone.
         assert!(dm.reply_to.len() > 32, "{}", dm.reply_to);
+    }
+
+    #[test]
+    fn two_mails_from_one_sender_are_each_answered_on_their_own_thread() {
+        let mut r = Registry::default();
+        let mut mail = |id: &str, subject: &str| {
+            let thread = email::MailThread {
+                message_id: Some(id.into()),
+                subject: subject.into(),
+            };
+            open_mail(&mut r, "me@example.com", "Me", "hi", thread).reply_to
+        };
+        let first = mail("1@example.com", "Report");
+        let second = mail("2@example.com", "Lunch");
+        let thread = |id: &str| r.open[id].mail.clone().unwrap();
+        assert_eq!(thread(&first).message_id.as_deref(), Some("1@example.com"));
+        assert_eq!(thread(&first).subject, "Report");
+        assert_eq!(thread(&second).subject, "Lunch");
     }
 
     #[test]

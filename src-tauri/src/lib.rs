@@ -938,6 +938,7 @@ pub fn run() {
             commands::data::import_data,
             commands::workflows::workflow_list,
             commands::workflows::workflow_get,
+            commands::workflows::workflow_trigger_taken,
             commands::workflows::workflow_save,
             commands::workflows::workflow_delete,
             commands::workflows::workflow_run_record,
