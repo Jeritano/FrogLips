@@ -13,3 +13,20 @@ export function findModelBackend(
   const hit = models.find((m) => m.id === id);
   return hit ? hit.backend : null;
 }
+
+/** A model as its option reads: its name and where it runs. */
+export function modelLabel(id: string, backend: string | null): string {
+  if (!backend) return `${id} (pinned)`;
+  return `${id} (${backend === "native" ? "built-in engine" : backend})`;
+}
+
+/** Whether the list has this model on this backend. */
+export function isListed(
+  models: ModelEntry[],
+  id: string,
+  backend: string | null,
+): boolean {
+  return models.some(
+    (m) => m.id === id && (!backend || m.backend === backend),
+  );
+}
