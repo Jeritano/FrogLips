@@ -64,7 +64,10 @@ impl Job {
     /// Runs in the child only.
     fn run(self, input: &[u8]) -> Result<Vec<u8>, String> {
         match self {
+            // The converter copies a link's address as it stands. No character
+            // that steers a terminal may come along (RUSTSEC-2026-0736).
             Job::HtmlText => html2text::from_read(input, 100)
+                .map(|text| text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', ""))
                 .map(String::into_bytes)
                 .map_err(|e| e.to_string()),
             Job::PdfText => pdf_extract::extract_text_from_mem(input)
@@ -583,6 +586,21 @@ pub(crate) mod tests {
         let parsed = html(page).unwrap();
         assert_eq!(parsed.total_len, direct.len() as u64);
         assert_eq!(parsed.into_text(), direct);
+    }
+
+    #[test]
+    fn links_stay_usable_and_carry_no_control_characters() {
+        let text = html(
+            "<p>\u{1b}[2Jhi <a href=\"/item?id=5&amp;p=2#top\">one</a> \
+             <a href=\"/x\u{1b}]0;title\u{7}\u{9b}31m\">two</a>",
+        )
+        .unwrap()
+        .into_text();
+        assert!(text.contains("/item?id=5&p=2#top"), "{text:?}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
     }
 
     #[test]

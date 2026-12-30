@@ -40,6 +40,11 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 - A long conversation no longer runs into a time limit while a model on this Mac
   is still reading it.
 
+### Security
+
+- Control characters hidden in a web page's links no longer reach the text of the
+  page (RUSTSEC-2026-0736, published on 2026-12-29).
+
 ## [0.14.42] — 2026-12-25
 
 Every source file was read from start to end, and nearly all of the faults found

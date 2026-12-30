@@ -24,6 +24,7 @@ ignore = [
   { id = "RUSTSEC-2026-0546", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
   { id = "RUSTSEC-2026-0547", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
   { id = "RUSTSEC-2026-0548", reason = "zip 7.4 via candle-core 0.10.2 (pinned by mistralrs-core 0.8.1); built with no features, read-only by_name, never extracts. See .cargo/audit.toml. Remove when mistralrs moves to candle >= 0.11." },
+  { id = "RUSTSEC-2026-0736", reason = "html2text: our copy (0.13) has every control character removed from its text in parse_helper.rs, and the fixed 0.17.5 breaks the links of a page; 0.16.7 via mistralrs-core 0.8.1 is used only by its own web search, which Froglips never turns on. See .cargo/audit.toml." },
 ]
 
 [licenses]

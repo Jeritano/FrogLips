@@ -10,6 +10,16 @@
 #     it never extracts or uses ZipStreamReader, so the extraction / path /
 #     symlink / permission advisories (0367 0368 0369 0429 0546 0548) don't apply.
 # REMOVE these ignores when mistralrs-core ships on candle >= 0.11.
+#
+# Ignored: html2text (0736): a link's address is copied into the text as it
+# stands, terminal escape sequences included.
+#   - Our own copy (0.13): parse_helper.rs removes every control character from
+#     the text, which is all the advisory is about (test:
+#     links_stay_usable_and_carry_no_control_characters). The fixed 0.17.5
+#     percent-encodes "?", "=", "&" and "#" in every link instead, so the links
+#     of a page no longer work. Move when a release keeps them intact.
+#   - 0.16.7 through mistralrs-core 0.8.1: used only by its own web search, which
+#     Froglips never turns on (web_search_options: None in mistralrs_backend.rs).
 # Mirrored in deny.toml [advisories].ignore.
 [advisories]
 ignore = [
@@ -21,4 +31,5 @@ ignore = [
   "RUSTSEC-2026-0546",
   "RUSTSEC-2026-0547",
   "RUSTSEC-2026-0548",
+  "RUSTSEC-2026-0736",
 ]
