@@ -1,5 +1,5 @@
 import type { ModelEntry } from "../../../types";
-import { findModelBackend } from "./models";
+import { findModelBackend, isListed, modelLabel } from "./models";
 
 /** Model dropdown that pins backend alongside the id (backend::id encoding),
  *  matching the main Model picker. Empty = inherit the card's model. */
@@ -41,13 +41,12 @@ export function NodeModelSelect({
         <option value="">Inherit card model</option>
         {models.map((m) => (
           <option key={`${m.backend}::${m.id}`} value={`${m.backend}::${m.id}`}>
-            {m.id} ({m.backend})
+            {modelLabel(m.id, m.backend)}
           </option>
         ))}
-        {model && !models.some((m) => m.id === model) && (
+        {model && !isListed(models, model, backend) && (
           <option value={`${backend ?? ""}::${model}`}>
-            {model}
-            {backend ? ` (${backend})` : " (pinned)"}
+            {modelLabel(model, backend)}
           </option>
         )}
       </select>

@@ -19,7 +19,7 @@ import { ModelParamsFields } from "./card-form/ModelParamsFields";
 import { NodeConfigEditor } from "./card-form/NodeConfigEditor";
 import { PromptFields } from "./card-form/PromptFields";
 import { RetryFields } from "./card-form/RetryFields";
-import { scheduleError, schedulePastWarning } from "./card-form/schedule";
+import { scheduleError } from "./card-form/schedule";
 import { SchedulePicker } from "./card-form/SchedulePicker";
 import { TestCardSection, type TestCard } from "./card-form/TestCardSection";
 import { ToolPicker } from "./card-form/ToolPicker";
@@ -96,11 +96,6 @@ export function CardForm({
       ? verifyCommandProblem(draft.nodeConfig?.verifyCmd?.trim())
       : null;
   const saveErr = schedErr ?? cmdErr;
-  // Soft, non-blocking notice for a past one-shot `at` datetime — surfaced as a
-  // hint, not the `wf-field-error` (which gates Save). A past one-shot just
-  // fires once on the next scheduler tick.
-  const schedWarn =
-    schedErr == null ? schedulePastWarning(draft.schedule ?? "") : null;
 
   function handleSave() {
     if (saveErr != null) return;
@@ -231,7 +226,6 @@ export function CardForm({
             <SchedulePicker
               schedule={draft.schedule ?? null}
               error={schedErr}
-              warning={schedWarn}
               onChange={setSchedule}
             />
             {draft.schedule && draft.unattended === true && (

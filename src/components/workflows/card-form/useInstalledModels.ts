@@ -17,7 +17,9 @@ export function useInstalledModels() {
       .listAllModels()
       .then((m) => {
         if (cancelled) return;
-        setModels([...m.mlx, ...m.ollama]);
+        // The built-in engine's models are in the MLX list too. They come last,
+        // so an older card without a backend keeps running where it did.
+        setModels([...m.mlx, ...m.ollama, ...(m.native ?? [])]);
         setModelsState("ok");
       })
       .catch(() => {

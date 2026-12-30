@@ -1,5 +1,5 @@
 import type { ModelEntry, WorkflowCard } from "../../../types";
-import { findModelBackend } from "./models";
+import { findModelBackend, isListed, modelLabel } from "./models";
 import type { ModelsState } from "./useInstalledModels";
 
 interface Props {
@@ -63,18 +63,17 @@ export function CardModelField({
             key={`${m.backend}::${m.id}`}
             value={`${m.backend}::${m.id}`}
           >
-            {m.id} ({m.backend})
+            {modelLabel(m.id, m.backend)}
           </option>
         ))}
         {/* Keep a pinned model selectable even if it's no longer in
             the installed list (e.g. a `*:cloud` tag, an MLX model
-            that was deleted, or a Novita-only model on a feature
-            branch). Encode with the card's existing backend so save
-            is non-destructive. */}
-        {model && !models.some((m) => m.id === model) && (
+            that was deleted, or one its engine can no longer load).
+            Encode with the card's existing backend so save is
+            non-destructive. */}
+        {model && !isListed(models, model, backend) && (
           <option value={`${backend ?? ""}::${model}`}>
-            {model}
-            {backend ? ` (${backend})` : " (pinned)"}
+            {modelLabel(model, backend)}
           </option>
         )}
       </select>

@@ -134,6 +134,64 @@ describe("CardForm: the card's model", () => {
     });
   });
 
+  describe("on the built-in engine", () => {
+    const names = (select: Field) =>
+      [...(select as HTMLSelectElement).options].map((o) => o.textContent);
+    const shown = (select: Field) =>
+      (select as HTMLSelectElement).selectedOptions[0].textContent;
+
+    // What the built-in engine can load is in the MLX list as well.
+    beforeEach(() =>
+      m.listAllModels.mockResolvedValue({
+        native: [{ id: "org/both", size_bytes: 1, backend: "native" }],
+        mlx: [
+          { id: "org/both", size_bytes: 1, backend: "mlx" },
+          { id: "org/mlx", size_bytes: 1, backend: "mlx" },
+        ],
+        ollama: [],
+      }),
+    );
+
+    it("can be picked, for the card and for its node", async () => {
+      await open(card({ nodeType: "critic" }));
+      expect(names(field("Model"))).toEqual([
+        "System default",
+        "org/both (mlx)",
+        "org/mlx (mlx)",
+        "org/both (built-in engine)",
+      ]);
+      await put(field("Model"), "native::org/both");
+      await put(field("Critic model"), "native::org/both");
+      expect(shown(field("Critic model"))).toBe("org/both (built-in engine)");
+      expect(await saved()).toMatchObject({
+        model: "org/both",
+        backend: "native",
+        nodeConfig: { criticModel: "org/both", criticBackend: "native" },
+      });
+    });
+
+    it("is not guessed for an older card that names no backend", async () => {
+      await open(card({ model: "org/both" }));
+      expect(await saved()).toMatchObject({
+        model: "org/both",
+        backend: "mlx",
+      });
+    });
+
+    it("is still shown when it can no longer load the model", async () => {
+      await open(
+        card({
+          model: "org/mlx",
+          backend: "native",
+          nodeType: "critic",
+          nodeConfig: { criticModel: "org/mlx", criticBackend: "native" },
+        }),
+      );
+      expect(shown(field("Model"))).toBe("org/mlx (built-in engine)");
+      expect(shown(field("Critic model"))).toBe("org/mlx (built-in engine)");
+    });
+  });
+
   it("says when the list is loading and when it could not be read", async () => {
     let fail!: (e: Error) => void;
     m.listAllModels.mockReturnValue(new Promise((_, no) => (fail = no)));
@@ -381,6 +439,16 @@ describe("CardForm: schedule", () => {
     expect(box.querySelector('[role="alert"]')!.textContent).toContain(
       "Use 'every 30m'",
     );
+  });
+
+  it("says once that it runs only while Froglips is open", async () => {
+    await open(card());
+    expect(box.textContent).not.toContain("while Froglips is open");
+    for (const schedule of ["daily 09:00", "every 30m"]) {
+      await open(card({ id: schedule, schedule }));
+      expect(box.textContent!.split("while Froglips is open")).toHaveLength(2);
+    }
+    expect(box.textContent).toContain("your Mac is awake");
   });
 
   it("says when the card runs next", async () => {
