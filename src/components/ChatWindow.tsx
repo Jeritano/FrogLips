@@ -17,17 +17,20 @@ import type { ConfirmContext } from "../lib/agent-loop/types";
 import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
 import type { UnsavedCode } from "../lib/unsaved-code";
 import type { ChatImage, Conversation, Memory, ServerStatus } from "../types";
-import { AgentSettingsPanel } from "./AgentSettingsPanel";
 import { AgentToolbar } from "./AgentToolbar";
 import { ChatInput } from "./ChatInput";
-import { CitationConfirmDialog } from "./CitationConfirmDialog";
 import { ContextMeter } from "./ContextMeter";
 import { ContextRolloverBanner } from "./ContextRolloverBanner";
 import { EmptyChatLanding } from "./EmptyChatLanding";
 import { ErrorBar } from "./ErrorBar";
-import { ParamsPanel } from "./ParamsPanel";
 import { ToolApprovalDialog } from "./ToolApprovalDialog";
-import { ToolHistory } from "./ToolHistory";
+import {
+  AgentSettingsPanel,
+  CitationConfirmDialog,
+  ParamsPanel,
+  preloadClickParts,
+  ToolHistory,
+} from "./chat-window/click-parts";
 import {
   CloudSendDialog,
   useCloudSendQuestion,
@@ -116,6 +119,7 @@ export function ChatWindow({
 }: Props) {
   // Badges and cloud checks below follow where the active model runs.
   useModelLocality(status);
+  useEffect(preloadClickParts, []);
   const { isStreaming, setStreaming, registerStreamSetter } =
     useStreamingText();
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");

@@ -104,6 +104,15 @@ const render = (props: Props) =>
     ),
   );
 const has = (id: string) => !!box.querySelector(`[data-testid="${id}"]`);
+/** The Params panel is loaded when it is first opened. */
+const openParams = async () => {
+  await act(async () =>
+    (box.querySelector('[data-testid="params-toggle"]') as HTMLElement).click(),
+  );
+  for (let i = 0; i < 200 && !has("param-system-prompt"); i++) {
+    await act(async () => new Promise((r) => setTimeout(r, 10)));
+  }
+};
 const typeAndSend = async (text: string) => {
   const ta = box.querySelector(
     '[data-testid="chat-input"]',
@@ -171,9 +180,7 @@ describe("ChatWindow across chat switches", () => {
   it("saves Params set before the chat existed onto it", async () => {
     const created = vi.fn();
     await render({ onConversationCreated: created });
-    await act(async () =>
-      (box.querySelector('[data-testid="params-toggle"]') as HTMLElement).click(),
-    );
+    await openParams();
     const prompt = box.querySelector(
       '[data-testid="param-system-prompt"]',
     ) as HTMLTextAreaElement;
@@ -202,17 +209,11 @@ describe("ChatWindow across chat switches", () => {
   it("shows the saved Params again after switching away and back", async () => {
     const first = chat(1);
     await render({ conversation: first });
-    const open = () =>
-      act(async () =>
-        (
-          box.querySelector('[data-testid="params-toggle"]') as HTMLElement
-        ).click(),
-      );
     const prompt = () =>
       box.querySelector(
         '[data-testid="param-system-prompt"]',
       ) as HTMLTextAreaElement;
-    await open();
+    await openParams();
     await act(async () => {
       Object.getOwnPropertyDescriptor(
         HTMLTextAreaElement.prototype,
@@ -227,7 +228,7 @@ describe("ChatWindow across chat switches", () => {
     );
     await render({ conversation: chat(2) });
     await render({ conversation: first });
-    if (!prompt()) await open();
+    if (!prompt()) await openParams();
     expect(prompt().value).toBe("Be brief.");
   });
 

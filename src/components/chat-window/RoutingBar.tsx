@@ -7,7 +7,7 @@ import {
 } from "../../lib/memory-client";
 import { isCloudModel, modelPlaceTag } from "../../lib/model-locality";
 import type { ServerStatus } from "../../types";
-import { RoutesSettings } from "../RoutesSettings";
+import { RoutesSettings } from "./click-parts";
 
 /** Which route the last message took, and where its model runs. */
 function RouteChip({ routed }: { routed: RouteDecision }) {
