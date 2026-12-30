@@ -483,3 +483,132 @@ describe("PrivacyPanel proxy coverage", () => {
     expect(apiMocks.webProxyResume).not.toHaveBeenCalled();
   });
 });
+
+describe("PrivacyPanel controls", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const onClose = vi.fn();
+  const PROXY = {
+    enabled: true,
+    url: "socks5h://127.0.0.1:9050",
+    reachable: true as boolean | null,
+    remote_dns: true,
+    needs_confirmation: false,
+    held: null,
+    not_covered: [],
+  };
+  const NO_PROXY = { ...PROXY, enabled: false, url: null, reachable: null };
+
+  beforeEach(async () => {
+    localStorage.clear();
+    apiMocks.settingsGet.mockResolvedValue({});
+    apiMocks.webProxyStatus.mockResolvedValue(NO_PROXY as never);
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.clearAllMocks();
+  });
+
+  async function mount(status: ServerStatus | null = null) {
+    await act(async () => {
+      root.render(<PrivacyPanel open={true} onClose={onClose} status={status} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+  const button = (text: string) =>
+    [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === text,
+    )!;
+  const field = () =>
+    container.querySelector<HTMLInputElement>(".privacy-proxy-input")!;
+  async function type(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(field(), value);
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  const press = (text: string) => act(async () => button(text).click());
+
+  it("a sharing switch is saved and shown in the verdict", async () => {
+    await mount(st("ollama", "glm-4.6:cloud"));
+    const verdict = () =>
+      container.querySelector('[data-testid="privacy-verdict"]')!.textContent;
+    expect(verdict()).toContain("are not sent");
+    const row = [...container.querySelectorAll("label")].find((l) =>
+      l.textContent!.includes("Send my indexed document excerpts"),
+    )!;
+    await act(async () => row.querySelector("input")!.click());
+    expect(localStorage.getItem("froglips.cloudShare.documents")).toBe("1");
+    expect(verdict()).toContain("Also sent: indexed document excerpts.");
+  });
+
+  it("saves a proxy and says what goes through it", async () => {
+    await mount();
+    apiMocks.webProxyStatus.mockResolvedValue(PROXY as never);
+    await type("  socks5h://127.0.0.1:9050 ");
+    await press("Save");
+    expect(apiMocks.settingsSet).toHaveBeenCalledWith({
+      web_proxy: "socks5h://127.0.0.1:9050",
+    });
+    expect(container.textContent).toContain(
+      "Saved. New requests go through the proxy.",
+    );
+    expect(
+      container.querySelector('[data-testid="proxy-status"]')!.textContent,
+    ).toContain("Proxy reachable");
+  });
+
+  it("says why a proxy could not be saved", async () => {
+    await mount();
+    apiMocks.settingsSet.mockRejectedValueOnce("disk full");
+    await press("Save");
+    expect(container.textContent).toContain("Couldn't save: disk full");
+    expect(button("Save").disabled).toBe(false);
+  });
+
+  it("Test always answers", async () => {
+    await mount();
+    await press("Test");
+    expect(container.textContent).toContain("No proxy configured");
+    await type("socks5h://127.0.0.1:9050");
+    await press("Test");
+    expect(container.textContent).toContain("No proxy saved yet");
+    apiMocks.webProxyStatus.mockResolvedValue(PROXY as never);
+    await press("Test");
+    expect(container.textContent).toContain(
+      "● Reachable — socks5h://127.0.0.1:9050 is answering.",
+    );
+    apiMocks.webProxyStatus.mockResolvedValue({
+      ...PROXY,
+      reachable: false,
+    } as never);
+    await press("Test");
+    expect(container.textContent).toContain("● NOT reachable");
+    expect(container.textContent).toContain("requests will FAIL");
+    apiMocks.webProxyStatus.mockRejectedValueOnce("gone");
+    await press("Test");
+    expect(container.textContent).toContain("Couldn't check proxy status: gone");
+  });
+
+  it("closes from its button and from a click beside it", async () => {
+    await mount();
+    await act(async () =>
+      container.querySelector<HTMLElement>('[aria-label="Close"]')!.click(),
+    );
+    const overlay = container.querySelector<HTMLElement>(".dashboard-overlay")!;
+    await act(async () => {
+      overlay.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      overlay.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
