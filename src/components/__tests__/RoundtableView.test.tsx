@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  newSeat,
-  SEAT_COLORS,
-  isDraftSeatArray,
-  isSavedTableArray,
-} from "../RoundtableView";
+import { newSeat, SEAT_COLORS, isDraftSeatArray } from "../roundtable/seats";
+import { isSavedTableArray } from "../roundtable/table-settings";
 
 /*
  * Pins two RoundtableView units that have no UI surface worth mounting:
