@@ -41,7 +41,10 @@ export function useOutcomes(
   const refresh = useCallback((tableId: string) => {
     api
       .roundtableRunList(tableId)
-      .then(setOutcomes)
+      .then((rows) => {
+        // Another table may be open by now.
+        if (loadedIdRef.current === tableId) setOutcomes(rows);
+      })
       .catch(logFailure("list outcomes failed"));
   }, []);
 

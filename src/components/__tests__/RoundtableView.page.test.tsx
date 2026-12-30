@@ -297,6 +297,7 @@ describe("Table page: starting", () => {
     await click("Start roundtable");
     expect(box.querySelector('[role="alert"]')?.textContent).toBe("Enter a topic.");
     await type(".rt-topic", "Tea");
+    expect(box.querySelector('[role="alert"]')).toBeNull();
     await type('select[aria-label="Model"]', "", 1);
     await click("Start roundtable");
     expect(box.querySelector('[role="alert"]')?.textContent).toBe(
@@ -607,6 +608,22 @@ describe("Table page: outcomes", () => {
     expect(text()).toContain("No saved outcomes yet");
     await click("← Tea table");
     expect(view()).toBe("roundtable-setup");
+  });
+
+  it("keeps a slow list of outcomes off the table opened after it", async () => {
+    let answerTea = (_: unknown[]) => {};
+    mocks.api.roundtableRunList.mockImplementation((table) =>
+      table === "tea"
+        ? new Promise((resolve) => (answerTea = resolve))
+        : Promise.resolve([]),
+    );
+    await show();
+    await click(/^Tea table/);
+    await click("← Tables");
+    await click(/^Coffee table/);
+    await act(async () => answerTea([row(3, "tea", "Outcome 3")]));
+    expect(field(".wf-name-input", 0)).toBeTruthy();
+    expect(text()).not.toContain("Outcomes (1)");
   });
 
   it("runs an outcome again in its own table when nothing changed", async () => {

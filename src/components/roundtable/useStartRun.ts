@@ -54,6 +54,8 @@ export function useStartRun(
   const { profile } = useHardwareProfile();
   const [setupErr, setSetupErr] = useState<string | null>(null);
   const [confirmLocal, setConfirmLocal] = useState(false);
+  // What was missing may be there now.
+  useEffect(() => setSetupErr(null), [settings]);
   // Another model on the table asks again; a new name or persona does not.
   const seatModelSig = seats.map((s) => s.optionKey).join(",");
   useEffect(() => setConfirmLocal(false), [seatModelSig]);
@@ -79,7 +81,7 @@ export function useStartRun(
     // again. Two clicks, so a user who knows better can still go ahead.
     if (reloadWarning && !confirmLocal) {
       setConfirmLocal(true);
-      return setSetupErr("Click Start again to run anyway.");
+      return;
     }
 
     const { config, prices } = buildRun(settings, picked);
@@ -93,5 +95,10 @@ export function useStartRun(
     setConfirmLocal(false);
   }, []);
 
-  return { setupErr, reloadWarning, startRun, reset };
+  return {
+    setupErr: confirmLocal ? "Click Start again to run anyway." : setupErr,
+    reloadWarning,
+    startRun,
+    reset,
+  };
 }
