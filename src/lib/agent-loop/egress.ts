@@ -9,7 +9,7 @@ import { api } from "../tauri-api";
 import { USER_PROFILE_LEAD } from "../user-profile";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { isMcpToolName } from "./mcp-tools";
-import { personOnlyReason } from "./person-only";
+import { localAppUrl, personOnlyReason } from "./person-only";
 import { canonicalHost, hostsIn, inexactHostsIn, isExactHost } from "./hosts";
 import { holdsOutsideBlocks, holdsUntrustedMarker, splitUserText } from "./outside-text";
 import { isPastedHost, userMessageHoldsPaste } from "./pasted-text";
@@ -426,6 +426,22 @@ export async function egressTarget(
         }
       );
     }
+    case "browser_click":
+    case "browser_fill": {
+      let page: string | null;
+      try {
+        page = await api.agentBrowserPage();
+      } catch {
+        return fromUrl("");
+      }
+      // No page, or one of a web app on this Mac: nothing leaves.
+      if (!page || localAppUrl(page)) return null;
+      const target = fromUrl(page);
+      // The page moves around its own site, so only the site is named.
+      return target && target.key === target.host
+        ? { ...target, url: `${new URL(page).origin}/` }
+        : target;
+    }
     default:
       return null;
   }
@@ -634,6 +650,7 @@ function refusal(target: EgressTarget): string {
   return (
     `Request to ${target.host} refused. This run already holds local, private or untrusted content, ` +
     `the request was not cleared for this run, and nobody is here to approve it. ` +
-    `Finish with what you have and tell the user which address you wanted to open: ${target.url}`
+    `Finish with what you have and tell the user which address you wanted to open: ${target.url} ` +
+    `(for a Flow card, the user can name the site in the card's prompt or let the card contact any site)`
   );
 }

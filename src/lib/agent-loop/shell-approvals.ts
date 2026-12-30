@@ -179,6 +179,9 @@ const GIT_ALL_OBJECTS = [
 const GIT_PAST_PATHSPECS = ["--full-diff", "--follow"];
 /** Options that redo merges to show them, which starts merge programs. */
 const GIT_MERGE_REDO = ["--remerge-diff", "--diff-merges"];
+/** Asks for a help page, which git hands to a viewer program that settings
+ *  choose. No git command with it is routine. */
+const GIT_HELP: Rule = { deny: ["--help"] };
 
 /** Commands that only read, keyed by program or "program subcommand". */
 const READ_ONLY: Readonly<Record<string, Rule>> = {
@@ -388,6 +391,7 @@ export function routineCommand(
   const { key, rule, rest } = hit;
   if (program === "git") {
     if (!headSpelledPlainly(command, key)) return null;
+    if (rest.some((w) => isDeniedOption(w, GIT_HELP))) return null;
     if (gitPathWords(rest).some(gitPattern)) return null;
     // A fixed argument list is checked as typed: the native side matches
     // `git remote -v` by its spelling, quotes included.

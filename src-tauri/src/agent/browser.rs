@@ -25,6 +25,9 @@
 //! - Once a run holds content it did not write, the main frame is held to the
 //!   site it opened: a move to another site is stopped before it is sent and
 //!   comes back to the agent as `redirect_to`.
+//! - Typing and clicking name the page they are for (the one the approval
+//!   showed). If the tab is on another site by then, nothing is typed or
+//!   clicked.
 //! - A web app on this Mac opens only at an address a person approved for that
 //!   call ([`navigate_local_app`]). The Chrome started for it reaches that one
 //!   port and public sites, stays on the app, and is replaced before any other
@@ -73,6 +76,17 @@ pub(crate) fn main_frame_move_allowed(held: Option<&str>, next: &str) -> bool {
         }
         Ok(_) => true,
         Err(_) => false,
+    }
+}
+
+/// Whether the open page is still where a call was meant for: the same scheme,
+/// host and port for a web page, the same address for any other.
+#[allow(dead_code)] // tests + enabled-backend reach this; disabled-backend doesn't.
+pub(crate) fn same_place(meant: &str, now: &str) -> bool {
+    let web = |u: &url::Url| matches!(u.scheme(), "http" | "https");
+    match (url::Url::parse(meant), url::Url::parse(now)) {
+        (Ok(a), Ok(b)) if web(&a) && web(&b) => a.origin() == b.origin(),
+        _ => meant == now,
     }
 }
 
@@ -207,18 +221,37 @@ mod backend {
         hold().refused.take()
     }
 
-    /// With `stay_on_host`, hold the session to the site it is on unless it is
-    /// held already, so an action cannot carry the page to another site.
-    async fn hold_current_site(page: &Page, stay_on_host: bool) {
-        if !stay_on_host || hold().site.is_some() {
-            return;
+    async fn address(page: &Page) -> String {
+        page.url().await.ok().flatten().unwrap_or_default()
+    }
+
+    /// Error unless the tab is still on the site of `meant`, the page the call
+    /// was for. With `stay_on_host`, page loads are held to that site first,
+    /// unless they are held already, so the page cannot leave it afterwards.
+    async fn hold_to_page(page: &Page, meant: &str, stay_on_host: bool) -> Result<(), String> {
+        let before = hold().site.clone();
+        if stay_on_host && before.is_none() {
+            let site = url::Url::parse(meant)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            hold().site = Some(site);
         }
-        let here = page.url().await.ok().flatten().unwrap_or_default();
-        let site = url::Url::parse(&here)
+        let now = address(page).await;
+        if same_place(meant, &now) {
+            return Ok(());
+        }
+        hold().site = before;
+        let site = url::Url::parse(&now)
             .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default();
-        hold().site = Some(site);
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map_or("another page".to_string(), |u| {
+                u.origin().ascii_serialization()
+            });
+        Err(err_string(ToolError::invalid(format!(
+            "nothing was typed or clicked: the tab is on {site} now, which is not where this \
+             call was for. Look at it with browser_get_text, then send the call again"
+        ))))
     }
 
     /// Pause every document load and let a main-frame one go ahead only when
@@ -629,11 +662,21 @@ mod backend {
         Ok(())
     }
 
-    pub async fn click(selector: String, stay_on_host: bool) -> Result<BrowserOkResult, String> {
+    /// The address of the open page, or None when no page is open.
+    pub async fn open_page() -> Option<String> {
+        let guard = lock_session().await;
+        Some(address(&guard.as_ref()?.page).await)
+    }
+
+    pub async fn click(
+        selector: String,
+        meant: String,
+        stay_on_host: bool,
+    ) -> Result<BrowserOkResult, String> {
         on_page(|page| {
             Box::pin(async move {
                 let el = find(page, &selector).await?;
-                hold_current_site(page, stay_on_host).await;
+                hold_to_page(page, &meant, stay_on_host).await?;
                 act_and_settle(page, async {
                     el.click()
                         .await
@@ -653,8 +696,7 @@ mod backend {
     pub async fn click_stop(selector: String) -> Result<Option<&'static str>, String> {
         on_page(|page| {
             Box::pin(async move {
-                let address = page.url().await.ok().flatten().unwrap_or_default();
-                let local = url::Url::parse(&address).is_ok_and(|u| {
+                let local = url::Url::parse(&address(page).await).is_ok_and(|u| {
                     matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
                 });
                 if local {
@@ -688,12 +730,13 @@ mod backend {
     pub async fn fill(
         selector: String,
         value: String,
+        meant: String,
         stay_on_host: bool,
     ) -> Result<BrowserOkResult, String> {
         on_page(|page| {
             Box::pin(async move {
                 let el = find(page, &selector).await?;
-                hold_current_site(page, stay_on_host).await;
+                hold_to_page(page, &meant, stay_on_host).await?;
                 act_and_settle(page, async {
                     el.click()
                         .await
@@ -809,7 +852,14 @@ mod backend {
     pub async fn navigate_local_app(_url: String) -> Result<BrowserNavigateResult, String> {
         disabled()
     }
-    pub async fn click(_selector: String, _stay_on_host: bool) -> Result<BrowserOkResult, String> {
+    pub async fn open_page() -> Option<String> {
+        None
+    }
+    pub async fn click(
+        _selector: String,
+        _meant: String,
+        _stay_on_host: bool,
+    ) -> Result<BrowserOkResult, String> {
         disabled()
     }
     pub async fn click_stop(_selector: String) -> Result<Option<&'static str>, String> {
@@ -818,6 +868,7 @@ mod backend {
     pub async fn fill(
         _selector: String,
         _value: String,
+        _meant: String,
         _stay_on_host: bool,
     ) -> Result<BrowserOkResult, String> {
         disabled()
@@ -838,7 +889,8 @@ mod backend {
 }
 
 pub use backend::{
-    click, click_stop, close, fill, get_text, navigate, navigate_local_app, screenshot, shutdown,
+    click, click_stop, close, fill, get_text, navigate, navigate_local_app, open_page, screenshot,
+    shutdown,
 };
 
 #[cfg(test)]
@@ -909,6 +961,25 @@ mod tests {
         assert!(!main_frame_move_allowed(Some(""), "https://a.test/"));
         // Not held: anything goes.
         assert!(main_frame_move_allowed(None, "https://b.test/"));
+    }
+
+    #[test]
+    fn a_call_is_for_one_site_wherever_its_page_went_on_it() {
+        assert!(same_place("https://a.test/in?x=1", "https://a.test/out#y"));
+        assert!(same_place(
+            "http://localhost:3000/",
+            "http://localhost:3000/a"
+        ));
+        assert!(!same_place(
+            "http://localhost:3000/",
+            "http://localhost:3001/"
+        ));
+        assert!(!same_place("https://a.test/", "http://a.test/"));
+        assert!(!same_place("https://a.test/", "https://b.test/"));
+        assert!(!same_place("https://a.test/", ""));
+        assert!(!same_place("", "https://a.test/"));
+        assert!(same_place("data:text/html,x", "data:text/html,x"));
+        assert!(!same_place("data:text/html,x", "data:text/html,y"));
     }
 
     #[tokio::test]
@@ -1075,10 +1146,11 @@ mod tests {
             response("200 OK\r\nContent-Type: text/html", page.as_bytes())
         })
         .await;
-        let opened = navigate_local_app(format!("http://localhost:{}/", app.port)).await;
-        let on = click("a".into(), true).await;
+        let at = format!("http://localhost:{}/", app.port);
+        let opened = navigate_local_app(at.clone()).await;
+        let on = click("a".into(), at.clone(), true).await;
         let second = get_text(None).await;
-        let out = click("a".into(), true).await;
+        let out = click("a".into(), at, true).await;
         let still = get_text(None).await;
         let _ = close().await;
         opened.expect("the app opens");
@@ -1089,6 +1161,51 @@ mod tests {
             Some("https://other.invalid/x")
         );
         assert!(format!("{still:?}").contains("second page"), "{still:?}");
+    }
+
+    /// Text and clicks approved for one page do not land on another one the tab
+    /// shows by then.
+    #[cfg(feature = "browser-automation")]
+    #[tokio::test]
+    async fn nothing_is_typed_or_clicked_on_a_page_the_call_was_not_for() {
+        let _one = BROWSER_TESTS.lock().await;
+        if which_chrome().is_none() {
+            eprintln!("skipping: no chrome/chromium binary on PATH");
+            return;
+        }
+        let none = open_page().await;
+        let html = "data:text/html,<input oninput='o.innerText=this.value'>\
+                    <button onclick='o.innerText=\"pressed\"'>b</button><p id=o>empty</p>";
+        let opened = navigate(html.into(), false).await;
+        let here = open_page().await;
+        let shown = || get_text(Some("p".into()));
+        let elsewhere = String::from("https://a.test/form");
+        let typed = fill("input".into(), "secret".into(), elsewhere.clone(), true).await;
+        let pressed = click("button".into(), elsewhere, true).await;
+        let after_refusals = shown().await;
+        let ok = fill(
+            "input".into(),
+            "word".into(),
+            here.clone().unwrap_or_default(),
+            true,
+        )
+        .await;
+        let after_fill = shown().await;
+        let _ = close().await;
+
+        assert_eq!(none, None);
+        opened.expect("the page opens");
+        assert!(here.unwrap().starts_with("data:text/html,"));
+        for refused in [typed, pressed] {
+            let e = refused.unwrap_err();
+            assert!(e.contains("nothing was typed or clicked"), "{e}");
+        }
+        assert!(
+            format!("{after_refusals:?}").contains("empty"),
+            "{after_refusals:?}"
+        );
+        ok.expect("the page the call names is typed into");
+        assert!(format!("{after_fill:?}").contains("word"), "{after_fill:?}");
     }
 
     #[cfg(feature = "browser-automation")]

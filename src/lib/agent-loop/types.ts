@@ -9,6 +9,7 @@ import type {
 import type { CheckpointTurn, KillTarget } from "../tauri-api";
 import type { EgressPolicy, EgressState, EgressTarget } from "./egress";
 import type { StopReason } from "./full-access";
+import type { RunTasks } from "./run-tasks";
 import type { ScratchpadRun } from "../workflow/scratchpad";
 
 /** A message the user sent to a running agent, with what it held that the
@@ -147,6 +148,8 @@ export interface ConfirmContext {
   undo?: UndoTarget;
   /** For `kill_process`: the process it signals, as the approval names it. */
   kill?: KillTarget;
+  /** For a click or typed text in the browser tool: the page it lands on. */
+  page?: string;
   /** False when asked from inside a tool rather than by the run's own approval
    *  step: run-wide choices ("allow remaining…", "also approve…") do not apply. */
   offersRunChoices?: boolean;
@@ -315,6 +318,12 @@ export interface AgentRunOptions {
    * `messages`.
    */
   egressState?: EgressState;
+  /**
+   * What the run leaves behind and stops when it ends. The Flow runner shares
+   * one between a run's cards and stops it after the last; helpers receive
+   * their parent's. Absent = the loop makes its own and stops it at its end.
+   */
+  runTasks?: RunTasks;
   /**
    * Optional pre-loaded project policy. The runner will also load one
    * lazily from `workspaceRoot` on start, but callers can short-circuit

@@ -326,6 +326,7 @@ import type {
   ClaudeSkillRow,
   ClaudeSkillSummary,
   BrowserNavigateResult,
+  RequestCover,
   BrowserOkResult,
   BrowserScreenshotResult,
   BrowserTextResult,
@@ -1459,6 +1460,15 @@ export const api = {
       approval: await mintApproval("agent_format_code", { path }),
     }),
 
+  /** The program an agent's command started that has a window over an
+   *  approval request, or null. The request's place is given as parts (0 to 1)
+   *  of the page. */
+  agentRequestCover: (left: number, top: number, width: number, height: number) =>
+    invoke<RequestCover | null>("agent_request_cover", { left, top, width, height }),
+  /** Stop the program `agentRequestCover` named; false when it is not one an
+   *  agent's command started. */
+  agentStopCover: (pid: number) => invoke<boolean>("agent_stop_cover", { pid }),
+
   // Browser automation
   agentBrowserNavigate: async (url: string, stayOnHost = false, localApp = false) =>
     invoke<BrowserNavigateResult>("agent_browser_navigate", {
@@ -1473,20 +1483,32 @@ export const api = {
   // Each interactive browser action is approval-
   // gated and bound to the target selector / value. Previously only
   // navigate gated; the rest rode the post-navigate session.
-  agentBrowserClick: async (selector: string, stayOnHost = false) =>
+  /** The address of the page open in the browser tool; null when none is. */
+  agentBrowserPage: () => invoke<string | null>("agent_browser_page"),
+  // `page` is the page the call is for. When the tab is on another site by
+  // then, the native side types and clicks nothing.
+  agentBrowserClick: async (selector: string, page: string, stayOnHost = false) =>
     invoke<BrowserOkResult>("agent_browser_click", {
       selector,
+      page,
       stayOnHost,
-      approval: await mintApproval("agent_browser_click", { text: selector }),
+      approval: await mintApproval("agent_browser_click", { text: selector, url: page }),
     }),
-  agentBrowserFill: async (selector: string, value: string, stayOnHost = false) =>
+  agentBrowserFill: async (
+    selector: string,
+    value: string,
+    page: string,
+    stayOnHost = false,
+  ) =>
     invoke<BrowserOkResult>("agent_browser_fill", {
       selector,
       value,
+      page,
       stayOnHost,
       approval: await mintApproval("agent_browser_fill", {
         text: selector,
         body: value,
+        url: page,
       }),
     }),
   agentBrowserScreenshot: async () =>

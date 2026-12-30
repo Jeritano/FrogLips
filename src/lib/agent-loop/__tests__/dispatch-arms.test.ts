@@ -73,6 +73,7 @@ vi.mock("../../tauri-api", () => ({
     agentFindDefinition: vi.fn(async () => ({})),
     agentFindReferences: vi.fn(async () => ({})),
     agentFormatCode: vi.fn(async () => ({})),
+    agentBrowserPage: vi.fn(async () => "https://x/form"),
     agentBrowserClick: vi.fn(async () => ({})),
     agentBrowserFill: vi.fn(async () => ({})),
     agentBrowserScreenshot: vi.fn(async () => ({})),
@@ -295,6 +296,13 @@ describe("executeTool: arm routing (sample one per category)", () => {
   it("'browser_navigate' routes to api.agentBrowserNavigate", async () => {
     await executeTool("browser_navigate", { url: "https://x" });
     expect(api.agentBrowserNavigate).toHaveBeenCalledWith("https://x/", false);
+  });
+
+  it("a click and typed text name the page they are for", async () => {
+    await executeTool("browser_click", { selector: "a" }, { page: "https://asked.test/" });
+    expect(api.agentBrowserClick).toHaveBeenLastCalledWith("a", "https://asked.test/", false);
+    await executeTool("browser_fill", { selector: "#q", value: "v" });
+    expect(api.agentBrowserFill).toHaveBeenLastCalledWith("#q", "v", "https://x/form", false);
   });
 
   it("'task_create' routes to api.taskCreate", async () => {

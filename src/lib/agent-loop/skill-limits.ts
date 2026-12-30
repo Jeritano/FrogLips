@@ -1,4 +1,5 @@
 import type { Message } from "../../types";
+import { hasHiddenChars } from "../hidden-text";
 
 /* ── Claude Skill tool limits ───────────────────────────────────────────────
  *
@@ -39,7 +40,8 @@ function toFroglipsNames(raw: string): readonly string[] {
 /**
  * The tool names a skill declares, as written (a list, or its stored JSON
  * text). Null when it declares none; a declaration that is not a list of
- * names declares no tools, so the limit holds.
+ * names declares no tools, so the limit holds. A name with hidden characters
+ * names no tool and is left out.
  */
 export function declaredSkillNames(v: unknown): string[] | null {
   if (v == null) return null;
@@ -52,7 +54,7 @@ export function declaredSkillNames(v: unknown): string[] | null {
     }
   }
   if (!Array.isArray(list)) return [];
-  return list.filter((t): t is string => typeof t === "string");
+  return list.filter((t): t is string => typeof t === "string" && !hasHiddenChars(t.trim()));
 }
 
 /** Declared allowed tools as Froglips names, or null when the skill declares

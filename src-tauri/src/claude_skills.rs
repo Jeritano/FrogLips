@@ -446,6 +446,13 @@ fn validate_allowed_tools(tools: Option<&Vec<String>>) -> Result<()> {
             format!("an allowed-tools entry exceeds {MAX_ALLOWED_TOOL_LEN} chars"),
         ));
     }
+    if tools.iter().any(|t| has_hidden_chars(t)) {
+        return Err(err(
+            "bad_allowed_tools",
+            "an allowed-tools entry contains control, zero-width or text-direction characters: \
+             write the tool's name again in SKILL.md",
+        ));
+    }
     Ok(())
 }
 
@@ -1465,6 +1472,13 @@ mod tests {
                 "---\nname: ok\ndescription: d\nallowed-tools: [{}]\n---\nbody\n",
                 many.join(", ")
             ),
+        );
+        let e = import_into(&mut conn, dir.path(), false, 100).unwrap_err();
+        assert_eq!(err_kind(&e), Some("bad_allowed_tools"));
+
+        write_skill(
+            &dir,
+            "---\nname: ok\ndescription: d\nallowed-tools: [Read, \"Bash\u{e0041}\"]\n---\nbody\n",
         );
         let e = import_into(&mut conn, dir.path(), false, 100).unwrap_err();
         assert_eq!(err_kind(&e), Some("bad_allowed_tools"));

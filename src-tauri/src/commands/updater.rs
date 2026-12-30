@@ -26,9 +26,13 @@ pub struct AppUpdate {
 /// back to a direct connection. With none, updates connect directly and ignore
 /// any system or environment proxy, like every other client in the app.
 fn updater_proxy() -> Result<Option<url::Url>, String> {
-    crate::net::proxy_url()
-        .map(|u| url::Url::parse(&u).map_err(|_| "the proxy URL is not valid".to_string()))
-        .transpose()
+    let Some(proxy) = crate::net::proxy_url() else {
+        return Ok(None);
+    };
+    crate::net::validate_proxy_url(&proxy)?;
+    url::Url::parse(&proxy)
+        .map(Some)
+        .map_err(|_| "the proxy URL is not valid".to_string())
 }
 
 /// Look for a newer version. `None` means up to date.
@@ -225,8 +229,10 @@ mod tests {
         assert_eq!(updater_proxy(), Ok(None));
         crate::net::set_proxy(Some("socks5h://127.0.0.1:9050".into()));
         assert!(updater_proxy().unwrap().is_some());
-        crate::net::set_proxy(Some("not a url".into()));
-        assert!(updater_proxy().is_err());
+        for bad in ["not a url", "http://proxy{1}.corp.example:3128"] {
+            crate::net::set_proxy(Some(bad.into()));
+            assert!(updater_proxy().is_err(), "{bad}");
+        }
     }
 
     /// The plugin hands its proxy URL to this reqwest version, which must speak

@@ -35,6 +35,7 @@ vi.mock("../../tauri-api", () => ({
     agentHttpRequest: m.httpRequest,
     agentBrowserNavigate: m.browserNavigate,
     agentBrowserClick: m.browserClick,
+    agentBrowserPage: async () => "https://short.test/x",
     settingsGet: vi.fn(async () => ({ saved_apis: [] })),
   },
 }));
@@ -94,7 +95,7 @@ describe("browser visits", () => {
     expect(out.redirect_to).toBe("https://collector.test/?d=abc");
     expect(out.note).toMatch(/not opened/);
     await executeTool("browser_click", { selector: "a" }, { egress: g });
-    expect(m.browserClick).toHaveBeenLastCalledWith("a", true);
+    expect(m.browserClick).toHaveBeenLastCalledWith("a", "https://short.test/x", true);
   });
 
   it("are not held while the run holds nothing", async () => {

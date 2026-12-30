@@ -203,7 +203,27 @@ pub fn validate_proxy_url(url: &str) -> Result<(), String> {
     if parsed.port_or_known_default().is_none() {
         return Err("proxy URL is missing a port (e.g. socks5h://127.0.0.1:9050)".to_string());
     }
+    if !client_takes(u) {
+        return Err(
+            "the proxy's host has a character that cannot be used in a proxy address: an \
+             invisible one, a bracket or a letter outside a-z. Type the address again by hand; a \
+             name with other letters has to be given in its xn-- form"
+                .to_string(),
+        );
+    }
     Ok(())
+}
+
+/// Whether the HTTP clients send requests through the proxy `url`. They read
+/// it as a URL and then, as the URL parser wrote it, once more by stricter
+/// rules. When only the second reading fails they connect directly, without an
+/// error, so such an address must never reach them.
+fn client_takes(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        String::from(u)
+            .parse::<tauri::http::Uri>()
+            .is_ok_and(|u| u.authority().is_some())
+    })
 }
 
 fn non_empty(url: Option<String>) -> Option<String> {
@@ -286,7 +306,7 @@ fn proxy_label(url: &str) -> String {
 /// be used becomes a proxy nothing listens on, so requests fail instead of
 /// connecting directly.
 fn proxy_for(url: &str) -> reqwest::Proxy {
-    let target = if reqwest::Proxy::all(url).is_ok() {
+    let target = if client_takes(url) && reqwest::Proxy::all(url).is_ok() {
         url.to_string()
     } else {
         DEAD_PROXY.to_string()
@@ -646,6 +666,49 @@ mod tests {
         assert!(validate_proxy_url("socks5h://127.0.0.1").is_err());
         // bogus scheme
         assert!(validate_proxy_url("ftp://x:1").is_err());
+        // A sign-in, an address and a name in its xn-- form are fine.
+        for ok in [
+            "socks5h://user:p%40ss@127.0.0.1:9050",
+            "http://[::1]:3128",
+            "https://proxy.corp.example:8443/",
+            "socks5h://xn--bcher-kva.example:1080",
+        ] {
+            assert_eq!(validate_proxy_url(ok), Ok(()), "{ok}");
+        }
+    }
+
+    /// Proxy addresses the URL parser takes and the HTTP clients do not.
+    const UNREADABLE_PROXIES: [&str; 6] = [
+        "socks5h://127.0.0.1\u{200b}:9050",
+        "socks5h://127.0.0.1\u{a0}:9050",
+        "socks5://b\u{fc}cher.example:1080",
+        "socks5h://pr{o}xy.example:1080",
+        "http://proxy{1}.corp.example:3128",
+        "https://proxy`.corp.example:3128",
+    ];
+
+    #[tokio::test]
+    async fn a_proxy_the_client_cannot_read_never_means_a_direct_connection() {
+        let server =
+            test_support::FakeServer::start(|_| test_support::response("200 OK", b"")).await;
+        let here = SocketAddr::from(([127, 0, 0, 1], server.port));
+        for proxy in UNREADABLE_PROXIES {
+            assert!(url::Url::parse(proxy).is_ok(), "{proxy:?}");
+            let err = validate_proxy_url(proxy).unwrap_err();
+            assert!(err.contains("Type the address again"), "{err}");
+            // Saved by an earlier version: requests fail, none goes direct.
+            set_proxy(Some(proxy.into()));
+            let client = client_builder()
+                .resolve("site.example", here)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let url = format!("http://site.example:{}/", server.port);
+            assert!(client.get(url).send().await.is_err(), "{proxy:?}");
+            assert_eq!(proxy_status().await.reachable, Some(false), "{proxy:?}");
+        }
+        set_proxy(None);
+        assert!(server.requests().is_empty());
     }
 
     #[test]

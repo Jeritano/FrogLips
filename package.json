@@ -14,7 +14,7 @@
     "check:bundle": "node scripts/check-bundle-budget.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
-    "release": "bash scripts/release.sh",
+    "release": "/bin/bash scripts/release.sh",
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "playwright test",

@@ -161,22 +161,23 @@ impl Backoff {
 }
 
 /// The ports of this Mac that the chat and mail servers set up in `m` are
-/// named on, by a loopback name or one of this Mac's own addresses.
+/// named on, by a loopback name or one of this Mac's own addresses. A mail
+/// server saved without a port uses the standard one, which is not listed
+/// ([`crate::listener::ports_named_on_this_mac`]).
 fn local_server_ports(m: &crate::settings::MessagingConfig) -> Vec<u16> {
     let mut urls: Vec<String> = [&m.matrix.homeserver, &m.mattermost.server_url]
         .into_iter()
         .filter_map(|raw| normalize_base_url(raw).ok())
         .collect();
     let mail = [
-        (&m.email.imap_host, m.email.imap_port, 993),
-        (&m.email.smtp_host, m.email.smtp_port, 465),
+        (&m.email.imap_host, m.email.imap_port),
+        (&m.email.smtp_host, m.email.smtp_port),
     ];
-    for (host, port, default) in mail {
+    for (host, port) in mail {
         let host = host.trim();
-        if host.is_empty() {
+        if host.is_empty() || port == 0 {
             continue;
         }
-        let port = if port == 0 { default } else { port };
         let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {
@@ -1085,10 +1086,20 @@ mod tests {
         m.email.imap_host = "127.0.0.1".into();
         m.email.imap_port = 1143;
         m.email.smtp_host = "::1".into();
-        assert_eq!(local_server_ports(&m), vec![8008, 1143, 465]);
+        // A server saved without a port, or on the standard port of its
+        // service, closes no port: that port is the same on every host.
+        assert_eq!(local_server_ports(&m), vec![8008, 1143]);
+        m.email.smtp_port = 465;
+        assert_eq!(local_server_ports(&m), vec![8008, 1143]);
+        m.email.smtp_port = 1025;
+        assert_eq!(local_server_ports(&m), vec![8008, 1143, 1025]);
         m.email.smtp_host = "smtp.example.com".into();
+        m.email.imap_port = 993;
         m.mattermost.server_url = "http://127.0.0.1".into();
-        assert_eq!(local_server_ports(&m), vec![8008, 80, 1143]);
+        assert_eq!(local_server_ports(&m), vec![8008]);
+        m.matrix.homeserver = "https://localhost".into();
+        m.mattermost.server_url = "https://127.0.0.1:443".into();
+        assert!(local_server_ports(&m).is_empty());
         let settings = include_str!("../settings.rs");
         assert!(settings.contains("crate::messaging::register_local_server_ports(&s.messaging)"));
         let lib = include_str!("../lib.rs");

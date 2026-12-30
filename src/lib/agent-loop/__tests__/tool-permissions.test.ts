@@ -515,6 +515,39 @@ describe("routine commands", () => {
     }
   });
 
+  it("a request for a help page always asks first", () => {
+    for (const c of [
+      "git describe --help",
+      "git rev-parse --help",
+      "git ls-files --help",
+      "git log --help",
+      "git status --short --help",
+      "git diff --hel",
+      "git blame --help src/a.rs",
+    ]) {
+      expect(routineCommand(c, WS), c).toBeNull();
+      expect(
+        coveredByAdvanceApproval(
+          "run_shell",
+          { command: c },
+          "normal",
+          {
+            approveAllShell: true,
+            approveAllWrite: false,
+            approvedShellPrefixes: ["git", "git describe"],
+            trustRun: true,
+          },
+          WS,
+        ),
+        c,
+      ).toBe(false);
+    }
+    // A value or a path spelled like it is not a request for help.
+    expect(routineCommand("git log --grep=--help", WS)?.key).toBe("git log");
+    expect(routineCommand("git rev-parse HEAD", WS)?.key).toBe("git rev-parse");
+    expect(routineCommand("git ls-files src", WS)?.key).toBe("git ls-files");
+  });
+
   it("a rev:path argument that names a credential file is not routine", () => {
     expect(routineCommand("git show HEAD:.env", WS)).toBeNull();
     expect(routineCommand("git show HEAD:sub/.npmrc", WS)).toBeNull();

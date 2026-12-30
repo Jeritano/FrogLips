@@ -1103,39 +1103,104 @@ type Delivered = (
     Option<secret_files::SecretFiles>,
 );
 
-/// The variables of `env` named in `files`, checked, sorted and each once.
+/// The variables of `env` named in `files`, each under the spelling `env`
+/// has it, checked, sorted and each once. A name is matched whatever its
+/// letter case ([`variable_named`]), so the value that is moved to a file is
+/// the one the confirmation shows and the one the server no longer gets in
+/// its environment.
 fn given_as_files(
     env: Option<&HashMap<String, String>>,
     files: Vec<String>,
 ) -> std::result::Result<Vec<String>, String> {
-    let mut files: Vec<String> = files
-        .into_iter()
-        .map(|f| f.trim().to_string())
-        .filter(|f| !f.is_empty())
+    let keys: Vec<&str> = env
+        .iter()
+        .flat_map(|e| e.keys())
+        .map(String::as_str)
         .collect();
-    files.sort();
-    files.dedup();
-    for f in &files {
+    let mut out: Vec<String> = Vec::new();
+    for f in files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
         if let Some(problem) = secret_files::name_problem(f) {
             return Err(problem);
         }
-        let has = |k: &str| env.is_some_and(|e| e.keys().any(|u| names_same(u, k)));
-        if !has(f) {
-            return Err(format!(
-                "the variable '{}' is to be given as a file but has no value",
-                confirm::shown(f)
-            ));
-        }
-        let path_var = secret_files::file_variable(f);
-        if has(&path_var) {
+        let key = match variable_named(&keys, f) {
+            Named::One(k) => k,
+            Named::None => {
+                return Err(format!(
+                    "the variable '{}' is to be given as a file but has no value",
+                    confirm::shown(f)
+                ))
+            }
+            Named::Several(twins) => {
+                return Err(format!(
+                    "the variable '{}' is to be given as a file, but the variables {} differ \
+                     only in letter case. Keep one of them, or type the name exactly as the \
+                     variable is written",
+                    confirm::shown(f),
+                    twins
+                        .iter()
+                        .map(|k| confirm::shown_name(k))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ))
+            }
+        };
+        let path_var = secret_files::file_variable(key);
+        if keys.iter().any(|u| names_same(u, &path_var)) {
             return Err(format!(
                 "the variable '{}' is given as a file through {path_var}, so {path_var} cannot \
-                 also be set",
-                confirm::shown(f)
+                     also be set",
+                confirm::shown(key)
             ));
         }
+        // Each value gets a file named after its variable, in one folder.
+        if let Some(twin) = out
+            .iter()
+            .find(|o| o.as_str() != key && o.eq_ignore_ascii_case(key))
+        {
+            return Err(format!(
+                "the variables {} and {} differ only in letter case, so they cannot both be \
+                     given as files",
+                confirm::shown_name(twin),
+                confirm::shown_name(key)
+            ));
+        }
+        if !out.iter().any(|o| o == key) {
+            out.push(key.to_string());
+        }
     }
-    Ok(files)
+    out.sort();
+    Ok(out)
+}
+
+/// The variable of a server that a name typed for "give as files" means.
+enum Named<'a> {
+    None,
+    One(&'a str),
+    /// Variables the name could mean, sorted.
+    Several(Vec<&'a str>),
+}
+
+/// The one of `keys` that `name` means: the variable spelled exactly so,
+/// else the only one that differs from it in letter case alone. npm reads its
+/// `npm_config_` variables in any letter case, so two spellings of one of
+/// those are one setting and neither is picked over the other. The server
+/// list applies the same rule (`variablesInEnvironment` in
+/// `src/lib/mcp-servers.ts`).
+fn variable_named<'a>(keys: &[&'a str], name: &str) -> Named<'a> {
+    let mut twins: Vec<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| k.eq_ignore_ascii_case(name))
+        .collect();
+    twins.sort_unstable();
+    twins.dedup();
+    let exact = twins.iter().copied().find(|k| *k == name);
+    match (exact, twins.len()) {
+        (_, 0) => Named::None,
+        (_, 1) => Named::One(twins[0]),
+        (Some(k), _) if !npm_setting(k) => Named::One(k),
+        _ => Named::Several(twins),
+    }
 }
 
 /// Whether variable `key` holding `value` is likely a credential: its name says
@@ -1586,15 +1651,17 @@ fn keeps_switch(key: &str, value: &str) -> bool {
 /// True when the server's own variable `user` sets `default`. npm reads its
 /// `npm_config_` variables in any letter case.
 fn names_same(user: &str, default: &str) -> bool {
-    let npm = |s: &str| {
-        s.get(..11)
-            .is_some_and(|p| p.eq_ignore_ascii_case("npm_config_"))
-    };
-    if npm(default) {
-        npm(user) && user.eq_ignore_ascii_case(default)
+    if npm_setting(default) {
+        npm_setting(user) && user.eq_ignore_ascii_case(default)
     } else {
         user == default
     }
+}
+
+/// Whether `name` is one of npm's `npm_config_` variables, in any letter case.
+fn npm_setting(name: &str) -> bool {
+    name.get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("npm_config_"))
 }
 
 /// The file a local server's `command` runs. A program name is looked up the
@@ -3884,6 +3951,87 @@ done
         // Nothing credential-like left in the environment: no note.
         let all = resolve(&env, &["API_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"]).unwrap();
         assert!(!local_consent_message("gh", &all).contains("can read"));
+    }
+
+    /// A name typed in another letter case than its variable means that
+    /// variable: its value goes to the file, leaves the environment, and the
+    /// confirmation says so.
+    #[test]
+    fn a_file_variable_typed_in_another_letter_case_is_still_moved_to_its_file() {
+        let env: HashMap<String, String> = [
+            ("npm_config_token", "v-npm"),
+            ("API_TOKEN", "v-api"),
+            ("LOG_LEVEL", "debug"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let resolve = |env: &HashMap<String, String>, files: &[&str]| {
+            LocalLaunch::resolve(
+                "file-var-test-3",
+                "npx".into(),
+                vec!["srv".into()],
+                Some(env.clone()),
+                files.iter().map(|f| f.to_string()).collect(),
+            )
+        };
+        let typed = resolve(&env, &["NPM_CONFIG_TOKEN", "api_token"]).unwrap();
+        let exact = resolve(&env, &["npm_config_token", "API_TOKEN"]).unwrap();
+        assert_eq!(typed.files, ["API_TOKEN", "npm_config_token"]);
+        // One launch, however the names were typed.
+        assert_eq!(typed.identity(), exact.identity());
+        assert_eq!(
+            resolve(&env, &["Api_Token", "API_TOKEN", "api_token"])
+                .unwrap()
+                .files,
+            ["API_TOKEN"]
+        );
+
+        let msg = local_consent_message("gh", &typed);
+        for line in [
+            "npm_config_token_FILE = the path of a file holding",
+            "API_TOKEN_FILE = the path of a file holding",
+        ] {
+            assert!(msg.contains(line), "{msg}");
+        }
+        assert!(!msg.contains("can read"), "{msg}");
+
+        let (delivered, files) = typed.delivered("file-var-test-3").unwrap();
+        let delivered = delivered.unwrap();
+        let files = files.expect("the values were written to files");
+        for moved in ["npm_config_token", "API_TOKEN"] {
+            assert!(!delivered.contains_key(moved), "{moved} stayed");
+            let path = &delivered[&secret_files::file_variable(moved)];
+            let want = &env[moved];
+            assert_eq!(&std::fs::read_to_string(path).unwrap(), want);
+        }
+        assert!(!delivered.values().any(|v| v == "v-npm" || v == "v-api"));
+        assert_eq!(delivered["LOG_LEVEL"], "debug");
+        drop(files);
+
+        // Two spellings of one npm setting: neither is picked for the user.
+        let mut two = env.clone();
+        two.insert("NPM_CONFIG_TOKEN".into(), "v-npm-2".into());
+        for name in ["npm_config_token", "NPM_CONFIG_TOKEN", "Npm_Config_Token"] {
+            let e = resolve(&two, &[name]).err().unwrap();
+            assert!(e.contains("differ only in letter case"), "{name}: {e}");
+        }
+        // Two variables of other programs: the exact one is meant, a name
+        // that matches neither exactly is refused, and so are both at once.
+        let mut two = env.clone();
+        two.insert("api_token".into(), "v-api-2".into());
+        assert_eq!(resolve(&two, &["api_token"]).unwrap().files, ["api_token"]);
+        assert_eq!(resolve(&two, &["API_TOKEN"]).unwrap().files, ["API_TOKEN"]);
+        for names in [&["Api_Token"][..], &["API_TOKEN", "api_token"][..]] {
+            let e = resolve(&two, names).err().unwrap();
+            assert!(e.contains("differ only in letter case"), "{names:?}: {e}");
+        }
+        // The path variable of a file may not be set as well, in the
+        // spelling the variable has.
+        let mut both = env.clone();
+        both.insert("NPM_CONFIG_TOKEN_FILE".into(), "/somewhere".into());
+        let e = resolve(&both, &["NPM_CONFIG_TOKEN"]).err().unwrap();
+        assert!(e.contains("cannot also be set"), "{e}");
     }
 
     #[test]

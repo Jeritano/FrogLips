@@ -10,6 +10,7 @@ import type { ConfirmDecision } from "../agent-loop/types";
 import { runAgentLoop } from "../agent-loop";
 import { IRREVERSIBLE_TOOLS, OUTLIVES_RUN_TOOLS } from "../agent-loop/dispatch";
 import { personOnlyReason } from "../agent-loop/person-only";
+import { RunTasks } from "../agent-loop/run-tasks";
 import { isMcpToolName } from "../agent-loop/mcp-tools";
 import { fenceUntrustedData } from "../agent-loop/untrusted-fence";
 import { loadAllPresets } from "../agent-presets";
@@ -590,6 +591,7 @@ function buildCardOptions(
     noPersonToAsk: opts.askPerson == null,
     // Named on the card's approvals; marks the run as one nobody may watch.
     origin: { kind: "flow", label: card.name },
+    runTasks: env.runTasks,
     // One record per card of what it has read and which sites the card's own
     // prompt names; the card's helper runs share it, so text a model wrote
     // for them never counts as named by the user.
@@ -607,6 +609,8 @@ interface RunEnvironment {
   mcpServerConfigs: McpServerConfig[];
   /** This run's scratchpad handle; null when the run has none. */
   pad?: ScratchpadRun | null;
+  /** What the run's cards start; stopped when the whole run ends. */
+  runTasks?: RunTasks;
 }
 
 /**
@@ -725,7 +729,8 @@ async function runCards(
       });
     }
   }
-  const runEnv: RunEnvironment = { ...env, pad };
+  const runTasks = new RunTasks(true);
+  const runEnv: RunEnvironment = { ...env, pad, runTasks };
   // Phase: per-run skill invocation rate-limit. Lifecycle matches the
   // scratchpad: only the run holding the pad starts and ends it, so a run
   // without one (a card test) cannot reset another run's counts.
@@ -1075,5 +1080,6 @@ async function runCards(
     endSkillRun(pad);
     opts.signal?.removeEventListener("abort", stopRun);
     runAbort.abort();
+    await runTasks.stopAll();
   }
 }

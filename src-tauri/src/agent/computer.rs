@@ -336,13 +336,13 @@ pub async fn screenshot() -> Result<Value, String> {
 /// One on-screen window as the window server lists it, in global display
 /// points (the CGEvent coordinate space).
 #[derive(Clone, Debug)]
-struct ScreenWindow {
-    pid: i32,
-    layer: i64,
-    bounds: CGRect,
+pub(super) struct ScreenWindow {
+    pub(super) pid: i32,
+    pub(super) layer: i64,
+    pub(super) bounds: CGRect,
     /// Opacity, 0.0 (fully transparent) to 1.0.
     alpha: f64,
-    owner: String,
+    pub(super) owner: String,
 }
 
 impl ScreenWindow {
@@ -355,7 +355,7 @@ impl ScreenWindow {
     }
 
     /// Drawn and larger than a single point.
-    fn visible(&self) -> bool {
+    pub(super) fn visible(&self) -> bool {
         self.alpha > 0.0 && self.bounds.size.width > 1.0 && self.bounds.size.height > 1.0
     }
 }
@@ -366,7 +366,7 @@ fn own_pid() -> i32 {
 
 /// Every window on screen, front to back, or None when the list cannot be
 /// read whole (then nothing may be posted).
-fn screen_windows() -> Option<Vec<ScreenWindow>> {
+pub(super) fn screen_windows() -> Option<Vec<ScreenWindow>> {
     let list = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID,

@@ -9,6 +9,7 @@ import { EmptyState } from "./EmptyState";
 import { ErrorBar } from "./ErrorBar";
 import { useModalA11y } from "../lib/use-modal-a11y";
 import { VisibleText } from "./VisibleText";
+import { revealedLabels } from "../lib/hidden-text";
 import { isBackdropClick } from "../lib/backdrop";
 
 interface Props {
@@ -282,14 +283,16 @@ function SkillsTable({
                 {s.name}
               </td>
               <td className="cs-cell-desc">
-                <span className="cs-cell-desc-clamp">{s.description}</span>
+                <span className="cs-cell-desc-clamp">
+                  <VisibleText text={s.description} />
+                </span>
               </td>
               <td
                 className="cs-cell-path"
-                title={s.source_path}
+                title={revealedLabels(s.source_path)}
                 data-testid={`claude-skills-path-${s.name}`}
               >
-                {s.source_path}
+                <VisibleText text={s.source_path} />
               </td>
               <td className="cs-cell-status">
                 <span
@@ -419,10 +422,10 @@ function BodyViewer({
             <span className="cs-body-meta-label">Source:</span>
             <code
               className="cs-body-meta-path"
-              title={skill.source_path}
+              title={revealedLabels(skill.source_path)}
               data-testid="claude-skills-body-path"
             >
-              {skill.source_path}
+              <VisibleText text={skill.source_path} />
             </code>
             <button
               type="button"
@@ -437,7 +440,7 @@ function BodyViewer({
           {tools.length > 0 && (
             <div className="cs-body-meta-row">
               <span className="cs-body-meta-label">
-                Skill expects: {tools.join(", ")}
+                Skill expects: <VisibleText text={tools.join(", ")} />
               </span>
             </div>
           )}
@@ -448,7 +451,7 @@ function BodyViewer({
             >
               {tools.map((t) => (
                 <span key={t} className="cs-chip cs-chip-tool">
-                  {t}
+                  <VisibleText text={t} />
                 </span>
               ))}
             </div>

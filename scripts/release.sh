@@ -2,6 +2,19 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# npm puts the node_modules/.bin folder of the checkout, and of every folder
+# above it, in front of the PATH. Anything may have been written there, so the
+# commands below come from the user's own PATH; the project's own tools are
+# started by their path, once `npm ci` has reinstalled them.
+CLEAN_PATH=""
+while IFS= read -r -d ':' entry; do
+  case "$entry" in
+    "" | */node_modules/.bin | */node_modules/.bin/ | */node-gyp-bin) continue ;;
+  esac
+  CLEAN_PATH+="${CLEAN_PATH:+:}$entry"
+done <<<"$PATH:"
+export PATH="$CLEAN_PATH"
+
 VERSION=$(node -p "require('./package.json').version")
 echo "▶ Building Froglips v${VERSION}…"
 
@@ -27,6 +40,9 @@ echo "✓ Version lockstep OK (package.json = tauri.conf.json = Cargo.toml = $VE
 # ── Source preflight ────────────────────────────────────────────────────────
 # A release is built from a committed tree, so the shipped bundle is exactly a
 # commit that can be tagged and reviewed. Order: commit → npm run release → tag.
+# scripts/check-release-source.sh also refuses what `git status` does not show:
+# ignored files the build reads, and cargo settings or packages in the folders
+# above the checkout.
 # FROGLIPS_LOCAL_BUILD=1 allows a dirty tree for a local-only install; such a
 # build gets no updater signature and no notarization, so it cannot be shipped.
 LOCAL_BUILD=0
@@ -42,9 +58,7 @@ else
     echo "✗ Not a git checkout — a release must be built from a committed tree." >&2
     exit 1
   fi
-  if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
-    echo "✗ Working tree is not clean — commit (or stash) every change before releasing:" >&2
-    git status --short >&2
+  if ! /bin/bash scripts/check-release-source.sh; then
     echo "  For a local-only test install of uncommitted work: FROGLIPS_LOCAL_BUILD=1 npm run release" >&2
     exit 1
   fi
@@ -61,7 +75,6 @@ else
     echo "✗ Tag v${VERSION} already points at $TAG_SHA, not HEAD ($HEAD_SHA) — refusing to build a second v${VERSION}." >&2
     exit 1
   fi
-  echo "✓ Clean tree at $HEAD_SHA"
 fi
 
 # ── Dependencies from the lockfiles ─────────────────────────────────────────
@@ -206,7 +219,7 @@ build_attempt() {
   local tauri_args=(--features "$features")
   # No signing key → no updater archive (otherwise tauri build fails at signing).
   [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || tauri_args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
-  npm run tauri build -- "${tauri_args[@]}" -- --locked
+  node_modules/.bin/tauri build "${tauri_args[@]}" -- --locked
 }
 
 # The updater only installs an archive whose signature names its version
@@ -235,6 +248,14 @@ rm -rf src-tauri/target/release/bundle/macos/Froglips.app \
        "src-tauri/target/release/bundle/dmg/Froglips_${VERSION}_aarch64.dmg"
 BUILD_MARKER=$(mktemp -t froglips-build)
 
+# A release is compiled from nothing: cargo runs the build programs an earlier
+# build left in this folder without compiling them again. It also takes crate
+# sources as it finds them on disk, so they are compared with Cargo.lock first.
+if [[ "$LOCAL_BUILD" -ne 1 ]]; then
+  rm -rf src-tauri/target/release
+  /bin/bash scripts/check-release-source.sh crates || exit 1
+fi
+
 if ! build_attempt; then
   echo "▶ First build attempt failed, cleaning state + retrying…"
   detach_build_images
@@ -258,9 +279,10 @@ set -e
 # The bundle must still be exactly the commit checked above: nothing may have
 # been edited or committed while it was building.
 if [[ "$LOCAL_BUILD" -ne 1 ]]; then
-  if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" || -n "$(git status --porcelain --untracked-files=normal)" ]]; then
-    echo "✗ The checkout changed during the build (started at $HEAD_SHA) — refusing to ship it." >&2
-    git status --short >&2
+  if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]] ||
+    ! /bin/bash scripts/check-release-source.sh ||
+    ! /bin/bash scripts/check-release-source.sh crates; then
+    echo "✗ The checkout or the crate sources changed during the build (started at $HEAD_SHA) — refusing to ship it." >&2
     exit 1
   fi
 fi
@@ -322,7 +344,7 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -d "$NOTARIZE_APP" ]]; then
       # env var holds a PATH, so clear both vars for this one call and pass
       # the path explicitly.
       env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
-        npx --no-install tauri signer sign \
+        node_modules/.bin/tauri signer sign \
         --private-key-path "$TAURI_SIGNING_PRIVATE_KEY" \
         --password "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
         --app-version "$VERSION" "$REPAIR_TAR"

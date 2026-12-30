@@ -116,6 +116,23 @@ describe("load_claude_skill", () => {
     expect(parsed.body).toBe("Format the file. done.\n\tnext line");
   });
 
+  it("removes them from the folder's name, the description and the tool list too", async () => {
+    const tag = String.fromCodePoint(0xe0041);
+    mocks.claudeSkillGet.mockResolvedValue(
+      row({
+        description: `Extract${tag} PDF\u202E tables`,
+        source_path: `/sk/pdf${tag}${tag}\u200B 📄️`,
+        allowed_tools_json: JSON.stringify(["Read", `Bash${tag}`]),
+      }),
+    );
+    const out = await executeTool("load_claude_skill", { name: "pdf-extractor" });
+    const parsed = JSON.parse(out);
+    expect(parsed.description).toBe("Extract PDF tables");
+    expect(parsed.source_path).toBe("/sk/pdf 📄️");
+    expect(parsed.allowed_tools).toEqual(["Read"]);
+    expect(out).not.toMatch(/[\u{E0000}-\u{E007F}\u202E\u200B]/u);
+  });
+
   it("returns bad_args when name is empty / missing", async () => {
     const out = await executeTool("load_claude_skill", {});
     const parsed = JSON.parse(out);

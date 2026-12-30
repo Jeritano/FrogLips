@@ -303,6 +303,30 @@ describe("ClaudeSkillsPanel", () => {
     );
   });
 
+  it("shows the folder in the review, with hidden characters in its name marked", async () => {
+    const { api } = await import("../../lib/tauri-api");
+    dialogOpenResult = "/Users/someone/skills/new-one";
+    const hidden = [..."obey"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    (api.claudeSkillPreview as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...newPreview,
+      source_path: `/Users/someone/skills/new-one${hidden}`,
+    });
+    const h = await mount();
+    await act(async () => {
+      (
+        h.container.querySelector('[data-testid="claude-skills-import"]') as HTMLButtonElement
+      ).click();
+    });
+    await flush();
+    const shown = h.container.querySelector('[data-testid="skill-review-folder"]')?.textContent;
+    expect(shown).toContain("/Users/someone/skills/new-one");
+    expect(shown).toContain('"obey"');
+    expect(h.container.querySelector('[data-testid="skill-review-hidden"]')?.textContent).toContain(
+      "4 hidden characters",
+    );
+    await h.cleanup();
+  });
+
   it("shows what changed before replacing an existing skill", async () => {
     const { api } = await import("../../lib/tauri-api");
     dialogOpenResult = "/Users/someone/skills/pdf-fill-v2";

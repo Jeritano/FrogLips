@@ -273,13 +273,14 @@ pub(crate) fn binding_for(tool: &str, p: &ApprovalPayload) -> Option<String> {
         // click/fill/screenshot/get_text/close is now bound to its target
         // selector + value where applicable so the user explicitly
         // approves each on-page action, not just the navigation.
-        "agent_browser_click" => Some(sha256_hex(&kv(&[(
-            "selector",
-            p.text.as_deref().unwrap_or(""),
-        )]))),
+        "agent_browser_click" => Some(sha256_hex(&kv(&[
+            ("selector", p.text.as_deref().unwrap_or("")),
+            ("page", p.url.as_deref().unwrap_or("")),
+        ]))),
         "agent_browser_fill" => Some(sha256_hex(&kv(&[
             ("selector", p.text.as_deref().unwrap_or("")),
             ("value", p.body.as_deref().unwrap_or("")),
+            ("page", p.url.as_deref().unwrap_or("")),
         ]))),
         "agent_browser_get_text" => Some(sha256_hex(&kv(&[(
             "selector",
@@ -1404,11 +1405,19 @@ pub async fn agent_browser_navigate(
 // consent — fill the password field, click "Authorize", or screenshot the
 // logged-in account. Each interactive action is now bound to its target
 // selector + value where applicable so the user explicitly approves
-// each on-page action.
+// each on-page action. A click and typed text also name the page they are
+// for, and nothing happens when the tab has moved to another site since.
+
+/// The address of the page open in the browser tool; None when none is.
+#[tauri::command]
+pub async fn agent_browser_page() -> Option<String> {
+    agent::browser::open_page().await
+}
 
 #[tauri::command]
 pub async fn agent_browser_click(
     selector: String,
+    page: String,
     approval: String,
     stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
@@ -1417,16 +1426,18 @@ pub async fn agent_browser_click(
         &approval,
         ApprovalPayload {
             text: Some(selector.clone()),
+            url: Some(page.clone()),
             ..Default::default()
         },
     )?;
-    agent::browser::click(selector, stay_on_host.unwrap_or(false)).await
+    agent::browser::click(selector, page, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]
 pub async fn agent_browser_fill(
     selector: String,
     value: String,
+    page: String,
     approval: String,
     stay_on_host: Option<bool>,
 ) -> Result<agent::BrowserOkResult, String> {
@@ -1436,10 +1447,11 @@ pub async fn agent_browser_fill(
         ApprovalPayload {
             text: Some(selector.clone()),
             body: Some(value.clone()),
+            url: Some(page.clone()),
             ..Default::default()
         },
     )?;
-    agent::browser::fill(selector, value, stay_on_host.unwrap_or(false)).await
+    agent::browser::fill(selector, value, page, stay_on_host.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1646,6 +1658,43 @@ pub async fn agent_full_access_stop(
         "browser-click" => agent::browser::click_stop(text).await,
         _ => Err(format!("unknown kind: {kind}")),
     }
+}
+
+/// The program an agent's command started that has a window over an approval
+/// request in this window, or None. `left`, `top`, `width` and `height` are
+/// the request's place as parts (0 to 1) of the page.
+#[tauri::command]
+pub async fn agent_request_cover(
+    window: tauri::WebviewWindow,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) -> Option<agent::covered::Cover> {
+    use agent::covered::{question_cover, Area};
+    let scale = window.scale_factor().ok()?;
+    let area = |at: tauri::PhysicalPosition<i32>, size: tauri::PhysicalSize<u32>| Area {
+        x: f64::from(at.x) / scale,
+        y: f64::from(at.y) / scale,
+        width: f64::from(size.width) / scale,
+        height: f64::from(size.height) / scale,
+    };
+    let frame = area(window.outer_position().ok()?, window.outer_size().ok()?);
+    let page = area(window.inner_position().ok()?, window.inner_size().ok()?);
+    let question = Area {
+        x: page.x + left * page.width,
+        y: page.y + top * page.height,
+        width: width * page.width,
+        height: height * page.height,
+    };
+    question_cover(&frame, &question)
+}
+
+/// Stop the program [`agent_request_cover`] named, when the user presses the
+/// button for it. A program outside the agent's sandbox is left alone.
+#[tauri::command]
+pub fn agent_stop_cover(pid: i32) -> bool {
+    agent::covered::stop(pid)
 }
 
 /// Whether a command only reads in the workspace, so it may run without

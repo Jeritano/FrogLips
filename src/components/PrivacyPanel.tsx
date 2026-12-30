@@ -508,8 +508,9 @@ export function PrivacyPanel({
                   onChange={(e) => void setConfirmation(e.target.checked)}
                 />{" "}
                 This proxy cannot reach my local network. Froglips can't see
-                where a site leads when the proxy looks up names, so web tools
-                use a proxy other than Tor only after this confirmation.
+                where a site leads when the proxy looks up names, so web tools,
+                and MCP sign-in at another site, use a proxy other than Tor
+                only after this confirmation.
               </label>
             )}
           {proxyMsg && <p className="privacy-muted">{proxyMsg}</p>}

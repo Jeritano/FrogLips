@@ -62,6 +62,7 @@ import type { RiskRule } from "./risk";
 import { sanitizePromptLine, stripHiddenChars } from "./untrusted-fence";
 import { askUser, MAX_QUESTIONS_PER_RUN, takeQuestionSlot } from "./ask-user";
 import { requestMethod } from "./tool-args";
+import { pageFor } from "./browser-page";
 import { isEnvFileName, localAppUrl, personOnlyReason } from "./person-only";
 
 /** Saved workflow skills were written by earlier agent runs. */
@@ -2423,7 +2424,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Tasks",
     schema: {
       description:
-        "Start a long-running shell command in the background, such as a development server or a long build. Returns a task_id immediately. It runs in the shell sandbox like run_shell. task_status says whether it is running and gives its output once it has ended; to read output while it runs (for example the address a server prints), send it to a file in the project (`npm run dev > dev.log 2>&1`) and read that file. task_list shows all tasks and task_cancel stops one. When the user approved it in the approval dialog, or full access is on, it and what it starts keep running until the command ends or is cancelled; otherwise (approved automatically, or in a scheduled, unattended or remote run) it stops after 10 minutes, and in a scheduled, unattended or remote run also when that run ends. It always stops when Froglips quits.",
+        "Start a long-running shell command in the background, such as a development server or a long build. Returns a task_id immediately. It runs in the shell sandbox like run_shell. task_status says whether it is running and gives its output once it has ended; to read output while it runs (for example the address a server prints), send it to a file in the project (`npm run dev > dev.log 2>&1`) and read that file. task_list shows all tasks and task_cancel stops one. When the user approved it in the approval dialog, or full access is on, it and what it starts keep running until the command ends or is cancelled; otherwise (approved automatically, or in a Flow or remote run) it stops after 10 minutes, and in a Flow or remote run also when that whole run ends. It always stops when Froglips quits.",
       parameters: {
         type: "object",
         properties: {
@@ -2811,7 +2812,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL, with a picture of the page for a model that can see images; read the words with browser_get_text. Private and link-local addresses, file:// and chrome:// are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time; there the page reaches only that port and public sites, so calls it makes to another port on this Mac fail. One persistent browser session per app run — subsequent browser_* calls reuse the same tab. Requires a Chrome/Chromium binary installed on the user's machine.",
+        "Open a URL in a hidden (headless) Chrome/Chromium instance and return the page title + URL, with a picture of the page for a model that can see images; read the words with browser_get_text. Private and link-local addresses, file:// and chrome:// are refused. A web app running on this Mac opens at http://localhost:PORT or http://127.0.0.1:PORT, and the user is asked each time; there the page reaches only that port and public sites, so calls it makes to another port on this Mac fail. The tab stays open for later browser_* calls, also in the next message of a chat; a Flow's tab closes when the Flow ends. Requires a Chrome/Chromium binary installed on the user's machine.",
       parameters: {
         type: "object",
         properties: {
@@ -2856,7 +2857,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Click an element in the current browser session. Selector is a CSS selector. Fails if no browser session is open or the selector matches nothing.",
+        "Click an element in the current browser session. Selector is a CSS selector. The user is shown the page's address. Fails if no browser session is open, the selector matches nothing, or the page moved to another site before the click.",
       parameters: {
         type: "object",
         properties: {
@@ -2885,6 +2886,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
       run: async (args, options) => {
         const r = await api.agentBrowserClick(
           String(args.selector ?? ""),
+          await pageFor(options),
           options.egress?.staysOnHost() ?? false,
         );
         return JSON.stringify(withRedirectNote(r, "browser_navigate"));
@@ -2896,7 +2898,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
     category: "Browser",
     schema: {
       description:
-        "Focus an input via CSS selector and type a value into it. Fails if no browser session is open or the selector matches nothing.",
+        "Focus an input via CSS selector and type a value into it. The user is shown the page's address, and the text counts as sent to that site. Fails if no browser session is open, the selector matches nothing, or the page moved to another site before the text was typed.",
       parameters: {
         type: "object",
         properties: {
@@ -2930,6 +2932,7 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         const r = await api.agentBrowserFill(
           String(args.selector ?? ""),
           String(args.value ?? ""),
+          await pageFor(options),
           options.egress?.staysOnHost() ?? false,
         );
         return JSON.stringify(withRedirectNote(r, "browser_navigate"));
@@ -4636,11 +4639,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         return JSON.stringify({
           ok: true,
           name: row.name,
-          description: row.description,
-          // As on the pinned path: the model reads what the reviewer saw.
+          // As on the pinned path: the model reads what the reviewer saw. The
+          // skill's maker chose its folder's name too.
+          description: stripHiddenChars(row.description),
           body: stripHiddenChars(row.body_md),
           allowed_tools: allowedTools,
-          source_path: row.source_path,
+          source_path: stripHiddenChars(row.source_path),
         });
       },
     },

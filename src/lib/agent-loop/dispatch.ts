@@ -774,6 +774,9 @@ export interface ExecuteToolOptions {
   /** For `kill_process`: the process the approval named; nothing else is
    *  signalled. */
   kill?: KillTarget;
+  /** For a click or typed text in the browser tool: the address of the page
+   *  the approval named. */
+  page?: string;
 }
 
 /** Result of a call made after its run was stopped: it did not run. */

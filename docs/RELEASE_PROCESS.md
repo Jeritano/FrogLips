@@ -49,8 +49,10 @@ roster.
 ## Build
 
 Commit first, then build, then tag. The script refuses to build from a
-working tree with uncommitted or untracked changes, so the shipped bundle is
-exactly the commit you tag.
+checkout that is not exactly the commit, so the shipped bundle is the commit
+you tag. The script itself runs from that checkout, so it cannot vouch for
+itself: when agent commands could write there (it is, or is inside, the agent's
+workspace), quit Froglips and release from a fresh clone.
 
 ```bash
 git add -A && git commit -m "v${VERSION}: <summary>"
@@ -60,12 +62,12 @@ npm run release
 This script (`scripts/release.sh`):
 
 1. Checks the three version files agree
-2. **Refuses a dirty working tree**, and refuses to build if tag `v<version>` already exists on a different commit. Set `FROGLIPS_RELEASE_COMMIT=<sha>` to also require HEAD to be that commit. `FROGLIPS_LOCAL_BUILD=1 npm run release` builds uncommitted work for a local install only: it skips the updater signature and notarization, so the result cannot be published.
+2. **Refuses a checkout that is not the commit** (`scripts/check-release-source.sh`, which prints what it looked at). It compares every file with HEAD in a git folder of its own, so the repository's exclude list, attributes, hooks, index marks and settings cannot hide a change or start a program. Untracked files are refused, and so are ignored ones the build may read, such as `.env.local` or a `.cargo` folder; `node_modules`, `dist`, `src-tauri/target`, `src-tauri/gen`, test reports and editor folders are allowed. A `.cargo/config`, a `Cargo.toml` or a `node_modules` folder with packages in a folder above the checkout is refused too, because cargo and Node would use it; `~/.cargo` is allowed. The same check runs again after the build. The script also refuses to build if tag `v<version>` already exists on a different commit. Set `FROGLIPS_RELEASE_COMMIT=<sha>` to also require HEAD to be that commit. `FROGLIPS_LOCAL_BUILD=1 npm run release` builds uncommitted work for a local install only: it skips the updater signature and notarization, so the result cannot be published.
 3. Reinstalls frontend dependencies from `package-lock.json` (`npm ci`)
 4. Fails on `cargo fmt --check`, on a `cargo audit` vulnerability (a missing `cargo-audit` is fatal too), and on `npm audit --omit=dev --audit-level=high`. These need network access to the advisory databases; an unreachable database also stops the release.
 5. Detaches disk images an earlier build left mounted from this checkout's build folder
 6. Exports `TAURI_SIGNING_PRIVATE_KEY=~/.tauri/froglips.key` if present
-7. Runs `npm run tauri build -- --features browser-automation,native-mistralrs -- --locked`, so cargo builds exactly the committed `Cargo.lock` (set `FROGLIPS_SKIP_NATIVE=1` to build without mistralrs / candle / Metal kernels, and so without the Native backend — faster when you only need Ollama / MLX). The `native-inference` feature on its own enables nothing; use `native-mistralrs`. The build is tried a second time if it fails, and the release then fails if the frontend bundle grew past the limits in `scripts/check-bundle-budget.mjs`.
+7. Deletes `src-tauri/target/release`, so nothing an earlier build left there is run or linked (a release build takes about 10 minutes), and compares the crate archives and unpacked crate sources in `~/.cargo/registry` with the checksums in `Cargo.lock` (`scripts/check-crate-sources.py`), before and after the build. Then runs `node_modules/.bin/tauri build --features browser-automation,native-mistralrs -- --locked`, so cargo builds exactly the committed `Cargo.lock` (set `FROGLIPS_SKIP_NATIVE=1` to build without mistralrs / candle / Metal kernels, and so without the Native backend — faster when you only need Ollama / MLX). The `native-inference` feature on its own enables nothing; use `native-mistralrs`. The build is tried a second time if it fails, and the release then fails if the frontend bundle grew past the limits in `scripts/check-bundle-budget.mjs`.
 8. **Checks the updater signature names this version.** `Froglips.app.tar.gz.sig` must carry `version:<version>` in its signed trusted comment (`tauri build` adds it; the notarization repair path re-signs with `--app-version`). The updater refuses archives whose signature lacks it, so the release stops here instead of shipping an archive no client will install.
 9. **Smoke-tests the built app before installing** — quits a running `Froglips.app`, launches the bundle and, within 20 seconds, requires it to stay running or log its startup line, with no new `crash.log` entry, so a build that fails to start does not replace a working install. (The probe reads `CFBundleExecutable` from the bundle `Info.plist`; the executable inside the bundle is the Cargo bin name `local-llm-app`, not `Froglips`.)
 10. Replaces `/Applications/Froglips.app`
