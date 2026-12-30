@@ -181,7 +181,7 @@ Remote endpoints are **SSRF-guarded and DNS-pinned** on the shared route in `net
 
 Incidental concerns remain in focused hooks under `src/hooks/` (and one host component):
 
-- `useChatSend` — the send pipeline (above).
+- `useChatSend` — the send pipeline (above). Its steps are in `src/hooks/use-chat-send/`: save the user turn, gather memories, route and excerpts, choose the model, build the outgoing messages, then a plain reply or an agent run and the saving of its answer.
 - `useAgentSettings` — agent preset, allowlist, approval flags, commands approved for the session.
 - `useCitationOpener` — workspace-confined citation-chip file opens; asks the backend for the real file first and confirms it once per file.
 - `useApprovalQueue` — tool approvals, one at a time, answered by id (`ToolApprovalDialog`).
@@ -190,7 +190,7 @@ Incidental concerns remain in focused hooks under `src/hooks/` (and one host com
 - `usePlatformChrome` / `useWindowGeometry` — window chrome and geometry.
 - `useTauriEvent` — shared Tauri event-listener boilerplate, adopted across components that previously hand-rolled it.
 
-`ChatWindow` holds `convRef` and passes it to `useChatSend`, which keeps the other race-safety primitives (`streamConvId` + `isStreamConvActive()`, `abortRef: AbortController`) and returns a typed `send()` / `resend()` pair (the latter backing the edit-message feature).
+`ChatWindow` holds `convRef` and passes it to `useChatSend`, which keeps the other race-safety primitives (one `CurrentSend` per message, with `isShown()` and its own `AbortController`; `useInFlightSend` holds the one that is running) and returns a typed `send()` / `resend()` pair (the latter backing the edit-message feature).
 
 ### `lib/conversation-params.ts` / `lib/conversation-tags.ts`
 
