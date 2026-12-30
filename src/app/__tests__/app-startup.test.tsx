@@ -130,6 +130,18 @@ describe("start-up", () => {
     expect(h.api.settingsSet.mock.calls).toEqual([[{ theme: "dark" }]]);
   });
 
+  it("asks about the database last, as the answer may wait for it to open", async () => {
+    await mountApp();
+    const first = (cmd: string) => h.api[cmd].mock.invocationCallOrder[0];
+    for (const cmd of [
+      "serverStatus",
+      "listConversations",
+      "setupCompleteGet",
+      "settingsGet",
+    ])
+      expect(first(cmd), cmd).toBeLessThan(first("dbUnavailableNotice"));
+  });
+
   it("releases runs left from an earlier load of the page, once", async () => {
     await mountApp();
     expect(h.api.agentRunReset).toHaveBeenCalledOnce();
