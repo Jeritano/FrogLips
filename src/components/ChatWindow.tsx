@@ -1,83 +1,64 @@
-import {
-  cloudProviderLabel,
-  isCloudModel,
-  modelPlaceTag,
-} from "../lib/model-locality";
-import { useModelLocality } from "../hooks/useModelLocality";
-import { loadRunSettings } from "../lib/run-settings";
-import {
-  lazy,
-  memo,
-  Suspense,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
-import {
-  Zap,
-  ShieldCheck,
-  Shuffle,
-  ChevronDown,
-  ChevronRight,
-  X,
-  BookOpen,
-  Play,
-  Columns,
-} from "lucide-react";
-import { api, MAIN_WINDOW_ONLY, type RunCheckpoint } from "../lib/tauri-api";
-import { demoteMemory, getRagContextEnabled, setRagContextEnabled } from "../lib/memory-client";
-import type { ConfirmDecision } from "../lib/agent-loop";
-import type { ConfirmContext } from "../lib/agent-loop/types";
-import { checkForUpdate } from "../lib/updater";
-import type { AgentMetrics, AgentStatus } from "../lib/agent-loop";
-import type {
-  ChatImage,
-  Conversation,
-  ConversationParams,
-  Memory,
-  Message,
-  ProjectPolicy,
-  ServerStatus,
-} from "../types";
-import { MessageList } from "./MessageList";
-import { ChatInput } from "./ChatInput";
-import { ContextRolloverBanner } from "./ContextRolloverBanner";
-import { ToolHistory } from "./ToolHistory";
-import { ParamsPanel } from "./ParamsPanel";
-import { ContextMeter } from "./ContextMeter";
-import { ConfirmDialog } from "./ConfirmDialog";
-import { ToolApprovalDialog } from "./ToolApprovalDialog";
-import { ErrorBar } from "./ErrorBar";
-import { AgentToolbar } from "./AgentToolbar";
-import { AgentSettingsPanel } from "./AgentSettingsPanel";
-import { EmptyChatLanding } from "./EmptyChatLanding";
-import {
-  emptyParams,
-  parseConversationParams,
-  serializeConversationParams,
-} from "../lib/conversation-params";
-import { logDiag } from "../lib/diagnostics";
-import { shownText } from "../lib/copy-text";
-import { CitationConfirmDialog } from "./CitationConfirmDialog";
-import { RecallList } from "./RecallList";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { ShieldCheck } from "lucide-react";
 import { useAgentSettings } from "../hooks/useAgentSettings";
-import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useApprovalQueue } from "../hooks/useApprovalQueue";
-import { useWorkspaceRoot } from "../hooks/useWorkspaceRoot";
-import { useQuickPromptToast } from "../hooks/useQuickPromptToast";
-import { useChatSend, type CloudSendRequest } from "../hooks/useChatSend";
-import { useMessageActions } from "../hooks/useMessageActions";
-import type { RouteDecision } from "../lib/chat-router";
-import { RoutesSettings } from "./RoutesSettings";
-import { chatComposerProps } from "../lib/agent-loop/pasted-text";
+import { useChatSend } from "../hooks/useChatSend";
+import { useCitationOpener } from "../hooks/useCitationOpener";
 import { useEvent } from "../hooks/useEvent";
-import { saveErrorText, saveTextFile } from "../lib/save-text-file";
+import { useMessageActions } from "../hooks/useMessageActions";
+import { useModelLocality } from "../hooks/useModelLocality";
+import { useWorkspaceRoot } from "../hooks/useWorkspaceRoot";
+import type {
+  AgentMetrics,
+  AgentStatus,
+  ConfirmDecision,
+} from "../lib/agent-loop";
+import type { ConfirmContext } from "../lib/agent-loop/types";
+import { cloudProviderLabel, isCloudModel } from "../lib/model-locality";
 import type { UnsavedCode } from "../lib/unsaved-code";
+import type { ChatImage, Conversation, Memory, ServerStatus } from "../types";
+import { AgentSettingsPanel } from "./AgentSettingsPanel";
+import { AgentToolbar } from "./AgentToolbar";
+import { ChatInput } from "./ChatInput";
+import { CitationConfirmDialog } from "./CitationConfirmDialog";
+import { ContextMeter } from "./ContextMeter";
+import { ContextRolloverBanner } from "./ContextRolloverBanner";
+import { EmptyChatLanding } from "./EmptyChatLanding";
+import { ErrorBar } from "./ErrorBar";
+import { ParamsPanel } from "./ParamsPanel";
+import { ToolApprovalDialog } from "./ToolApprovalDialog";
+import { ToolHistory } from "./ToolHistory";
+import {
+  CloudSendDialog,
+  useCloudSendQuestion,
+} from "./chat-window/CloudSendDialog";
+import { EditMessageDialog } from "./chat-window/EditMessageDialog";
+import { QuickReplyToast } from "./chat-window/QuickReplyToast";
+import { RecallPill } from "./chat-window/RecallPill";
+import { RestartNotice } from "./chat-window/RestartNotice";
+import { ResumeBanner } from "./chat-window/ResumeBanner";
+import { RoutingBar } from "./chat-window/RoutingBar";
+import { SteeringRow } from "./chat-window/SteeringRow";
+import {
+  StreamingMessageList,
+  useStreamingText,
+} from "./chat-window/StreamingMessageList";
+import { UnsavedCodeBar } from "./chat-window/UnsavedCodeBar";
+import { useAgentMode } from "./chat-window/useAgentMode";
+import {
+  useProjectPolicy,
+  useWorkspaceChoice,
+} from "./chat-window/useAgentWorkspace";
+import { useAutoRoute } from "./chat-window/useAutoRoute";
+import { useCompareMode } from "./chat-window/useCompareMode";
+import { useConversationParams } from "./chat-window/useConversationParams";
+import { useInterruptedRun } from "./chat-window/useInterruptedRun";
+import { useOpenConversation } from "./chat-window/useOpenConversation";
+import { useReadyToSend } from "./chat-window/useReadyToSend";
+import { useUpdateNote } from "./chat-window/useUpdateNote";
 
-// Side-by-side multi-model compare (W5B-COMPARE). Lazy-loaded so its selector +
-// concurrent-stream engine stay out of the first-paint chunk; it only downloads
-// when the user actually opens compare mode.
+// Side-by-side compare, with its own model picker and streams: loaded when the
+// user first opens it.
 const CompareView = lazy(() =>
   import("./CompareView").then((m) => ({ default: m.CompareView })),
 );
@@ -93,9 +74,9 @@ interface Props {
    */
   onForked?: (newConvId: number) => void;
   /**
-   * Self-healing send: starts the model currently selected in
-   * the ModelPicker. Called when the user sends with no backend running so
-   * the composer never has to sit disabled. Resolves true once running.
+   * Starts the model currently selected in the ModelPicker. Called when the
+   * user sends with no backend running so the composer never has to sit
+   * disabled. Resolves true once running.
    */
   ensureModel?: () => Promise<boolean>;
   /**
@@ -110,218 +91,18 @@ interface Props {
   onRunningChange?: (running: boolean) => void;
 }
 
-/**
- * Owns the per-frame streaming TEXT so ChatWindow doesn't have to. It
- * registers its own `setStreaming` into the parent's ref on
- * mount, then re-renders 60×/sec on its OWN state during a stream — the parent
- * ChatWindow (and its toolbar/composer/meter siblings) stay put. Memoized so a
- * parent re-render with unchanged list props doesn't touch it; the list props
- * are all stable during a stream, so MessageList's internal history memo bails
- * and only the streaming bubble repaints.
- */
-type StreamingMessageListProps = Omit<
-  Parameters<typeof MessageList>[0],
-  "streaming"
-> & {
-  registerStreamSetter: (fn: ((v: string | undefined) => void) | null) => void;
-};
-const StreamingMessageList = memo(function StreamingMessageList({
-  registerStreamSetter,
-  ...listProps
-}: StreamingMessageListProps) {
-  const [streaming, setStreaming] = useState<string | undefined>();
-  useEffect(() => {
-    registerStreamSetter(setStreaming);
-    return () => registerStreamSetter(null);
-  }, [registerStreamSetter]);
-  return <MessageList {...listProps} streaming={streaming} />;
-});
-
-/**
- * RESUME: review-before-continue affordance for an interrupted agent run found
- * on this conversation's durable checkpoint. Collapsed by default — the user
- * expands it to see WHAT was already done (turn count + tools used + the last
- * action), then explicitly clicks Resume. We NEVER auto-resume: a buggy resume
- * on a cloud route could re-bill turns, so resume is also gated to local
- * backends (the button is disabled with an explanation when the active backend
- * is a cloud route). Plain presentational; inline styles + CSS variables so no
- * stylesheet ownership is needed.
- */
-const ResumeBanner = memo(function ResumeBanner({
-  ckpt,
-  open,
-  busy,
-  canResume,
-  localBackend,
-  onToggleReview,
-  onResume,
-  onDismiss,
-}: {
-  ckpt: RunCheckpoint;
-  open: boolean;
-  busy: boolean;
-  canResume: boolean;
-  localBackend: boolean;
-  onToggleReview: () => void;
-  onResume: () => void;
-  onDismiss: () => void;
-}) {
-  // Summarize what the run already did. Tool turns are `role:"tool"`; collect
-  // the distinct tool names (in first-seen order) for an at-a-glance recap.
-  const toolTurns = ckpt.turns.filter((t) => t.role === "tool");
-  const toolNames: string[] = [];
-  for (const t of toolTurns) {
-    const n = t.tool_name ?? "tool";
-    if (!toolNames.includes(n)) toolNames.push(n);
-  }
-  const when = ckpt.updated_at
-    ? new Date(ckpt.updated_at * 1000).toLocaleString()
-    : "an earlier session";
-  return (
-    <div className="resume-banner" data-testid="resume-banner">
-      <div className="resume-banner-head">
-        <span className="resume-banner-icon">
-          <Play size={16} />
-        </span>
-        <strong>Unfinished agent run</strong>
-        <span className="resume-banner-meta">
-          {ckpt.turns.length} turn{ckpt.turns.length === 1 ? "" : "s"}
-          {toolTurns.length > 0
-            ? ` · ${toolTurns.length} tool call${toolTurns.length === 1 ? "" : "s"}`
-            : ""}{" "}
-          · last active {when}
-        </span>
-        <button
-          type="button"
-          className="resume-review-toggle"
-          data-testid="resume-review-toggle"
-          onClick={onToggleReview}
-          aria-expanded={open}
-        >
-          {open ? "Hide details" : "Review"}
-          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        </button>
-      </div>
-
-      {open && (
-        <div className="resume-review-body" data-testid="resume-review-body">
-          <div className="resume-review-note">
-            This run was interrupted before it finished. Resuming continues from
-            where it left off — the work below is treated as already-done history
-            and is <strong>not</strong> repeated. The model is asked to re-check
-            any file it touched before editing again, in case it changed since.
-          </div>
-          {toolNames.length > 0 && (
-            <div>
-              <span className="resume-tools-label">Tools used: </span>
-              {toolNames.map((n) => (
-                <code key={n} className="resume-tool-chip">
-                  {n}
-                </code>
-              ))}
-            </div>
-          )}
-          <ol className="resume-turn-list" data-testid="resume-turn-list">
-            {ckpt.turns.map((t) => (
-              <li key={t.turn_index}>
-                <span className="resume-turn-role">
-                  {t.role === "tool"
-                    ? `tool result${t.tool_name ? ` (${t.tool_name})` : ""}`
-                    : "assistant"}
-                  :{" "}
-                </span>
-                {summarizeResumeTurn(t.content)}
-              </li>
-            ))}
-          </ol>
-          <div className="resume-review-note" data-testid="resume-run-settings">
-            {(() => {
-              const saved = loadRunSettings(ckpt.run_id);
-              if (!saved)
-                return "This run's original settings were not recorded; it resumes with your current tool settings.";
-              const tools =
-                saved.allowlist.length === 0
-                  ? "all tools"
-                  : saved.allowlist.join(", ");
-              return `Resumes with the limits it started under (narrowed further by your current settings): ${tools}${saved.dryRun ? "; dry-run" : ""}${saved.presetName ? `; preset ${saved.presetName}` : ""}${saved.workspace ? `; workspace ${saved.workspace}` : ""}.`;
-            })()}
-          </div>
-        </div>
-      )}
-
-      {!localBackend && (
-        <div className="resume-cloud-note" data-testid="resume-cloud-note">
-          Resume is available on local backends only (Ollama or MLX). Cloud
-          routes bill per turn, so resuming one could silently re-bill — switch
-          to a local model to resume this run.
-        </div>
-      )}
-
-      <div className="resume-actions">
-        <button
-          type="button"
-          className="resume-confirm-btn"
-          data-testid="resume-confirm"
-          onClick={onResume}
-          disabled={busy || !canResume}
-          title={
-            canResume
-              ? "Continue this run from its checkpoint"
-              : localBackend
-                ? "Turn on Agent mode to resume"
-                : "Switch to a local backend to resume"
-          }
-        >
-          <Play size={14} /> Resume run
-        </button>
-        <button
-          type="button"
-          className="resume-dismiss-btn"
-          data-testid="resume-dismiss"
-          onClick={onDismiss}
-          disabled={busy}
-          title="Discard this checkpoint — it won't be offered again"
-        >
-          Dismiss
-        </button>
-      </div>
-    </div>
+/** Puts guidance the agent could no longer use back in the message box. */
+function returnSteering(text: string) {
+  window.dispatchEvent(
+    new CustomEvent("chat-input:prefill", { detail: { text, append: true } }),
   );
-});
-
-/**
- * RESUME: one-line preview of a checkpoint turn's content for the review panel.
- * An assistant-with-tool-calls turn is stored as a JSON `{ content, tool_calls }`
- * envelope — decode it to show the prelude + the called tool names. Everything
- * else is shown as trimmed single-line text. Defensive against malformed JSON.
- */
-function summarizeResumeTurn(content: string): string {
-  const collapse = (s: string) =>
-    s.replace(/\s+/g, " ").trim().slice(0, 140) || "(no text)";
-  if (content.startsWith("{")) {
-    try {
-      const env = JSON.parse(content) as {
-        content?: unknown;
-        tool_calls?: Array<{ function?: { name?: string } }>;
-      };
-      if (Array.isArray(env.tool_calls) && env.tool_calls.length > 0) {
-        const names = env.tool_calls
-          .map((c) => c.function?.name)
-          .filter((n): n is string => typeof n === "string")
-          .join(", ");
-        const prelude =
-          typeof env.content === "string" && env.content.trim()
-            ? `${collapse(env.content)} → `
-            : "";
-        return `${prelude}called ${names || "tool"}`;
-      }
-    } catch {
-      // Fall through to plain text.
-    }
-  }
-  return collapse(content);
 }
 
+/**
+ * The chat: its messages, the message box and everything around it. It joins
+ * the pieces in `chat-window/` with `useChatSend`, which sends a message and
+ * has it answered.
+ */
 export function ChatWindow({
   status,
   conversation,
@@ -335,291 +116,82 @@ export function ChatWindow({
 }: Props) {
   // Badges and cloud checks below follow where the active model runs.
   useModelLocality(status);
-  const [messages, setMessages] = useState<Message[]>([]);
-  // Streaming text isolation. The per-token reply text used
-  // to live in ChatWindow state, so every rAF flush (~60×/sec) re-rendered the
-  // WHOLE window — toolbar, composer, context meter, rollover banner — even
-  // though only the streaming bubble changes. Now the per-frame TEXT lives in
-  // a memoized <StreamingMessageList> child that registers its setter here;
-  // ChatWindow only holds an `isStreaming` BOOLEAN (flips twice per reply, not
-  // per frame), so the heavy siblings re-render on start/stop, never per token.
-  const streamTextRef = useRef<((v: string | undefined) => void) | null>(null);
-  const registerStreamSetter = useCallback(
-    (fn: ((v: string | undefined) => void) | null) => {
-      streamTextRef.current = fn;
-    },
-    [],
-  );
-  const [isStreaming, setIsStreaming] = useState(false);
-  const setStreaming = useCallback((v: string | undefined) => {
-    streamTextRef.current?.(v);
-    // setIsStreaming(true) every frame is a no-op after the first (React bails
-    // on an unchanged primitive), so this does NOT re-render ChatWindow per
-    // token — only on the start→stop transition.
-    setIsStreaming(v !== undefined);
-  }, []);
+  const { isStreaming, setStreaming, registerStreamSetter } =
+    useStreamingText();
+  const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
+  const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
+  const isWorking =
+    isStreaming || agentStatus === "thinking" || agentStatus === "tool";
   const [err, setErr] = useState<string | null>(null);
   // A requested file the model left in the chat instead of writing it.
   const [unsavedCode, setUnsavedCode] = useState<UnsavedCode | null>(null);
   const [recalled, setRecalled] = useState<Memory[]>([]);
-  // Item 1: expand the recall pill to inspect + correct the memories pulled for
-  // this turn. `recallBusy` disables a row's buttons while its mutation runs.
-  const [recallOpen, setRecallOpen] = useState(false);
-  const [recallBusy, setRecallBusy] = useState<number | null>(null);
-  // Item 2: auto-retrieve indexed RAG corpora in plain chat. Persisted per
-  // machine in localStorage (read once on mount).
-  const [ragContext, setRagContext] = useState<boolean>(() =>
-    getRagContextEnabled(),
-  );
-  // Item 3: mid-run steering composer. `steerText` is the draft; `steerSent`
-  // briefly confirms a queued message so the user sees it landed.
-  const [steerText, setSteerText] = useState("");
-  const [steerSent, setSteerSent] = useState(false);
-  // Persisted intent (survives app restart). The availability effect below may
-  // flip the in-memory value off when the model can't agent, but it
-  // deliberately does NOT rewrite storage, so the choice returns once an
-  // agent-capable model is active again.
-  const [agentMode, setAgentMode] = useState<boolean>(
-    () => localStorage.getItem("chat.agentMode") === "1",
-  );
-  // Side-by-side compare mode (W5B-COMPARE). Exploratory: a separate surface
-  // that runs ONE prompt across 2–3 models concurrently and shows each reply in
-  // its own column. Persisted (like agent mode) so it survives navigation.
-  // Nothing it streams is saved, so the normal single-model history is never
-  // touched.
-  const [compareMode, setCompareMode] = useState<boolean>(
-    () => localStorage.getItem("chat.compareMode") === "1",
-  );
-  // Multi-model auto-routing (plain chat). Persisted across sessions.
-  const [autoRoute, setAutoRoute] = useState<boolean>(
-    () => localStorage.getItem("chat.autoRoute") === "1",
-  );
-  const [routedNotice, setRoutedNotice] = useState<RouteDecision | null>(null);
-  const [showRoutes, setShowRoutes] = useState(false);
-  const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
-  const approvals = useApprovalQueue();
   const [showAgentSettings, setShowAgentSettings] = useState(false);
-  const workspaceRoot = useWorkspaceRoot() ?? null;
-  const [workspaceErr, setWorkspaceErr] = useState<string | null>(null);
-  const [agentMetrics, setAgentMetrics] = useState<AgentMetrics | null>(null);
   const [showToolHistory, setShowToolHistory] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
-  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
-  const [projectPolicy, setProjectPolicy] = useState<ProjectPolicy | null>(
-    null,
-  );
-  // Per-conversation model parameters (temperature / top-p / max tokens /
-  // system prompt). Decoded from `conversation.params`; all-null = defaults.
-  const [convParams, setConvParams] = useState<ConversationParams>(emptyParams);
-  const [showParamsPanel, setShowParamsPanel] = useState(false);
-  // RESUME: an unfinished agent run detected on this conversation's durable
-  // checkpoint, surfaced as a "Resume run" affordance. `null` = nothing to
-  // resume. `resumeReviewOpen` expands the review-before-continue panel; the
-  // user MUST click Resume — we NEVER auto-resume (a buggy resume on a cloud
-  // route could re-bill turns). `resumeBusy` guards the buttons while the
-  // resume/dismiss IPC settles.
-  const [pendingResume, setPendingResume] = useState<RunCheckpoint | null>(null);
-  const [resumeReviewOpen, setResumeReviewOpen] = useState(false);
-  const [resumeBusy, setResumeBusy] = useState(false);
 
+  const approvals = useApprovalQueue();
   const agent = useAgentSettings();
-  const { quickToast, dismissToast } = useQuickPromptToast();
+  const workspaceRoot = useWorkspaceRoot() ?? null;
+  const workspace = useWorkspaceChoice(workspaceRoot);
+  const projectPolicy = useProjectPolicy(workspaceRoot, active);
+  const { updateMsg, checkUpdates, noteOpenedIn } = useUpdateNote();
+  const citation = useCitationOpener(workspaceRoot, setErr, noteOpenedIn);
 
-  const onCitationOpened = useCallback((label: string) => {
-    setUpdateMsg(`Opened in ${label}`);
-    setTimeout(
-      () => setUpdateMsg((m) => (m && m.startsWith("Opened") ? null : m)),
-      2200,
-    );
-  }, []);
-  const citation = useCitationOpener(workspaceRoot, setErr, onCitationOpened);
-
-  const creatingConvRef = useRef<Promise<Conversation> | null>(null);
-  /** The chat this window's own send just created. */
-  const createdConvIdRef = useRef<number | null>(null);
-  const shownConvIdRef = useRef<number | null>(conversation?.id ?? null);
-  /** Params saved from this window; a `conversation` object may predate them. */
-  const savedParamsRef = useRef(new Map<number, string | null>());
+  /** The chat on screen, for code that goes on after an await. */
   const convRef = useRef<Conversation | null>(null);
-
-  // Refresh the active project policy whenever the workspace changes, and on
-  // each return to the chat (the file may have been edited meanwhile).
-  // Missing / malformed `.froglips/policy.json` → null (silent).
+  const { convParams, saveConvParams, showParams, setShowParams } =
+    useConversationParams(conversation, convRef, setErr);
+  const { messages, setMessages, ensureConversation, refreshMessages } =
+    useOpenConversation({
+      conversation,
+      convRef,
+      model: status?.model ?? null,
+      convParams,
+      setErr,
+      // The reply bubble and error bar belong to the chat being left. Coming
+      // back to a chat whose reply is still streaming shows it again.
+      onOtherChat: (id) => {
+        setStreaming(liveReply(id));
+        setErr(null);
+      },
+      onConversationCreated,
+    });
+  const { autoRoute, toggleAutoRoute, routed, setRouted } = useAutoRoute();
   useEffect(() => {
-    if (!active) return;
-    if (!workspaceRoot) {
-      setProjectPolicy(null);
-      return;
-    }
-    let cancelled = false;
-    api
-      .policyLoad(workspaceRoot)
-      .then((p) => {
-        if (!cancelled) setProjectPolicy(p ?? null);
-      })
-      .catch((err) => {
-        if (!cancelled) setProjectPolicy(null);
-        // A malformed .froglips/policy.json or unreadable file used to vanish
-        // silently — log it so the user can debug why their policy isn't
-        // taking effect. Missing-file is a normal case (no policy in the
-        // project) and the Rust side returns null rather than rejecting,
-        // so anything that reaches here is a real read/parse failure.
-        logDiag({
-          level: "warn",
-          source: "chat-window",
-          message: `policyLoad failed for ${workspaceRoot} — falling back to no project policy`,
-          detail: err,
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceRoot, active]);
-
-  useEffect(() => {
-    convRef.current = conversation;
-    // Guard the async listMessages resolution so an A→B→A rapid switch can't
-    // paint stale messages from an older fetch over the current view. The
-    // closure-captured `ignore` is flipped to true by the cleanup; any
-    // resolution after that is dropped.
-    let ignore = false;
-    // The reply bubble and error bar belong to the chat being left. Not when
-    // the "switch" is the chat a send just created for itself.
-    const ownNewChat =
-      shownConvIdRef.current === null &&
-      conversation != null &&
-      conversation.id === createdConvIdRef.current;
-    if (shownConvIdRef.current !== (conversation?.id ?? null) && !ownNewChat) {
-      // Coming back to a chat whose reply is still streaming shows it again.
-      setStreaming(liveReply(conversation?.id));
-      setErr(null);
-    }
-    shownConvIdRef.current = conversation?.id ?? null;
-    createdConvIdRef.current = null;
-    if (conversation) {
-      api
-        .listMessages(conversation.id)
-        .then((msgs) => {
-          if (ignore) return;
-          // The send that created this chat may already show a message this
-          // fetch was too early to see; keep it.
-          const loaded = new Set(msgs.map((m) => m.id));
-          setMessages((prev) =>
-            prev.some(
-              (m) =>
-                m.conversation_id === conversation.id &&
-                (m.id == null || !loaded.has(m.id)),
-            )
-              ? prev
-              : msgs,
-          );
-        })
-        .catch((e) => {
-          if (!ignore) setErr(String(e));
-        });
-      // RESUME: probe the durable checkpoint for an UNFINISHED run on this
-      // conversation. A hit surfaces a "Resume run" affordance (collapsed by
-      // default — review-before-continue). This is a pure read with no resume
-      // side effect; we NEVER auto-resume. Best-effort: a probe failure just
-      // leaves the affordance hidden.
-      api
-        .agentRunLatestCheckpoint(conversation.id)
-        .then((ckpt) => {
-          if (!ignore) setPendingResume(ckpt ?? null);
-        })
-        .catch((e) => {
-          if (!ignore) {
-            setPendingResume(null);
-            logDiag({
-              level: "warn",
-              source: "chat-window",
-              message:
-                "agentRunLatestCheckpoint probe failed — resume affordance hidden",
-              detail: e,
-            });
-          }
-        });
-    } else {
-      setMessages([]);
-      setPendingResume(null);
-    }
-    setResumeReviewOpen(false);
     setRecalled([]);
-    setRecallOpen(false); // collapse the recall pill on conversation switch
-    setRoutedNotice(null); // clear the previous chat's route chip on switch
+    setRouted(null);
     setUnsavedCode(null);
-    const saved = conversation
-      ? savedParamsRef.current.get(conversation.id)
-      : undefined;
-    setConvParams(
-      parseConversationParams(
-        saved !== undefined ? saved : conversation?.params,
-      ),
-    );
-    setShowParamsPanel(false);
     // Commands approved for the session apply to the chat they were given in.
     agent.setApprovedShellPrefixes([]);
-    return () => {
-      ignore = true;
-    };
   }, [conversation?.id]);
 
-  const ensureConversation = useEvent(async (): Promise<Conversation> => {
-    if (convRef.current) return convRef.current;
-    if (creatingConvRef.current) return creatingConvRef.current;
-    const promise = (async () => {
-      const title = "New chat";
-      const id = await api.createConversation(title, status?.model ?? null);
-      const c: Conversation = {
-        id,
-        title,
-        model: status?.model ?? null,
-        created_at: Math.floor(Date.now() / 1000),
-      };
-      // Params set before the chat existed move onto its row.
-      const params = serializeConversationParams(convParams);
-      if (params != null) {
-        c.params = params;
-        try {
-          await api.updateConversationParams(id, params);
-        } catch (e) {
-          setErr(`Failed to save conversation parameters: ${e}`);
-        }
-      }
-      createdConvIdRef.current = id;
-      convRef.current = c;
-      onConversationCreated(c);
-      return c;
-    })();
-    creatingConvRef.current = promise;
-    try {
-      return await promise;
-    } finally {
-      creatingConvRef.current = null;
-    }
+  useEffect(() => {
+    onRunningChange?.(isWorking);
+  }, [isWorking, onRunningChange]);
+
+  // Coming back to the chat: pick up what changed while it was hidden. A run
+  // in progress owns the message list, so it is left alone.
+  const onReturn = useEvent(() => {
+    agent.reloadPresets();
+    if (!isWorking) refreshMessages();
   });
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (active && !wasActiveRef.current) onReturn();
+    wasActiveRef.current = active;
+  }, [active, onReturn]);
 
-  /* ── Confirmation before a send moves to a cloud model ── */
-  const [cloudConfirm, setCloudConfirm] = useState<CloudSendRequest | null>(
-    null,
+  const { agentAvailable, agentMode, toggleAgentMode } = useAgentMode(
+    status,
+    // The wizard's first prompt asks about a folder, so have one chosen.
+    () => {
+      if (!workspaceRoot) void workspace.chooseWorkspace();
+    },
   );
-  const cloudResolveRef = useRef<((ok: boolean) => void) | null>(null);
-  const confirmCloudSend = useEvent(
-    (req: CloudSendRequest): Promise<boolean> =>
-      new Promise((resolve) => {
-        // A newer request supersedes an unanswered one (treated as "no").
-        cloudResolveRef.current?.(false);
-        cloudResolveRef.current = resolve;
-        setCloudConfirm(req);
-      }),
+  const { compareMode, toggleCompare, closeCompare } = useCompareMode(
+    !!status?.running,
   );
-  const answerCloudConfirm = useCallback((ok: boolean) => {
-    cloudResolveRef.current?.(ok);
-    cloudResolveRef.current = null;
-    setCloudConfirm(null);
-  }, []);
-
-  /* ── Confirmation gate for dangerous agent tools ── */
 
   // One window at a time, first asked first shown; each answer goes to the
   // request it was given for (subagents can ask while another is open).
@@ -632,220 +204,8 @@ export function ChatWindow({
     ): Promise<ConfirmDecision> =>
       approvals.request(toolName, args, risk, context),
   );
+  const cloudSend = useCloudSendQuestion();
 
-  async function chooseWorkspace() {
-    setWorkspaceErr(null);
-    // Use Tauri's native directory picker — window.prompt is blocked in the
-    // Tauri 2 webview anyway, and even when it worked it gave the user zero
-    // help validating a real on-disk path. The dialog plugin is loaded lazily
-    // so the initial bundle stays slim.
-    let picked: string | null = null;
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const res = await open({
-        directory: true,
-        multiple: false,
-        defaultPath: workspaceRoot ?? undefined,
-        title: "Choose workspace root",
-      });
-      picked = Array.isArray(res) ? (res[0] ?? null) : res;
-    } catch (e) {
-      // Distinguish "plugin not loaded" (legitimate dev fallback) from a real
-      // platform/permission error. The dialog plugin reports missing IPC
-      // commands with messages like "plugin not registered", "command not
-      // found", or "not allowed by the scope". Only those silently fall
-      // through to the prompt; anything else (e.g. a permission denial we
-      // need to debug) surfaces via setErr and the diagnostics ring buffer.
-      const msg = e instanceof Error ? e.message : String(e);
-      const isPluginMissing =
-        /plugin\s*(not\s*registered|missing)/i.test(msg) ||
-        /command\s*(not\s*found|missing)/i.test(msg) ||
-        /not\s*allowed\s*by\s*the\s*scope/i.test(msg);
-      if (!isPluginMissing) {
-        logDiag({
-          level: "warn",
-          source: "chat-window",
-          message:
-            "workspace dialog open() failed — falling back to typed entry",
-          detail: e,
-        });
-        setWorkspaceErr(`Workspace picker unavailable: ${msg}`);
-      }
-      // The old fallback called `window.prompt`,
-      // which Tauri 2 WKWebView blocks → the user got nothing. Removed
-      // the dead branch; the picker-unavailable error above is now the
-      // terminal state. If the user needs to set the workspace and the
-      // dialog plugin is broken, the workaround is to invoke
-      // `agent_set_workspace` directly via DiagnosticsPanel.
-      return;
-    }
-    // Closing the picker keeps the current folder.
-    if (picked) await setWorkspace(picked);
-  }
-
-  /** null = no folder: the agent is limited to the home folder. The new root
-   *  comes back through the workspace-changed event, like in every window. */
-  async function setWorkspace(path: string | null) {
-    setWorkspaceErr(null);
-    try {
-      await api.agentSetWorkspace(path);
-    } catch (e) {
-      setWorkspaceErr(String(e));
-    }
-  }
-
-  async function checkUpdates() {
-    setUpdateMsg("Checking…");
-    try {
-      const upd = await checkForUpdate();
-      if (!upd) {
-        setUpdateMsg("Up to date.");
-        return;
-      }
-      setUpdateMsg(`Update available: v${upd.version}. Downloading…`);
-      // Installs, then relaunches the app.
-      await upd.install();
-      setUpdateMsg("Installed. Relaunching…");
-    } catch (e) {
-      // Updates are installed from the main window only.
-      setUpdateMsg(
-        String(e).includes("not allowed") ||
-          String(e).includes(MAIN_WINDOW_ONLY)
-          ? MAIN_WINDOW_ONLY
-          : `Update failed: ${e}`,
-      );
-    }
-  }
-
-  // Stopping the run answers every waiting approval with "aborted", so no
-  // loop stays parked and a late Allow cannot run the cancelled tool.
-  const abortWithConfirm = useEvent(() => {
-    approvals.settleAll({ approve: false, reason: "aborted" });
-    abort();
-  });
-
-  const isWorking =
-    isStreaming || agentStatus === "thinking" || agentStatus === "tool";
-  useEffect(() => {
-    onRunningChange?.(isWorking);
-  }, [isWorking, onRunningChange]);
-
-  // A run that just ended may be the one the resume banner offers (the chat
-  // was left and reopened while it ran): ask again.
-  const recheckResume = useEvent(() => {
-    const conv = convRef.current;
-    if (!conv || !pendingResume) return;
-    api
-      .agentRunLatestCheckpoint(conv.id)
-      .then((ckpt) => {
-        if (convRef.current?.id === conv.id) setPendingResume(ckpt ?? null);
-      })
-      .catch(() => setPendingResume(null));
-  });
-  const wasWorkingRef = useRef(isWorking);
-  useEffect(() => {
-    if (wasWorkingRef.current && !isWorking) recheckResume();
-    wasWorkingRef.current = isWorking;
-  }, [isWorking, recheckResume]);
-
-  // Coming back to the chat: pick up what changed while it was hidden, i.e.
-  // agent presets and messages another window or a flow saved to this
-  // conversation. A run in progress owns the message list, so it is left alone.
-  const onReturn = useEvent(() => {
-    agent.reloadPresets();
-    const conv = convRef.current;
-    if (!conv || isWorking) return;
-    api
-      .listMessages(conv.id)
-      .then((rows) => {
-        if (convRef.current?.id !== conv.id) return;
-        setMessages((prev) => {
-          const known = new Set(prev.map((m) => m.id));
-          const unseen = rows.some((r) => !known.has(r.id));
-          // A send that started during the fetch has a row without an id yet.
-          const sending = prev.some((m) => m.role === "user" && m.id == null);
-          return unseen && !sending ? rows : prev;
-        });
-      })
-      .catch((e) =>
-        logDiag({
-          level: "warn",
-          source: "chat-window",
-          message: "listMessages on return to chat failed",
-          detail: e,
-        }),
-      );
-  });
-  const wasActiveRef = useRef(active);
-  useEffect(() => {
-    if (active && !wasActiveRef.current) onReturn();
-    wasActiveRef.current = active;
-  }, [active, onReturn]);
-  // For an active OpenRouter model, agent mode is gated on whether the catalogue
-  // says the model supports tools. The catalogue is fetched lazily (below) and
-  // cached per model id; until it resolves, agent mode is held off.
-  const [orToolsByModel, setOrToolsByModel] = useState<Record<string, boolean>>(
-    {},
-  );
-  // Mirror of the catalogue map read by the lazy-fetch effect's "already known?"
-  // guard. Reading it through a ref (instead of the state value) keeps the effect
-  // out of its own deps, so a fetch result no longer re-fires the effect — it now
-  // only runs when the active backend/model actually changes. The functional
-  // setOrToolsByModel updater already keeps the written value current; the ref
-  // only feeds the dedupe guard.
-  const orToolsByModelRef = useRef(orToolsByModel);
-  orToolsByModelRef.current = orToolsByModel;
-  useEffect(() => {
-    if (status?.backend !== "openrouter") return;
-    const model = status.model;
-    if (!model || model in orToolsByModelRef.current) return;
-    let cancelled = false;
-    void api
-      .openrouterListModels()
-      .then((models) => {
-        if (cancelled) return;
-        const hit = models.find((m) => m.id === model);
-        // Unknown model → assume tool-capable (the user opted into OpenRouter
-        // agent mode); a model the catalogue marks tool-less stays disabled.
-        setOrToolsByModel((prev) => ({
-          ...prev,
-          [model]: hit ? hit.tools : true,
-        }));
-      })
-      .catch(() => {
-        // Catalogue fetch failed (offline / no key) — don't block agent mode on
-        // a transient lookup error; let the user try (degrades gracefully).
-        if (!cancelled) setOrToolsByModel((prev) => ({ ...prev, [model]: true }));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [status?.backend, status?.model]);
-
-  // Agent mode (tool-calling loop) runs on Ollama, MLX, and the
-  // OpenAI-compatible cloud backends (custom / OpenRouter). The native
-  // (mistralrs) backend has no tool-call support — agent mode is disabled
-  // there. For a user `custom` backend the user opted in, so it's allowed (it
-  // degrades to a text pass if the model ignores tools); for `openrouter` it's
-  // gated on the catalogue tools flag once that resolves.
-  const agentAvailable =
-    status?.backend === "ollama" ||
-    status?.backend === "mlx" ||
-    status?.backend === "custom" ||
-    (status?.backend === "openrouter" &&
-      !!status.model &&
-      orToolsByModel[status.model] === true);
-
-  /* ── Send pipeline ── */
-  // Self-healing send: when nothing is running, the first send warms the
-  // selected model (via ModelPicker's exposed start) and then dispatches.
-  // The composer is never disabled behind the Start ceremony.
-  const [warming, setWarming] = useState(false);
-  const returnSteering = useCallback((text: string) => {
-    window.dispatchEvent(
-      new CustomEvent("chat-input:prefill", { detail: { text, append: true } }),
-    );
-  }, []);
   const {
     send,
     resend,
@@ -873,302 +233,45 @@ export function ChatWindow({
     setAgentMetrics,
     onMemoriesChanged,
     routingEnabled: autoRoute,
-    onRouted: setRoutedNotice,
-    confirmCloudSend,
+    onRouted: setRouted,
+    confirmCloudSend: cloudSend.ask,
     onUnsavedCode: setUnsavedCode,
     onSteeringUnused: returnSteering,
   });
 
-  async function saveUnsavedCode() {
-    if (unsavedCode?.code == null) return;
-    try {
-      const dest = await saveTextFile(
-        unsavedCode.filename,
-        shownText(unsavedCode.code),
-        workspaceRoot,
-      );
-      if (dest)
-        setUnsavedCode({ ...unsavedCode, code: null, message: `Saved to ${dest}` });
-    } catch (e) {
-      setErr(saveErrorText(e));
-    }
-  }
-
-  // Whether the status `send` will read already names a running model.
-  const modelReady = useEvent(() => !!status?.running && !!status.model);
-  // Ask before a send, and before deleting messages that are sent again.
-  // Starts the selected model if none is running; a failed start shows its own
-  // error in the ModelPicker.
-  const readyToSend = useEvent(async (): Promise<boolean> => {
-    if (warming || !canSend()) return false;
-    if (status?.running) return true;
-    if (!ensureModel) {
-      setErr("Start a model first");
-      return false;
-    }
-    const askedFrom = convRef.current?.id ?? null;
-    setWarming(true);
-    try {
-      if (!(await ensureModel())) return false;
-      // The start resolves before the new status has rendered, and `send`
-      // refuses until it has.
-      for (let i = 0; i < 500 && !modelReady(); i++) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      if (!modelReady()) return false;
-      if ((convRef.current?.id ?? null) !== askedFrom) {
-        setErr("Not sent: you switched chats while the model was loading.");
-        return false;
-      }
-      return true;
-    } catch {
-      return false;
-    } finally {
-      setWarming(false);
-    }
+  const { warming, readyToSend } = useReadyToSend({
+    status,
+    convRef,
+    canSend,
+    ensureModel,
+    setErr,
+  });
+  const interruptedRun = useInterruptedRun({
+    conversation,
+    convRef,
+    status,
+    messages,
+    agentOn: agentMode && agentAvailable,
+    isWorking,
+    resumeRun,
+    setErr,
   });
   // Stable, so a status poll does not redraw the memoized composer. `false`
   // tells the composer to put the message back.
   const onSend = useEvent(async (text: string, images?: ChatImage[]) => {
     if (!(await readyToSend())) return false;
-    // A new run replaces whatever an older banner offered to resume.
-    setPendingResume(null);
+    interruptedRun.withdraw();
     return send(text, images);
   });
 
-  // Persist the auto-route toggle; clear the live notice when turned off.
-  const toggleAutoRoute = useCallback(() => {
-    setAutoRoute((on) => {
-      const next = !on;
-      localStorage.setItem("chat.autoRoute", next ? "1" : "0");
-      if (!next) setRoutedNotice(null);
-      return next;
-    });
-  }, []);
-
-  // Item 2: persist the plain-chat RAG auto-retrieve toggle.
-  const toggleRagContext = useCallback(() => {
-    setRagContext((on) => {
-      const next = !on;
-      setRagContextEnabled(next);
-      return next;
-    });
-  }, []);
-
-  // Item 1: drop a recalled memory from THIS turn's pill — either by demoting
-  // its scope one step (conversation ← project ← global) or deleting it
-  // outright. Both update the live pill list optimistically and notify the host
-  // so the Memories panel count refreshes.
-  const recallDemote = useCallback(
-    async (m: Memory) => {
-      setRecallBusy(m.id);
-      try {
-        await demoteMemory(m.id);
-        // Demote can move a memory out of this conversation's recall scope;
-        // drop it from the pill either way so the user sees the correction land.
-        setRecalled((prev) => prev.filter((r) => r.id !== m.id));
-        onMemoriesChanged?.();
-      } catch (e) {
-        setErr(`Demote failed: ${e}`);
-      } finally {
-        setRecallBusy(null);
-      }
-    },
-    [onMemoriesChanged],
-  );
-  const recallDelete = useCallback(
-    async (m: Memory) => {
-      setRecallBusy(m.id);
-      try {
-        await api.deleteMemory(m.id);
-        setRecalled((prev) => prev.filter((r) => r.id !== m.id));
-        onMemoriesChanged?.();
-      } catch (e) {
-        setErr(`Delete failed: ${e}`);
-      } finally {
-        setRecallBusy(null);
-      }
-    },
-    [onMemoriesChanged],
-  );
-
-  // Item 3: queue the steering draft into the in-flight agent run. Clears the
-  // draft + flashes a confirmation on success. injectSteering returns false if
-  // no run is active (race: the run finished between render and click) — leave
-  // the text so the user can fall back to a normal send.
-  const submitSteering = useCallback(() => {
-    const t = steerText.trim();
-    if (!t) return;
-    if (injectSteering(t)) {
-      setSteerText("");
-      setSteerSent(true);
-      window.setTimeout(() => setSteerSent(false), 2500);
-    }
-  }, [steerText, injectSteering]);
-
-  // RESUME: a run can only be safely resumed on a LOCAL backend. A cloud route
-  // (`:cloud` ollama tags, custom, OpenRouter) bills per turn, and a buggy /
-  // mis-rehydrated resume could silently re-bill — so we gate resume to
-  // local-only (ollama non-:cloud, mlx) and tell the user precisely why a cloud
-  // route can't resume rather than risk it.
-  const isLocalBackend =
-    (status?.backend === "ollama" || status?.backend === "mlx") &&
-    !isCloudModel(status.backend, status.model);
-
-  // RESUME: continue the interrupted run after the user reviewed it and clicked
-  // Resume. Picks the original user prompt from the visible history (recall
-  // context only — the run continues from the checkpoint, not a new turn), hands
-  // the checkpoint's run_id + rehydrated turns to the send pipeline, and clears
-  // the affordance. NEVER called automatically.
-  const handleResume = useCallback(async () => {
-    if (!pendingResume || resumeBusy) return;
-    if (!isLocalBackend) {
-      setErr(
-        "Resume is available on local backends only (Ollama or MLX). " +
-          "Cloud routes bill per turn, so resuming one could silently re-bill — " +
-          "switch to a local model to resume this run.",
-      );
-      return;
-    }
-    if (!(agentMode && agentAvailable)) {
-      setErr("Turn on Agent mode to resume this run.");
-      return;
-    }
-    setResumeBusy(true);
-    const ckpt = pendingResume;
-    // The original prompt: the last visible user turn that started the run.
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    const prompt = lastUser?.content ?? "";
-    // Clear the affordance up front so a second click can't double-fire; the
-    // run's own completion will close the checkpoint set.
-    setPendingResume(null);
-    setResumeReviewOpen(false);
-    try {
-      await resumeRun({
-        prompt,
-        priorHistory: messages,
-        runId: ckpt.run_id,
-        turns: ckpt.turns,
-      });
-    } catch (e) {
-      setErr(`Failed to resume run: ${e}`);
-    } finally {
-      setResumeBusy(false);
-    }
-  }, [
-    pendingResume,
-    resumeBusy,
-    isLocalBackend,
-    agentMode,
-    agentAvailable,
-    messages,
-    resumeRun,
-  ]);
-
-  // RESUME: dismiss the affordance WITHOUT resuming. Closes the checkpoint set
-  // so it is never re-offered, then hides the affordance. Best-effort: even if
-  // the close IPC fails we still hide it this session.
-  const handleDismissResume = useCallback(async () => {
-    if (!pendingResume || resumeBusy) return;
-    setResumeBusy(true);
-    const conv = convRef.current;
-    const ckpt = pendingResume;
-    setPendingResume(null);
-    setResumeReviewOpen(false);
-    try {
-      if (conv) await api.agentRunClose(ckpt.run_id, conv.id);
-    } catch (e) {
-      logDiag({
-        level: "warn",
-        source: "chat-window",
-        message: "agentRunClose on dismiss failed — run may be re-offered",
-        detail: e,
-      });
-    } finally {
-      setResumeBusy(false);
-    }
-  }, [pendingResume, resumeBusy]);
-
-  /**
-   * Persist per-conversation params. Optimistically updates local state so
-   * the panel + context meter react immediately; a failed write surfaces in
-   * the error bar but leaves the optimistic value in place (the user can
-   * retry by editing again).
-   */
-  const saveConvParams = useCallback(async (next: ConversationParams) => {
-    setConvParams(next);
-    const conv = convRef.current;
-    if (!conv) return; // no conversation yet — keep the draft in state only.
-    try {
-      const params = serializeConversationParams(next);
-      await api.updateConversationParams(conv.id, params);
-      savedParamsRef.current.set(conv.id, params);
-    } catch (e) {
-      setErr(`Failed to save conversation parameters: ${e}`);
-    }
-  }, []);
-
-  // Keep agent mode in sync with model availability, BIDIRECTIONALLY:
-  //  - when the model can't agent, drop the toggle (in-memory) so send() never
-  //    silently falls through to plain streaming;
-  //  - when an agent-capable model is active again, restore the user's persisted
-  //    intent (`chat.agentMode` === "1").
-  // Both directions are needed because the active model can change WITHOUT a
-  // remount (the model picker swaps it in place), so a one-way off-switch would
-  // strand the toggle off after any availability dip even though the user asked
-  // for agent mode. Storage is the source of truth for intent and is only
-  // written by explicit user toggles, never here — so an availability dip can't
-  // erase the choice.
-  useEffect(() => {
-    if (!agentAvailable) {
-      if (agentMode) setAgentMode(false);
-    } else if (!agentMode && localStorage.getItem("chat.agentMode") === "1") {
-      setAgentMode(true);
-    }
-  }, [agentAvailable, agentMode]);
-
-  // Same availability discipline for compare mode. A persisted "compare on"
-  // must NOT force-open the multi-model compare surface (which hides the
-  // single-model composer + toolbar) when no model is running — that strands
-  // the user with no usable composer on launch/navigation. Hold it off until a
-  // model is up, then restore the stored intent. In-memory only; storage keeps
-  // the choice (written only by the explicit toggle / close).
-  useEffect(() => {
-    if (!status?.running) {
-      if (compareMode) setCompareMode(false);
-    } else if (!compareMode && localStorage.getItem("chat.compareMode") === "1") {
-      setCompareMode(true);
-    }
-  }, [status?.running, compareMode]);
-
-  // First-run handoff from the setup wizard. The wizard's sample prompts are agent-TOOL prompts —
-  // running them in plain chat made the model hallucinate a directory
-  // listing as the user's first-ever response. The wizard auto-starts the
-  // downloaded model and App fires this event; we ARM agent mode here and
-  // flip it on once the backend reports agent-capable (the server may still
-  // be loading when the event lands — flipping immediately would be undone
-  // by the agentAvailable guard above). Then prompt for a workspace so
-  // "what's in my current directory?" resolves to a real folder.
-  const [firstRunArmed, setFirstRunArmed] = useState(false);
-  useEffect(() => {
-    const arm = () => setFirstRunArmed(true);
-    window.addEventListener("chat-window:agent-first-run", arm);
-    return () => window.removeEventListener("chat-window:agent-first-run", arm);
-  }, []);
-  useEffect(() => {
-    if (!firstRunArmed || !agentAvailable) return;
-    setFirstRunArmed(false);
-    setAgentMode(true);
-    if (!workspaceRoot) void chooseWorkspace();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [firstRunArmed, agentAvailable, workspaceRoot]);
-
-  // Reported as "Stop model didn't unstick the spinner". When
-  // `status.running` flips false while a send is in flight, abort the
-  // outbound controller so the UI returns to idle. Without this the
-  // streaming fetch sits waiting for bytes from a server that's now dead
-  // and the spinner stays on "thinking" until the fetch eventually
-  // errors out (which can take a long time on a graceful TCP close).
+  // Stopping the run answers every waiting approval with "aborted", so no
+  // loop stays parked and a late Allow cannot run the cancelled tool.
+  const abortWithConfirm = useEvent(() => {
+    approvals.settleAll({ approve: false, reason: "aborted" });
+    abort();
+  });
+  // A model that was stopped sends nothing more, but its connection can stay
+  // open for a long time: end the reply here, so the chat is not left waiting.
   const wasRunningRef = useRef<boolean>(false);
   useEffect(() => {
     const wasRunning = wasRunningRef.current;
@@ -1181,9 +284,6 @@ export function ChatWindow({
     }
   }, [status?.running, isWorking, abortWithConfirm]);
 
-  // Per-message action handlers (regenerate / edit-and-retry / fork-at-message)
-  // plus the edit-modal draft state. Extracted into a hook; identical behavior
-  // (each handler stays `useEvent`-stable for MessageRow's React.memo).
   const {
     editState,
     setEditState,
@@ -1203,598 +303,214 @@ export function ChatWindow({
     onForked,
   });
 
-  // Show the landing whenever there's nothing to display — INCLUDING the cold
-  // start where no conversation is selected (a stranger's first launch).
-  // `send()` auto-creates a conversation via `ensureConversation()`, so the
-  // null case sends fine; previously requiring a non-null conversation left
-  // the whole pane blank on first run.
-  const showLanding = messages.length === 0 && !isWorking;
-
-  // Item 4: surface the backend auto-restart as transient inline state instead
-  // of only the one-shot error bar. The restart-watcher emits a `server-status`
-  // with `last_error` of "model server crashed — restarting (attempt N/M)"
-  // (see backend_process.rs emit_restarting) while it backs off and relaunches;
-  // detect that exact shape so a generic "model crashed, giving up" terminal
-  // error still goes through the normal error bar.
-  const restartingNotice = (() => {
-    const le = status?.last_error;
-    if (!le) return null;
-    return /restarting \(attempt/i.test(le) ? le : null;
-  })();
+  const runningModel = status?.running ? status.model : null;
 
   return (
     <>
-    <div
-      className="chat-window"
-      onClick={citation.onCitationClick}
-      hidden={!active}
-      data-testid="chat-window"
-    >
-      {agentMode && agent.dryRun && (
-        <div
-          className="dry-run-banner"
-          data-testid="agent-dry-run-banner"
-          style={{ display: "flex", alignItems: "center", gap: 6 }}
-        >
-          <ShieldCheck size={14} /> Dry-run: tool side-effects suppressed
-        </div>
-      )}
-      {/* RESUME: an interrupted run was found on this conversation's durable
-          checkpoint. Surface a review-before-continue affordance — collapsed by
-          default. The user MUST click Resume; we NEVER auto-resume. Hidden while
-          a run is already in flight. */}
-      {pendingResume && !isWorking && (
-        <ResumeBanner
-          ckpt={pendingResume}
-          open={resumeReviewOpen}
-          busy={resumeBusy}
-          canResume={isLocalBackend && agentMode && agentAvailable}
-          localBackend={isLocalBackend}
-          onToggleReview={() => setResumeReviewOpen((o) => !o)}
-          onResume={() => void handleResume()}
-          onDismiss={() => void handleDismissResume()}
-        />
-      )}
-      {compareMode ? (
-        <Suspense
-          fallback={<div className="lazy-loading">Loading compare…</div>}
-        >
-          <CompareView
-            status={status}
-            history={messages}
-            params={{
-              temperature: convParams.temperature,
-              top_p: convParams.top_p,
-              max_tokens: convParams.max_tokens,
-            }}
-            onClose={() => {
-              localStorage.setItem("chat.compareMode", "0");
-              setCompareMode(false);
-            }}
-          />
-        </Suspense>
-      ) : showLanding ? (
-        <EmptyChatLanding modelReady={!!status?.running} ownWindow={ownWindow} />
-      ) : (
-        <StreamingMessageList
-          registerStreamSetter={registerStreamSetter}
-          messages={messages}
-          conversationId={conversation?.id ?? null}
-          workspaceRoot={workspaceRoot}
-          currentModel={status?.running ? status.model : null}
-          agentStatus={agentStatus}
-          visible={active}
-          onRegenerate={onRegenerate}
-          onEditUser={onEditUser}
-          onFork={onForkMsg}
-        />
-      )}
-      <div className="chat-input-wrap">
-        {recalled.length > 0 && (
-          <div className="recall-pill-wrap" data-testid="recall-pill-wrap">
-            {/* `.recall-pill` is owned by C2-chat (chat.css); the toggle reuses
-                it for the pill look. The expand list + rows now have dedicated
-                token-driven classes (.recall-list / .recall-item-*). */}
-            <button
-              type="button"
-              className="recall-pill recall-pill-toggle"
-              aria-expanded={recallOpen}
-              data-testid="recall-pill-toggle"
-              onClick={() => setRecallOpen((o) => !o)}
-              title="Show the memories recalled for this turn"
-            >
-              <span className="recall-icon">
-                <Zap size={16} />
-              </span>
-              Recalled {recalled.length} memor
-              {recalled.length === 1 ? "y" : "ies"} for this turn
-              {recallOpen ? (
-                <ChevronDown size={13} />
-              ) : (
-                <ChevronRight size={13} />
-              )}
-            </button>
-            {recallOpen && (
-              <RecallList
-                memories={recalled}
-                busyId={recallBusy}
-                onDemote={(m) => void recallDemote(m)}
-                onDelete={(m) => void recallDelete(m)}
-              />
-            )}
-          </div>
-        )}
-        <ErrorBar
-          message={err}
-          onDismiss={() => setErr(null)}
-          // Item 3: a send/stream failure surfaces a one-click Retry that
-          // re-runs the last user turn. Gated on the error copy useChatSend
-          // sets for recoverable send failures ("…send again to retry"), so
-          // non-retryable errors (Start a model first / failed to save) don't
-          // grow a misleading button. Disabled while a run is in flight.
-          onRetry={
-            err && /retry/i.test(err) && !isWorking
-              ? () => {
-                  setErr(null);
-                  void retryLast();
-                }
-              : undefined
-          }
-          retryLabel="Retry"
-        />
-        {unsavedCode && (
+      <div
+        className="chat-window"
+        onClick={citation.onCitationClick}
+        hidden={!active}
+        data-testid="chat-window"
+      >
+        {agentMode && agent.dryRun && (
           <div
-            className="unsaved-code-bar"
-            role="status"
-            data-testid="unsaved-code-bar"
+            className="dry-run-banner"
+            data-testid="agent-dry-run-banner"
+            style={{ display: "flex", alignItems: "center", gap: 6 }}
           >
-            <span className="unsaved-code-text">{unsavedCode.message}</span>
-            {unsavedCode.code != null && (
-              <button
-                type="button"
-                className="route-toggle"
-                data-testid="unsaved-code-save"
-                onClick={() => void saveUnsavedCode()}
-              >
-                Save as file…
-              </button>
-            )}
-            <button
-              type="button"
-              className="unsaved-code-close"
-              onClick={() => setUnsavedCode(null)}
-              aria-label="Dismiss"
-              title="Dismiss"
-            >
-              <X size={16} />
-            </button>
+            <ShieldCheck size={14} /> Dry-run: tool side-effects suppressed
           </div>
         )}
-
-        <div className="chat-routing-bar">
-          <button
-            type="button"
-            className={`route-toggle${autoRoute ? " on" : ""}`}
-            onClick={toggleAutoRoute}
-            disabled={agentMode}
-            title={
-              agentMode
-                ? "Auto-route applies to plain chat (turn off Agent mode)"
-                : "Auto-route each message to the best-fit configured model"
-            }
+        {interruptedRun.offer && <ResumeBanner {...interruptedRun.offer} />}
+        {compareMode ? (
+          <Suspense
+            fallback={<div className="lazy-loading">Loading compare…</div>}
           >
-            <Shuffle size={14} /> Auto-route {autoRoute ? "on" : "off"}
-          </button>
-          {autoRoute && (
-            <button
-              type="button"
-              className="route-manage"
-              onClick={() => setShowRoutes(true)}
-            >
-              Manage routes
-            </button>
-          )}
-          {autoRoute && routedNotice && (
-            <span
-              className="route-chip"
-              title={routedNotice.reason ?? routedNotice.method}
-            >
-              → {routedNotice.label} · <code>{routedNotice.model}</code>
-              {isCloudModel(routedNotice.backend, routedNotice.model) && (
-                <span className="route-method">
-                  {" "}
-                  · ☁ {modelPlaceTag(routedNotice.backend, routedNotice.model)}
-                </span>
-              )}
-              <span className="route-method"> · {routedNotice.method}</span>
-            </span>
-          )}
-          {/* Item 2: auto-retrieve indexed RAG corpora for plain chat. Disabled
-              in agent mode (the model already has the search_project_knowledge
-              tool there). */}
-          <button
-            type="button"
-            className={`route-toggle${ragContext ? " on" : ""}`}
-            onClick={toggleRagContext}
-            disabled={agentMode}
-            data-testid="rag-context-toggle"
-            title={
-              agentMode
-                ? "Doc retrieval applies to plain chat (agent mode uses the search tool instead)"
-                : "Auto-retrieve relevant chunks from your indexed documents and add them as context. Cloud models get them only if “Send my indexed document excerpts to cloud models” is on in Privacy & safety."
-            }
-          >
-            <BookOpen size={14} /> Use docs {ragContext ? "on" : "off"}
-          </button>
-          {/* W5B-COMPARE: enter/exit side-by-side multi-model compare. A
-              separate exploratory surface; nothing it streams is saved. */}
-          <button
-            type="button"
-            className={`route-toggle${compareMode ? " on" : ""}`}
-            onClick={() =>
-              setCompareMode((v) => {
-                const next = !v;
-                localStorage.setItem("chat.compareMode", next ? "1" : "0");
-                return next;
-              })
-            }
-            data-testid="compare-toggle"
-            title="Run one prompt across 2–3 models side by side (exploratory — not saved to chat)"
-          >
-            <Columns size={14} /> Compare {compareMode ? "on" : "off"}
-          </button>
-        </div>
-
-        {active && showRoutes && (
-          <RoutesSettings
-            status={status}
-            onClose={() => setShowRoutes(false)}
+            <CompareView
+              status={status}
+              history={messages}
+              params={{
+                temperature: convParams.temperature,
+                top_p: convParams.top_p,
+                max_tokens: convParams.max_tokens,
+              }}
+              onClose={closeCompare}
+            />
+          </Suspense>
+        ) : messages.length === 0 && !isWorking ? (
+          // Also without a chat, as on the very first start: the first message
+          // creates one.
+          <EmptyChatLanding
+            modelReady={!!status?.running}
+            ownWindow={ownWindow}
           />
-        )}
-
-        {/* The agent toolbar steers the SINGLE-model chat — hide it while the
-            exploratory compare surface is open (it has its own controls). */}
-        {!compareMode && (
-          <AgentToolbar
-            conversation={conversation}
+        ) : (
+          <StreamingMessageList
+            registerStreamSetter={registerStreamSetter}
             messages={messages}
-            agent={agent}
-            agentMode={agentMode}
-            agentAvailable={agentAvailable}
+            conversationId={conversation?.id ?? null}
+            workspaceRoot={workspaceRoot}
+            currentModel={runningModel}
             agentStatus={agentStatus}
-            agentMetrics={agentMetrics}
-            activeModel={status?.model ?? null}
-            isWorking={isWorking}
-            workspaceRoot={workspaceRoot}
-            projectPolicy={projectPolicy}
-            convParams={convParams}
-            showParamsPanel={showParamsPanel}
-            showAgentSettings={showAgentSettings}
-            showExportMenu={showExportMenu}
-            onToggleAgent={() =>
-              setAgentMode((v) => {
-                const next = !v;
-                localStorage.setItem("chat.agentMode", next ? "1" : "0");
-                return next;
-              })
+            visible={active}
+            onRegenerate={onRegenerate}
+            onEditUser={onEditUser}
+            onFork={onForkMsg}
+          />
+        )}
+        <div className="chat-input-wrap">
+          <RecallPill
+            conversationId={conversation?.id}
+            recalled={recalled}
+            setRecalled={setRecalled}
+            setErr={setErr}
+            onMemoriesChanged={onMemoriesChanged}
+          />
+          <ErrorBar
+            message={err}
+            onDismiss={() => setErr(null)}
+            // Only for a failed send, whose message says it can be sent again
+            // to retry; another error would get a button that does not help.
+            onRetry={
+              err && /retry/i.test(err) && !isWorking
+                ? () => {
+                    setErr(null);
+                    void retryLast();
+                  }
+                : undefined
             }
-            onToggleParams={() => setShowParamsPanel((v) => !v)}
-            onToggleAgentSettings={() => setShowAgentSettings((v) => !v)}
-            onToggleToolHistory={() => setShowToolHistory((v) => !v)}
-            onToggleExportMenu={() => setShowExportMenu((v) => !v)}
-            onCloseExportMenu={() => setShowExportMenu(false)}
+            retryLabel="Retry"
           />
-        )}
-
-        {showParamsPanel && (
-          <ParamsPanel
-            params={convParams}
-            onSave={saveConvParams}
-            onClose={() => setShowParamsPanel(false)}
-            disabled={isWorking}
-          />
-        )}
-
-        {agentMode && showAgentSettings && (
-          <AgentSettingsPanel
-            agent={agent}
-            workspaceRoot={workspaceRoot}
-            workspaceErr={workspaceErr}
-            onDismissWorkspaceErr={() => setWorkspaceErr(null)}
-            updateMsg={updateMsg}
-            onChooseWorkspace={chooseWorkspace}
-            onClearWorkspace={() => void setWorkspace(null)}
-            onCheckUpdates={checkUpdates}
-          />
-        )}
-
-        <ContextRolloverBanner
-          messages={messages}
-          status={status}
-          conversation={conversation}
-          onContinued={(newId) => onForked?.(newId)}
-          isWorking={isWorking}
-        />
-
-        {/* Item 4: backend auto-restart inline progress. The watcher cycles the
-            backend behind the scenes; show a transient "restarting" chip with a
-            spinner so the user understands the pause instead of seeing only a
-            one-shot error and a frozen composer. */}
-        {restartingNotice && (
-          <div
-            className="backend-restart-notice"
-            data-testid="backend-restart-notice"
-            role="status"
-            aria-live="polite"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              fontSize: 12,
-              color: "var(--text-muted)",
-              padding: "6px 8px",
-              marginBottom: 6,
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-            }}
-          >
-            <span
-              className="backend-restart-spinner"
-              aria-hidden="true"
-              style={{
-                width: 12,
-                height: 12,
-                borderRadius: "50%",
-                border: "2px solid var(--border)",
-                borderTopColor: "var(--accent)",
-                display: "inline-block",
-                // `spin` is the app-global 360° keyframe (styles/panels.css).
-                animation: "spin 0.8s linear infinite",
-              }}
+          {unsavedCode && (
+            <UnsavedCodeBar
+              unsaved={unsavedCode}
+              workspaceRoot={workspaceRoot}
+              onChange={setUnsavedCode}
+              setErr={setErr}
             />
-            <span>Restarting model… {restartingNotice}</span>
-          </div>
-        )}
-
-        {/* Item 3: mid-run steering. While an agent run is in flight, let the
-            user inject extra guidance that the runner appends at the next turn
-            boundary — without aborting. Shown only during an agent run; plain
-            streaming has no turn boundary to inject at. */}
-        {agentMode && agentAvailable && isWorking && (
-          <div className="steering-row" data-testid="steering-row">
-            <input
-              type="text"
-              className="steering-input"
-              data-testid="steering-input"
-              {...chatComposerProps}
-              value={steerText}
-              onChange={(e) => setSteerText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  submitSteering();
-                }
-              }}
-              placeholder="Steer the running agent (added at the next step, no interrupt)…"
-            />
-            <button
-              type="button"
-              className="steering-send"
-              data-testid="steering-send"
-              onClick={submitSteering}
-              disabled={!steerText.trim()}
-              title="Queue this guidance for the next agent step"
-            >
-              Steer
-            </button>
-            {steerSent && (
-              <span className="steering-confirm" data-testid="steering-confirm">
-                Queued ✓
-              </span>
-            )}
-          </div>
-        )}
-
-        {!compareMode && (
-        <div className="composer-row">
-          <ChatInput
-            // Without an ensureModel handle (detached windows) keep the old
-            // disabled-until-running behavior.
-            disabled={warming || (!status?.running && !ensureModel)}
-            onSend={onSend}
-            warming={warming}
-            onAbort={abortWithConfirm}
+          )}
+          <RoutingBar
+            status={status}
             active={active}
-            streaming={isWorking}
-            currentModel={status?.running ? status.model : null}
-            status={status}
+            agentMode={agentMode}
+            autoRoute={autoRoute}
+            onToggleAutoRoute={toggleAutoRoute}
+            routed={routed}
+            compareMode={compareMode}
+            onToggleCompare={toggleCompare}
           />
-          <ContextMeter
+
+          {/* The toolbar is for the chat with one model; Compare has its own
+              controls. */}
+          {!compareMode && (
+            <AgentToolbar
+              conversation={conversation}
+              messages={messages}
+              agent={agent}
+              agentMode={agentMode}
+              agentAvailable={agentAvailable}
+              agentStatus={agentStatus}
+              agentMetrics={agentMetrics}
+              activeModel={status?.model ?? null}
+              isWorking={isWorking}
+              workspaceRoot={workspaceRoot}
+              projectPolicy={projectPolicy}
+              convParams={convParams}
+              showParamsPanel={showParams}
+              showAgentSettings={showAgentSettings}
+              showExportMenu={showExportMenu}
+              onToggleAgent={toggleAgentMode}
+              onToggleParams={() => setShowParams((v) => !v)}
+              onToggleAgentSettings={() => setShowAgentSettings((v) => !v)}
+              onToggleToolHistory={() => setShowToolHistory((v) => !v)}
+              onToggleExportMenu={() => setShowExportMenu((v) => !v)}
+              onCloseExportMenu={() => setShowExportMenu(false)}
+            />
+          )}
+          {showParams && (
+            <ParamsPanel
+              params={convParams}
+              onSave={saveConvParams}
+              onClose={() => setShowParams(false)}
+              disabled={isWorking}
+            />
+          )}
+          {agentMode && showAgentSettings && (
+            <AgentSettingsPanel
+              agent={agent}
+              workspaceRoot={workspaceRoot}
+              workspaceErr={workspace.workspaceErr}
+              onDismissWorkspaceErr={workspace.dismissWorkspaceErr}
+              updateMsg={updateMsg}
+              onChooseWorkspace={workspace.chooseWorkspace}
+              onClearWorkspace={workspace.clearWorkspace}
+              onCheckUpdates={checkUpdates}
+            />
+          )}
+
+          <ContextRolloverBanner
             messages={messages}
-            model={status?.running ? status.model : null}
             status={status}
+            conversation={conversation}
+            onContinued={(newId) => onForked?.(newId)}
+            isWorking={isWorking}
           />
+          <RestartNotice lastError={status?.last_error} />
+          {/* Not for a plain reply: it has no step at which to add guidance. */}
+          <SteeringRow
+            shown={agentMode && agentAvailable && isWorking}
+            onSteer={injectSteering}
+          />
+
+          {!compareMode && (
+            <div className="composer-row">
+              <ChatInput
+                // Without `ensureModel` a message cannot start the model.
+                disabled={warming || (!status?.running && !ensureModel)}
+                onSend={onSend}
+                warming={warming}
+                onAbort={abortWithConfirm}
+                active={active}
+                streaming={isWorking}
+                currentModel={runningModel}
+                status={status}
+              />
+              <ContextMeter
+                messages={messages}
+                model={runningModel}
+                status={status}
+              />
+            </div>
+          )}
         </div>
+
+        {active && showToolHistory && (
+          <ToolHistory
+            messages={messages}
+            onClose={() => setShowToolHistory(false)}
+          />
         )}
+        <QuickReplyToast />
       </div>
 
-      {active && showToolHistory && (
-        <ToolHistory
-          messages={messages}
-          onClose={() => setShowToolHistory(false)}
+      {/* Outside the hidden part: a run started here may be waiting on the
+          cloud question or a tool approval while another view is on screen. */}
+      {cloudSend.question && (
+        <CloudSendDialog
+          question={cloudSend.question}
+          status={status}
+          onAnswer={cloudSend.answer}
         />
       )}
-
-      {quickToast &&
-        (() => {
-          const activateToast = () => {
-            if (quickToast.error) {
-              dismissToast();
-              return;
-            }
-            // Activate → dump the reply into the clipboard as a starting point.
-            // Strict v1.3: no auto-resubmit, no conversation creation.
-            try {
-              navigator.clipboard.writeText(shownText(quickToast.reply)).catch((err) =>
-                logDiag({
-                  level: "info",
-                  source: "chat-window",
-                  message: "quick-toast clipboard.writeText rejected",
-                  detail: err,
-                }),
-              );
-            } catch (err) {
-              logDiag({
-                level: "info",
-                source: "chat-window",
-                message: "quick-toast clipboard write threw synchronously",
-                detail: err,
-              });
-            }
-            dismissToast();
-          };
-          return (
-            <div
-              className="quick-toast"
-              data-testid="quick-prompt-toast"
-              role={quickToast.error ? "alert" : "button"}
-              aria-label={
-                quickToast.error ? undefined : "Copy quick reply to clipboard"
-              }
-              tabIndex={0}
-              onClick={activateToast}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  activateToast();
-                }
-              }}
-            >
-              {quickToast.error ? (
-                <span>Quick prompt failed: {quickToast.error}</span>
-              ) : (
-                <span>
-                  Quick reply ready ↗{" "}
-                  <em
-                    style={{ color: "var(--text-muted)", fontStyle: "normal" }}
-                  >
-                    (click to copy)
-                  </em>
-                </span>
-              )}
-            </div>
-          );
-        })()}
-    </div>
-    {/* Outside the hidden part: a run started here may be waiting on these
-        while another view is on screen. */}
-      {cloudConfirm && (
-        <ConfirmDialog
-          ariaLabel="Confirm a send that may leave this Mac"
-          data-testid="cloud-send-confirm"
-          onDismiss={() => answerCloudConfirm(false)}
-          title={
-            cloudConfirm.reason === "route"
-              ? `Send this conversation to ${cloudConfirm.provider}?`
-              : `Local route unavailable: send to ${cloudConfirm.provider} instead?`
-          }
-          actions={
-            <>
-              <button
-                className="agent-confirm-deny"
-                onClick={() => answerCloudConfirm(false)}
-              >
-                {cloudConfirm.reason === "route"
-                  ? "Keep it on this Mac"
-                  : "Don't send"}
-              </button>
-              <button
-                className="agent-confirm-allow"
-                data-testid="cloud-send-confirm-allow"
-                onClick={() => answerCloudConfirm(true)}
-              >
-                Send to {cloudConfirm.model}
-              </button>
-            </>
-          }
-        >
-          <div className="cs-confirm-body">
-            {cloudConfirm.reason === "route"
-              ? `Auto-route picked "${cloudConfirm.routeLabel}" (${cloudConfirm.model}), which ${cloudConfirm.place}. ${
-                  isCloudModel(status?.backend, status?.model)
-                    ? "Froglips could not confirm that the model used so far runs on this Mac."
-                    : "So far this conversation has stayed on this Mac."
-                }`
-              : `This message matched the local route "${cloudConfirm.routeLabel}", but its model isn't loaded. The active model, ${cloudConfirm.model}, ${cloudConfirm.place}.`}{" "}
-            It would receive: {cloudConfirm.includes.join(", ")}.
-          </div>
-        </ConfirmDialog>
-      )}
-
-      {/* Edit-and-retry modal */}
       {active && editState && (
-        <ConfirmDialog
-          ariaLabel="Edit message"
-          data-testid="edit-message-modal"
-          onDismiss={() => setEditState(null)}
-          title="Edit message"
-          actions={
-            <>
-              <button
-                className="agent-confirm-deny"
-                onClick={() => setEditState(null)}
-              >
-                Cancel
-              </button>
-              <button
-                data-testid="edit-message-submit"
-                className="agent-confirm-allow"
-                onClick={submitEdit}
-                disabled={!editState.text.trim()}
-              >
-                Resend
-              </button>
-            </>
-          }
-        >
-          <textarea
-            className="ask-user-input"
-            {...chatComposerProps}
-            value={editState.text}
-            onChange={(e) =>
-              setEditState((s) => (s ? { ...s, text: e.target.value } : s))
-            }
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                submitEdit();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setEditState(null);
-              }
-            }}
-            placeholder="Edit your message (Cmd+Enter to resend, Esc to cancel)…"
-            autoFocus
-            rows={4}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              background: "var(--surface)",
-              color: "var(--text)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-              padding: 8,
-              fontSize: 13,
-              fontFamily: "inherit",
-              resize: "vertical",
-            }}
-          />
-        </ConfirmDialog>
+        <EditMessageDialog
+          text={editState.text}
+          onChange={(text) => setEditState((s) => (s ? { ...s, text } : s))}
+          onCancel={() => setEditState(null)}
+          onSubmit={submitEdit}
+        />
       )}
-
-      {/* Citation open confirmation — shows the real file (links followed) so
-          the user sees exactly which file an untrusted model is asking to open. */}
       {active && citation.citationConfirm && (
         <CitationConfirmDialog
           confirm={citation.citationConfirm}
@@ -1802,8 +518,6 @@ export function ChatWindow({
           onOpen={citation.confirmOpen}
         />
       )}
-
-      {/* Tool confirmation modal */}
       {approvals.current && (
         <ToolApprovalDialog
           key={approvals.current.id}
