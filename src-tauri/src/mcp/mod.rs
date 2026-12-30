@@ -5281,7 +5281,7 @@ done
         assert_eq!(ports, vec![9123, 9124]);
         assert!(include_str!("../settings.rs")
             .contains("crate::mcp::register_loopback_ports(s.mcp_servers"));
-        assert!(include_str!("../lib.rs")
+        assert!(include_str!("../startup.rs")
             .contains("mcp::register_loopback_ports(persisted.mcp_servers"));
     }
 }

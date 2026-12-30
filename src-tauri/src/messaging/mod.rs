@@ -1102,8 +1102,8 @@ mod tests {
         assert!(local_server_ports(&m).is_empty());
         let settings = include_str!("../settings.rs");
         assert!(settings.contains("crate::messaging::register_local_server_ports(&s.messaging)"));
-        let lib = include_str!("../lib.rs");
-        assert!(lib.contains("messaging::register_local_server_ports(&persisted.messaging)"));
+        let startup = include_str!("../startup.rs");
+        assert!(startup.contains("messaging::register_local_server_ports(&persisted.messaging)"));
     }
 
     /// Every request that carries a token to a server the user set up, and
