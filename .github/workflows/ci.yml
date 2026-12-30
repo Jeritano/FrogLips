@@ -78,9 +78,9 @@ jobs:
   # only protects the dev-iteration build. This job is what guards the
   # release path.
   rust-native:
-    # macos-14 image retired by GitHub (2026-12: "configuration
-    # 'macos-14-arm64-us-default' is not supported" → job cancelled).
-    runs-on: macos-15
+    # Not a fixed macos-15: GitHub cancels a job it finds no Mac for within 15
+    # minutes, and that happened to about one macos-15 job in four.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -132,9 +132,9 @@ jobs:
   # gate. The release script runs cargo audit and the production npm audit
   # locally and stops on them.
   supply-chain-advisory:
-    # macos-14 image retired by GitHub (2026-12: "configuration
-    # 'macos-14-arm64-us-default' is not supported" → job cancelled).
-    runs-on: macos-15
+    # Nothing here is built for a Mac: the tools read the lock files. GitHub's
+    # Linux machines are always free; its Macs often are not.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
