@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./tauri-api";
+import { joinUserTurns } from "./openai-messages";
 import type { Message, ToolCall } from "../types";
 import type { StreamChatResult } from "./agent-loop/stream-types";
 import type { ChatParams } from "./agent-loop/types";
@@ -80,7 +81,10 @@ export async function* streamNativeChat(
   // is fully complete. We consume chunks via events meanwhile.
   const reqPromise = api.nativeChatStream({
     op_id: opId,
-    messages: messages.map((m) => ({ role: m.role, content: m.content })),
+    messages: joinUserTurns(messages).map((m) => ({
+      role: m.role,
+      content: m.content,
+    })),
     temperature: opts.temperature,
     top_p: opts.top_p,
     max_tokens: opts.maxTokens,

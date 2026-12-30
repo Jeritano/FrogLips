@@ -30,9 +30,32 @@ export type OpenAiMessage =
     }
   | { role: "tool"; content: string; tool_call_id?: string };
 
+/**
+ * Makes one user message of several in a row, such as a question asked again
+ * after a reply failed. The chat templates of some models (Gemma, Mistral)
+ * refuse a conversation in which the two sides do not take turns.
+ */
+export function joinUserTurns(messages: Message[]): Message[] {
+  const joined: Message[] = [];
+  for (const m of messages) {
+    const last = joined[joined.length - 1];
+    if (last?.role !== "user" || m.role !== "user") {
+      joined.push(m);
+      continue;
+    }
+    const images = [...(last.images ?? []), ...(m.images ?? [])];
+    joined[joined.length - 1] = {
+      ...m,
+      content: [last.content, m.content].filter(Boolean).join("\n\n"),
+      ...(images.length > 0 ? { images } : {}),
+    };
+  }
+  return joined;
+}
+
 /** Serialise app messages into the OpenAI chat-completions wire format. */
 export function toOpenAiMessages(messages: Message[]): OpenAiMessage[] {
-  return messages.map((m): OpenAiMessage => {
+  return joinUserTurns(messages).map((m): OpenAiMessage => {
     // Vision: OpenAI-compat endpoints accept the multi-content form. Use it
     // only when the user message actually carries images.
     if (m.role === "user" && m.images && m.images.length > 0) {
