@@ -6,6 +6,8 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.44] — 2026-12-30
+
 ### Added
 
 - **Remove refusals.** The model library can make a copy of a Hugging Face model
@@ -109,9 +111,10 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   again.
 - One page (`docs/REVIEWS-2026-06.md`) replaces five documents from the reviews
   of June 2026.
-- The longest functions (the chat window, message list, app shell, sending a
-  message, the Flow editor, MCP settings and several panels) are split into
-  pieces of their own, and the chat's rarely used panels load after it.
+- The longest functions (the agent loop, the chat window, message list, app
+  shell, sending a message, the Flow editor, MCP settings, several panels, the
+  app's start and folder indexing) are split into pieces of their own, and the
+  chat's rarely used panels load after it.
 - CI also runs for `release/` branches, and `main` only takes a commit whose
   `version-sync`, `frontend` and `supply-chain-advisory` checks have passed.
 
