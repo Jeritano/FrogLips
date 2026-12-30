@@ -6,6 +6,21 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+### Internal
+
+- Clippy now refuses `unwrap()` and `expect()` outside tests, and `unsafe`
+  without a note on why it is sound. The places that broke the first rule return
+  an error instead, or say why they cannot fail.
+- A test fails when a command that takes an approval does not check it before it
+  acts, and when a new agent or MCP command has neither an approval nor a stated
+  reason to need none.
+- `ollama list`, used when Ollama's server is not running, is stopped after five
+  seconds without signalling a process number that may have been reused.
+- The license check allows the NCSA license for `libfuzzer-sys`, so it passes
+  again.
+- One page sums up the reviews of June 2026 (`docs/REVIEWS-2026-06.md`), and CI
+  also runs for `release/` branches.
+
 ## [0.14.43] — 2026-12-29
 
 ### Added

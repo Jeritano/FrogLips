@@ -10,6 +10,7 @@ and local memory and document search. These pages describe Froglips 0.14.43.
 - [Agent Layer](AGENT_LAYER.md) — the agent's tools, approvals and sandboxing
 - [Architecture](ARCHITECTURE.md) — how the pieces fit together
 - [Architecture Decision Records](adr/) — the record of architectural choices
+- [Code reviews of June 2026](REVIEWS-2026-06.md) — what was found, what was fixed, what is still so
 - [Release Process](RELEASE_PROCESS.md) — versioning, signing and publishing
 - [Releases](https://github.com/Jeritano/FrogLips/releases) — downloads for every version
 - [Changelog](https://github.com/Jeritano/FrogLips/blob/main/CHANGELOG.md) — what changed in each version
