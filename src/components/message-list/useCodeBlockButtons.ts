@@ -1,17 +1,11 @@
 import { useCallback, useRef, type MouseEvent } from "react";
+import { toggleWrap } from "../../lib/code-wrap";
 import { copyShownText, shownText } from "../../lib/copy-text";
 import { saveErrorText, saveTextFile } from "../../lib/save-text-file";
 
 /** The code of the block a button belongs to. */
 const codeOf = (button: HTMLElement) =>
   button.closest(".code-block")?.querySelector("pre code");
-
-function toggleWrap(button: HTMLElement) {
-  const block = button.closest(".code-block");
-  if (!block) return;
-  const wrapped = block.classList.toggle("wrap");
-  button.classList.toggle("active", wrapped);
-}
 
 async function save(button: HTMLElement, folder: string | null | undefined) {
   const code = codeOf(button);
@@ -66,8 +60,8 @@ export function useCodeBlockButtons(workspaceRoot: string | null | undefined) {
       const found = target.closest?.(selector);
       return found instanceof HTMLElement ? found : null;
     };
-    const wrap = pressed(".code-wrap-btn");
-    if (wrap) return toggleWrap(wrap);
+    const toWrap = pressed(".code-wrap-btn")?.closest(".code-block");
+    if (toWrap) return toggleWrap(toWrap);
     const download = pressed(".code-download-btn");
     if (download) return void save(download, workspaceRootRef.current);
     const copyBtn = pressed(".code-copy-btn");

@@ -1,4 +1,11 @@
-import { memo, useMemo, useSyncExternalStore } from "react";
+import {
+  createRef,
+  memo,
+  PureComponent,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+import { wrapAgain, wrappedCode } from "../lib/code-wrap";
 import {
   getGrammarVersion,
   renderMarkdown,
@@ -41,20 +48,41 @@ export function useGrammarVersion(): number {
   return useSyncExternalStore(subscribeGrammarLoad, getGrammarVersion);
 }
 
-/** React writes innerHTML again for every new `{ __html }` object, even with
- *  the same HTML in it. The memo keeps the drawn page (and a text selection in
- *  it) until the HTML itself changes. */
-const Html = memo(function Html({
-  html,
-  className,
-}: {
-  html: string;
-  className?: string;
-}) {
-  return (
-    <div className={className} dangerouslySetInnerHTML={{ __html: html }} />
-  );
-});
+/**
+ * React writes innerHTML again for every new `{ __html }` object, even with the
+ * same HTML in it. A pure component keeps the drawn page (and a text selection
+ * in it) until the HTML itself changes.
+ *
+ * It is a class because only a class can look at the old page right before it
+ * is replaced: code blocks the user has wrapped are wrapped again in the new
+ * one.
+ */
+class Html extends PureComponent<{ html: string; className?: string }> {
+  private readonly ref = createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate() {
+    return this.ref.current && wrappedCode(this.ref.current);
+  }
+
+  componentDidUpdate(
+    _props: unknown,
+    _state: unknown,
+    wrapped: Map<number, string> | null,
+  ) {
+    if (this.ref.current && wrapped) wrapAgain(this.ref.current, wrapped);
+  }
+
+  render() {
+    const { html, className } = this.props;
+    return (
+      <div
+        ref={this.ref}
+        className={className}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
+  }
+}
 
 /** A finished text as markdown. */
 export function Markdown({
