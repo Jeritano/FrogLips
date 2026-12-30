@@ -250,9 +250,11 @@ Renders the chat transcript. The wrapper owns the scroll container, the rAF-coal
 
 MCP server surface, opened from **Browse / add servers** in the Skills & Tools view — two tabs. **Installed**: the configured server set (settings.json is authoritative; `localStorage` keeps only a name/transport/enabled index for first paint), each with a live status dot, stdio/remote badge, tool chips, and start/stop/remove; start dispatches to `mcp_start_server` (stdio) or `mcp_start_remote_server` (remote). **Browse**: searches the official MCP registry via `mcp_registry_search` (the registry filters and pages), rendering `McpRegistryEntry` cards; **Add** opens the server form prefilled — a stdio launch (`npx -y <pkg>` / `uvx <pkg>`) for a package entry, the URL for a remote endpoint — and starts nothing itself.
 
-### `App.tsx` nav (`NAV_ITEMS` / `ViewNav` / `ViewId`)
+### `App.tsx` and `app/`
 
-`ViewId` is `"chat" | "workflows" | "knowledge" | "mcp" | "roundtable" | "messaging"`. The view switcher is a **stacked, full-width sidebar button list** (`ViewNav`, driven by `NAV_ITEMS`) rather than the old horizontal segmented control, which clipped once there were several views. `mcp` (labelled "Skills & Tools") lazy-loads `<SkillsToolsView>`, `roundtable` lazy-loads `<RoundtableView>` and `messaging` lazy-loads `<MessagingView>`, each wrapped in an `ErrorBoundary`. `App` also wraps its tree in a `RoundtableRunProvider` (alongside `WorkflowRunProvider`) so a Roundtable run's state survives view navigation.
+`App.tsx` owns what the parts of the main window share (model status, open chat, page shown) and places them; each part is a file in `src/app/`: the start-up work and first-run gate (`useStartup`), backend events (`useBackendEvents`), keyboard shortcuts (`useShortcuts`), the menu (`AppMenu`), the windows opened from it (`AppWindows`), the chat list with its row menu (`ConversationList`), the header, and the notices.
+
+`ViewId` is `"chat" | "workflows" | "knowledge" | "mcp" | "roundtable" | "messaging"`. The view switcher (`ViewNav`, driven by `NAV_ITEMS`) is a stacked, full-width sidebar button list. Every page besides the chat is lazy-loaded by `KeptPages` the first time it is opened, wrapped in its own `ErrorBoundary`, and stays mounted from then on; while hidden its effects are off. `App` wraps its tree in `WorkflowRunProvider` and `RoundtableRunProvider`, so a run's state survives view navigation. `App` itself must not read those providers: it would be drawn again on every streamed word.
 
 ### `components/AboutYouModal.tsx` + `lib/user-profile.ts`
 
