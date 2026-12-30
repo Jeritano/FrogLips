@@ -107,6 +107,7 @@ afterEach(async () => {
 describe("ModelBrowser actions", () => {
   it("removes a model after a second click, for every kind", async () => {
     expect(box.querySelector("option")!.textContent).toBe("Installed (3)");
+    expect(m.api.nativeListGgufFiles).toHaveBeenCalledTimes(1);
     for (const [name, remove, args] of [
       ["llama3.2:3b", m.api.deleteOllamaModel, ["llama3.2:3b"]],
       ["mlx-community/a", m.api.deleteMlxModel, ["mlx-community/a"]],

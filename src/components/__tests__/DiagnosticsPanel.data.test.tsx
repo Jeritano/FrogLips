@@ -190,4 +190,24 @@ describe("DiagnosticsPanel data", () => {
     }[];
     expect(copied.map((e) => e.source)).toEqual(["b", "a"]);
   });
+
+  it("says when nothing could be copied and leaves no text box behind", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => Promise.reject("blocked")) },
+    });
+    const said = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const refused = vi.fn(() => false);
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: refused,
+    });
+    logDiag({ level: "warn", source: "a", message: "m" });
+    await show();
+    await click("diag-copy");
+    expect(refused).toHaveBeenCalledWith("copy");
+    expect(at("diag-copy-status")!.textContent).toContain("Copy failed");
+    expect(document.querySelector("textarea")).toBeNull();
+    said.mockRestore();
+  });
 });

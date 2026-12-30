@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "../../lib/tauri-api";
 import type { RagCorpusInfo } from "../../types";
@@ -34,9 +34,12 @@ export function useCorpora(onError: (text: string | null) => void) {
   // (e.g. the command not present on an older backend) leaves that corpus's
   // badge simply unshown rather than surfacing an error. A stable
   // corpora-names key keeps this from re-firing on unrelated state changes.
+  // Indexed again since the running check began, so its answer may be old.
+  const freshSince = useRef(new Set<string>());
   const corpusNamesKey = corpora.map((c) => c.name).join("\u0000");
   useEffect(() => {
     let cancelled = false;
+    freshSince.current.clear();
     (async () => {
       const next: Record<string, boolean> = {};
       for (const c of corpora) {
@@ -50,7 +53,8 @@ export function useCorpora(onError: (text: string | null) => void) {
         }
         if (cancelled) return;
       }
-      if (!cancelled) setStale(next);
+      for (const name of freshSince.current) next[name] = false;
+      setStale(next);
     })();
     return () => {
       cancelled = true;
@@ -61,6 +65,7 @@ export function useCorpora(onError: (text: string | null) => void) {
   // A corpus was just indexed again. The check above only runs when the list
   // of names changes.
   const markFresh = useCallback((name: string) => {
+    freshSince.current.add(name);
     setStale((s) => ({ ...s, [name]: false }));
   }, []);
 

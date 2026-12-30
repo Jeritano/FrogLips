@@ -4,9 +4,9 @@ import type { GgufFile, ModelEntry } from "../../types";
 import type { Source } from "./SourceSelect";
 
 /**
- * What is on this Mac: Ollama and MLX models, and `.gguf` files. Read on
- * mount and each time a download finishes; the files also when a source that
- * lists them is opened.
+ * What is on this Mac: Ollama and MLX models, and `.gguf` files. Read again
+ * each time a download finishes. The files are first read when a source that
+ * lists them is open, as the library's first one is, and again on each return.
  */
 export function useInstalledModels(source: Source, finishedDownloads: number) {
   const [ollama, setOllama] = useState<ModelEntry[]>([]);
@@ -43,7 +43,6 @@ export function useInstalledModels(source: Source, finishedDownloads: number) {
 
   useEffect(() => {
     void refresh();
-    void refreshGguf();
   }, []);
   useEffect(() => {
     if (source === "hf" || source === "installed") void refreshGguf();

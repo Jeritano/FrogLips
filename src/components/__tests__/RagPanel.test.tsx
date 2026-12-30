@@ -389,6 +389,44 @@ describe("RagPanel actions", () => {
     );
   });
 
+  it("keeps a corpus indexed during a slow check free of the stale mark", async () => {
+    const answers: ((stale: boolean) => void)[] = [];
+    invoke.mockImplementation((cmd) =>
+      cmd === "rag_corpus_stale"
+        ? new Promise((resolve) => answers.push(resolve))
+        : Promise.resolve(42),
+    );
+    await act(async () => root.unmount());
+    root = createRoot(box);
+    await act(async () => root.render(<RagPanel />));
+    await flush();
+    expect(answers).toHaveLength(1);
+    await click(at("rag-reingest-demo-proj"));
+    await act(async () => answers[0](true));
+    expect(at("rag-stale-demo-proj")).toBeNull();
+  });
+
+  it("drops the picked corpus and its hits when it is deleted", async () => {
+    const api = await mocked();
+    const list = api.ragListCorpora.getMockImplementation() as () => Promise<
+      { name: string }[]
+    >;
+    const [demo] = await list();
+    await type(box.querySelector("select")!, "demo-proj");
+    await type(at<HTMLInputElement>("rag-query"), "hello");
+    await click(at("rag-search-btn"));
+    expect(at("rag-hit-open-0")).not.toBeNull();
+    const del = () =>
+      box.querySelector<HTMLButtonElement>('[aria-label*="demo-proj"]:last-child')!;
+    await click(del());
+    api.ragListCorpora.mockResolvedValueOnce([
+      { ...demo, id: "other", name: "other" },
+    ]);
+    await click(del());
+    expect(at("rag-search-btn").disabled).toBe(true);
+    expect(at("rag-hit-open-0")).toBeNull();
+  });
+
   it("rebuilds the keyword index of one corpus", async () => {
     await click(at("rag-reindex-demo-proj"));
     expect(invoke).toHaveBeenCalledWith("rag_rebuild_hybrid_index", {

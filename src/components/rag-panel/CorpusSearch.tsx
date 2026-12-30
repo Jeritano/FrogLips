@@ -10,15 +10,19 @@ interface Props {
 
 /** Try a search over one corpus. Hidden while nothing is indexed. */
 export function CorpusSearch({ corpora, onError }: Props) {
-  const [searchCorpus, setSearchCorpus] = useState("");
+  const [picked, setPicked] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<RagHit[]>([]);
   // The corpus the currently-shown hits came from. Captured at search time so a
-  // later edit to `searchCorpus` can't make an "open" click target the wrong
+  // later pick can't make an "open" click target the wrong
   // corpus root (the backend joins the hit's relative path onto this corpus's
   // recorded root).
   const [hitsCorpus, setHitsCorpus] = useState("");
   const [searching, setSearching] = useState(false);
+  // A corpus deleted since is no longer picked, and its hits can't be opened.
+  const listed = (name: string) => corpora.some((c) => c.name === name);
+  const searchCorpus = listed(picked) ? picked : "";
+  const shownHits = listed(hitsCorpus) ? searchHits : [];
 
   const handleSearch = useCallback(async () => {
     const q = searchQuery.trim();
@@ -66,7 +70,7 @@ export function CorpusSearch({ corpora, onError }: Props) {
       <div className="rag-search-row">
         <select
           value={searchCorpus}
-          onChange={(e) => setSearchCorpus(e.target.value)}
+          onChange={(e) => setPicked(e.target.value)}
           className="rag-search-corpus"
           aria-label="Corpus to search"
         >
@@ -93,9 +97,9 @@ export function CorpusSearch({ corpora, onError }: Props) {
           {searching ? "…" : "Search"}
         </button>
       </div>
-      {searchHits.length > 0 && (
+      {shownHits.length > 0 && (
         <ol className="rag-hits">
-          {searchHits.map((h, i) => (
+          {shownHits.map((h, i) => (
             <li key={i}>
               <div className="rag-hit-path">
                 <button

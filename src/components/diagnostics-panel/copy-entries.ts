@@ -17,20 +17,21 @@ export async function copyEntries(entries: DiagEntry[]): Promise<string> {
   } catch {
     // Fallback: select-and-copy via a hidden textarea so the user still
     // gets something usable when the clipboard API is blocked.
+    const ta = document.createElement("textarea");
     try {
-      const ta = document.createElement("textarea");
       ta.value = json;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      ta.remove();
+      if (!document.execCommand("copy")) throw new Error("copy refused");
       return `${copied} (fallback)`;
     } catch {
       // eslint-disable-next-line no-console
       console.warn("[diagnostics] copy fallback failed:", json);
       return "Copy failed — see console";
+    } finally {
+      ta.remove();
     }
   }
 }
