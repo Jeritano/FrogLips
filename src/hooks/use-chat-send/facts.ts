@@ -24,7 +24,12 @@ export async function rememberFacts(
   const queued = o.external || o.mode === "queue";
   const convId = send.conv.id;
   try {
-    const facts = await extractFacts(send.text, reply, convId, send.ctrl.signal);
+    const facts = await extractFacts(
+      send.text,
+      reply,
+      convId,
+      send.ctrl.signal,
+    );
     if (!facts.length) return;
     let added = 0;
     for (const f of facts) {

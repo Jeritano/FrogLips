@@ -1,4 +1,5 @@
 import { useCallback, useRef } from "react";
+import type { Message } from "../../types";
 import { loadAgentLoop } from "./shared";
 
 /**
@@ -10,6 +11,8 @@ export function useInFlightSend() {
   /** The chat the send in flight belongs to, and its plain reply so far. */
   const convIdRef = useRef<number | null>(null);
   const liveReplyRef = useRef<string | undefined>(undefined);
+  /** The plain reply being written or saved; ends with the message it added. */
+  const plainRef = useRef<Promise<Message | undefined> | null>(null);
 
   const inFlight = () =>
     abortRef.current !== null && !abortRef.current.signal.aborted;
@@ -43,6 +46,23 @@ export function useInFlightSend() {
     };
   };
 
+  const plainReplyRuns = async (reply: Promise<Message | undefined>) => {
+    plainRef.current = reply;
+    try {
+      return await reply;
+    } finally {
+      if (plainRef.current === reply) plainRef.current = null;
+    }
+  };
+
+  /** Stop the plain reply still being written in `convId`, if any, and wait
+   *  until it is saved, so that it comes before what is said next. */
+  const endPlainReply = async (convId: number) => {
+    if (!plainRef.current || convIdRef.current !== convId) return undefined;
+    abortRef.current?.abort();
+    return plainRef.current.catch(() => undefined);
+  };
+
   /** Another chat than `convId` is being answered. */
   const busyElsewhere = (convId: number | null) =>
     inFlight() && convIdRef.current !== convId;
@@ -62,5 +82,12 @@ export function useInFlightSend() {
     abortRef.current?.abort();
   }, []);
 
-  return { begin, busyElsewhere, liveReply, abort };
+  return {
+    begin,
+    endPlainReply,
+    plainReplyRuns,
+    busyElsewhere,
+    liveReply,
+    abort,
+  };
 }

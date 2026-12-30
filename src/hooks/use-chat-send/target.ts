@@ -8,11 +8,7 @@ import {
   modelPlacePhrase,
 } from "../../lib/model-locality";
 import { resolveModelLocality } from "../../lib/model-locality-resolve";
-import type {
-  ChatSendConfig,
-  CloudSendRequest,
-  CurrentSend,
-} from "./types";
+import type { ChatSendConfig, CloudSendRequest, CurrentSend } from "./types";
 
 /** The model that answers one send. */
 export interface SendTarget {

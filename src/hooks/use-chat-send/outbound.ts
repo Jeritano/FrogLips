@@ -97,7 +97,9 @@ export async function outboundHistory(
   const reference = attachReferenceData(
     [...system, ...send.baseHistory],
     [
-      o.recallBlock ? { source: "recalled-memories", text: o.recallBlock } : null,
+      o.recallBlock
+        ? { source: "recalled-memories", text: o.recallBlock }
+        : null,
       ragBlock ? { source: "indexed-documents", text: ragBlock } : null,
     ],
     send.conv.id,

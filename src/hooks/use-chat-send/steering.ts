@@ -99,7 +99,9 @@ export function deliverSteering(
     taken.push({ role, text, id });
   };
   const saveMessage = (s: SteeringMessage) =>
-    typeof s === "string" ? save("user", s) : save("user", s.text, s.provenance);
+    typeof s === "string"
+      ? save("user", s)
+      : save("user", s.text, s.provenance);
 
   return {
     /** Every waiting message, once, for the run's next turn. `reply` is what

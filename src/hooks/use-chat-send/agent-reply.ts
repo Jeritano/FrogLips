@@ -186,7 +186,11 @@ export async function runAgentReply(
           );
         if (!mayHaveWritten)
           config.onUnsavedCode?.(
-            unsavedCodeNote({ reply: finalText, userText: text, mode: "agent" }),
+            unsavedCodeNote({
+              reply: finalText,
+              userText: text,
+              mode: "agent",
+            }),
           );
       }
       // Saved with the reply, so the chat is judged the same way after it is

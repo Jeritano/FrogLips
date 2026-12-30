@@ -38,7 +38,8 @@ function noteSpeed(id: number, target: SendTarget, reply: PlainReply) {
 }
 
 /** Save a plain reply, or the note that it was stopped before it began, and
- *  add it to the chat when that is still the one on screen. */
+ *  add it to the chat when that is still the one on screen. Returns the
+ *  message it added. */
 export async function savePlainReply(
   send: CurrentSend,
   target: SendTarget,
@@ -52,8 +53,14 @@ export async function savePlainReply(
     | "onUnsavedCode"
     | "onMemoriesChanged"
   >,
-): Promise<void> {
+): Promise<Message | undefined> {
   const { conv, isShown } = send;
+  let added: Message | undefined;
+  const add = (msg: Message) => {
+    if (!isShown()) return;
+    setMessages((m) => [...m, msg]);
+    added = msg;
+  };
   const { setMessages, setErr } = config;
   // Whether this turn's context held attached files, images, document excerpts
   // or tool output. Saved with the reply, so the chat is judged the same way
@@ -105,7 +112,7 @@ export async function savePlainReply(
       } catch (e) {
         if (isShown()) setErr(`Failed to save response: ${e}`);
       }
-      if (isShown()) setMessages((m) => [...m, asst]);
+      add(asst);
       if (isShown() && !reply.aborted)
         config.onUnsavedCode?.(
           unsavedCodeNote({
@@ -132,7 +139,7 @@ export async function savePlainReply(
           detail: err,
         }),
       );
-      return;
+      return added;
     }
     try {
       tombstone.id = await save(tombstone.content);
@@ -144,10 +151,11 @@ export async function savePlainReply(
         detail: err,
       });
     }
-    if (isShown()) setMessages((m) => [...m, tombstone]);
+    add(tombstone);
   } else if (reply.ended && isShown()) {
     setErr(
       "The model sent back an empty reply. Your message was kept — send again to retry.",
     );
   }
+  return added;
 }

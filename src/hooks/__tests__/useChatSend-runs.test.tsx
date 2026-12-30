@@ -339,6 +339,46 @@ describe("a plain reply", () => {
     expect(last(saved())).toEqual([7, "assistant", "new"]);
   });
 
+  it("cut off by the next message is saved and shown ahead of it, and the model reads both", async () => {
+    let started = () => {};
+    const writing = new Promise<void>((r) => (started = r));
+    h.reply = async function* (signal) {
+      if (h.sent.length === 1) {
+        yield { delta: "Half", done: false };
+        started();
+        await gate(signal).done;
+        throw new DOMException("aborted", "AbortError");
+      }
+      yield { delta: "new", done: false };
+      yield { delta: "", done: true };
+    };
+    // Saving the half answer takes a while.
+    let id = 0;
+    h.addMessage.mockImplementation(async (_c, role) => {
+      if (role === "assistant") await new Promise((r) => setTimeout(r, 20));
+      return ++id;
+    });
+    await mount();
+    let one!: Promise<unknown>;
+    await act(async () => void (one = chat.send("one")));
+    await act(async () => writing);
+    await redraw({ messages: screen.messages });
+    await act(async () => void (await Promise.all([one, chat.send("two")])));
+    expect(saved()).toEqual([
+      [7, "user", "one"],
+      [7, "assistant", "Half"],
+      [7, "user", "two"],
+      [7, "assistant", "new"],
+    ]);
+    expect(shown()).toEqual([
+      "user: one",
+      "assistant: Half\n\n[stopped]",
+      "user: two",
+      "assistant: new",
+    ]);
+    expect(JSON.stringify(h.sent[1])).toMatch(/one.*Half.*two/s);
+  });
+
   it("is cut at the size limit, and says so", async () => {
     const long = "x".repeat(262_145);
     h.reply = async function* () {

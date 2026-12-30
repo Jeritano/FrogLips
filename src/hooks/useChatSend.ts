@@ -75,7 +75,14 @@ function touchMemories(used: Memory[]) {
 export function useChatSend(config: ChatSendConfig): ChatSend {
   const readSettings = useSettingsReader();
   const settingsNow = useSettingsNow();
-  const { begin, busyElsewhere, liveReply, abort } = useInFlightSend();
+  const {
+    begin,
+    endPlainReply,
+    plainReplyRuns,
+    busyElsewhere,
+    liveReply,
+    abort,
+  } = useInFlightSend();
   const routeMemoryRef = useRef<RouteMemory>({
     sticky: new Map(),
     cloudApproved: new Set(),
@@ -86,6 +93,117 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
     return false;
   });
   const { openInbox, injectSteering } = useSteering(canSend);
+
+  /** Gather what goes with a message, choose the model and have it answered.
+   *  Returns the message a plain reply added to the chat. */
+  const answer = async (
+    send: CurrentSend,
+    asAgent: boolean,
+    resume: ResumedRun | undefined,
+  ): Promise<Message | undefined> => {
+    const { isShown } = send;
+    const { convParams, setStreaming, setAgentStatus } = config;
+    const { id: convId } = send.conv;
+    const memoryMode = getMemoryMode();
+
+    const { memories, decision, excerpts } = await gatherForSend(send, {
+      withMemories: memoryMode !== "off",
+      // Agent mode has a tool for searching the documents.
+      withDocuments: getRagContextEnabled() && !asAgent,
+      workspaceRoot: config.workspaceRoot,
+      // Agent mode keeps the active model.
+      routes: config.routingEnabled && !asAgent ? loadRoutes() : [],
+      stickyRouteId: routeMemoryRef.current.sticky.get(convId) ?? null,
+    });
+    let recallBlock = formatRecallBlock(memories);
+    if (isShown()) config.setRecalled(memories);
+    touchMemories(memories);
+
+    const target = await chooseTarget(
+      send,
+      decision,
+      routeMemoryRef.current,
+      config,
+    );
+    if (!target) {
+      if (send.finish()) {
+        if (asAgent) setAgentStatus("idle");
+        else setStreaming(undefined);
+      }
+      return;
+    }
+
+    // Private context (profile, memories, document excerpts) goes to a cloud
+    // target only when the user switched that sharing on.
+    const allow = privateContextAllowed(
+      isCloudModel(target.backend, target.model),
+    );
+    if (!allow.memories) {
+      recallBlock = null;
+      if (isShown()) config.setRecalled([]);
+    }
+    const outbound = await outboundHistory(send, {
+      target,
+      asAgent,
+      systemPrompt: convParams.system_prompt,
+      readProfile: allow.profile ? readSettings : null,
+      recallBlock,
+      excerpts: allow.documents ? excerpts : [],
+    });
+
+    // The system prompt is already in the history.
+    const params: ChatNumbers = {
+      temperature: convParams.temperature,
+      top_p: convParams.top_p,
+      max_tokens: convParams.max_tokens,
+    };
+    // One number for both the prompt budget and, for a model Ollama runs on
+    // this Mac, the request's num_ctx: when they differ the daemon silently
+    // cuts the head of the prompt.
+    const localOllama =
+      target.backend === "ollama" && !isOllamaCloudModel(target.model);
+    const contextTokens = await runContextTokens(target.model, target.backend);
+    const keepAlive =
+      (await readSettings().catch(() => null))?.ollama_keep_alive ?? "30m";
+    const permits = (await readSettings().catch(() => null))?.inference_permits;
+    if (typeof permits === "number" && Number.isFinite(permits)) {
+      inferenceGate.setPermits(permits);
+    }
+
+    if (asAgent) {
+      if (isShown()) setAgentStatus("thinking");
+      await runAgentReply(
+        send,
+        {
+          outbound,
+          contextTokens,
+          keepAlive,
+          params,
+          memoryMode,
+          resume,
+          inbox: openInbox(),
+          readSettings,
+          settingsNow,
+        },
+        config,
+      );
+      return;
+    }
+
+    const reply = await streamPlainReply(
+      send,
+      { target, localOllama, contextTokens, keepAlive, params },
+      outbound.messages,
+      config,
+    );
+    return savePlainReply(
+      send,
+      target,
+      reply,
+      { memoryMode, documentsUsed: outbound.documentsUsed },
+      config,
+    );
+  };
 
   /**
    * Core send: save the user turn, gather what goes with it, choose the model
@@ -109,8 +227,7 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
       resume?: ResumedRun,
       base?: MessageProvenance,
     ): Promise<boolean | void> => {
-      const { status, convParams, setErr, setStreaming, setAgentStatus } =
-        config;
+      const { status, setErr, setStreaming, setAgentStatus } = config;
       const asAgent = config.agentMode && config.agentAvailable;
 
       if (!isActive(status)) {
@@ -135,9 +252,12 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         setErr(`Failed to create conversation: ${e}`);
         return false;
       }
-      const memoryMode = getMemoryMode();
 
-      const earlier = priorHistory ?? config.messages;
+      // A reply still being written is cut off here and kept, ahead of the new
+      // message.
+      const cutOff = await endPlainReply(conv.id);
+      let earlier = priorHistory ?? config.messages;
+      if (cutOff && !priorHistory) earlier = [...earlier, cutOff];
       let baseHistory: Message[];
       if (resume) {
         baseHistory = resumedHistory(earlier);
@@ -174,104 +294,8 @@ export function useChatSend(config: ChatSendConfig): ChatSend {
         else setStreaming("");
       }
 
-      const { memories, decision, excerpts } = await gatherForSend(send, {
-        withMemories: memoryMode !== "off",
-        // Agent mode has a tool for searching the documents.
-        withDocuments: getRagContextEnabled() && !asAgent,
-        workspaceRoot: config.workspaceRoot,
-        // Agent mode keeps the active model.
-        routes: config.routingEnabled && !asAgent ? loadRoutes() : [],
-        stickyRouteId: routeMemoryRef.current.sticky.get(conv.id) ?? null,
-      });
-      let recallBlock = formatRecallBlock(memories);
-      if (isShown()) config.setRecalled(memories);
-      touchMemories(memories);
-
-      const target = await chooseTarget(
-        send,
-        decision,
-        routeMemoryRef.current,
-        config,
-      );
-      if (!target) {
-        if (send.finish()) {
-          if (asAgent) setAgentStatus("idle");
-          else setStreaming(undefined);
-        }
-        return;
-      }
-
-      // Private context (profile, memories, document excerpts) goes to a cloud
-      // target only when the user switched that sharing on.
-      const allow = privateContextAllowed(
-        isCloudModel(target.backend, target.model),
-      );
-      if (!allow.memories) {
-        recallBlock = null;
-        if (isShown()) config.setRecalled([]);
-      }
-      const outbound = await outboundHistory(send, {
-        target,
-        asAgent,
-        systemPrompt: convParams.system_prompt,
-        readProfile: allow.profile ? readSettings : null,
-        recallBlock,
-        excerpts: allow.documents ? excerpts : [],
-      });
-
-      // The system prompt is already in the history.
-      const params: ChatNumbers = {
-        temperature: convParams.temperature,
-        top_p: convParams.top_p,
-        max_tokens: convParams.max_tokens,
-      };
-      // One number for both the prompt budget and, for a model Ollama runs on
-      // this Mac, the request's num_ctx: when they differ the daemon silently
-      // cuts the head of the prompt.
-      const localOllama =
-        target.backend === "ollama" && !isOllamaCloudModel(target.model);
-      const contextTokens = await runContextTokens(target.model, target.backend);
-      const keepAlive =
-        (await readSettings().catch(() => null))?.ollama_keep_alive ?? "30m";
-      const permits = (await readSettings().catch(() => null))
-        ?.inference_permits;
-      if (typeof permits === "number" && Number.isFinite(permits)) {
-        inferenceGate.setPermits(permits);
-      }
-
-      if (asAgent) {
-        if (isShown()) setAgentStatus("thinking");
-        await runAgentReply(
-          send,
-          {
-            outbound,
-            contextTokens,
-            keepAlive,
-            params,
-            memoryMode,
-            resume,
-            inbox: openInbox(),
-            readSettings,
-            settingsNow,
-          },
-          config,
-        );
-        return;
-      }
-
-      const reply = await streamPlainReply(
-        send,
-        { target, localOllama, contextTokens, keepAlive, params },
-        outbound.messages,
-        config,
-      );
-      await savePlainReply(
-        send,
-        target,
-        reply,
-        { memoryMode, documentsUsed: outbound.documentsUsed },
-        config,
-      );
+      const answered = answer(send, asAgent, resume);
+      await (asAgent ? answered : plainReplyRuns(answered));
     },
   );
 
