@@ -207,7 +207,7 @@ pub async fn rag_open_hit(corpus_name: String, rel_path: String) -> Result<(), S
 /// errors are swallowed and `()` is returned regardless. Each call timestamps
 /// the entry and appends a newline.
 ///
-/// Rotation (infra audit M12, 2026-05-24): when the file exceeds
+/// Rotation: when the file exceeds
 /// `MAX_LOG_BYTES`, the most recent half is retained and the rest dropped.
 /// Mirrors the `crash_log` rotation pattern so `diag.log` doesn't grow
 /// unbounded under heavy frontend logging.
@@ -285,7 +285,7 @@ pub fn db_recovery_notice() -> Option<String> {
     crate::history::recovery_notice()
 }
 
-/// Code review H8: when the SQLite layer fails to initialize (file
+/// When the SQLite layer fails to initialize (file
 /// corrupt, disk full at startup, parent dir not writable), every
 /// downstream IPC fails with a generic error. This wrapper surfaces the
 /// underlying string so the UI can render an actionable banner instead.
@@ -626,8 +626,8 @@ pub fn settings_get() -> settings::Settings {
 }
 
 // NOTE: there is no hand-maintained key allowlist anymore. It drifted from the
-// `Settings` struct repeatedly (2026-06-11, then 2026-06-24 — the latter
-// silently bricked the v0.14.23 Tor/SOCKS proxy, which `settings_set` rejected
+// `Settings` struct repeatedly (once it
+// silently bricked the Tor/SOCKS proxy, which `settings_set` rejected
 // as an "unknown settings key" so it could never be saved). `validate_settings_
 // patch` now rejects unknown keys by round-tripping the patch through `Settings`
 // and checking the `#[serde(flatten)] extra` catch-all (see there), making the
@@ -840,7 +840,7 @@ fn validate_settings_patch(
                 // Every other secret store is namespaced (`api:`, `mcp:`,
                 // `messaging:`, `openrouter`); reject an id that contains the
                 // namespace separator or is a reserved name so it can't collide
-                // with / clobber another feature's secret (sec review 2026-06 MED).
+                // with / clobber another feature's secret.
                 let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 if id.contains(':') || id.eq_ignore_ascii_case("openrouter") {
                     return Err(format!(
@@ -902,7 +902,7 @@ fn validate_settings_patch(
         }
     }
 
-    // Messaging gateway (M3): the gateway runs the agent over chat platforms, so
+    // Messaging gateway: the gateway runs the agent over chat platforms, so
     // a misconfigured channel is a control-plane risk. Enforce that an *enabled*
     // channel has a non-empty allowlist (an empty allowlist would let anyone who
     // finds the bot drive the agent — start() fails closed, but we reject early)
@@ -930,7 +930,7 @@ fn validate_settings_patch(
                     if k.ends_with("_port") && !v.is_null() {
                         // Require a real port (1..=65535). 0 is what a bad/empty
                         // UI field coerces to; accepting it would silently save a
-                        // broken config that only fails at connect time (M9).
+                        // broken config that only fails at connect time.
                         let ok = v
                             .as_u64()
                             .map(|n| n >= 1 && n <= u64::from(u16::MAX))
@@ -1060,7 +1060,7 @@ pub fn settings_set(
         crate::net::validate_proxy_url(proxy)?;
     }
     // Hold the update lock across load→patch→save so a concurrent settings
-    // write can't clobber this one (lost update). MED (2026-05-29).
+    // write can't clobber this one (lost update).
     let _guard = settings::lock_for_update();
     let proxy_before = crate::net::proxy_url();
     let stored = settings::load_for_update().map_err(|e| e.to_string())?;
@@ -1091,7 +1091,7 @@ pub fn settings_set(
     if patch_obj.contains_key("web_proxy") {
         crate::health::clear("settings");
     }
-    // Code review M5: notify the frontend so consumers (useChatSend's
+    // Notify the frontend so consumers (useChatSend's
     // per-send settings cache) can invalidate. Best-effort; emit failure
     // is non-fatal.
     use tauri::Emitter;
@@ -1244,7 +1244,7 @@ pub async fn custom_chat_stream_tools(
 }
 
 /// Cancel an in-flight custom/OpenRouter chat stream by its `op_id`.
-/// Best-effort: `true` if a stream was actually pending. (2026-05-30)
+/// Best-effort: `true` if a stream was actually pending.
 #[tauri::command]
 pub fn custom_cancel(op_id: String) -> bool {
     crate::stream_cancel::cancel(&op_id)
@@ -1371,9 +1371,9 @@ mod settings_validation_tests {
 
     #[test]
     fn accepts_every_real_settings_field_no_allowlist_drift() {
-        // Review H1 regression: the old hand-maintained allowlist drifted from
+        // The old hand-maintained allowlist drifted from
         // the Settings struct and silently rejected real keys — most painfully
-        // `web_proxy`, so the v0.14.23 Tor/SOCKS proxy could never be saved.
+        // `web_proxy`, so the Tor/SOCKS proxy could never be saved.
         // These five were the keys missing at review time; each must now persist.
         for patch in [
             r#"{"web_proxy":"socks5h://127.0.0.1:9050"}"#,

@@ -207,9 +207,9 @@ pub fn invalidate_cache() {
 /// Hard cap on cache entry count. At 768 dims × 4 bytes that's ~60 MB; at
 /// 1024 dims ~80 MB. Above this the oldest-id entries are evicted on insert.
 /// A workflow that mass-creates memories (or a long-lived install with many
-/// 10k+ memories) would otherwise grow the cache unboundedly. (Tier 3 audit
-/// finding "EMB_CACHE LRU bound", 2026-05-26 — eviction is oldest-id, not
-/// strict LRU, since we don't track access timestamps.)
+/// 10k+ memories) would otherwise grow the cache unboundedly.
+/// Eviction is oldest-id, not strict LRU, since we don't track access
+/// timestamps.
 const MAX_CACHE_ENTRIES: usize = 20_000;
 
 /// Evict the smallest-id entries (oldest memories) until the map is within
@@ -440,7 +440,7 @@ pub fn add_memory(
         // dim across restarts. Different embedding model → user must clear
         // memories first.
         //
-        // PERF (2026-06): the cache-backed dim check used to force `warm_cache`
+        // The cache-backed dim check used to force `warm_cache`
         // here on EVERY active insert — decoding up to MAX_CACHE_ENTRIES (~20k)
         // embedding BLOBs (~60 MB at 768d) into a resident HashMap that the vec0
         // recall/dedup paths never read. When vec0 is active, derive the existing
@@ -474,7 +474,7 @@ pub fn add_memory(
     } else {
         None
     };
-    // WS3: single-writer gate. (warm_cache above is a reader and runs outside
+    // Single-writer gate. (warm_cache above is a reader and runs outside
     // the lock; the cache-write below stays after the DB write as before.)
     let id = crate::history::with_write(|tx| {
         tx.execute(
@@ -584,7 +584,7 @@ pub(crate) fn evict_cached(ids: &[i64]) {
 }
 
 pub fn delete_memory(id: i64) -> Result<()> {
-    // Data-layer audit C2 (2026-05-24): the prior implementation held
+    // The prior implementation held
     // `EMB_CACHE.write()` ACROSS `get_db()` (can block on pool exhaustion)
     // and the DB `DELETE` (can block on SQLITE_BUSY up to 5s). Every
     // concurrent `search_vector`/`warm_cache`/`find_duplicate` reader
@@ -592,7 +592,7 @@ pub fn delete_memory(id: i64) -> Result<()> {
     // take the cache lock just long enough to drop the entry. The brief
     // window where a recall might score a row that's already been
     // DB-deleted is harmless — `fetch_by_ids` filters missing ids.
-    // WS3: single-writer gate. The cache lock is still taken after the DB
+    // Single-writer gate. The cache lock is still taken after the DB
     // write so a recall reader is never blocked behind the DELETE.
     crate::history::with_write(|tx| {
         // vec0 has no FK, so its derived row must be dropped in the same tx.
@@ -643,7 +643,7 @@ pub fn fill_missing_embedding(id: i64, emb: &[f32]) -> Result<bool> {
 }
 
 pub fn update_memory_status(id: i64, status: &str) -> Result<()> {
-    // WS3: single-writer gate for the status UPDATE.
+    // Single-writer gate for the status UPDATE.
     crate::history::with_write(|tx| {
         tx.execute(
             "UPDATE memories SET status = ?1 WHERE id = ?2",
@@ -655,7 +655,7 @@ pub fn update_memory_status(id: i64, status: &str) -> Result<()> {
     if status == "active" {
         let conn = get_db()?;
         // Pull the embedding for this id and insert into cache (read path).
-        // L13: distinguish a real read error from no-row/NULL. The old `.ok()`
+        // Distinguish a real read error from no-row/NULL. The old `.ok()`
         // swallowed a transient DB error, silently leaving the reactivated row
         // out of the in-RAM cache (under-recall until the next rebuild); now we
         // log it. (embedding may legitimately be NULL → inner Option.)
@@ -704,7 +704,7 @@ pub fn touch_memory(id: i64) -> Result<()> {
 /// Window (seconds) within which a re-touch is treated as a no-op.
 /// Without this, every agent turn re-issues an UPDATE per recall hit
 /// even though `last_used_at` only ticked seconds ago — each UPDATE
-/// forces a WAL fsync on the default connection. Maturity review H2.
+/// forces a WAL fsync on the default connection.
 const TOUCH_COALESCE_SECS: i64 = 60;
 
 pub fn touch_memories(ids: &[i64]) -> Result<()> {
@@ -740,7 +740,7 @@ pub fn touch_memories(ids: &[i64]) -> Result<()> {
          WHERE id IN ({placeholders})
          AND (last_used_at IS NULL OR last_used_at < ?2)"
     );
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute(&sql, params_vec.as_slice())?;
         Ok(())
@@ -752,13 +752,13 @@ pub fn search_keyword(query: &str, limit: i64, ctx: &MemoryContext) -> Result<Ve
     if q.is_empty() {
         return Ok(vec![]);
     }
-    // L7: reuse history::escape_like (escapes `\` too) — the old hand-rolled
+    // Reuse history::escape_like (escapes `\` too) — the old hand-rolled
     // escape missed the backslash, silently dropping matches for queries with a
     // literal `\` under `ESCAPE '\'`.
     let like = format!("%{}%", crate::history::escape_like(q));
     let conn = get_db()?;
     let filtered = keyword_visible(&conn, &like, limit, ctx)?;
-    // 2026-05-26 SE review round 2: bump last_used_at on returned hits so a
+    // Bump last_used_at on returned hits so a
     // future LRU eviction policy (or even a "recently recalled" UI sort)
     // sees true recency. Best-effort — DB failure here shouldn't mask a
     // successful recall.
@@ -982,7 +982,7 @@ pub fn promote_memory(id: i64) -> Result<()> {
             "cannot promote to project: memory has no project_root set"
         ));
     }
-    // WS3: single-writer gate.
+    // Single-writer gate.
     // Promoting to global drops project_root, so a later demote needs the
     // project named again. conversation_id stays on the row.
     crate::history::with_write(|tx| {
@@ -1028,7 +1028,7 @@ pub fn demote_memory(id: i64) -> Result<()> {
             "cannot demote to conversation: memory has no conversation_id set"
         ));
     }
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute(
             "UPDATE memories SET scope = ?1 WHERE id = ?2",
@@ -1043,7 +1043,7 @@ pub fn demote_memory(id: i64) -> Result<()> {
 /// transition — e.g. demoting a global memory to project requires us to
 /// know which project it belongs to.
 pub fn set_memory_context(id: i64, project_root: Option<&str>, conv_id: Option<i64>) -> Result<()> {
-    // WS3: single-writer gate. Both conditional UPDATEs share the txn.
+    // Single-writer gate. Both conditional UPDATEs share the txn.
     crate::history::with_write(|tx| {
         // Only update fields the caller actually supplied — pass-through NULLs
         // would clobber existing bindings.
@@ -1081,7 +1081,7 @@ pub fn find_duplicate(
         let conn = get_db()?;
         if vec0_memories_usable(&conn, query_emb.len()) {
             match find_duplicate_vec0(&conn, &query_emb, threshold, audience) {
-                // L8: only short-circuit on a HIT. On Ok(None), fall through to
+                // Only short-circuit on a HIT. On Ok(None), fall through to
                 // the linear cache+pending scan — find_duplicate_vec0 over-fetches
                 // a bounded DEDUP_K then post-filters to active/pending, so a
                 // top-K crowded with inactive rows can hide a farther active
@@ -1502,7 +1502,7 @@ mod tests {
         assert!(none.is_none(), "no near-duplicate should be found");
     }
 
-    /// CORRECTNESS regression: `find_duplicate_vec0` must apply the same
+    /// `find_duplicate_vec0` must apply the same
     /// active/pending status filter as the linear path. An INACTIVE memory whose
     /// embedding is the nearest neighbour of the query must NOT be reported as a
     /// duplicate (the vec0 index still holds soft-deleted rows). A pending row,

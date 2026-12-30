@@ -184,7 +184,7 @@ static HF_REPO_RE: Lazy<Regex> =
 /// `.context("...")` chain renders in full at the renderer boundary —
 /// previously this was `e.to_string()` which dropped every wrapper
 /// context the crate carefully attaches in rag / models / lora /
-/// history. Audit H-R3 (2026-05-27): consolidate on the chain-printing
+/// history. Audit H-R3: consolidate on the chain-printing
 /// formatter that the LoRA + image-gen IPCs already use directly.
 pub fn map_err<E: std::fmt::Display>(e: E) -> String {
     format!("{e:#}")

@@ -252,7 +252,7 @@ pub fn save(
     validate_steps_json(steps_json)?;
 
     let now = now_unix();
-    // WS3: single-writer gate. Collision read + history push + trim + upsert all
+    // Single-writer gate. Collision read + history push + trim + upsert all
     // run on the one serialized IMMEDIATE transaction; an early Err rolls back.
     let mut trimmed = 0usize;
     let id = crate::history::with_write(|tx| {
@@ -379,7 +379,7 @@ pub fn get(workflow_id: i64, name: &str) -> Result<Option<SkillFull>> {
 /// Delete a skill. No-op (returns Ok) if the row doesn't exist — keeps the
 /// caller's idempotent "remove it if you have it" semantics simple.
 pub fn delete(workflow_id: i64, name: &str) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         // Its overwritten versions go with it.
         tx.execute(
@@ -402,7 +402,7 @@ pub fn delete(workflow_id: i64, name: &str) -> Result<()> {
 /// "the skill was deleted between fetch and invoke" and the metric is
 /// best-effort.
 pub fn record_invocation(workflow_id: i64, name: &str) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute(
             "UPDATE workflow_skills

@@ -174,7 +174,7 @@ pub fn backup_database(dest: &Path) -> Result<()> {
     // or disk-full mid-write leaves the `.partial` artifact (which the user
     // sees + can manually remove) instead of a half-baked SQLite file under
     // the expected backup name — the exact file the user reaches for in a
-    // disaster. Data-layer audit C1 (2026-05-24).
+    // disaster.
     let pid = std::process::id();
     let dest_partial = match dest.file_name() {
         Some(name) => {
@@ -271,8 +271,8 @@ fn collect_from(conn: &Connection, archived: bool) -> Result<ExportDoc> {
             .collect::<rusqlite::Result<_>>()?;
         // Prepare the per-conversation messages query once and reuse it across
         // every conversation — only the bound `c.id` changes. Hoisted out of
-        // the loop to avoid re-parsing/re-planning the identical SQL N times
-        // (perf), matching how conv_stmt/mem_stmt are each prepared once.
+        // the loop to avoid re-parsing/re-planning the identical SQL N times,
+        // matching how conv_stmt/mem_stmt are each prepared once.
         // Visible messages only: agent-run checkpoint rows (non-null run_id)
         // are internal state, hidden everywhere else, and not importable.
         let live = "SELECT role, content, created_at, model, images, id
@@ -359,7 +359,7 @@ pub fn export_data(dest: &Path) -> Result<()> {
     check_export_size(json.len() as u64)?;
     // Atomic write: same `.partial-<pid>` + rename pattern as the DB backup
     // path. A power-loss mid-write otherwise leaves a truncated JSON file
-    // under the user's expected backup name. Data-layer audit C1.
+    // under the user's expected backup name.
     let pid = std::process::id();
     let dest_partial = match dest.file_name() {
         Some(name) => {

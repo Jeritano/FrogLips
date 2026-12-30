@@ -20,7 +20,7 @@ const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 36
 /// the instant the second overwrote it, wasting a multi-GiB GPU load
 /// and briefly doubling resident weights. This gate makes loads
 /// strictly serial; a second caller waits, then sees the now-current
-/// model and short-circuits. Audit HIGH (2026-05-28).
+/// model and short-circuits.
 static NATIVE_LOAD_GATE: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(serde::Serialize)]
@@ -47,7 +47,7 @@ pub async fn list_all_models() -> Result<AllModels, String> {
     .await
 }
 
-/// Authoritative per-model facts (item 2): real context window + vision
+/// Authoritative per-model facts: real context window + vision
 /// capability sourced from the backend itself (Ollama `/api/show`, or the
 /// MLX/native HF `config.json`) instead of a name regex. Best-effort — fields
 /// are `None` when unknowable, and the frontend keeps its name heuristic as
@@ -57,7 +57,7 @@ pub async fn model_metadata(
     model: String,
     backend: String,
 ) -> Result<models::ModelMetadata, String> {
-    // L34: validate the renderer-supplied id up front like the sibling commands
+    // Validate the renderer-supplied id up front like the sibling commands
     // (read_hf_config self-defends against ../NUL, but keep defense-in-depth
     // parity so this command can't silently drift).
     match backend.as_str() {
@@ -169,8 +169,7 @@ fn strip_ansi_and_progress(input: &str) -> String {
     // rather than a `\r` in-place rewrite — and sometimes runs several
     // "pulling manifest <spinner>" + "pulling <digest>: NN%" frames onto
     // a SINGLE physical line with no separator at all. Left unmerged the
-    // user sees a multi-hundred-line wall of near-identical frames
-    // (audit 2026-05-29).
+    // user sees a multi-hundred-line wall of near-identical frames.
     //
     // Strategy: first split the blob on the progress-frame boundary
     // marker "pulling " so run-together frames become separate units,
@@ -235,7 +234,7 @@ mod strip_tests {
     #[test]
     fn collapses_run_together_progress_frames() {
         // Non-TTY ollama pull jams many frames onto one line with no
-        // separator (the 2026-05-29 wall-of-text bug). All frames for one
+        // separator (a wall of text). All frames for one
         // layer must collapse to the final %.
         let raw = "pulling manifest pulling manifest \
                    pulling 4c27e0f5b5ad: 62% 6.0 GB/9.6 GB \
@@ -777,12 +776,12 @@ pub async fn native_load_model(
             "native inference not compiled in (rebuild with --features native-inference)".into(),
         );
     }
-    // Sec audit round 7: validate the renderer-supplied repo id like every
+    // Validate the renderer-supplied repo id like every
     // sibling model command (pull_hf_model / native_download_gguf). hf-hub
     // neutralizes path separators downstream, but the inconsistency was a real
     // gap — reject metachars/traversal up front rather than rely on the dep.
     validate_hf_repo(&model_id)?;
-    // Serialize loads (HIGH 2026-05-28). Held across the whole load so a
+    // Serialize loads. Held across the whole load so a
     // second concurrent caller waits here rather than kicking off a
     // duplicate multi-GiB load.
     let _load_gate = NATIVE_LOAD_GATE.lock().await;
@@ -901,7 +900,7 @@ pub async fn native_chat_stream(
     // Register a cancel token so `native_cancel(op_id)` can stop the stream
     // mid-flight (otherwise the model runs to max_tokens after a user Stop /
     // navigate-away). RAII guard releases the registry entry on every exit
-    // path INCLUDING a panic. (2026-05-30)
+    // path INCLUDING a panic.
     let cancel_guard = crate::stream_cancel::CancelGuard::new(&args.op_id);
     let cancel = cancel_guard.token();
     let outcome: Result<String, String> = if args.tools.is_empty() {
@@ -969,7 +968,7 @@ pub async fn native_chat_stream(
 
 /// Cancel an in-flight native chat stream by its `op_id`. Best-effort: returns
 /// `true` if a stream was actually pending. The stream loop races this token
-/// via `tokio::select!` and returns its partial output promptly. (2026-05-30)
+/// via `tokio::select!` and returns its partial output promptly.
 #[tauri::command]
 pub fn native_cancel(op_id: String) -> bool {
     crate::stream_cancel::cancel(&op_id)

@@ -16,7 +16,7 @@ pub async fn mcp_start_server(
     env_files: Option<Vec<String>>,
     approval: String,
 ) -> Result<Vec<mcp::ToolDescriptor>, String> {
-    // Approval gate (sec review S-C1): spawning an MCP server is arbitrary
+    // Approval gate: spawning an MCP server is arbitrary
     // process execution under the user's session — `command`, `args`, and
     // `env` are all caller-supplied. Without this gate, a compromised
     // renderer (or any path that reaches the IPC) gains user-level RCE.
@@ -72,7 +72,7 @@ pub async fn mcp_call_tool(
     args: Option<serde_json::Value>,
     approval: String,
 ) -> Result<String, String> {
-    // Approval gate (sec audit C2, 2026-05-26): MCP-provided tools are
+    // Approval gate: MCP-provided tools are
     // out-of-process and can do anything their server permits — filesystem,
     // shell, network, etc. The agent-loop runner shows a confirmation modal
     // before every MCP tool call, but without a Rust-side gate a compromised
@@ -203,7 +203,7 @@ pub async fn mcp_oauth_connect(
     Ok(tools)
 }
 
-// L5: the renderer-callable `mcp_oauth_refresh` command was removed — it had no
+// The renderer-callable `mcp_oauth_refresh` command was removed — it had no
 // approval-token gate (unlike every other server/credential MCP command) and no
 // frontend caller. Token refresh is handled internally by `try_oauth_refresh`
 // on a 401 (mcp/mod.rs), which also updates the live transport bearer.

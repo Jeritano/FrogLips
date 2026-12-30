@@ -10,7 +10,7 @@ use crate::settings;
 /// Process-static client for the Ollama availability probe. Rebuilding a
 /// `reqwest::Client` per call (TLS ctx + connection pool init) is wasteful when
 /// the model picker / setup wizard hammer this; one shared client with the 1s
-/// probe ceiling is reused for the app's lifetime. (Perf audit 2026-06.)
+/// probe ceiling is reused for the app's lifetime.
 static OLLAMA_PROBE_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     crate::fixed::fixed_client(
         crate::net::loopback_client_builder().timeout(std::time::Duration::from_secs(1)),
@@ -59,7 +59,7 @@ async fn start_model(
     if model.trim().is_empty() {
         return Err("model id must not be empty".into());
     }
-    // SWE-H5 (2026-05-24): the model string is forwarded as `--model <model>`
+    // The model string is forwarded as `--model <model>`
     // argv to the spawned process. Without character validation a model id
     // beginning with `--` (e.g. `--trust-remote-code`) is parsed by clap as
     // a server flag rather than as the model name. The pull paths already

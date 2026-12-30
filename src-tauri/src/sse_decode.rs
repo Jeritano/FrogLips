@@ -5,7 +5,7 @@
 //! with its leading byte at the end of one network chunk and its continuation
 //! bytes at the start of the next. Decoding each chunk independently with
 //! `String::from_utf8_lossy` turns each half into U+FFFD (`�`), permanently
-//! corrupting that character in the streamed reply. (MED, 2026-05-29.)
+//! corrupting that character in the streamed reply.
 //!
 //! [`Utf8StreamDecoder`] holds back a trailing partial sequence until its
 //! continuation bytes arrive, so codepoints survive chunk boundaries intact.

@@ -1,4 +1,4 @@
-//! DB / storage maintenance agent (WS4, 2026-06-13).
+//! DB / storage maintenance agent.
 //!
 //! A periodic, fail-open housekeeper for the live SQLite DB. Every phase is
 //! best-effort: a failure is logged via diagnostics, the phase is skipped, and
@@ -481,7 +481,7 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
                             ),
                         );
                     }
-                    // M4: honor `hard_delete_archived`. Once opted in (default
+                    // Honor `hard_delete_archived`. Once opted in (default
                     // off — archive-not-delete stays the contract), prune rows
                     // that have lived in the archive past the retention window.
                     // Archive-only DELETE (the live rows were already moved this
@@ -494,7 +494,7 @@ fn run_archive_phase(cfg: &MaintenanceConfig) -> PhaseResult {
                             "DELETE FROM arch.messages_archive WHERE archived_at < ?1",
                             params![retention_floor],
                         )?;
-                        // L31: this is a DESTRUCTIVE, non-restorable delete — log
+                        // This is a DESTRUCTIVE, non-restorable delete — log
                         // the rowcount (every other phase reports its count) so it
                         // isn't silently discarded. Best-effort log inside the txn.
                         if pruned > 0 {
@@ -558,7 +558,7 @@ fn run_reclaim_phase() -> PhaseResult {
         // readers and retries in the background, so app writes never stall.
         let conn = get_db()?;
         // ANALYZE writes the sqlite_stat tables, so it is a writer and MUST
-        // hold the single-writer gate (WS3) — otherwise it opens its own
+        // hold the single-writer gate — otherwise it opens its own
         // autocommit txn that can collide with a concurrent IMMEDIATE writer
         // and block up to busy_timeout (5s) / fail SQLITE_BUSY.
         let _ = history::with_write_lock(|| {
@@ -612,7 +612,7 @@ pub struct RefreshReport {
 }
 
 /// Re-ingest every corpus whose source folder has drifted since its last
-/// ingest (W2-RAG, 2026-06-15). Cheap by construction: `corpus_stale` is a
+/// ingest. Cheap by construction: `corpus_stale` is a
 /// stat-only diff, and the re-ingest itself takes the copy-forward fast path
 /// for every UNCHANGED file (no re-read/re-chunk/re-embed), so the cost is
 /// proportional to what actually changed, not corpus size. Embedding is local
@@ -1713,7 +1713,7 @@ mod tests {
         assert!(!report.vacuumed);
     }
 
-    /// W2-RAG (2026-06-15): the stale-corpus sweep re-ingests a corpus whose
+    /// The stale-corpus sweep re-ingests a corpus whose
     /// source folder drifted, and leaves a fresh one untouched. Uses a unique
     /// corpus name + temp dir so it coexists with the shared dev DB.
     /// A workspace folder for the duration of a test; cleared on drop.

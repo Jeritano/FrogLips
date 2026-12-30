@@ -15,7 +15,7 @@ use crate::claude_skills;
 /// Roots a Claude-skill folder is allowed to live under. Without this gate a
 /// compromised renderer could ask the IPC to read a SKILL.md from anywhere
 /// on disk and stash its contents in the DB — then pin it as a system
-/// prompt addition on the next chat. Audit H-R5 (2026-05-27).
+/// prompt addition on the next chat.
 fn validate_skill_folder(folder: &str) -> Result<PathBuf, String> {
     if folder.is_empty() || folder.len() > 4096 {
         return Err("kind:bad_path | message:folder path length out of range".into());
@@ -47,7 +47,6 @@ fn validate_skill_folder(folder: &str) -> Result<PathBuf, String> {
     // Canonicalize BOTH sides — a host where $HOME itself contains a
     // symlink component (uncommon on macOS but possible after custom
     // user-dir setup) would false-reject every import without this.
-    // Audit re-review LOW (2026-05-28).
     let home = std::fs::canonicalize(&home_raw).unwrap_or(home_raw);
     let canonical = std::fs::canonicalize(&raw)
         .map_err(|e| format!("kind:bad_path | message:folder path inaccessible: {e}"))?;

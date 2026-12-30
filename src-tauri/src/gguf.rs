@@ -417,7 +417,7 @@ pub async fn download<R: tauri::Runtime>(
     filename: String,
 ) -> Result<PathBuf> {
     let target = resolve_target(&app_data_dir, &repo, &local_name(&filename)?)?;
-    // MED (2026-05-30): stream into a `.part` sidecar and only rename to the
+    // Stream into a `.part` sidecar and only rename to the
     // final `.gguf` once the full body has landed and its length verified.
     // Writing straight to the final name left a TRUNCATED `.gguf` on any
     // interrupted download — and `list_files` reported it as an installed
@@ -466,7 +466,7 @@ pub async fn download<R: tauri::Runtime>(
     }
     let resuming = status.as_u16() == 206 && existing > 0;
     if resuming {
-        // L17/L18: a 206 that ignored our Range would have us append at the
+        // A 206 that ignored our Range would have us append at the
         // wrong offset and silently corrupt the file. Verify the server's
         // Content-Range start equals the byte we asked to resume from; if it's
         // missing or mismatched, the resume isn't trustworthy — discard the
@@ -481,7 +481,7 @@ pub async fn download<R: tauri::Runtime>(
                 .parse::<u64>()
                 .ok()
         }
-        // L33: also parse the total ("bytes <start>-<end>/<total>") and reject a
+        // Also parse the total ("bytes <start>-<end>/<total>") and reject a
         // resume whose remote total is smaller than what we already have — the
         // remote shrank, so appending onto our stale partial would corrupt it.
         fn parse_content_range_total(s: &str) -> Option<u64> {
@@ -539,8 +539,7 @@ pub async fn download<R: tauri::Runtime>(
 
     // Disk-exhaustion ceiling: no legitimate single GGUF file approaches this,
     // but a hostile/compromised endpoint (reachable via the HF→CDN redirect)
-    // could otherwise stream unbounded bytes to fill the disk (sec review 2026-06
-    // LOW). No credentials are attached to this request, so there's no key-leak
+    // could otherwise stream unbounded bytes to fill the disk. No credentials are attached to this request, so there's no key-leak
     // dimension — this purely bounds the write.
     const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024 * 1024; // 256 GiB
     let mut downloaded: u64 = if resuming { existing } else { 0 };
@@ -581,7 +580,7 @@ pub async fn download<R: tauri::Runtime>(
     // `content_len == 0` and `total` collapses to `existing` — comparing
     // against that would false-fail a download that actually completed past
     // the resume offset. When the length is unknown we can't verify, so we
-    // accept and publish. (2026-05-30)
+    // accept and publish.
     if content_len > 0 && downloaded != total {
         return Err(anyhow!(
             "incomplete download: got {downloaded} of {total} bytes (partial kept for resume)"

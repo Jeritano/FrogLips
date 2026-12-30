@@ -63,8 +63,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_agent_session_metrics_ts_id ON agent_session_metrics(ts DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_agent_session_metrics_conv ON agent_session_metrics(conversation_id);",
     )?;
-    // CRITICAL upgrade-safety (v0.14.1): the `conv_id` sibling column is only
-    // ADDED to a pre-v0.14.0 table by the v24/v25 rungs. Indexing it here — the
+    // The `conv_id` sibling column is only ADDED to a pre-v0.14.0 table by the v24/v25 rungs. Indexing it here — the
     // folded v20 rung, which runs BEFORE v24 — referenced a column that does not
     // yet exist on an existing DB → "no such column: conv_id" → the whole
     // migration aborted → DB lockout on every upgrade from <= v0.13.x. Create
@@ -173,8 +172,8 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Parse the legacy TEXT `conversation_id` into the numeric `conv_id` sibling
-/// (WS2). The frontend passes the conversation id as a string over IPC; the
+/// Parse the legacy TEXT `conversation_id` into the numeric `conv_id` sibling.
+/// The frontend passes the conversation id as a string over IPC; the
 /// additive INTEGER column lets future joins/cascades use a real FK without
 /// changing the TEXT column or the `Option<String>` IPC contract. Only
 /// purely-numeric values map to a number; anything else (UUIDs, empty, None)
@@ -257,7 +256,7 @@ fn hash_result(body: &str) -> String {
 /// edits balloons the audit table — the TS-side redactor already truncates
 /// well-known body fields, but unrecognised tools pass args verbatim.
 /// Truncated payloads carry a trailing marker so a reviewer knows the row
-/// is incomplete. Data-layer audit C4 (2026-05-24).
+/// is incomplete.
 pub const MAX_ARGS_JSON_BYTES: usize = 32 * 1024;
 
 /// The `(result_hash, result_size, args_json)` actually stored for `entry`.
@@ -303,11 +302,11 @@ fn storable_fields(entry: &AuditEntry) -> (String, i64, String) {
 pub fn record(entry: AuditEntry) -> Result<()> {
     let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
     let (hash, size, args_capped) = storable_fields(&entry);
-    // WS3: route through the single-writer gate. The INSERT + periodic trim
+    // Route through the single-writer gate. The INSERT + periodic trim
     // share the one serialized IMMEDIATE transaction.
     let trimmed = crate::history::with_write(|tx| {
         insert_row(tx, ts, &entry, &args_capped, &hash, size)?;
-        // Audit A07: self-bound on insert so the table can't grow without limit
+        // Self-bound on insert so the table can't grow without limit
         // (the only purge was a manual IPC nothing called). Best-effort, every 256th
         // insert, keep the newest MAX_AUDIT_ROWS by id. Cheap + non-fatal.
         //
@@ -416,7 +415,7 @@ pub fn list(filter: AuditFilter) -> Result<Vec<AuditRow>> {
 /// Housekeeping: drop rows older than `days` days. Returns rows deleted.
 pub fn purge_older_than(days: u32) -> Result<usize> {
     let cutoff = now_millis() - (days as i64) * 86_400_000;
-    // WS3: single-writer gate.
+    // Single-writer gate.
     let n = crate::history::with_write(|tx| {
         let n = tx.execute("DELETE FROM agent_audit WHERE ts < ?1", params![cutoff])?;
         Ok(n)
@@ -530,7 +529,7 @@ pub struct SessionMetricsRow {
 
 pub fn session_metrics_record(entry: SessionMetricsEntry) -> Result<()> {
     let ts = if entry.ts > 0 { entry.ts } else { now_millis() };
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         insert_metrics(tx, ts, &entry)?;
         Ok(())

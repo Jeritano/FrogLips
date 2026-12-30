@@ -172,7 +172,7 @@ pub async fn run(ctx: GwCtx) {
         }
         // A connection that lasted a while was healthy — reset so a later
         // transient drop reconnects fast; otherwise grow the delay so a revoked
-        // token / persistent failure can't hammer the gateway (review M2).
+        // token / persistent failure can't hammer the gateway.
         if started.elapsed() >= std::time::Duration::from_secs(60) {
             backoff.reset();
         }

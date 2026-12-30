@@ -130,7 +130,7 @@ pub async fn run(ctx: GwCtx) {
         }
 
         // 1) Negotiate a Socket Mode WSS URL. `apps.connections.open` is rate
-        // limited, so a persistent failure must back off (review M2) rather than
+        // limited, so a persistent failure must back off rather than
         // hammer the endpoint every 5s and risk a throttle/ban.
         let url = match open_connection(&client, &app_token).await {
             Ok(u) => u,
@@ -207,7 +207,7 @@ pub async fn run(ctx: GwCtx) {
                     } else if v.get("envelope_id").is_some() {
                         // Enveloped but not an Events API event (slash command /
                         // interactivity). We ACK above so Slack won't redeliver,
-                        // but don't silently drop it without a trace (review M8).
+                        // but don't silently drop it without a trace.
                         tracing::debug!(
                             target: "messaging",
                             "slack: unsupported enveloped frame type '{typ}' (ACKed, not handled)"

@@ -231,7 +231,7 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
             })
             .await?
         } else {
-            // Code re-review H-3: the previous shallow walk (top-level
+            // The previous shallow walk (top-level
             // + one nested level) was depth-2-bypassable. A tree shaped
             // root/a/b/<1M files> passed the cap because root had 1 dir
             // and a had 1 dir. Now we walk the FULL tree counting every
@@ -293,7 +293,7 @@ pub async fn delete_path(path: String, recursive: bool) -> Result<DeleteResult, 
             .await?
         }
     } else {
-        // Code re-review H-2: capture the file bytes before delete so
+        // Capture the file bytes before delete so
         // agent_undo can restore. Large files (>MAX_PER_ENTRY_BYTES) skip
         // the snapshot and lose undo coverage; the result says so.
         blocking_io(move || {
@@ -512,7 +512,7 @@ pub async fn diff_files(left: String, right: String) -> Result<DiffResult, Strin
         let stderr = crate::agent::injection_scan::scan_and_wrap(&String::from_utf8_lossy(&err)).0;
         return Err(ok_err("io", format!("git diff exit {exit}: {stderr}")));
     }
-    // Sec audit round 6: the diff body is the verbatim content of two arbitrary
+    // The diff body is the verbatim content of two arbitrary
     // files the model picked — a clean, ungated untrusted-ingress channel (an
     // attacker plants a file with an injection payload, the agent diffs it).
     // Fence it like read_file / git diff before it re-enters the loop.
@@ -550,7 +550,7 @@ pub struct ProcessList {
 
 pub async fn list_processes(filter: Option<String>) -> Result<ProcessList, String> {
     let mut cmd = tokio::process::Command::new("/bin/ps");
-    // L6: filter to the CURRENT uid (matches the doc) instead of `-A` (all
+    // Filter to the CURRENT uid (matches the doc) instead of `-A` (all
     // users) — on a shared host `-A` disclosed other users' process basenames.
     // RSS is in KiB on macOS.
     // SAFETY: takes no arguments and cannot fail.

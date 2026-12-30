@@ -92,7 +92,7 @@ pub fn save_run(
             transcript_json.len()
         );
     }
-    // WS3: single-writer gate. INSERT + retention trim share the txn.
+    // Single-writer gate. INSERT + retention trim share the txn.
     let (id, trimmed) = crate::history::with_write(|tx| {
         tx.execute(
             "INSERT INTO roundtable_runs (table_id, name, topic, turns, transcript_json, created_at)
@@ -188,7 +188,7 @@ pub fn get_run(id: i64) -> Result<RoundtableRun> {
 
 /// Delete one outcome.
 pub fn delete_run(id: i64) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         tx.execute("DELETE FROM roundtable_runs WHERE id = ?1", params![id])?;
         Ok(())

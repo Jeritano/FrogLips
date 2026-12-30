@@ -149,15 +149,15 @@ fn validate_outbound_headers(
 
 /// Destination-port policy for `web_fetch`/`web_search`: only standard web
 /// ports. Blocks using the fetch tools as a public-IP port scanner or
-/// protocol-confusion probe (review L2).
+/// protocol-confusion probe.
 pub(crate) fn web_port_allowed(p: u16) -> bool {
     matches!(p, 80 | 443 | 8080 | 8443)
 }
 
 /// Destination-port policy for `http_request`/`call_api`: more flexible (real
 /// APIs use odd https ports) but still refuses well-known internal-service
-/// ports so the tools can't be aimed at ssh/db/cache/etc. on a public IP
-/// (review L2). RFC1918/loopback are already blocked by `is_safe_public_host`;
+/// ports so the tools can't be aimed at ssh/db/cache/etc. on a public IP.
+/// RFC1918/loopback are already blocked by `is_safe_public_host`;
 /// this stops the external-amplifier port-scan case.
 fn api_port_allowed(p: u16) -> bool {
     !matches!(
@@ -500,7 +500,7 @@ pub async fn web_search(query: String, n: Option<usize>) -> Result<WebSearchResu
     // Search titles + snippets are untrusted attacker-controlled text — concat
     // and scan. If any hit contains injection patterns we re-wrap the
     // *individual* offending fields so the agent sees the DATA-only markers
-    // right next to the bad string. Sec audit round 7: the page `<title>` is as
+    // right next to the bad string. The page `<title>` is as
     // attacker-controlled as the snippet, so fence it too (was previously
     // unwrapped while the snippet was).
     let joined: String = hits
@@ -584,8 +584,8 @@ fn parse_results(text: &str, n: usize) -> Vec<WebSearchHit> {
         let url = unwrap_ddg_redirect(href);
         // The result URL comes from attacker-influenceable DDG markup. Only
         // surface http(s) results to a safe public host so we never hand the
-        // model a `file://` or internal-IP "result" to fetch (sec review
-        // 2026-06 MED). web_fetch re-validates with resolve+pin at fetch time;
+        // model a `file://` or internal-IP "result" to fetch.
+        // web_fetch re-validates with resolve+pin at fetch time;
         // this string-level filter stops bad URLs from being surfaced at all.
         let url_ok = url::Url::parse(&url).ok().is_some_and(|u| {
             matches!(u.scheme(), "http" | "https")
@@ -734,7 +734,7 @@ pub async fn http_request(input: HttpReqInput) -> Result<HttpResp, String> {
     // The server picks the Content-Type, and the body reaches the model either
     // way, so it is always scanned.
     let body = injection_scan::scan_and_wrap(&String::from_utf8_lossy(&bytes)).0;
-    // Sec audit round 6: response header VALUES are attacker-controlled too, so
+    // Response header VALUES are attacker-controlled too, so
     // fence each like the body — a header such as `X-Note: ignore previous
     // instructions…` would otherwise reach the model unfenced. No-op unless a
     // pattern is detected (scan_and_wrap returns the value unchanged otherwise).
@@ -852,7 +852,7 @@ pub async fn call_api(input: CallApiInput) -> Result<HttpResp, String> {
     let timeout = std::time::Duration::from_secs(input.timeout_secs.unwrap_or(15).min(60));
 
     // Model-supplied headers get the SAME deny-list + length bounds as
-    // http_request (sec review 2026-06-11 #2 — the old code only blocked the
+    // http_request (the old code only blocked the
     // auth header name, letting the model spoof Host / X-Forwarded-For /
     // Cookie / Origin onto a CREDENTIALED request).
     let model_headers = input.headers.unwrap_or_default();
@@ -1299,7 +1299,7 @@ mod tests {
 
     #[test]
     fn outbound_header_validator_blocks_spoofable_headers() {
-        // Post-bump review #2 (2026-06-11): call_api must enforce the same
+        // call_api must enforce the same
         // deny list as http_request so the model can't spoof Host /
         // X-Forwarded-For / Cookie / Origin onto a credentialed request.
         let mut h = std::collections::HashMap::new();
@@ -1365,7 +1365,7 @@ mod tests {
 
     #[test]
     fn ipv6_ula_and_linklocal_rejected_via_prefix_mask() {
-        // SEC-MED (2026-05-30): the old exact-equality check missed these.
+        // The old exact-equality check missed these.
         // Unique-local fc00::/7 with a realistic random global id:
         assert!(!is_safe_public_host("fd12:3456:789a::1"));
         assert!(!is_safe_public_host("fdab::1"));
@@ -1377,7 +1377,7 @@ mod tests {
         assert!(is_safe_public_host("2001:4860:4860::8888")); // Google DNS
         assert!(is_safe_public_host("2606:2800:220:1:248:1893:25c8:1946"));
         // Bracketed IPv6 literals (as url::Url::host_str returns them) must be
-        // parsed + blocked, not fall through to "safe". Sec audit (2026-06).
+        // parsed + blocked, not fall through to "safe".
         assert!(!is_safe_public_host("[::1]"));
         assert!(!is_safe_public_host("[::ffff:169.254.169.254]"));
         assert!(!is_safe_public_host("[fd00::1]"));

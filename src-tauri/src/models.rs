@@ -390,7 +390,7 @@ pub struct ModelLists {
     pub ollama_error: Option<String>,
 }
 
-/// Authoritative, backend-reported model facts (item 2). All fields optional:
+/// Authoritative, backend-reported model facts. All fields optional:
 /// the caller falls back to the name heuristic for anything we couldn't learn.
 #[derive(Serialize, Clone, Default)]
 pub struct ModelMetadata {
@@ -420,7 +420,7 @@ pub struct ModelMetadata {
 }
 
 /// Resolve a model's real context length + vision capability from the backend
-/// itself rather than a name regex (item 2). `backend` is "ollama", "mlx", or
+/// itself rather than a name regex. `backend` is "ollama", "mlx", or
 /// "native". Best-effort: returns `Default` (all-None) when nothing is knowable
 /// so the frontend keeps its heuristic. Never errors — an unreachable daemon or
 /// missing config just yields None.
@@ -788,7 +788,7 @@ pub fn delete_ollama_model(name: &str) -> Result<()> {
         // `--` end-of-options guard, matching the pull path. The name is
         // already charset-validated upstream, but this keeps `rm` symmetric
         // with `pull` so a future validator loosening can't make a
-        // flag-like name injectable here. LOW (2026-05-29).
+        // flag-like name injectable here.
         .arg("--")
         .arg(name)
         .stdout(Stdio::piped())

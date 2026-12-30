@@ -652,7 +652,7 @@ impl ManageConnection for SqliteManager {
         )?;
         conn.busy_timeout(BUSY_WAIT)?;
         erase_deleted_content(&conn)?;
-        // P0 #6: bump prepared-statement cache so the busy code paths
+        // Bump prepared-statement cache so the busy code paths
         // (list_messages, search_text, memory recall) don't reparse SQL
         // every call. Default cap is 16; bumping to 64 covers every hot
         // query without eating much RAM.
@@ -698,7 +698,7 @@ pub fn recovery_notice() -> Option<String> {
 /// frontend probes on app boot to show a "DB unavailable" banner instead of
 /// every history-touching command failing with a generic error.
 ///
-/// Code review H8: was previously `#[allow(dead_code)]` and never wired
+/// Was previously `#[allow(dead_code)]` and never wired
 /// as an IPC, so the frontend could only see the symptom (generic IPC
 /// failures) not the cause. Now exposed via the `db_unavailable_notice`
 /// command registered in `lib.rs::generate_handler!`.
@@ -929,8 +929,8 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         apply: ensure_images_table,
     },
-    // v11 — maturity-review indexing pass. Adds the indexes the
-    // 2026-05-25 review flagged as missing on hot read paths: composite
+    // v11 — indexing pass. Adds the indexes that were
+    // missing on hot read paths: composite
     // index on (conversation_id, created_at DESC) for messages so the
     // chat scroll-back doesn't re-sort post-read; (status, content) on
     // memories for the LIKE fallback path; (last_used_at DESC) on
@@ -971,7 +971,7 @@ const MIGRATIONS: &[Migration] = &[
     // tool calls can be filtered out of the per-conversation audit view and
     // correlated back to the run that produced them. Older DBs need a
     // schema-level ALTER; fresh DBs pick up the column via
-    // `agent_audit::ensure_schema`'s CREATE TABLE. (Tier 3 audit, 2026-05-26.)
+    // `agent_audit::ensure_schema`'s CREATE TABLE.
     Migration {
         version: 12,
         apply: |conn| {
@@ -1061,7 +1061,7 @@ const MIGRATIONS: &[Migration] = &[
         version: 17,
         apply: crate::roundtable::ensure_roundtable_tables,
     },
-    // v18 — full-text message search (product review Act 2, 2026-06-10).
+    // v18 — full-text message search.
     // External-content FTS5 table over messages.content with sync triggers
     // and a one-time rebuild, so "where did we discuss X" lands on the
     // MESSAGE (BM25-ranked, snippeted) instead of a bare conversation list.
@@ -1082,8 +1082,8 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
-    // v20 — fold the agent_audit schema into the ladder (consolidation pass,
-    // 2026-06-13). `agent_audit::ensure_schema` is already idempotent
+    // v20 — fold the agent_audit schema into the ladder.
+    // `agent_audit::ensure_schema` is already idempotent
     // (CREATE TABLE/INDEX IF NOT EXISTS); calling it from the rung body means
     // a fresh DB picks up the audit tables in version order rather than from a
     // post-ladder DDL block. The `pub(crate)` fn is kept so its unit tests
@@ -1229,7 +1229,7 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
-    // v28 — durable per-iteration agent checkpointing (item 4 half A). Adds four
+    // v28 — durable per-iteration agent checkpointing. Adds four
     // nullable, additive columns to `messages` so an interactive agent run can
     // persist each iteration's assistant/tool turns AS they settle (rather than
     // only the final answer), plus an index on (run_id, turn_index) so the
@@ -1496,7 +1496,7 @@ fn latest_version() -> i64 {
 /// Running this against an up-to-date DB is a no-op.
 fn run_migrations(conn: &Connection) -> Result<()> {
     let mut current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    // Data-layer audit C3 (2026-05-24): refuse to open a DB whose schema is
+    // Refuse to open a DB whose schema is
     // newer than anything this binary knows. A user who auto-updated, used
     // v12 schema, then rolled back to v10 (e.g. release-channel switch,
     // crash-recovery via Time Machine) would otherwise silently degrade —
@@ -1530,7 +1530,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
                 current = m.version;
             }
             Err(e) => {
-                // 2026-05-25 SE review: silent rollback failure could leave
+                // Silent rollback failure could leave
                 // the DB in a half-migrated state with no operator signal.
                 // Route through diagnostics so a partial-migration
                 // corruption risk surfaces in the rolling log + UI panel.
@@ -1563,7 +1563,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
     // every rung from 0; an existing DB runs only the rungs above its recorded
     // version. Both converge on `latest_version()`.
     //
-    // Consolidation pass (2026-06-13): the agent_audit, RAG and
+    // The agent_audit, RAG and
     // model_perf_samples schemas used to be installed by post-ladder DDL
     // blocks here. They're now ladder rungs (v20-v22), so `setup_schema` is
     // exactly `run_migrations` plus the connection pragmas — every schema
@@ -1731,7 +1731,7 @@ pub struct PerfSummaryRow {
 }
 
 pub fn model_perf_record(s: &PerfSample) -> Result<()> {
-    // WS3: single-writer gate. The INSERT + periodic trim share the txn.
+    // Single-writer gate. The INSERT + periodic trim share the txn.
     with_write(|tx| {
         tx.execute(
             "INSERT INTO model_perf_samples (ts, model, backend, ttft_ms, tok_per_sec, completion_tokens, cold_load)
@@ -2120,7 +2120,7 @@ pub struct Message {
 }
 
 pub fn create_conversation(title: &str, model: Option<&str>) -> Result<i64> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     with_write(|tx| {
         tx.execute(
             "INSERT INTO conversations (title, model, created_at) VALUES (?1, ?2, ?3)",
@@ -2131,7 +2131,7 @@ pub fn create_conversation(title: &str, model: Option<&str>) -> Result<i64> {
 }
 
 /// Hard cap on conversations returned to the sidebar in a single call.
-/// Audit M3 (2026-05-27): the previous unbounded SELECT IPC'd the whole
+/// The previous unbounded SELECT IPC'd the whole
 /// table on every sidebar mount, which is a hidden cliff for users with
 /// 10k+ conversations. The renderer can't usefully display that many
 /// rows anyway. When truncated we log a diag so power users see the
@@ -2169,7 +2169,7 @@ pub fn list_conversations() -> Result<Vec<Conversation>> {
 /// (cascade), its conversation-scoped memories, and any archived copy of its
 /// messages. Audit rows are kept with the reference cleared.
 pub fn delete_conversation(id: i64) -> Result<()> {
-    // WS3: single-writer gate. All statements run on the one serialized
+    // Single-writer gate. All statements run on the one serialized
     // IMMEDIATE transaction `with_write` opens.
     let dropped_memories = with_write(|tx| {
         // SQLite ALTER TABLE can't add a FOREIGN KEY ... ON DELETE SET NULL to
@@ -2185,7 +2185,7 @@ pub fn delete_conversation(id: i64) -> Result<()> {
          WHERE parent_conv_id = ?1",
             params![id],
         )?;
-        // conversation_id reconciliation (WS2): the audit/metrics `conv_id` sibling
+        // conversation_id reconciliation: the audit/metrics `conv_id` sibling
         // columns carry an inline `ON DELETE SET NULL` FK when the SQLite build
         // enforces FKs on ALTER-added columns, but we null them here too so the
         // invariant holds even on builds that don't — keeping the audit rows alive
@@ -2224,7 +2224,7 @@ pub fn delete_conversation(id: i64) -> Result<()> {
 
 /// Returns the conversation_id of the deleted message so callers can scope refresh events.
 pub fn delete_message(id: i64) -> Result<i64> {
-    // WS3: single-writer gate. The existence probe + delete share the txn.
+    // Single-writer gate. The existence probe + delete share the txn.
     with_write(|tx| {
         // Idempotent: a double-click / retried IPC / concurrent delete from a
         // second window must be a benign no-op, not a hard error (matches
@@ -2251,7 +2251,7 @@ pub fn delete_message(id: i64) -> Result<i64> {
 }
 
 pub fn rename_conversation(id: i64, title: &str) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     with_write(|tx| {
         tx.execute(
             "UPDATE conversations SET title = ?1 WHERE id = ?2",
@@ -2295,7 +2295,7 @@ pub fn validate_tags_json(tags: Option<&str>) -> Result<()> {
 
 /// Set the pinned flag on a conversation. Pinned conversations sort first.
 pub fn set_conversation_pinned(id: i64, pinned: bool) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     with_write(|tx| {
         tx.execute(
             "UPDATE conversations SET pinned = ?1 WHERE id = ?2",
@@ -2309,7 +2309,7 @@ pub fn set_conversation_pinned(id: i64, pinned: bool) -> Result<()> {
 /// `validate_tags_json` — a JSON array of strings, or null.
 pub fn set_conversation_tags(id: i64, tags: Option<&str>) -> Result<()> {
     validate_tags_json(tags)?;
-    // WS3: single-writer gate.
+    // Single-writer gate.
     with_write(|tx| {
         tx.execute(
             "UPDATE conversations SET tags = ?1 WHERE id = ?2",
@@ -2333,7 +2333,7 @@ const SEARCH_SNIPPET_CHARS: usize = 160;
 
 /// Escape `%`, `_` and the escape char itself for a SQL `LIKE` pattern, so a
 /// user query containing wildcards matches literally. Paired with
-/// `ESCAPE '\'` in the query. `pub(crate)` so memory.rs reuses it (review L7)
+/// `ESCAPE '\'` in the query. `pub(crate)` so memory.rs reuses it
 /// instead of a divergent hand-rolled escape that missed the backslash.
 pub(crate) fn escape_like(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
@@ -2360,7 +2360,6 @@ fn make_snippet(content: &str, needle: &str) -> String {
     // length when lowercased — e.g. Turkish 'İ' (U+0130) → "i̇" (2 chars) —
     // which misaligns the offset and panics on a non-boundary slice. Matching
     // per-char on the already-collected `chars` avoids any byte indexing.
-    // MED (2026-05-30).
     let needle_chars: Vec<char> = needle.chars().collect();
     let hit_char = if needle_chars.is_empty() || needle_chars.len() > chars.len() {
         0
@@ -2443,7 +2442,7 @@ pub fn update_conversation_params(id: i64, params: Option<&str>) -> Result<()> {
             return Err(anyhow::anyhow!("params must be a JSON object"));
         }
     }
-    // WS3: single-writer gate.
+    // Single-writer gate.
     with_write(|tx| {
         tx.execute(
             "UPDATE conversations SET params = ?1 WHERE id = ?2",
@@ -2494,7 +2493,7 @@ fn title_is_placeholder(title: &str) -> bool {
     t.is_empty() || t == DEFAULT_CONVERSATION_TITLE
 }
 
-// NOTE on transaction behavior (2026-06-11, user-hit bug): every write tx in
+// NOTE on transaction behavior: every write tx in
 // this crate uses IMMEDIATE. The default DEFERRED tx begins as a READER and
 // only takes the write lock at the first write statement — under WAL, if any
 // other pooled connection wrote in between, that promotion fails INSTANTLY
@@ -2511,7 +2510,7 @@ pub fn add_message(
     model: Option<&str>,
     images_json: Option<&str>,
 ) -> Result<i64> {
-    // WS3: route through the single-writer gate. The auto-title read+update runs
+    // Route through the single-writer gate. The auto-title read+update runs
     // on the same serialized IMMEDIATE transaction.
     add_message_with_provenance(conv_id, role, content, model, images_json, None)
 }
@@ -2597,7 +2596,7 @@ pub(crate) fn add_message_in(
     Ok(message_id)
 }
 
-/// One turn handed to [`checkpoint_run`] (item 4A). Mirrors the TS
+/// One turn handed to [`checkpoint_run`]. Mirrors the TS
 /// `CheckpointTurn` shape the runner emits per iteration. `turn_index` is the
 /// monotonically-increasing position within the run; the optional `tool_*`
 /// fields are populated for tool-result / assistant-with-tool-call turns.
@@ -2618,7 +2617,7 @@ pub struct CheckpointTurn {
 /// be allowed to write an unbounded batch in one transaction.
 const MAX_CHECKPOINT_TURNS: usize = 4000;
 
-/// Durably checkpoint an in-flight agent run's turns (item 4A). All rows are
+/// Durably checkpoint an in-flight agent run's turns. All rows are
 /// written under ONE `with_write` IMMEDIATE transaction so a single iteration's
 /// state lands atomically. Idempotent on `(conversation_id, run_id, turn_index)`
 /// (the v29 UNIQUE index): each turn is upserted, so re-running a checkpoint (or
@@ -2654,7 +2653,7 @@ pub fn checkpoint_run(run_id: &str, conv_id: i64, turns: &[CheckpointTurn]) -> R
         if closed {
             return Ok(0);
         }
-        // Incremental checkpoint (perf): the runner passes the CUMULATIVE turn
+        // Incremental checkpoint: the runner passes the CUMULATIVE turn
         // list each iteration, so the old delete-all-then-reinsert wrote
         // 1+2+…+K = O(K²) rows over a K-iteration run and tore down/rebuilt the
         // FTS index every time. Instead upsert on the v29 UNIQUE
@@ -2960,7 +2959,7 @@ const MESSAGES_LIST_MAX: i64 = 10_000;
 
 pub fn list_messages(conv_id: i64) -> Result<Vec<Message>> {
     let conn = get_db()?;
-    // Item 4A: agent per-iteration checkpoint rows carry a non-null `run_id`
+    // Agent per-iteration checkpoint rows carry a non-null `run_id`
     // (they're a durable shadow of in-flight agent state for a FUTURE recovery
     // feature, which is deferred). They must NOT surface in the normal
     // conversation view — today only the user turn and the final assistant turn
@@ -3007,7 +3006,7 @@ const FORK_TREE_MAX_DEPTH: usize = 10;
 /// All writes run inside a single transaction; if any step fails the whole
 /// thing rolls back and no partial fork remains in the DB.
 pub fn fork_conversation(source_id: i64, at_message_id: i64) -> Result<i64> {
-    // WS3: single-writer gate. All fork writes run on its serialized txn.
+    // Single-writer gate. All fork writes run on its serialized txn.
     with_write(|tx| fork_conversation_tx(tx, source_id, at_message_id))
 }
 
@@ -3036,7 +3035,7 @@ fn fork_conversation_tx(
 ) -> Result<i64> {
     // Look up the source row. Bail loudly if it doesn't exist — silently
     // creating an orphan fork would just hide caller bugs.
-    // P2 #52: fork now also copies tags, pinned, and params so a forked
+    // Fork now also copies tags, pinned, and params so a forked
     // conversation isn't a stripped-down clone — the user expects "give
     // me a branch from here, same project context" not "give me a blank
     // chat with the same model". Each column is nullable on older DBs,
@@ -3522,7 +3521,7 @@ mod tests {
         assert_eq!(forked[1].provenance, None);
     }
 
-    /// REGRESSION: forking a conversation that has v28 agent checkpoint shadow
+    /// Forking a conversation that has v28 agent checkpoint shadow
     /// rows (`run_id IS NOT NULL`) must NOT copy those rows into the fork — the
     /// fork is a branch of the VISIBLE conversation, not of transient in-flight
     /// agent state. Before the `AND run_id IS NULL` guard on the fork's
@@ -4358,8 +4357,8 @@ mod tests {
         assert_vec_tables_after_seed(&conn);
     }
 
-    /// REGRESSION (v0.14.1 — critical upgrade-brick): a real pre-v0.14.0 DB has
-    /// an `agent_audit` table WITHOUT the `conv_id` column at user_version 19.
+    /// A real pre-v0.14.0 DB has an
+    /// `agent_audit` table WITHOUT the `conv_id` column at user_version 19.
     /// The folded v20 rung (`agent_audit::ensure_schema`) ran BEFORE v24 added
     /// `conv_id`, yet eagerly created `idx_agent_audit_conv_id ON agent_audit(conv_id)`
     /// → "no such column: conv_id" → the whole migration aborted → every
@@ -4944,7 +4943,7 @@ mod tests {
         assert_eq!(idx_count, 1);
     }
 
-    /// v28 (item 4A): the four checkpoint columns + (run_id, turn_index) index
+    /// v28: the four checkpoint columns + (run_id, turn_index) index
     /// land via the ladder, and re-running the rung against a populated DB is a
     /// no-op (idempotent — the column_exists guards skip the ALTERs, the index
     /// is IF NOT EXISTS).
@@ -5426,7 +5425,7 @@ mod tests {
         assert_eq!(embedder, "hashed-v1");
     }
 
-    /// WS2: conv_id reconciliation. Build a DB whose `agent_audit` predates the
+    /// conv_id reconciliation. Build a DB whose `agent_audit` predates the
     /// conv_id sibling, seed numeric-valid / non-numeric / orphan-numeric TEXT
     /// `conversation_id` rows, run the v24 migration, and assert the backfill:
     /// numeric-valid → backfilled, others → NULL. Then (if the FK landed)

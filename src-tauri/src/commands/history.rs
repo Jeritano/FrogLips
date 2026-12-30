@@ -83,7 +83,7 @@ pub async fn add_message(
     Ok(id)
 }
 
-/// Durably checkpoint an in-flight agent run's turns (item 4A). Writes all
+/// Durably checkpoint an in-flight agent run's turns. Writes all
 /// turns atomically under one transaction; idempotent on `(run_id, turn_index)`.
 /// Checkpoint rows are excluded from `list_messages`, so this never changes the
 /// visible conversation — it persists a shadow record for a future recovery

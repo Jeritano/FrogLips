@@ -44,7 +44,7 @@ fn base(fields: &Value) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "no homeserver configured".to_string())?;
-    // Reject plaintext http:// to a non-localhost homeserver (review M7).
+    // Reject plaintext http:// to a non-localhost homeserver.
     super::normalize_base_url(hs)
 }
 
@@ -261,7 +261,7 @@ pub(crate) fn read_event(ev: &Value, self_id: Option<&str>, bot_id: &str) -> Opt
         return None;
     }
     let sender = ev.get("sender").and_then(|s| s.as_str())?;
-    // Suppress the bot's own messages (echo loop, review H1): prefer the
+    // Suppress the bot's own messages (echo loop): prefer the
     // authoritative whoami id, fall back to the configured one.
     if self_id == Some(sender) || (!bot_id.is_empty() && sender == bot_id) {
         return None;
@@ -301,7 +301,7 @@ pub async fn run(ctx: GwCtx) {
         }
     };
     // Authoritative self-id from /account/whoami — used to suppress the bot's
-    // own messages so it can't get into an echo loop (review H1). This is the
+    // own messages so it can't get into an echo loop. This is the
     // reliable source, and group mentions and the saved sync position need it,
     // so syncing waits for it.
     let mut backoff = super::Backoff::new();
@@ -387,7 +387,7 @@ pub async fn run(ctx: GwCtx) {
             .map(String::from);
 
         // No cursor to advance — a `timeout=0` initial sync would otherwise
-        // re-issue instantly in a tight loop (review M4). Back off and retry.
+        // re-issue instantly in a tight loop. Back off and retry.
         let Some(nb) = next_batch else {
             backoff.sleep().await;
             continue;

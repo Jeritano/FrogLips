@@ -72,7 +72,7 @@ pub async fn await_reply(rx: oneshot::Receiver<Reply>, id: &str) -> Result<Strin
             format!("ask_user channel closed: {e}")
         })?;
     let answer = reply.ok_or_else(|| DECLINED.to_string())?;
-    // Sec review M2: the user is trusted for INTENT (they typed the answer
+    // The user is trusted for INTENT (they typed the answer
     // into our modal), but the *content* of the answer can carry attacker-
     // influenced text — most commonly because the user pasted error output
     // or chat content from somewhere else. Scan + wrap before the answer

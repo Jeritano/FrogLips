@@ -108,7 +108,7 @@ pub fn validate_read_src(src: &str) -> Result<PathBuf, String> {
     {
         return Err("source path may not contain '..'".into());
     }
-    // Sec re-review (TOCTOU, low): canonicalize the PARENT and join the leaf —
+    // TOCTOU: canonicalize the PARENT and join the leaf —
     // mirror validate_write_dest instead of symlink_metadata(&raw) THEN
     // canonicalize(&raw). The old pattern did two independent resolutions of the
     // same path: a swapped-in leaf symlink could be followed by the second
@@ -159,7 +159,7 @@ pub fn validate_read_src(src: &str) -> Result<PathBuf, String> {
 /// plist, shell rc, or Froglips' own DB.
 fn is_denied(resolved: &std::path::Path) -> bool {
     if dirs::home_dir().is_none() {
-        // Sec re-review M-2: when $HOME is unset, the entire per-user
+        // When $HOME is unset, the entire per-user
         // denylist disappears and any path under /Users or /home becomes
         // writable. Fail closed — refuse the IPC entirely instead of
         // leaking attack surface. P1 #34: route through diagnostics so
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn denies_case_folded_dirs_and_basenames() {
-        // Sec audit round 2: case-insensitive volumes (APFS) must not let a
+        // Case-insensitive volumes (APFS) must not let a
         // case-folded dest bypass this renderer-reachable write denylist.
         assert!(is_denied(std::path::Path::new("/ETC/passwd")));
         assert!(is_denied(std::path::Path::new(

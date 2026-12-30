@@ -129,12 +129,11 @@ pub struct ServerState {
     unresponsive_streak: Arc<AtomicU32>,
     /// Last `server-status` payload actually emitted. The 2s watcher tick
     /// used to re-emit an unchanged status forever — every tick crossed the
-    /// IPC bridge and re-rendered the React shell at idle (perf review
-    /// M12/M30, 2026-06-09). Real transitions always differ field-wise
+    /// IPC bridge and re-rendered the React shell at idle. Real transitions always differ field-wise
     /// (ready flip, model change, last_error update), so suppressing
     /// identical payloads loses nothing.
     last_emitted: PLMutex<Option<ServerStatus>>,
-    /// Model id most recently started (item 3). `dead_status()` clears the live
+    /// Model id most recently started. `dead_status()` clears the live
     /// model, so by the time the watcher reaches `emit_gave_up` the running
     /// model is gone — we keep the last-started id here so the recovery payload
     /// can name the model that failed (and the UI can suggest a smaller one).
@@ -158,7 +157,7 @@ impl RunningServer {
     }
 }
 
-/// Structured terminal-failure payload (item 3) emitted as `backend-gave-up`
+/// Structured terminal-failure payload emitted as `backend-gave-up`
 /// once auto-restart is exhausted. The frontend turns this into an actionable
 /// recovery panel: the captured stderr tail, a Retry button, and a
 /// hardware-aware "try a smaller model" suggestion.
@@ -308,7 +307,7 @@ impl ServerState {
         // started so last_error()/dead_status() can attribute it.
         *self.ring_backend.lock() = Some(backend.clone());
         // Remember the model being started so the terminal `backend-gave-up`
-        // recovery payload (item 3) can name it after dead_status() has cleared
+        // recovery payload can name it after dead_status() has cleared
         // the live model field.
         *self.last_crashed_model.lock() = Some(model.clone());
         // A fresh start clears any pending intentional-stop flag — the watcher
@@ -324,7 +323,7 @@ impl ServerState {
             // First chat call would hang otherwise. TCP connect is cheap and
             // doesn't need an HTTP client dep.
             //
-            // Audit MED (2026-05-28): retry with backoff instead of a single
+            // Retry with backoff instead of a single
             // connect. A daemon that's restarting (brew-services bounce,
             // systemd delay, or a just-launched `ollama serve`) can refuse
             // one connect then accept the next 200ms later; failing the
@@ -350,7 +349,7 @@ impl ServerState {
                 }
             }
             if !connected {
-                // Inference perf O5 (2026-06-11): the port is CLOSED, so no
+                // The port is CLOSED, so no
                 // user-managed daemon exists to fight with — start our own
                 // `ollama serve` (DETACHED, not tracked — see
                 // spawn_ollama_daemon) so the env-only tuning knobs (flash
@@ -618,7 +617,7 @@ impl ServerState {
                 drop(guard);
                 self.emit(&s);
 
-                // Liveness probe (item 5). Only meaningful for a backend that is
+                // Liveness probe. Only meaningful for a backend that is
                 // alive AND has reported ready — a not-yet-ready backend is
                 // "still warming up", not unresponsive. Gated behind the
                 // `backend_liveness_probe` setting (default on). The probe runs
@@ -628,8 +627,8 @@ impl ServerState {
                     if self.ready.load(Ordering::Acquire) && liveness_probe_enabled() {
                         // A wedged backend makes probe_responsive() block up to
                         // ~4s (2s TCP + 2s HTTP). Race it against the shutdown
-                        // signal so app exit isn't delayed by a stuck probe
-                        // (perf review 2026-06-14); the inter-tick sleep in the
+                        // signal so app exit isn't delayed by a stuck probe;
+                        // the inter-tick sleep in the
                         // watcher is already shutdown-raced, but this in-poll
                         // await was not. The sticky-flag check covers the window
                         // where shutdown was requested before we parked on
@@ -700,7 +699,7 @@ impl ServerState {
         }
     }
 
-    /// Lightweight liveness probe for the CURRENTLY-running backend (item 5).
+    /// Lightweight liveness probe for the CURRENTLY-running backend.
     ///
     /// The MLX server has to answer an identity challenge, so a foreign listener
     /// never counts as healthy; for Ollama, the program holding its port must
@@ -751,7 +750,7 @@ impl ServerState {
     /// Emit a transient "unresponsive" status so the UI can surface a wedged
     /// backend. Used by the watcher's `Unresponsive` arm.
     ///
-    /// Correctness (review 2026-06-14): an unresponsive backend is NOT dead —
+    /// Correctness: an unresponsive backend is NOT dead —
     /// `poll()` only reaches the `Unresponsive` branch while the process is
     /// alive and the port is still open (the probe is "TCP open but HTTP
     /// wedged"). Building from `dead_status()` reported `running:false`,
@@ -792,7 +791,7 @@ impl ServerState {
     /// this emits a structured `backend-gave-up` event carrying the crashed
     /// model, the attempt count, and the captured stderr tail so the picker can
     /// offer actionable recovery (smaller-model suggestion, retry, log view)
-    /// instead of a dead-end (item 3).
+    /// instead of a dead-end.
     pub fn emit_gave_up(&self, attempts: u32) {
         let mut s = self.dead_status();
         let detail = s
@@ -1185,7 +1184,7 @@ pub fn ollama_check_at_launch() {
     ollama_service::restart_in_background("launch");
 }
 
-/// Whether the backend liveness probe is enabled (item 5). Reads the
+/// Whether the backend liveness probe is enabled. Reads the
 /// `backend_liveness_probe` setting; absent/None => enabled (default on).
 ///
 /// The watcher calls this on every ~2s poll tick while a backend is ready, so
@@ -1430,7 +1429,7 @@ mod tests {
 
     #[test]
     fn unresponsive_status_is_running_not_dead() {
-        // Review 2026-06-14: an unresponsive (wedged-but-alive) backend must be
+        // An unresponsive (wedged-but-alive) backend must be
         // reported as running with the correct host/port — NOT process-dead with
         // an empty host and port 0. Mirror emit_unresponsive's status build
         // (live_status + ready=false override) and assert the live shape.

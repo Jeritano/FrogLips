@@ -1,4 +1,4 @@
-//! DB / storage maintenance IPC (WS4).
+//! DB / storage maintenance IPC.
 
 use super::blocking;
 use crate::maintenance::{self, MaintenanceReport, MaintenanceStats, Trigger};

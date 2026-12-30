@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::settings;
 
-// Maturity review P0 #3: previously every quick-prompt submit built a fresh
+// Previously every quick-prompt submit built a fresh
 // `reqwest::Client` (TLS handshake + new connection pool). Hoisted to a
 // process-static client — same timeout (180s) + redirect policy as before.
 // One client for both MLX and Ollama backends; both are loopback so the
@@ -46,7 +46,6 @@ const QUICK_REPLY_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Hard cap on a single un-terminated stream line. The reply cap only counts
 /// emitted deltas; a newline-less flood would grow the line buffer unbounded.
-/// MED (2026-05-29).
 const QUICK_LINE_BUF_MAX: usize = 1024 * 1024;
 
 #[derive(Serialize, Clone)]
@@ -101,7 +100,7 @@ fn parse_mlx_chunk(buf: &mut String, chunk: &str) -> StreamProgress {
     let mut done = false;
     let mut error = None;
     // Single O(n) pass over complete lines + one drain (see parse_openai_chunk
-    // in custom_backend.rs — the old per-line drain was O(n²)). PERF 2026-05-30.
+    // in custom_backend.rs — the old per-line drain was O(n²)).
     let Some(last_nl) = buf.rfind('\n') else {
         return StreamProgress {
             deltas,
@@ -303,7 +302,7 @@ async fn stream_mlx(
         "max_tokens": 1024,
         "messages": [{ "role": "user", "content": prompt }],
     });
-    // P0 #3: use the process-static client (QUICK_HTTP). Redirect-disable
+    // Use the process-static client (QUICK_HTTP). Redirect-disable
     // + 180s timeout baked into the builder; rationale preserved at the
     // QUICK_HTTP definition site.
     let resp = QUICK_HTTP
@@ -346,7 +345,7 @@ async fn stream_ollama(
         "stream": true,
         "messages": [{ "role": "user", "content": prompt }],
     });
-    // P0 #3: use the process-static client (QUICK_HTTP). Same redirect /
+    // Use the process-static client (QUICK_HTTP). Same redirect /
     // timeout settings as the MLX path; see QUICK_HTTP definition.
     let resp = QUICK_HTTP
         .post(&url)

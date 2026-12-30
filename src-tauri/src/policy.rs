@@ -178,7 +178,7 @@ fn honored_policy(dir: &Path, candidate: &Path) -> Option<ProjectPolicy> {
 /// only when `.froglips/.trusted` exists in the same directory AND is owned by
 /// the current user.
 ///
-/// L30: this is a WEAK marker — presence + ownership ONLY. There is no
+/// This is a WEAK marker — presence + ownership ONLY. There is no
 /// signature / keychain binding / content check. The real defense against a
 /// repo shipping an auto-approve policy is `isRepoLocalPolicy` in runner.ts,
 /// which suppresses repo-local Auto verdicts regardless of this marker. Do not
@@ -231,7 +231,7 @@ fn is_owned_by_current_user(path: &Path) -> bool {
 /// `allowed_write_paths` is set and the path matches one of its entries,
 /// return `Auto`. Otherwise return `NeedsConfirm`.
 pub fn evaluate_write(path: &Path, policy: &ProjectPolicy) -> WriteDecision {
-    // L1: evaluate the LEXICALLY-NORMALIZED path, not the raw string. A `..`
+    // Evaluate the LEXICALLY-NORMALIZED path, not the raw string. A `..`
     // segment could otherwise satisfy an allow pattern (granting Auto) or dodge
     // a deny pattern. fs.rs re-canonicalizes before the actual write (defense in
     // depth), but the auto-approve VERDICT must never be granted on a traversal.
@@ -464,7 +464,7 @@ mod tests {
         let path = policy_dir.join(POLICY_FILE);
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(body.as_bytes()).unwrap();
-        // Sec re-review H-1: load_for_cwd now requires an explicit
+        // load_for_cwd now requires an explicit
         // .trusted marker before honoring a project policy.
         std::fs::write(policy_dir.join(".trusted"), b"").unwrap();
 
@@ -727,7 +727,7 @@ mod tests {
 
     #[test]
     fn glob_matcher_is_case_insensitive() {
-        // Sec audit round 3: APFS is case-insensitive, so a deny rule must catch
+        // APFS is case-insensitive, so a deny rule must catch
         // case-folded variants — else an injected agent bypasses the user's own
         // project deny rules just by changing case.
         assert!(both("evil.KEY", "*.key"));
@@ -865,7 +865,7 @@ mod tests {
 
     #[test]
     fn evaluate_write_normalizes_traversal_before_matching() {
-        // L1: a `..` segment must not let a path auto-approve via an allow rule
+        // A `..` segment must not let a path auto-approve via an allow rule
         // nor dodge a deny rule. Paths are lexically normalized first.
         let p = ProjectPolicy {
             allowed_write_paths: Some(vec!["src/".into()]),
@@ -891,7 +891,7 @@ mod tests {
 
     #[test]
     fn evaluate_write_denies_case_folded_paths() {
-        // Sec audit: macOS APFS is case-insensitive, so a lowercase deny rule
+        // macOS APFS is case-insensitive, so a lowercase deny rule
         // MUST still block a case-varied write target that hits the same file —
         // otherwise a prompt-injected agent bypasses the user's deny rule by
         // changing case. Patterns are lowercase; targets vary case.

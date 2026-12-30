@@ -375,7 +375,6 @@ struct Entry {
     /// write the captured bytes into the swap target's filesystem. The restore
     /// itself refuses a symlink anywhere in the path (`safe_io`); this check
     /// also notices a parent that was replaced by another real folder.
-    /// (Audit C2-undo, 2026-05-26.)
     canonical_parent: Option<PathBuf>,
     /// Wall-clock ms since epoch when the snapshot was taken. Surfaced to
     /// the user so the undo confirmation can show "from N seconds ago".
@@ -721,7 +720,7 @@ fn undo_top(expected: Option<u64>) -> Result<UndoResult, String> {
 fn restore(entry: &Entry) -> Result<UndoResult, Refusal> {
     let path = &entry.path;
 
-    // Audit C2-undo (2026-05-26): re-validate the parent directory canonical
+    // Re-validate the parent directory canonical
     // matches what we saw at capture time. If the parent has been swapped
     // for a symlink (or replaced wholesale) between capture and undo, refuse
     // the restore.

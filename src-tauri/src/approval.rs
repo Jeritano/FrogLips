@@ -48,7 +48,7 @@ static RECENT_MINTS: Lazy<Mutex<Vec<Instant>>> = Lazy::new(|| Mutex::new(Vec::ne
 /// source as `/dev/urandom`, no per-call file open, and portable — matches the
 /// pattern already used in `mcp/oauth.rs`). Hex-encodes 16 raw bytes → 32
 /// chars. Returns `Err` on failure rather than falling back to a predictable
-/// mix — review M3 (2026-05-24) flagged the old time+counter fallback as
+/// mix: a time+counter fallback would be
 /// bruteforceable inside the 60 s TTL window if the CSPRNG were ever
 /// unreadable. Hard-fail keeps the security posture monotonic: if we can't
 /// generate true entropy we don't mint a token at all.

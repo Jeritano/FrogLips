@@ -75,13 +75,13 @@ pub struct Settings {
     pub mlx_max_tokens: Option<i64>,
     /// Automatic background update checks. Default ON: `None` (legacy files /
     /// fresh installs) and `Some(true)` both enable it; only `Some(false)`
-    /// (the Settings → General toggle) opts out. The brief 2026-06 default-off
+    /// (the Settings → General toggle) opts out. A brief default-off
     /// was for the "vanishing app" probe, whose real cause was a release-script
     /// `ln -sf` Desktop alias breaking the codesign seal (fixed) — not the
     /// updater. The frontend gate (useUpdateCheck) treats absent as enabled, so
     /// keeping this `Option<bool>` needs no migration. Manual check always works.
     pub auto_update_check: Option<bool>,
-    /// Backend liveness probe (item 5, 2026-06-13). When enabled (DEFAULT true),
+    /// Backend liveness probe. When enabled (DEFAULT true),
     /// the restart-watcher additionally checks that a ready backend still
     /// answers a lightweight HTTP GET each tick; after N consecutive failures it
     /// declares the backend unresponsive (MLX → eligible for the existing
@@ -98,11 +98,11 @@ pub struct Settings {
     /// Max agent tool-turns per run. `None` → the runner default (80). The
     /// frontend clamps to [5, 400]. Raise for long multi-file builds.
     pub agent_max_iterations: Option<i64>,
-    /// Global cap on subagents running concurrently across the whole process
-    /// (item 2). `None` → the frontend default (4). Bounds fan-out BREADTH so a
+    /// Global cap on subagents running concurrently across the whole process.
+    /// `None` → the frontend default (4). Bounds fan-out BREADTH so a
     /// wide subagent tree can't launch unbounded concurrent inference loops.
     pub max_concurrent_subagents: Option<i64>,
-    /// Local-inference admission permits (item 1). `None` → 1 (serialize local
+    /// Local-inference admission permits. `None` → 1 (serialize local
     /// inference so a fan-out doesn't thrash a single GPU/CPU). Cloud routes
     /// bypass the gate. Frontend clamps to >= 1.
     pub inference_permits: Option<i64>,
@@ -120,7 +120,7 @@ pub struct Settings {
     /// installs → `None` → re-detected on next mount. No DB migration — rides
     /// settings.json via serde(default).
     pub hardware_profile: Option<HardwareProfile>,
-    /// DB/storage maintenance policy (WS4, 2026-06-13). `None` on legacy files →
+    /// DB/storage maintenance policy. `None` on legacy files →
     /// the maintenance agent uses `MaintenanceConfig::default()` (safe phases
     /// enabled, archive-not-delete, no auto-VACUUM). Rides settings.json via
     /// serde(default); no DB migration. Old files load unchanged.
@@ -133,7 +133,7 @@ pub struct Settings {
     /// i.e. today's behavior. Rides settings.json via serde(default); no DB
     /// migration.
     pub disabled_tools: Option<Vec<String>>,
-    /// Gated macOS "Computer Use" mode (2026-06-16): when `Some(true)` the agent
+    /// Gated macOS "Computer Use" mode: when `Some(true)` the agent
     /// loop advertises + permits the cu_* desktop-control tools (screenshot →
     /// mouse/keyboard/scroll). Default OFF — `None` (legacy/fresh) and
     /// `Some(false)` both mean disabled; it is an explicit per-machine opt-in on
@@ -146,12 +146,12 @@ pub struct Settings {
     pub agent_full_access: Option<AgentFullAccess>,
     /// The user's choices per model, by "<backend>:<model>".
     pub model_options: Option<std::collections::BTreeMap<String, ModelOptions>>,
-    /// HIGH-2 (2026-05-29): forward-compatibility capture. Any top-level key
+    /// Forward-compatibility capture. Any top-level key
     /// this build doesn't recognise (because it was written by a NEWER build)
     /// is parked here and re-serialized verbatim on save, so opening an old
     /// build can't silently destroy a newer build's settings. Skipped when
     /// empty so it never appears in a fresh file.
-    /// Messaging gateway config (2026-06-16): per-channel enable + allowed-sender
+    /// Messaging gateway config: per-channel enable + allowed-sender
     /// allowlist for running the agent over chat platforms. Bot tokens live in the
     /// Keychain (key `messaging:<channel>`), NOT here. Absent (legacy/fresh) →
     /// gateway off. Declared before the flatten `extra` so serde captures it as a
@@ -289,7 +289,7 @@ pub struct EmailChannel {
     pub also_addressed_as: String,
 }
 
-/// DB/storage maintenance policy (WS4). All fields carry conservative
+/// DB/storage maintenance policy. All fields carry conservative
 /// defaults via `#[serde(default = …)]` so an old settings.json (which lacks
 /// the whole `maintenance` block, or any individual field a newer build adds)
 /// deserializes into the safe configuration. `Default` matches those defaults
@@ -459,11 +459,11 @@ fn default_true() -> bool {
 }
 
 /// FALLBACK secret store: a mode-0600 JSON file (account → key) next to
-/// settings.json. As of audit A28 the default backend is the macOS Keychain
+/// settings.json. The default backend is the macOS Keychain
 /// (`keychain_*` above); this file is used only when the user reverts via
 /// FROGLIPS_SECRETS_FILE=1, when a Keychain op fails (so a key is never lost),
 /// and as the migration source on first Keychain read. Original no-Keychain
-/// rationale (2026-06-02): the Keychain ACL reset on every ad-hoc re-sign,
+/// rationale: the Keychain ACL reset on every ad-hoc re-sign,
 /// re-prompting despite "Always Allow" — resolved now that releases ship under
 /// a stable notarized Developer ID signature. File stays mode 0600 throughout.
 fn secrets_path() -> Option<PathBuf> {
@@ -502,7 +502,7 @@ fn load_secrets() -> std::collections::BTreeMap<String, String> {
         Ok(b) => b,
         Err(_) => return Default::default(),
     };
-    // Audit A28: this store is deliberately a mode-0600 file (not Keychain —
+    // This store is deliberately a mode-0600 file (not Keychain —
     // see above). Defensively re-assert 0600 on load: a backup/restore, a
     // manual edit, or a umask quirk could have left it group/other-readable,
     // exposing API keys to other users. Tighten it back if so.
@@ -544,7 +544,7 @@ fn write_secrets(map: &std::collections::BTreeMap<String, String>) -> bool {
     let Ok(json) = serde_json::to_vec_pretty(map) else {
         return false;
     };
-    // Unique per-process tmp + O_EXCL create. Sec audit round 2: a fixed-name
+    // Unique per-process tmp + O_EXCL create. A fixed-name
     // "secrets.json.tmp" opened with create()+truncate() would (a) REUSE a
     // stale/pre-created tmp and let the final renamed file inherit ITS perms
     // instead of 0600, and (b) FOLLOW a symlink planted at that path, writing
@@ -587,7 +587,7 @@ fn write_secrets(map: &std::collections::BTreeMap<String, String>) -> bool {
 pub const REDACTED_MARKER: &str = "__keychain__";
 
 /// Whether to keep API keys in a 0600 file instead of the macOS Keychain.
-/// L16: this used to key off `FROGLIPS_SETTINGS_DIR`, so relocating the config
+/// This used to key off `FROGLIPS_SETTINGS_DIR`, so relocating the config
 /// directory in PRODUCTION silently downgraded secret storage from the Keychain
 /// to a plaintext file. Decoupled: the test build (`cfg!(test)`) never touches
 /// the real Keychain (no prompts / no login-keychain pollution), and a
@@ -598,7 +598,7 @@ fn keychain_disabled() -> bool {
     cfg!(test) || std::env::var("FROGLIPS_DISABLE_KEYCHAIN").is_ok_and(|d| !d.is_empty())
 }
 
-/// Keychain service name for all Froglips API-key items (audit A28).
+/// Keychain service name for all Froglips API-key items.
 const KC_SERVICE: &str = "Froglips";
 
 /// True when the Keychain backend is active. Off only when the user reverts to
@@ -611,9 +611,9 @@ fn use_keychain_backend() -> bool {
 }
 
 /// Store an API key for `account`. Returns true iff the write landed — the
-/// caller MUST check before blanking any on-disk plaintext (infra audit M11),
-/// else the only copy of the key is lost. Default backend is the macOS Keychain
-/// (A28); a Keychain failure falls back to the 0600 file so a key is never
+/// caller MUST check before blanking any on-disk plaintext,
+/// else the only copy of the key is lost. Default backend is the macOS Keychain;
+/// a Keychain failure falls back to the 0600 file so a key is never
 /// dropped on the floor.
 fn keychain_set(account: &str, key: &str) -> bool {
     if keychain_disabled() {
@@ -622,7 +622,7 @@ fn keychain_set(account: &str, key: &str) -> bool {
         // resolved later (the integration surface exercises real resolution).
         // Previously this was a pure no-op that stored nothing, which — paired
         // with save() blanking the on-disk plaintext on a "success" return —
-        // made the key unrecoverable and keychain_get always None (bug, low).
+        // made the key unrecoverable and keychain_get always None.
         let _g = SECRETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = load_secrets();
         map.insert(account.to_string(), key.to_string());
@@ -760,7 +760,7 @@ fn keychain_read_cached(
     if keychain_disabled() {
         // Symmetric with keychain_set's disabled-mode path: resolve from the
         // 0600 file backend instead of returning None unconditionally, so the
-        // set→get round-trip works under FROGLIPS_SETTINGS_DIR (bug, low).
+        // set→get round-trip works under FROGLIPS_SETTINGS_DIR.
         return found(match file_cache {
             Some(map) => from_cache(map),
             None => {
@@ -779,7 +779,7 @@ fn keychain_read_cached(
             Ok(bytes) => {
                 // Real Keychain hit. Self-heal: opportunistically purge any
                 // stale 0600-file copy left behind by a migration whose
-                // write_secrets() failed (bug, low).
+                // write_secrets() failed.
                 let val = String::from_utf8(bytes).ok().filter(|s| !s.is_empty());
                 // A snapshot without this account means there is no copy to
                 // purge, so the file is not read again.
@@ -1129,7 +1129,6 @@ pub fn load() -> Settings {
                 // Only mark `migrated` (which triggers the blank-on-disk
                 // save below) when the Keychain write actually succeeded —
                 // otherwise we'd destroy the only copy of the user's key.
-                // Infra audit M11.
                 Some(plain) => {
                     let plain_owned = plain.to_string();
                     if keychain_set(&b.id, &plain_owned) {
@@ -1216,7 +1215,7 @@ pub fn load_for_update() -> std::io::Result<Settings> {
 /// each load the same base, mutate different fields, and the second `save`
 /// clobbers the first's change (lost update). Callers take this guard for the
 /// whole sequence. std::sync::Mutex is fine — the critical section is a file
-/// read + JSON munge + atomic write, no `.await` inside. MED (2026-05-29).
+/// read + JSON munge + atomic write, no `.await` inside.
 static UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Acquire the settings update lock. Hold the returned guard across a
@@ -1699,7 +1698,7 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
             }
             // A fresh plaintext key → store it. If Keychain refuses, KEEP the
             // plaintext on disk so the key isn't lost — user can re-save once
-            // Keychain access is restored. Infra audit M11.
+            // Keychain access is restored.
             Some(k) if !k.is_empty() && k != REDACTED_MARKER => {
                 if keychain_set(acct, &k) {
                     *key = Some(String::new());
@@ -1811,7 +1810,7 @@ fn save_inner_with(s: &Settings, previous: Option<Settings>) -> std::io::Result<
 /// so the published file is never readable by other local users.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    // MED (2026-05-29): unique temp name per write. The old `.tmp-{pid}`
+    // Unique temp name per write. The old `.tmp-{pid}`
     // was shared by every write in the process, so two concurrent saves
     // interleaved their `write_all`s onto the same file and one `rename`d a
     // half-written temp the other was still filling → torn settings.json. A
@@ -1865,7 +1864,7 @@ pub fn redacted(mut s: Settings) -> Settings {
     // saved_apis carry `call_api` registry keys (GitHub PATs, etc.). `load()`
     // resolves these from the Keychain into plaintext, so they MUST be masked
     // here too — otherwise `settings_get` would ship real credentials to the
-    // webview (sec review 2026-06 HIGH). save() treats REDACTED_MARKER as
+    // webview. save() treats REDACTED_MARKER as
     // "unchanged", so the masked marker round-trips losslessly.
     if let Some(apis) = s.saved_apis.as_mut() {
         for a in apis.iter_mut() {
@@ -2102,7 +2101,7 @@ mod tests {
         });
     }
 
-    /// WS4: an OLD settings.json that lacks the `maintenance` block (and a
+    /// An OLD settings.json that lacks the `maintenance` block (and a
     /// block missing individual fields a newer build adds) must load cleanly —
     /// `maintenance` deserializes to `None`/conservative defaults, never errors,
     /// and a save round-trips the explicit config back.
@@ -2159,7 +2158,7 @@ mod tests {
         });
     }
 
-    /// Regression for the test-mode keychain asymmetry (bug, low): under
+    /// Regression for the test-mode keychain asymmetry: under
     /// FROGLIPS_SETTINGS_DIR, `keychain_set` used to be a pure no-op and
     /// `keychain_get` returned `None` unconditionally, so a saved key was
     /// unrecoverable and the integration surface could never exercise real

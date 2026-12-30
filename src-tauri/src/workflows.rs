@@ -156,7 +156,7 @@ pub fn persist_card_last_fired_batch(rows: &[(String, i64, i64)]) -> Result<()> 
     if rows.is_empty() {
         return Ok(());
     }
-    // WS3: single-writer gate. The whole batch upsert is one serialized txn.
+    // Single-writer gate. The whole batch upsert is one serialized txn.
     crate::history::with_write(|tx| {
         let mut stmt = tx.prepare(
             "INSERT INTO workflow_card_fired (card_key, workflow_id, last_fired)
@@ -196,7 +196,7 @@ fn warn_if_persist_batch_failed(rows: &[(String, i64, i64)]) {
 /// Drop persisted last-fired rows whose card_key is not in `keep` — keeps the
 /// table from growing as workflows/cards are edited or deleted.
 ///
-/// Perf (review 2026-06-13): instead of reading the whole table into a Vec and
+/// Instead of reading the whole table into a Vec and
 /// issuing one auto-committed DELETE per stale key (a full-table SELECT + N
 /// implicit transactions/fsyncs, with zero rows actually deleted in the common
 /// steady state), let SQLite do the filtering with a single set-based DELETE.
@@ -205,7 +205,7 @@ fn warn_if_persist_batch_failed(rows: &[(String, i64, i64)]) {
 /// list rather than `rarray(?1)`. One statement, one implicit transaction, no
 /// SELECT and no per-key Vec allocation.
 pub fn prune_card_last_fired(keep: &std::collections::HashSet<String>) -> Result<()> {
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         if keep.is_empty() {
             // `NOT IN ()` is not valid SQL — an empty keep set means "drop all".
@@ -233,7 +233,7 @@ pub fn validate_graph_json(graph_json: &str) -> Result<()> {
     // but a compromised renderer (our threat model) could POST a multi-MB blob
     // to bloat the DB row + every run's context. Reuse the shared 1 MiB ceiling
     // (same one `record_run` enforces on results_json) — far above any real
-    // graph (hundreds of cards). Sec audit (2026-06).
+    // graph (hundreds of cards).
     if graph_json.len() > MAX_GRAPH_BYTES {
         return Err(anyhow::anyhow!(
             "graph_json too large ({} bytes; max {MAX_GRAPH_BYTES})",
@@ -268,7 +268,7 @@ pub fn validate_graph_json(graph_json: &str) -> Result<()> {
                 _ => return Err(anyhow::anyhow!("card {i} field '{key}' must be a string")),
             }
         }
-        // L15: card ids must be unique — the scheduler's last-fired tracking is
+        // Card ids must be unique — the scheduler's last-fired tracking is
         // keyed by "<workflow_id>:<card_id>", so two cards sharing an id would
         // collapse to one tracking slot and only one would ever fire. The
         // frontend normalizes ids; this is the backend's last line of defense
@@ -364,7 +364,7 @@ pub fn validate_graph_json(graph_json: &str) -> Result<()> {
         // the curated frontend palette. We don't enforce the exact palette
         // server-side (cosmetic + may grow); only that it's a bounded
         // string so graph_json can't be stuffed with a giant value. The
-        // frontend normalizer rejects anything off-palette. (2026-05-28)
+        // frontend normalizer rejects anything off-palette.
         match c.get("color") {
             None => {}
             Some(v) if v.is_null() => {}
@@ -440,7 +440,7 @@ pub fn list_workflows() -> Result<Vec<Workflow>> {
 /// [`fetch_workflow_graph_json`]) ONLY for the rows whose cache entry missed.
 /// In steady state (nothing edited) every row is a cache hit and not one blob
 /// leaves SQLite, vs. the prior scan that re-read every full graph_json each
-/// tick (perf review 2026-06-12).
+/// tick.
 pub(crate) struct WorkflowScheduleRow {
     pub id: i64,
     pub updated_at: i64,
@@ -501,7 +501,7 @@ pub fn get_workflow(id: i64) -> Result<Workflow> {
 pub fn save_workflow(id: Option<i64>, name: &str, graph_json: &str) -> Result<i64> {
     validate_graph_json(graph_json)?;
     let now = now_unix();
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| match id {
         None => {
             tx.execute(
@@ -525,7 +525,7 @@ pub fn save_workflow(id: Option<i64>, name: &str, graph_json: &str) -> Result<i6
 }
 
 pub fn delete_workflow(id: i64) -> Result<()> {
-    // WS3: single-writer gate. All deletes go in a single transaction so a
+    // Single-writer gate. All deletes go in a single transaction so a
     // crash mid-delete can never leave orphan rows pointing at a workflow that
     // no longer exists. `workflow_card_fired`
     // carries a dedicated `workflow_id` integer column (v9 migration) so we
@@ -556,8 +556,7 @@ pub fn delete_workflow(id: i64) -> Result<()> {
 /// Number of historical runs kept per workflow. Anything older is pruned on
 /// each insert. Set above `RUNS_LIMIT` (the read cap) so the recent-runs view
 /// never starves, while keeping the table bounded — a scheduled card on a
-/// 1-minute interval would otherwise add ~1440 rows/day forever. MED
-/// (2026-05-29).
+/// 1-minute interval would otherwise add ~1440 rows/day forever. MED.
 const RUNS_RETAIN: i64 = 250;
 
 /// Record a workflow run. Returns the new run id. Prunes this workflow's runs
@@ -574,7 +573,7 @@ pub fn record_run(workflow_id: i64, status: &str, results_json: &str) -> Result<
             results_json.len()
         );
     }
-    // WS3: single-writer gate. Insert + retention-prune in ONE serialized txn
+    // Single-writer gate. Insert + retention-prune in ONE serialized txn
     // so the table can't be left in a half-pruned state if the second statement
     // fails (matches delete_workflow's transactional cleanup).
     let (id, trimmed) = crate::history::with_write(|tx| {
@@ -708,7 +707,7 @@ pub fn parse_schedule(raw: &str) -> Option<Schedule> {
             return None;
         }
         let interval = n.saturating_mul(unit_secs);
-        // 2026-05-26 SE review round 2 (security): enforce a minimum
+        // Enforce a minimum
         // interval of 60 seconds. The scheduler tick polls every 30 s
         // (see RECONCILE_INTERVAL); intervals below that resolve to
         // fire-every-tick which DoS-es the task pool. Even at 1 min an
@@ -1213,7 +1212,7 @@ fn scheduler_scan(
     let mut unread: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
     for row in &rows {
-        // Bug (review 2026-06-13, low): bail out of a long scan promptly if a
+        // Bug: bail out of a long scan promptly if a
         // shutdown was requested mid-flight. `start_scheduler` only checks the
         // flag at the loop top and after the `select!`, so without this an
         // in-progress scan over a large workflow set would keep emitting
@@ -1867,7 +1866,7 @@ mod tests {
 
     #[test]
     fn daily_schedule_respects_local_offset() {
-        // C6 (2026-06-01): "daily HH:MM" fires in LOCAL wall-clock time. With a
+        // "daily HH:MM" fires in LOCAL wall-clock time. With a
         // UTC+1 offset, "daily 09:00" must fire at 08:00 UTC, not 09:00 UTC.
         let day = 86_400 * 20_000_i64; // a UTC midnight (divisible by 86400)
         let nine = Schedule::Daily(9 * 60); // "daily 09:00"
@@ -2294,7 +2293,7 @@ mod tests {
     #[test]
     fn validate_graph_accepts_just_under_1_mib_and_rejects_just_over() {
         // Build graph_json strings straddling MAX_GRAPH_BYTES. The validator
-        // enforces the 1 MiB ceiling itself (sec audit 2026-06) — a compromised
+        // enforces the 1 MiB ceiling itself — a compromised
         // renderer can't smuggle a multi-MB blob past `save_workflow`.
         let make = |prompt_len: usize| {
             let prompt = "a".repeat(prompt_len);
@@ -2455,7 +2454,7 @@ mod tests {
 
     #[test]
     fn renaming_a_card_id_orphans_old_card_fired_row_until_prune() {
-        // FINDING: `workflow_card_fired` keys by `"<workflow_id>:<card_id>"`.
+        // `workflow_card_fired` keys by `"<workflow_id>:<card_id>"`.
         // Renaming a card changes its card_id, so the old row is left behind
         // until the next scheduler scan calls `prune_card_last_fired` with a
         // `keep` set that no longer contains the old key. This test simulates

@@ -82,7 +82,7 @@ fn vec0_rag_usable(conn: &rusqlite::Connection, query_dim: usize) -> bool {
 /// (call A finishes its wipe and first inserts, then call B runs its own
 /// wipe and clobbers A's just-inserted chunks). The per-name lock
 /// serializes the full ingest pipeline for one corpus; different corpora
-/// still proceed in parallel. Audit re-review MEDIUM (2026-05-28).
+/// still proceed in parallel.
 static INGEST_LOCKS: Lazy<PLMutex<HashMap<String, Arc<PLMutex<()>>>>> =
     Lazy::new(|| PLMutex::new(HashMap::new()));
 
@@ -129,7 +129,7 @@ const TEXT_EXTS: &[&str] = &[
     "java", "kt", "swift", "c", "cc", "cpp", "h", "hpp", "cs", "php", "lua", "sh", "bash", "zsh",
     "fish", "json", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf", "html", "htm", "css",
     "scss", "sass", "less", "sql", "graphql", "gql", "proto", "tex", "bib",
-    // Act 2 (2026-06-10): PDFs enter the pipeline via pdf-extract.
+    // PDFs enter the pipeline via pdf-extract.
     "pdf",
 ];
 
@@ -164,10 +164,10 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
             PRIMARY KEY (corpus_id, path)
          );",
     )?;
-    // Act 2 (2026-06-10): which embedder produced this corpus's vectors.
+    // Which embedder produced this corpus's vectors.
     // Old DBs lack the column. Guard the ALTER with `column_exists` so a real
     // failure surfaces instead of being swallowed by a bare `let _ =`
-    // (consolidation pass 2026-06-13 — this is the v21 ladder rung body too).
+    // (this is the v21 ladder rung body too).
     if !crate::history::column_exists(conn, "rag_corpora", "embedder")? {
         conn.execute(
             "ALTER TABLE rag_corpora ADD COLUMN embedder TEXT NOT NULL DEFAULT 'hashed-v1'",
@@ -553,7 +553,7 @@ pub struct CorpusInfo {
     pub updated_at: i64,
     /// Whether the corpus's source folder has drifted since its last ingest.
     ///
-    /// W4-RAG3 (2026-06-15): DELIBERATELY not populated by `list_corpora` —
+    /// DELIBERATELY not populated by `list_corpora` —
     /// computing it walks + stats every file under each corpus root, which is
     /// far too heavy to do for every corpus on every list call. It is computed
     /// on demand by `corpus_stale` (exposed via the `rag_corpus_stale` command,
@@ -616,7 +616,7 @@ const MIN_CHUNK_CHARS: usize = 64;
 /// Split `text` into chunks of at most `MAX_CHUNK_CHARS` characters with
 /// `CHUNK_OVERLAP_CHARS` of overlap between adjacent chunks.
 ///
-/// Structure-aware (2026-06-15, W2-RAG): rather than slicing blind
+/// Structure-aware: rather than slicing blind
 /// `MAX_CHUNK_CHARS` windows, we first cut the text at natural boundaries —
 /// markdown headings (`#`, `##`, …), blank-line paragraph breaks, and
 /// code-block boundaries (a line that opens a `def`/`fn`/`class`/`function`
@@ -774,7 +774,7 @@ fn is_code_boundary_line(trimmed: &str) -> bool {
 /// Sub-split a single oversized byte range with the original sliding window
 /// (`MAX_CHUNK_CHARS` cap, `CHUNK_OVERLAP_CHARS` overlap), operating on char
 /// boundaries within `text[range_start..range_end]`. Pure-whitespace tail
-/// slices are dropped. This is the verbatim pre-2026-06-15 windowing, scoped
+/// slices are dropped. This is plain windowing, scoped
 /// to a sub-range so the boundary packer can lean on it for huge segments.
 fn window_split(
     text: &str,
@@ -932,7 +932,7 @@ pub fn cosine_normalized(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Dot product of the query against a raw little-endian f32 BLOB in one
-/// pass, no intermediate `Vec<f32>` (perf review M23, 2026-06-09 — the
+/// pass, no intermediate `Vec<f32>` (the
 /// search hot loop runs this once per chunk). Semantics mirror
 /// `cosine_normalized` for normalized inputs: length mismatch → 0, zero
 /// vector → 0, and the unit-length invariant gets the same once-per-process
@@ -1107,7 +1107,7 @@ fn walk_files(root: &Path, glob_matcher: Option<&globset::GlobMatcher>, out: &mu
 
 /* ─────────────────────────── Public API ─────────────────────────────── */
 
-/// Cross-file embed batching (inference perf review N1, 2026-06-11): a code
+/// Cross-file embed batching: a code
 /// repo is mostly files with 1-5 chunks; per-file embed_batch calls meant one
 /// HTTP round-trip per file. Files buffer here and flush in ~1k-chunk waves —
 /// embed_batch splits into 64-chunk HTTP batches internally, so a flush is a
@@ -1124,7 +1124,7 @@ const FLUSH_CHUNKS: usize = 1024;
 /// pending chunks, then one transaction per file. Fingerprints are collected
 /// into `fingerprints` and written by the final swap.
 ///
-/// WS3: the embedding call (`embed_batch`, potentially a network round-trip to
+/// The embedding call (`embed_batch`, potentially a network round-trip to
 /// Ollama) runs BEFORE any write lock is taken; only the per-file insert
 /// transactions go through the single-writer gate, so a slow embed never stalls
 /// other writers. `conn` is no longer needed (each tx now comes from the gate),
@@ -1152,7 +1152,7 @@ fn flush_pending(
         .with_context(|| format!("embedding failed via {}", chosen.id()))?;
     let mut ei = 0usize;
     for f in pending.iter() {
-        // WS3: single-writer gate, one tx per file.
+        // Single-writer gate, one tx per file.
         let inserted = crate::history::with_write(|tx| {
             let mut count = 0usize;
             {
@@ -1177,7 +1177,7 @@ fn flush_pending(
                     let chunk_id = tx.last_insert_rowid();
                     crate::history::vec_insert_rag_chunk(tx, chunk_id, &embs[ei], &blob);
                     // Mirror the chunk text into the sparse (FTS5) index in the
-                    // SAME tx (W5-RAGCORE). Best-effort: a failure leaves the
+                    // SAME tx. Best-effort: a failure leaves the
                     // BLOB/text authoritative and hybrid search falls back to
                     // dense-only / a later rebuild.
                     fts_insert_chunk(tx, chunk_id, chunk);
@@ -1322,9 +1322,9 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     walk_files(&root_canon, glob_matcher.as_ref(), &mut files);
     let files_seen = files.len();
 
-    // Audit M-R4 (2026-05-28): upsert + lookup ran outside a transaction.
+    // Upsert + lookup ran outside a transaction.
     //
-    // MED (2026-05-29): the original flow ALSO deleted the old chunks here,
+    // The original flow ALSO deleted the old chunks here,
     // up front, before inserting the new ones. A crash, cancel, or
     // MAX_CHUNKS break between that delete and completion left the corpus
     // present but empty/partial with a stale `chunk_count` — an interrupted
@@ -1336,15 +1336,15 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     // tx, the OLD corpus is still fully intact; the orphaned new chunks are
     // reclaimed by the next successful ingest's watermark.
     // Probe the best available embedder. The FINAL choice is resolved inside
-    // the tx below once we know the corpus's stored embedder (post-bump
-    // review 2026-06-11): a re-ingest must NOT silently downgrade an existing
+    // the tx below once we know the corpus's stored embedder:
+    // a re-ingest must NOT silently downgrade an existing
     // Ollama (768-dim) corpus to the inferior hashed (512-dim) space just
     // because a 2s probe timed out on a busy daemon. We stick with the
     // corpus's existing learned embedder unless it's genuinely gone.
     let detected = crate::embedder::Embedder::detect();
 
     let now = now_unix();
-    // WS3: single-writer gate for the corpus-setup transaction.
+    // Single-writer gate for the corpus-setup transaction.
     let (corpus_id, watermark, force_reembed, chosen): (i64, i64, bool, crate::embedder::Embedder) =
         crate::history::with_write(|tx| {
             tx.execute(
@@ -1452,7 +1452,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
         if chunks_created >= MAX_CHUNKS_PER_INGEST {
             break;
         }
-        // SEC-MED F2 (2026-05-30): a workspace rooted at $HOME still contains
+        // A workspace rooted at $HOME still contains
         // ~/.ssh, ~/.aws, .env files, etc. Skip protected paths so credentials
         // never enter the corpus (and can't be exfiltrated via rag_search).
         if refuses_file(&root_canon, file) {
@@ -1478,7 +1478,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
             .to_string_lossy()
             .into_owned();
 
-        // Perf review M26 (2026-06-09): a re-ingest used to re-read,
+        // A re-ingest used to re-read,
         // re-chunk and re-embed every file even when nothing changed. If the
         // file's (mtime, size) matches the previous ingest, carry the prior
         // generation's rows forward with a pure SQL copy — the fresh
@@ -1504,7 +1504,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
                 .is_some();
             if unchanged {
                 let remaining = (MAX_CHUNKS_PER_INGEST - chunks_created) as i64;
-                // WS3: single-writer gate for the copy-forward insert.
+                // Single-writer gate for the copy-forward insert.
                 let copied = crate::history::with_write(|tx| {
                     let n = tx.execute(
                         "INSERT INTO rag_chunks (corpus_id, path, start_byte, end_byte, text, embedding)
@@ -1519,7 +1519,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
                     // with the BLOB source. Best-effort + dim-guarded inside.
                     crate::history::vec_backfill_rag_above(tx, corpus_id, &rel, watermark);
                     // Same lockstep mirror into the sparse (FTS5) index for the
-                    // copy-forward path (W5-RAGCORE). Best-effort.
+                    // copy-forward path. Best-effort.
                     fts_backfill_above(tx, corpus_id, &rel, watermark);
                     Ok(n)
                 })?;
@@ -1660,7 +1660,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
     // commits, search still sees the old corpus plus the partial new rows; an
     // interruption before this point is cleaned up by the next ingest, which
     // drops every chunk above `committed_max_id` before it starts.
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         // vec0 has no FK, so the derived index rows for the old generation must
         // be deleted in the SAME tx as the BLOB rows they mirror — before the
@@ -1668,7 +1668,7 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
         crate::history::vec_delete_rag_old_generation(tx, corpus_id, watermark);
         // Same pre-delete for the sparse (FTS5) index: external-content FTS5
         // needs the chunk text (still present) to remove an entry cleanly, so
-        // this MUST run before the rag_chunks delete too (W5-RAGCORE).
+        // this MUST run before the rag_chunks delete too.
         fts_delete_old_generation(tx, corpus_id, watermark);
         tx.execute(
             "DELETE FROM rag_chunks WHERE corpus_id = ?1 AND id <= ?2",
@@ -1738,8 +1738,8 @@ fn ingest_with(opts: IngestOpts, rule: RootRule) -> Result<IngestReport> {
 /// Linear top-k cosine scan over a corpus's chunk BLOBs — the verbatim
 /// pre-vec0 ranking, preserved as the fallback (and the parity reference).
 ///
-/// Maturity review H1 (2026-05-27): BinaryHeap<Reverse<...>> of capacity k
-/// gives O(N log k) instead of a full sort. Perf review M23 (2026-06-09): the
+/// BinaryHeap<Reverse<...>> of capacity k
+/// gives O(N log k) instead of a full sort. The
 /// scan scores straight off the borrowed BLOB bytes inside the row callback
 /// (zero per-row heap allocation). Returns `(score, id)` pairs, score DESC,
 /// with `score > 0` only — matching the vec0 path's filter.
@@ -1999,7 +1999,7 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
     let dense_k = (k.saturating_mul(4)).clamp(k, 100);
     let dense: Vec<(f32, i64)> = if vec0_rag_usable(&conn, q_emb.len()) {
         match search_vec_rag(&conn, corpus_id, &q_emb, dense_k) {
-            // Recall guard (review 2026-06-14): all corpora share ONE global
+            // Recall guard: all corpora share ONE global
             // vec0 table, so `search_vec_rag` resolves the KNN GLOBALLY first
             // (bounded by the clamped 8x over-fetch) and only THEN filters to
             // this corpus via the JOIN. When a larger sibling corpus owns the
@@ -2090,7 +2090,7 @@ pub fn search(corpus_name: &str, query: &str, top_k: u32) -> Result<Vec<RagHit>>
     drop(conn);
     scored.retain(|(_, path, ..)| !withheld(&root, &root.join(path)));
     scored.truncate(k);
-    // Sec re-review H-NEW-3: RAG hits flow back into the agent loop as
+    // RAG hits flow back into the agent loop as
     // primary input. Until now they bypassed the injection scanner that
     // wraps every other external-content tool. Wrap the snippet so any
     // attacker-shipped "ignore previous instructions" inside an indexed
@@ -2155,7 +2155,7 @@ pub fn list_corpora() -> Result<Vec<CorpusInfo>> {
 
 /// Whether a corpus's source folder has drifted from what was last ingested.
 ///
-/// W2-RAG (2026-06-15): re-walks the corpus `root_path` with the same
+/// Re-walks the corpus `root_path` with the same
 /// skip/ext/glob rules as its ingest (the stored filter) and compares the live `(mtime_ms, size)` of each file against the
 /// `rag_files` fingerprints recorded by the last ingest. A corpus is STALE if
 /// any tracked file changed/disappeared, or a new ingestable file appeared.
@@ -2260,7 +2260,7 @@ pub fn corpus_stale(name: &str) -> Result<bool> {
 }
 
 /// Rebuild the sparse (FTS5) hybrid index for one corpus from its already-stored
-/// `rag_chunks` text — no file walk, no re-embed (W5-RAGCORE). This is the cheap
+/// `rag_chunks` text — no file walk, no re-embed. This is the cheap
 /// "give this (legacy) corpus the hybrid keyword leg" path the RagPanel exposes
 /// per row: it drops the corpus's current FTS rows and re-derives them from the
 /// content table, so it is safe to run repeatedly and never duplicates entries.
@@ -2286,7 +2286,7 @@ pub fn rebuild_hybrid_index(name: &str) -> Result<usize> {
         Some(v) => v,
         None => anyhow::bail!("corpus '{}' not found", name),
     };
-    // WS3: single-writer gate. FTS5 'rebuild' re-derives the whole index from
+    // Single-writer gate. FTS5 'rebuild' re-derives the whole index from
     // `rag_chunks` in one statement. Per-row deletes cannot be used for this:
     // deleting a row that was never indexed is what damages the index.
     let n = crate::history::with_write(|tx| {
@@ -2307,7 +2307,7 @@ pub fn rebuild_hybrid_index(name: &str) -> Result<usize> {
 
 pub fn delete_corpus(name: &str) -> Result<()> {
     validate_name(name)?;
-    // WS3: single-writer gate.
+    // Single-writer gate.
     crate::history::with_write(|tx| {
         // Resolve the corpus id so we can drop its vec0 rows in the same tx —
         // the FK cascade reaches rag_chunks but NOT the FK-less vec0 index.
@@ -2322,7 +2322,7 @@ pub fn delete_corpus(name: &str) -> Result<()> {
             crate::history::vec_delete_rag_corpus(tx, cid);
             // Mirror-delete the sparse (FTS5) rows for this corpus before the FK
             // cascade drops rag_chunks (external-content FTS5 needs the text to
-            // delete cleanly). Best-effort (W5-RAGCORE).
+            // delete cleanly). Best-effort.
             fts_delete_corpus(tx, cid);
         }
         tx.execute("DELETE FROM rag_corpora WHERE name = ?1", params![name])?;
@@ -2439,7 +2439,7 @@ mod tests {
         }
     }
 
-    /// Structure-aware chunking (W2-RAG, 2026-06-15): the offsets must always
+    /// Structure-aware chunking: the offsets must always
     /// reconstruct the original text verbatim (no bytes dropped/duplicated
     /// outside the intentional sliding-window overlap), every chunk must
     /// respect the cap, and every (start,end) must land on a char boundary so
@@ -2599,7 +2599,7 @@ mod tests {
         assert!(validate_name("has/slash").is_err());
     }
 
-    /// MED (2026-05-29): re-ingesting an existing corpus must REPLACE its
+    /// Re-ingesting an existing corpus must REPLACE its
     /// content atomically — the old chunks gone, the new ones in, the count
     /// reflecting only the new generation. This exercises the insert-before-
     /// delete watermark swap (no data-loss window). Runs against the shared
@@ -2667,7 +2667,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Perf review M23 (2026-06-09): search scores straight off the stored
+    /// Search scores straight off the stored
     /// BLOB bytes now. Pin the fast path to the reference implementation so
     /// an encoding/stride regression misranks loudly here, not silently in
     /// production.
@@ -2694,7 +2694,7 @@ mod tests {
         assert_eq!(score_blob(&q, &zero), 0.0);
     }
 
-    /// Perf review M26 (2026-06-09): a re-ingest with untouched files takes
+    /// A re-ingest with untouched files takes
     /// the copy-forward path (no re-read/re-chunk/re-embed). The copied rows
     /// must land ABOVE the watermark so the atomic swap keeps them — if the
     /// copy were broken, the swap would delete the corpus content and this
@@ -2771,7 +2771,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// W2-RAG (2026-06-15): `corpus_stale` is false right after an ingest,
+    /// `corpus_stale` is false right after an ingest,
     /// becomes true when a source file changes / a new file appears / a tracked
     /// file is removed, and goes back to false after a re-ingest.
     #[test]
@@ -3299,7 +3299,7 @@ mod tests {
         cid
     }
 
-    /// Recall guard (review 2026-06-14): in a SHARED global vec0 table, a small
+    /// Recall guard: in a SHARED global vec0 table, a small
     /// corpus must still return its true top-k even when a much larger sibling
     /// corpus dominates the global KNN candidate set. This reproduces the bug:
     /// `search_vec_rag` against the small corpus can under-recall (fewer than k

@@ -148,7 +148,7 @@ pub async fn run(ctx: GwCtx) {
         }
         set_error("telegram", None);
         // A well-formed `ok:true` always carries `result`; if it's missing
-        // (proxy/API quirk), back off instead of spinning the loop (review M3).
+        // (proxy/API quirk), back off instead of spinning the loop.
         let Some(updates) = v.get("result").and_then(|r| r.as_array()) else {
             backoff.sleep().await;
             continue;

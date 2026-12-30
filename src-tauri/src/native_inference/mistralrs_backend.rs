@@ -34,7 +34,7 @@ struct Inner {
     next_id: AtomicUsize,
 }
 
-// Explicit teardown observability (audit 2026-05-28). Dropping the
+// Explicit teardown observability. Dropping the
 // `Arc<Inner>` frees the `Arc<MistralRs>` automatically — Rust needs no
 // manual free — but mistralrs' resident GPU weights + scheduler engine
 // are opaque, so we log the teardown to make unload visible in the
@@ -74,13 +74,13 @@ impl NativeRuntime {
             .build(None)
             .with_context(|| format!("failed to build loader for {id_for_load}"))?;
 
-            // Inference perf M6 (2026-06-11): device-map planning at REAL
+            // Device-map planning at REAL
             // context lengths. default_text() budgets activations/KV for
             // max_seq_len=4096 — chats past 4k on big models then blow Metal
             // memory mid-generation because the planner reserved for 4k.
             // Plan for 32k.
             //
-            // ISQ AFQ6 REVERTED (post-bump review 2026-06-11): the
+            // ISQ AFQ6 REVERTED: the
             // already-quantized gate was a repo-NAME substring guess, which
             // can't see name-less pre-quantization (compressed-tensors /
             // W4A16 / MXFP4 configs whose repo id carries no bit-width
@@ -195,13 +195,13 @@ impl NativeRuntime {
         // (`!full.contains(&content)`) tried to dedup by substring, but that
         // silently DROPS a legitimate Done body that happens to be a substring
         // already seen (e.g. the model ends on "." or a repeated phrase).
-        // Track streaming explicitly instead. L1 (2026-05-30).
+        // Track streaming explicitly instead.
         let mut streamed_any = false;
         loop {
             // Race the model stream against the cancel token so a user Stop /
             // navigate-away stops decoding promptly instead of running to
             // `max_tokens`. Dropping `rx` on cancel signals the mistralrs
-            // engine to abandon the request. (2026-05-30)
+            // engine to abandon the request.
             let resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(full),
@@ -305,7 +305,7 @@ impl NativeRuntime {
             .map_err(|e| anyhow!("send_request failed: {e:?}"))?;
 
         let mut full = String::new();
-        let mut streamed_any = false; // see chat_stream — explicit dup guard (L1)
+        let mut streamed_any = false; // see chat_stream — explicit dup guard
         let mut tool_calls: Vec<NativeToolCall> = Vec::new();
         loop {
             // Cancel-aware receive (see chat_stream). On cancel, return the

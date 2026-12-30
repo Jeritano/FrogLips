@@ -1,4 +1,4 @@
-//! Pluggable text embedder for the RAG pipeline (product review Act 2, 2026-06-10).
+//! Pluggable text embedder for the RAG pipeline.
 //!
 //! The original hashed bag-of-words vectorizer (`rag::embed`) is deterministic
 //! and dependency-free but keyword-grade: "how do we authenticate users" can't
@@ -90,7 +90,7 @@ impl Embedder {
     }
 }
 
-/// Static clients (perf, 2026-06-11): each blocking::Client spawns a
+/// Static clients: each blocking::Client spawns a
 /// dedicated runtime thread on build — per-call construction paid that for
 /// every probe and every 64-chunk batch. Two singletons (probe vs embed)
 /// because their timeouts differ.

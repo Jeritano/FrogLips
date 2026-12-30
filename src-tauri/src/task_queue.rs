@@ -78,7 +78,7 @@ fn rand_seed() -> u32 {
     })
 }
 
-/// Opportunistic auto-prune budget. Code review H2: TASKS never shrank on
+/// Opportunistic auto-prune budget. TASKS never shrank on
 /// its own; a long session that fires many background commands leaked
 /// `TaskEntry`s forever (the map row stayed even after the task reached a
 /// terminal state). Run on every `create` call so the worst case is
@@ -151,7 +151,7 @@ fn create_with_limit(
     // first agent `task_create` call. Use `tauri::async_runtime::spawn`
     // instead — it's a thin wrapper that grabs Tauri's managed runtime
     // handle and works from both sync and async command contexts.
-    // L14: reserve a slot under the TASKS guard BEFORE spawning, so a burst can
+    // Reserve a slot under the TASKS guard BEFORE spawning, so a burst can
     // never momentarily start more than MAX_CONCURRENT_TASKS children (the old
     // order spawned first then rolled back over-cap — a brief real overshoot).
     {
@@ -251,7 +251,7 @@ pub fn prune(older_than_secs: u64) -> usize {
     let mut to_remove = Vec::new();
     let map = TASKS.lock();
     for (id, entry) in map.iter() {
-        // perf: read only the two scalar fields under the inner lock instead
+        // Read only the two scalar fields under the inner lock instead
         // of cloning the whole TaskInfo (which carries captured stdout/stderr).
         let g = entry.lock();
         let finished = matches!(
@@ -259,7 +259,7 @@ pub fn prune(older_than_secs: u64) -> usize {
             TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
         );
         let finished_at = g.info.finished_at;
-        // I1: a slot reserved as Pending flips to Running in the spawned
+        // A slot reserved as Pending flips to Running in the spawned
         // future's first line (~instant). One stuck Pending far past that means
         // the future never ran (runtime torn down at spawn) — reclaim it so it
         // doesn't count against MAX_CONCURRENT_TASKS forever.

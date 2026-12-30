@@ -176,7 +176,7 @@ pub async fn validate(token: &str, fields: &Value) -> Result<String, String> {
 
 /// True if a message looks machine-generated (autoresponder, mailing list,
 /// bounce, no-reply sender). Replying to such mail risks an infinite ping-pong
-/// loop that bills agent tokens every cycle (review H3), so we never act on it.
+/// loop that bills agent tokens every cycle, so we never act on it.
 fn is_automated(parsed: &mail_parser::Message, from_addr_lc: &str) -> bool {
     // RFC 3834: anything not "no" is an automatic message.
     if let Some(v) = parsed.header_raw("Auto-Submitted") {
@@ -214,8 +214,8 @@ fn is_automated(parsed: &mail_parser::Message, from_addr_lc: &str) -> bool {
 }
 
 /// True if `needle` appears in `local` as a whole token (bounded by the
-/// start/end of the string or a `-._+` separator), or equals it. Review L19:
-/// the old `local.contains(p)` flagged `academon@` (contains "daemon") and
+/// start/end of the string or a `-._+` separator), or equals it.
+/// The old `local.contains(p)` flagged `academon@` (contains "daemon") and
 /// `bounceback.bob@` (contains "bounce") as automated, dropping legitimate human
 /// senders before the allowlist check. Boundary matching keeps `mailer-daemon`,
 /// `bounce.handler`, etc. while sparing those.
@@ -831,7 +831,7 @@ async fn idle(msg: String) {
 
 pub async fn run(mut ctx: GwCtx) {
     // Email addresses are case-insensitive in practice; normalize the allowlist
-    // so a case difference can't silently drop a permitted sender (review H4).
+    // so a case difference can't silently drop a permitted sender.
     ctx.allowed = ctx.allowed.iter().map(|s| s.to_lowercase()).collect();
     let Some(host) = field_str(&ctx.fields, "imap_host") else {
         return idle("imap_host not set".into()).await;
@@ -883,7 +883,7 @@ pub async fn run(mut ctx: GwCtx) {
             Err(e) => {
                 set_error("email", Some(e));
                 // Exponential backoff on transient IMAP/connect failures
-                // (review M2) instead of a flat retry that hammers a down server.
+                // instead of a flat retry that hammers a down server.
                 backoff.sleep().await;
             }
         }
@@ -925,7 +925,7 @@ async fn poll_once(
         return Ok(PollOutcome::default());
     };
 
-    // UIDs are stable identifiers, unlike sequence numbers (review M6).
+    // UIDs are stable identifiers, unlike sequence numbers.
     let found = tokio::time::timeout(
         Duration::from_secs(20),
         session.uid_search(format!("UID {}:*", last.saturating_add(1))),

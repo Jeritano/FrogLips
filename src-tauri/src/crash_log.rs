@@ -85,7 +85,7 @@ fn rotate_if_needed(path: &PathBuf) {
 
 /// Append a single crash record. Best-effort; never panics.
 ///
-/// Created with 0o600 (owner-only read/write) per infra audit M6: backtraces
+/// Created with 0o600 (owner-only read/write): backtraces
 /// can carry incidental user data (panic message strings, thread names,
 /// expanded `Display` payloads from `format!` calls in error paths). On a
 /// shared-volume macOS install the default umask 022 would make crash.log

@@ -27,7 +27,7 @@ fn server_base(fields: &Value) -> Result<String, String> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "no server_url configured".to_string())?;
-    // Reject plaintext http:// to a non-localhost server (review M7).
+    // Reject plaintext http:// to a non-localhost server.
     super::normalize_base_url(raw)
 }
 
@@ -129,7 +129,7 @@ pub(crate) fn read_posted(
     if user_id.is_empty() || channel_id.is_empty() || message.is_empty() {
         return None;
     }
-    // Fail closed (review H2): without our own id an echo loop can't be ruled
+    // Fail closed: without our own id an echo loop can't be ruled
     // out, so don't act. Also skip own posts.
     if bot_user_id.is_empty() || user_id == bot_user_id {
         return None;
@@ -285,7 +285,7 @@ pub async fn run(ctx: GwCtx) {
             );
         }
 
-        // Socket closed — back off (exponential, review M2) and reconnect. Only
+        // Socket closed — back off (exponential) and reconnect. Only
         // a connection that lasted resets the delay, so a rejected token is
         // not retried every few seconds.
         if connected.elapsed() >= READ_TIMEOUT {
