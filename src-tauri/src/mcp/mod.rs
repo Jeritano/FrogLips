@@ -1242,8 +1242,9 @@ fn not_confirmed(name: &str) -> String {
 pub fn local_consent_message(name: &str, launch: &LocalLaunch) -> String {
     format!(
         "'{name}' wants to run a program on this Mac.\n\n{}\n\n\
-         It runs as you, with your access to files and the network, and its tools are \
-         offered to the agent. While it is turned on, Froglips starts it at every launch. \
+         It runs as you, with your access to files and the network and the macOS \
+         permissions you gave Froglips (such as Screen Recording or Accessibility), and \
+         its tools are offered to the agent. While it is turned on, Froglips starts it at every launch. \
          You are asked again if the program, its arguments or any variable changes.",
         launch.details()
     )
@@ -3854,6 +3855,11 @@ done
                 "any program you run, approved agent commands included, can read \
                  GITHUB_PERSONAL_ACCESS_TOKEN from its environment"
             ),
+            "{msg}"
+        );
+        // It runs outside the sandbox with the app's own macOS permissions.
+        assert!(
+            msg.contains("the macOS permissions you gave Froglips"),
             "{msg}"
         );
         assert!(!msg.contains("read API_TOKEN"), "{msg}");
