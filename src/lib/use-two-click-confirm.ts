@@ -75,11 +75,10 @@ export function useTwoClickConfirm(windowMs: number = 4000): TwoClickConfirm {
     [armed],
   );
 
-  // Clean up any pending timer on unmount so we don't call setState on a
-  // dead component.
-  useEffect(() => {
-    return () => clearTimer();
-  }, [clearTimer]);
+  // Leaving the page takes the first click back. A page kept for later (see
+  // <Activity> in App) would otherwise return with the button still armed and
+  // no timer left to disarm it.
+  useEffect(() => reset, [reset]);
 
   return { armed, request, labelFor, reset };
 }

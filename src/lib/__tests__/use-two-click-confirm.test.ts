@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import { createElement, useEffect } from "react";
+import { Activity, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
   useTwoClickConfirm,
@@ -185,5 +185,32 @@ describe("useTwoClickConfirm", () => {
     expect(probe.current.armed).toBe(null);
 
     unmountProbe(probe);
+  });
+
+  it("does not stay half-confirmed when its page is left and opened again", () => {
+    const root = createRoot(document.createElement("div"));
+    let confirm!: TwoClickConfirm;
+    const Page = () => {
+      confirm = useTwoClickConfirm(4000);
+      return null;
+    };
+    const show = (mode: "visible" | "hidden") =>
+      act(() =>
+        root.render(
+          createElement(Activity, { mode, children: createElement(Page) }),
+        ),
+      );
+    const onConfirm = vi.fn();
+    show("visible");
+    act(() => confirm.request("a", onConfirm));
+    show("hidden");
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    show("visible");
+    expect(confirm.armed).toBe(null);
+    act(() => confirm.request("a", onConfirm));
+    expect(onConfirm).not.toHaveBeenCalled();
+    act(() => root.unmount());
   });
 });
