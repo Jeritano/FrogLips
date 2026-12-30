@@ -79,6 +79,7 @@ export function useDictation({
   }
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       browserRef.current?.stop?.();

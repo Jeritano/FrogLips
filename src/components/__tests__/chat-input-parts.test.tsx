@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { ServerStatus } from "../../types";
 
@@ -313,6 +313,18 @@ describe("dictation", () => {
     expect(mic().getAttribute("aria-pressed")).toBe("false");
     await act(async () => late({ payload: "hello there you" }));
     expect(area().value).toBe("");
+  });
+
+  it("starts in a development build, where effects run twice", async () => {
+    await act(async () =>
+      root.render(
+        <StrictMode>
+          <ChatInput onSend={onSend} />
+        </StrictMode>,
+      ),
+    );
+    await click(mic());
+    expect(mic().getAttribute("aria-pressed")).toBe("true");
   });
 
   it("explains a missing permission", async () => {
