@@ -5468,7 +5468,7 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
         if !Path::new(SANDBOX_EXEC).exists() || !Path::new("/usr/bin/hdiutil").exists() {
             return;
         }
-        let (_d, home, scope, own) = write_layout();
+        let (_d, home, _, own) = write_layout();
         let mut id = [0u8; 6];
         getrandom::getrandom(&mut id).unwrap();
         let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
