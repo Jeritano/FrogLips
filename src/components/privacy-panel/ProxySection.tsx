@@ -2,7 +2,7 @@ import type { Proxy } from "./useProxy";
 
 /** The proxy field, how the proxy is doing, and what does not go through it. */
 export function ProxySection({ proxy }: { proxy: Proxy }) {
-  const { url, setUrl, status, confirmed, busy, msg } = proxy;
+  const { url, setUrl, status, confirmed, busy, saving, msg } = proxy;
   return (
     <section className="privacy-section">
       <h3>Outbound proxy</h3>
@@ -39,7 +39,7 @@ export function ProxySection({ proxy }: { proxy: Proxy }) {
           onClick={() => void proxy.save()}
           disabled={busy}
         >
-          {busy ? "Saving…" : "Save"}
+          {saving ? "Saving…" : "Save"}
         </button>
         <button
           type="button"

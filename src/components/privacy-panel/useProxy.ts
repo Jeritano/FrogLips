@@ -10,7 +10,8 @@ export function useProxy() {
   const [status, setStatus] = useState<ProxyStatus | null>(null);
   // The saved proxy URL the user confirmed cannot reach their local network.
   const [confirmed, setConfirmed] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  // What is under way; its buttons are off meanwhile.
+  const [doing, setDoing] = useState<"save" | "test" | "confirm" | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
   // Silent refresh for on-open / after-save (no message spam).
@@ -25,7 +26,7 @@ export function useProxy() {
   /** Whether the user says the saved proxy cannot reach their network. */
   async function setConfirmation(on: boolean) {
     const saved = status?.url ?? null;
-    setBusy(true);
+    setDoing("confirm");
     try {
       await api.settingsSet({ web_proxy_confirmed: on ? saved : null });
       setConfirmed(on ? saved : null);
@@ -33,14 +34,14 @@ export function useProxy() {
     } catch (e) {
       setMsg(`Couldn't save: ${e}`);
     } finally {
-      setBusy(false);
+      setDoing(null);
     }
   }
 
   // Test button: ALWAYS reports a result so the click is never silent —
   // reachable / not reachable / no proxy saved / error.
   async function test() {
-    setBusy(true);
+    setDoing("test");
     setMsg("Checking…");
     try {
       const st = await api.webProxyStatus();
@@ -63,12 +64,12 @@ export function useProxy() {
     } catch (e) {
       setMsg(`Couldn't check proxy status: ${e}`);
     } finally {
-      setBusy(false);
+      setDoing(null);
     }
   }
 
   async function save() {
-    setBusy(true);
+    setDoing("save");
     setMsg(null);
     try {
       await api.settingsSet({ web_proxy: url.trim() || null });
@@ -90,7 +91,7 @@ export function useProxy() {
     } catch (e) {
       setMsg(`Couldn't save: ${e}`);
     } finally {
-      setBusy(false);
+      setDoing(null);
     }
   }
 
@@ -110,7 +111,8 @@ export function useProxy() {
     setUrl,
     status,
     confirmed: confirmed !== null && confirmed === status?.url,
-    busy,
+    busy: doing !== null,
+    saving: doing === "save",
     msg,
     load,
     save,

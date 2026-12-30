@@ -599,6 +599,43 @@ describe("PrivacyPanel controls", () => {
     expect(container.textContent).toContain("Couldn't check proxy status: gone");
   });
 
+  it("Save says it is saving only while it saves", async () => {
+    const status = { ...PROXY, needs_confirmation: true };
+    apiMocks.webProxyStatus.mockResolvedValue(status as never);
+    await mount();
+    const save = () =>
+      container.querySelector<HTMLButtonElement>(".is-primary")!;
+    /** Holds back the next answer of `mock` until the result is called. */
+    const hold = (mock: { mockReturnValueOnce: (v: never) => unknown }) => {
+      let give!: (v: unknown) => void;
+      mock.mockReturnValueOnce(new Promise((r) => (give = r)) as never);
+      return (v: unknown) => act(async () => give(v));
+    };
+
+    let done = hold(apiMocks.webProxyStatus);
+    await press("Test");
+    expect(save().textContent).toBe("Save");
+    expect(save().disabled).toBe(true);
+    await done(status);
+
+    done = hold(apiMocks.settingsSet);
+    const box = container.querySelector<HTMLInputElement>(
+      '[data-testid="proxy-confirm"] input',
+    )!;
+    await act(async () => box.click());
+    expect(save().textContent).toBe("Save");
+    expect(save().disabled).toBe(true);
+    await done({});
+
+    done = hold(apiMocks.settingsSet);
+    await press("Save");
+    expect(save().textContent).toBe("Saving…");
+    expect(button("Test").disabled).toBe(true);
+    await done({});
+    expect(save().textContent).toBe("Save");
+    expect(save().disabled).toBe(false);
+  });
+
   it("closes from its button and from a click beside it", async () => {
     await mount();
     await act(async () =>
