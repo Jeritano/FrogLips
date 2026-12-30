@@ -1,8 +1,10 @@
 # Code reviews of June 2026
 
-One page for five documents written between 12 and 17 June 2026, when Froglips
-went from 0.13.11 to 0.14.16. It says what each review found, what was done, and
-what is still as it was. Everything under "Still true" was checked against the
+One page in place of five documents written between 12 and 17 June 2026, when
+Froglips went from 0.13.11 to 0.14.16. The originals are in the
+[project's history](https://github.com/Jeritano/FrogLips/tree/5317eb4e2025147a924c2b6206c87d79fe1525a3/docs).
+This page says what each review found, what was done, and what is still as it
+was. Everything under "Still true" was checked against the
 code of 0.14.43 on 29 December 2026. Later reviews are described in the
 [changelog](https://github.com/Jeritano/FrogLips/blob/main/CHANGELOG.md), from
 0.14.17 on.

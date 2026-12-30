@@ -125,9 +125,11 @@ mv "$S/SHA256SUMS.sig" "$S/SHA256SUMS.minisig"
 # 3. Tag the commit that was built (committed before `npm run release`)
 git status --porcelain   # must print nothing
 git tag -a v${VERSION} -m "v${VERSION} — <summary>"
-#    CI has to be green for this commit before it goes to main. A push to a
-#    release/ branch runs the same checks, and their result belongs to the
-#    commit, so main accepts it even when a check is required there.
+#    main only takes a commit whose version-sync, frontend and
+#    supply-chain-advisory checks have passed. A push to a release/ branch runs
+#    them, and their result belongs to the commit. The two Mac jobs are not
+#    required: read them too, and re-run one that GitHub cancelled because it
+#    had no Mac free ("not acquired by Runner").
 git push origin HEAD:refs/heads/release/v${VERSION}
 sleep 15   # until GitHub has started the run
 gh run watch --exit-status "$(gh run list --workflow ci.yml \

@@ -126,11 +126,12 @@ jobs:
   #     which made the "4 of 4 required status checks" gate a paper tiger
   #     — supply-chain findings shipped green.
   # (b) findings still run on every PR and publish to the run summary.
-  # The production checks below fail this job. Branch protection decides
-  # whether a failed job blocks a merge: until `supply-chain-advisory` is
-  # added as a required status check on main, a red job is a signal, not a
-  # gate. The release script runs cargo audit and the production npm audit
-  # locally and stops on them.
+  # The production checks below fail this job, and main only takes a commit
+  # whose `supply-chain-advisory`, `frontend` and `version-sync` checks have
+  # passed. The two jobs that need a Mac are not required, because GitHub
+  # cancels them when it has none free; the same tests run on the maintainer's
+  # Mac before a release. Renaming a required job blocks every push to main
+  # until the branch protection names the new one.
   supply-chain-advisory:
     # Nothing here is built for a Mac: the tools read the lock files. So
     # the job does not wait for one of GitHub's Macs, which are often all in use.
@@ -167,8 +168,7 @@ jobs:
       # of which the lean no-default-features build sees) is what actually
       # protects releases.
       # Audit A16: a production-dependency advisory FAILS this job (was
-      # continue-on-error). It blocks a merge only once this job is a
-      # required status check in branch protection.
+      # continue-on-error), which keeps the commit off main.
       - name: cargo audit (production)
         working-directory: src-tauri
         run: cargo audit

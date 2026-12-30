@@ -18,8 +18,10 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   seconds without signalling a process number that may have been reused.
 - The license check allows the NCSA license for `libfuzzer-sys`, so it passes
   again.
-- One page sums up the reviews of June 2026 (`docs/REVIEWS-2026-06.md`), and CI
-  also runs for `release/` branches.
+- One page (`docs/REVIEWS-2026-06.md`) replaces five documents from the reviews
+  of June 2026.
+- CI also runs for `release/` branches, and `main` only takes a commit whose
+  `version-sync`, `frontend` and `supply-chain-advisory` checks have passed.
 
 ## [0.14.43] — 2026-12-29
 
@@ -1973,7 +1975,7 @@ to 0.14.1** (no data was lost — the migration rolled back atomically).
 ### Architecture remediation — 10-phase refactor (44 review findings)
 A master-architect review found 44 structural issues (3 high, 30 medium, 11 low;
 no criticals). All were remediated as a sequenced, behavior-preserving, gate-green
-program. Full write-up: `docs/REVIEW-2026-06.md`.
+program. Summary: `docs/REVIEWS-2026-06.md`.
 
 **Maintainability / structure**
 - **Single tool registry** — the 77 agent tools are defined once; the model schema,
@@ -2028,8 +2030,8 @@ bundle-budget pass. Notarized + stapled.
 A multi-agent review (14 areas, every finding adversarially verified) surfaced 76
 confirmed issues — no criticals or highs; 10 medium, 66 low — weighted toward
 performance, correctness, and optimization since the security audit was already
-done. 74 fixed, 2 deferred (cross-file boot-bundle lazy-loading). Full write-up:
-`docs/REVIEW-2026-06.md`. Highlights:
+done. 74 fixed, 2 deferred (cross-file boot-bundle lazy-loading). Summary:
+`docs/REVIEWS-2026-06.md`. Highlights:
 
 - **Correctness:** dry-run `edit_file`/`multi_edit` preview now mirrors the real
   Rust executor exactly ($-patterns, multi-match reject, literal first-occurrence)
@@ -2087,7 +2089,7 @@ v0.13.12 left three items as deliberate trade-offs. All three are now resolved:
 ### Security & correctness — full audit remediation
 A multi-agent deep audit (every finding adversarially re-verified) found 39
 confirmed issues; all are now remediated (35 fixed, 3 mitigated, 1 accepted
-by design). Full write-up: `docs/AUDIT-2026-06.md`. Highlights:
+by design). Summary: `docs/REVIEWS-2026-06.md`. Highlights:
 
 - **Shell/code hardening:** spawned children now run with a cleared+allowlisted
   environment (no app-env leak), in their own process group with kill-the-group

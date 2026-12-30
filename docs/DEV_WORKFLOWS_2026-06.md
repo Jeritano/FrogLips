@@ -3,7 +3,7 @@
 > **Snapshot from June 2026.** It may not match the current app; see the [current documentation](index.md).
 
 Five software-development agent workflows designed for Froglips Flows.
-Companion to MATURITY_STUDY_2026-06.md (see 'The dev-workforce play').
+Companion to the product study summed up in [Code reviews of June 2026](REVIEWS-2026-06.md).
 
 
 ## Feature Crew (Spec → Architect → Implement → Review → Ship)
