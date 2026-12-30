@@ -213,7 +213,15 @@ Incidental concerns remain in focused hooks under `src/hooks/` (and one host com
 
 The tool-calling loop, split into focused modules:
 
-- `runner.ts` — the iteration loop itself (`pushToolResult` and predicate helpers extracted out). Also enforces a consecutive-tool-error budget that stops the loop after repeated failures instead of burning every iteration.
+- `runner.ts` — holds the workspace for a run and goes from turn to turn: ask the model, read its reply, run its tool calls. The steps are in `runner/`, and everything one run remembers is in one object, `AgentRun` (`runner/run.ts`), whose parts each belong to one file:
+  - `prepare.ts` — sets up a run: history (and the turns of a resumed run), prompt, skills, MCP tools, limits. `finish.ts` cleans up after it, however it ended.
+  - `access.ts` — what the run may call and where it may send data; `skill-context.ts` — imported skills placed in the prompt.
+  - `ask-model.ts` — one request: the conversation cut to the context window, sent, and the reply read as it streams.
+  - `read-reply.ts` — what a reply means: tool calls, the final answer, or a reply to ask for again (empty, unreadable, announced but not done). `steering.ts` — messages the user sends meanwhile.
+  - `tool-turn.ts` — the calls of one reply, in order. `prefetch.ts` runs a turn of only reads at the same time.
+  - `tool-gates.ts` — every check between a tool call and the tool, top to bottom in `passGates`: permission, arguments, repeated reads, project policy, Full access and approvals given ahead, sites, the look-up of what the call acts on, and the person. Only a call that passed them all can be handed to `run-tool.ts`, which runs it and takes in its result. `run-approvals.ts` — what the person answered during the run.
+  - `progress.ts` — repeated turns, failures in a row and endless research; tells the model to stop and report, then ends the run. `read-memory.ts` — results of reads still at hand, and reads repeated too often.
+  - `transcript.ts` — the messages, and the one place a tool result and its audit row are written. `checkpoints.ts` — saves the turns so an interrupted run can be resumed. `helpers.ts` — subagents and what they inherit. `abort.ts` — ends a wait when the run is stopped.
 - `agent-chat.ts` — the backend-aware chat primitive: dispatches the LLM call to Ollama (NDJSON `/api/chat`), MLX (OpenAI-compatible `/v1/chat/completions` with `tools`), Native (in-process `mistralrs` tool-calling), or a custom / OpenRouter backend (through the Rust custom-backend client). The agent runner supports all of them; in chat, agent mode is off while a Native model is loaded. They share one resolved per-backend chat config so behaviour is consistent.
 - `context-manager.ts` — budgets the message array against the model's context size before each call: oversized tool results are truncated in the sent copy and the oldest turns collapse into a synthetic summary, while the system prompt is always kept.
 - `dispatch.ts` — tool dispatch, plus the split-out `url-safety.ts`, `dry-run.ts`, and `diff.ts` modules.

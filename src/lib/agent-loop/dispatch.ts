@@ -94,7 +94,7 @@ export const OUTLIVES_RUN_TOOLS = lazyDerivedSet(() =>
 /**
  * Gated macOS "Computer Use" tools (cu_*). Derived from the registry category.
  * The runner advertises + permits them ONLY when `settings.computer_use_enabled`
- * is on — system-prompt.ts drops them from the advertised list and runner.ts
+ * is on — system-prompt.ts drops them from the advertised list and runner/tool-gates.ts
  * hard-blocks any call when the mode is off (defense in depth: a model that
  * hallucinates the tool name still can't drive the desktop).
  */
@@ -102,7 +102,7 @@ export const COMPUTER_USE_TOOLS = lazyDerivedSet(() =>
   TOOL_REGISTRY.filter((d) => d.category === "Computer Use").map((d) => d.name),
 );
 /** The perception tool whose result carries a base64 image to re-attach as a
- *  vision message for the model (see runner.ts). */
+ *  vision message for the model (see runner/tool-turn.ts). */
 export const CU_SCREENSHOT_TOOL = "cu_screenshot";
 
 /* ── Human-readable confirmation summary ── */
@@ -709,7 +709,7 @@ export interface ExecuteToolOptions {
    * work (long-running tools with a backend cancel op) listen to this so a
    * user Stop terminates the in-flight operation instead of waiting out the
    * tool's own timeout. The agent loop also races every tool against this
-   * signal (see `abortableToolResult` in runner.ts) so the loop itself stops
+   * signal (see `abortableToolResult` in runner/abort.ts) so the loop itself stops
    * blocking promptly even for tools without backend cancellation. Without a
    * Stop, a call is bounded by `TOOL_CALL_CEILING_MS`.
    */
@@ -914,7 +914,7 @@ async function runTool(
   // Registry-driven dispatch. The per-tool arm bodies live VERBATIM in each
   // descriptor's `handler.run` (tool-registry.ts). Tools with handler.kind ===
   // "runner-special" (spawn_subagent / await_subagents / list_subagents) are
-  // handled in runner.ts BEFORE executeTool is reached; if one ever falls
+  // handled in runner/run-tool.ts BEFORE executeTool is reached; if one ever falls
   // through to here, treat it exactly like an unknown tool (the prior switch
   // had no case for them — they hit `default`).
   const descriptor = REGISTRY_BY_NAME.get(name);
@@ -951,7 +951,7 @@ async function runTool(
 //      prefetches them concurrently with a bounded pool and the serial loop
 //      consumes the prefetched results in order — preserving result ordering,
 //      caching, stall + audit book-keeping. Mixed batches and cloud routes
-//      stay strictly sequential. See `runner.ts` (PARALLEL_READ_CAP).
+//      stay strictly sequential. See `runner/prefetch.ts` (PARALLEL_READ_CAP).
 //
 // Anything mutating, anything network-side-effectful, anything that depends
 // on real-time state (clipboard, screenshots), or anything that requires

@@ -105,7 +105,7 @@ export function toOllamaMessages(msgs: Message[]) {
             }
           }
           // Do NOT random-backfill `id` here — `finalizeToolCalls` mints a
-          // stable id at stream-finalize time and `runner.pushToolResult`
+          // stable id at stream-finalize time and `Transcript.addToolResult`
           // copies it into the matching `tool_call_id` on the tool result
           // message. Generating a fresh random id per-serialize would break
           // that pairing (assistant tc.id would never match the stored tool
