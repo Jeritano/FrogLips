@@ -632,6 +632,36 @@ describe("the chat's own notices", () => {
     expect(has("unsaved-code-bar")).toBe(false);
   });
 
+  it("tells only the chat the code is from where it was saved", async () => {
+    const code = (filename: string) => ({
+      message: `${filename} is not saved.`,
+      code: "print(1)",
+      filename,
+    });
+    let saved!: (path: string) => void;
+    const saveLater = () =>
+      h.saveFile.mockReturnValueOnce(new Promise((r) => (saved = r)));
+
+    await render({ conversation: chat(1) });
+    await act(async () => config().onUnsavedCode!(code("a.py")));
+    saveLater();
+    await click(q("unsaved-code-save"));
+    await render({ conversation: chat(2) });
+    await act(async () => saved("/w/a.py"));
+    expect(has("unsaved-code-bar")).toBe(false);
+
+    // Nor does it take the place of what the other chat has to save.
+    await render({ conversation: chat(1) });
+    await act(async () => config().onUnsavedCode!(code("a.py")));
+    saveLater();
+    await click(q("unsaved-code-save"));
+    await render({ conversation: chat(2) });
+    await act(async () => config().onUnsavedCode!(code("b.py")));
+    await act(async () => saved("/w/a.py"));
+    expect(q("unsaved-code-bar")!.textContent).toContain("b.py is not saved.");
+    expect(has("unsaved-code-save")).toBe(true);
+  });
+
   it("copies a quick reply when its note is clicked", async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", {

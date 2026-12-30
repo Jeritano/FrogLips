@@ -1,3 +1,4 @@
+import type { Dispatch, SetStateAction } from "react";
 import { X } from "lucide-react";
 import { shownText } from "../../lib/copy-text";
 import { saveErrorText, saveTextFile } from "../../lib/save-text-file";
@@ -13,7 +14,7 @@ export function UnsavedCodeBar({
 }: {
   unsaved: UnsavedCode;
   workspaceRoot: string | null;
-  onChange: (next: UnsavedCode | null) => void;
+  onChange: Dispatch<SetStateAction<UnsavedCode | null>>;
   setErr: (message: string) => void;
 }) {
   async function save() {
@@ -24,8 +25,13 @@ export function UnsavedCodeBar({
         shownText(unsaved.code),
         workspaceRoot,
       );
-      if (dest)
-        onChange({ ...unsaved, code: null, message: `Saved to ${dest}` });
+      if (!dest) return;
+      // Another chat may be open by now, with or without a bar of its own.
+      onChange((shown) =>
+        shown === unsaved
+          ? { ...unsaved, code: null, message: `Saved to ${dest}` }
+          : shown,
+      );
     } catch (e) {
       setErr(saveErrorText(e));
     }
