@@ -33,7 +33,8 @@ vi.mock("../../lib/tauri-api", () => ({
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-import { ModelBrowser, OLLAMA } from "../ModelBrowser";
+import { ModelBrowser } from "../ModelBrowser";
+import { OLLAMA } from "../model-browser/ollama-catalog";
 
 let box: HTMLDivElement;
 let root: Root;

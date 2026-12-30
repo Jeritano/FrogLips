@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import type { DashboardSummary } from "../../types";
 
 /* Mock the Tauri API so the dashboard renders against a fixed empty/non-empty
@@ -98,6 +98,14 @@ vi.mock("../../lib/tauri-api", () => {
     },
   };
 });
+vi.mock("../ClaudeSkillsPanel", () => ({
+  ClaudeSkillsPanel: ({ open, onClose }: { open: boolean; onClose: () => void }) =>
+    open ? (
+      <button data-testid="skills-panel" onClick={onClose}>
+        skills
+      </button>
+    ) : null,
+}));
 
 (
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -221,5 +229,157 @@ describe("Dashboard charts", () => {
     expect(titles.join()).not.toContain("+");
     await act(async () => root.unmount());
     container.remove();
+  });
+});
+
+describe("Dashboard controls", () => {
+  let box: HTMLDivElement;
+  let root: Root;
+  let api: Record<string, ReturnType<typeof vi.fn>>;
+  const at = (id: string) =>
+    box.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
+  const click = async (el: HTMLElement) => {
+    expect(el).toBeTruthy();
+    await act(async () => el.click());
+    await flush();
+  };
+  const show = async () => {
+    await act(async () =>
+      root.render(<Dashboard open={true} onClose={() => {}} />),
+    );
+    await flush();
+  };
+  const error = () => box.querySelector(".dashboard-error")?.textContent;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    summaryToReturn = populatedSummary;
+    api = (await import("../../lib/tauri-api")).api as unknown as typeof api;
+    box = document.body.appendChild(document.createElement("div"));
+    root = createRoot(box);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    box.remove();
+    vi.useRealTimers();
+  });
+
+  it("asks for the time window that was picked", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_800_000_000_000);
+    await show();
+    expect(api.agentDashboardSummary).toHaveBeenLastCalledWith({
+      since_ts: 1_800_000_000_000 - 86_400_000,
+      until_ts: null,
+      limit: 10_000,
+    });
+    await click(box.querySelector<HTMLInputElement>('input[value="all"]')!);
+    expect(api.agentDashboardSummary).toHaveBeenLastCalledWith(
+      expect.objectContaining({ since_ts: null }),
+    );
+  });
+
+  it("refreshes every 30 seconds while it can be seen", async () => {
+    vi.useFakeTimers();
+    await show();
+    expect(api.agentDashboardSummary).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(api.agentDashboardSummary).toHaveBeenCalledTimes(2);
+    expect(api.dbMaintenanceStats).toHaveBeenCalledTimes(2);
+    const visible = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("hidden");
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(api.agentDashboardSummary).toHaveBeenCalledTimes(2);
+    visible.mockRestore();
+    await act(async () =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    expect(api.agentDashboardSummary).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not let a slow older answer replace a newer one", async () => {
+    let answerFirst: (s: DashboardSummary) => void = () => {};
+    api.agentDashboardSummary.mockImplementationOnce(
+      () => new Promise((r) => (answerFirst = r)),
+    );
+    await show();
+    await click(box.querySelector<HTMLInputElement>('input[value="7d"]')!);
+    expect(box.querySelectorAll(".dashboard-bar-row")).toHaveLength(2);
+    await act(async () => answerFirst(emptySummary));
+    expect(box.querySelectorAll(".dashboard-bar-row")).toHaveLength(2);
+  });
+
+  it("says when the numbers could not be read", async () => {
+    api.agentDashboardSummary.mockRejectedValueOnce("db locked");
+    await show();
+    expect(error()).toBe("db locked");
+    await click(box.querySelector<HTMLElement>(".dashboard-refresh")!);
+    expect(error()).toBeUndefined();
+  });
+
+  it("sorts tool latency by the clicked column, by keyboard too", async () => {
+    await show();
+    const names = () =>
+      [...at("dashboard-latency").querySelectorAll("tbody tr")].map(
+        (r) => r.firstElementChild!.textContent,
+      );
+    const head = (i: number) =>
+      at("dashboard-latency").querySelectorAll("th")[i];
+    expect(names()).toEqual(["read_file", "run_shell"]);
+    await click(head(2));
+    expect(names()).toEqual(["run_shell", "read_file"]);
+    expect(head(2).getAttribute("aria-sort")).toBe("descending");
+    await act(async () => {
+      head(2).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+    });
+    expect(names()).toEqual(["read_file", "run_shell"]);
+    await click(head(0));
+    expect(head(0).getAttribute("aria-sort")).toBe("ascending");
+  });
+
+  it("optimizes at once, and rewrites the database after a confirmation", async () => {
+    const report = {
+      archive: { rows: 3 },
+      caps: { rows: 4 },
+      bytes_before: 4096,
+      bytes_after: 2048,
+      vacuumed: true,
+    };
+    api.dbMaintenanceVacuum.mockResolvedValueOnce(report);
+    api.dbMaintenanceRun.mockRejectedValueOnce("busy");
+    await show();
+    await click(at("storage-optimize"));
+    expect(error()).toBe("Optimize failed: busy");
+    await click(at("storage-vacuum"));
+    expect(api.dbMaintenanceVacuum).not.toHaveBeenCalled();
+    await click(at("storage-vacuum-confirm"));
+    expect(at("storage-last-report").textContent).toBe(
+      "Last pass: archived 3 · trimmed 4 · 4.0 KB → 2.0 KB (VACUUMed)",
+    );
+    expect(at("storage-vacuum")).not.toBeNull();
+    expect(api.dbMaintenanceStats).toHaveBeenCalledTimes(2);
+  });
+
+  it("lists how fast each model was, and opens the skills", async () => {
+    api.modelPerfSummary.mockResolvedValueOnce([
+      {
+        model: "llama3.2:3b",
+        backend: "ollama",
+        samples: 7,
+        avg_tok_per_sec: 41.26,
+        avg_ttft_ms: 1500,
+        last_ts: 1,
+      },
+    ]);
+    await show();
+    expect(
+      at("dashboard-model-perf").querySelector("tbody")!.textContent,
+    ).toBe("llama3.2:3b41.31.5s7");
+    await click(at("dashboard-open-claude-skills"));
+    await click(at("skills-panel"));
+    expect(at("skills-panel")).toBeNull();
   });
 });

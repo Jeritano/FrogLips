@@ -1,10 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(async () => "/tmp/work/frogs"),
 }));
+const { invoke } = vi.hoisted(() => ({
+  invoke: vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => false),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("../../lib/tauri-api", () => {
   return {
     api: {
@@ -36,12 +40,17 @@ vi.mock("../../lib/tauri-api", () => {
         },
       ]),
       ragDeleteCorpus: vi.fn(async () => undefined),
+      ragOpenHit: vi.fn(async () => undefined),
       agentWorkspaceStatus: vi.fn(async () => ({
         workspace_root: "/tmp/work",
       })),
     },
   };
 });
+
+(
+  globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { RagPanel } from "../RagPanel";
 
@@ -292,5 +301,131 @@ describe("RagPanel", () => {
     await act(async () => root.unmount());
     container.remove();
     if (previous) list.mockImplementation(previous);
+  });
+});
+
+describe("RagPanel actions", () => {
+  let box: HTMLDivElement;
+  let root: Root;
+  const at = <T extends Element = HTMLButtonElement>(id: string) =>
+    box.querySelector(`[data-testid="${id}"]`) as unknown as T;
+  const click = async (el: HTMLElement) => {
+    expect(el).toBeTruthy();
+    await act(async () => el.click());
+    await flush();
+  };
+  const type = async (el: HTMLInputElement | HTMLSelectElement, v: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(el),
+        "value",
+      )!.set!.call(el, v);
+      el.dispatchEvent(
+        new Event(el.tagName === "SELECT" ? "change" : "input", {
+          bubbles: true,
+        }),
+      );
+    });
+  };
+  const mocked = async () => {
+    const { api } = await import("../../lib/tauri-api");
+    return api as unknown as Record<string, ReturnType<typeof vi.fn>>;
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    box = document.body.appendChild(document.createElement("div"));
+    root = createRoot(box);
+    invoke.mockImplementation(async (cmd) =>
+      cmd === "rag_corpus_stale" ? true : 42,
+    );
+    await act(async () => root.render(<RagPanel />));
+    await flush();
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    box.remove();
+    invoke.mockImplementation(async () => false);
+  });
+
+  it("indexes a folder, says what it did and empties the form", async () => {
+    const api = await mocked();
+    await type(at<HTMLInputElement>("rag-name"), " demo-proj ");
+    await type(at<HTMLInputElement>("rag-root"), "/tmp/demo");
+    expect(at("rag-stale-demo-proj")).not.toBeNull();
+    await click(at("rag-ingest"));
+    expect(api.ragIngestFolder).toHaveBeenCalledWith(
+      "demo-proj",
+      "/tmp/demo",
+      undefined,
+    );
+    expect(box.querySelector('[role="status"]')!.textContent).toBe(
+      "Indexed 'demo-proj': 5/5 files → 12 chunks (1.0 KB) in 7 ms.",
+    );
+    expect(at<HTMLInputElement>("rag-name").value).toBe("");
+    expect(api.ragListCorpora).toHaveBeenCalledTimes(2);
+    expect(at("rag-stale-demo-proj")).toBeNull();
+  });
+
+  it("keeps the form when indexing fails, and says why", async () => {
+    const api = await mocked();
+    api.ragIngestFolder.mockRejectedValueOnce("no embedder");
+    await type(at<HTMLInputElement>("rag-name"), "x");
+    await type(at<HTMLInputElement>("rag-root"), "/tmp/x");
+    await click(at("rag-ingest"));
+    expect(box.querySelector('[role="alert"]')!.textContent).toBe(
+      "Ingest failed: no embedder",
+    );
+    expect(at<HTMLInputElement>("rag-name").value).toBe("x");
+    expect(at("rag-ingest").disabled).toBe(false);
+  });
+
+  it("marks a stale corpus until it is indexed again", async () => {
+    expect(at("rag-stale-demo-proj")).not.toBeNull();
+    await click(at("rag-reingest-demo-proj"));
+    expect(at("rag-stale-demo-proj")).toBeNull();
+    expect(box.querySelector('[role="status"]')!.textContent).toContain(
+      "Re-indexed 'demo-proj'",
+    );
+  });
+
+  it("rebuilds the keyword index of one corpus", async () => {
+    await click(at("rag-reindex-demo-proj"));
+    expect(invoke).toHaveBeenCalledWith("rag_rebuild_hybrid_index", {
+      name: "demo-proj",
+    });
+    expect(box.querySelector('[role="status"]')!.textContent).toBe(
+      "Rebuilt keyword index for 'demo-proj' (42 chunks).",
+    );
+  });
+
+  it("deletes a corpus after a second click only", async () => {
+    const api = await mocked();
+    const del = () =>
+      box.querySelector<HTMLButtonElement>('[aria-label*="demo-proj"]:last-child')!;
+    await click(del());
+    expect(api.ragDeleteCorpus).not.toHaveBeenCalled();
+    expect(del().textContent).toBe("Click again to confirm");
+    api.ragListCorpora.mockResolvedValueOnce([]);
+    await click(del());
+    expect(api.ragDeleteCorpus).toHaveBeenCalledWith("demo-proj");
+    expect(box.textContent).toContain("No corpora indexed yet");
+    expect(at("rag-query")).toBeNull();
+  });
+
+  it("opens a hit from the corpus it was found in", async () => {
+    const api = await mocked();
+    const corpus = box.querySelector("select")!;
+    await type(corpus, "demo-proj");
+    await type(at<HTMLInputElement>("rag-query"), "hello");
+    await click(at("rag-search-btn"));
+    await type(corpus, "");
+    await click(at("rag-hit-open-0"));
+    expect(api.ragOpenHit).toHaveBeenCalledWith("demo-proj", "x.ts");
+    api.ragOpenHit.mockRejectedValueOnce("gone");
+    await click(at("rag-hit-open-0"));
+    expect(box.querySelector('[role="alert"]')!.textContent).toBe(
+      "Open failed: gone",
+    );
   });
 });
