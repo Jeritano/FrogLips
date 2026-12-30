@@ -1,10 +1,11 @@
-import { memo, useMemo } from "react";
+import { memo } from "react";
 import {
-  nextFireFor,
   SCHEDULE_HINT,
+  schedulePastWarning,
   WEEKDAY_LABELS,
   type ScheduleMode,
 } from "./schedule";
+import { useNextFire } from "./useNextFire";
 import { useScheduleParts } from "./useScheduleParts";
 
 const MODES: Array<[ScheduleMode, string]> = [
@@ -24,12 +25,10 @@ const MODES: Array<[ScheduleMode, string]> = [
 export const SchedulePicker = memo(function SchedulePicker({
   schedule,
   error,
-  warning,
   onChange,
 }: {
   schedule: string | null;
   error: string | null;
-  warning: string | null;
   onChange: (schedule: string | null) => void;
 }) {
   const { parts, change, setMode, toggleDay, setRaw } = useScheduleParts(
@@ -37,11 +36,14 @@ export const SchedulePicker = memo(function SchedulePicker({
     onChange,
   );
 
-  // Computed next-fire instant for the CURRENT schedule string, recomputed when
-  // it changes. Shown beneath the picker so the user can confirm a daily/weekly/
-  // interval/one-shot fires when they expect. Pure local-time math (mirrors the
-  // Rust scheduler's wall clock); null = manual / past one-shot / nothing to show.
-  const nextFire = useMemo(() => nextFireFor(schedule), [schedule]);
+  // Shown beneath the picker so the user can confirm a daily/weekly/interval/
+  // one-shot fires when they expect. Pure local-time math (mirrors the Rust
+  // scheduler's wall clock); null = manual / past one-shot / nothing to show.
+  const nextFire = useNextFire(schedule);
+  // Soft, non-blocking notice for a past one-shot `at` datetime, not the
+  // `wf-field-error` (which gates Save): it just fires once on the next
+  // scheduler tick. Worked out here, so it is there as soon as the time passes.
+  const warning = error == null ? schedulePastWarning(schedule ?? "") : null;
 
   return (
     <div className="wf-field">
@@ -170,7 +172,7 @@ export const SchedulePicker = memo(function SchedulePicker({
           {error}
         </p>
       )}
-      {!error && warning && (
+      {warning && (
         <p className="wf-field-hint wf-sched-warn">{warning}</p>
       )}
       {/* Computed next-fire instant — shown for any valid non-manual schedule so

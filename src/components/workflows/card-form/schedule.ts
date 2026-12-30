@@ -139,7 +139,8 @@ export function schedulePastWarning(value: string): string | null {
     at.second,
   );
   if (Number.isNaN(dt.getTime())) return null;
-  return dt.getTime() < Date.now() ? PAST_AT_WARNING : null;
+  // From the moment itself on, where `nextFireFor` stops naming it.
+  return dt.getTime() <= Date.now() ? PAST_AT_WARNING : null;
 }
 
 /**
