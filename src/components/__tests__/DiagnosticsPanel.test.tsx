@@ -202,7 +202,7 @@ describe("DiagnosticsPanel", () => {
 
 describe("describeImport", () => {
   it("calls out held prompts and memories awaiting review", async () => {
-    const { describeImport } = await import("../DiagnosticsPanel");
+    const { describeImport } = await import("../diagnostics-panel/describe-import");
     const text = describeImport("/x.json", {
       conversations: 2,
       messages: 5,
