@@ -17,6 +17,7 @@ pub mod code;
 // commands that call it (commands/agent.rs) cfg-branch to an error elsewhere.
 #[cfg(target_os = "macos")]
 pub mod computer;
+pub mod covered;
 pub mod extras;
 pub mod format;
 pub mod fs;

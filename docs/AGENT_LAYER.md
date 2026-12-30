@@ -561,6 +561,16 @@ Beyond the path sandbox, the agent's authorization layer enforces:
   stay inactive until the window has been shown with no pointer, wheel or key
   input for a short time; earlier input restarts the wait, choices are cleared
   when it arms, and scrolling before then does not count as reading.
+- **A window over a request holds its answer back.** Agent commands may open
+  windows (GUI builds, tests and games need to), so the approval window asks
+  `agent_request_cover` (`agent/covered.rs`) every 400 ms, and again when Allow
+  is clicked, whether a drawn window of a process in the agent's sandbox lies
+  in front of Froglips and over the request. While one does, Allow is inactive
+  and the request names the program and offers to stop it (`agent_stop_cover`,
+  which stops only a process in that sandbox); Deny always works. Native
+  questions (`mcp/confirm.rs`) are asked again when the yes came with such a
+  window over them. Windows of other programs do not count, and neither does
+  anything when the window list cannot be read or takes over a second.
 - **Body-bearing `http_request` is elevated risk** — no advance approval or
   policy covers it, so in chat it asks every time; a Flow card with
   auto-approve on approves it itself (see the Flow approval rule below).

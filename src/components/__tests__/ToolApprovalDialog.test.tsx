@@ -10,6 +10,7 @@ vi.mock("../../lib/tauri-api", () => ({ api: {} }));
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { APPROVAL_ARM_MS, DIFF_COLOR_MAX, ToolApprovalDialog } from "../ToolApprovalDialog";
+import { COVER_CHECK_MS } from "../../lib/request-cover";
 import { useApprovalQueue, type ApprovalQueue } from "../../hooks/useApprovalQueue";
 import { api } from "../../lib/tauri-api";
 import type { ConfirmDecision } from "../../lib/agent-loop/types";
@@ -133,6 +134,80 @@ describe("ToolApprovalDialog", () => {
     expect(allow().disabled).toBe(false);
     await act(async () => allow().click());
     expect(decision).toMatchObject({ approve: true, reason: "user_allow" });
+  });
+
+  it("is not answered while a program the agent started has a window over it", async () => {
+    const native = api as unknown as Record<string, unknown>;
+    let over: { pid: number; name: string } | null = { pid: 7, name: "py\u202Ethon3" };
+    native.agentRequestCover = vi.fn(async () => over);
+    native.agentStopCover = vi.fn(async () => {
+      over = null;
+      return true;
+    });
+    try {
+      const { queue } = mount();
+      let decision: ConfirmDecision | null = null;
+      act(() => {
+        void queue()
+          .request("applescript_run", { script: "beep" }, "normal")
+          .then((d) => (decision = d));
+      });
+      await act(() => vi.advanceTimersByTimeAsync(APPROVAL_ARM_MS * 3));
+      expect(allow().disabled).toBe(true);
+      const shown = q('[data-testid="agent-confirm-cover"]')!;
+      expect(shown.textContent).toContain("py⟦RLO⟧thon3");
+
+      // The user stops the program; Allow comes back after the usual wait.
+      await act(async () => q('[data-testid="agent-confirm-stop-cover"]')!.click());
+      expect(native.agentStopCover).toHaveBeenCalledWith(7);
+      expect(q('[data-testid="agent-confirm-cover"]')).toBeNull();
+      expect(allow().disabled).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(APPROVAL_ARM_MS));
+      expect(allow().disabled).toBe(false);
+
+      // A window put there just before the click is seen by the last look.
+      over = { pid: 8, name: "game" };
+      await act(async () => allow().click());
+      expect(decision).toBeNull();
+      expect(allow().disabled).toBe(true);
+      // Moved away: the user answers.
+      over = null;
+      await act(() => vi.advanceTimersByTimeAsync(COVER_CHECK_MS));
+      await act(() => vi.advanceTimersByTimeAsync(APPROVAL_ARM_MS));
+      await act(async () => allow().click());
+      expect(decision).toMatchObject({ approve: true, reason: "user_allow" });
+    } finally {
+      delete native.agentRequestCover;
+      delete native.agentStopCover;
+    }
+  });
+
+  it("can be answered when nobody can say what is over it, and always denied", async () => {
+    const native = api as unknown as Record<string, unknown>;
+    // The look never ends.
+    native.agentRequestCover = vi.fn(() => new Promise(() => {}));
+    try {
+      const { queue } = mount();
+      const got: boolean[] = [];
+      const ask = () =>
+        act(() => {
+          void queue()
+            .request("task_create", { command: "make" }, "normal")
+            .then((d) => got.push(d.approve));
+        });
+      ask();
+      await act(() => vi.advanceTimersByTimeAsync(APPROVAL_ARM_MS));
+      await act(async () => allow().click());
+      await act(() => vi.advanceTimersByTimeAsync(1100));
+      expect(got).toEqual([true]);
+      native.agentRequestCover = vi.fn(async () => ({ pid: 7, name: "game" }));
+      ask();
+      await act(() => vi.advanceTimersByTimeAsync(APPROVAL_ARM_MS));
+      await act(async () => q('[data-testid="agent-confirm-deny"]')!.click());
+      expect(got).toEqual([true, false]);
+    } finally {
+      delete native.agentRequestCover;
+    }
   });
 
   it("is not answered by a click next to it, only by a button or Escape", async () => {

@@ -1652,6 +1652,43 @@ pub async fn agent_full_access_stop(
     }
 }
 
+/// The program an agent's command started that has a window over an approval
+/// request in this window, or None. `left`, `top`, `width` and `height` are
+/// the request's place as parts (0 to 1) of the page.
+#[tauri::command]
+pub async fn agent_request_cover(
+    window: tauri::WebviewWindow,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) -> Option<agent::covered::Cover> {
+    use agent::covered::{question_cover, Area};
+    let scale = window.scale_factor().ok()?;
+    let area = |at: tauri::PhysicalPosition<i32>, size: tauri::PhysicalSize<u32>| Area {
+        x: f64::from(at.x) / scale,
+        y: f64::from(at.y) / scale,
+        width: f64::from(size.width) / scale,
+        height: f64::from(size.height) / scale,
+    };
+    let frame = area(window.outer_position().ok()?, window.outer_size().ok()?);
+    let page = area(window.inner_position().ok()?, window.inner_size().ok()?);
+    let question = Area {
+        x: page.x + left * page.width,
+        y: page.y + top * page.height,
+        width: width * page.width,
+        height: height * page.height,
+    };
+    question_cover(&frame, &question)
+}
+
+/// Stop the program [`agent_request_cover`] named, when the user presses the
+/// button for it. A program outside the agent's sandbox is left alone.
+#[tauri::command]
+pub fn agent_stop_cover(pid: i32) -> bool {
+    agent::covered::stop(pid)
+}
+
 /// Whether a command only reads in the workspace, so it may run without
 /// asking with `read_only` set in its options.
 #[tauri::command(async)]

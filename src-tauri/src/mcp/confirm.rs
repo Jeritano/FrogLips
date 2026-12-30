@@ -1,7 +1,11 @@
 //! Native yes/no questions the webview cannot answer for the user.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use tauri::Manager;
+
+use crate::agent::covered::Cover;
 
 /// Label of the safe choice. It is the first button, so Return picks it.
 pub(crate) const CANCEL: &str = "Cancel";
@@ -786,10 +790,50 @@ pub(crate) fn credential_summary(v: &str) -> String {
     )
 }
 
+/// How often a question on screen is checked for a window over it.
+const COVER_CHECK: Duration = Duration::from_millis(300);
+
+/// Wait for the answer of the question on screen. Also returns the program an
+/// agent's command started, when `cover`, asked every `check`, found its
+/// window over the question within five checks of the answer: a program could
+/// take its window away as the button is pressed.
+async fn answered<T>(
+    answer: impl std::future::Future<Output = T>,
+    check: Duration,
+    cover: impl Fn() -> Option<Cover>,
+) -> (T, Option<Cover>) {
+    let mut last: Option<(Instant, Cover)> = None;
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            a = &mut answer => {
+                let counts = last.filter(|(at, _)| at.elapsed() < check * 5);
+                return (a, counts.map(|(_, c)| c));
+            }
+            () = tokio::time::sleep(check) => {
+                if let Some(c) = cover() {
+                    last = Some((Instant::now(), c));
+                }
+            }
+        }
+    }
+}
+
+/// `message` with a first paragraph saying why it is asked again.
+fn asked_again(c: &Cover, message: &str) -> String {
+    format!(
+        "Your answer was not used: a window of {}, a program the agent started (process {}), \
+         was over this question. Move or close that window, or stop the agent's task in Froglips, then answer.\n\n{message}",
+        shown(&c.name),
+        c.pid
+    )
+}
+
 /// Ask in a native warning dialog whose default button is Cancel. Only a press
 /// of the accepting button is a yes: Cancel, Return, closing the dialog and
 /// any failure of the alert are a no, and a question that cannot be shown
-/// whole is not asked.
+/// whole is not asked. A yes given while a window of a program the agent
+/// started lay over the question is not used; the question is asked again.
 pub(crate) async fn ask(
     app: &tauri::AppHandle,
     title: &str,
@@ -800,14 +844,29 @@ pub(crate) async fn ask(
         return false;
     }
     let _shown = Shown::start();
-    let result = rfd::AsyncMessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title(title)
-        .set_description(message)
-        .set_buttons(buttons(accept))
-        .show()
-        .await;
-    accepted(&result, accept)
+    let mut text = message.clone();
+    loop {
+        let question = rfd::AsyncMessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(text)
+            .set_buttons(buttons(accept))
+            .show();
+        let (result, covered) =
+            answered(question, COVER_CHECK, crate::agent::covered::alert_cover).await;
+        if !accepted(&result, accept) {
+            return false;
+        }
+        let Some(c) = covered else {
+            return true;
+        };
+        let again = asked_again(&c, &message);
+        text = if fits(title, &again, room(app)).is_ok() {
+            again
+        } else {
+            message.clone()
+        };
+    }
 }
 
 #[cfg(test)]
@@ -823,6 +882,40 @@ mod tests {
             }
             _ => panic!("unexpected button set"),
         }
+    }
+
+    /// An answer counts unless a window lay over the question just before it.
+    #[tokio::test]
+    async fn an_answer_to_a_covered_question_is_told_apart() {
+        let fake = || Cover {
+            pid: 7,
+            name: "python3".into(),
+        };
+        // Covered until `until` milliseconds, answered after 900.
+        let ask = |until: u64| async move {
+            let start = Instant::now();
+            let wait = async {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                "yes"
+            };
+            answered(wait, Duration::from_millis(40), || {
+                (start.elapsed() < Duration::from_millis(until)).then(fake)
+            })
+            .await
+        };
+        assert_eq!(ask(0).await, ("yes", None));
+        assert_eq!(ask(300).await, ("yes", None));
+        assert_eq!(ask(860).await, ("yes", Some(fake())));
+        assert_eq!(ask(5000).await, ("yes", Some(fake())));
+        let again = asked_again(
+            &Cover {
+                pid: 7,
+                name: "Safari\u{202e}".into(),
+            },
+            "Run it?",
+        );
+        assert!(again.ends_with("\n\nRun it?"), "{again}");
+        assert!(again.contains("\\u{202e}"), "{again}");
     }
 
     #[test]

@@ -280,6 +280,7 @@ import type {
   ClaudeSkillRow,
   ClaudeSkillSummary,
   BrowserNavigateResult,
+  RequestCover,
   BrowserOkResult,
   BrowserScreenshotResult,
   BrowserTextResult,
@@ -1396,6 +1397,15 @@ export const api = {
       path,
       approval: await mintApproval("agent_format_code", { path }),
     }),
+
+  /** The program an agent's command started that has a window over an
+   *  approval request, or null. The request's place is given as parts (0 to 1)
+   *  of the page. */
+  agentRequestCover: (left: number, top: number, width: number, height: number) =>
+    invoke<RequestCover | null>("agent_request_cover", { left, top, width, height }),
+  /** Stop the program `agentRequestCover` named; false when it is not one an
+   *  agent's command started. */
+  agentStopCover: (pid: number) => invoke<boolean>("agent_stop_cover", { pid }),
 
   // Browser automation
   agentBrowserNavigate: async (url: string, stayOnHost = false, localApp = false) =>

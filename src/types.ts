@@ -358,6 +358,14 @@ export interface HttpResp {
   redirect_to?: string;
 }
 
+/** A program an agent's command started that has a window over an approval
+ *  request. */
+export interface RequestCover {
+  pid: number;
+  /** The name macOS gives the program; the program chose it. */
+  name: string;
+}
+
 export interface BrowserNavigateResult {
   status: number;
   title: string;

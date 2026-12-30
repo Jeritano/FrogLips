@@ -23,9 +23,12 @@ import {
   describeOrigin,
   revealHidden,
 } from "../lib/agent-loop/approval-view";
+import { revealedLabels } from "../lib/hidden-text";
 import type { ApprovalRequest } from "../hooks/useApprovalQueue";
 import { requestAttentionIfAway } from "../lib/attention";
+import type { RequestCover } from "../types";
 import { api } from "../lib/tauri-api";
+import { COVER_CHECK_MS, windowOver } from "../lib/request-cover";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 /** How long Allow and every choice stay inactive after a request appears, or
@@ -65,10 +68,11 @@ const PERSON_INPUT = ["wheel", "touchstart", "touchmove", "keydown", "pointerdow
 /**
  * False until the request has been on screen for {@link APPROVAL_ARM_MS} with
  * no pointer, wheel, touch or key input anywhere in the window; input that
- * arrives earlier starts the wait again. `onArm` runs just before it turns
- * true. The ref is true from the same moment, for event handlers.
+ * arrives earlier starts the wait again. False again while `held`; the wait
+ * then starts anew. `onArm` runs just before it turns true. The ref is true
+ * from the same moment, for event handlers.
  */
-function useArmed(onArm: () => void): [boolean, RefObject<boolean>] {
+function useArmed(onArm: () => void, held: boolean): [boolean, RefObject<boolean>] {
   const [armed, setArmed] = useState(false);
   const armedRef = useRef(false);
   const onArmRef = useRef(onArm);
@@ -76,6 +80,7 @@ function useArmed(onArm: () => void): [boolean, RefObject<boolean>] {
     onArmRef.current = onArm;
   });
   useEffect(() => {
+    if (held) return;
     const arm = () => {
       onArmRef.current();
       armedRef.current = true;
@@ -92,9 +97,42 @@ function useArmed(onArm: () => void): [boolean, RefObject<boolean>] {
     return () => {
       clearTimeout(timer);
       for (const t of PERSON_INPUT) document.removeEventListener(t, restart, { capture: true });
+      armedRef.current = false;
+      setArmed(false);
     };
-  }, []);
+  }, [held]);
   return [armed, armedRef];
+}
+
+/**
+ * The program an agent's command started that has a window over the request,
+ * looked for as long as the request is open: the person may then be reading
+ * something else than what they would allow. `look` looks once more at once.
+ */
+function useCover(
+  bodyRef: RefObject<HTMLDivElement | null>,
+): [RequestCover | null, () => Promise<RequestCover | null>] {
+  const [cover, setCover] = useState<RequestCover | null>(null);
+  const look = useCallback(async () => {
+    const box = bodyRef.current?.closest('[role="dialog"]');
+    const found = box ? await windowOver(box) : null;
+    setCover((was) => (was?.pid === found?.pid && was?.name === found?.name ? was : found));
+    return found;
+  }, [bodyRef]);
+  useEffect(() => {
+    let open = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const next = async () => {
+      await look();
+      if (open) timer = setTimeout(() => void next(), COVER_CHECK_MS);
+    };
+    void next();
+    return () => {
+      open = false;
+      clearTimeout(timer);
+    };
+  }, [look]);
+  return [cover, look];
 }
 
 /**
@@ -270,7 +308,8 @@ interface Props {
  * The approval window for one tool call. It shows every argument the call
  * runs with, in full, with hidden characters named, and who asked. Allow and
  * every choice become active after a short delay with no input, and Allow only
- * once the person has scrolled every scrolling part of the window to its end.
+ * once the person has scrolled every scrolling part of the window to its end
+ * and while no program the agent started has a window over the request.
  * Every choice is off when the window becomes active. Mount it with
  * `key={request.id}` so each request starts with fresh choices.
  */
@@ -289,18 +328,19 @@ export function ToolApprovalDialog({
   const [rememberPrefix, setRememberPrefix] = useState(false);
   const [trustRun, setTrustRun] = useState(false);
   const [allowHost, setAllowHost] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [cover, lookForCover] = useCover(bodyRef);
   // Nothing chosen before the window armed survives it.
   const [armed, armedRef] = useArmed(() => {
     setDestructiveAck(false);
     setRememberPrefix(false);
     setTrustRun(false);
     setAllowHost(false);
-  });
+  }, cover != null);
   /** A choice changes only once the window is armed. */
   const choose = (set: (v: boolean) => void) => (e: { target: { checked: boolean } }) => {
     if (armedRef.current) set(e.target.checked);
   };
-  const bodyRef = useRef<HTMLDivElement>(null);
   const denyRef = useRef<HTMLButtonElement>(null);
   const unread = useUnreadContent(bodyRef, armedRef);
   const app = useAppLookup(toolName === "open_app" ? String(args.name ?? "") : null);
@@ -337,8 +377,16 @@ export function ToolApprovalDialog({
   const blocked =
     !armed || (risk === "destructive" && !destructiveAck) || unread || finding;
 
-  const decide = (approve: boolean) => {
-    if (approve && (blocked || !armedRef.current)) return;
+  // True while an Allow looks for a cover one last time.
+  const looking = useRef(false);
+  const decide = async (approve: boolean) => {
+    if (approve) {
+      if (blocked || !armedRef.current || looking.current) return;
+      looking.current = true;
+      const covered = await lookForCover();
+      looking.current = false;
+      if (covered) return;
+    }
     onDecide({
       approve,
       remember: approve && rememberPrefix,
@@ -355,7 +403,7 @@ export function ToolApprovalDialog({
       ariaLabel={`Confirm tool ${toolName}`}
       data-testid="agent-confirm-modal"
       boxClassName={`risk-${look}`}
-      onDismiss={() => decide(false)}
+      onDismiss={() => void decide(false)}
       outsideClickDismisses={false}
       autoFocus={false}
       bodyRef={bodyRef}
@@ -378,10 +426,12 @@ export function ToolApprovalDialog({
         <>
           {(!armed || unread || finding) && (
             <span className="agent-confirm-hold" data-testid="agent-confirm-hold">
-              {unread
-                ? "Scroll to the end to enable Allow"
-                : finding
-                  ? "Finding the app…"
+              {cover
+                ? "Another window covers this"
+                : unread
+                  ? "Scroll to the end to enable Allow"
+                  : finding
+                    ? "Finding the app…"
                   : "Read the request first"}
             </span>
           )}
@@ -389,14 +439,14 @@ export function ToolApprovalDialog({
             ref={denyRef}
             data-testid="agent-confirm-deny"
             className="agent-confirm-deny"
-            onClick={() => decide(false)}
+            onClick={() => void decide(false)}
           >
             Deny
           </button>
           <button
             data-testid="agent-confirm-allow"
             className="agent-confirm-allow"
-            onClick={() => decide(true)}
+            onClick={() => void decide(true)}
             disabled={blocked}
           >
             Allow
@@ -404,6 +454,29 @@ export function ToolApprovalDialog({
         </>
       }
     >
+      {cover && (
+        <div className="agent-risk-warning" role="alert" data-testid="agent-confirm-cover">
+          A window of{" "}
+          <strong>
+            <Revealed text={cover.name || "an unnamed program"} />
+          </strong>
+          , which the agent started, is over this request, so part of what you see
+          may not be the request. Move or close that window to answer, or stop the
+          program.{" "}
+          <button
+            type="button"
+            data-testid="agent-confirm-stop-cover"
+            onClick={() =>
+              void api
+                .agentStopCover(cover.pid)
+                .catch(() => false)
+                .then(lookForCover)
+            }
+          >
+            Stop {revealedLabels(cover.name || "the program")}
+          </button>
+        </div>
+      )}
       {context?.fullAccessStop && (
         <div className="agent-confirm-note" data-testid="agent-confirm-full-access">
           {STOP_TEXT[context.fullAccessStop]}

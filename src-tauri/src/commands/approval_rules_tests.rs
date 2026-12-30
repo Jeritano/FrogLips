@@ -47,6 +47,7 @@ const NO_APPROVAL: [(&str, &[&str]); 4] = [
             "agent_classify_http",
             "agent_full_access_stop",
             "agent_shell_reads_only",
+            "agent_request_cover",
             "agent_sandbox_status",
             "agent_write_folders_list",
             "agent_get_workspace",
@@ -89,6 +90,7 @@ const NO_APPROVAL: [(&str, &[&str]); 4] = [
         "called by the app's own screens; no tool offers it to a model",
         &[
             "agent_set_workspace",
+            "agent_stop_cover",
             "agent_write_folders_add",
             "agent_write_folders_remove",
             "agent_audit_purge",

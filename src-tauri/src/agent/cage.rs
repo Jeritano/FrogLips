@@ -131,6 +131,11 @@ fn carries(pid: libc::pid_t, name: &str) -> bool {
     check(name) == Some(true) && check(MARK_PROBE) == Some(false)
 }
 
+/// Whether `pid` runs in the sandbox of an agent command or a model server.
+pub(crate) fn is_caged(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| carries(p, MARK_ALL))
+}
+
 /// Every process id on this Mac but this one.
 fn all_pids() -> Vec<libc::pid_t> {
     // SAFETY: a null buffer asks for the count only.

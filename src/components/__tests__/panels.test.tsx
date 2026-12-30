@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
       name: "s",
       description: "d",
       body_md: "b",
+      source_path: "/f",
       allowed_tools: null,
       content_sha256: "h",
       existing: null,
