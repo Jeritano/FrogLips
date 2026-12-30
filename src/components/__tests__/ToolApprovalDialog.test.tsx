@@ -585,8 +585,7 @@ describe("ToolApprovalDialog scrolling", () => {
   it("keeps the body from scrolling sideways, with room for its scroll bar", () => {
     const css = readFileSync("src/styles/panels.css", "utf8");
     const rule = /\.agent-confirm-body \{([^}]*)\}/.exec(css)![1];
-    expect(rule).toMatch(/overflow-x: hidden;/);
-    expect(rule).toMatch(/overflow-y: auto;/);
+    expect(rule).toMatch(/overflow: hidden auto;/);
     expect(rule).toMatch(/scrollbar-gutter: stable;/);
   });
 

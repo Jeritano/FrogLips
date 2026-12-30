@@ -129,7 +129,8 @@ const CHUNK_BUDGETS = [
   // export menu and message list.
   // 485→495 KB (v0.14.42): ~486 KB. Drawing a long reply in finished parts
   // instead of from the start each time, and fixes on the chat path.
-  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 495 * KB },
+  // 495→500 KB in v0.14.43: Full access, context size and thinking level.
+  { prefix: "ChatWindow-", label: "lazy chat window", maxBytes: 500 * KB },
 ];
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
