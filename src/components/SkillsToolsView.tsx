@@ -45,6 +45,7 @@ import type {
   McpToolReview,
 } from "../types";
 import { VisibleText } from "./VisibleText";
+import { revealedLabels } from "../lib/hidden-text";
 import { isBackdropClick } from "../lib/backdrop";
 
 /* ── Skills & Tools hub ───────────────────────────────────────────────────
@@ -463,7 +464,9 @@ function SkillsTab({
                           </span>
                         )}
                       </div>
-                      <div className="st-row-desc">{s.description}</div>
+                      <div className="st-row-desc">
+                        <VisibleText text={s.description} />
+                      </div>
                     </div>
                     <div className="st-row-actions">
                       <button
@@ -549,8 +552,8 @@ function SkillBodyViewer({
         <div className="cs-body-meta">
           <div className="cs-body-meta-row">
             <span className="cs-body-meta-label">Source:</span>
-            <code className="cs-body-meta-path" title={skill.source_path}>
-              {skill.source_path}
+            <code className="cs-body-meta-path" title={revealedLabels(skill.source_path)}>
+              <VisibleText text={skill.source_path} />
             </code>
           </div>
         </div>

@@ -79,7 +79,8 @@ export function SkillImportReview({
   const hiddenCount = useMemo(
     () =>
       countHiddenChars(preview?.body_md ?? "") +
-      countHiddenChars(preview?.description ?? ""),
+      countHiddenChars(preview?.description ?? "") +
+      countHiddenChars(preview?.source_path ?? ""),
     [preview],
   );
   const toolsLabel = (t: string[] | null) =>
@@ -141,6 +142,12 @@ export function SkillImportReview({
           <>
             <div className="cs-body-meta">
               <div className="cs-body-meta-row">
+                <span className="cs-body-meta-label">Folder:</span>
+                <span data-testid="skill-review-folder">
+                  <VisibleText text={preview.source_path} />
+                </span>
+              </div>
+              <div className="cs-body-meta-row">
                 <span className="cs-body-meta-label">Description:</span>
                 <span data-testid="skill-review-description">
                   <VisibleText text={preview.description} />
@@ -156,11 +163,14 @@ export function SkillImportReview({
               )}
               <div className="cs-body-meta-row">
                 <span className="cs-body-meta-label">
-                  Tools: {toolsLabel(preview.allowed_tools)}
+                  Tools: <VisibleText text={toolsLabel(preview.allowed_tools)} />
                   {existing &&
-                  toolsLabel(oldTools) !== toolsLabel(preview.allowed_tools)
-                    ? ` (was: ${toolsLabel(oldTools)})`
-                    : ""}
+                  toolsLabel(oldTools) !== toolsLabel(preview.allowed_tools) ? (
+                    <>
+                      {" "}
+                      (was: <VisibleText text={toolsLabel(oldTools)} />)
+                    </>
+                  ) : null}
                 </span>
               </div>
               <div className="cs-body-meta-note">
@@ -172,9 +182,9 @@ export function SkillImportReview({
               </div>
               {hiddenCount > 0 && (
                 <div className="cs-body-meta-note" role="note" data-testid="skill-review-hidden">
-                  The text holds {hiddenCount} hidden character{hiddenCount === 1 ? "" : "s"} (invisible,
-                  direction or control marks), marked below. They are removed before the agent
-                  reads the skill.
+                  The skill holds {hiddenCount} hidden character{hiddenCount === 1 ? "" : "s"} (invisible,
+                  direction or control marks), marked where they are. They are removed before the
+                  agent reads the skill, its folder&apos;s name included.
                 </div>
               )}
             </div>

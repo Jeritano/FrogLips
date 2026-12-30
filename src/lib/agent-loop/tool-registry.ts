@@ -4639,11 +4639,12 @@ export const TOOL_REGISTRY: ToolDescriptor[] = [
         return JSON.stringify({
           ok: true,
           name: row.name,
-          description: row.description,
-          // As on the pinned path: the model reads what the reviewer saw.
+          // As on the pinned path: the model reads what the reviewer saw. The
+          // skill's maker chose its folder's name too.
+          description: stripHiddenChars(row.description),
           body: stripHiddenChars(row.body_md),
           allowed_tools: allowedTools,
-          source_path: row.source_path,
+          source_path: stripHiddenChars(row.source_path),
         });
       },
     },
