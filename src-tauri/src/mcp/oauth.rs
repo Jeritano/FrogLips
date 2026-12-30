@@ -19,7 +19,10 @@
 //!      renews it later.
 //!
 //! When the MCP server itself is public, nothing it advertises may point the
-//! app at loopback or local-network addresses.
+//! app at loopback or local-network addresses. Behind a proxy that looks names
+//! up itself this app cannot see where a name leads, so sign-in metadata at
+//! another site is then read only through Tor or a proxy the user confirmed
+//! cannot reach the local network, as for web tools.
 //!
 //! Tokens never touch the webview — the caller persists them in the local
 //! secret store and the remote transport sends them as `Authorization: Bearer`.
@@ -212,6 +215,21 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     super::read_json_capped(r, super::MAX_RESULT_BYTES).await
 }
 
+/// Err when the sign-in address `named`, which the public server at `server`
+/// supplied, may lead into the proxy's own network. The user chose the server's
+/// own site; another one is read before the user is asked about it.
+async fn check_named_site(named: &url::Url, server: &str, scope: AddrScope) -> Result<()> {
+    let host = named.host_str().unwrap_or_default();
+    // An address was checked as it stands; only a name can lead elsewhere.
+    let is_name = matches!(named.host(), Some(url::Host::Domain(_)));
+    if scope == AddrScope::AllowLocal || !is_name || same_site(host, &host_only(server)) {
+        return Ok(());
+    }
+    crate::net::ensure_proxy_confined()
+        .await
+        .map_err(|e| anyhow!("this server's sign-in is at another site, {host}: {e}"))
+}
+
 /// Discover the authorization-server endpoints for an MCP server URL.
 async fn discover(server_url: &str) -> Result<Discovery> {
     let origin = origin_of(server_url).context("server url has no origin")?;
@@ -244,6 +262,7 @@ async fn discover(server_url: &str) -> Result<Discovery> {
         .and_then(|v| v.into_iter().next())
         .unwrap_or_else(|| origin.clone());
     let as_url = parse_issuer(&as_raw, addr_scope)?;
+    check_named_site(&as_url, server_url, addr_scope).await?;
 
     // 2. Authorization-server metadata. RFC 8414 §3.3: metadata whose
     //    `issuer` differs from the server it was fetched for is not used.
@@ -809,6 +828,74 @@ mod tests {
         assert!(urls.contains(
             &"https://auth.example/tenant1/.well-known/openid-configuration".to_string()
         ));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_site_the_server_names_waits_for_a_proxy_that_stays_off_the_local_network() {
+        use crate::net::test_support::{response, FakeServer};
+        // An http proxy, which looks names up itself and is not Tor. The
+        // server names a site that may be on the proxy's own network.
+        let proxy = FakeServer::start(|req| {
+            if req.starts_with("GET http://mcp.invalid/") {
+                let doc = br#"{"authorization_servers":["https://jira.corp.invalid/x"]}"#;
+                response("200 OK", doc)
+            } else {
+                response("502 Bad Gateway", b"")
+            }
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{}", proxy.port);
+        crate::net::set_proxy(Some(url.clone()));
+        let asked_for_jira = || proxy.requests().iter().any(|r| r.contains("jira.corp"));
+
+        let err = discover("http://mcp.invalid/mcp").await.err().unwrap();
+        let err = err.to_string();
+        assert!(
+            err.contains("jira.corp.invalid") && err.contains("Privacy panel"),
+            "{err}"
+        );
+        assert!(!asked_for_jira());
+
+        // Confirmed by the user: the site is asked.
+        crate::net::set_confirmed_proxy(Some(url));
+        assert!(discover("http://mcp.invalid/mcp").await.is_err());
+        assert!(asked_for_jira());
+        crate::net::set_confirmed_proxy(None);
+
+        // The server's own site needs no confirmation, and neither does an
+        // address or a server on this Mac.
+        for (named, server, scope) in [
+            (
+                "https://mcp.invalid",
+                "https://mcp.invalid/mcp",
+                AddrScope::PublicOnly,
+            ),
+            (
+                "https://auth.mcp.invalid",
+                "https://mcp.invalid",
+                AddrScope::PublicOnly,
+            ),
+            (
+                "https://93.184.216.34",
+                "https://mcp.invalid",
+                AddrScope::PublicOnly,
+            ),
+            (
+                "https://sso.corp.invalid",
+                "http://127.0.0.1:9",
+                AddrScope::AllowLocal,
+            ),
+        ] {
+            let named = url::Url::parse(named).unwrap();
+            assert!(check_named_site(&named, server, scope).await.is_ok());
+        }
+        crate::net::set_proxy(None);
+        let named = url::Url::parse("https://jira.corp.invalid").unwrap();
+        assert!(
+            check_named_site(&named, "https://mcp.invalid", AddrScope::PublicOnly)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

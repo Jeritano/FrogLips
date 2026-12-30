@@ -94,8 +94,8 @@ pub async fn ensure_proxy_confined() -> Result<(), String> {
         )),
         ProxyKind::Other => Err(format!(
             "the proxy {} is not Tor, so Froglips cannot tell whether a site leads back into \
-             your local network. To use web tools with it, open the Privacy panel and confirm \
-             that this proxy cannot reach your local network",
+             your local network. To use it for web tools and for MCP sign-in at another site, open \
+             the Privacy panel and confirm that this proxy cannot reach your local network",
             proxy_label(&url)
         )),
     }
@@ -106,6 +106,10 @@ fn confirmed() -> bool {
 }
 
 async fn probe(url: &str) -> ProxyKind {
+    // No request goes out through an address the clients cannot read.
+    if !super::client_takes(url) {
+        return ProxyKind::Down;
+    }
     let Some((scheme, host, port)) = url::Url::parse(url).ok().and_then(|u| {
         let host = u.host_str()?.trim_matches(['[', ']']).to_string();
         Some((u.scheme().to_string(), host, u.port_or_known_default()?))
