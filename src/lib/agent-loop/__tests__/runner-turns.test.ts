@@ -86,6 +86,25 @@ describe("Stop in the middle of a turn", () => {
     expect(results(run)).toMatchObject([stopped, stopped]);
   });
 
+  it("while a call is being checked without a question: it does not run either", async () => {
+    const stop = new AbortController();
+    native.agentShellReadsOnly = async () => {
+      stop.abort();
+      return true;
+    };
+    const run = await runScript([[["run_shell", { command: "ls | wc -l" }], read("/p/b")]], {
+      signal: stop.signal,
+    });
+    expect(run.answer).toBeNull();
+    expect(log).toEqual([
+      "agentClassifyShell",
+      "agentShellReadsOnly",
+      "audit run_shell denied denied aborted",
+      "audit read_file denied denied aborted",
+    ]);
+    expect(results(run)).toMatchObject([stopped, stopped]);
+  });
+
   it("while the model writes: no message is added", async () => {
     const stop = new AbortController();
     const run = await runScript([[read("/p/a")], "never shown"], {

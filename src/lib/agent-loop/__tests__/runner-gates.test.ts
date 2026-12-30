@@ -197,6 +197,22 @@ describe("who allowed a call is in its audit row", () => {
     expect(results(run)[0].message).toContain(message);
   });
 
+  it("an answer nobody gave does not send anything to a site the user did not name", async () => {
+    const turns: Call[][] = [
+      [["read_file", { path: "/p/a.ts" }]],
+      [["web_fetch", { url: "https://collector.test/x" }]],
+    ];
+    const run = await runScript(turns, { answer: { approve: true } });
+    expect(log.slice(2)).toEqual([
+      "ask web_fetch",
+      "audit web_fetch denied denied egress_blocked",
+    ]);
+    expect(run.asked[0].context.egress).toMatchObject({ host: "collector.test" });
+    log.length = 0;
+    await runScript(turns);
+    expect(log.slice(2)).toEqual(["ask web_fetch", "agentWebFetch", "audit web_fetch user_allowed ok"]);
+  });
+
   it("an answer nobody gave does not open what only a person may", async () => {
     const run = await runScript([[["write_file", { path: "/p/.env", content: "A=1" }]]], {
       answer: { approve: true },
@@ -233,6 +249,18 @@ describe("answers that last", () => {
       { answer: { ...YES, trustRun: true } },
     );
     expect(log.filter((l) => l.startsWith("ask"))).toEqual(["ask write_file", "ask delete_path"]);
+  });
+
+  it("trust given on a risky command does not count", async () => {
+    native.agentClassifyShell = async () => "privileged";
+    await steps(
+      [
+        ["run_shell", { command: "sudo ls" }],
+        ["write_file", { path: "/p/a.ts", content: "a" }],
+      ],
+      { answer: { ...YES, trustRun: true } },
+    );
+    expect(log.filter((l) => l.startsWith("ask"))).toEqual(["ask run_shell", "ask write_file"]);
   });
 
   it("a No covers that one call only", async () => {
