@@ -91,7 +91,7 @@ const NEW_ENV_NOTE =
 const USE_MAC_PARAMETER = {
   type: "boolean",
   description:
-    "Set true ONLY when the command itself must use disks or disk images (hdiutil, diskutil, mount), the clipboard (pbcopy, pbpaste) or app settings (defaults write), for example to build a .dmg. The user is asked every time. Without it the sandbox refuses those.",
+    "Set true ONLY when the command itself must use disks or disk images (hdiutil, diskutil, mount), the clipboard (pbcopy, pbpaste) or app settings (defaults write), for example to build a .dmg. The user is asked every time unless full access is on. Without it the sandbox refuses those.",
 } as const;
 
 /** What the person who approved a program's call let it use besides. */

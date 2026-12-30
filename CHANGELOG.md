@@ -13,12 +13,72 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   the original alone, and shows how many test requests the model refused before
   and how many the copy refuses.
 
+- **Folders commands may write to.** Agent settings has a list where you add
+  folders the agent's commands may write to besides the usual ones.
+- A command you approve can use disks and disk images, the clipboard and app
+  settings when it says so in the approval window, for example to build a `.dmg`.
+  With Full access on it needs no answer.
+
 ### Changed
 
+- **How far a command may write now depends on who let it run.** One you allowed
+  writes anywhere except protected places and app and tool settings in your home
+  folder. One nobody was asked about writes in the workspace, temporary folders,
+  package caches and the folders you added. With Full access on, only the
+  protected places are refused. A refused write says why and what to do.
+- What a command starts stops when the command ends. A server that has to keep
+  running goes in a background task; one you approved runs until it ends or is
+  cancelled, any other stops after 10 minutes.
 - Commands in the sandbox start about 0.2 seconds sooner.
+- Commands get caches of their own for npm, uv, Deno, Homebrew, Playwright and
+  similar tools, so packages download again the first time.
+
+### Security
+
+- **Sandboxed commands** can no longer mount disks over protected folders, change
+  settings through the settings service, read the clipboard or use the macOS
+  permissions you gave Froglips. They also can't stop or look into other
+  programs, or outlive their command.
+- Commands no longer reach debuggers, browser DevTools and Jupyter servers your
+  own programs have open (allowed with Full access), Hammerspoon, SketchyBar and
+  MacVim, or the ports of the servers Froglips uses.
+- Programs and files named by your shell startup files and git settings, and
+  caches that programs outside the sandbox run code from, are protected.
+- **Approvals.** A window that covers a request holds its answer back, keys and
+  clicks given too early do not count, and hidden characters in what you are
+  asked about show as marks. Undo names the change it reverts, `kill_process` the
+  program it stops, and typing and clicking in the browser the page.
+- **Servers on this Mac.** Before Froglips sends anything to Ollama, a custom
+  backend, a remote MCP server or a chat or mail server on this Mac, it checks
+  which program is listening.
+- **MCP.** A local server can get its secrets as private files instead of in its
+  environment, and its first start says that it has the macOS permissions you gave
+  Froglips.
+- **Network.** A proxy address that can't be read fails the request instead of
+  going around the proxy, and redirects are followed only where they may lead.
+- **Messaging.** Matrix rooms count as direct chats only while they are private
+  to you and the bot, and each sender has a history of their own.
+- **Document search** no longer returns stored text of files the agent may not
+  read.
+- Updates, screenshots and code formatting work in folders of the app's own that
+  commands can't change.
+- Releases are built from the committed source only, from nothing an earlier
+  build left behind.
 
 ### Fixed
 
+- **An answer cut off by your next message is saved**, ahead of that message.
+- Coming back to a chat while its agent works no longer shows old words.
+- The X on a Flow card deletes the card.
+- Escape and a click outside close the chat menu, the main menu and the export
+  menu.
+- Running the setup wizard again no longer brings it back at the next start.
+- The command palette's theme command works more than once.
+- The Table page drops old messages and never lists another table's results.
+- A delete button you clicked once is no longer still armed when you come back to
+  its page.
+- A document collection indexed again no longer keeps its "changed" mark, and the
+  search box no longer offers a deleted collection.
 - A scheduled workflow run that was due just as the app quit is made up for at
   the next start instead of being lost.
 - When one person sends two emails, each answer goes to its own email.
@@ -40,6 +100,9 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   again.
 - One page (`docs/REVIEWS-2026-06.md`) replaces five documents from the reviews
   of June 2026.
+- The longest functions (the chat window, message list, app shell, sending a
+  message, the Flow editor, MCP settings and several panels) are split into
+  pieces of their own, and the chat's rarely used panels load after it.
 - CI also runs for `release/` branches, and `main` only takes a commit whose
   `version-sync`, `frontend` and `supply-chain-advisory` checks have passed.
 

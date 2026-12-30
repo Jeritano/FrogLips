@@ -95,7 +95,7 @@ const WORK: Call[] = [
   ["write_file", { path: "/p/a.ts", content: "a" }],
   ["write_file", { path: "/p/.env", content: "A=1" }],
   ["run_shell", { command: "npm install && npm test" }],
-  ["run_shell", { command: "node app.js", use_ollama: true }],
+  ["run_shell", { command: "node app.js", use_ollama: true, use_mac: true }],
   ["run_code", { language: "python", code: "print(1)" }],
   ["web_fetch", { url: "https://docs.example.com/page" }],
   ["web_fetch", { url: "http://localhost:3000/" }],
@@ -109,7 +109,11 @@ describe("Full access on", () => {
     const { asked, bodies } = await run(WORK, on);
     expect(asked).toEqual([]);
     expect(native.agentRunShell).toHaveBeenCalledTimes(2);
-    expect(native.agentRunShell.mock.calls[1][1]).toMatchObject({ asked: true, use_ollama: true });
+    expect(native.agentRunShell.mock.calls[1][1]).toMatchObject({
+      asked: true,
+      use_ollama: true,
+      use_mac: true,
+    });
     expect(native.agentWriteFile.mock.calls[1][2]).toBe(true);
     expect(native.agentWebFetch).toHaveBeenCalledTimes(2);
     expect(bodies[0]).toContain("FULL ACCESS");
